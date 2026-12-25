@@ -219,9 +219,6 @@ export const NAMED_SIZES: readonly PricingSize[] = PRICING_SIZES.filter((size) =
 export const SMALL_NO_ADS_RATE = SMALL_NO_CARDS_RATE_MILLI / 1000;
 
 export const SMALL_SIZE = PRICING_SIZES.find((size) => size.rate === 0) ?? PRICING_SIZES[0]!;
-/** The sizes that use hours, smallest first. */
-export const HOURLY_SIZES: readonly PricingSize[] = PRICING_SIZES.filter((size) => size.rate > 0);
-
 /** How many hours `hours` of the plan last on `size`, whole hours; null for Small, which never uses them. */
 export function hoursOnSize(hours: number, size: PricingSize): number | null {
   return size.rate > 0 ? Math.floor(hours / size.rate) : null;
@@ -231,12 +228,13 @@ export function hoursOnSize(hours: number, size: PricingSize): number | null {
 export const withArticle = (label: string): string => `${/^[AEIOUX]/i.test(label) ? "an" : "a"} ${label}`;
 
 /**
- * A plan's hours as time on each size that uses them, never a multiplier:
+ * A plan's hours as time on each named size that uses them, never a multiplier:
  * "50 hours on a Medium · 20 on a Large · 12 on an X-Large" (or joined by
- * `separator`, such as ", " in a sentence).
+ * `separator`, such as ", " in a sentence). The sizes without a name are in the
+ * rate table only.
  */
-export function hoursOnSizesLine(hours: number, separator = " · "): string {
-  return HOURLY_SIZES.map((size, index) => {
+export function hoursOnSizesLine(hours: number, separator = " · ", sizes: readonly PricingSize[] = PRICING_SIZES): string {
+  return sizes.filter((size) => size.named && size.rate > 0).map((size, index) => {
     const count = hoursOnSize(hours, size) ?? 0;
     const unit = index === 0 ? ` ${count === 1 ? "hour" : "hours"}` : "";
     return `${formatCount(count)}${unit} on ${withArticle(size.label)}`;

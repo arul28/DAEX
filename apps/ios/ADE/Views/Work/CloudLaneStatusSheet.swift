@@ -418,7 +418,8 @@ struct CloudLaneStatusSheet: View {
       }
     }
     do {
-      move = try await calls.moves().first { $0.involves(instanceId) && !$0.isFinished }
+      let latest = cloudMove(of: instanceId, in: try await calls.moves())
+      move = latest?.isSettled == false ? latest : nil
     } catch {
       CrashReporting.breadcrumb("cloud.lane_status", message: "moves_read_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
     }

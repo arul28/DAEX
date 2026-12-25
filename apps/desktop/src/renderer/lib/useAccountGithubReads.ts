@@ -96,35 +96,6 @@ export function useAccountGithubIssues(repo: GithubDirectRepoRef | null, options
   return { ...read, issues: read.data ?? [] };
 }
 
-/** One issue with its text, and its comments: two reads that refresh together. */
-export function useAccountGithubIssue(repo: GithubDirectRepoRef | null, number: number | null) {
-  const owner = repo?.owner ?? null;
-  const name = repo?.name ?? null;
-  const detailRequest = useMemo(
-    () => (owner && name && number ? { op: "getIssue" as const, params: { owner, name, number } } : null),
-    [owner, name, number],
-  );
-  const commentsRequest = useMemo(
-    () => (owner && name && number ? { op: "listIssueComments" as const, params: { owner, name, number } } : null),
-    [owner, name, number],
-  );
-  const detail = useAccountGithubRead<"getIssue">(detailRequest);
-  const comments = useAccountGithubRead<"listIssueComments">(commentsRequest);
-  const refreshDetail = detail.refresh;
-  const refreshComments = comments.refresh;
-  const refresh = useCallback(() => Promise.all([refreshDetail(), refreshComments()]).then(() => undefined), [refreshDetail, refreshComments]);
-  return {
-    supported: detail.supported,
-    issue: detail.data,
-    comments: comments.data ?? [],
-    error: detail.error ?? comments.error,
-    loading: detail.loading || comments.loading,
-    refreshing: detail.refreshing || comments.refreshing,
-    fetchedAt: detail.fetchedAt,
-    refresh,
-  };
-}
-
 const REPOSITORIES_REQUEST = { op: "listRepositories" as const, params: { maxPages: 1 } };
 
 /**
@@ -164,16 +135,6 @@ export async function refreshAccountGithubRepositoriesDetailed(): Promise<Refres
   return { ok: true, count: snapshot.data.length };
 }
 
-/**
- * Reads the account's repositories again now (after a GitHub connect, which
- * changes what its sign-in sees) and answers how many there are, or null when
- * the read failed or this window has no direct GitHub reads.
- */
-export async function refreshAccountGithubRepositories(): Promise<number | null> {
-  const result = await refreshAccountGithubRepositoriesDetailed();
-  return result.ok ? result.count : null;
-}
-
 /** The branches of one repository (up to three pages). */
 export function useAccountGithubBranches(repo: GithubDirectRepoRef | null) {
   const owner = repo?.owner ?? null;
@@ -181,25 +142,4 @@ export function useAccountGithubBranches(repo: GithubDirectRepoRef | null) {
   const request = useMemo(() => (owner && name ? { op: "listBranches" as const, params: { owner, name } } : null), [owner, name]);
   const read = useAccountGithubRead<"listBranches">(request);
   return { ...read, branches: read.data ?? [] };
-}
-
-/** One folder of a repository on GitHub ("" = the root), folders first. */
-export function useAccountGithubContents(repo: GithubDirectRepoRef | null, path: string) {
-  const owner = repo?.owner ?? null;
-  const name = repo?.name ?? null;
-  const request = useMemo(
-    () => (owner && name ? { op: "listContents" as const, params: { owner, name, path } } : null),
-    [owner, name, path],
-  );
-  const read = useAccountGithubRead<"listContents">(request);
-  return { ...read, entries: read.data ?? [] };
-}
-
-/** Can the account's GitHub sign-in reach this repository (installed, approved, visible)? */
-export function useAccountGithubDiagnosis(repo: GithubDirectRepoRef | null) {
-  const owner = repo?.owner ?? null;
-  const name = repo?.name ?? null;
-  const request = useMemo(() => (owner && name ? { op: "diagnoseRepository" as const, params: { owner, name } } : null), [owner, name]);
-  const read = useAccountGithubRead<"diagnoseRepository">(request);
-  return { ...read, diagnosis: read.data };
 }

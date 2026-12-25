@@ -570,7 +570,10 @@ export async function handleDirectoryScoutReleaseFacts(
   const answers: ScoutReleaseFacts[] = [];
   for (const account of accounts) {
     const facts: ScoutReleaseFacts = { userId: account.userId, deleted: [], cloudHomes: [], machineHomes: [] };
-    for (const accountKey of await accountKeysFor(env, account.userId)) {
+    const accountKeys = await accountKeysFor(env, account.userId);
+    // Unread, never "no scout lives anywhere": a move deletes a computer on that answer.
+    if (accountKeys.length === 0) return json({ ok: false, error: "account sign-in is not configured" }, { status: 503 });
+    for (const accountKey of accountKeys) {
       const [deleted, homes] = await Promise.all([
         env.DB.prepare(`
           select substr(setting_key, ${SCOUT_DELETED_PREFIX.length + 1}) as bot_id from account_settings

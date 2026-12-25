@@ -39,6 +39,8 @@ final class ChatThreadRegistry {
   /// The older page on its way for a chat. Whoever asks meanwhile (a jump to a
   /// quoted message while scrolling back loads one) waits for that page.
   private var olderLoads: [ChatThreadKey: Task<WorkChatOlderHistoryLoadResult, Never>] = [:]
+  private var olderLoadTokens: [ChatThreadKey: UInt64] = [:]
+  private var olderLoadToken: UInt64 = 0
   private var touchClock: UInt64 = 0
   private var attachCounts: [ChatThreadKey: Int] = [:]
   /// Monotonic per-key attach/detach transition counter so an out-of-order
@@ -435,13 +437,25 @@ final class ChatThreadRegistry {
   func loadOlder(_ key: ChatThreadKey) async -> WorkChatOlderHistoryLoadResult {
     if let load = olderLoads[key] { return await load.value }
     guard let model = models[key] else { return .failed }
+    olderLoadToken &+= 1
+    let token = olderLoadToken
     let load = Task { @MainActor in
       let result = await loadOlderPage(key, model: model)
-      if models[key] === model { olderLoads[key] = nil }
+      if models[key] === model, olderLoadTokens[key] == token {
+        olderLoads[key] = nil
+        olderLoadTokens[key] = nil
+      }
       return result
     }
+    olderLoadTokens[key] = token
     olderLoads[key] = load
     return await load.value
+  }
+
+  private func receiveIfPublished(_ frame: ChatThreadFrame, on model: ChatThreadModel) {
+    // Never leak a host frame that is still held waiting for a legacy boundary page.
+    guard !frame.ingestDiagnostics.awaitingBoundaryPage else { return }
+    model.receive(frame)
   }
 
   private func loadOlderPage(_ key: ChatThreadKey, model: ChatThreadModel) async -> WorkChatOlderHistoryLoadResult {
@@ -450,27 +464,46 @@ final class ChatThreadRegistry {
     // Disk first: it costs no network.
     if await engine.loadOlderFromDisk() > 0 {
       guard let frame = await engine.flush() else { return .failed }
-      model.receive(frame)
+      receiveIfPublished(frame, on: model)
       return .loaded(
         hasMoreHistory: frame.hasOlderHistory,
         addedTimelineEntries: frame.presentation.timelineCount > before
       )
     }
-    guard let request = await engine.beginOlderHostRequest() else {
+    var start = await engine.beginOlderHostRequest()
+    if case .deferred(.awaitingHostSnapshot) = start {
+      // A live host snapshot can land between `beginOlderHostRequest()` and
+      // `flush()`. Check `frame.hostSnapshotReceived` (never `cacheOrigin`,
+      // which can turn `.mixed` from an early live event before the snapshot)
+      // and retry strictly once.
+      if let frame = await engine.flush() {
+        receiveIfPublished(frame, on: model)
+        if frame.hostSnapshotReceived {
+          start = await engine.beginOlderHostRequest()
+        }
+      }
+    }
+    switch start {
+    case .noOlderHistory:
+      if let frame = await engine.flush() { receiveIfPublished(frame, on: model) }
+      return .loaded(hasMoreHistory: false, addedTimelineEntries: false)
+    case .deferred(let reason):
       let frame = await engine.flush()
+      if let frame { receiveIfPublished(frame, on: model) }
       let hasMore = frame?.hasOlderHistory ?? false
       return hasMore
-        ? .deferred(hasMoreHistory: true)
+        ? .deferred(hasMoreHistory: true, reason: reason)
         : .loaded(hasMoreHistory: false, addedTimelineEntries: false)
+    case .request(let request):
+      await fetchOlderPage(key: key, engine: engine, request: request)
+      guard let frame = await engine.flush() else { return .failed }
+      receiveIfPublished(frame, on: model)
+      if case .failed = frame.olderHistoryState { return .failed }
+      return .loaded(
+        hasMoreHistory: frame.hasOlderHistory,
+        addedTimelineEntries: frame.presentation.timelineCount > before
+      )
     }
-    await fetchOlderPage(key: key, engine: engine, request: request)
-    guard let frame = await engine.flush() else { return .failed }
-    model.receive(frame)
-    if case .failed = frame.olderHistoryState { return .failed }
-    return .loaded(
-      hasMoreHistory: frame.hasOlderHistory,
-      addedTimelineEntries: frame.presentation.timelineCount > before
-    )
   }
 
   func retry(_ key: ChatThreadKey) {
@@ -561,15 +594,46 @@ final class ChatThreadRegistry {
       transport?.chatThreadRequestSnapshot(key, reason: reason)
     case .needsBoundaryPage:
       let engine = model.engine
-      Task { @MainActor [weak self] in
-        guard let self else { return }
-        guard let request = await engine.beginOlderHostRequest() else {
-          // Nothing to page from: release the held frame.
-          await engine.ingest(.olderPage(.failed(sessionId: key.sessionId, message: "No earlier history.")))
-          return
+      let previousLoad = olderLoads[key]
+      olderLoadToken &+= 1
+      let token = olderLoadToken
+      let task = Task<WorkChatOlderHistoryLoadResult, Never> { @MainActor [weak self] in
+        guard let self else { return .failed }
+        defer {
+          if self.models[key] === model, self.olderLoadTokens[key] == token {
+            self.olderLoads[key] = nil
+            self.olderLoadTokens[key] = nil
+          }
         }
-        await self.fetchOlderPage(key: key, engine: engine, request: request)
+        // If an older-page load already reserved `olderState = .loading`, let
+        // it finish first instead of falsely releasing the held boundary frame
+        // with "No earlier history.".
+        if let previousLoad {
+          let previousResult = await previousLoad.value
+          guard self.models[key] === model, !Task.isCancelled else { return .failed }
+          guard await engine.isAwaitingBoundaryPage() else { return previousResult }
+        }
+        let before = model.frame?.presentation.timelineCount ?? 0
+        switch await engine.beginOlderHostRequest() {
+        case .request(let request):
+          await self.fetchOlderPage(key: key, engine: engine, request: request)
+          guard let frame = await engine.flush() else { return .failed }
+          self.receiveIfPublished(frame, on: model)
+          if case .failed = frame.olderHistoryState { return .failed }
+          return .loaded(
+            hasMoreHistory: frame.hasOlderHistory,
+            addedTimelineEntries: frame.presentation.timelineCount > before
+          )
+        case .noOlderHistory, .deferred:
+          if await engine.isAwaitingBoundaryPage() {
+            // Nothing to page from: release the held frame.
+            await engine.ingest(.olderPage(.failed(sessionId: key.sessionId, message: "No earlier history.")))
+          }
+          return .failed
+        }
       }
+      olderLoadTokens[key] = token
+      olderLoads[key] = task
     case .resumeState(let resumePoint, let hasLiveTurn, let metadataRevision):
       applyMetadata(
         resumePoint: resumePoint,
@@ -763,6 +827,7 @@ final class ChatThreadRegistry {
     models.removeValue(forKey: key)
     engineInstanceIdByKey.removeValue(forKey: key)
     olderLoads.removeValue(forKey: key)
+    olderLoadTokens.removeValue(forKey: key)
     snapshotCounts.removeValue(forKey: key)
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)

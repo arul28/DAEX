@@ -32,6 +32,7 @@ export function createHeadlessLinearServices(
       logger: args.logger,
       getAccountVault: args.getAccountVault,
       getAccountUserId: args.getAccountUserId,
+      getAbsentAccountUserId: args.getAbsentAccountUserId,
       getDeviceId: args.getDeviceId,
     });
   const githubService = createHeadlessGitHubService(

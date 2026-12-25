@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Plus } from "@phosphor-icons/react";
+import { Alarm, CheckCircle, CircleDashed, Plus, XCircle } from "@phosphor-icons/react";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
@@ -37,6 +37,83 @@ function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
     return `${item.totalCrewCount} ${item.totalCrewCount === 1 ? "thread" : "threads"} managed`;
   }
   return "Idle";
+}
+
+/** The sidebar's own color behind the mark: it cuts the mark out of the avatar and draws no edge. */
+const BADGE_BACKING_CLASS = "absolute -bottom-1 -right-1 inline-flex rounded-full bg-[var(--work-session-sidebar-bg,var(--work-sidebar-bg))]";
+/** Phosphor's circles fill four fifths of their box, so the backing shows about 2px round them. */
+const BADGE_ICON_SIZE = 19;
+
+/** The working icon (`CircleDashed`) drawn larger, with the number of crew at work inside. */
+function CrewCountRing({ count }: { count: number }) {
+  const text = count > 99 ? "99+" : String(count);
+  return (
+    <svg width={22} height={22} viewBox="0 0 22 22" aria-hidden className="block">
+      <circle
+        cx={11}
+        cy={11}
+        r={8.75}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.6}
+        strokeLinecap="round"
+        pathLength={80}
+        strokeDasharray="4.4 5.6"
+        strokeDashoffset={2.2}
+      />
+      <text
+        x={11}
+        y={11}
+        dy="0.355em"
+        textAnchor="middle"
+        fill="currentColor"
+        className="font-sans font-bold tabular-nums"
+        fontSize={text.length === 1 ? 10.5 : text.length === 2 ? 8.5 : 6.5}
+        letterSpacing={text.length > 1 ? -0.3 : undefined}
+      >
+        {text}
+      </text>
+    </svg>
+  );
+}
+
+/** What the Lead or its crew does, in the Work rows' own status marks; nothing at rest. */
+function LeadShelfBadge({ item }: { item: WorkLeadShelfItem }) {
+  let label: string;
+  let tone: string;
+  let mark: React.ReactNode;
+  if (item.needsYou) {
+    label = "Needs you";
+    tone = "text-amber-400";
+    mark = <span className="m-0.5 h-2.5 w-2.5 rounded-full bg-current" />;
+  } else if (item.activeCrewCount > 0) {
+    label = `Working, ${item.activeCrewCount} active`;
+    tone = "text-sky-400";
+    mark = <CrewCountRing count={item.activeCrewCount} />;
+  } else if (item.isLeadRunning) {
+    label = "Working";
+    tone = "text-sky-400";
+    mark = <CircleDashed size={BADGE_ICON_SIZE} weight="bold" aria-hidden />;
+  } else if (item.hasFailed) {
+    label = "Failed";
+    tone = "text-rose-400";
+    mark = <XCircle size={BADGE_ICON_SIZE} weight="fill" aria-hidden />;
+  } else if (item.isDone) {
+    label = "Done";
+    tone = "text-emerald-400";
+    mark = <CheckCircle size={BADGE_ICON_SIZE} weight="fill" aria-hidden />;
+  } else if (item.isWaiting) {
+    label = "Waiting";
+    tone = "text-muted-fg/70";
+    mark = <Alarm size={BADGE_ICON_SIZE} weight="regular" aria-hidden />;
+  } else {
+    return null;
+  }
+  return (
+    <span role="img" aria-label={label} className={cn(BADGE_BACKING_CLASS, tone)}>
+      {mark}
+    </span>
+  );
 }
 
 type LeadShelfTileProps = {
@@ -97,29 +174,7 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
             state={state}
             mood={mood}
           />
-          {item.hasFailed ? (
-            <span
-              aria-label="Failed"
-              className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-rose-400 ring-2 ring-[var(--work-session-sidebar-bg,var(--work-sidebar-bg))]"
-            />
-          ) : item.needsYou ? (
-            <span
-              aria-label="Needs you"
-              className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[var(--work-session-sidebar-bg,var(--work-sidebar-bg))]"
-            />
-          ) : item.activeCrewCount > 0 ? (
-            <span
-              aria-label={`${item.activeCrewCount} active crew`}
-              className="absolute -bottom-0.5 -right-1 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--color-bg)_75%,var(--color-fg)_25%)] px-1 font-mono text-[9px] font-semibold tabular-nums leading-none text-fg ring-2 ring-[var(--work-session-sidebar-bg,var(--work-sidebar-bg))]"
-            >
-              {item.activeCrewCount}
-            </span>
-          ) : item.isDone ? (
-            <span
-              aria-label="Done"
-              className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full bg-emerald-400/85 ring-2 ring-[var(--work-session-sidebar-bg,var(--work-sidebar-bg))]"
-            />
-          ) : null}
+          <LeadShelfBadge item={item} />
         </div>
         <span
           className={cn(

@@ -106,11 +106,14 @@ Expo Go. See **daex-expo** for setup and cleanup.
 
 ## Routing: which phone you get
 
-- With no phone running, a command starts one. With no need, Kind A starts
+- With no phone running, `start`, `launch`, `install`, `test`, `open-url`,
+  `state restore`, a setting or a tunnel starts one. Reads and input
+  (`snapshot`, `act`, `screenshot`, `logs`, `perf`, `network`, `relaunch`,
+  `state list`, …)
+  start nothing: they say that the phone is off. With no need, Kind A starts
   (Kind B only when Kind A is busy, on a paid plan).
-- A command that needs an ability (the table above) starts a phone that has
-  it: Kind A when it can, else Kind B. `daex apple start --needs a,b` picks
-  ahead for several. A need no one phone does (`tests` with `perf`) is
+- For a phone with an ability (the table above): Kind A when it can, else
+  Kind B. `daex apple launch --needs a,b` (or `start`) picks one ahead. A need no one phone does (`tests` with `perf`) is
   refused: do them on separate phones.
 - **Free plan** includes ordinary SwiftUI builds, XCTest with a test target,
   and Expo Go with Fast Refresh on Kind A. Native Expo compilation and
@@ -120,10 +123,10 @@ Expo Go. See **daex-expo** for setup and cleanup.
 - **Paid plans:** Kind B is there within a monthly allowance; past it a Kind
   B start answers "busy for this account right now".
 - **A running phone never changes.** A command it can't do is refused with
-  "This cloud iPhone can't …": `daex apple stop`, then run the command again
-  to get one that can. The stop ends its apps and their data: reinstall after.
-- `status` with no phone running lists "A new cloud iPhone can also", "When a
-  command needs it, a new cloud iPhone can" and "Only a paid plan's cloud
+  "This cloud iPhone can't …": `daex apple stop`, then `daex apple launch
+  --needs <name>` to get one that can. The stop ends its apps and their data: reinstall after.
+- `status` with no phone running lists "A new cloud iPhone can also", "Started
+  with --needs <name>, a new cloud iPhone can" and "Only a paid plan's cloud
   iPhone can". With a phone running it lists what that phone does.
 
 ## When something isn't there
@@ -199,7 +202,8 @@ and `daex apple status --text`).
 2. **Build before starting a phone.** Where `daex apple status` reports builds
    run before the phone starts, use `daex apple build` to fix compile errors
    at zero phone minutes; `launch` installs the unchanged build without
-   rebuilding. A failed build prints first errors; `daex apple build-log <id>
+   rebuilding. Start a build once: the same `launch` or `test` again waits for
+   the one that runs. With changed source, a new one on the same phone cancels it. A failed build prints first errors; `daex apple build-log <id>
    --out <file>` (or `--grep <pattern>`) reads the full log with no phone.
 3. **One visit for every look.** Drive every state in one session via launch
    arguments (`daex apple relaunch --bundle-id <id> -- -Flag YES`), deep links

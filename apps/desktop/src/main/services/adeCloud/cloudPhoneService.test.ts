@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
-import type { CloudProvider } from "./cloudProvider";
+import { CloudProviderError, type CloudProvider } from "./cloudProvider";
 import { createCloudPhoneService, createLazyCloudPhoneApp } from "./cloudPhoneService";
 import { CloudPhoneError, type CloudPhoneHeld } from "./cloudPhoneDriver";
 import { createNomacDriver, isNomacJobStillRunning, pageManifestEntries } from "./cloudPhoneNomacDriver";
@@ -393,7 +393,9 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
       async phoneState(): Promise<CloudPhoneState> {
         return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: starts > 0 ? phone : null, toolchains: [] };
       },
-      async phoneStart(): Promise<CloudPhoneStart> {
+      async phoneStart(input?: { attach?: boolean }): Promise<CloudPhoneStart> {
+        // The phone ended after the state read above: an attach gets no new one.
+        if (input?.attach) throw new CloudProviderError("Your DAEX Cloud iPhone isn't running.", "phone_not_running", 409);
         starts += 1;
         return { phone: { ...phone, id: `phone-${starts}` }, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
       },
@@ -411,12 +413,14 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
     await service.start({});
     expect(starts).toBe(1);
 
-    // Agent runs `look`: held phone dies (410), retry MUST consult gate and stop when declined.
+    // Agent runs a command that may start a phone: held phone dies (410), retry MUST consult gate and stop when declined.
     const gate = vi.fn(async () => {
       throw new Error("Start declined on retry");
     });
-    await expect(service.withStartApproval(gate, () => service.look({}))).rejects.toThrow(/Start declined on retry/);
+    await expect(service.withStartApproval(gate, () => service.control({ action: "appearance", value: "dark" }))).rejects.toThrow(/Start declined on retry/);
     expect(gate).toHaveBeenCalledTimes(1);
+    // A command that only reads the phone never replaces the one that ended, whatever the state read still says.
+    await expect(service.look({})).rejects.toMatchObject({ code: "phone_not_running", message: expect.stringContaining("No phone was started") });
     expect(starts).toBe(1);
   });
 
@@ -427,42 +431,30 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
 
     let starts = 0;
     const phoneFor = (n: number): CloudPhoneStart["phone"] => ({
-      id: `nomac-phone-${n}`,
-      state: "ready",
-      device: "iphone",
-      readyAt: Date.now(),
-      queueUntil: null,
-      endReason: null,
-      stopNotice: null,
-      provider: "nomac",
+      id: `nomac-phone-${n}`, state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac",
     });
     const client = {
       account: "account-1",
       async phoneState(): Promise<CloudPhoneState> {
         return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: starts > 0 ? phoneFor(starts) : null, toolchains: [] };
       },
-      async phoneStart(): Promise<CloudPhoneStart> {
-        starts += 1;
-        return {
-          phone: phoneFor(starts),
-          reused: false,
-          token: { token: `tok-${starts}`, expiresAt: Date.now() + 3_600_000 },
-          minutes: { included: 100, used: 0, left: 100 },
-          apiBase: "https://nomac.example/api/v1/simulator",
-          provider: "nomac",
-        };
+      async phoneStart(input?: { attach?: boolean }): Promise<CloudPhoneStart> {
+        const reused = input?.attach === true;
+        if (!reused) starts += 1;
+        const token = { token: `tok-${starts}`, expiresAt: Date.now() + 3_600_000 };
+        return { phone: phoneFor(starts), reused, token, minutes: { included: 100, used: 0, left: 100 }, apiBase: "https://nomac.example/api/v1/simulator", provider: "nomac" };
       },
     } as unknown as CloudProvider;
 
     let toolCalls = 0;
     const fakeFetch = (async (input: string | URL) => {
       const url = String(input);
-      if (url.endsWith("/tools/ui_look")) {
+      if (url.endsWith("/tools/app_control")) {
         toolCalls += 1;
         if (toolCalls === 1) {
           return new Response(JSON.stringify({ error: { code: "bad_request", message: "This phone is stopping" } }), { status: 400 });
         }
-        return new Response(JSON.stringify({ result: { content: [{ type: "text", text: "Home screen" }], isError: false } }), { status: 200 });
+        return new Response(JSON.stringify({ result: { content: [{ type: "text", text: "Dark" }], isError: false } }), { status: 200 });
       }
       return new Response(JSON.stringify({ session: { state: "ready" } }), { status: 200 });
     }) as unknown as typeof fetch;
@@ -472,8 +464,9 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
       whyNoProvider: async () => null,
       fetch: fakeFetch,
     });
-    const answer = await service.look({});
-    expect(answer.text).toContain("Home screen");
+    await service.start({});
+    const answer = await service.control({ action: "appearance", value: "dark" });
+    expect(answer.text).toContain("Dark");
     expect(starts).toBe(2);
     expect(toolCalls).toBe(2);
 
@@ -502,6 +495,7 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
       fetch: jobFetch,
     });
     await expect(jobService.control({ action: "launch", app: "dev.example.App" })).rejects.toMatchObject({ code: "phone_ended" });
+    expect(starts).toBe(2);
     expect(controlCalls).toBe(1);
     expect(jobCalls).toBe(1);
   });
@@ -854,35 +848,33 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-term-"));
     const file = path.join(dir, "app.tar.gz");
     fs.writeFileSync(file, "source");
-    let jobStatusCalls = 0;
+    let [jobStatusCalls, runs, busy] = [0, 0, false];
 
     const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      if (busy) return Response.json({ error: { code: "phone_busy" } }, { status: 429 });
       const url = String(input);
       if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://upload.example/put", archive: "arch" });
       if (url === "https://upload.example/put") return new Response("", { status: 200 });
       if (url.endsWith("/sync/fetch")) return Response.json({ root: "/workspace/demo" });
       if (url.endsWith("/tools/app_run")) {
+        // The second build ends within its call: the job that its log names, far above, is an old one.
+        if ((runs += 1) === 2) return Response.json({ result: { status: "ok", content: [{ type: "text", text: `Next: job_status {job_id: "job-old"}${"\nCompiling".repeat(7)}\nBuild succeeded.` }] } });
         return Response.json({ // `done` is the call's own end: the build it hands over still runs.
           state: "done", result: { content: [{ type: "text", text: "Started build.\nNext: job_status {job_id: \"job-term-1\"}" }], isError: false },
         });
       }
       if (url.endsWith("/tools/job_status")) {
         jobStatusCalls += 1;
-        if (jobStatusCalls === 1) {
-          return Response.json({
-            result: { content: [{ type: "text", text: "Compiling…\nCall job_status again or job_cancel." }], isError: false },
-          });
-        }
+        if (jobStatusCalls === 1) return Response.json({ result: { content: [{ type: "text", text: "Job failed: retry 1\nlog: Next: job_status {job_id: \"job-other\"}\nCall job_status again or job_cancel." }], isError: false } });
         if (jobStatusCalls === 2) {
           return Response.json({
-            state: "done", result: { content: [{ type: "text", text: "Test ADE is still building and running the tests of ADE on iPhone 17 Pro after 35 s: job job-term-1.\nNext: job_status {job_id: \"job-term-1\"}; it waits up to 40 s for the result." }], isError: false },
+            state: "done", result: { content: [{ type: "text", text: "Test ADE is still building and running the tests of ADE on iPhone 17 Pro after 35 s: job job-term-1.\nNext: job_status {job_id: \"job-term-1\"}; it waits up to 40 s for the result.\nlog: Next: job_status {job_id: \"job-other\"}" }], isError: false },
           });
         }
-        // Third call returns completed with build log mentioning "job_cancel" earlier in the log:
+        // Third call returns done with an output that names "job_cancel" and, in its last lines, another job:
         // must STILL be recognized as terminal and NEVER polled a fourth time!
         return Response.json({
-          state: "completed",
-          result: { content: [{ type: "text", text: "note: job_cancel helper\n\n\n\n\n\n\nBuild succeeded and launched." }], isError: false },
+          state: "done", result: { status: "ok", content: [{ type: "text", text: "note: job_cancel helper\n1\n2\n3\n4\n5\n6\ntest log: Next: job_status {job_id: \"job-other\"}\nBuild succeeded and launched." }], isError: false },
         });
       }
       throw new Error(`unexpected call ${init?.method ?? "GET"} ${url}`);
@@ -904,8 +896,10 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const answer = await driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" });
     expect(answer.failed).toBe(false);
     expect(answer.text).toContain("Build succeeded");
-    expect(jobStatusCalls).toBe(3);
-
+    expect((await driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" })).failed).toBe(false);
+    expect([runs, jobStatusCalls]).toEqual([2, 3]);
+    busy = true; // All its calls in use: it is on, which a status question and a keep-alive say at once.
+    expect([await driver.read(phone), await driver.keepAlive(phone)]).toEqual([{ state: "ready", busy: true }, "alive"]);
     // Structured terminal states and error answers are always terminal.
     expect(isNomacJobStillRunning(
       { status: 200, body: { state: "failed", result: { content: [{ type: "text", text: "Call job_status again" }] } } },
@@ -926,12 +920,8 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       async phoneState(input?: { slot?: string }): Promise<CloudPhoneState> {
         const slot = input?.slot ?? "default";
         const id = liveBySlot.get(slot);
-        return {
-          access: "on",
-          minutes: { included: 100, used: 0, left: 100 },
-          phone: id ? { id, state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac", slot } : null,
-          toolchains: [],
-        };
+        const phone = id ? { id, state: "ready" as const, device: "iphone" as const, readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac" as const, slot } : null;
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone, toolchains: [] };
       },
       async phoneStart(input: { slot?: string }): Promise<CloudPhoneStart> {
         const slot = input.slot ?? "default";
@@ -968,6 +958,12 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       }) as typeof fetch,
     });
 
+    // Off: a command that only reads or drives a phone is refused, and never starts a paid one.
+    await expect(service.look({ slot: "b" })).rejects.toMatchObject({ code: "phone_not_running" });
+    for (const control of [{ action: "launch", app: "dev.example.App" }, { action: "list_states" }]) await expect(service.control(control)).rejects.toMatchObject({ code: "phone_not_running" });
+    expect(startedSlots).toEqual([]);
+    await service.start({});
+    await service.start({ slot: "b" });
     const a = await service.look({});
     const b = await service.look({ slot: "b" });
     expect(a.text).toContain("screen:phone-default");
@@ -1167,12 +1163,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
         account: "acct-slots",
         async phoneState(opts?: { slot?: string }): Promise<CloudPhoneState> {
           const phone = phonesBySlot.get(opts?.slot ?? "default") ?? null;
-          return {
-            access: "on",
-            minutes: { included: 100, used: 0, left: 100 },
-            phone,
-            toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }],
-          };
+          return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone, toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }] };
         },
         async phoneStart(opts?: { slot?: string }): Promise<CloudPhoneStart> {
           const slot = opts?.slot ?? "default";
@@ -1193,11 +1184,14 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       const slotBWorkGate = new Promise<void>((resolve) => { finishSlotBWork = resolve; });
       let notifySlotBEntered!: () => void;
       const slotBEntered = new Promise<void>((resolve) => { notifySlotBEntered = resolve; });
+      let notifyJoined!: () => void;
+      const joined = new Promise<void>((resolve) => { notifyJoined = resolve; });
 
       const service = createCloudPhoneService({
         provider: async () => client,
         whyNoProvider: async () => null,
         fetch: (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+        logger: { info: (event: string) => { if (event === "cloud_phone.same_work_joined") notifyJoined(); } },
       });
 
       await service.start({ slot: "slot-a", approval: { by: "agent", chatSessionId: "chat-same" } } as Parameters<typeof service.start>[0]);
@@ -1211,10 +1205,10 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       fs.mkdirSync(proj, { recursive: true });
       fs.writeFileSync(path.join(proj, "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
       const origCall = client.phoneCall!;
-      let seenSlotB = false;
+      let slotBCalls = 0;
       (client as unknown as { phoneCall: typeof origCall }).phoneCall = async (req) => {
         if (req.slot === "slot-b") {
-          seenSlotB = true;
+          slotBCalls += 1;
           notifySlotBEntered();
           await slotBWorkGate;
           return { status: 400, type: "application/json", body: Buffer.from(JSON.stringify({ message: "done" })) };
@@ -1223,15 +1217,19 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       };
 
       let launchErr: unknown = null;
-      const slotBLaunch = service.launch({ slot: "slot-b", root: dir, approval: { by: "agent", chatSessionId: "chat-same" } } as Parameters<typeof service.launch>[0]).catch((err) => {
+      const launchB = () => service.launch({ slot: "slot-b", root: dir, approval: { by: "agent", chatSessionId: "chat-same" } } as Parameters<typeof service.launch>[0]).catch((err) => {
         launchErr = err;
         notifySlotBEntered();
         return null;
       });
+      const slotBLaunch = launchB();
       // Wait for real packing to reach phoneCall (which also verifies #22 passes req.slot === "slot-b").
       await slotBEntered;
       if (launchErr) throw launchErr;
-      expect(seenSlotB).toBe(true);
+      // The same launch again (its command was cut off, or run twice) waits for that one: nothing new is sent.
+      const slotBAgain = launchB();
+      await joined;
+      expect(slotBCalls).toBe(1);
 
       // Now engage fake timers for deterministic turn-end shutdown checks.
       vi.useFakeTimers();
@@ -1243,6 +1241,8 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       expect(stoppedIds).toEqual([]);
       finishSlotBWork();
       await slotBLaunch;
+      await slotBAgain;
+      expect(slotBCalls).toBe(1);
       await vi.advanceTimersByTimeAsync(3_000);
       expect(stoppedIds).toEqual(["phone-a"]);
       await vi.advanceTimersByTimeAsync(30_000);

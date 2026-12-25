@@ -831,10 +831,6 @@
     "apps/desktop/src/renderer/components/prs/shared/PrManageLaneDialogHost.tsx": {
       "ade-ui/no-pin-object-effect-dep": 5
     },
-    "apps/desktop/src/renderer/components/prs/shared/PrReviewSubmitModal.tsx": {
-      "ade-ui/no-fixed-overlay": 1,
-      "ade-ui/no-raw-z-index": 1
-    },
     "apps/desktop/src/renderer/components/prs/shared/PrReviewThreadCard.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
@@ -901,9 +897,6 @@
       "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/ui/AnchoredMenu.tsx": {
-      "ade-ui/no-fixed-overlay": 1
-    },
-    "apps/desktop/src/renderer/components/ui/MenuSubmenu.tsx": {
       "ade-ui/no-fixed-overlay": 1
     },
     "apps/desktop/src/renderer/components/ui/PaneTooltip.tsx": {

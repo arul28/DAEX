@@ -10,7 +10,7 @@ import type { AdeCardPayload, AdeCardRow } from "./adeCard";
 import { isAccountAnsweredPin, isAdeCloudTargetId } from "./adeCloud/binding";
 import type { CloudLaneJobSnapshot } from "./cloudLaneLife";
 import { savedChatsMachineKey } from "./cloudSavedChats";
-import { cloudSizeIdOf, type CloudSizeId } from "./cloudTiers";
+import { cloudShapeOfSizeId, cloudSizeIdOf, cloudSizeWithArticle, type CloudSizeId } from "./cloudTiers";
 import { sameMachineKey } from "./machineAddress";
 import type { MachineProjectRef } from "./projectIdentity";
 import type { OpenProjectBinding, RemoteOpenProjectBinding } from "./types/core";
@@ -61,6 +61,8 @@ export type CloudTierRequest = {
   /** The agent's reason, in its words. */
   reason: string;
   chatSessionId: string;
+  /** It is the computer the chat itself runs on, so the change restarts that one. */
+  ownComputer?: boolean;
 };
 
 /** Row keys the card carries its request in, so a client reads it back without parsing text. */
@@ -70,6 +72,7 @@ const ROW = {
   toLabel: "tier_request_to_label",
   reason: "tier_request_reason",
   from: "tier_request_from",
+  own: "tier_request_own",
 } as const;
 
 const TIER_REQUEST_CARD_PREFIX = "cloud-tier-request:";
@@ -86,6 +89,18 @@ export function isCloudTierRequestCurrent(at: string | null | undefined, now = D
 /** The `cardId` of a request's card: the chat's machine reads the card back by it. */
 export function cloudTierRequestCardId(requestId: string): string {
   return `${TIER_REQUEST_CARD_PREFIX}${requestId}`;
+}
+
+/**
+ * The request as a question. A size of the other kind is a move to a new
+ * computer, and says so; `fromSizeId` is the size it has where the request
+ * itself names none.
+ */
+export function cloudTierRequestTitle(request: CloudTierRequest, fromSizeId: CloudSizeId | null = request.fromSizeId): string {
+  const move = fromSizeId != null && cloudShapeOfSizeId(fromSizeId).type !== cloudShapeOfSizeId(request.toSizeId).type;
+  return move
+    ? `Move ${request.computerName} to ${cloudSizeWithArticle(request.toLabel)} computer?`
+    : `Change ${request.computerName} to ${request.toLabel}?`;
 }
 
 /**
@@ -107,12 +122,13 @@ export function buildCloudTierRequestCard(
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
     { key: ROW.reason, icon: "info", text: request.reason, detail: labels.askedAt ?? null },
+    ...(request.ownComputer ? [{ key: ROW.own, icon: "info" as const, text: "This chat runs on it", detail: "1" }] : []),
   ];
   return {
     cardId: cloudTierRequestCardId(request.requestId),
     variant: CLOUD_TIER_REQUEST_CARD_VARIANT,
     state: "live",
-    title: `Change ${request.computerName} to ${to}?`,
+    title: cloudTierRequestTitle(request),
     subtitle: "The agent asks. It changes nothing until you confirm.",
     rows,
     actions: [
@@ -146,6 +162,7 @@ export function cloudTierRequestOfCard(card: AdeCardPayload, chatSessionId: stri
     toLabel: row(ROW.toLabel)?.text.trim() || legacyToLabel(size.text) || size.detail,
     reason: row(ROW.reason)?.text ?? "",
     chatSessionId,
+    ...(row(ROW.own) ? { ownComputer: true } : {}),
   };
 }
 
@@ -192,18 +209,26 @@ export function cloudTierRequestOutcomeOfJob(job: Pick<CloudLaneJobSnapshot, "ph
   return job.phase === "online" || job.phase === "failed" || job.phase === "cancelled" ? job.phase : null;
 }
 
+/** What a job has to tell the chat that asked: the yes, while it waits for the agent to be idle, then how it ended. */
+export type CloudTierRequestReport = CloudTierRequestOutcome | "waiting";
+
+/** Null while the change runs: its computer may be restarting, and the end says it all. */
+export function cloudTierRequestReportOfJob(job: Pick<CloudLaneJobSnapshot, "phase">): CloudTierRequestReport | null {
+  return cloudTierRequestOutcomeOfJob(job) ?? (job.phase === "waiting" ? "waiting" : null);
+}
+
 /**
- * What tells the asking chat how its job ended (`cloud.tier_request_answer`):
- * the one call this app's main process and ADE Web's tab make, once the job
- * ended. Throws while it waits or runs, so a try then fails and nothing is
- * marked told.
+ * What tells the asking chat of its job (`cloud.tier_request_answer`): the
+ * one call this app's main process and ADE Web's tab make. A job that waits
+ * tells the yes, so no other screen still asks; one that ended tells how.
+ * Throws while it runs, so a try then fails and nothing is marked told.
  */
-export function cloudTierRequestEndArgs(
+export function cloudTierRequestReportArgs(
   job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error" | "keptTarget">,
   request: { requestId: string; chatSessionId: string },
 ): CloudTierRequestAnswerArgs {
   const outcome = cloudTierRequestOutcomeOfJob(job);
-  if (!outcome) throw new Error("This change hasn't ended, so there is nothing to tell the chat yet.");
+  if (!cloudTierRequestReportOfJob(job)) throw new Error("This change runs, so there is nothing to tell the chat yet.");
   return {
     chatSessionId: request.chatSessionId,
     requestId: request.requestId,
@@ -273,27 +298,28 @@ export function cloudTierRequestProjectRef(
 
 /** One telling's calls. The newest `note` of a key gives them; each try reads them again. */
 export type CloudTierRequestTell<End extends string = string> = {
-  /** The end to tell now, or null while the change waits or runs (a Retry). */
+  /** The end (or the wait) to tell now, or null while the change runs (a Retry too). */
   read: () => End | null;
-  /** Tells the chat that end; throws when its machine can't take it now. */
+  /** Tells the chat that end; throws when its machine can't take it now. Returns with nothing sent when `read` gives another end by then. */
   tell: (end: End) => Promise<void>;
   isTold: (end: End) => boolean;
   /** That end was told, and the change still ends so (a Retry that started meanwhile keeps its own end to tell). */
   markTold: (end: End) => void;
 };
 
+/** The waits between tries of a telling: quick first (the chat's machine restarts, wakes or pairs), then long. */
+export const TIER_REQUEST_TELL_RETRY_MS: readonly number[] = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000];
+
 /**
  * Tells the chat whose size request started a change how it ended: the loop
- * this app's main process and ADE Web's tab share, each with its own reach
- * and retry schedule. One telling per key at a time; each try reads the end
+ * this app's main process and ADE Web's tab share, each with its own reach.
+ * One telling per key at a time; each try reads the end
  * again, so a change that runs again is told when it ends; a new end starts
  * its tries over; an end told stops it; and an end that comes while a try
  * waits wakes that wait, so it is told at once. A woken wait clears its timer.
  */
 export function createTierRequestTelling<End extends string = string>(options: {
-  /** The waits between tries; after the last, the end is left untold. */
-  retryMs: readonly number[];
-  /** A try that failed; `final` when no try follows. */
+  /** A try that failed; `final` when no try of that end follows (`TIER_REQUEST_TELL_RETRY_MS` is over). */
   onFailed: (error: unknown, info: { key: string; end: End; attempt: number; final: boolean }) => void;
 }) {
   type Telling = { calls: CloudTierRequestTell<End>; trying: End | null; wake: (() => void) | null };
@@ -323,8 +349,11 @@ export function createTierRequestTelling<End extends string = string>(options: {
           await telling.calls.tell(end);
           if (telling.calls.read() === end) telling.calls.markTold(end);
         } catch (error) {
-          const wait = options.retryMs[attempt];
-          options.onFailed(error, { key, end, attempt, final: wait == null });
+          // The change went on while this try ran: what it says now is told at once, with its own tries.
+          const wentOn = telling.calls.read() !== end;
+          const wait = TIER_REQUEST_TELL_RETRY_MS[attempt];
+          options.onFailed(error, { key, end, attempt, final: !wentOn && wait == null });
+          if (wentOn) continue;
           attempt += 1;
           if (wait == null) return;
           await waitOrWake(telling, wait);
@@ -358,17 +387,35 @@ export function createTierRequestTelling<End extends string = string>(options: {
  * what ADE told the agent of it (so the chat's machine tells it once, from
  * the card itself, however often and from wherever it is reported).
  * `closed` marks one the person never answered (`buildCloudTierRequestClosedCard`).
+ * `keptTarget` marks a move that failed with its old computer gone: the lane
+ * is on the new one, so no client offers a Retry (the phone reads this key too).
  */
-const ANSWER_ROW = { answer: "tier_request_answer", outcome: "tier_request_outcome", told: "tier_request_told", closed: "tier_request_closed" } as const;
+const ANSWER_ROW = {
+  answer: "tier_request_answer",
+  outcome: "tier_request_outcome",
+  told: "tier_request_told",
+  closed: "tier_request_closed",
+  keptTarget: "tier_request_kept_target",
+} as const;
 const ANSWER_ROW_KEYS: ReadonlySet<string> = new Set(Object.values(ANSWER_ROW));
 
-/** What the card says the person answered, and how the change ended; null while it still asks. */
-export function cloudTierRequestAnswerOfCard(card: AdeCardPayload): { answer: CloudTierRequestAnswer; outcome: CloudTierRequestOutcome | null } | null {
+/**
+ * What the card says the person answered, and how the change ended; null while
+ * it still asks. `keptTarget`: the change failed, but the lane is on its new
+ * computer and the old one is gone, so there is nothing to retry.
+ */
+export function cloudTierRequestAnswerOfCard(
+  card: AdeCardPayload,
+): { answer: CloudTierRequestAnswer; outcome: CloudTierRequestOutcome | null; keptTarget: boolean } | null {
   if (card.variant !== CLOUD_TIER_REQUEST_CARD_VARIANT) return null;
   const answer = card.rows?.find((entry) => entry.key === ANSWER_ROW.answer)?.detail;
   if (!isCloudTierRequestAnswer(answer)) return null;
   const outcome = card.rows?.find((entry) => entry.key === ANSWER_ROW.outcome)?.detail;
-  return { answer, outcome: isCloudTierRequestOutcome(outcome) ? outcome : null };
+  return {
+    answer,
+    outcome: isCloudTierRequestOutcome(outcome) ? outcome : null,
+    keptTarget: outcome === "failed" && (card.rows?.some((entry) => entry.key === ANSWER_ROW.keptTarget) ?? false),
+  };
 }
 
 /** Whether another request or answer closed this card, not the person's own answer to it. */
@@ -376,9 +423,19 @@ export function isCloudTierRequestClosed(card: AdeCardPayload): boolean {
   return card.rows?.some((entry) => entry.key === ANSWER_ROW.closed) ?? false;
 }
 
-/** The key of one thing ADE tells the agent: an answer, or an answer and how its change ended. */
-export function cloudTierRequestToldKey(answer: CloudTierRequestAnswer, outcome: CloudTierRequestOutcome | null | undefined): string {
-  return `${answer}:${answer === "dismiss" ? "" : outcome ?? ""}`;
+/**
+ * The key of one thing ADE tells the agent: an answer, or an answer and how its
+ * change ended. A failure that kept the new computer has a key of its own: a
+ * plain "failed" told first (an older client, while the server still undid the
+ * move) must not keep the agent from hearing that the lane moved after all.
+ */
+export function cloudTierRequestToldKey(
+  answer: CloudTierRequestAnswer,
+  outcome: CloudTierRequestOutcome | null | undefined,
+  keptTarget = false,
+): string {
+  const ended = answer === "dismiss" ? "" : outcome ?? "";
+  return `${answer}:${ended}${ended === "failed" && keptTarget ? ":kept" : ""}`;
 }
 
 /** What ADE last told the card's agent (`cloudTierRequestToldKey`), or null. */
@@ -485,10 +542,11 @@ export function buildCloudTierRequestAnsweredCard(
   input: AnswerInput & { told: string | null },
 ): AdeCardPayload {
   const ended = answerInput(input);
-  const { answer, outcome } = ended;
+  const { answer, outcome, keptTarget } = ended;
   const { sentence } = tierRequestWords(request, ended);
   const rows: AdeCardRow[] = [{ key: ANSWER_ROW.answer, icon: "info", text: sentence, detail: answer }];
   if (outcome) rows.push({ key: ANSWER_ROW.outcome, icon: outcome === "online" ? "pass" : outcome === "failed" ? "fail" : "skipped", text: sentence, detail: outcome });
+  if (outcome === "failed" && keptTarget) rows.push({ key: ANSWER_ROW.keptTarget, icon: "info", text: "The lane is on the new computer", detail: "true" });
   if (input.told) rows.push({ key: ANSWER_ROW.told, icon: "info", text: "Told the agent", detail: input.told });
   return endedCard(card, request, sentence, rows);
 }

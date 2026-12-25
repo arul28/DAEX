@@ -29,7 +29,7 @@ daex app-control batch --steps '[{"action":"drag","points":[[120,200],[260,260],
   - `type`: `text` (or `value`, into focused editable field)
   - `press` / `key`: `key` (optional single target)
   - `drag` / `touchPath` / `swipe`: `points` or `path` (2–128 viewport CSS points), `from`/`to`, or `fromX`/`fromY`/`toX`/`toY`
-  - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional `x`/`y`)
+  - `scroll`: `direction` (`up|down|left|right`) + `amount`, or `deltaX`/`deltaY` (optional `x` + `y`, or one target; neither scrolls the middle of the window)
   - `wait`: `ms`/`durationMs` (`0..30000`) or condition (`selector`/`text`/`label`/`testId`/`handle`/`ref`/`url`/`loadState`, `timeoutMs`, `networkIdleMs`)
   - `settle`: event-driven DOM mutation + paint + network idle settle (`quietMs` 16–5000 default 120, `timeoutMs` 50–30000 default 5000, `ignoreNetwork` default `false` → reports `{ settled, reason, elapsedMs, mutationCount, pendingNetworkCount, framesPainted }`)
 - **Result & guards:** returns `{ ok, outcome, completedCount, failedStep, observation }`. Keep lane/session flags outside the array. On URL/document/dialog change mid-batch, DAEX stops safely (`completedCount` = steps already executed, `stoppedAt` = next unsent step, `failedStep.index` = step that triggered the guard — check `completedCount` so you don't repeat a completed step) and returns the diff. Observe before continuing. Never replay a batch after a disconnect; use single steps across expected navigations/dialogs.

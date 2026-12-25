@@ -22,6 +22,7 @@ import {
   type AccountActionPool,
 } from "./accountActionBridge";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 export const ACCOUNT_VAULT_UNAVAILABLE_MESSAGE =
   `${BRAND.NAME}'s background service isn't running on this computer, so account vault items stay on this machine for now.`;
@@ -46,10 +47,6 @@ export type AccountVaultBridgeOptions = {
   machineFallback?: boolean;
   logger?: { debug?(message: string, meta?: Record<string, unknown>): void };
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function toItem(value: unknown): AccountVaultItem | null {
   if (!isRecord(value)) return null;

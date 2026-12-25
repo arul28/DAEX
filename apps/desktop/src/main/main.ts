@@ -485,6 +485,7 @@ import {
 } from "../shared/updateTrack";
 import { normalizeProjectRootPath } from "../../../ade-cli/src/services/projects/projectRoots";
 import {
+  absentAccountUserId,
   ACCOUNT_SESSION_CREDENTIAL_KEY,
   getSignedInAccountAccessToken,
   isTransientAccountTokenError,
@@ -1208,10 +1209,11 @@ function getRendererUrl(): string {
  * that read holds the main process until the person answers. These stores are
  * made before the first window, so a read here kept the window from opening.
  */
-function createDesktopCredentialStore(secretsDir: string): SyncCredentialStore {
-  const legacyStore = new EncryptedFileCredentialStore({ secretsDir });
+/** Pass `projectRoot` for a store in a project's `.ade/secrets`, so that DAEX never makes a missing project folder again. */
+function createDesktopCredentialStore(secretsDir: string, projectRoot: string | null = null): SyncCredentialStore {
+  const legacyStore = new EncryptedFileCredentialStore({ secretsDir, projectRoot });
   let primary: SyncCredentialStore | null = null;
-  const buildPrimary = (): SyncCredentialStore => (primary ??= buildDesktopPrimaryCredentialStore(secretsDir, legacyStore));
+  const buildPrimary = (): SyncCredentialStore => (primary ??= buildDesktopPrimaryCredentialStore(secretsDir, projectRoot, legacyStore));
   // The adoption that repairs file-backed keys an older build left in
   // `credentials.safe.enc` runs while that store is built. A read of a
   // file-backed key goes straight to the shared file and never builds it, so
@@ -1238,6 +1240,7 @@ let keychainPendingReadLogged = false;
 
 function buildDesktopPrimaryCredentialStore(
   secretsDir: string,
+  projectRoot: string | null,
   legacyStore: EncryptedFileCredentialStore,
 ): SyncCredentialStore {
   if (isSecureStorageCheckPending()) {
@@ -1271,6 +1274,7 @@ function buildDesktopPrimaryCredentialStore(
     if (isSecureStorageAvailable(safeStorage)) {
       const primary = new ElectronSafeStorageCredentialStore({
         secretsDir,
+        projectRoot,
         safeStorage,
         legacyStore,
         // A dev build or a custom userData folder has its own safeStorage key,
@@ -7264,13 +7268,14 @@ app.whenReady().then(async () => {
     });
     githubRelaySecretService = automationSecretService;
 
-    const linearCredentialStore = createDesktopCredentialStore(path.join(adePaths.adeDir, "secrets"));
+    const linearCredentialStore = createDesktopCredentialStore(path.join(adePaths.adeDir, "secrets"), projectRoot);
     const linearCredentialService = createLinearCredentialService({
       adeDir: adePaths.adeDir,
       logger,
       credentialStore: linearCredentialStore,
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       getDeviceId: () => {
         try {
           return fs.readFileSync(
@@ -14301,7 +14306,7 @@ app.whenReady().then(async () => {
         try {
           createLinearCredentialService({
             adeDir,
-            credentialStore: createDesktopCredentialStore(path.join(adeDir, "secrets")),
+            credentialStore: createDesktopCredentialStore(path.join(adeDir, "secrets"), normalizedRoot),
           }).purgeAccountCredentials();
         } catch (error) {
           getActiveContext().logger.warn("account.closed_project_linear_purge_failed", {

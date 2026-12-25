@@ -102,7 +102,8 @@ public enum WindowLayerPolicy {
     /// How an on-screen entry above layer 0 is admitted, once its app was
     /// asked through Accessibility.
     public enum PanelAdmission: Equatable, Sendable {
-        /// One of the app's Accessibility windows: a panel, a palette, an alert.
+        /// One of the app's Accessibility windows that is no sheet: a panel, a palette,
+        /// an alert.
         case window
         /// A sheet attached to one of the app's windows ("Replace?" on a Save
         /// panel). It is no Accessibility window of its own, only a child of
@@ -131,8 +132,9 @@ public enum WindowLayerPolicy {
         ownerIsLaneApp: Bool,
         isPanelSized: Bool
     ) -> PanelAdmission {
-        if isAXWindow { return .window }
+        // Some apps list a sheet among their windows too.
         if let sheetParent { return .sheet(parent: sheetParent) }
+        if isAXWindow { return .window }
         if layer == modalPanel, ownerIsLaneApp, !axKnown || isPanelSized { return .window }
         return .none
     }

@@ -6,6 +6,12 @@ import {
   webGeometry,
   dragPath,
   drawPath,
+  finishWheelScroll,
+  scrollEffect,
+  scrollProbeAnswer,
+  scrollProbeSource,
+  type ScrollProbeAnswer,
+  type ScrollProbePhase,
 } from "../builtInBrowser/webInput";
 import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "../builtInBrowser/builtInBrowserSettle";
 import { normalizeDomSettleQuietMs } from "../cua/watch/domSettle";
@@ -43,6 +49,7 @@ import type {
   AppControlTraceArgs,
   AppControlTraceResult,
 } from "../../../shared/types";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../shared/types/appControl";
 import {
   AGENT_DOM_COLLECTOR_FUNCTION,
   AGENT_ELEMENT_MAP_OVERLAY_FUNCTION,
@@ -733,6 +740,54 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     return { x: round(element.center.x), y: round(element.center.y), element };
   };
 
+  /** The view's size in CSS pixels, null when the page does not say. */
+  const viewportSize = async (client: TClient): Promise<{ width: number; height: number } | null> => {
+    const metrics = await client.send<{
+      cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
+    }>("Page.getLayoutMetrics");
+    const width = metrics?.cssVisualViewport?.clientWidth ?? 0;
+    const height = metrics?.cssVisualViewport?.clientHeight ?? 0;
+    return width > 0 && height > 0 ? { width, height } : null;
+  };
+
+  /** Where a scroll turns the wheel: the asked point, the asked element, or the middle of the view. */
+  const resolveScrollPoint = async (
+    client: TClient,
+    session: AppControlSession,
+    input: AppControlAgentScrollArgs,
+    tracker: AgentActionEffectTracker,
+  ): Promise<{ point: { x: number; y: number }; element: AppControlElementSnapshot | null; untargeted: boolean }> => {
+    const x = optionalFiniteNumber(input.x);
+    const y = optionalFiniteNumber(input.y);
+    if ((x == null) !== (y == null)) {
+      throw new Error("App Control scroll requires both x and y when using coordinates.");
+    }
+    if (x != null && hasElementTarget(input)) {
+      throw new Error("App Control scroll takes x and y or an element target, not both.");
+    }
+    if (x != null && y != null) {
+      await captureActionBaseline(client, input, tracker);
+      const point = await deps.normalizeViewportPoint(client, {
+        x,
+        y,
+        scale: input.scale ?? null,
+        coordinateSpace: input.coordinateSpace ?? null,
+      });
+      return { point: { x: point.x, y: point.y }, element: null, untargeted: false };
+    }
+    if (hasElementTarget(input)) {
+      const element = await locateElementTarget(client, session, input, { pointer: true }, tracker);
+      return { point: { x: round(element.center.x), y: round(element.center.y) }, element, untargeted: false };
+    }
+    await captureActionBaseline(client, input, tracker);
+    const size = await viewportSize(client).catch(() => null);
+    return {
+      point: size ? { x: Math.round(size.width / 2), y: Math.round(size.height / 2) } : { x: 480, y: 300 },
+      element: null,
+      untargeted: true,
+    };
+  };
+
   const beginActionTrace = (
     session: AppControlSession,
     action: string,
@@ -825,14 +880,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       target,
       // The screencast shows the visual viewport; element frames and input
       // points are CSS pixels in it.
-      readViewport: async () => {
-        const metrics = await client.send<{
-          cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
-        }>("Page.getLayoutMetrics");
-        const width = metrics?.cssVisualViewport?.clientWidth ?? 0;
-        const height = metrics?.cssVisualViewport?.clientHeight ?? 0;
-        return width > 0 && height > 0 ? { width, height } : null;
-      },
+      readViewport: () => viewportSize(client),
     });
   };
 
@@ -1044,30 +1092,52 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       await client.send("Input.dispatchKeyEvent", events.up);
     }));
 
-  const agentScroll = async (input: AppControlAgentScrollArgs): Promise<AppControlAgentActionResult> =>
-    runAgentAction("scroll", input, async (client, session, tracker) => {
-      const deltaX = finiteNumber(input.deltaX);
-      const deltaY = finiteNumber(input.deltaY);
+  const agentScroll = async (input: AppControlAgentScrollArgs): Promise<AppControlAgentActionResult> => {
+    let scroll: ScrollProbeAnswer | null = null;
+    const result = await runAgentAction("scroll", input, async (client, session, tracker) => {
+      const deltaX = Math.round(finiteNumber(input.deltaX));
+      const deltaY = Math.round(finiteNumber(input.deltaY));
       if (deltaX === 0 && deltaY === 0) throw new Error("App Control scroll requires deltaX or deltaY.");
-      await captureActionBaseline(client, input, tracker);
-      const point = await deps.normalizeViewportPoint(client, {
-        x: finiteNumber(input.x),
-        y: finiteNumber(input.y),
-        scale: input.scale ?? null,
-        coordinateSpace: input.coordinateSpace ?? null,
-      });
-      await noteDemoAction(client, session, "scroll", { point });
+      if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_SCROLL_MAX_PX) {
+        throw new Error(`App Control scroll goes at most ${APP_CONTROL_SCROLL_MAX_PX} px at a time.`);
+      }
+      const { point, element, untargeted } = await resolveScrollPoint(client, session, input, tracker);
+      await noteDemoAction(client, session, "scroll", { point: untargeted ? null : point, element });
       await deps.enablePageDomain(client);
-      await client.send("Input.dispatchMouseEvent", {
-        type: "mouseWheel",
-        x: point.x,
-        y: point.y,
-        deltaX: Math.round(deltaX),
-        deltaY: Math.round(deltaY),
-        button: "none",
-        modifiers: 0,
-      });
+      await checkDispatch(client, input);
+      // The page may be too busy to answer the check. That never fails the scroll.
+      const probeArgs = { id: randomUUID(), ...point, dx: deltaX, dy: deltaY, ...(untargeted ? { untargeted: true } : {}) };
+      const probe = async (phase: ScrollProbePhase) => {
+        try {
+          return scrollProbeAnswer(await evaluatePage(client)(scrollProbeSource(phase, probeArgs)));
+        } catch (error) {
+          deps.logger.debug?.("app_control.scroll_probe_failed", {
+            phase,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        }
+      };
+      try {
+        const container = await probe("begin");
+        await client.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: point.x,
+          y: point.y,
+          deltaX,
+          deltaY,
+          button: "none",
+          modifiers: 0,
+        });
+        // A window that is covered or minimized drops the wheel: nothing moves.
+        const outcome = container?.found ? await finishWheelScroll(probe) : null;
+        if (container) scroll = { ...(outcome ?? container), found: container.found };
+      } finally {
+        await probe("end");
+      }
     });
+    return result.observationError ? result : { ...result, effect: scrollEffect(scroll, result.effect) };
+  };
 
   const agentWaitConditionMatched = async (
     client: TClient,

@@ -57,10 +57,10 @@ struct OlderRowsReveal {
   let firstRowId: String?
   let rowCount: Int
 
-  init(visibleCount: Int, before: WorkTimelinePresentation) {
+  init(visibleCount: Int, renderEntries: [WorkTimelineRenderEntry]) {
     self.visibleCount = visibleCount
-    firstRowId = before.renderEntries.first?.id
-    rowCount = before.renderEntries.count
+    firstRowId = renderEntries.first?.id
+    rowCount = renderEntries.count
   }
 }
 
@@ -92,21 +92,39 @@ extension EnvironmentValues {
   }
 }
 
-struct WorkChatOlderHistoryLoadResult {
+/// Why an older-history host request could not be dispatched even though the
+/// engine still reports `hasOlderHistory == true`.
+enum WorkChatOlderHistoryDeferralReason: Equatable, Sendable {
+  /// Disk-cached reopen still waiting for the first live host snapshot to
+  /// establish the log cursor / protocol version.
+  case awaitingHostSnapshot
+  /// Another older-history or boundary-page load is already in flight.
+  case alreadyLoading
+  /// Host snapshot arrived, but reported neither a sequence nor a byte cursor.
+  case noCursor
+}
+
+enum ChatThreadOlderHostRequestStart: Equatable, Sendable {
+  case request(ChatThreadOlderRequest)
+  case noOlderHistory
+  case deferred(WorkChatOlderHistoryDeferralReason)
+}
+
+struct WorkChatOlderHistoryLoadResult: Equatable {
   let succeeded: Bool
   let hasMoreHistory: Bool
   let addedTimelineEntries: Bool
-  /// True when the engine still reports older history, but no host page could
-  /// be issued yet (for example, a disk-cached reopen waiting for the first
-  /// live host snapshot to establish the log cursor). Backfill pauses until
-  /// the host snapshot lands instead of consuming the empty-page retry cap.
-  let requestDeferred: Bool
+  /// Non-nil when the engine still reports older history, but no host page
+  /// could be issued yet.
+  let deferralReason: WorkChatOlderHistoryDeferralReason?
+
+  var requestDeferred: Bool { deferralReason != nil }
 
   static let failed = WorkChatOlderHistoryLoadResult(
     succeeded: false,
     hasMoreHistory: false,
     addedTimelineEntries: false,
-    requestDeferred: false
+    deferralReason: nil
   )
 
   static func loaded(hasMoreHistory: Bool, addedTimelineEntries: Bool) -> Self {
@@ -114,16 +132,19 @@ struct WorkChatOlderHistoryLoadResult {
       succeeded: true,
       hasMoreHistory: hasMoreHistory,
       addedTimelineEntries: addedTimelineEntries,
-      requestDeferred: false
+      deferralReason: nil
     )
   }
 
-  static func deferred(hasMoreHistory: Bool) -> Self {
+  static func deferred(
+    hasMoreHistory: Bool,
+    reason: WorkChatOlderHistoryDeferralReason = .awaitingHostSnapshot
+  ) -> Self {
     WorkChatOlderHistoryLoadResult(
       succeeded: true,
       hasMoreHistory: hasMoreHistory,
       addedTimelineEntries: false,
-      requestDeferred: true
+      deferralReason: reason
     )
   }
 }
@@ -598,10 +619,12 @@ func workChatEmptyThreadBackfillKey(
   transcriptLoadState: WorkChatTranscriptLoadState,
   canRequestOlderHistory: Bool,
   hasOlderHistoryError: Bool,
+  isLive: Bool = true,
   emptyPageChainLimitReached: Bool = false,
   awaitingHostSnapshot: Bool = false
 ) -> String? {
-  guard timelineCount == 0,
+  guard isLive,
+        timelineCount == 0,
         transcriptLoadState == .idle,
         canRequestOlderHistory,
         !hasOlderHistoryError,
@@ -881,6 +904,10 @@ struct WorkChatTranscriptRowInputs: Equatable {
   var hasUsageLimitResume = false
   /// `WorkChatSessionView.cloudComputerAtRest`, which rests a live CI card.
   var cloudComputerAtRest = false
+  /// Per-turn CTO spawn/chip overlay signatures (empty for non-CTO chats).
+  var ctoTurnOverlaySignatureByTurnId: [String: Int] = [:]
+  /// Signature of inputs drawn by `WorkModelSelectionPendingCard`.
+  var modelPickerCardSignature = 0
 }
 
 /// The optimistic reaction a row draws for its answer, if there is one.
@@ -1017,6 +1044,40 @@ func workChatTranscriptRowRevision(
     // `transcriptInteractionRevision`), not part of this row's revision.
     hasher.combine(inputs.viewportHeightBucket)
     touched = true
+  case .pendingModelSelection:
+    hasher.combine("model-picker-card")
+    hasher.combine(inputs.modelPickerCardSignature)
+    touched = true
+  case .subagent(let row):
+    if let turnId = row.snapshot.turnId, let sig = inputs.ctoTurnOverlaySignatureByTurnId[turnId] {
+      hasher.combine("cto-overlay")
+      hasher.combine(sig)
+      touched = true
+    }
+  case .subagentGrid(let model):
+    if let turnId = model.rows.first?.snapshot.turnId, let sig = inputs.ctoTurnOverlaySignatureByTurnId[turnId] {
+      hasher.combine("cto-overlay")
+      hasher.combine(sig)
+      touched = true
+    }
+  case .subagentStoppedGroup(let model):
+    if let turnId = model.rows.first?.snapshot.turnId, let sig = inputs.ctoTurnOverlaySignatureByTurnId[turnId] {
+      hasher.combine("cto-overlay")
+      hasher.combine(sig)
+      touched = true
+    }
+  case .toolGroup(let group):
+    if let turnId = group.turnId, let sig = inputs.ctoTurnOverlaySignatureByTurnId[turnId] {
+      hasher.combine("cto-overlay")
+      hasher.combine(sig)
+      touched = true
+    }
+  case .turnEndMarker(let marker):
+    if let sig = inputs.ctoTurnOverlaySignatureByTurnId[marker.turnId] {
+      hasher.combine("cto-overlay")
+      hasher.combine(sig)
+      touched = true
+    }
   case .adeCard(let card):
     if card.variant == "claude_session_quota", inputs.hasUsageLimitResume {
       hasher.combine("usage-limit-resume")
@@ -1116,6 +1177,7 @@ final class WorkChatSessionActions {
   var onOpenSideChat: (() -> Void)?
   var onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)?
   var onWakeCloudComputer: (() -> Void)?
+  var onMakeLead: (@MainActor () async -> Void)?
 
   init(
     onOpenLane: (() -> Void)? = nil,
@@ -1187,7 +1249,8 @@ final class WorkChatSessionActions {
     onAttachGitHubIssue: (() -> Void)? = nil,
     onOpenSideChat: (() -> Void)? = nil,
     onReactToAssistantMessage: (@MainActor (_ targetKey: String, _ emoji: String?, _ part: WorkChatReactionPart?) async throws -> Void)? = nil,
-    onWakeCloudComputer: (() -> Void)? = nil
+    onWakeCloudComputer: (() -> Void)? = nil,
+    onMakeLead: (@MainActor () async -> Void)? = nil
   ) {
     self.onOpenLane = onOpenLane
     self.onSend = onSend
@@ -1259,9 +1322,10 @@ final class WorkChatSessionActions {
     self.onOpenSideChat = onOpenSideChat
     self.onReactToAssistantMessage = onReactToAssistantMessage
     self.onWakeCloudComputer = onWakeCloudComputer
+    self.onMakeLead = onMakeLead
   }
 
-  /// Bitmask of all 51 optional action closures so `WorkChatSessionView: Equatable`
+  /// Bitmask of all 52 optional action closures so `WorkChatSessionView: Equatable`
   /// catches every nil <-> non-nil capability transition without comparing closures.
   var availabilityMask: UInt64 {
     var mask: UInt64 = 0
@@ -1316,6 +1380,7 @@ final class WorkChatSessionActions {
     if onOpenSideChat != nil { mask |= 1 << 48 }
     if onReactToAssistantMessage != nil { mask |= 1 << 49 }
     if onWakeCloudComputer != nil { mask |= 1 << 50 }
+    if onMakeLead != nil { mask |= 1 << 51 }
     return mask
   }
 }
@@ -1557,9 +1622,15 @@ struct WorkChatSessionView: View, Equatable {
   /// Set on a Lead's chat only. Its live status sits above the composer
   /// (`leadWorkingFooter`) instead of in the thread.
   var leadConfig: SessionLeadConfig? = nil
+  /// The Lead's own status line, for its footer.
+  var leadStatusNote: String? = nil
+  /// Opens a Lead's child chat, or Chat Info on it when the phone can't route to it.
+  var onOpenLeadThread: ((WorkSubagentSnapshot) -> Void)? = nil
   /// Set when this chat runs enough threads to be offered to become a Lead.
   var leadPromotion: WorkLeadPromotionOffer? = nil
-  var onMakeLead: (@MainActor () async -> Void)? = nil
+  /// True when older transcript history can be paged from the account server
+  /// while the chat's computer is asleep (`chatSendsThroughCloudAccount`).
+  var canPageOlderHistoryWhileOffline: Bool = false
   /// The person's reactions shown before their machine's event arrives, by
   /// reaction key. Pruned once the transcript shows the same state.
   @State var assistantReactionOverrides: [String: WorkAssistantReactionOverride] = [:]
@@ -1571,6 +1642,7 @@ struct WorkChatSessionView: View, Equatable {
   @State var pendingReplyJumpPagesLoaded = 0
   /// Guards against overlapping older-page loads during a reply-to jump.
   @State var pendingReplyJumpLoading = false
+  @State var pendingReplyJumpAwaitingHostSnapshot = false
   /// A refused reaction says why here.
   @State var reactionToast: ADEToastMessage?
   /// The CTO thread's "Waiting on you" card shows (it stands above the pill
@@ -1975,6 +2047,10 @@ struct WorkChatSessionView: View, Equatable {
     get { actions.onWakeCloudComputer }
     set { actions.onWakeCloudComputer = newValue; actionsAvailabilityMask = actions.availabilityMask }
   }
+  var onMakeLead: (@MainActor () async -> Void)? {
+    get { actions.onMakeLead }
+    set { actions.onMakeLead = newValue; actionsAvailabilityMask = actions.availabilityMask }
+  }
 
   static func == (lhs: WorkChatSessionView, rhs: WorkChatSessionView) -> Bool {
     guard lhs.session == rhs.session,
@@ -2039,7 +2115,9 @@ struct WorkChatSessionView: View, Equatable {
           lhs.workToolsEnabled == rhs.workToolsEnabled,
           lhs.ctoLive === rhs.ctoLive,
           lhs.leadConfig == rhs.leadConfig,
+          lhs.leadStatusNote == rhs.leadStatusNote,
           lhs.leadPromotion == rhs.leadPromotion,
+          lhs.canPageOlderHistoryWhileOffline == rhs.canPageOlderHistoryWhileOffline,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
           lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
@@ -2665,14 +2743,33 @@ struct WorkChatSessionView: View, Equatable {
     timelinePresentation.hiddenCount
   }
 
+  /// Number of transcript rows actually drawn in the list: `visibleTimelineRenderEntries.count`
+  /// for CTO chats (which filter out internal tool/bookkeeping rows) and
+  /// `timelinePresentation.timelineCount` for ordinary Work chats.
+  var visibleTranscriptRowCount: Int {
+    ctoLive != nil ? visibleTimelineRenderEntries.count : timelinePresentation.timelineCount
+  }
+
   /// Set once per chat while its first page came reduced on a weak link and
   /// older history waits on the host; drives the background prefetch.
   var weakLinkPrefetchKey: String? {
     guard syncServiceReference.service?.chatFirstPageIsReducedForWeakLink == true,
           frame?.hasOlderHistory == true,
-          (frame?.presentation.timelineCount ?? 0) > 0
+          visibleTranscriptRowCount > 0
     else { return nil }
     return session.id
+  }
+
+  /// Whether this chat can currently page older history: live machine link,
+  /// resting cloud chat (whose older pages come from the account server),
+  /// buffered entries already in memory above the paging window, or older
+  /// rows still on local disk.
+  var canPageOlderHistoryNow: Bool {
+    isLive || canPageOlderHistoryWhileOffline || frame?.diskHoldsOlderRows == true || hiddenTimelineCount > 0
+  }
+
+  var canRevealOrRequestOlderHistory: Bool {
+    hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory
   }
 
   /// Set while the loaded tail has zero visible timeline rows even though
@@ -2681,10 +2778,11 @@ struct WorkChatSessionView: View, Equatable {
   var emptyThreadBackfillKey: String? {
     workChatEmptyThreadBackfillKey(
       sessionId: session.id,
-      timelineCount: timelinePresentation.timelineCount,
+      timelineCount: visibleTranscriptRowCount,
       transcriptLoadState: transcriptLoadState,
-      canRequestOlderHistory: canRequestOlderTranscriptHistory,
+      canRequestOlderHistory: canRevealOrRequestOlderHistory,
       hasOlderHistoryError: olderHistoryLoadError != nil,
+      isLive: canPageOlderHistoryNow,
       emptyPageChainLimitReached: olderHistoryEmptyPageChainLimitReached,
       awaitingHostSnapshot: olderHistoryAwaitingHostSnapshot
     )
@@ -2700,11 +2798,11 @@ struct WorkChatSessionView: View, Equatable {
   private var showsEmptyThreadBackfillSkeleton: Bool {
     guard transcriptLoadState == .idle else { return false }
     if olderHistoryLoadInFlight { return true }
-    guard canRequestOlderTranscriptHistory,
+    guard canPageOlderHistoryNow,
+          canRevealOrRequestOlderHistory,
           olderHistoryLoadError == nil,
           !olderHistoryEmptyPageChainLimitReached
     else { return false }
-    if olderHistoryAwaitingHostSnapshot { return isLive }
     return true
   }
 
@@ -3004,7 +3102,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var olderHistoryHeaderRowVisible: Bool {
-    timelinePresentation.timelineCount > 0 && (hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory)
+    visibleTranscriptRowCount > 0 && (hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory)
   }
 
   /// The earlier-messages affordance that leads the transcript: a spinner
@@ -3035,7 +3133,7 @@ struct WorkChatSessionView: View, Equatable {
         .buttonStyle(.plain)
         .foregroundStyle(ADEColor.accent)
         .accessibilityHint(olderHistoryLoadError)
-      } else if olderHistoryEmptyPageChainLimitReached, canRequestOlderTranscriptHistory {
+      } else if olderHistoryEmptyPageChainLimitReached, canRevealOrRequestOlderHistory {
         Button {
           olderHistoryEmptyPageChain = 0
           requestEarlierTimelineEntries(automatically: true)
@@ -3103,6 +3201,9 @@ struct WorkChatSessionView: View, Equatable {
       hasher.combine(errorMessageSnapshot)
       hasher.combine(errorNoticeTitle)
       hasher.combine(chatSummaryContext.parentTitle)
+      hasher.combine(chatSummaryContext.orchestrationParentSessionId)
+      hasher.combine(chatSummaryContext.spawnKind)
+      hasher.combine(onOpenParentSession != nil)
       hasher.combine(hostUnreachable)
       hasher.combine(suppressDomainHydrationNotices)
       rows.append(
@@ -3114,18 +3215,18 @@ struct WorkChatSessionView: View, Equatable {
       hasher.combine(olderHistoryLoadInFlight)
       hasher.combine(olderHistoryLoadError)
       hasher.combine(olderHistoryEmptyPageChainLimitReached)
-      hasher.combine(canRequestOlderTranscriptHistory)
+      hasher.combine(canRevealOrRequestOlderHistory)
       rows.append(
         WorkChatTranscriptRow(id: "chat-older-history", kind: .olderHistory, revision: hasher.finalize())
       )
     }
-    if timelinePresentation.timelineCount == 0 {
+    if visibleTranscriptRowCount == 0 {
       // A held message drawn below is the chat's first message: no
       // "No chat messages yet" above it (loading, older-history backfill, and
       // a failed load still show).
       let heldIsTheFirstMessage: Bool = {
         guard case .idle = transcriptLoadState else { return false }
-        guard !canRequestOlderTranscriptHistory, !olderHistoryLoadInFlight else { return false }
+        guard !(canPageOlderHistoryNow && canRevealOrRequestOlderHistory), !olderHistoryLoadInFlight else { return false }
         return !(cloudHeld?.messages.isEmpty ?? true)
       }()
       if !heldIsTheFirstMessage {
@@ -3133,16 +3234,20 @@ struct WorkChatSessionView: View, Equatable {
         hasher.combine(transcriptLoadState)
         hasher.combine(emptyTranscriptMinHeight)
         hasher.combine(isLive)
+        hasher.combine(canPageOlderHistoryNow)
+        hasher.combine(canRevealOrRequestOlderHistory)
         hasher.combine(cloudLaneState)
         hasher.combine(cloudComputerWords)
         hasher.combine(isStartingReplacementCloudComputer)
         hasher.combine(cloudServerOffline)
-        hasher.combine(ctoLive != nil && ctoStartersEnabled)
-        hasher.combine(canRequestOlderTranscriptHistory)
+        hasher.combine(sendBlockedReason)
+        hasher.combine(ctoLive.map(ObjectIdentifier.init))
+        hasher.combine(ctoStartersEnabled)
         hasher.combine(olderHistoryLoadInFlight)
         hasher.combine(olderHistoryLoadError)
         hasher.combine(olderHistoryEmptyPageChainLimitReached)
-        hasher.combine(olderHistoryAwaitingHostSnapshot)
+        hasher.combine(onRetryTranscript != nil)
+        hasher.combine(onWakeCloudComputer != nil)
         rows.append(
           WorkChatTranscriptRow(id: "chat-empty-state", kind: .emptyState, revision: hasher.finalize())
         )
@@ -3156,13 +3261,6 @@ struct WorkChatSessionView: View, Equatable {
         let entry = entries[index]
         let base = rowRevisions[entry.id] ?? workChatTranscriptRowRevision(entry)
         var revision = workChatTranscriptRowRevision(entry, base: base, inputs: inputs)
-        if let highlighted = highlightedReplyEntryId,
-           entry.id == highlighted || entry.sourceEntryId == highlighted {
-          var hasher = Hasher()
-          hasher.combine(revision)
-          hasher.combine("reply-highlight")
-          revision = hasher.finalize()
-        }
         let carriesInlineAd = entry.id == sponsoredInlineHost?.rowId
         if carriesInlineAd {
           // The reply that ends the finished turn carries the inline sponsored line's place.
@@ -3306,6 +3404,7 @@ struct WorkChatSessionView: View, Equatable {
   var transcriptInteractionRevision: Int {
     var hasher = Hasher()
     hasher.combine(isLive)
+    hasher.combine(answersWakeCloudComputer)
     hasher.combine(hostUnreachable)
     hasher.combine(actionInFlight)
     hasher.combine(sendingSnapshot)
@@ -3314,6 +3413,56 @@ struct WorkChatSessionView: View, Equatable {
     hasher.combine(isAccountSignedIn)
     // Whether an answer's long press and pill can react.
     hasher.combine(onReactToAssistantMessage != nil)
+    hasher.combine(onRetryTranscript != nil)
+    hasher.combine(onWakeCloudComputer != nil)
+    return hasher.finalize()
+  }
+
+  private var ctoTurnOverlaySignatureByTurnId: [String: Int] {
+    guard let ctoLive else { return [:] }
+    let spawns = ctoTurnTrackedSpawns
+    let turnIds = Set(spawns.trackedByTurnAndSession.keys)
+      .union(spawns.suppressedSessionIdsByTurn.keys)
+      .union(turnToolActivity.completedByTurnId.keys)
+    guard !turnIds.isEmpty else { return [:] }
+    let accent = ctoLive.look.ctoAccent
+    var result: [String: Int] = [:]
+    result.reserveCapacity(turnIds.count)
+    for turnId in turnIds {
+      var hasher = Hasher()
+      hasher.combine(accent)
+      if let tracked = spawns.trackedByTurnAndSession[turnId] {
+        for sessionId in tracked.keys.sorted() {
+          hasher.combine(sessionId)
+          hasher.combine(tracked[sessionId])
+        }
+      }
+      if let suppressed = spawns.suppressedSessionIdsByTurn[turnId] {
+        for sessionId in suppressed.sorted() {
+          hasher.combine(sessionId)
+        }
+      }
+      if let completed = turnToolActivity.completedByTurnId[turnId] {
+        hasher.combine(completed.id)
+        hasher.combine(completed.count)
+      }
+      result[turnId] = hasher.finalize()
+    }
+    return result
+  }
+
+  private var modelPickerCardSignature: Int {
+    var hasher = Hasher()
+    hasher.combine(chatSummaryContext.fastModeAllowed)
+    hasher.combine(isPersonalChat)
+    hasher.combine(personalMachineKey)
+    hasher.combine(modelPickerCatalogProject?.id)
+    hasher.combine(modelPickerCatalogProject?.rootPath)
+    hasher.combine(modelPickerCloudCatalog != nil)
+    hasher.combine(modelPickerCloudCatalog?.version)
+    hasher.combine(modelPickerCloudCatalog?.providers.count)
+    hasher.combine(providerSignInHost.map(ObjectIdentifier.init))
+    hasher.combine(session.id)
     return hasher.finalize()
   }
 
@@ -3333,7 +3482,9 @@ struct WorkChatSessionView: View, Equatable {
       proofRevisions: citedProofRevisions,
       allProofRevision: allProofRevision,
       hasUsageLimitResume: chatSummaryContext.usageLimitResume != nil,
-      cloudComputerAtRest: cloudComputerAtRest
+      cloudComputerAtRest: cloudComputerAtRest,
+      ctoTurnOverlaySignatureByTurnId: ctoTurnOverlaySignatureByTurnId,
+      modelPickerCardSignature: modelPickerCardSignature
     )
   }
 
@@ -3544,7 +3695,7 @@ struct WorkChatSessionView: View, Equatable {
         WorkChatTranscriptSkeleton()
           .frame(maxWidth: .infinity)
           .adeInspectable("Work.Chat.Transcript.Loading")
-      } else if let olderHistoryLoadError, canRequestOlderTranscriptHistory {
+      } else if canPageOlderHistoryNow, let olderHistoryLoadError, canRevealOrRequestOlderHistory {
         ADEEmptyStateView(
           symbol: "exclamationmark.triangle",
           title: "Couldn’t load earlier messages",
@@ -3565,7 +3716,7 @@ struct WorkChatSessionView: View, Equatable {
         .frame(maxWidth: workChatBodyWidth)
         .frame(maxWidth: .infinity)
         .adeInspectable("Work.Chat.Transcript.OlderHistoryFailed")
-      } else if canRequestOlderTranscriptHistory, olderHistoryEmptyPageChainLimitReached {
+      } else if canPageOlderHistoryNow, canRevealOrRequestOlderHistory, olderHistoryEmptyPageChainLimitReached {
         ADEEmptyStateView(
           symbol: "clock.arrow.circlepath",
           title: "Earlier messages are on the machine",
@@ -3646,27 +3797,39 @@ struct WorkChatSessionView: View, Equatable {
     return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput }
   }
 
-  /// One quiet line above the composer while the Lead or its crew works.
+  /// A child chat of the Lead that waits for the person.
+  private var leadWaitingThread: WorkSubagentSnapshot? {
+    subagentSnapshots.first { $0.needsInput && workChatInfoChildSessionId($0) != nil }
+  }
+
+  /// One quiet line above the composer while the Lead or its crew works. Not
+  /// over an open card: that already says what is needed.
   @ViewBuilder
   private var leadWorkingFooter: some View {
-    if let leadConfig {
-      let crew = leadActiveCrew
-      if let status = workLeadStatusLine(
+    if let leadConfig, !pendingInputs.contains(where: \.blocksComposer) {
+      let waiting = leadWaitingThread
+      if let status = waiting.map({ ctoClipWords(workSubagentMeaningfulName($0), max: 42) }) ?? workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
-        activity: frame?.activityPresentation?.label,
-        crewNames: crew.map(workSubagentMeaningfulName)
+        step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
+        statusNote: leadStatusNote,
+        crew: leadActiveCrew
       ) {
         WorkLeadWorkingFooter(
           lead: leadConfig,
           seed: session.id,
           status: status,
-          onOpen: isStreamingTurn && turnToolActivity.active != nil
-            ? { toolActivitySheet = .active }
-            : onOpenChatInfo
+          needsYou: waiting != nil,
+          onOpen: leadFooterAction(waiting: waiting)
         )
         .transition(.opacity)
       }
     }
+  }
+
+  private func leadFooterAction(waiting: WorkSubagentSnapshot?) -> (() -> Void)? {
+    if let waiting { return { onOpenLeadThread?(waiting) } }
+    if isStreamingTurn, turnToolActivity.active != nil { return { toolActivitySheet = .active } }
+    return onOpenChatInfo
   }
 
   /// No turn runs yet, but a message DAEX Cloud holds is on its way (the
@@ -4414,7 +4577,7 @@ struct WorkChatSessionView: View, Equatable {
       onRowsApplied: { _ in
         ChatThreadSignposts.noteRowsOnScreen(
           sessionId: session.id,
-          hasTimelineRows: timelinePresentation.timelineCount > 0
+          hasTimelineRows: visibleTranscriptRowCount > 0
         )
       },
       onMissedRowsBelow: { unreadBelowCount = max(unreadBelowCount, $0) }
@@ -4601,7 +4764,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var jumpToLatestVisible: Bool {
-    guard timelinePresentation.timelineCount > 0 else { return false }
+    guard visibleTranscriptRowCount > 0 else { return false }
     // Before this view took over the chat's scroll state, the chat knows.
     let isAboveTail = scrollStateSessionId == session.id ? !isNearBottom : thread.readerPlace != nil
     return unreadBelowCount > 0 || isAboveTail
@@ -4799,8 +4962,8 @@ struct WorkChatSessionView: View, Equatable {
         }
         .onChange(of: isLive) { wasLive, nowLive in
           guard !wasLive, nowLive,
-                timelinePresentation.timelineCount == 0,
-                canRequestOlderTranscriptHistory
+                visibleTranscriptRowCount == 0,
+                canRevealOrRequestOlderHistory
           else { return }
           if olderHistoryLoadError != nil || olderHistoryEmptyPageChainLimitReached {
             olderHistoryLoadError = nil
@@ -4808,7 +4971,7 @@ struct WorkChatSessionView: View, Equatable {
             olderHistoryEmptyPageChainLimitReached = false
           }
           if olderHistoryAwaitingHostSnapshot,
-             frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+             frame?.hostSnapshotReceived == true {
             olderHistoryAwaitingHostSnapshot = false
           }
         }
@@ -4975,9 +5138,12 @@ struct WorkChatSessionView: View, Equatable {
   @MainActor
   private func handleFrameApplied() {
     guard let frame else { return }
-    if olderHistoryAwaitingHostSnapshot,
-       frame.cacheOrigin == .host || frame.cacheOrigin == .mixed {
+    if olderHistoryAwaitingHostSnapshot, frame.hostSnapshotReceived {
       olderHistoryAwaitingHostSnapshot = false
+    }
+    if pendingReplyJumpAwaitingHostSnapshot, frame.hostSnapshotReceived {
+      pendingReplyJumpAwaitingHostSnapshot = false
+      continuePendingReplyJump()
     }
     // A reveal of buffered (already loaded) history is on screen: arm the
     // trigger again, the way a finished host page does. Without this a long
@@ -4986,8 +5152,10 @@ struct WorkChatSessionView: View, Equatable {
     if let requested = olderRevealRequested, frame.visibleTimelineCount >= requested.visibleCount {
       olderRevealRequested = nil
       olderHistoryTriggerArmed = true
-      let entries = frame.presentation.renderEntries
-      let rowsAdded = entries.firstIndex { $0.id == requested.firstRowId } ?? (entries.count - requested.rowCount)
+      let entries = ctoLive != nil ? visibleTimelineRenderEntries : frame.presentation.renderEntries
+      let rowsAdded = requested.firstRowId.flatMap { firstId in
+        entries.firstIndex { $0.id == firstId }
+      } ?? (entries.count - requested.rowCount)
       ScrollDiagnostics.shared.event("thread.olderReveal", [
         "visible": frame.visibleTimelineCount,
         "rowsAdded": rowsAdded,
@@ -4997,11 +5165,16 @@ struct WorkChatSessionView: View, Equatable {
       // Revealed rows that added nothing above (they joined a folded turn)
       // leave the reader parked at the top: continue, capped.
       if rowsAdded <= 0,
-         hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory,
-         olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
-        olderHistoryEmptyPageChain += 1
-        olderHistoryTriggerArmed = false
-        requestEarlierTimelineEntries(automatically: true)
+         hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory {
+        if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
+          olderHistoryEmptyPageChain += 1
+          olderHistoryTriggerArmed = false
+          requestEarlierTimelineEntries(automatically: true)
+        } else {
+          olderHistoryTriggerArmed = false
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = true
+        }
       } else {
         olderHistoryEmptyPageChain = 0
       }
@@ -5041,6 +5214,7 @@ struct WorkChatSessionView: View, Equatable {
           pendingReplyJumpTargetKey = nil
           pendingReplyJumpPagesLoaded = 0
           pendingReplyJumpLoading = false
+          pendingReplyJumpAwaitingHostSnapshot = false
         }
         .onAppear { bindSkillInstructions() }
         .onChange(of: session.id) { _, _ in bindSkillInstructions() }
@@ -5363,6 +5537,7 @@ func workSubagentSnapshotsRenderSignature(_ snapshots: [WorkSubagentSnapshot]) -
     hasher.combine(snapshot.resultLanded)
     hasher.combine(snapshot.lastActivity)
     hasher.combine(snapshot.needsInput)
+    hasher.combine(snapshot.childStatusNote)
   }
   return hasher.finalize()
 }

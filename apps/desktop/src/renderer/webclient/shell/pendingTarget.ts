@@ -1,5 +1,12 @@
 import type { DeeplinkTarget } from "../../../shared/deeplinks";
-import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
+import {
+  isUpstreamRoute,
+  UPSTREAM_ADD_ROUTE,
+  UPSTREAM_ROUTE,
+  UPSTREAM_TASKS_ROUTE,
+  upstreamChatOfRoute,
+  upstreamIssueOfRoute,
+} from "../../../shared/upstreamRoutes";
 import { createLinkStash } from "./linkStash";
 
 // The link a visitor arrived with, held across sign-in and the welcome page.
@@ -60,16 +67,66 @@ const stash = createLinkStash<DeeplinkTarget>({
     : null),
 });
 
-/** A page of DAEX Upstream has no deeplink target: its address is the link. */
-const upstreamPage = createLinkStash<string>({
+/**
+ * The shape of a Settings tab id and of a card's anchor (`settingsManifest.ts`,
+ * too large for the signed-out page): short lowercase words, each with at most
+ * one digit at its end (`add-mcp-context7`). A key or a token does not fit.
+ */
+const SETTINGS_SLUG = /^[a-z]{1,20}\d?(?:-[a-z]{1,20}\d?)*$/;
+const SETTINGS_SLUG_MAX = 48;
+
+function settingsSlug(value: string | null): string | null {
+  return value && value.length <= SETTINGS_SLUG_MAX && SETTINGS_SLUG.test(value) ? value : null;
+}
+
+/**
+ * The page of the app `address` names, when it is one that needs no project
+ * and has no deeplink target: Upstream, Settings, the Scouts list or Activity.
+ * Null for any other address.
+ *
+ * Only known routes pass, with the Settings tab and card as the one query and
+ * hash value. So the answer is always a path of this app, and an OAuth code, a
+ * token or an invite in the address does not reach storage.
+ */
+export function pendingPageOf(address: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(address, "https://web-shell.invalid");
+  } catch {
+    return null;
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (isUpstreamRoute(pathname)) {
+    const known = pathname === UPSTREAM_TASKS_ROUTE || pathname === UPSTREAM_ADD_ROUTE
+      || upstreamIssueOfRoute(pathname) || upstreamChatOfRoute(pathname);
+    return known ? pathname : UPSTREAM_ROUTE;
+  }
+  switch (pathname) {
+    case "/settings": {
+      const tab = settingsSlug(url.searchParams.get("tab"));
+      const anchor = settingsSlug(url.hash.slice(1));
+      return `/settings${tab ? `?tab=${tab}` : ""}${anchor ? `#${anchor}` : ""}`;
+    }
+    case "/bots":
+      return "/bots";
+    case "/activity":
+    case "/attention":
+      return "/activity";
+    default:
+      return null;
+  }
+}
+
+const pendingPage = createLinkStash<string>({
+  // The first name of the key: a page saved just before a deploy still opens.
   key: "ade-web:pending-upstream-page",
   ttlMs: PENDING_TARGET_TTL_MS,
-  parse: (value) => (typeof value === "string" && isUpstreamRoute(value) ? value : null),
+  parse: (value) => (typeof value === "string" ? pendingPageOf(value) : null),
 });
 
-/** Keeps this link and forgets the one before it, an Upstream page too. */
+/** Keeps this link and forgets the one before it, a page too. */
 export function stashPendingTarget(target: DeeplinkTarget | null, nowMs = Date.now()): void {
-  upstreamPage.remove();
+  pendingPage.remove();
   try {
     // Links stashed before the move to localStorage must not resurface later.
     sessionStorage.removeItem(PENDING_TARGET_KEY);
@@ -89,11 +146,13 @@ export function pendingTargetSavedAtMs(): number | null {
   return stash.savedAtMs();
 }
 
-export function stashPendingUpstreamPage(path: string): void {
+/** Keeps the page a signed-out visitor asked for, and forgets the link before it. */
+export function stashPendingPage(address: string, nowMs = Date.now()): void {
   stashPendingTarget(null);
-  upstreamPage.write(path);
+  const page = pendingPageOf(address);
+  if (page) pendingPage.write(page, nowMs);
 }
 
-export function readPendingUpstreamPage(): string | null {
-  return upstreamPage.read();
+export function readPendingPage(nowMs = Date.now()): string | null {
+  return pendingPage.read(nowMs);
 }

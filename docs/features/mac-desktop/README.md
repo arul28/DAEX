@@ -51,7 +51,7 @@ Native helper: `apps/desktop/native/ADEDesktopDriver/` (SwiftPM). Below, `Core/`
 | `.../macDesktop/macDesktopActionDomain.ts` | The `mac_desktop` action domain and platform gate. |
 | `apps/desktop/src/main/services/native/nativeHelperPaths.ts` | `resolveMacDesktopDriverBinary` (`ADE_MAC_DESKTOP_DRIVER_PATH` override, executables only). |
 | `apps/ade-cli/src/cliMacDesktop.ts`, `cliMacDesktopFormat.ts` | `daex screen` / `daex mac-desktop` plans and text output. |
-| `apps/desktop/src/renderer/components/chat/ChatMacDesktopPanel.tsx`, `useMacDesktopPanelController.ts`, `MacDesktopPaneView.tsx`, `MacDesktopFullscreenView.tsx`, `MacDesktopStatusStrip.tsx`, `MacDesktopPermissionCard.tsx`, `MacDesktopStateCard.tsx`, `ScreenTakeOver.tsx`, `ScreenStopQuestion.tsx`, `macDesktopStopCopy.ts`, `useMacDesktopSurfaceInput.ts`, `macDesktopStatusStore.ts` | The pane. |
+| `apps/desktop/src/renderer/components/chat/ChatMacDesktopPanel.tsx`, `useMacDesktopPanelController.ts`, `MacDesktopPaneView.tsx`, `MacDesktopFullscreenView.tsx`, `MacDesktopStatusStrip.tsx` (draws `PaneStatusStrip.tsx`, shared with App Control), `MacDesktopPermissionCard.tsx`, `MacDesktopStateCard.tsx`, `ScreenTakeOver.tsx`, `ScreenStopQuestion.tsx`, `macDesktopStopCopy.ts`, `useMacDesktopSurfaceInput.ts`, `macDesktopStatusStore.ts` | The pane. |
 | `.../chat/useMacDesktopLiveView.ts`, `macDesktopLiveViewLease.ts`, `apps/desktop/src/renderer/components/device/h264FrameGate.ts` | Live view, the ref-counted one-decoder-per-lane lease, the keyframe gate. |
 | `apps/desktop/src/renderer/components/work/MacDesktopMiniPlayer.tsx`, `shared/FloatingPlayer.tsx`, `shared/RecordingReceipt.tsx` | Floating player and the shell and receipts it shares with Apple. |
 | `apps/ios/ADE/Views/Work/MacDesktop*.swift` | Phone card, live mount, viewer, stream math. |
@@ -504,8 +504,10 @@ The picture, a 40 px strip (state dot plus icon controls: Record, Save
 screenshot, Present, Take over / Return to agent, Full screen) and an **Apps**
 section listing parked windows with Release and an inline Add app picker. No lane
 name, status sentence or the word "lease" in the pane. One status strip
-(`MacDesktopStatusStrip.tsx`) shows the most pressing problem (capture failure,
-refused input, missing grant, "Video stopped." with Reconnect). Recording shows a
+(`MacDesktopStatusStrip.tsx`) shows the most pressing problem (not answering,
+status, take-over or capture failure); a refused input draws the same strip over
+the picture. A missing grant is `MacDesktopPermissionCard.tsx`, and "Video
+stopped" with Reconnect is a card on the picture. Recording shows a
 pill and then a "Saved to proof" receipt (`shared/RecordingReceipt.tsx`).
 
 On a running DAEX Cloud Mac (the chat's pin names a lane computer with `os:

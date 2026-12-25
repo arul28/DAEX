@@ -102,7 +102,8 @@ import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost
 import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
+import { isAdeCloudMac } from "./cloudComputerRules";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE_STEPS } from "../../../../../account-directory/src/cloud/contract";
@@ -216,15 +217,16 @@ export type CloudChatApprovals = {
   /**
    * A note the chat's agent reads once ahead of its next turn, with no turn
    * of its own (the restart-note channel). Plain text: the chat service adds
-   * the "ADE note:" prefix. Unset where the chat service can't.
+   * the "ADE note:" prefix. Fails when the chat didn't take it. Unset where
+   * the chat service can't.
    */
-  noteForNextTurn?: (chatSessionId: string, note: string) => void;
+  noteForNextTurn?: (chatSessionId: string, note: string) => Promise<void>;
   /**
-   * True when the chat already has an active/accepted turn or received a non-host
-   * user message after the size-request card / host restart (anchored strictly on
-   * host-local transcript state, immune to desktop/cloud clock skew).
+   * For a size change of the computer this chat runs on: true when that
+   * computer restarted since `askedAt` and the person wrote in the chat after
+   * it (by this computer's own clock and transcript).
    */
-  chatResumedSince?: (chatSessionId: string, requestId: string, askedAt: string | null) => Promise<boolean>;
+  chatResumedSince?: (chatSessionId: string, askedAt: string | null) => Promise<boolean>;
 };
 
 export type CloudAgentActionDeps = {
@@ -931,7 +933,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // The command's own answer may never reach the agent (its turn was the
         // one stopped), so its next turn starts with it too.
         try {
-          approvals.noteForNextTurn?.(chatSessionId, closed);
+          await approvals.noteForNextTurn?.(chatSessionId, closed);
         } catch (noteError) {
           logger.warn?.("cloud.approval_closed_note_failed", { error: getErrorMessage(noteError) });
         }
@@ -1224,6 +1226,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async resize(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
+      const refusal = cloudResizeRefusal(box);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
       const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
       const shape = cloudShapeFor(target);
       if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");
@@ -1325,12 +1329,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // Already approved when it started.
         if (!replaces) return (await host.start(startArgs)).status;
       }
-      // A retry is checked as the launch it starts again: its saved size and
-      // kind, its saved first message. Its failed computer is deleted before
+      // A retry is checked as the launch it starts again: the size first asked
+      // for (the server moves it up again only with the credits for it), its
+      // saved kind and first message. Its failed computer is deleted before
       // the replacement is made, so the server checks the disk after that;
       // the hours are checked here.
       const saved = replaces ? existing!.launch : null;
-      let startSize = (saved ? cloudSizeOfFields(saved.cloud) : null) ?? size;
+      let startSize = (saved ? cloudSizeOfFields(saved.cloud?.askedSize ?? saved.cloud) : null) ?? size;
       const startChoice = saved ? saved.cloud?.sizeChoice ?? "picked" : launch.cloud!.sizeChoice!;
       const startsLaneOnly = saved ? saved.kind === "lane" : laneOnly;
       // A retry starts again as what it was: a Mac stays a Mac.
@@ -1573,6 +1578,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const machine = text(args, "machine") ?? self;
       if (!self) throw new AdeExpectedError(`Clear caches runs only on a ${BRAND.CLOUD_NAME} computer. Open it from the lane's row in Settings › ${BRAND.CLOUD_NAME}.`, "user");
       if (machine !== self) throw new Error("That request reached another computer. Nothing was cleared.");
+      if (isAdeCloudMac()) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} clears its own caches when its drive runs low. Nothing was cleared.`, "user");
       try {
         await approve(readApproval(args), {
           action: "person_only",
@@ -1773,7 +1779,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
         body: async () => withBorrowedLead(
-          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer({ instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
           `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
         ),
         confirm: "Delete it",

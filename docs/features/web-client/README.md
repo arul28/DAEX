@@ -60,9 +60,16 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   importing the sync client, `WebMachineSessionManager`, or workspace shell.
   Returning signed-in sessions preload `WebClientRoot`, the federated adapter,
   and `App` in parallel with `accountClient.bootstrap()`.
-- `shell/WebClientRoot.tsx`: signed-in workspace host (retired `/pair`, `/hub`
-  routes go to `/work`), the lease monitor, the federated adapter, `/open`
-  targets, owned links.
+  It also reads the address each page load starts on: retired `/pair` and
+  `/hub`, `/sign-in` and `/sign-in/return` (with `?continue=` for a computer's
+  sign-in), `/account/callback`, `/open` and the app's own routes.
+  A failed callback shows its reason on the sign-in card until the next try.
+- `shell/WebClientRoot.tsx`: signed-in workspace host: the lease monitor, the
+  federated adapter, the pending link, owned links. It has
+  no cold sign-in screen; after a sign-out or an expired session it stays
+  mounted and `LaunchGate` shows the card.
+- `shell/appRoutes.ts`: `WELCOME_PATH` and the paths the mounted App owns, which
+  the boot shell and the workspace host share.
 - `account/cloudApi.ts`: lazy-loaded DAEX Cloud server API client factory
   (`webAccountCloudApi`) backed by `accountClient.cloudApiTransport()`, kept
   out of `account/client.ts` so signed-out startup never pulls `cloudApiClient`
@@ -71,6 +78,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `ownedLinkResolution.ts`, `WebOwnedLinkBanner.tsx`, `cloudPlanLink.ts`,
   `githubCloudLink.ts`, `WebCloudPlanLink.tsx`: deeplinks and post-OAuth
   GitHub-to-cloud return state.
+  `pendingTarget.ts` also keeps a page that has no deeplink target (Settings
+  with its tab and card, `/bots`, `/activity`, Upstream) across the sign-in for
+  10 minutes. `pendingPageOf` builds the kept path from known parts, so no other
+  query or hash value is stored.
 - `shell/ScreenShell.tsx`, `sessionLifecycleChrome.ts`: the startup/error frame
   and touch styling.
 - `webclient.html`, `gate.css`, `apps/desktop/tailwind.gate.config.cjs`: the
@@ -180,7 +191,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `apps/desktop/vite.webclient.config.ts`: the build (writes
   `apps/desktop/dist/web-client`) and dev-server proxies. Uses
   `vite.webclientBootChunks.ts` (static-closure signed-in `webclient-app-boot`
-  chunk with a `generateBundle` check that signed-out chunks never reach it),
+  chunk with a `generateBundle` check that signed-out chunks never reach it;
+  a root file that moved fails the build),
   `vite.phosphorPrune.ts` (shared with the desktop Vite build to strip unused
   `light`/`thin` Phosphor SVG variants), and explicit `webclient-boot` /
   `webclient-gate` / `webclient-sync` chunk groups.

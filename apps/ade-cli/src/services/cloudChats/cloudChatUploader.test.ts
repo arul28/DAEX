@@ -26,13 +26,14 @@ describe("the saved copy of a cloud chat", () => {
     let lead: CloudSavedChatRowInput["lead"] = null;
     const puts: Array<{ url: string; text: string; title: string | null; settings?: unknown; workGroup?: unknown; lead?: unknown }> = [];
     let duringPut: (() => void) | null = null;
+    let machineKey = "machine1";
     const uploader = createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
       adeDir: path.join(root, ".ade"),
       chatTranscriptsDir: transcripts,
       directoryBaseUrl: () => "https://account.test",
       getAccessToken: async () => "token",
-      getMachineKey: () => "machine1",
+      getMachineKey: () => machineKey,
       readChatRow: async () => ({ title, laneId: "lane1", laneName: "lane", status: "idle", settings, workGroup, lead } as CloudSavedChatRowInput),
       flushTranscript: async () => {},
       redactSecrets: (text) => text,
@@ -107,6 +108,29 @@ describe("the saved copy of a cloud chat", () => {
     await uploader.uploadPending(5_000);
     await uploader.uploadPending(5_000);
     expect(puts.slice(8).map((put) => put.lead)).toEqual([made, null]);
+
+    // A size change made a new computer of this one, and another chat was the first to work there. This chat keeps the
+    // copy it has under the old key until it changes: a new Lead is then saved whole under the new one.
+    machineKey = "machine2";
+    expect(uploader.savedChats()).toEqual([]);
+    fs.copyFileSync(path.join(transcripts, `${sessionId}.jsonl`), path.join(transcripts, "chat-2.jsonl"));
+    uploader.noteTurnEnded("chat-2", "completed");
+    await uploader.uploadPending(5_000);
+    expect(puts.slice(10).map((put) => put.url)).toEqual([expect.stringMatching(/machine2\/chat-2\/parts\/1$/)]);
+    lead = made;
+    uploader.noteFiling(sessionId, { workGroup, lead });
+    await uploader.uploadPending(5_000);
+    const moved = puts.slice(11).filter((put) => put.url.includes(`/${sessionId}/`));
+    expect(moved).toEqual([expect.objectContaining({ lead: made, text: expect.stringContaining("hi") })]);
+    expect(moved[0]!.url).toMatch(/machine2\/chat-1\/parts\/1$/);
+
+    // Restored on another computer from a copy that is a Lead's: a demotion before its first turn is sent.
+    await uploader.adoptRestored(sessionId, 4, "lane1", { workGroup, lead });
+    const before = puts.length;
+    uploader.noteFiling(sessionId, { workGroup, lead });
+    lead = null;
+    uploader.noteFiling(sessionId, { workGroup, lead });
+    await vi.waitFor(() => expect(puts.slice(before).map((put) => put.lead)).toEqual([null]));
     uploader.dispose();
   });
 

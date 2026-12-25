@@ -17,6 +17,7 @@ import { resolveLayerRuntime, type ResolvedLayerRuntime } from "../../desktop/sr
 import { createLayerStore, resolveLayersRootDir } from "../../desktop/src/main/services/shared/layers/layerStore";
 import { resolveLayerEntryRelativePath } from "../../desktop/src/main/services/shared/layers/layerVerifier";
 import { LAYER_STATE_FILENAME } from "../../desktop/src/main/services/shared/layers/types";
+import { needsSkillsLayer } from "./lib/skillsLayerGate";
 import { computeRuntimeBuildHash } from "./services/runtime/runtimeBuildIdentity";
 
 declare const __ADE_VERSION__: string | undefined;
@@ -30,7 +31,8 @@ type PackagedFastPathModule = {
  *
  * Keeps the launchd plist and Windows startup launcher path immutable across
  * updates (zero service-file churn). At startup:
- * 1. For lightweight fast-path commands (`--version`, read-only `apple`/`expo plan`),
+ * 1. For lightweight fast-path commands (`--version`, read-only `apple`/`expo plan`,
+ *    device actions, `chat note`, `ledger record`),
  *    resolves the active verified `brain` layer (or built-in) and runs the tiny
  *    `cli-fast.cjs` (~48 KB) before ever touching the ~18 MB `cli-impl.cjs` or
  *    skills layers. Any unhandled case falls back cleanly to the full path.
@@ -40,7 +42,8 @@ type PackagedFastPathModule = {
  *    SHA-256 of built-in `cli-impl.cjs`), clearing any stale `DAEX_RUNTIME_BUILD_HASH`
  *    inherited from pre-Wave-2 service definitions.
  * 4. Sets `ADE_AGENT_SKILLS_DIRS` in-process to the active verified `skills`
- *    layer root unless already explicitly set by the caller.
+ *    layer root unless already explicitly set by the caller. Only for commands
+ *    that use skills in this process (`needsSkillsLayer`).
  * 5. Executes the verified `brain` layer strictly from memory with `m.paths`
  *    locked to the shell's `app.asar/node_modules` (or requires `cli-impl.cjs`).
  */
@@ -93,6 +96,7 @@ function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   let i = 0;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   if (argv[i] === "--socket" && typeof argv[i + 1] === "string") i += 2;
+  else if (argv[i]?.startsWith("--socket=")) i += 1;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   if (["apple", "android", "screen", "browser", "app-control", "screen-control", "copilot"].includes(argv[i] ?? "")) {
     let j = i + 1;
@@ -103,6 +107,8 @@ function isFastPathCandidateArgv(argv: readonly string[]): boolean {
       "open", "look", "status", "batch", "do",
     ].includes(argv[j] ?? "")) return true;
   }
+  if (argv[i] === "chat" && argv[i + 1] === "note") return true;
+  if (argv[i] === "ledger" && ["record", "log", "add", "update"].includes(argv[i + 1] ?? "")) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -129,7 +135,11 @@ function runFullBrainStub(context: {
 
   // Set ADE_AGENT_SKILLS_DIRS in-process to active verified skills layer root
   // unless already explicitly provided by the user/caller.
-  if (!process.env.ADE_AGENT_SKILLS_DIRS?.trim() && !process.env.DAEX_AGENT_SKILLS_DIRS?.trim()) {
+  if (
+    !process.env.ADE_AGENT_SKILLS_DIRS?.trim()
+    && !process.env.DAEX_AGENT_SKILLS_DIRS?.trim()
+    && needsSkillsLayer(process.argv.slice(2), layersRootDir)
+  ) {
     try {
       const activeSkills = resolveActiveSkillsLayerRoot({
         layersRootDir,

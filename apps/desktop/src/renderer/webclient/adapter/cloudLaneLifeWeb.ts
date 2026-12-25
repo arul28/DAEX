@@ -23,9 +23,9 @@ import {
 } from "../../../shared/cloudLaneLife";
 import {
   cloudTierRequestChatMachineKey,
-  cloudTierRequestEndArgs,
+  cloudTierRequestReportArgs,
+  cloudTierRequestReportOfJob,
   cloudTierRequestIdsOf,
-  cloudTierRequestOutcomeOfJob,
   cloudTierRequestProjectRef,
   createTierRequestTelling,
   type CloudTierRequestAnswerArgs,
@@ -483,9 +483,6 @@ export function createWebToldEnds(local: LocalState): WebToldEnds {
   };
 }
 
-/** A chat this tab couldn't tell how its change ended is retried quickly first, then backs off. */
-const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000] as const;
-
 /**
  * The request a change carries, or null without one. Its pin is rebuilt
  * field by field (`sanitizeRendererProjectBinding`, as main does), with no
@@ -508,6 +505,7 @@ export function webTierRequestOf(raw: WebTierRequestInput | null | undefined): W
  * (`cloudTierRequestChatMachineKey`). The chat's machine tells the agent
  * once, by the card. `told` keeps the ends told past this page: the server
  * lists an ended move for a day, and each telling may wake the chat's computer.
+ * One that no try could tell is left until the page loads again.
  */
 export function createWebTierRequestTeller(reach: WebTierRequestReach, told: WebToldEnds = toldInMemory()) {
   type Entry = {
@@ -517,12 +515,13 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach, told: Web
     fromMachineKey: string | null;
   };
   const byRequest = new Map<string, Entry>();
+  const gaveUp = new Set<string>();
   const telling = createTierRequestTelling({
-    retryMs: TELL_CHAT_RETRY_MS,
-    onFailed: (error, { key, final }) => {
+    onFailed: (error, { key, end, final }) => {
       if (!final) return;
+      gaveUp.add(end);
       const entry = byRequest.get(key);
-      forwardSignalToSentry("web.cloud_tier_request_tell_failed", { outcome: entry ? cloudTierRequestOutcomeOfJob(entry.job) : null, message: errorText(error) }, "cloud_tier_request_tell_failed", "info");
+      forwardSignalToSentry("web.cloud_tier_request_tell_failed", { outcome: entry ? cloudTierRequestReportOfJob(entry.job) : null, message: errorText(error) }, "cloud_tier_request_tell_failed", "info");
     },
   });
 
@@ -533,10 +532,10 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach, told: Web
     return await reach.pinOnMachine(machineKey, cloudTierRequestProjectRef(pin, entry.job));
   };
 
-  /** The job's end, by job: a Retry's new job ends anew. */
+  /** The job's end (or that it waits), by job: a Retry's new job ends anew. */
   const endOf = (entry: Entry): string | null => {
-    const outcome = cloudTierRequestOutcomeOfJob(entry.job);
-    return outcome ? `${entry.job.jobId}:${outcome}` : null;
+    const report = cloudTierRequestReportOfJob(entry.job);
+    return report ? `${entry.job.jobId}:${report}` : null;
   };
 
   return {
@@ -550,11 +549,13 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach, told: Web
       byRequest.set(request.requestId, entry);
       telling.note(request.requestId, {
         read: () => endOf(entry),
-        tell: async () => {
-          // `read` just gave an end, so the job has ended; if not, the try fails and nothing is marked told.
-          await reach.answer(await pinNow(entry), cloudTierRequestEndArgs(entry.job, entry.request));
+        tell: async (end) => {
+          const pin = await pinNow(entry);
+          // To reach the chat can wake its machine. The change may have gone on (or its lane moved) by then.
+          if (endOf(entry) !== end) return;
+          await reach.answer(pin, cloudTierRequestReportArgs(entry.job, entry.request));
         },
-        isTold: (end) => told.has(end),
+        isTold: (end) => told.has(end) || gaveUp.has(end),
         markTold: (end) => told.add(end),
       });
     },
@@ -649,6 +650,8 @@ export function createWebCloudResizes(deps: {
     const job = record.job;
     const api = deps.api();
     let active: CloudLaneJobStageId = "save";
+    // A disk-only grow's save leaves a note on the computer, which would read its next restart as a disk grow.
+    let noteLeft = false;
     try {
       if (!api) throw new Error(`Sign in to ${BRAND.NAME} to change your ${BRAND.CLOUD_NAME} lanes.`);
       // Save work: wait for the agent (or stop its turn), then write the chats' saved copy.
@@ -677,6 +680,7 @@ export function createWebCloudResizes(deps: {
       if (wasAwake) {
         // Stops what still runs and writes the saved chat copy, so the chats read the same while it restarts.
         // A save that fails goes on: the person chose to restart now.
+        noteLeft = growOnly;
         const ran = await api.exec(job.instanceId, prepareStopCommand(growOnly ? { gb: job.diskGb ?? 0, jobId: job.jobId } : null), PREPARE_STOP_TIMEOUT_MS, { onlyIfRunning: true }).catch(() => null);
         setStage(record, "save", ran?.exitCode === 0 ? "done" : "warning", ran?.exitCode === 0 ? null : CLOUD_LANE_SAVE_WARNING_DETAIL);
       } else {
@@ -687,18 +691,10 @@ export function createWebCloudResizes(deps: {
       active = "resize";
       const diskGb = job.diskGb ?? null;
       setStage(record, "resize", "running", diskGb ? `With a ${diskGb} GB disk` : null);
-      let status: string;
-      try {
-        status = (await api.resize(job.instanceId, growOnly
-          ? { disk: diskGb ?? 0, computerIdle: true }
-          : { ...cloudSizeRequest(record.tier.id), cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
-      } catch (error) {
-        // The save left a grow note that would read the next restart as a disk grow.
-        if (growOnly && wasAwake) {
-          await api.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
-        }
-        throw error;
-      }
+      let status = (await api.resize(job.instanceId, growOnly
+        ? { disk: diskGb ?? 0, computerIdle: true }
+        : { ...cloudSizeRequest(record.tier.id), cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
+      noteLeft = false;
       setStage(record, "resize", "done");
 
       active = "start";
@@ -726,6 +722,10 @@ export function createWebCloudResizes(deps: {
       job.endedAt = nowIso();
       publish(record);
     } catch (error) {
+      // No grow came of it (refused, or cancelled during the save): this job's note goes, a newer grow's stays.
+      if (noteLeft) {
+        await api?.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
+      }
       if (error instanceof Stopped) return;
       const message = errorText(error);
       job.phase = "failed";

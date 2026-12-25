@@ -1658,6 +1658,7 @@ export class RemoteConnectionService {
             ? { compatibilityWarnings: status.compatibilityWarnings }
             : {}),
           projects: status.projects ?? [],
+          ...(status.projectsListed ? { projectsListed: true as const } : {}),
           lastError: status.lastError ?? null,
           lastErrorInfo: status.lastErrorInfo ?? null,
           lastAttemptedAt: status.lastAttemptedAt ?? null,
@@ -2015,6 +2016,7 @@ export class RemoteConnectionService {
           ? {}
           : { hostUpdating: this.hostUpdatingAfterConnect(connectedResult.target.id, connectedResult) }),
         projects: connectedResult.projects,
+        projectsListed: true,
         connectedAt: connectedResult.target.lastConnectedAt ?? Date.now(),
         lastAttemptedAt: Date.now(),
         lastError: null,
@@ -2185,6 +2187,7 @@ export class RemoteConnectionService {
       this.mergeStatus(targetId, {
         state: "connected",
         projects,
+        projectsListed: true,
         lastError: null,
       });
       this.clearAutomaticReconnectState(targetId);
@@ -2668,7 +2671,7 @@ export class RemoteConnectionService {
     let projects = known;
     if (!projects && !this.statusById.get(target.id)?.projects?.length) {
       projects = coerceProjects(await this.pool.projectsForTarget(target, { onPhase }));
-      this.mergeStatus(target.id, { projects: [...projects] });
+      this.mergeStatus(target.id, { projects: [...projects], projectsListed: true });
     }
     return this.noteUnroutedProjectId(
       target.id,
@@ -2704,7 +2707,7 @@ export class RemoteConnectionService {
   /** A machine woken for a call lists its projects, as a Connect does. */
   private noteWokenProjects(targetId: string, result: RemoteRuntimeConnectResult): RemoteRuntimeProjectRecord[] {
     if (this.registry.get(targetId) && !this.manuallyDisconnectedTargetIds.has(targetId)) {
-      this.mergeStatus(targetId, { projects: result.projects });
+      this.mergeStatus(targetId, { projects: result.projects, projectsListed: true });
     }
     return result.projects;
   }

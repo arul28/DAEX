@@ -23,6 +23,7 @@ import {
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
 import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
+import { APPLE_TAP_GENERIC_FLAGS, readAppleTapTokens } from "./lib/cliCua";
 import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
@@ -89,7 +90,7 @@ function readArgs(tokens: string[], valueFlags: ReadonlySet<string>, root: () =>
  * so a flag can't be read without the parser knowing it takes the next word.
  */
 const VALUE_FLAGS = [
-  "--label", "--id", "--find", "--out", "--caption", "--path", "--project", "--scheme", "--target", "--configuration",
+  "--label", "--id", "--identifier", "--accessibility-id", "--x", "--y", "--find", "--out", "--caption", "--path", "--project", "--scheme", "--target", "--configuration",
   "--bundle-id", "--app", "--grep", "--since", "--wait-for", "--timeout-ms", "--hold-ms", "--duration-ms", "--device",
   "--only", "--env", "--value", "--url", "--needs", "--seconds", "--xcode", "--build-number", "--team",
   "--port", "--app-dir", "--local-host", "--lane", "--slot", "--minutes", "--limit", "--filter", "--display-size",
@@ -97,6 +98,14 @@ const VALUE_FLAGS = [
 ] as const;
 type ValueFlag = (typeof VALUE_FLAGS)[number];
 const VALUE_FLAG_SET: ReadonlySet<string> = new Set(VALUE_FLAGS);
+
+/** How `tap` and `tap-element` name an element here, every spelling a Mac takes. One of them, once: a step matches one thing. */
+const TAP_TEXT_FLAGS: readonly string[] = ["--text", "--text-match", "--contains"];
+const TAP_ELEMENT_FLAGS: readonly string[] = ["--label", "--id", "--identifier", "--accessibility-id", ...TAP_TEXT_FLAGS];
+/** What only a Mac's simulator can pick by: refused by name, never dropped. */
+const TAP_MAC_FLAGS: readonly string[] = ["--ref", "--element-ref", "--role", "--index", "--nth", "--udid", "--simulator", ...APPLE_TAP_GENERIC_FLAGS];
+const TAP_HOLD_FLAGS: readonly string[] = ["--hold-ms", "--hold", "--long-press-ms"];
+const TAP_VERBS: ReadonlySet<string> = new Set(["tap", "tap-element"]);
 
 const flag = (args: Args, name: ValueFlag): string | null => {
   const value = args.flags.get(name);
@@ -106,8 +115,12 @@ const flag = (args: Args, name: ValueFlag): string | null => {
 /** A label or typed text for a step: quoted as JSON so spaces, quotes and `#` stay one value. */
 const quoted = (text: string): string => JSON.stringify(text);
 
+/** The element's accessibility id, in any of its spellings (a Mac's `--identifier` too). */
+const elementId = (args: Args): string | null => flag(args, "--id") ?? flag(args, "--identifier") ?? flag(args, "--accessibility-id");
+const namesElement = (args: Args): boolean => Boolean(flag(args, "--label") || elementId(args));
+
 function target(args: Args, verb: string): string {
-  const id = flag(args, "--id");
+  const id = elementId(args);
   if (id) return `#${/\s/.test(id) ? quoted(id) : id}`;
   const label = flag(args, "--label") ?? args.words.join(" ");
   if (!label.trim()) throw new CliUsageError(`daex apple ${verb} on the ${BRAND.CLOUD_NAME} iPhone takes --label "<text>" or --id <accessibility id>.`);
@@ -115,8 +128,10 @@ function target(args: Args, verb: string): string {
 }
 
 function point(args: Args, verb: string): string {
-  const [x, y] = args.words.map(Number);
-  if (args.words.length < 2 || !Number.isFinite(x) || !Number.isFinite(y)) throw new CliUsageError(`daex apple ${verb} <x> <y> (points, as snapshot prints them).`);
+  const named = args.flags.has("--x") || args.flags.has("--y");
+  const words = (named ? [flag(args, "--x"), flag(args, "--y")] : args.words).filter((value) => value?.trim());
+  const [x, y] = words.map(Number);
+  if (words.length < 2 || (named && args.words.length) || !Number.isFinite(x) || !Number.isFinite(y)) throw new CliUsageError(`daex apple ${verb} <x> <y> (points, as snapshot prints them).`);
   return `@${x},${y}`;
 }
 
@@ -325,10 +340,42 @@ function installAppCall(args: Args, app: string): Call {
   };
 }
 
+/** `tap` (a point or an element) and `tap-element` (an element, whose label can be bare words). */
+function tapCall(args: Args, verb: string): Call {
+  const where = `daex apple ${verb} on the ${BRAND.CLOUD_NAME} iPhone`;
+  const given = (names: readonly string[]): string[] => names.filter((name) => args.flags.has(name));
+  const macOnly = given(TAP_MAC_FLAGS);
+  if (macOnly.length) {
+    throw new CliUsageError(`${where} can't use ${macOnly.join(" or ")} (a Mac simulator's). Name the element with --label "<text>", --id <accessibility id> or --text "<part of its text>", or tap a point.`);
+  }
+  const count = args.flags.get("--count");
+  if (count !== undefined && Number(count) !== 1) throw new CliUsageError(`${where} taps once: --count ${String(count)} works on a Mac simulator only.`);
+
+  const named = given(TAP_ELEMENT_FLAGS);
+  if (named.length > 1) throw new CliUsageError(`${where} finds an element by one thing: pass only one of ${named.join(", ")}.`);
+  let at: string;
+  if (named.length || verb !== "tap") {
+    const pointed = args.flags.has("--x") || args.flags.has("--y");
+    if (pointed && verb !== "tap") throw new CliUsageError(`${where} taps an element, not a point. For a point: daex apple tap <x> <y>.`);
+    if (pointed || (named.length && args.words.length)) {
+      throw new CliUsageError(`${where} takes a point (<x> <y>, or --x and --y) or an element (--label "<text>", --id <accessibility id> or --text "<part of its text>"), not both.`);
+    }
+    at = named.length && TAP_TEXT_FLAGS.includes(named[0]!) ? quoted(String(args.flags.get(named[0]!))) : target(args, verb);
+  } else {
+    if (args.words.length > 2) throw new CliUsageError(`${where} takes one point, <x> <y>, not ${args.words.join(" ")}.`);
+    at = point(args, verb);
+  }
+
+  const holdFlag = given(TAP_HOLD_FLAGS)[0];
+  const hold = holdFlag ? Number(args.flags.get(holdFlag)) : 0;
+  if (!Number.isFinite(hold) || hold < 0) throw new CliUsageError(`daex apple ${verb}: ${holdFlag} takes milliseconds.`);
+  return act([hold > 0 ? `hold ${at} ${Math.min(10, Math.max(0.1, hold / 1000))}` : `tap ${at}`], "tap");
+}
+
 function swipeCall(args: Args, verb: string): Call {
   const direction = (args.words[0] ?? "").toLowerCase();
   if (!DIRECTIONS.has(direction)) throw new CliUsageError(`daex apple ${verb} <up|down|left|right> [--label "<on this element>"] on the ${BRAND.CLOUD_NAME} iPhone.`);
-  const on = flag(args, "--label") || flag(args, "--id") ? ` ${target(args, verb)}` : "";
+  const on = namesElement(args) ? ` ${target(args, verb)}` : "";
   return act([`${verb} ${direction}${on}`], verb);
 }
 
@@ -500,11 +547,8 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   look: readScreenCall,
   // Which app is in front: the screen text's first line names it.
   foreground: () => ({ action: "look", args: {}, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "the app in front", format: foregroundText }),
-  "tap-element": (args, verb) => {
-    const hold = Number(flag(args, "--hold-ms"));
-    return act([Number.isFinite(hold) && hold > 0 ? `hold ${target(args, verb)} ${Math.min(10, Math.max(0.1, hold / 1000))}` : `tap ${target(args, verb)}`], "tap");
-  },
-  tap: (args, verb) => act([`tap ${point(args, verb)}`], "tap"),
+  "tap-element": tapCall,
+  tap: tapCall,
   "long-press": (args, verb) => {
     const ms = Number(flag(args, "--duration-ms") ?? 1000);
     return act([`hold ${point(args, verb)} ${Math.min(10, Math.max(0.1, (Number.isFinite(ms) ? ms : 1000) / 1000))}`], "long press");
@@ -529,7 +573,7 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     const [scaleWord, ...rest] = args.words;
     const scale = Number(scaleWord);
     if (!Number.isFinite(scale) || scale <= 0 || scale > 10) throw new CliUsageError("daex apple pinch <scale> [--label \"<element>\" | <x> <y>]: 2 zooms in, 0.5 out (a cloud iPhone that does multi-touch).");
-    const at = flag(args, "--label") || flag(args, "--id") ? target(args, verb) : rest.length >= 2 ? point({ ...args, words: rest }, verb) : null;
+    const at = namesElement(args) ? target(args, verb) : rest.length >= 2 || args.flags.has("--x") ? point({ ...args, words: rest }, verb) : null;
     if (!at) throw new CliUsageError("daex apple pinch <scale> --label \"<element>\" (or <x> <y> in points).");
     return act([`pinch ${at} ${scale}`], "pinch");
   },
@@ -732,7 +776,7 @@ export function cloudPhoneAbilityLines(value: { abilities?: unknown; lacks?: unk
   const subject = running ? "This cloud iPhone" : "A new cloud iPhone";
   return [
     can.length ? `${subject} can also: ${words(can)}\n` : "",
-    onRequest.length ? `When a command needs it, a new cloud iPhone can: ${words(onRequest)} (it starts on a phone that can; that phone can't do some of the above, and one already running is never swapped: daex apple stop first)\n` : "",
+    onRequest.length ? `Started with --needs <name>, a new cloud iPhone can: ${words(onRequest)} (it goes to a phone that can; that phone can't do some of the above, and one already running is never swapped: daex apple stop first)\n` : "",
     paidOnly.length ? `Only a paid plan's cloud iPhone can: ${words(paidOnly)} (on Free a command that needs it is refused with what to try instead)\n` : "",
     cannot.length ? `${subject} can't: ${words(cannot)}\n` : "",
   ].join("");
@@ -915,7 +959,8 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
       helpTopic: "expo",
     });
   }
-  const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
+  const own = TAP_VERBS.has(verb) ? readAppleTapTokens(verb, tokens, (message) => new CliUsageError(message)) : tokens;
+  const parsedArgs = readArgs(own, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
   if (slot && SLOT_ACTIONS.has(call.action)) {
@@ -937,7 +982,7 @@ function textOf(call: Call, value: unknown): string {
       ? asString(value.phone.state) === "starting" && typeof value.phone.queueUntil === "number"
         ? `phone: queued (${asString(value.phone.device)}). Waiting for capacity; no minutes are counted until it is ready.`
         : `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
-      : `phone: off. Any daex apple command starts it, reads like snapshot too, and it counts minutes from then until it stops.${asString(value.lastStoppedWhy) ? `\nlast phone ended: ${asString(value.lastStoppedWhy)}.` : ""}`;
+      : `phone: off. daex apple launch or start starts it, and it counts minutes from then until it stops. Reads like snapshot start nothing.${asString(value.lastStoppedWhy) ? `\nlast phone ended: ${asString(value.lastStoppedWhy)}.` : ""}`;
     // A build running now: how long, what it last said, and its full log (so a long build reads as working).
     const build = isRecord(value.build)
       ? `build: ${asString(value.build.tool) ?? "build"} running ${Math.max(1, Math.round(Number(value.build.seconds ?? 0) / 60))} min${asString(value.build.line) ? ` · ${asString(value.build.line)}` : ""}${asString(value.build.logLink) ? `\n  full log (2 hours): ${asString(value.build.logLink)}` : ""}\n`
@@ -960,7 +1005,7 @@ function textOf(call: Call, value: unknown): string {
     return `${BRAND.CLOUD_NAME} iPhone ${asString(phone?.state) ?? "ready"} (${asString(phone?.device) ?? "iphone"})${minutes}\n`
       + duo
       + cloudPhoneAbilityLines({ abilities: value.abilities }, true)
-      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or at its session time limit (up to ${CLOUD_PHONE_MAX_MINUTES / 60} hours). The next command starts a new one.\n`;
+      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or at its session time limit (up to ${CLOUD_PHONE_MAX_MINUTES / 60} hours). After that, daex apple launch or start gets a new one.\n`;
   }
   if (action === "stop") return `${value.stopped ? `Stopped the ${BRAND.CLOUD_NAME} iPhone.` : `The ${BRAND.CLOUD_NAME} iPhone was not running.`}\n${chatUseLine(value.chatUse)}`;
   // A recording saved on the brain's machine (Revyl's has no download link): say where.

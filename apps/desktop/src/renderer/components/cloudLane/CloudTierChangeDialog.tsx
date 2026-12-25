@@ -34,6 +34,8 @@ export function CloudTierChangeDialog({
 }) {
   // Grow disk opens on the disk; its "Pick a bigger size" turns the dialog into the size change (one mode, owned here).
   const [mode, setMode] = useState<CloudSizeDialogMode>(initialMode);
+  // The size picked is of the other kind: the change is a move, and the title says so.
+  const [moving, setMoving] = useState(false);
   const machines = useCloudMachines(true);
   const result = machines.result?.state === "ok" ? machines.result : null;
   const read = result?.machines.find((entry) => entry.instanceId === instanceId) ?? null;
@@ -62,7 +64,7 @@ export function CloudTierChangeDialog({
     <Dialog
       open
       onOpenChange={(open) => { if (!open) onClose(); }}
-      title={mode === "disk" ? `Grow the disk of ${laneName}` : `Change the size of ${laneName}`}
+      title={mode === "disk" ? `Grow the disk of ${laneName}` : moving ? `Move ${laneName} to a new computer` : `Change the size of ${laneName}`}
       size="md"
       actions={[]}
     >
@@ -88,6 +90,8 @@ export function CloudTierChangeDialog({
           computer={computer}
           pickable
           headless
+          className="adecl-tier-dialog"
+          onMoveChange={setMoving}
           diskOnly={mode === "disk"}
           onShowSizes={() => setMode("size")}
           onStarted={onClose}

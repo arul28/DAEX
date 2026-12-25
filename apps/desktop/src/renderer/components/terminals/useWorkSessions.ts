@@ -65,6 +65,7 @@ import {
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
+import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
 import {
   canonicalInputFromSummary,
@@ -154,7 +155,7 @@ import {
   hydrateSavedChatRowInUnion,
   machineOnline,
 } from "../../state/cloudSavedChatsSync";
-import { savedChatLocation } from "../../state/cloudSavedChats";
+import { cloudConnectionMachineKey, savedChatLocation } from "../../state/cloudSavedChats";
 import { scoutsByChatId } from "../../state/botsStore";
 import { adeCloudAccountProjectId, isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { isNativeSubagentCopy, savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
@@ -591,7 +592,7 @@ export function buildWorkBoardModel(args: {
   /** Lane → the PR-derived wait, if any. Injected so the model stays pure. */
   laneWaitingReason: (laneId: string) => WorkBoardWaitingReason | null;
   /**
-   * Chats whose subagent is still busy (`parentsWithBusySubagents`), from the
+   * Chats whose subagent is still busy (`parentsWithAnyBusySubagents`), from the
    * unfiltered roster so a search that hides the subagent cannot file its
    * parent as Done.
    */
@@ -1330,6 +1331,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const foreignSettledPaging = useForeignSettledPagingState();
   /** Deduplicated in-flight on-demand `sessions.get` hydrations, keyed by session id. */
   const inFlightHydrationRef = useRef<Map<string, Promise<TerminalSessionSummary | null>>>(new Map());
+  const inFlightHydrationCancelsRef = useRef<Set<() => void>>(new Set());
+  const clearInFlightHydrations = useCallback(() => {
+    for (const cancel of inFlightHydrationCancelsRef.current) {
+      cancel();
+    }
+    inFlightHydrationCancelsRef.current.clear();
+    inFlightHydrationRef.current.clear();
+  }, []);
   /** Per-session invalidation generation bumped on delete/remove/change so stale `sessions.get` reads never resurrect deleted rows. */
   const sessionHydrationGenRef = useRef<Map<string, number>>(new Map());
   const bumpSessionHydrationGen = useCallback((sessionId: string): number => {
@@ -1683,10 +1692,25 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     void allKnownSessions;
     return Date.now();
   }, [allKnownSessions, listShown, snoozeEpoch]);
-  const effectiveFilingBuckets = useMemo(
-    () => effectiveSessionFilingBuckets(allKnownSessions, filingNowMs),
-    [allKnownSessions, filingNowMs],
-  );
+  const optimisticLeadMembershipVersion = useOptimisticLeadMembershipVersion();
+  const prevEffectiveFilingBucketsRef = useRef<Map<string, ReturnType<typeof sessionFilingBucket>> | null>(null);
+  const effectiveFilingBuckets = useMemo(() => {
+    void optimisticLeadMembershipVersion;
+    const next = effectiveSessionFilingBuckets(allKnownSessions, filingNowMs, isEffectiveLeadSession);
+    const prev = prevEffectiveFilingBucketsRef.current;
+    if (prev && prev.size === next.size) {
+      let identical = true;
+      for (const [id, bucket] of next) {
+        if (prev.get(id) !== bucket) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    prevEffectiveFilingBucketsRef.current = next;
+    return next;
+  }, [allKnownSessions, filingNowMs, optimisticLeadMembershipVersion]);
   const sessionsByIdRef = useRef(sessionsById);
   useLayoutEffect(() => {
     sessionsByIdRef.current = sessionsById;
@@ -3092,6 +3116,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       | { kind: "redirect-scout"; scoutId: string; ownerPin: OpenProjectBinding };
 
     const savedLookupAbort = new AbortController();
+    let cancelHydrationRace: (() => void) | null = null;
+    const cancelHydration = () => {
+      savedLookupAbort.abort();
+      cancelHydrationRace?.();
+      cancelHydrationRace = null;
+    };
+    inFlightHydrationCancelsRef.current.add(cancelHydration);
     const requestStartedAtMs = Date.now();
     let targetPinUnsupported = false;
     let resolveTargetUnsupported: ((unsupported: boolean) => void) | null = null;
@@ -3139,13 +3170,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       let saved: { row: CloudSavedChatRow; computerGone?: boolean } | null = null;
       if (
         existing
-        && !isNativeSubagentCopy(existing.row)
+        && !isNativeSubagentCopy(existing.sourceRow ?? existing.row)
         && savedRowMatchesProjectScope(existing.row, { projectOrigin, projectId, searchedByProjectOrigin: false })
       ) {
-        saved = { row: existing.row, computerGone: existing.computerGone };
+        saved = { row: existing.sourceRow ?? existing.row, computerGone: existing.computerGone };
       } else {
         const accountMachineKey = targetCloudKeyAtRest
-          ?? (targetPin.kind === "remote" ? savedChatsMachineKey(targetPin.targetId) : null);
+          ?? (targetPin.kind === "remote"
+            ? (savedChatsMachineKey(targetPin.targetId) ?? cloudConnectionMachineKey(targetPin.targetId))
+            : null);
         let hit: Awaited<ReturnType<typeof lookupSavedCopyForSession>> = null;
         let searchedByProjectOrigin = false;
         if (accountMachineKey) {
@@ -3256,6 +3289,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return raced.hit;
       })(),
       new Promise<null>((resolve) => {
+        cancelHydrationRace = () => resolve(null);
         timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);
       }),
     ])
@@ -3297,6 +3331,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return found.detail;
       })
       .finally(() => {
+        inFlightHydrationCancelsRef.current.delete(cancelHydration);
+        cancelHydrationRace = null;
         savedRead.end();
         savedLookupAbort.abort();
         resolveTargetUnsupported?.(false);
@@ -3403,12 +3439,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
     setLoadingMoreLocalSettled(false);
-    inFlightHydrationRef.current.clear();
+    clearInFlightHydrations();
     sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
-  }, [appStore, projectStateKey]);
+  }, [appStore, clearInFlightHydrations, projectStateKey]);
+
+  useEffect(() => () => clearInFlightHydrations(), [clearInFlightHydrations]);
 
   // After the reset above, which drops the last project's holds.
   useEffect(() => workGroupWriter.attach(), [workGroupWriter, projectStateKey]);
@@ -3483,7 +3521,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
     setLoadingMoreLocalSettled(false);
-    inFlightHydrationRef.current.clear();
+    clearInFlightHydrations();
     sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
@@ -3810,14 +3848,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return decorated;
     };
 
+    const findKnownRow = (id: string): TerminalSessionSummary | undefined => (
+      sessionsRef.current.find((session) => session.id === id)
+      ?? hydratedLocalSessionsRef.current.get(id)
+      ?? olderLocalRowsRef.current.get(id)
+    );
+    const removalNeedsListRefresh = (row: TerminalSessionSummary | undefined): boolean => Boolean(
+      row && ((row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
+    );
+
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
+      const previousKnown = changedId ? findKnownRow(changedId) : undefined;
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderPage = Boolean(changedId && olderLocalRowsRef.current.has(changedId));
-      const knownInHost = Boolean(
-        changedId
-        && (inHydrated || inOlderPage || sessionsRef.current.some((session) => session.id === changedId)),
-      );
+      const knownInHost = Boolean(previousKnown);
       if (changedId && event.reason === "deleted") {
         bumpSessionHydrationGen(changedId);
         updateRetainedRow(changedId, null);
@@ -3846,6 +3891,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           hydratedLocalSessionsRef.current.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+          if (removalNeedsListRefresh(previousKnown)) {
+            markSessionListDirtyOrRefresh(80);
+          }
           return;
         }
         const requestedStateKey = projectStateKeyRef.current;
@@ -3861,14 +3909,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               return;
             }
             hostSessionMutationRevRef.current += 1;
+            const previous = findKnownRow(changedId) ?? previousKnown;
             if (!fresh || fresh.archivedAt) {
               hydratedLocalSessionsRef.current.delete(changedId);
               updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);
               setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+              if (removalNeedsListRefresh(previous)) {
+                markSessionListDirtyOrRefresh(80);
+              }
               return;
             }
-            const previous = sessionsRef.current.find((session) => session.id === changedId);
             const settledTransitionOnSubagent = Boolean(
               (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
               && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),

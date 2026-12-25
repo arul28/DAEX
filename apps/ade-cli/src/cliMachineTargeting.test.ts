@@ -41,6 +41,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
   if (savedHome === undefined) delete process.env.ADE_HOME;
@@ -199,12 +201,13 @@ async function serveClones({ slow = false, unplugged = null }: { slow?: "main" |
     if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
     return {};
   });
+  const run = (...command: string[]) => runCli(["--socket", socketPath, ...command, "--all-machines", "--json"]);
   const list = async (...project: string[]) => {
-    const answer = await runCli(["--socket", socketPath, "chat", "list", "--all-machines", "--json", ...project]);
+    const answer = await run("chat", "list", ...project);
     const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
     return rows.map((row) => [row.machine, row.machineProject, row.sessionId ?? row.unavailable]);
   };
-  return { main, second, registered, list };
+  return { main, second, registered, list, run };
 }
 
 const secondId = `project_${"2".repeat(24)}`;
@@ -276,11 +279,8 @@ it("reads the named project with --all-machines, not the current folder", async 
   expect(registered).toEqual([]);
   // A name is never the folder called that in the current one.
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(dir);
-  try {
-    expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
-  } finally {
-    cwd.mockRestore();
-  }
+  expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
+  cwd.mockRestore();
 
   // The registry holds real paths; the shell can stand in a link to one.
   const link = path.join(dir, "link");
@@ -305,11 +305,32 @@ it("reads the clone that is here, and every other machine, while the main folder
   fs.symlinkSync(gone, link, "junction");
   expect(await list("--project-root", link)).toEqual(byPath);
   vi.stubEnv("ADE_PROJECT_ROOT", gone);
-  try {
-    expect(await list()).toEqual(byPath);
-  } finally {
-    vi.unstubAllEnvs();
-  }
+  expect(await list()).toEqual(byPath);
+});
+
+// A read there would hold the command open for good: a blocked read also keeps the process from ending.
+it("never reads the shell's folder with --all-machines while its disk does not answer", async () => {
+  const { main, second, list, run } = await serveClones({ slow: "second" });
+  const home = process.env.ADE_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ version: 2, projects: [{ projectId: secondId, rootPath: second }] }));
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(path.join(second, "src"));
+  vi.stubEnv("ADE_PROJECT_ROOT", "");
+  const spies = (["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync"] as const).map((name) => vi.spyOn(fs, name));
+  const firstOf = async (...project: string[]) => (await list(...project))[0]?.[2];
+  expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
+  expect(await firstOf("--machine-project", "other")).toBe("box-other");
+  for (const named of [main, goneId]) expect(await firstOf("--project-root", named)).toBe("here-main");
+  for (const command of [["projects", "list"], ["usage", "limits"]]) await run(...command);
+  vi.stubEnv("ADE_PROJECT_ROOT", main);
+  expect(await firstOf()).toBe("here-main");
+  // A disk this machine's brain knows nothing about.
+  const unlisted = path.join(dir, "unlisted");
+  cwd.mockReturnValue(unlisted);
+  expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
+  await run("projects", "list", "--project-root", "example/repo");
+  const reads = spies.flatMap((spy) => (spy.mock.calls as unknown[][]).map(([target]) => String(target)));
+  expect(reads.filter((target) => [second, unlisted].some((dead) => target.startsWith(dead)))).toEqual([]);
 });
 
 it.each(["only", "every"] as const)("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in (%s folder)", async (unplugged) => {
@@ -968,16 +989,12 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
       expect(monoArgs?.path).toBe("apps/mobile");
 
       // 5. In a --no-code shell whose cwd is outside ADE_WORKSPACE_ROOT, target cwd instead of the synthetic lane root.
-      const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(scratchApp);
-      try {
-        const cwdParsed = parseCliArgs(["expo", "skills"]);
-        const cwdPlan = buildCliPlan(cwdParsed.command, cwdParsed.options);
-        expect(cwdPlan.kind).toBe("execute");
-        const cwdArgs = cwdPlan.kind === "execute" ? (cwdPlan.steps[0]?.params as any)?.arguments?.args : null;
-        expect(cwdArgs?.projectRoot).toBe(path.resolve(scratchApp));
-      } finally {
-        cwdSpy.mockRestore();
-      }
+      vi.spyOn(process, "cwd").mockReturnValue(scratchApp);
+      const cwdParsed = parseCliArgs(["expo", "skills"]);
+      const cwdPlan = buildCliPlan(cwdParsed.command, cwdParsed.options);
+      expect(cwdPlan.kind).toBe("execute");
+      const cwdArgs = cwdPlan.kind === "execute" ? (cwdPlan.steps[0]?.params as any)?.arguments?.args : null;
+      expect(cwdArgs?.projectRoot).toBe(path.resolve(scratchApp));
     } finally {
       if (savedWorkspace === undefined) delete process.env.ADE_WORKSPACE_ROOT;
       else process.env.ADE_WORKSPACE_ROOT = savedWorkspace;
@@ -1250,20 +1267,16 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
     const origSetTimeout = globalThis.setTimeout;
     let shortenedRetrySleep = false;
-    const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
       if (calls === 1 && !shortenedRetrySleep && ms === 5_000) {
         shortenedRetrySleep = true;
         return origSetTimeout(fn, 1, ...rest);
       }
       return origSetTimeout(fn, ms, ...rest);
     }) as typeof setTimeout);
-    try {
-      const result = await runCli(["--socket", socketPath, "lanes", "list", "--machine", "Cloud Mac", "--json"]);
-      expect(result.exitCode).toBe(0);
-      expect(calls).toBe(2);
-    } finally {
-      timeoutSpy.mockRestore();
-    }
+    const result = await runCli(["--socket", socketPath, "lanes", "list", "--machine", "Cloud Mac", "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(calls).toBe(2);
   });
 
   it("enforces the person's device pick across machines: runs on the picked computer, refuses another, and fails closed if the chat cannot be located", async () => {
@@ -1411,7 +1424,10 @@ describe("daex new chat --machine cloud", () => {
     [["resize", "box", "--shape", "X-Large"], { machine: "box", shape: "xlarge" }],
     [["resize", "box", "x-large"], { machine: "box", shape: "xlarge" }],
     [["resize", "box", "4x8"], { machine: "box", shape: "4x8" }],
-    [["resize", "--request", "--shape", "x-large", "--reason", "tsc"], { size: "xlarge", reason: "tsc" }],
+    [["resize", "--request", "--shape", "x-large", "--reason", "tsc"], { shape: "xlarge", reason: "tsc" }],
+    [["resize", "--request", "--shape", "large", "--reason", "tsc"], { shape: "large", reason: "tsc" }],
+    [["resize", "--request", "--shape", "4x16", "--reason", "tsc"], { shape: "4x16", reason: "tsc" }],
+    [["resize", "--request", "--size", "large", "--reason", "tsc"], { size: "large", reason: "tsc" }],
     [["resize", "--request", "--memory", "16", "--reason", "tsc"], { size: "16gb", reason: "tsc" }],
     [["resize", "--request", "--shape", "c-4x16", "--reason", "tsc"], { size: "c-4x16", reason: "tsc" }],
     [["lanes", "start", "lane-1", "--type", "standard", "--memory", "16"], { lane: "lane-1", size: "standard-16gb" }],
@@ -1424,6 +1440,8 @@ describe("daex new chat --machine cloud", () => {
   it.each<[string[], RegExp]>([
     [["cloud", "resize", "box", "--size", "large", "--type", "vm"], /Name the size once/],
     [["cloud", "resize", "--request", "--size", "large", "--memory", "16", "--reason", "x"], /Name the size once/],
+    [["cloud", "resize", "--free", "10", "--memory", "16", "--reason", "x"], /only grows the disk/],
+    [["cloud", "resize", "--disk", "40", "--shape", "large", "--reason", "x"], /only grows the disk/],
     [["new", "chat", "--machine", "cloud", "--size", "large", "--type", "container"], /Name the size once/],
     [["new", "chat", "--machine", "cloud", "--shape", "c-4x16", "--memory", "16"], /Name the size once/],
     [["new", "chat", "--machine", "cloud", "--size", "huge"], /--size must be one of/],

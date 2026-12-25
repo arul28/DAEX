@@ -33,6 +33,8 @@ export type CloudRefusal =
   /** An outside agent (ADE MCP) starting ADE Cloud work on the free plan (`outside_agent_free_plan`). */
   | "outside_agent_free"
   | "tier_limit"
+  /** Past the disk a Free account's computers may hold together (`FREE_PLAN_DISK_GB`). */
+  | "plan_disk"
   | "owner_limit"
   | "over_plan_limits";
 

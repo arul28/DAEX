@@ -233,9 +233,10 @@ export type CloudPhoneHeld = {
  * `gone` is no longer there (ended, or its token isn't good any more);
  * `unreadable` (busy with another call, or the provider didn't answer) may
  * still run. `code` names what the provider said, for a log or an error.
+ * `busy`: all its calls are in use, so it is on, but it did not say that it is ready yet.
  */
 export type CloudPhoneRead =
-  | { state: "starting" | "ready" }
+  | { state: "starting" | "ready"; busy?: true }
   | { state: "ended"; end: CloudPhoneRunEnd }
   | { state: "gone"; code: string }
   | { state: "unreadable"; code: string };
@@ -474,6 +475,16 @@ export const joinAnswers = (answers: readonly CloudPhoneToolAnswer[]): CloudPhon
   images: answers.flatMap((answer) => answer.images),
   stopNotice: [...answers].reverse().find((answer) => answer.stopNotice)?.stopNotice ?? null,
 });
+
+/**
+ * Removes a packed file after its upload. Windows can hold the file for a moment more: tried again (Node does that only
+ * with `recursive`, harmless on one file), then logged as `event`, never in place of the upload's own error.
+ */
+export async function removePackedFile(file: string, logger: CloudPhoneDriverContext["logger"], event: string): Promise<void> {
+  await fs.promises.rm(file, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
+    logger?.warn?.(event, { error: error instanceof Error ? error.message : String(error) });
+  });
+}
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

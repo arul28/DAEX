@@ -159,9 +159,7 @@ private struct WorkLeadShelfTile: View {
   }
 
   var body: some View {
-    let appearance = leadStatus.appearance
-    let urgency = leadStatus.urgency
-    return Button {
+    Button {
       ADEHaptics.light()
       onOpen()
     } label: {
@@ -169,10 +167,12 @@ private struct WorkLeadShelfTile: View {
         LeadAvatarView(
           lead: session.lead,
           seed: leadAvatarSeed(title: chatSummary?.title ?? session.title, sessionId: session.id),
-          appearance: appearance,
+          appearance: leadStatus.appearance,
           size: 54
         )
-        .overlay(alignment: .bottomTrailing) { badge(appearance, urgency: urgency) }
+        .overlay(alignment: .bottomTrailing) {
+          WorkLeadShelfBadge(status: leadStatus, crewCount: workingCrewCount)
+        }
 
         Text(title)
           .font(.caption.weight(.medium))
@@ -204,26 +204,6 @@ private struct WorkLeadShelfTile: View {
     .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 
-  /// The working crew's size, or a dot when the Lead needs a look.
-  @ViewBuilder
-  private func badge(_ appearance: LeadAvatarAppearance, urgency: WorkLeadUrgency) -> some View {
-    if appearance.state == .blocked {
-      Circle()
-        .fill(urgency == .failed ? ADEColor.danger : ADEColor.warning)
-        .frame(width: 10, height: 10)
-        .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 2))
-    } else if workingCrewCount > 0 {
-      Text("\(workingCrewCount)")
-        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-        .foregroundStyle(ADEColor.textPrimary)
-        .padding(.horizontal, 4)
-        .frame(minWidth: 17, minHeight: 17)
-        .background(ADEColor.raisedBackground, in: Capsule())
-        .overlay(Capsule().stroke(ADEColor.pageBackground, lineWidth: 2))
-        .offset(x: 3)
-    }
-  }
-
   private var accessibilityLabel: String {
     let appearance = leadStatus.appearance
     let urgency = leadStatus.urgency
@@ -239,6 +219,74 @@ private struct WorkLeadShelfTile: View {
       parts.append(mark.accessibilityLabel)
     }
     return parts.joined(separator: ", ")
+  }
+}
+
+/// What a Lead or its crew does, in the Work rows' own status marks. A solid
+/// disc of the page's color cuts each mark out of the avatar and draws no edge;
+/// a resting Lead has no mark. Mirrors desktop `LeadShelfBadge`.
+private struct WorkLeadShelfBadge: View {
+  let status: WorkLeadStatus
+  let crewCount: Int
+
+  private static let markSize: CGFloat = 16
+  private static let cutout: CGFloat = 2
+
+  var body: some View {
+    switch status.appearance.state {
+    case .blocked where status.urgency == .failed:
+      symbol("xmark.circle.fill", tint: ADEColor.danger)
+    case .blocked:
+      Circle()
+        .fill(ADEColor.activityText(for: .amber))
+        .frame(width: 10, height: 10)
+        .padding(Self.cutout)
+        .background(ADEColor.pageBackground, in: Circle())
+    case .working where crewCount > 0:
+      crewRing
+    case .working:
+      symbol("circle.dashed", tint: ADEColor.workingText)
+    case .waiting:
+      symbol("alarm", tint: ADEColor.textMuted)
+    case .idle where status.appearance.mood == .happy:
+      symbol("checkmark.circle.fill", tint: ADEColor.activityText(for: .emerald))
+    case .idle:
+      EmptyView()
+    }
+  }
+
+  private func symbol(_ name: String, tint: Color) -> some View {
+    Image(systemName: name)
+      .resizable()
+      .scaledToFit()
+      .fontWeight(.bold)
+      .foregroundStyle(tint)
+      .frame(width: Self.markSize, height: Self.markSize)
+      .padding(Self.cutout)
+      .background(ADEColor.pageBackground, in: Circle())
+      .offset(x: 3, y: 3)
+  }
+
+  /// The working mark drawn larger, with the number of crew at work inside.
+  private var crewRing: some View {
+    let text = crewCount > 99 ? "99+" : "\(crewCount)"
+    let diameter: CGFloat = 18
+    let dash = diameter * .pi / 8
+    return Circle()
+      .stroke(
+        ADEColor.workingText,
+        style: StrokeStyle(lineWidth: 1.7, lineCap: .round, dash: [dash * 0.44, dash * 0.56], dashPhase: dash * 0.22)
+      )
+      .frame(width: diameter, height: diameter)
+      .overlay {
+        Text(text)
+          .font(.system(size: text.count == 1 ? 11 : text.count == 2 ? 9 : 7, weight: .bold).monospacedDigit())
+          .foregroundStyle(ADEColor.workingText)
+          .fixedSize()
+      }
+      .padding(Self.cutout + 0.85)
+      .background(ADEColor.pageBackground, in: Circle())
+      .offset(x: 4, y: 4)
   }
 }
 
@@ -751,14 +799,34 @@ struct WorkLeadCustomizeSheet: View {
     self.session = session
     self.onChanged = onChanged
     let service = SyncService.shared
-    let initial = service?.currentLead(sessionId: session.id) ?? session.lead
+    let initial: SessionLeadConfig?
+    if let service {
+      switch service.currentLeadSnapshot(sessionId: session.id) {
+      case .listed(let lead):
+        initial = lead
+      case .unlisted:
+        initial = session.lead
+      }
+    } else {
+      initial = session.lead
+    }
     _draft = State(initialValue: LeadAvatarDraft(lead: initial, seed: leadAvatarSeed(title: session.title, sessionId: session.id)))
     _lastSyncedLead = State(initialValue: initial)
   }
 
-  /// The Lead as it is now in SyncService's local DB or live fleet/hub roster.
+  /// The Lead as it is now in SyncService's local DB or live fleet/hub roster,
+  /// distinguishing confirmed demotion (`.listed(nil)`) from `.unlisted`.
+  private var liveLeadSnapshot: WorkRemoteRosterLeadSnapshot {
+    syncService.currentLeadSnapshot(sessionId: session.id)
+  }
+
   private var liveLead: SessionLeadConfig? {
-    syncService.currentLead(sessionId: session.id)
+    if case .listed(let lead) = liveLeadSnapshot { return lead }
+    return nil
+  }
+
+  private var isConfirmedDemoted: Bool {
+    liveLeadSnapshot == .listed(nil)
   }
 
   @MainActor
@@ -767,11 +835,20 @@ struct WorkLeadCustomizeSheet: View {
     // on the host) or `demote()`: any picks made while `regenerate()` is
     // running stay in `draft` and flush cleanly once `adoptGenerated` lands.
     guard !saving, !requesting, !demoting else { return }
+    guard liveLead != nil else {
+      if isConfirmedDemoted { dismiss() }
+      return
+    }
     saving = true
     Task {
+      var demotedDuringSave = false
       // One save at a time, so quick taps land in order and the last one wins.
       while draft.hasPicks && !requesting && !demoting {
-        if let live = liveLead, live != lastSyncedLead {
+        guard let live = liveLead else {
+          demotedDuringSave = isConfirmedDemoted
+          break
+        }
+        if live != lastSyncedLead {
           lastSyncedLead = live
           draft.follow(live)
         }
@@ -795,6 +872,9 @@ struct WorkLeadCustomizeSheet: View {
         }
       }
       saving = false
+      if demotedDuringSave && !demoting {
+        dismiss()
+      }
       await onChanged()
     }
   }
@@ -802,6 +882,10 @@ struct WorkLeadCustomizeSheet: View {
   @MainActor
   private func regenerate() {
     guard !requesting, !saving, !demoting else { return }
+    guard liveLead != nil else {
+      if isConfirmedDemoted { dismiss() }
+      return
+    }
     requesting = true
     errorMessage = nil
     let requested = draft
@@ -810,6 +894,12 @@ struct WorkLeadCustomizeSheet: View {
       var didSucceed = false
       do {
         let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
+        guard liveLead != nil else {
+          requesting = false
+          if isConfirmedDemoted && !demoting { dismiss() }
+          await onChanged()
+          return
+        }
         lastSyncedLead = made
         draft.adoptGenerated(made, for: requested)
         didSucceed = true
@@ -819,12 +909,13 @@ struct WorkLeadCustomizeSheet: View {
         errorMessage = error.localizedDescription
       }
       requesting = false
-      if draft.hasPicks && !demoting {
+      if draft.hasPicks && !demoting && liveLead != nil {
         // Flush any color/finish picks tapped while the host was drawing,
         // even if generation failed, so user edits are never stranded.
         // Preserve a generation failure banner when flushing picks succeeds.
         save(clearingError: didSucceed)
       } else {
+        if isConfirmedDemoted && !demoting { dismiss() }
         await onChanged()
       }
     }
@@ -832,7 +923,7 @@ struct WorkLeadCustomizeSheet: View {
 
   @MainActor
   private func demote() {
-    guard !demoting, !saving, !requesting else { return }
+    guard !demoting, !saving, !requesting, !isConfirmedDemoted else { return }
     demoting = true
     errorMessage = nil
     Task {
@@ -850,7 +941,9 @@ struct WorkLeadCustomizeSheet: View {
   }
 
   var body: some View {
-    let live = liveLead
+    let snapshot = liveLeadSnapshot
+    let live: SessionLeadConfig? = if case .listed(let lead) = snapshot { lead } else { nil }
+    let isDemoted = snapshot == .listed(nil)
     let effectiveLead = live ?? lastSyncedLead ?? session.lead
     let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
     NavigationStack {
@@ -862,10 +955,11 @@ struct WorkLeadCustomizeSheet: View {
               draft: $draft,
               // Also while a drawing asked for before this sheet opened runs.
               isGenerating: requesting || effectiveLead?.avatar.generating == true,
-              canRegenerate: !saving && !demoting,
+              canRegenerate: live != nil && !saving && !demoting,
               onPick: { save() },
               onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? { regenerate() } : nil
             )
+            .disabled(live == nil)
           }
 
           Button(role: .destructive, action: { demote() }) {
@@ -875,7 +969,7 @@ struct WorkLeadCustomizeSheet: View {
           }
           .buttonStyle(.bordered)
           .tint(ADEColor.danger)
-          .disabled(demoting || saving || requesting)
+          .disabled(isDemoted || demoting || saving || requesting)
         }
         .padding(16)
       }
@@ -930,10 +1024,19 @@ struct WorkLeadCustomizeSheet: View {
           Button("Done") { dismiss() }
         }
       }
-      .onChange(of: live) { _, now in
-        guard let now, now != lastSyncedLead, !saving, !requesting else { return }
-        lastSyncedLead = now
-        draft.follow(now)
+      .onChange(of: snapshot, initial: true) { _, now in
+        switch now {
+        case .listed(let lead):
+          guard let lead else {
+            if !demoting { dismiss() }
+            return
+          }
+          guard lead != lastSyncedLead, !saving, !requesting else { return }
+          lastSyncedLead = lead
+          draft.follow(lead)
+        case .unlisted:
+          break
+        }
       }
       // Observe remote fleet updates via `.task(id:)` instead of constructing a
       // Combine publisher inside `init` so parent `.sheet` re-evaluations never
@@ -942,19 +1045,20 @@ struct WorkLeadCustomizeSheet: View {
       .task(id: "\(session.id)|\(syncService.machineFleet == nil)") {
         guard let fleet = syncService.machineFleet else { return }
         let sessionId = session.id
-        var lastObserved: SessionLeadConfig?
-        var hasObserved = false
+        var lastObserved: WorkRemoteRosterLeadSnapshot?
         for await machines in fleet.$machines.values {
-          var found: SessionLeadConfig?
-          if case .listed(let lead) = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines) {
-            found = lead
-          }
-          if hasObserved && found == lastObserved { continue }
-          hasObserved = true
-          lastObserved = found
-          if let now = found, now != lastSyncedLead, !saving, !requesting {
-            lastSyncedLead = now
-            draft.follow(now)
+          let observed = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
+          if observed == lastObserved { continue }
+          lastObserved = observed
+          if case .listed(let lead) = observed {
+            guard let lead else {
+              if !demoting { dismiss() }
+              continue
+            }
+            if lead != lastSyncedLead && !saving && !requesting {
+              lastSyncedLead = lead
+              draft.follow(lead)
+            }
           }
         }
       }

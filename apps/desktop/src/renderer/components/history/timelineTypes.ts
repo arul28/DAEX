@@ -186,25 +186,3 @@ export type WIPNode = {
   operations: OperationRecord[];
   color: string;
 };
-
-// ── Event Relationship ───────────────────────────────────────────
-
-export type EventRelationship = {
-  sourceEventId: string;
-  targetEventId: string;
-  /** Type of relationship */
-  type: "caused" | "followed" | "related";
-};
-
-// ── Minimap Data ─────────────────────────────────────────────────
-
-export type MinimapBucket = {
-  /** Start time of the bucket */
-  startTime: number;
-  /** End time of the bucket */
-  endTime: number;
-  /** Number of events in this bucket */
-  count: number;
-  /** Breakdown by category */
-  categories: Partial<Record<EventCategory, number>>;
-};

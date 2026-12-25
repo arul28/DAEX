@@ -19,10 +19,10 @@ import {
   webSignupEntry,
   webSignupSource,
 } from "../preConnectAnalytics";
+import { isAppRoute, WELCOME_PATH } from "./appRoutes";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
-import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
-import { readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
+import { readPendingPage, readPendingTarget, stashPendingPage, stashPendingTarget } from "./pendingTarget";
 import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
@@ -34,34 +34,19 @@ import {
   triggerManualChunkReload,
 } from "../../lib/staleChunkReload";
 
-const WELCOME_PATH = "/work";
+/** Retired routes that must not survive a reload. */
 const LEGACY_PATHS = new Set(["/pair", "/hub"]);
-const APP_ROUTE_ROOTS = [
-  "/work",
-  "/activity",
-  "/attention",
-  "/lanes",
-  "/files",
-  "/prs",
-  "/history",
-  "/automations",
-  "/cto",
-  "/settings",
-  "/chats",
-  "/shared",
-  "/bots",
-  "/upstream",
-];
 
-function isAppRoute(pathname: string): boolean {
-  return APP_ROUTE_ROOTS.some((root) => pathname === root || pathname.startsWith(`${root}/`));
-}
-
+/** The computer a `/sign-in?continue=` page finishes a sign-in for (`withWebSignInSurface`); a suggestion the account server checks. */
 function handoffSignupSurface(search: string): "desktop" | "cli" | null {
   const surface = new URLSearchParams(search).get("surface");
   return surface === "desktop" || surface === "cli" ? surface : null;
 }
 
+/**
+ * DAEX's own sign-in card for the signed-out page. Undefined when this build
+ * has no Clerk configuration; the card then shows its one button.
+ */
 function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: boolean, landingUrl: string): ClerkSignInSetup | undefined {
   const fapiBase = accountClient.clerkFrontendApiBase();
   if (!fapiBase) return undefined;
@@ -171,6 +156,10 @@ export function WebClientBoot() {
       const path = window.location.pathname;
       const landingUrl = window.location.href;
       const signInRoute = path === WEB_CLIENT_SIGN_IN_PATH || path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
+      // A sign-in started on a computer (the desktop app, `daex login`) opens
+      // this page with its authorize URL in `?continue=`. The card signs the
+      // person in to Clerk and goes on there; this browser's own DAEX Web
+      // session, signed in or not, plays no part.
       const handoff = signInRoute ? accountClient.signInHandoff(window.location.search) : null;
       const handoffFapiBase = handoff ? accountClient.clerkFrontendApiBase() : null;
       if (handoff) {
@@ -180,6 +169,9 @@ export function WebClientBoot() {
         Object.assign(window.ade, {
           account: {
             ...account,
+            // The card's fallback button (Clerk unreachable) must finish the
+            // computer's sign-in on Clerk's own page, not sign this browser in
+            // to DAEX Web.
             startLogin: async () => {
               window.location.assign(handoff.hostedUrl);
               return {
@@ -190,6 +182,7 @@ export function WebClientBoot() {
             },
           },
         });
+        // `?surface=` goes along to Google, GitHub or Apple and back, where a new account is made.
         const handoffSurface = handoffSignupSurface(window.location.search);
         // The computer's sign-in carries its code on this address, never in this browser's own held code.
         const handoffPromo = codeInUrl?.kind === "promo" ? codeInUrl.code : null;
@@ -237,6 +230,8 @@ export function WebClientBoot() {
 
       const resumeOAuth = path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
       if (signInRoute) window.history.replaceState(null, "", WELCOME_PATH);
+      // A link in this URL replaces any stored one. A stored link keeps its own
+      // age, so revisiting DAEX Web does not keep an abandoned link alive.
       const linkInUrl = path === "/open" || isAppRoute(path);
       const searchAtBoot = window.location.search;
       const wasCallback = path === "/account/callback";
@@ -263,8 +258,7 @@ export function WebClientBoot() {
             const parsed = path === "/open"
               ? parseOpenTarget(searchAtBoot)
               : parseWebPath(`${path}${searchAtBoot}`);
-            if (isUpstreamRoute(path)) stashPendingUpstreamPage(path);
-            else stashPendingTarget(parsed);
+            stashPendingTarget(parsed);
             return parsed;
           })
         : Promise.resolve(readPendingTarget());
@@ -276,6 +270,9 @@ export function WebClientBoot() {
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
+        // A page with no deeplink target (Settings, Scouts, Activity, Upstream)
+        // waits for the sign-in too. Signed in, the address itself opens it.
+        if (linkInUrl && !pendingTarget) stashPendingPage(landingUrl);
         if (inviteInUrl) holdPendingInvite(inviteInUrl, { linked: true });
         captureWebClientOpened(null);
         // Prune any previous account's cached catalogs and account-owned
@@ -290,13 +287,16 @@ export function WebClientBoot() {
         if (disposed) return;
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
-        const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingUpstreamPage()) != null || peekCloudLink() != null;
+        // A link waits for the sign-in; the card says so.
+        const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingPage()) != null || peekCloudLink() != null;
+        // The sign-in came back and failed: the card says why.
+        const callbackFailure = wasCallback && snapshot.state === "auth_expired" ? snapshot.message : null;
         const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
         captureWebPreConnectStep("gate_viewed", null);
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} callbackFailure={callbackFailure} invite />;
           },
         });
         return;

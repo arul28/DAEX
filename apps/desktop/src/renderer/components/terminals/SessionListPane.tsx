@@ -11,7 +11,7 @@ import { isHiddenFromWork } from "../../../shared/types/sessions";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { openLanePr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
 import { LanePrBadge } from "./LanePrBadge";
-import type { SessionContextMenuLaneActions, SessionContextMenuOpenIn } from "./SessionContextMenu";
+import type { SessionContextMenuExtras, SessionContextMenuLaneActions } from "./SessionContextMenu";
 import { boundMachineLanePrs, laneHasAnyPr, lanePrsForMachine, NO_LANE_PRS, useLanePrsByLaneId } from "./useLanePrs";
 import { useArchivedMissingLaneIds } from "./useArchivedMissingLanes";
 import {
@@ -49,7 +49,6 @@ import { settleLifecyclePatch, unsettleLifecyclePatch } from "../../lib/sessionL
 import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { resolveLaneAccentColor } from "../../../shared/laneColorPalette";
-import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { LaneCloudMarker } from "./LaneMachineMarker";
 import { isCloudConnectionTarget, isSavedChatsMachineId } from "../../state/cloudSavedChats";
 import { laneCloudProvider } from "../../../shared/cloudLanes";
@@ -89,6 +88,7 @@ import {
   collectWorkGroupFocus,
   countDoneAgentSessions,
   floatReturnedLanes,
+  isVisibleEffectiveLead,
   mergeNestedChildToRootParentMaps,
   selectFocusQueueSlices,
   workFocusQueueBuckets,
@@ -105,7 +105,7 @@ import {
   parseIsoTimestampCached,
   summarizeLaneFocusCached,
 } from "./sessionListPerfHelpers";
-import { memoWithLatestHandlers } from "../../lib/stableIdentity";
+import { memoWithLatestHandlers, useLatestCallback } from "../../lib/stableIdentity";
 import { useWorkLaneReturnState } from "./useWorkLaneReturnState";
 import {
   EMPTY_WORK_SESSION_FILTERS,
@@ -166,7 +166,7 @@ import {
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
 import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
-import { managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
+import { isEffectiveLeadSession, managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -1369,6 +1369,28 @@ function reportSettleFailures(
   });
 }
 
+function canOfferLaneMenu(lane: LaneSummary | null | undefined): lane is LaneSummary {
+  return Boolean(lane && !lane.archivedAt && lane.worktreeAvailable !== false);
+}
+
+/** Resolve on demand. A foreign lane must never borrow the tab's binding or pin key. */
+export function resolveLaneMenuForRow(
+  lane: LaneSummary | null | undefined,
+  foreign: { machineId: string; binding?: OpenProjectBinding | null } | undefined,
+  pins: Pick<SessionContextMenuLaneActions, "onToggleWorkPin" | "workPinnedLaneIds">,
+): Pick<SessionContextMenuExtras, "laneType" | "laneActions" | "fallbackWorktreePath"> {
+  const routable = !foreign || foreign.binding != null;
+  return {
+    laneType: lane?.laneType,
+    // An archive can still have a usable folder, even without management actions.
+    fallbackWorktreePath: routable && lane?.archivedAt && lane.worktreeAvailable !== false ? lane.worktreePath : null,
+    laneActions: routable && canOfferLaneMenu(lane) ? {
+      lane,
+      ...pins,
+    } : null,
+  };
+}
+
 export const SessionListPane = React.memo(function SessionListPane({
   lanes: lanesProp,
   runningFiltered,
@@ -1505,26 +1527,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   onContextMenu: (
     session: TerminalSessionSummary,
     e: React.MouseEvent,
-    binding?: OpenProjectBinding | null,
-    machineName?: string | null,
-    /**
-     * Set only for a singleton lane's card. That row has no lane divider above
-     * it, so its session menu is the only surface left that can reach lane
-     * management — the menu appends a lane section when this is present.
-    */
-    laneActions?: SessionContextMenuLaneActions | null,
-    openIn?: SessionContextMenuOpenIn | null,
-    laneType?: LaneSummary["laneType"] | null,
-    /** Why the board files this row under Waiting, foreign machines included. */
-    waitingReason?: WorkBoardWaitingReason | null,
-    /**
-     * When set, live-machine mutations are unavailable (computer asleep,
-     * reconnecting, offline, or lane deleting) so the menu renders only safe
-     * local actions like Copy session ID, Copy deep link, Pin, and Open in web.
-     */
-    readOnlyReason?: string | null,
-    /** Owning foreign machine slot id when right-clicked from another machine's slice. */
-    machineId?: string | null,
+    extras: SessionContextMenuExtras,
   ) => void;
   sessionListOrganization: WorkSessionListOrganization;
   setSessionListOrganization: (v: WorkSessionListOrganization) => void;
@@ -1870,10 +1873,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   const [foreignFilingEpoch, setForeignFilingEpoch] = useState(0);
   const foreignFilingNowMs = useMemo(() => {
     // Epoch covers the standalone fallback timer. The Work path supplies a
-    // complete filing map and never arms that timer, so reading the map here
-    // is what lets nesting share the same tick that moved a parent out of
-    // snoozedFiltered — otherwise nowMs stays at mount time and a lapsed
-    // snooze still looks live to quiet-parent pull-up.
+    // complete filing map whose reference changes whenever a bucket transition
+    // (including snooze expiry) moves a parent out of `snoozedFiltered`, so
+    // nesting shares that transition instead of sticking at mount time.
     void foreignFilingEpoch;
     void effectiveFilingBucketsProp;
     return Date.now();
@@ -1894,6 +1896,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     const timer = window.setTimeout(() => setForeignFilingEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
   }, [effectiveFilingBucketsProp, foreignFilingEpoch, foreignSessionsForFiling]);
+  const optimisticLeadVersion = useOptimisticLeadVersion();
+  const isEffectiveLead = useCallback((session: TerminalSessionSummary) => {
+    void optimisticLeadVersion;
+    return isEffectiveLeadSession(session);
+  }, [optimisticLeadVersion]);
+
   const filingBucketsForForeignSessions = useCallback(
     (sessions: readonly TerminalSessionSummary[]) => {
       // The Work hook's map covers the retained cross-machine roster. If a
@@ -1905,9 +1913,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       ) {
         return effectiveFilingBucketsProp;
       }
-      return effectiveSessionFilingBuckets(sessions, foreignFilingNowMs);
+      return effectiveSessionFilingBuckets(sessions, foreignFilingNowMs, isEffectiveLead);
     },
-    [effectiveFilingBucketsProp, foreignFilingNowMs],
+    [effectiveFilingBucketsProp, foreignFilingNowMs, isEffectiveLead],
   );
   const [settleUndo, setSettleUndo] = useState<{ groups: SettleMachineGroup[]; count: number } | null>(null);
   const {
@@ -2155,8 +2163,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   // lane where everything is snoozed but one
   // row has raised its hand is not snoozed here either, for free.
   const localEffectiveFilingBuckets = useMemo(
-    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered),
-    [allSessionsUnfiltered, effectiveFilingBucketsProp],
+    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered, foreignFilingNowMs, isEffectiveLead),
+    [allSessionsUnfiltered, effectiveFilingBucketsProp, foreignFilingNowMs, isEffectiveLead],
   );
   const unfilteredQuietBuckets = useMemo(() => {
     const snoozed = new Set<string>();
@@ -2276,22 +2284,15 @@ export const SessionListPane = React.memo(function SessionListPane({
     return ids;
   }, [allSessions, visibleForeignRows]);
 
-  const optimisticLeadVersion = useOptimisticLeadVersion();
-  const isEffectiveLead = useCallback((session: TerminalSessionSummary) => {
-    void optimisticLeadVersion;
-    return Boolean(resolveEffectiveLead(session.id, session.lead));
-  }, [optimisticLeadVersion]);
-
   /**
    * Leads that sit on the top Leads shelf, read from the unfiltered roster. A
    * lane or group never lists them, so they must not decide its quietness,
    * focus shelf, or place — also while a search or chip hides the Lead itself.
    */
   const unfilteredActiveLeadIdSet = useMemo<ReadonlySet<string>>(() => {
-    void optimisticLeadVersion;
     const ids = new Set<string>();
     const add = (session: TerminalSessionSummary) => {
-      if (!session.archivedAt && resolveEffectiveLead(session.id, session.lead)) ids.add(session.id);
+      if (!session.archivedAt && !isHiddenFromWork(session) && isEffectiveLead(session)) ids.add(session.id);
     };
     for (const session of allSessionsUnfiltered) {
       if (!unfilteredQuietIdSet.has(session.id)) add(session);
@@ -2304,7 +2305,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
     }
     return ids.size > 0 ? ids : EMPTY_STRING_SET;
-  }, [allSessionsUnfiltered, filingBucketsForForeignSessions, foreignRows, optimisticLeadVersion, unfilteredQuietIdSet]);
+  }, [allSessionsUnfiltered, filingBucketsForForeignSessions, foreignRows, isEffectiveLead, unfilteredQuietIdSet]);
 
   // Same-lane `spawnKind: "subagent"` chats (and Lead cross-lane / cross-machine
   // managed children) nest under the parent in by-lane list mode only. When a
@@ -2949,15 +2950,19 @@ export const SessionListPane = React.memo(function SessionListPane({
       seenAtBySessionId: workSeenAtBySessionId,
       busySubagentParentIds,
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
+      sessionById: clockSessionById,
+      isLead: isEffectiveLead,
       nowMs: stallNowMs,
     });
   }, [
     allSessionsUnfiltered,
     busySubagentParentIds,
+    clockSessionById,
     clockSessions,
     filingBucketsForForeignSessions,
     foldBusyLanesActive,
     foreignRows,
+    isEffectiveLead,
     localEffectiveFilingBuckets,
     stallNowMs,
     unfilteredActiveLeadIdSet,
@@ -3045,6 +3050,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       rootIds: unfoldedRoots,
       excludeIds: unfilteredActiveLeadIdSet,
       stopAtIds: unfilteredActiveLeadIdSet,
+      shouldStopAt: (id) => isVisibleEffectiveLead(clockSessionById.get(id), isEffectiveLead),
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       into: owned,
     });
@@ -3056,7 +3062,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     return next;
   }, [
     allSessionsUnfiltered,
+    clockSessionById,
     foreignRows,
+    isEffectiveLead,
     unfilteredActiveLeadIdSet,
     unfilteredCrossRosterNestedToRoot,
     unfilteredForeignNestingByCompositeId,
@@ -3087,6 +3095,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       ],
       rootIds: unfilteredActiveLeadIdSet,
       stopAtIds: unfilteredActiveLeadIdSet,
+      shouldStopAt: (id) => isVisibleEffectiveLead(clockSessionById.get(id), isEffectiveLead),
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       into: owned,
     });
@@ -3098,7 +3107,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     return next;
   }, [
     allSessionsUnfiltered,
+    clockSessionById,
     foreignRows,
+    isEffectiveLead,
     unfilteredActiveLeadIdSet,
     unfilteredCrossRosterNestedToRoot,
     unfilteredForeignNestingByCompositeId,
@@ -4044,15 +4055,10 @@ export const SessionListPane = React.memo(function SessionListPane({
      * identity the header used to carry is not simply lost.
      */
     showLaneIdentity?: boolean;
-    /**
-     * The other two things the omitted divider used to carry: its PR badge and
-     * its context menu. Both ride along with `showLaneIdentity` so a singleton
-     * lane loses no capability, only chrome.
-     */
+    /** A headerless card also carries the lane's PR badge. */
     lanePr?: PrSummary | null;
     lanePrs?: PrSummary[];
     onOpenLanePrs?: () => void;
-    laneActions?: SessionContextMenuLaneActions | null;
     /**
      * The lane's machine. The row shows no machine; its hover card names it.
      * Handed down so every card in a lane resolves the machine the same way.
@@ -4089,7 +4095,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     window.requestAnimationFrame(() => openPrInChatToolsPane(request));
   };
 
-  const resolveSessionMenuState = (
+  const sessionDisabledReason = (
     session: TerminalSessionSummary,
     foreignRow: CrossMachineLaneRow | undefined,
   ) => {
@@ -4113,17 +4119,37 @@ export const SessionListPane = React.memo(function SessionListPane({
         updating: updatingMachines.get(machineIdOfSlot(foreignRow.machineId)) ?? null,
       })
       : null;
-    const disabledReason = machineBlocked
+    return machineBlocked
       ?? (laneDeleteProgress ? `${getLaneDeleteStatusLabel(laneDeleteProgress)} lane` : null);
-    // A DAEX Cloud computer that is not awake has its own full menu: the
-    // account takes the changes. A lane being deleted takes none.
-    const cloudAtRest = !disabledReason
-      && cloudMachineKeyAtRest(foreignRow?.binding ?? resolveSessionRuntimePin(session)) != null;
-    const readOnlyReason = cloudAtRest
+  };
+
+  // Cards, board tiles and leads all open the same menu. Build its lane data
+  // only on the gesture, not once per card on every list refresh.
+  const openRowContextMenu = useLatestCallback((
+    session: TerminalSessionSummary,
+    event: React.MouseEvent,
+    foreignRow?: CrossMachineLaneRow,
+    lead?: WorkLeadShelfItem,
+  ) => {
+    event.preventDefault();
+    const owner = foreignRow ?? (lead?.machineId ? lead : undefined);
+    const lane = foreignRow?.lane ?? (owner ? undefined : laneById.get(session.laneId));
+    const disabledReason = sessionDisabledReason(session, foreignRow);
+    // The account handles a resting Cloud computer's actions. A lane being
+    // deleted still takes none.
+    const atRest = !disabledReason && cloudMachineKeyAtRest(owner?.binding ?? resolveSessionRuntimePin(session)) != null;
+    const readOnlyReason = atRest
       ? null
       : resolveSessionMenuReadOnlyReason({ disabledReason, reconnectingMachineName, foreignRow });
-    return { disabledReason, cloudAtRest, readOnlyReason };
-  };
+    onContextMenu(session, event, {
+      binding: owner?.binding,
+      machineName: owner?.machineName,
+      machineId: owner?.machineId,
+      ...resolveLaneMenuForRow(lane, foreignRow, { onToggleWorkPin: toggleWorkLanePinned, workPinnedLaneIds }),
+      waitingReason: boardUnion.waitingReasons.get(session.id) ?? workBoardWaitingReasons.get(session.id) ?? null,
+      readOnlyReason,
+    });
+  });
 
   const renderCardCore = (session: TerminalSessionSummary, options?: RenderCardOptions) => {
     const isFirst = !sessionItemAnchorEmitted;
@@ -4142,7 +4168,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       : [];
     const sessionPr = sessionLane ? selectPrimaryLanePr(sessionLane, sessionLanePrs) : null;
     const laneNote = laneMarkOf(foreignRow, session.laneId);
-    const { disabledReason, cloudAtRest, readOnlyReason } = resolveSessionMenuState(session, foreignRow);
+    const disabledReason = sessionDisabledReason(session, foreignRow);
     const card = (
       <SessionCard
         key={session.id}
@@ -4189,27 +4215,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           return undefined;
         }}
         selectOnPress={selectOnPress}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          const openIn = resolveOpenInTarget({
-            worktreePath: sessionLane?.worktreePath,
-            binding: foreignRow?.binding ?? projectBinding,
-          });
-          onContextMenu(
-            session,
-            e,
-            foreignRow?.binding,
-            foreignRow?.machineName,
-            // Asleep, the lane's own actions are in every row's menu.
-            options?.laneActions ?? (cloudAtRest && foreignRow ? foreignSingletonLaneActions(foreignRow) : null),
-            // Every row offers "Open in", singleton or grouped: one menu shape.
-            openIn ?? null,
-            sessionLane?.laneType,
-            boardUnion.waitingReasons.get(session.id) ?? null,
-            readOnlyReason,
-            foreignRow?.machineId ?? null,
-          );
-        }}
+        onContextMenu={(event) => openRowContextMenu(session, event, foreignRow)}
         compact={options?.compact}
         showLaneIdentity={showLaneIdentity}
         lanePr={options?.lanePr}
@@ -4339,44 +4345,6 @@ export const SessionListPane = React.memo(function SessionListPane({
       );
     }
     return chunks;
-  };
-
-  /**
-   * A board tile's body.
-   *
-   * Deliberately `renderCardCore` with the SINGLETON options — the same shape a
-   * lane with exactly one session renders in the list. That form is the one
-   * that carries the lane identity, the lane's PR badge and the lane menu on
-   * the card itself, which is exactly what a board card needs: there is no lane
-   * divider above it to inherit any of that from.
-   *
-   * Consequence worth stating: left click, right click (the shared
-   * `SessionContextMenu`, lane section included), the hover card, the provider
-   * glyph, the CTO/lineage chip and the cross-fading note line are not
-   * reimplemented here. There is no second code path to keep in sync.
-   */
-  const foreignSingletonLaneActions = (
-    row: CrossMachineLaneRow,
-  ): SessionContextMenuLaneActions | null => {
-    const binding = row.binding;
-    if (!binding) return null;
-    return {
-      laneId: row.lane.id,
-      laneName: row.lane.name,
-      lane: row.lane,
-      binding,
-      machineId: row.machineId,
-      onToggleWorkPin: toggleWorkLanePinned,
-      workPinnedLaneIds,
-      workPinLaneId: `${row.machineId}:${row.lane.id}`,
-      open: ({ x, y }) => triggerForeignLaneContextMenu(
-        row.lane,
-        binding,
-        row.machineName,
-        row.machineId,
-        { preventDefault: () => {}, clientX: x, clientY: y },
-      ),
-    };
   };
 
   /**
@@ -5041,10 +5009,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               // the row it hides, and the shelf this group files into already says
               // which tier it is in.
               //
-              // The lone card inherits everything the divider would have carried:
-              // the lane identity, the machine marker, the PR badge, and — via the
-              // session context menu — the lane menu, which would otherwise have no
-              // right-click target.
+              // The lone card inherits the lane identity, machine marker and PR badge.
               ? renderCards(list, {
                   showLaneIdentity: true,
                   lanePr: primaryPr,
@@ -5056,21 +5021,6 @@ export const SessionListPane = React.memo(function SessionListPane({
                   })}`),
                   machineMarker,
                   laneCloud: laneCloudProvider(lane),
-                  laneActions: {
-                    laneId: lane.id,
-                    laneName: lane.name,
-                    lane,
-                    onToggleWorkPin: toggleWorkLanePinned,
-                    workPinnedLaneIds,
-                    workPinLaneId: lane.id,
-                    // Anchored at the session menu's own position, so the lane menu
-                    // opens where the user right-clicked rather than jumping.
-                    open: ({ x, y }) => triggerLaneContextMenu(lane.id, {
-                      preventDefault: () => {},
-                      clientX: x,
-                      clientY: y,
-                    }),
-                  },
                 })
               : renderLaneSessionLists(lane.id, list, {
                   quiet: laneQuiet,
@@ -5183,10 +5133,6 @@ export const SessionListPane = React.memo(function SessionListPane({
       nesting,
       markNesting: fullNesting,
     };
-    // The lane menu would otherwise have no right-click target once the divider
-    // is gone. Same rescue `renderLaneGroup` performs for a local singleton,
-    // routed through the foreign menu so its actions stay binding-aware.
-    const singletonLaneActions = foreignSingletonLaneActions(row);
     return (
       <StickyGroupHeader
         key={compositeLaneId}
@@ -5233,7 +5179,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         groupDropActive={dragOverLaneKey === compositeLaneId}
         laneNote={laneNoteOf(row, row.lane.id)}
         onToggleCollapsed={() => toggleLaneSectionCollapsed(compositeLaneId, laneQuiet)}
-        onContextMenu={row.binding
+        onContextMenu={row.binding && !deleteProgress
           ? (event) => triggerForeignLaneContextMenu(
             row.lane,
             row.binding!,
@@ -5256,7 +5202,6 @@ export const SessionListPane = React.memo(function SessionListPane({
               machineMarker: headerMarker,
               nesting,
               markNesting: fullNesting,
-              ...(singletonLaneActions ? { laneActions: singletonLaneActions } : {}),
             })
           : isQuietLaneShelf(shelf)
           // Inside a quiet shelf, and therefore flat — the same rule as
@@ -6768,6 +6713,19 @@ export const SessionListPane = React.memo(function SessionListPane({
                           data-testid={`work-group-lane-rail-${cluster.laneKey}`}
                         >
                           <div
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              const { session, foreignRow } = cluster.items[0]!;
+                              const lane = foreignRow?.lane ?? laneById.get(session.laneId);
+                              if (!canOfferLaneMenu(lane)) return;
+                              const key = foreignRow ? foreignLaneKey(foreignRow.machineId, lane.id) : lane.id;
+                              if (deleteProgressByLaneId[key]) return;
+                              if (!foreignRow) {
+                                triggerLaneContextMenu(lane.id, event);
+                              } else if (foreignRow.binding) {
+                                triggerForeignLaneContextMenu(lane, foreignRow.binding, foreignRow.machineName, foreignRow.machineId, event);
+                              }
+                            }}
                             draggable={clusterDraggable}
                             onDragStart={clusterDraggable ? (event) => {
                               const sessionIds = cluster.items.map((m) => m.session.id);
@@ -7482,29 +7440,10 @@ export const SessionListPane = React.memo(function SessionListPane({
     ],
   );
 
-  const handleBoardContextMenuSession = useCallback(
+  const handleBoardContextMenuSession = useLatestCallback(
     (session: TerminalSessionSummary, event: React.MouseEvent) => {
-      event.preventDefault();
-      const foreignRow = boardUnion.sessionRow.get(session.id);
-      const lane = foreignRow?.lane ?? laneById.get(session.laneId) ?? null;
-      const openIn = resolveOpenInTarget({
-        worktreePath: lane?.worktreePath,
-        binding: foreignRow?.binding ?? projectBinding,
-      });
-      onContextMenu(
-        session,
-        event,
-        foreignRow?.binding,
-        foreignRow?.machineName,
-        foreignRow && cloudMachineKeyAtRest(foreignRow.binding) ? foreignSingletonLaneActions(foreignRow) : null,
-        openIn ?? null,
-        lane?.laneType,
-        boardUnion.waitingReasons.get(session.id) ?? null,
-        null,
-        foreignRow?.machineId ?? null,
-      );
+      openRowContextMenu(session, event, boardUnion.sessionRow.get(session.id));
     },
-    [boardUnion.sessionRow, boardUnion.waitingReasons, laneById, onContextMenu, projectBinding],
   );
 
   const boardElement = isBoard && boardUnion.buckets ? (
@@ -7967,27 +7906,10 @@ export const SessionListPane = React.memo(function SessionListPane({
                 onSelectSession(item.session.id, event, rangeIds ?? renderedSessionIds, item.binding ?? undefined);
               }}
               onContextMenuLead={(item, event) => {
-                event.preventDefault();
-                const foreignRow = item.machineId ? foreignRowBySessionId.get(item.session.id) : undefined;
-                const lane = foreignRow?.lane
-                  ?? (item.machineId ? null : laneById.get(item.session.laneId) ?? null);
-                const openIn = resolveOpenInTarget({
-                  worktreePath: lane?.worktreePath,
-                  binding: foreignRow?.binding ?? item.binding ?? projectBinding,
-                });
-                const { cloudAtRest, readOnlyReason } = resolveSessionMenuState(item.session, foreignRow);
-                onContextMenu(
-                  item.session,
-                  event,
-                  foreignRow?.binding ?? item.binding ?? undefined,
-                  foreignRow?.machineName ?? item.machineName ?? undefined,
-                  cloudAtRest && foreignRow ? foreignSingletonLaneActions(foreignRow) : null,
-                  openIn ?? null,
-                  lane?.laneType ?? null,
-                  boardUnion.waitingReasons.get(item.session.id) ?? workBoardWaitingReasons.get(item.session.id) ?? null,
-                  readOnlyReason,
-                  foreignRow?.machineId ?? item.machineId ?? null,
-                );
+                const foreignRow = item.machineId
+                  ? foreignRows.find((row) => row.machineId === item.machineId && row.lane.id === item.session.laneId)
+                  : undefined;
+                openRowContextMenu(item.session, event, foreignRow, item);
               }}
             />
             {isByTime

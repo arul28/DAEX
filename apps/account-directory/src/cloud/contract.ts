@@ -110,7 +110,7 @@ import type { CloudPlanId } from "./billingPaths";
  * every size but Small. At 0 hours no computer that uses hours wakes; a
  * Small one still does, except on an account with no free plan (a refused
  * or held free plan), where nothing wakes. Since Pricing v2 there is no
- * account-wide disk: `over_plan_disk` is never sent. The work of a resting computer is in its lane backups
+ * disk that stops a wake: `over_plan_disk` is never sent. The work of a resting computer is in its lane backups
  * (`laneBackups.ts`), which read with no wake.
  * `DELETE /cloud/instances/:id` takes `{ who, reason }`, recorded in the log.
  * With `{ keepLane: { branchRef } }` the lane the computer was made for
@@ -163,8 +163,9 @@ import type { CloudPlanId } from "./billingPaths";
  * (a wake waits a few seconds for one to fall asleep first); its message
  * never names a plan.
  * A disk refusal is `disk_limit` with `error.reason`
- * (`CloudDiskRefusalReason`): since Pricing v2 only `tier_limit` (past the
- * size's own disk) or `unavailable`.
+ * (`CloudDiskRefusalReason`): `tier_limit` (past the size's own disk),
+ * `plan_disk` (past what a Free account's computers may hold together) or
+ * `unavailable`.
  * An outside agent (ADE MCP) starting ADE Cloud work on the free plan (a
  * `past_due` plan included) is refused with 403 `outside_agent_free_plan`.
  * It is known by the lane metadata `ade_made_by_agent: "mcp"` (create, copy,
@@ -1209,8 +1210,9 @@ export type CloudShapeAsk = {
  * What a plan includes (Pricing v2; `docs/features/ade-cloud/README.md`, "Plans, credits and sizes"):
  * how many cloud computers the account may have, asleep or not
  * (`computerLimit`), and a month's hours for the sizes bigger than Small.
- * Small computers never use hours. There is no account-wide disk: each size
- * has its own disk maximum (`CloudCatalog.sizes[].diskMaxGb`).
+ * Small computers never use hours. Each size has its own disk maximum
+ * (`CloudCatalog.sizes[].diskMaxGb`); Free has one for the whole account too,
+ * which a refusal names (`plan_disk`).
  */
 export type CloudPlanFacts = {
   /** A month's hours, in thousandths of a Medium-hour. Small computers never use them. */
@@ -1219,8 +1221,7 @@ export type CloudPlanFacts = {
    * For builds before Pricing v2 only, which show this as the plan's disk
    * shared by all computers and check their own disk grows against it. Set
    * to `computerLimit` x the largest size's `diskMaxGb`, so such a build never
-   * refuses a grow this server allows (each size's own disk maximum is the
-   * only disk limit now). New builds never read or show it.
+   * refuses a grow this server allows. New builds never read or show it.
    */
   diskGb: number;
   priceUsd: number;
@@ -1322,9 +1323,10 @@ export type CloudExtraDiskState = "off" | "asked" | "on";
 /**
  * Why a disk grow, a create or a copy was refused with code `disk_limit`
  * (`error.reason`). A client that doesn't know a reason shows `error.message`,
- * which is always a plain sentence. Pricing v2 servers send only
+ * which is always a plain sentence. Servers now send `plan_disk`,
  * `tier_limit` and `unavailable`; the rest came from older servers.
- * - `plan_disk`: past the free plan's disk (the code is then `needs_paid_plan`).
+ * - `plan_disk`: past the disk a Free account's computers may hold together
+ *   (servers before Pricing v2 sent it with the code `needs_paid_plan`).
  * - `needs_approval`: past a paid plan's disk with extra disk never decided.
  * - `extra_off`: past a paid plan's disk with extra disk turned down.
  * - `monthly_limit`: past the monthly limit the person set for extra disk.
@@ -1393,9 +1395,9 @@ export type CloudAccountState = {
   /** The ADE Cloud iPhone: access and the credits it used this period. Older servers leave it out. */
   phone?: CloudAccountPhone;
   /**
-   * Disk all computers hold. `limitGb` is null: there is no account-wide disk,
-   * each computer's size has its own maximum. Servers before Pricing v2 sent
-   * the plan's shared disk.
+   * Disk all computers hold. `limitGb` is null: each computer's size has its
+   * own maximum, and Free's for the whole account comes with its refusal
+   * (`plan_disk`). Servers before Pricing v2 sent the plan's shared disk.
    */
   disk: { usedGb: number; limitGb: number | null };
   /**
@@ -2262,11 +2264,14 @@ export type CloudChatRowInput = {
   /**
    * A chat ADE started from another chat (`ade chat spawn`, a CTO child):
    * the parent chat's id on the same computer, so the saved Work tree nests
-   * it. Older computers leave it out.
+   * it. Null with `parentKnown`: it reports to none now.
+   * Else (an older computer), or left out: the server keeps the one it has.
    */
   parentChatId?: string | null;
   /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
+  /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
+  parentKnown?: boolean;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
@@ -2601,7 +2606,7 @@ export type CloudChatTranscriptPage = {
 export const CLOUD_REFUSAL_CODES = {
   account_blocked: 403,
   out_of_hours: 402,
-  /** Older servers only (Pricing v2 has no account-wide disk). */
+  /** Older servers only: since Pricing v2 no disk stops a wake. */
   over_plan_disk: 402,
   plan_past_due: 402,
   too_many_awake: 429,

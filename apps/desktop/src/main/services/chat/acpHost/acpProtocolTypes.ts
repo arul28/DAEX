@@ -31,6 +31,7 @@
  */
 
 import type { AcpToolKind } from "../../../../shared/types/chat";
+import { isRecord } from "../../../../shared/guards";
 
 /** Wire values are plain JSON. */
 export type AcpJsonValue =
@@ -278,10 +279,6 @@ export function normalizeAcpConfigOptions(raw: unknown): AcpSessionConfigOption[
     const option = normalizeAcpConfigOption(entry);
     return option ? [option] : [];
   });
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 const ACP_SESSION_UPDATE_NAMES: ReadonlySet<string> = new Set([

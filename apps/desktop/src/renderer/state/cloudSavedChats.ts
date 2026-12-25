@@ -86,6 +86,8 @@ export type SavedChatLocation = {
   /** True when no connection target exists any more: nothing can be sent there. */
   computerGone: boolean;
   row: CloudSavedChatRow;
+  /** Original un-routed saved row as received from the server (preserves `readMachineKey` across repeated moves). */
+  sourceRow?: CloudSavedChatRow;
 };
 
 /**
@@ -190,14 +192,29 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
 
 /** Register one saved-copy location on demand (e.g., paginated deeplink recovery beyond page 10 or on a connected machine). */
 export function registerSavedChatLocation(pinKey: string, location: SavedChatLocation): void {
-  locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
+  const nextKey = locationKey(pinKey, location.chatId);
+  // One computer owns a saved chat at a time: drop any stale prior-pin entry
+  // for this chat (e.g. from before a lane move) so `savedChatLocationForSession`
+  // always returns the current computer's location.
+  for (const [key, existing] of locations) {
+    if (key !== nextKey && existing.chatId === location.chatId) {
+      locations.delete(key);
+    }
+  }
+  locations.set(nextKey, location.pinKey ? location : { ...location, pinKey });
   for (const listener of locationListeners) listener();
 }
 
 /** A change made to saved copies here: a chat pane reads its title and settings from these rows (`savedChatSummary`). */
 export function patchSavedChatLocations(sessionIds: ReadonlySet<string>, patch: Partial<CloudSavedChatRow>): void {
   for (const [key, location] of locations) {
-    if (sessionIds.has(location.chatId)) locations.set(key, { ...location, row: { ...location.row, ...patch } });
+    if (sessionIds.has(location.chatId)) {
+      locations.set(key, {
+        ...location,
+        row: { ...location.row, ...patch },
+        ...(location.sourceRow ? { sourceRow: { ...location.sourceRow, ...patch } } : {}),
+      });
+    }
   }
 }
 

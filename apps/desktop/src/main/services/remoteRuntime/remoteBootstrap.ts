@@ -61,6 +61,7 @@ import { BRAND } from "../../../shared/brand";
 import { readHostUpdateReady, type HostUpdateReady } from "../../../shared/updateInstallTiming";
 import { dataFolderNames } from "../../../shared/adeDirNames";
 import { stripCliNamePrefix } from "../../../shared/cliCommandNames";
+import { isRecord } from "../../../shared/guards";
 
 export function normalizeRemoteArch(raw: string): {
   platform: "darwin" | "linux";
@@ -128,10 +129,6 @@ export function shouldUploadBundledRuntime(args: {
     return args.remoteBinarySha256 !== args.localBinarySha256;
   }
   return false;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 const MACHINE_PROJECT_CAPABILITIES = [

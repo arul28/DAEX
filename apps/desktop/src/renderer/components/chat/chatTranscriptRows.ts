@@ -1758,10 +1758,6 @@ function appendLocalhostUrls(
   }
 }
 
-export function deriveLocalhostUrlsForWorkLogEntry(entry: ChatWorkLogEntry): ChatLocalhostUrl[] {
-  return deriveLocalhostUrls(entry, extractLocalhostUrlsFromText(entry.output ?? ""));
-}
-
 function deriveLocalhostUrls(entry: ChatWorkLogEntry, outputUrls: ReadonlyArray<ChatLocalhostUrl>): ChatLocalhostUrl[] {
   const hasCommandUrl = Boolean(entry.command && entry.command.includes("://"));
   const hasDetailUrl = Boolean(entry.detail && entry.detail.includes("://"));
@@ -5030,24 +5026,6 @@ export function collapseChatTranscriptEventsIncrementalWithContext(
   return { rows, context: previousContext };
 }
 
-export function collapseChatTranscriptEventsIncremental(
-  events: AgentChatEventEnvelope[],
-  previousEvents: AgentChatEventEnvelope[],
-  previousRows: ChatTranscriptRenderEnvelope[],
-): ChatTranscriptRenderEnvelope[] {
-  // Legacy signature (no carried context): recompute a context from the previous
-  // events so appended subagent lifecycle rows still resolve their anchors.
-  const previousContext = previousEvents.length
-    ? collapseChatTranscriptEventsWithContext(previousEvents).context
-    : null;
-  return collapseChatTranscriptEventsIncrementalWithContext(
-    events,
-    previousEvents,
-    previousRows,
-    previousContext,
-  ).rows;
-}
-
 export function groupConsecutiveWorkLogRows(
   rows: ChatTranscriptRenderEnvelope[],
 ): ChatTranscriptGroupedEnvelope[] {
@@ -5608,71 +5586,6 @@ function consolidateInterruptedTerminus(
   }
 
   return result;
-}
-
-export type TurnDividerDataEntry = {
-  turnId: string;
-  startTimestamp: string;
-  endTimestamp?: string;
-  model?: string;
-  modelId?: string;
-  filesChanged: number;
-  insertions: number;
-  deletions: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  costUsd?: number;
-  status?: "completed" | "interrupted" | "failed";
-};
-
-export function deriveTurnDividerData(events: AgentChatEventEnvelope[]): Map<string, TurnDividerDataEntry> {
-  const turns = new Map<string, TurnDividerDataEntry>();
-
-  for (const envelope of events) {
-    const event = envelope.event;
-    const turnId = ("turnId" in event && typeof event.turnId === "string") ? event.turnId.trim() : "";
-    if (!turnId) continue;
-
-    if (!turns.has(turnId)) {
-      turns.set(turnId, {
-        turnId,
-        startTimestamp: envelope.timestamp,
-        filesChanged: 0,
-        insertions: 0,
-        deletions: 0,
-      });
-    }
-    const entry = turns.get(turnId)!;
-
-    if (event.type === "file_change" && event.status !== "running") {
-      entry.filesChanged++;
-      const stats = summarizeDiffStats(event.diff);
-      entry.insertions += stats.additions;
-      entry.deletions += stats.deletions;
-    }
-
-    if (event.type === "done") {
-      entry.endTimestamp = envelope.timestamp;
-      entry.status = event.status;
-      entry.model = event.model;
-      entry.modelId = event.modelId;
-      if (event.usage) {
-        entry.inputTokens = event.usage.inputTokens ?? undefined;
-        entry.outputTokens = event.usage.outputTokens ?? undefined;
-        entry.cacheReadTokens = event.usage.cacheReadTokens ?? undefined;
-      }
-      if (event.costUsd != null) entry.costUsd = event.costUsd;
-    }
-
-    if (event.type === "tokens") {
-      if (event.inputTokens != null) entry.inputTokens = event.inputTokens;
-      if (event.outputTokens != null) entry.outputTokens = event.outputTokens;
-      if (event.cacheReadTokens != null) entry.cacheReadTokens = event.cacheReadTokens;
-    }
-  }
-
-  return turns;
 }
 
 export type TurnTokenUsage = {

@@ -130,26 +130,8 @@ export function accountProjectStorageKind(
   return "github";
 }
 
-/** A project on the account (the server's view without its aliases and copies). */
-export type AccountProject = Pick<
-  AccountProjectView,
-  "id" | "host" | "repoId" | "repoKey" | "owner" | "name" | "defaultBranch" | "addedAt" | "removedAt"
->;
-
 /** One folder of an account project on one machine. */
 export type AccountProjectCopy = AccountProjectCopyView;
-
-/**
- * What kind of remote a folder's origin is:
- * - `github`: github.com (also its SSH host `ssh.github.com`).
- * - `github_enterprise`: a GitHub Enterprise Cloud host (`*.ghe.com`) or a
- *   GitHub Enterprise Server host whose first label is `github`
- *   (`github.example.com`).
- * - `daex`: DAEX-hosted Cloudflare Artifacts proxy (`git.ade-app.dev/p/<slug>`).
- * - `other_git`: another Git remote host (e.g. GitLab, Bitbucket).
- * - `local_only`: no remote origin or a `local:` project key. Stays on this computer only.
- */
-export type ProjectOriginKind = "github" | "github_enterprise" | "daex" | "other_git" | "local_only";
 
 /**
  * The GitHub repository a folder's origin names, or null when the origin is
@@ -184,15 +166,6 @@ export function daexRepoIdentityFromOrigin(
     repoKey: ref.repoKey,
     cloneUrl: `https://${gitHost}/p/${ref.stableId}.git`,
   };
-}
-
-/** Which kind of remote a folder's origin is (see `ProjectOriginKind`). */
-export function projectOriginKind(
-  origin: string | null | undefined,
-): ProjectOriginKind {
-  const ref = parseCodeHostRemote(origin);
-  if (!ref || ref.kind === "local") return "local_only";
-  return ref.kind;
 }
 
 /** The alias key of a repository by its parts (GitHub's spelling from the API, or the origin's). */

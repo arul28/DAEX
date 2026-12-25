@@ -132,7 +132,6 @@ import {
   getProviderRuntimeHealthVersion,
   resetProviderRuntimeHealth,
 } from "./providerRuntimeHealth";
-import { resetClaudeRuntimeProbeCache } from "./claudeRuntimeProbe";
 import {
   buildClaudeAvailabilityFromConnection,
   connectionListable,
@@ -2278,7 +2277,6 @@ export function createAiIntegrationService(args: {
     statusCache = null;
     statusRequestsInFlight.clear();
     modelListCache.clear();
-    resetClaudeRuntimeProbeCache();
     resetLocalProviderDetectionCache();
     clearOpenCodeBinaryCache();
   };
@@ -2358,7 +2356,6 @@ export function createAiIntegrationService(args: {
     statusRequestsInFlight.clear();
     modelListCache.clear();
     resetProviderRuntimeHealth();
-    resetClaudeRuntimeProbeCache();
     resetLocalProviderDetectionCache();
     // Keep last-known-good cursor/droid model rows: generic readiness
     // invalidation runs on every forced status refresh and on verifying ANY

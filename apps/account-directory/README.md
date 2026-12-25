@@ -125,7 +125,14 @@ Remove also signs the computer out: the revocation is written with
 `reason = 'removed'` and `sign_out = 1`, the relay purge goes with
 `?signOut=1`, any forget marker is deleted, and the grants the server keeps
 for that key (`machine_grants`, `src/machineGrants.ts`) are handed to Clerk's
-revoke endpoint, with failures retried by the minute cron. The answer adds
+revoke endpoint, with failures retried by the minute cron. Clerk's 404 there
+ends the grant only when Clerk also has the OAuth app and its client id is the
+one the grant was made with (the token is what's gone, logged as
+`directory.grant_already_gone`). A grant from an earlier app than
+`CLERK_OAUTH_CLIENT_ID` is an ordinary failure: it may still be live there. With
+the Clerk key or the app unset, or the app unknown or neither of those two, the
+grant is kept and tried every 2 hours without running out of tries, and Sentry
+hears `directory.grant_revoke_misconfigured` at most once a day. The answer adds
 `grantsRevoked` and `grantsUnknown`. A live DAEX Cloud computer answers `409
 cloud_computer`.
 
@@ -744,8 +751,13 @@ account bearer. The plan rules, hours, disk and cleanups are in
 - A create ignores the client's template and uses the channel's image in
   `cloud_settings` (an exact `ade@N`). Sizes are those in
   `src/cloud/plans.ts` (`askedSize`; a `legacy` one is refused, except for a lane kept without the computer that had it); disk is 4 GB on create (or the repository's
-  remembered setup disk), and grows to the size's `diskMaxGb`: there is no
-  account-wide disk and no extra disk (Pricing v2). Each plan allows a
+  remembered setup disk), and grows to the size's `diskMaxGb`; no extra disk
+  is sold (Pricing v2). A Free account's computers hold 60 GB together, asleep
+  or not (`FREE_PLAN_DISK_GB`): a create, a copy or a grow past it is 403
+  `disk_limit` with the reason `plan_disk`, checked in the same write that takes
+  the disk. What the account has already stays, and a move goes (it replaces its
+  computer's disk). Paid and gifted plans, `past_due` included, have no such
+  limit. Each plan allows a
   number of computers (`computerLimit`: Free 2, Plus 3, Pro 10, Max 20);
   asleep ones count. `reserveComputer` counts them in its one conditional
   insert (pending reservations until they time out; a move's pair once), so
@@ -816,6 +828,32 @@ a send, the line (`cloud.email_refused`, `lane_share.email_refused`,
 (`resendError`, `resendMessage`, `readResendRefusal`), with every address in the
 message replaced by `<address>`; the Sentry warnings carry them as extra data.
 
+**The day's emails** (`src/cloud/resendBudget.ts`). Resend's free plan sends 100
+emails a UTC day for everything together, then refuses until midnight UTC. Every
+email goes through `postToResend` (`src/cloud/email.ts`), which keeps the day's
+count in `cloud_settings` (`resend_day`): Resend's own (`x-resend-daily-quota`,
+free plan only), so emails sent elsewhere count too, or one more when an answer
+has none. The welcome email and the lifecycle campaigns can wait, so they stop
+until the next UTC day once the count reaches the switch `resend_daily_soft_cap`
+(start: 50; `off` lifts it), or once Resend says the daily or monthly quota is
+used up. The wait spends no try (`welcome_email.waiting`,
+`lifecycle_email.waiting`, warn, with the reason); a row still ends as stale two
+days past due, and a campaign with a time window can miss it. The owner's
+campaign send answers 503 `emails_paused`, or stops on the way with `paused`: the
+same page is the next one, and a list's accounts it didn't reach are
+`retry_later`. Every other email (new device, credits, billing,
+deletion warnings, invites, owner alerts) is always tried. A used-up quota is one
+Sentry warning a UTC day, `cloud.email_quota_spent`, in place of each sender's
+own. An email Resend takes later the same day ends that wait (its new day can
+start a moment after DAEX's). A paid plan's answers have no daily count: the
+first one clears the row, so the cap holds nothing there.
+
+A credits warning (80%, 95%, out) that failed is due again, at most 4 more tries
+an hour for one account (`cloud.hours_warning_not_sent`). Its `warned_*_at` stays
+set, negated, so credits that come back still restart the idle clock, and every
+try has that time in its idempotency key: one warning is one email. The owner's ten-minute
+alert is tried at the next check (`cloud.owner_alert_not_sent`).
+
 **The day-2 getting-started email** (`src/welcomeEmail.ts`, migration
 `0053_welcome_emails.sql`). Clerk's `user.created` webhook writes one
 `welcome_emails` row per new account (none for an internal one), due a day
@@ -826,7 +864,7 @@ Small computers, or the desktop app), `first_chat` (steps 1 and 2
 shown done) when it has either. A row ends once, as `sent`,
 `failed`, or `skipped_*`. A Clerk or Resend answer a later try can change
 (Clerk unreachable or not 404; Resend 401, 403, 429 or 5xx) frees the claim
-for the next run, up to three tries; another Resend 4xx fails at once, and
+for the next run, up to three tries (a used-up quota spends none, see above); another Resend 4xx fails at once, and
 Resend's 409 (the same idempotency key after a lost answer) counts as sent.
 Each retry and each `failed` is a Sentry warning (`welcome_email.retrying`,
 `welcome_email.failed`: the closed code as a tag, Resend's refusal as extra

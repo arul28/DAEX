@@ -3,6 +3,7 @@ import type { RequiredContextSource } from "../../../shared/prChecksRollup";
 import { createKeyedPromiseCache } from "../../../shared/expiringPromiseCache";
 import { githubApiFailure } from "../github/githubApiFailure";
 import { joinKeyedGithubRead, type GithubWatchedRead } from "../github/githubReadWatch";
+import { readRecord } from "../../../shared/guards";
 
 /**
  * Resolve the required status-check contexts for a base branch (ADE-135).
@@ -57,15 +58,9 @@ function cacheKey(repo: GitHubRepoRef, baseBranch: string): string {
   return `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${baseBranch}`;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function contextFromEntry(entry: unknown): string | null {
   if (typeof entry === "string") return entry.trim() || null;
-  const record = asRecord(entry);
+  const record = readRecord(entry);
   if (!record) return null;
   const context = record.context;
   return typeof context === "string" ? context.trim() || null : null;
@@ -77,9 +72,9 @@ function contextsFromRules(data: unknown): string[] {
   const contexts: string[] = [];
   const seen = new Set<string>();
   for (const rule of data) {
-    const record = asRecord(rule);
+    const record = readRecord(rule);
     if (!record || record.type !== "required_status_checks") continue;
-    const parameters = asRecord(record.parameters);
+    const parameters = readRecord(record.parameters);
     const required = parameters?.required_status_checks;
     if (!Array.isArray(required)) continue;
     for (const entry of required) {
@@ -93,8 +88,8 @@ function contextsFromRules(data: unknown): string[] {
 }
 
 function contextsFromProtection(data: unknown): string[] {
-  const record = asRecord(data);
-  const required = asRecord(record?.required_status_checks);
+  const record = readRecord(data);
+  const required = readRecord(record?.required_status_checks);
   if (!required) return [];
   const contexts: string[] = [];
   const seen = new Set<string>();

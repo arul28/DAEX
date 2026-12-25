@@ -1137,7 +1137,8 @@ struct CloudSizesCard: View {
         .background(CloudBrandColor.violet.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       VStack(alignment: .leading, spacing: 3) {
         // The name never breaks; the tag goes under it when it doesn't fit beside it.
-        let name = Text(tier.nameBesideShape)
+        // A size with no name of its own goes by its shape: several would all read "Standard".
+        let name = Text(tier.tierName ?? facts(tier))
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1).fixedSize()
@@ -1149,9 +1150,11 @@ struct CloudSizesCard: View {
         } else {
           name
         }
-        Text(facts(tier))
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
+        if tier.isTier || !tier.full {
+          Text(tier.isTier ? facts(tier) : "Standard computer")
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
+        }
         // Pricing v3: both prices ("8 credits an hour with ads · 10 with no ads").
         Text(CloudAdPriceWords(account).map { $0.rate(tier.ratePair) } ?? words.uses(tier))
           .font(.system(size: 12))

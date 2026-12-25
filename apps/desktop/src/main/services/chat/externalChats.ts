@@ -23,6 +23,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { LeadChildReportMode, SessionLeadConfig } from "../../../shared/lead";
 import { readPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
+import type {
+  RemoteTerminalWatchWakePayload,
+  TerminalListWatchesArgs,
+  TerminalUnwatchArgs,
+  TerminalWatchSummary,
+} from "../../../shared/terminalWatch";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { AgentChatHostContinuationReason, AgentChatRespondToInputArgs, AgentChatSpawnCompletion, PendingInputKind, PendingInputRequest } from "../../../shared/types/chat";
 import { setAsideCorruptFile, writeFileAtomic } from "../state/durableFile";
@@ -953,6 +959,8 @@ export type ExternalParentRouter = {
    * child records or cancelling Cloud provisioning.
    */
   pruneMirroredCardsForDeletedParents?(parentSessionIds: readonly string[]): void;
+  /** Clears a persisted deleted-parent tombstone when a chat is reopened under its own id. */
+  clearDeletedParent?(parentSessionId: string): void;
   /**
    * The chat on this machine that started `foreignSessionId`, a chat on
    * another machine as it is named here (`remote:<device>:<chat>`), and a
@@ -964,6 +972,26 @@ export type ExternalParentRouter = {
   ): Promise<{ startedBy: string; parentSessionIdFor: (sessionId: string) => string | null } | null>;
   /** How many subagents this chat started on other machines have not reported their end yet. */
   countActiveRemoteChildren?(parentSessionId: string, exceptChildSessionId?: string): number;
+  /** Deliver a structured terminal watch wake to the caller machine. */
+  deliverRemoteTerminalWatchWake?(target: {
+    machineKey: string;
+    wakeToken: string;
+    payload: RemoteTerminalWatchWakePayload;
+  }): Promise<ExternalWakeDeliveryResult>;
+  /** Durably queue a final terminal watch wake when the caller is offline or this brain shuts down. */
+  enqueueRemoteTerminalWatchFinalWake?(target: {
+    machineKey: string;
+    wakeToken: string;
+    payload: RemoteTerminalWatchWakePayload;
+  }): void;
+  /** Active caller-side remote terminal watch grants for unified `listWatches` and capacity checks. */
+  listRemoteTerminalWatches?(args: TerminalListWatchesArgs): TerminalWatchSummary[];
+  /** Reservation-aware count of active remote watches (including in-flight provisional arms) for capacity enforcement. */
+  countActiveRemoteTerminalWatches?(chatSessionId: string): number;
+  /** Retire matching caller-side remote terminal watch grants and send best-effort remote `terminal.unwatch`. */
+  unwatchRemoteTerminalWatches?(args: TerminalUnwatchArgs): TerminalWatchSummary[];
+  /** Retire all caller-side remote terminal watches belonging to an archived or deleted chat. */
+  retireRemoteTerminalWatchesForChat?(chatSessionId: string): void;
 };
 
 /** The code of an error that says a mirrored card's own chat no longer waits for the answer. */

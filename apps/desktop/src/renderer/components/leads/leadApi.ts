@@ -8,6 +8,7 @@ import {
 } from "../../../shared/lead";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
+import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
@@ -86,8 +87,18 @@ const OPTIMISTIC_GENERATING_TTL_MS = 50_000;
 export const OPTIMISTIC_LAUNCH_TTL_MS = 10 * 60_000;
 const optimisticLeads = new Map<string, OptimisticEntry>();
 const optimisticListeners = new Set<() => void>();
+const optimisticMembershipListeners = new Set<() => void>();
 let optimisticVersion = 0;
+let optimisticMembershipVersion = 0;
 let optimisticExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Signature of an entry's Lead-membership effect (`null` vs non-`null`), ignoring cosmetic avatar edits. */
+function membershipOverlaySignature(entry: OptimisticEntry | null | undefined): string {
+  if (!entry) return "";
+  const isLead = Boolean(entry.lead);
+  const flipsMembership = entry.baselines.some((baseline) => Boolean(baseline) !== isLead);
+  return flipsMembership ? (isLead ? "promote" : "demote") : "";
+}
 
 /** One timer, for the entry that runs out first. */
 function scheduleOptimisticExpiry(): void {
@@ -97,17 +108,25 @@ function scheduleOptimisticExpiry(): void {
   const nextMs = Math.min(...[...optimisticLeads.values()].map((entry) => entry.expiresAtMs));
   optimisticExpiryTimer = setTimeout(() => {
     const now = Date.now();
+    let membershipChanged = false;
     for (const [id, entry] of optimisticLeads) {
-      if (entry.expiresAtMs <= now) optimisticLeads.delete(id);
+      if (entry.expiresAtMs <= now) {
+        if (membershipOverlaySignature(entry)) membershipChanged = true;
+        optimisticLeads.delete(id);
+      }
     }
-    emitOptimisticLeads();
+    emitOptimisticLeads(membershipChanged);
   }, Math.max(0, nextMs - Date.now()));
 }
 
-function emitOptimisticLeads(): void {
+function emitOptimisticLeads(membershipChanged = false): void {
   optimisticVersion += 1;
+  if (membershipChanged) optimisticMembershipVersion += 1;
   scheduleOptimisticExpiry();
   for (const listener of optimisticListeners) listener();
+  if (membershipChanged) {
+    for (const listener of optimisticMembershipListeners) listener();
+  }
 }
 
 function subscribeOptimisticLeads(listener: () => void): () => void {
@@ -117,6 +136,15 @@ function subscribeOptimisticLeads(listener: () => void): () => void {
 
 function getOptimisticVersion(): number {
   return optimisticVersion;
+}
+
+function subscribeOptimisticLeadMembership(listener: () => void): () => void {
+  optimisticMembershipListeners.add(listener);
+  return () => optimisticMembershipListeners.delete(listener);
+}
+
+function getOptimisticMembershipVersion(): number {
+  return optimisticMembershipVersion;
 }
 
 function appendUniqueBaseline(
@@ -164,6 +192,7 @@ function putOptimisticLead(
     previousEntry?: OptimisticEntry | null;
   } = {},
 ): OptimisticEntry {
+  const prevSig = membershipOverlaySignature(optimisticLeads.get(sessionId));
   const entry: OptimisticEntry = {
     lead,
     baselines: buildOptimisticBaselines(sessionId, lead, options.baseline, options.previousEntry),
@@ -171,7 +200,7 @@ function putOptimisticLead(
     expiresAtMs: Date.now() + (options.ttlMs ?? OPTIMISTIC_TTL_MS),
   };
   optimisticLeads.set(sessionId, entry);
-  emitOptimisticLeads();
+  emitOptimisticLeads(membershipOverlaySignature(entry) !== prevSig);
   return entry;
 }
 
@@ -193,8 +222,11 @@ function settleOptimisticLead(
       previousEntry: entry,
       ...(entry ? {} : { baseline: fallbackBaseline }),
     });
-  } else if (optimisticLeads.delete(sessionId)) {
-    emitOptimisticLeads();
+  } else {
+    const prevSig = membershipOverlaySignature(optimisticLeads.get(sessionId));
+    if (optimisticLeads.delete(sessionId)) {
+      emitOptimisticLeads(prevSig !== "");
+    }
   }
 }
 
@@ -212,9 +244,23 @@ export function resolveEffectiveLead(
     : persisted;
 }
 
+/** Whether `session` is currently a Lead after applying any optimistic promote/demote overlay. */
+export function isEffectiveLeadSession(session: Pick<TerminalSessionSummary, "id" | "lead">): boolean {
+  return Boolean(resolveEffectiveLead(session.id, session.lead));
+}
+
 /** Subscribe to optimistic Lead updates for React components. */
 export function useOptimisticLeadVersion(): number {
   return useSyncExternalStore(subscribeOptimisticLeads, getOptimisticVersion, getOptimisticVersion);
+}
+
+/** Subscribe only to optimistic Lead membership changes (promote/demote/expiry), ignoring cosmetic avatar edits. */
+export function useOptimisticLeadMembershipVersion(): number {
+  return useSyncExternalStore(
+    subscribeOptimisticLeadMembership,
+    getOptimisticMembershipVersion,
+    getOptimisticMembershipVersion,
+  );
 }
 
 export function useEffectiveSessionLead(
@@ -446,7 +492,7 @@ export type LeadCrewSummary = {
   hasFailed: boolean;
   /** At rest with nothing left to do. */
   isDone: boolean;
-  /** Snoozed, or only watching a pull request or a monitor. */
+  /** Snoozed, parked on a scheduled wake, or only watching a pull request or a monitor. */
   isWaiting: boolean;
 };
 
@@ -492,7 +538,8 @@ export function summarizeLeadCrew(
     || phase === "needs_you"
     || Boolean(leadInput && sessionNeedsYou(leadInput));
   const hasFailed = anyFailed && !needsYou && !atWork;
-  const isWaiting = lead != null && !isLeadRunning && (watching || isSessionSnoozed(lead, nowMs));
+  const isWaiting = lead != null && !isLeadRunning
+    && (watching || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
   return {
     isLeadRunning,
     activeCrewCount,

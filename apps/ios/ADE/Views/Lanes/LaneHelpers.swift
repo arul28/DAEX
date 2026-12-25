@@ -41,13 +41,28 @@ private func laneLinearIssueLinkRoleRank(_ role: String) -> Int {
 /// The lanes pinned in Lanes and Work, which share the saved list. A pin has the
 /// lane's computer and never its copy of the project, as Work's rows do: it
 /// stays when a second copy comes or goes, and counts for the lane in both.
-struct LanePins: Equatable {
+struct LanePins: Equatable, Hashable, Sendable, ExpressibleByArrayLiteral {
   private(set) var ids: Set<String>
 
   init(storage: String) {
-    ids = Set(storage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    ids = Set(
+      storage
+        .split(separator: ",")
+        .map(String.init)
+        .filter { !$0.isEmpty }
+        .map(Self.pinId)
+    )
   }
 
+  init(_ ids: Set<String> = []) {
+    self.ids = Set(ids.filter { !$0.isEmpty }.map(Self.pinId))
+  }
+
+  init(arrayLiteral elements: String...) {
+    ids = Set(elements.filter { !$0.isEmpty }.map(Self.pinId))
+  }
+
+  var isEmpty: Bool { ids.isEmpty }
   var storage: String { ids.sorted().joined(separator: ",") }
 
   func contains(_ laneId: String) -> Bool { ids.contains(Self.pinId(laneId)) }

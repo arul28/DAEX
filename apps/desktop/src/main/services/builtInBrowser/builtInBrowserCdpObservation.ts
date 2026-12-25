@@ -17,6 +17,7 @@ import {
   attachCrossSiteIframeTarget,
   type SendDebuggerCommand,
 } from "./builtInBrowserHitTest";
+import { isRecord } from "../../../shared/guards";
 
 type CdpDomNode = {
   nodeId?: number;
@@ -60,10 +61,6 @@ export function cdpQuadBounds(quad: readonly number[] | undefined | null): CdpQu
     height,
     center: { x: x + width / 2, y: y + height / 2 },
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**

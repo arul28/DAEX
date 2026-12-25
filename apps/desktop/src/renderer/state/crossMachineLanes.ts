@@ -149,7 +149,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, dropCloudSavedChatsRetry, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -4726,7 +4726,7 @@ function savedChatsContext(): SavedChatsContext {
   const projectIdOf = () => runtime.scope.boundProjectId;
   const projectKey = projectKeyOf();
   const machineKey = projectKey ? null : machineKeyOf();
-  const projectId = projectKey ? null : projectIdOf();
+  const projectId = projectIdOf();
   const account = accountReadStamp();
   return {
     get connections() {
@@ -4735,11 +4735,14 @@ function savedChatsContext(): SavedChatsContext {
     projectKey,
     machineKey,
     projectId,
+    // Before the first snapshot of an attach the connections are old ones.
     isActive: () => runtime.refCount > 0
+      && connectionSnapshotSeen
       && isDocumentVisible()
       && isAccountReadCurrent(account)
       && projectKeyOf() === projectKey
-      && (projectKey != null || (machineKeyOf() === machineKey && projectIdOf() === projectId)),
+      && projectIdOf() === projectId
+      && (projectKey != null || machineKeyOf() === machineKey),
   };
 }
 
@@ -4913,7 +4916,7 @@ function retargetTabFeed(): void {
 
 function detach(): void {
   connectionSnapshotSeen = false;
-  dropCloudSavedChatsRetry();
+  dropWaitingCloudSavedChatsRead();
   runtime.tabFeed?.dispose();
   runtime.tabFeed = null;
   sessionFeeds.disposeSessionFeeds();

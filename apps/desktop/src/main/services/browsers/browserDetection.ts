@@ -14,7 +14,6 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
 
 import {
   BROWSER_TARGETS,
@@ -23,6 +22,7 @@ import {
   type BrowserTargetEntry,
   type BrowserTargetPlatform,
 } from "../../../shared/browserTargets";
+import { commandSucceeds } from "../shared/commandSucceeds";
 
 /** The machine's answer for one browser: installed, and where its app lives. */
 export type DetectedBrowser = {
@@ -36,35 +36,6 @@ export type DetectedBrowser = {
    */
   appPath: string | null;
 };
-
-function runToCompletion(
-  command: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-  timeoutMs = 1_500,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (value: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(value);
-    };
-    try {
-      const child = spawn(command, args, { stdio: "ignore", windowsHide: true, env });
-      child.once("error", () => finish(false));
-      child.once("exit", (code) => finish(code === 0));
-      timer = setTimeout(() => {
-        child.kill();
-        finish(false);
-      }, timeoutMs);
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 /**
  * macOS keeps some apps outside `/Applications` — Safari in particular ships in
@@ -133,7 +104,7 @@ function defaultDeps(): BrowserDetectionDeps {
         return false;
       }
     },
-    commandSucceeds: (command, args, env) => runToCompletion(command, args, env),
+    commandSucceeds,
   };
 }
 

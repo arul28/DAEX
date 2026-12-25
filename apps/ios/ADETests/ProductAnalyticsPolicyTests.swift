@@ -865,6 +865,43 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
       ),
       "no_app_frame"
     )
+
+    // Fatal cold-launch hangs arrive on the next launch (nil `hangSnapshotSeconds`):
+    // fall back to Sentry's per-event `context.app.app_start_time` vs `eventTimestamp`.
+    let launchAt = Date(timeIntervalSince1970: 1_798_200_000)
+    let fatalAt4s = launchAt.addingTimeInterval(4.4)
+    let fatalAt25s = launchAt.addingTimeInterval(25.0)
+    let fatalSecondsFromDate = CrashReporting.appHangSecondsSinceLaunch(
+      hangSnapshotSeconds: nil,
+      appContext: ["app_start_time": launchAt],
+      eventTimestamp: fatalAt4s
+    )
+    XCTAssertEqual(fatalSecondsFromDate, 4)
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: fatalSecondsFromDate
+      ),
+      "launch_no_app_frame"
+    )
+    let isoString = ISO8601DateFormatter().string(from: launchAt)
+    XCTAssertEqual(
+      CrashReporting.appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: nil,
+        appContext: ["app_start_time": isoString],
+        eventTimestamp: fatalAt25s
+      ),
+      25
+    )
+    XCTAssertNil(
+      CrashReporting.appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: nil,
+        appContext: ["app_start_time": launchAt],
+        eventTimestamp: launchAt.addingTimeInterval(-1)
+      )
+    )
   }
 }
 

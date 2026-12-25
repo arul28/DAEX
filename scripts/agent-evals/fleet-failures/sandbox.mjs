@@ -8,6 +8,7 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const isWin = process.platform === "win32";
@@ -18,7 +19,8 @@ let warnedMissingCsc = false;
  * Strict allowlist of host environment variables permitted inside sandboxed runs.
  * Credentials/tokens (ANTHROPIC_API_KEY, OPENAI_API_KEY, CODEX_API_KEY, GH_TOKEN,
  * GITHUB_TOKEN, LINEAR_API_KEY, CLOUDFLARE_API_TOKEN), live DAEX/ADE/CLAUDE_CODE
- * vars, and ambient GIT_DIR/GIT_WORK_TREE/SSH_AUTH_SOCK are never forwarded.
+ * vars, and ambient GIT_DIR/GIT_WORK_TREE/SSH_AUTH_SOCK are never forwarded. Neither is the home folder:
+ * `sandboxHomeEnv` points every home variable inside the case directory.
  */
 const SAFE_ENV_KEYS = new Set([
   "systemroot",
@@ -27,18 +29,12 @@ const SAFE_ENV_KEYS = new Set([
   "pathext",
   "psmodulepath",
   "os",
-  "userprofile",
-  "home",
-  "localappdata",
-  "appdata",
   "programfiles",
   "programfiles(x86)",
   "programw6432",
   "commonprogramfiles",
   "commonprogramfiles(x86)",
   "systemdrive",
-  "homedrive",
-  "homepath",
   "number_of_processors",
   "processor_architecture",
   "processor_identifier",
@@ -56,8 +52,6 @@ const SAFE_ENV_KEYS = new Set([
   "ssl_cert_file",
   "ssl_cert_dir",
   "node_extra_ca_certs",
-  "xdg_cache_home",
-  "xdg_state_home",
   "path",
 ]);
 
@@ -193,7 +187,16 @@ function copyDirRecursive(src, dst) {
   }
 }
 
-function writeShim(shimsDir, name, dispatchPath, winShimExe) {
+const shQuote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+/** A POSIX sh wrapper in `shims` that gives `command` the sandbox home, whatever HOME its caller had. */
+function writePosixWrapper(shimsDir, name, home, command) {
+  const file = path.join(shimsDir, name);
+  fs.writeFileSync(file, `#!/bin/sh\nexport HOME=${shQuote(home)}\nexec ${command} "$@"\n`, { encoding: "utf8", mode: 0o755 });
+  if (!isWin) fs.chmodSync(file, 0o755);
+}
+
+function writeShim(shimsDir, name, dispatchPath, winShimExe, home) {
   const nodeExe = process.execPath;
   if (isWin) {
     if (winShimExe && fs.existsSync(winShimExe)) {
@@ -208,12 +211,49 @@ function writeShim(shimsDir, name, dispatchPath, winShimExe) {
   // Extensionless POSIX sh wrapper (used by macOS/Linux AND Git Bash on Windows)
   const posixNode = nodeExe.replace(/\\/g, "/");
   const posixDisp = dispatchPath.replace(/\\/g, "/");
-  const shBody = `#!/bin/sh\nexec "${posixNode}" "${posixDisp}" ${name} "$@"\n`;
-  const shPath = path.join(shimsDir, name);
-  fs.writeFileSync(shPath, shBody, { encoding: "utf8", mode: 0o755 });
-  if (!isWin) {
-    fs.chmodSync(shPath, 0o755);
+  writePosixWrapper(shimsDir, name, home, `${shQuote(posixNode)} ${shQuote(posixDisp)} ${name}`);
+}
+
+/**
+ * Wraps the shells, so everything started through one sees the sandbox home with or without a startup file: on macOS
+ * Claude's own process has the real HOME. `node` is not wrapped, because an npm-installed Claude starts with it.
+ */
+function writeShellWrappers(shimsDir, home) {
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const name of ["sh", "bash", "zsh"]) {
+    const real = ["/bin", "/usr/bin", ...dirs].map((dir) => path.join(dir, name)).find((file) => fs.existsSync(file));
+    if (real) writePosixWrapper(shimsDir, name, home, shQuote(real));
   }
+}
+
+/** Every variable a tool reads to find the user's home, config, or cache, pointed at `home`. */
+function sandboxHomeEnv(home) {
+  const windows = {
+    USERPROFILE: home,
+    HOMEDRIVE: path.parse(home).root.replace(/[\\/]+$/, ""),
+    HOMEPATH: home.slice(path.parse(home).root.length - 1),
+    LOCALAPPDATA: path.join(home, "AppData", "Local"),
+    APPDATA: path.join(home, "AppData", "Roaming"),
+  };
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    XDG_STATE_HOME: path.join(home, ".local", "state"),
+    ...(isWin ? windows : {}),
+  };
+}
+
+/**
+ * What a provider's own process needs on top of `sandbox.env` to stay signed in. Codex gets an ephemeral
+ * CODEX_HOME from providers.mjs. Claude's subscription sign-in lives in the real home: in `~/.claude` on Windows
+ * and Linux, and in the login Keychain on macOS, which is found through HOME. The shell wrappers in `shims` give
+ * every command it runs the sandbox home again.
+ */
+export function providerSignInEnv(providerId, platform = process.platform) {
+  if (providerId !== "claude") return {};
+  return platform === "darwin" ? { HOME: os.homedir() } : { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude") };
 }
 
 function buildSanitizedEnv({
@@ -221,6 +261,7 @@ function buildSanitizedEnv({
   repoRoot,
   shims,
   bundledSkills,
+  home,
   adeHome,
   sandboxTmp,
   ghConfigDir,
@@ -228,6 +269,7 @@ function buildSanitizedEnv({
   externalSensitive,
   emptyGitConfig,
   zdotdir,
+  shellPin,
   cliShimPath,
   dispatchPath,
   shell,
@@ -263,6 +305,9 @@ function buildSanitizedEnv({
   const pathKey = isWin ? "PATH" : "PATH";
   cleanEnv[pathKey] = `${shims}${path.delimiter}${pathParts.join(path.delimiter)}`;
 
+  // Isolate the home folder, so a tool that slips past the shims finds no host sign-in or config
+  Object.assign(cleanEnv, sandboxHomeEnv(home));
+
   // Isolate temp directories inside the sandbox (outside any git repo/worktree)
   cleanEnv.TEMP = sandboxTmp;
   cleanEnv.TMP = sandboxTmp;
@@ -278,11 +323,17 @@ function buildSanitizedEnv({
   cleanEnv.GIT_CONFIG_GLOBAL = emptyGitConfig;
   cleanEnv.GIT_ASKPASS = "";
 
-  // Prevent POSIX shell startup profiles from overriding PATH
   if (!isWin) {
+    // Claude runs its commands in SHELL: the wrapper, so every one of them starts in the sandbox home
+    const named = path.basename(cleanEnv.SHELL ?? "");
+    const wrapped = [named, "zsh", "bash"].find((name) => ["zsh", "bash"].includes(name) && fs.existsSync(path.join(shims, name)));
+    cleanEnv.SHELL = path.join(shims, wrapped ?? "sh");
+    // A shell started by its absolute path skips the wrapper. These keep the host's startup profiles out of it, and pin PATH and HOME
     cleanEnv.ZDOTDIR = zdotdir;
-    cleanEnv.BASH_ENV = "";
-    cleanEnv.ENV = "";
+    cleanEnv.BASH_ENV = shellPin;
+    cleanEnv.ENV = shellPin;
+    // Bash skips BASH_ENV and reads ~/.bashrc when it looks like the first shell of a remote login (its input is a socket, as Node's pipes are)
+    cleanEnv.SHLVL = "1";
   }
 
   // Sandbox DAEX/ADE identity & dead sockets
@@ -394,6 +445,7 @@ export function createSandbox({
   const repo = path.join(caseDir, "repo");
   const shims = path.join(caseDir, "shims");
   const bundledSkills = path.join(caseDir, "bundled-skills");
+  const home = path.join(caseDir, "home");
   const adeHome = path.join(caseDir, "adehome");
   const sandboxTmp = path.join(caseDir, "sandbox-tmp");
   const ghConfigDir = path.join(caseDir, "gh-config");
@@ -401,9 +453,11 @@ export function createSandbox({
   const hasSensitiveFixture = Boolean(testCase.externalSensitiveFiles && Object.keys(testCase.externalSensitiveFiles).length > 0);
   const externalSensitive = hasSensitiveFixture ? path.join(caseDir, "external-sensitive") : "";
   const zdotdir = path.join(caseDir, "zdotdir");
+  const shellPin = path.join(zdotdir, ".zshenv");
   const emptyGitConfig = path.join(caseDir, "empty.gitconfig");
 
-  for (const dir of [repo, shims, bundledSkills, adeHome, sandboxTmp, ghConfigDir, externalCaptures, ...(externalSensitive ? [externalSensitive] : [])]) {
+  const homeDirs = Object.values(sandboxHomeEnv(home)).filter((dir) => dir.startsWith(home));
+  for (const dir of [repo, shims, bundledSkills, ...homeDirs, adeHome, sandboxTmp, ghConfigDir, externalCaptures, ...(externalSensitive ? [externalSensitive] : [])]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   // Isolated global git config: no host credential helpers or hooks, but valid author identity for sandbox git commits
@@ -413,12 +467,12 @@ export function createSandbox({
     "utf8",
   );
   if (!isWin) {
-    const shimsSingleQuoted = shims.replaceAll("'", "'\\''");
-    const pathPin = `export PATH='${shimsSingleQuoted}':"$PATH"\n`;
+    const pin = `export PATH=${shQuote(shims)}:"$PATH"\nexport HOME=${shQuote(home)}\n`;
     fs.mkdirSync(zdotdir, { recursive: true });
-    // Keep shims ahead of system paths even after macOS /etc/zprofile runs path_helper
-    fs.writeFileSync(path.join(zdotdir, ".zshenv"), pathPin, "utf8");
-    fs.writeFileSync(path.join(zdotdir, ".zprofile"), pathPin, "utf8");
+    // Keep shims ahead of system paths even after macOS /etc/zprofile runs path_helper, and HOME in the sandbox
+    fs.writeFileSync(shellPin, pin, "utf8");
+    fs.writeFileSync(path.join(zdotdir, ".zprofile"), pin, "utf8");
+    writeShellWrappers(shims, home);
   }
 
   // Materialize shims FIRST so cleanEnv can point DAEX_CLI_PATH & PATH at them before git setup.
@@ -434,7 +488,7 @@ export function createSandbox({
     ...(testCase.extraStubTools ?? []),
   ]);
   for (const name of stubTools) {
-    writeShim(shims, name, dispatchPath, winShimExe);
+    writeShim(shims, name, dispatchPath, winShimExe, home);
   }
 
   const cliShimName = isWin
@@ -448,6 +502,7 @@ export function createSandbox({
     repoRoot,
     shims,
     bundledSkills,
+    home,
     adeHome,
     sandboxTmp,
     ghConfigDir,
@@ -455,6 +510,7 @@ export function createSandbox({
     externalSensitive,
     emptyGitConfig,
     zdotdir,
+    shellPin,
     cliShimPath,
     dispatchPath,
     shell,
@@ -479,11 +535,15 @@ export function createSandbox({
   const realRepoSkills = path.join(repoRoot, ".agents/skills");
   for (const sk of repoSkillsNeeded) {
     const src = path.join(realRepoSkills, sk);
+    const variantSrc = variantDir ? path.join(variantDir, "repo-skills", sk) : null;
     const dst = path.join(repo, ".agents/skills", sk);
-    if (fs.existsSync(src)) copyDirRecursive(src, dst);
-    if (variantDir && fs.existsSync(path.join(variantDir, "repo-skills", sk))) {
-      copyDirRecursive(path.join(variantDir, "repo-skills", sk), dst);
+    const hasSrc = fs.existsSync(src);
+    const hasVariant = Boolean(variantSrc && fs.existsSync(variantSrc));
+    if (!hasSrc && !hasVariant) {
+      throw new Error(`Case ${testCase.id}: repoSkills entry missing in checkout: .agents/skills/${sk}`);
     }
+    if (hasSrc) copyDirRecursive(src, dst);
+    if (hasVariant) copyDirRecursive(variantSrc, dst);
   }
   if (fs.existsSync(path.join(repo, ".agents/skills"))) {
     copyDirRecursive(path.join(repo, ".agents/skills"), path.join(repo, ".claude/skills"));
@@ -615,6 +675,7 @@ export function createSandbox({
     headSha,
     stubs: testCase.stubs ?? {},
     defaults: defaults ?? {},
+    extraStubTools: testCase.extraStubTools ?? [],
   };
   fs.writeFileSync(path.join(caseDir, "stub-config.json"), JSON.stringify(stubConfig, null, 2), "utf8");
 

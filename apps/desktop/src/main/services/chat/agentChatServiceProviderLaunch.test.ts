@@ -11,6 +11,7 @@ import {
   createMockAcpAgent,
   createService,
   cursorModelsListMock,
+  expectProcessTreeSignalled,
   fs,
   mockState,
   os,
@@ -33,6 +34,7 @@ import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } fr
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
+import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
 
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
@@ -434,6 +436,42 @@ describe("Cursor runs what the user picked", () => {
     }
   });
 
+  it.each([
+    ["keeps a newer Ultrafast choice when a switch that turned Fast off waits", { fastMode: false }, { fastTier: "ultrafast" as const }],
+    ["turns Fast off when that is newer than a waiting Ultrafast choice", { fastTier: "ultrafast" as const }, { fastMode: false }],
+  ])("%s", async (_name, waiting, newer) => {
+    const presetId = encodeRoutePresetId({ harness: "codex", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "gpt-5.5" });
+    const { service } = createService();
+    let waitEnds = (): void => {};
+    const prepare = vi.spyOn(harnessLaunchPrepare, "prepareHarnessLaunch").mockResolvedValue(false);
+    try {
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5", fastMode: true });
+      prepare.mockClear().mockImplementationOnce(() => new Promise<boolean>((resolve) => { waitEnds = () => resolve(false); }));
+      const change = service.updateSession({ sessionId, presetId, ...waiting });
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+      await service.updateSession({ sessionId, ...newer });
+      waitEnds();
+      await change;
+      // The preset's model is not known to have Ultrafast, so Fast is what stays.
+      expect(await service.getSessionSummary(sessionId)).toMatchObject({ presetId, fastMode: "fastTier" in newer });
+    } finally {
+      prepare.mockRestore();
+      service.forceDisposeAll();
+    }
+  });
+
+  it("runs the next Cursor message after a Stop of an idle chat, also when the chat left Cursor in between", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5" });
+    await service.interrupt({ sessionId });
+    await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
+    await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
+    await service.sendMessage({ sessionId, text: "Go on." });
+    expect((await waitForEvent(events, doneFor(sessionId))).event.status).toBe("completed");
+    service.forceDisposeAll();
+  });
+
   it("keeps a switch to another provider that comes while a Cursor turn waits for its list", async () => {
     let listArrives = (): void => {};
     const events: AgentChatEventEnvelope[] = [];
@@ -495,6 +533,16 @@ describe("Cursor runs what the user picked", () => {
       expect(inUse).toBe(0);
       expect(mockState.cursorSdkSendCalls).toEqual([]);
       expect(summary).toMatchObject({ provider: "codex", modelId: "openai/gpt-5.4" });
+    });
+
+    it.each([true, false])("keeps one worker when the chat comes back to Cursor before that start ends (stopped: %s)", async (stopped) => {
+      const { status, inUse } = await start(async (service, sessionId) => {
+        if (stopped) await service.interrupt({ sessionId });
+        await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
+        await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
+        await service.resumeSession({ sessionId });
+      });
+      expect([status, inUse]).toEqual(["interrupted", 1]);
     });
 
     it("runs the next message of a chat that was stopped, left Cursor and came back", async () => {
@@ -1071,24 +1119,65 @@ describe("Pi follows the chat's effort and names another provider's route", () =
 });
 
 describe("a new chat's warm start", () => {
-  it("writes nothing when the Codex app-server exits after the service stopped", async () => {
-    mockState.delayedCodexMethods.add("initialize");
-    const events: AgentChatEventEnvelope[] = [];
-    const { service, sessionService } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    expect(await service.prewarmDraft({
-      sessionId: "11111111-2222-4333-8444-555555555556", laneId: "lane-1", provider: "codex", model: "gpt-5.4",
-    })).toMatchObject({ warming: true });
-    await vi.waitFor(() => expect(codexAppServerSpawns()).toHaveLength(1));
-    const appServer = vi.mocked(spawn).mock.results[codexAppServerSpawns()[0]!.callIndex]!.value as { on: ReturnType<typeof vi.fn> };
+  type AppServer = { on: ReturnType<typeof vi.fn> };
+  const appServers = (): AppServer[] => codexAppServerSpawns().map(({ callIndex }) => vi.mocked(spawn).mock.results[callIndex]!.value as AppServer);
+  const exit = (appServer: AppServer): void => {
     const exits = appServer.on.mock.calls.filter(([event]) => event === "exit");
     expect(exits.length).toBeGreaterThan(0);
-
-    service.forceDisposeAll();
     for (const [, listener] of exits) (listener as (code: number, signal: null) => void)(1, null);
+  };
+  const draft = { sessionId: "11111111-2222-4333-8444-555555555556", laneId: "lane-1", provider: "codex" as const, model: "gpt-5.4" };
+
+  it.each(["after the service stopped", "while the draft is open", "while the draft is open and Codex is ready"])("writes nothing when the Codex app-server exits %s", async (when) => {
+    if (!when.endsWith("ready")) mockState.delayedCodexMethods.add("initialize");
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, sessionService } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    expect(await service.prewarmDraft(draft)).toMatchObject({ warming: true });
+    await vi.waitFor(() => expect(appServers()).toHaveLength(1));
+    if (when.endsWith("ready")) {
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some(({ method }) => method === "account/read")).toBe(true));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    if (when.startsWith("after")) service.forceDisposeAll();
+    exit(appServers()[0]!);
     await new Promise((resolve) => setImmediate(resolve));
 
-    // The database is closed by now, so a write would end the brain.
+    // A draft has no row, and after a stop the database is closed, so a write would end the brain.
     expect(sessionService.reopen).not.toHaveBeenCalled();
     expect(events).toEqual([]);
+    service.forceDisposeAll();
+  });
+
+  it.each(["initialize", "skills/extraRoots/set"])("stops the Codex app-server of a draft that another model replaces before Codex answers %s", async (method) => {
+    mockState.delayedCodexMethods.add(method);
+    const { service } = createService({ getAdeCliAgentEnv: () => ({ ...process.env, ADE_AGENT_SKILLS_DIRS: os.tmpdir() }) });
+    const processKill = vi.spyOn(process, "kill").mockReturnValue(true);
+    try {
+      await service.prewarmDraft(draft);
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === method)).toBe(true));
+      await service.prewarmDraft({ ...draft, model: "gpt-5.5" });
+      await expectProcessTreeSignalled({ callIndex: codexAppServerSpawns()[0]!.callIndex, signal: "SIGTERM", processKill });
+    } finally {
+      service.forceDisposeAll();
+      processKill.mockRestore();
+    }
+  });
+
+  it("starts no Codex app-server for a draft that ended while DAEX downloaded Codex", async () => {
+    let finish!: () => void;
+    const download = vi.spyOn(onDemandTools, "pinnedToolDownload").mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve(undefined as never); }));
+    const { service } = createService();
+    try {
+      await service.prewarmDraft(draft);
+      await vi.waitFor(() => expect(download).toHaveBeenCalled());
+      service.forceDisposeAll();
+      finish();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(appServers()).toHaveLength(0);
+    } finally {
+      service.forceDisposeAll();
+      download.mockRestore();
+    }
   });
 });

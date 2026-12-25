@@ -836,6 +836,7 @@ function isTerminalByIdCall(method: string, params: JsonObject | undefined): boo
   if (call?.name !== "run_ade_action" || call.action === "create") return false;
   const { ptyId, terminalId, sessionId, watchId } = call.args ?? {};
   if (call.domain === "session") return call.action === "get" && Boolean(asString(sessionId));
+  if (call.domain === "terminal" && (call.action === "unwatch" || call.action === "listWatches")) return true;
   return (call.domain === "pty" || call.domain === "terminal")
     && [ptyId, terminalId, sessionId, watchId].some((id) => Boolean(asString(id)));
 }
@@ -953,11 +954,17 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
   });
 }
 
-/** `terminal read` / `terminal list`: reading a shell already running there. */
+/** `terminal read` / `terminal list` / remote `terminal watch` (existing shell) / `unwatch` / `listWatches`: never wake a sleeping computer. */
 function isTerminalPollCall(method: string, params: JsonObject | undefined): boolean {
   if (method !== "ade/actions/call" || !isRecord(params) || params.name !== "run_ade_action") return false;
   const call = isRecord(params.arguments) ? params.arguments : {};
-  return call.domain === "terminal" && (call.action === "read" || call.action === "list");
+  if (call.domain !== "terminal") return false;
+  if (call.action === "read" || call.action === "list" || call.action === "unwatch" || call.action === "listWatches") return true;
+  if (call.action === "watch") {
+    const args = isRecord(call.args) ? call.args : {};
+    return !(typeof args.command === "string" && args.command.trim().length > 0);
+  }
+  return false;
 }
 
 export async function createMachineRemoteConnection(
@@ -984,7 +991,8 @@ export async function createMachineRemoteConnection(
   // A person's own app folder (`--project-root` outside this checkout, or a
   // folder with no git origin): Apple calls carry it to the other Mac as a
   // folder copy (cliRemoteFolder.ts), never as this checkout's work copy.
-  const folderRoot = remoteFolderRootFor(options, machine, roots, localOriginUrl);
+  // A list carries none, and the look for one reads the shell's folder.
+  const folderRoot = options.listsOnly ? null : remoteFolderRootFor(options, machine, roots, localOriginUrl);
   const folderId = folderRoot ? remoteFolderId(folderRoot) : null;
   // Set by the first Apple or follow call of the folder: until then this connection is an ordinary one
   // (a non-Apple command run from the same folder keeps its own project scope and proof place).

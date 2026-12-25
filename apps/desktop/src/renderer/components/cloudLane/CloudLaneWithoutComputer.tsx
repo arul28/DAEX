@@ -16,7 +16,7 @@ import { startAdeCloudLaunch } from "../chat/launch/adeCloudLaunch";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
-import { borrowedRunnersWarningForLanes, readSavedSessionsOfLane } from "./cloudRunnerDeleteNotice";
+import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
 import { cn } from "../ui/cn";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
@@ -146,10 +146,9 @@ export function CloudLaneWithoutComputerNotice({
   const onForget = async () => {
     setForgetting(true);
     try {
-      const sessions = await readSavedSessionsOfLane(lane.laneId);
+      const runnerWarning = await readWarningForLaneWithoutComputer(lane.laneId);
       // Settings closed during the read: no question about a row that is no longer on the screen.
       if (!mounted.current) return;
-      const runnerWarning = borrowedRunnersWarningForLanes([], "lane", sessions, [lane.laneId]);
       const ok = await confirmDialog({
         title: `Forget ${lane.laneName}?`,
         message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
@@ -159,6 +158,7 @@ export function CloudLaneWithoutComputerNotice({
       await forgetCloudLaneWithoutComputer(lane.laneId);
       noteKeptLaneDeleted(lane.laneId);
       requestCloudSavedChatsRead();
+      readBorrowedComputersAgain();
     } catch (error) {
       showToast({ tone: "error", title: `Couldn't forget ${lane.laneName}`, message: ipcErrorMessage(error) || "Try again in a moment." });
     } finally {

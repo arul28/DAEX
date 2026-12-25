@@ -7,6 +7,7 @@ import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
   FREE_INCLUDED_MILLI,
+  FREE_PLAN_DISK_GB,
   PAID_PLAN_RANK,
   computeCostMicrosFor,
   isPaidPlanId,
@@ -394,6 +395,11 @@ export type AccountRow = {
   extra_owed_milli: number;
   past_due_used_milli: number | null;
   past_due_period_end: number | null;
+  /**
+   * The period's credits warnings (`hoursWarnings.ts`): null until the balance
+   * gets there, then when it did. Below zero (that time, negated) while its
+   * email failed and is still owed.
+   */
   warned_80_at: number | null;
   warned_95_at: number | null;
   warned_zero_at: number | null;
@@ -555,6 +561,8 @@ const REQUESTS_PER_HOUR = {
   upstream_joins: 1_000,
   /** The same from one account, in the app: a flood on the website never closes this way in. */
   upstream_joins_own: 30,
+  /** More tries at a credits email that failed (`hoursWarnings.ts`), for one account. */
+  credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
 } as const;
@@ -688,9 +696,10 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
 /**
  * The Sentry event of a failure: its name, plus the closed codes that say
  * which failure it was. `meta` also carries account and instance ids and free
- * text, which stay in the log.
+ * text, which stay in the log. Not held to one an hour: for a caller that has
+ * its own claim on when to tell.
  */
-function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
+export function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
   Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
 }
 
@@ -945,7 +954,7 @@ export async function withBotLinks<
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
@@ -1568,6 +1577,8 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
  * delete, a real failure or a start or wake.
  */
 export const DELETE_POWER_ACTION = "delete";
+/** `cloud_power_log`: a resize ended with no answer from the provider, which may still do it. `created_at` is its claim (`disk_reserved_at`). */
+export const RESIZE_UNANSWERED_ACTION = "resize_unanswered";
 export const DELETE_FAILED_POWER_ACTION = "delete_failed";
 export const DELETE_WAITING_POWER_ACTION = "delete_waiting";
 
@@ -1644,6 +1655,9 @@ export const handOverEditsSql = (to: string, from: string): string => {
       updated_at = max(updated_at + 1, excluded.updated_at)`;
 };
 
+/** Whether the computer `id` got the deletes of the row `e` already (`cloud_session_edits.handed_to`, an id a line). */
+export const handedToSql = (id: string): string => `instr(char(10) || coalesce(e.handed_to, '') || char(10), char(10) || ${id} || char(10)) > 0`;
+
 /**
  * What clients did to the sessions of a computer that closes, and it never read, is the one's to do that took its
  * place, and a delete can still be taken back there. By the link, as a change that ended with both computers has no
@@ -1658,7 +1672,7 @@ function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user
   // The same key on both: they are under it already.
   const wentAlong = `m.machine_key <> ?3 and not ${laterWork("cloud_chat_copies", "chat_id")} and not ${laterWork("cloud_session_copies", "session_id")}`;
   return [
-    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and e.handed_to is not m.first_id and ${wentAlong}`),
+    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and not ${handedToSql("m.first_id")} and ${wentAlong}`),
     `delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?3 and exists (select 1 from ${taker} where ${wentAlong})`,
   ].map((sql) => env.DB.prepare(sql).bind(computer.user_id, computer.instance_id, computer.machine_key));
 }
@@ -2144,7 +2158,7 @@ export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | 
 /**
  * Pro and Max are sold only once their Stripe prices are set
  * (`scripts/stripe-setup.mjs`). Extra disk is no longer sold (Pricing v2):
- * each size has its own disk maximum instead of a disk the account shares.
+ * each size has its own disk maximum.
  */
 export function cloudOffers(env: Pick<CloudEnv, "STRIPE_PLAN_PRICE_ID" | "STRIPE_PRO_PRICE_ID" | "STRIPE_MAX_PRICE_ID">): CloudOffers {
   const pro = Boolean(env.STRIPE_PLAN_PRICE_ID?.trim() && env.STRIPE_PRO_PRICE_ID?.trim());
@@ -2168,6 +2182,14 @@ export function computerLimitOf(account: Pick<AccountRow, "plan" | "paid_plan" |
 export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return shownPlanIdOf(account);
 }
+
+/**
+ * The most disk the account's computers may hold together
+ * (`planDiskSql`), or null for no limit: only the Free plan has one. It
+ * follows the plan the computer limit does, so a `past_due` account has none.
+ */
+export const accountDiskLimitOf = (account: Parameters<typeof computerLimitPlanOf>[0]): number | null =>
+  computerLimitPlanOf(account) === "free" ? FREE_PLAN_DISK_GB : null;
 
 /**
  * SQL for how many computers count toward the computer limit, as a scalar
@@ -2258,10 +2280,13 @@ export function freeShareSql(userIdSql: string, costSql: string): string {
  * about to change size). `billable` counts only disk the provider made: a
  * create or copy not yet adopted (`pending:`) counts nothing, and a computer
  * whose grow it hasn't confirmed (`disk_reserved_at`) counts its confirmed size.
- * `largest`: the biggest of those disks, not their sum.
+ * `largest`: the biggest of those disks, not their sum. `eitherEnd`: a running
+ * move counts the larger of its two disks, not its new computer's.
  */
-export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean } = {}): string {
-  const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end" : "dc.disk_gb";
+export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean; eitherEnd?: boolean } = {}): string {
+  const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end"
+    : options.eitherEnd ? "max(dc.disk_gb, coalesce((select ds.disk_gb from cloud_computers ds where ds.instance_id = dc.moving_from and ds.deleted_at is null and ds.type <> 'mac'), 0))"
+    : "dc.disk_gb";
   return `(select coalesce(${options.largest ? "max" : "sum"}(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
     // A Mac's drive comes with the Mac (its minute price); it is no disk of the plan.
     + " and dc.type <> 'mac'"
@@ -2275,10 +2300,17 @@ export function countedDiskGb(computers: Pick<ComputerRow, "instance_id" | "disk
   return computers.reduce((sum, computer) => (moving.has(computer.instance_id) || computer.type === "mac" ? sum : sum + computer.disk_gb), 0);
 }
 
-/** Disk the account's computers hold now, reservations included; `except` leaves one computer out. */
-export async function accountDiskGb(env: CloudDb, userId: string, except = ""): Promise<number> {
-  const row = await env.DB.prepare(`select ${accountDiskSql("?", { except: true })} as gb`)
-    .bind(userId, except).first<{ gb: number }>();
+/**
+ * SQL for the disk that counts toward `accountDiskLimitOf`: reservations
+ * included, and a move onto a smaller disk at its old one's until it ends, as
+ * a cancel gives the old computer back. Takes the account, then a computer to
+ * leave out ("" for none).
+ */
+export const planDiskSql = accountDiskSql("?", { except: true, eitherEnd: true });
+
+/** `planDiskSql`, read now. */
+export async function planDiskGb(env: CloudDb, userId: string, except = ""): Promise<number> {
+  const row = await env.DB.prepare(`select ${planDiskSql} as gb`).bind(userId, except).first<{ gb: number }>();
   return row?.gb ?? 0;
 }
 
@@ -2290,8 +2322,8 @@ export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_statu
  * Run once the provider has made every change that adds disk (a reservation
  * alone counts nothing), after every plan change, and when a move runs past
  * `MOVE_GRACE_MS`; the daily run writes each day's starting row. The rows
- * feed the owner's cost report only: there is no account-wide disk and no
- * extra disk since Pricing v2, so `plan_gb` and `billable` are always 0 (the
+ * feed the owner's cost report only: no plan's disk is billed and no extra
+ * disk is sold since Pricing v2, so `plan_gb` and `billable` are always 0 (the
  * columns stay for the days billed before). A day counts as free use (`free`)
  * only if the account was on free rules at every write, so a paid account
  * that drops to free mid-day doesn't charge its paid peak to free use.

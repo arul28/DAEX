@@ -727,12 +727,13 @@ struct WorkLaneContextMenuContent: View {
         Label("Start chat in lane", systemImage: "plus.bubble")
       }
     }
+    let isPinned = actions.isWorkPinned(lane)
     Button {
       actions.onToggleWorkPin(lane)
     } label: {
       Label(
-        actions.isWorkPinned(lane) ? "Unpin from Work sidebar" : "Pin to Work sidebar",
-        systemImage: actions.isWorkPinned(lane) ? "pin.slash" : "pin"
+        isPinned ? "Unpin from Work sidebar" : "Pin to Work sidebar",
+        systemImage: isPinned ? "pin.slash" : "pin"
       )
     }
     Button {

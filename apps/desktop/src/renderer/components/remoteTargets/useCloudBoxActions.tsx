@@ -27,11 +27,12 @@ import type { AttentionItem } from "../../../shared/types/attention";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
+import { noticeTone } from "../ui/notice/noticeTones";
 import { machineErrorText } from "../../lib/machineErrorText";
 import { cloudBoxWork, type CloudBoxWork } from "./cloudMachineModel";
 import { useCloudMachines } from "./useCloudMachines";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
-import { cloudAllSizes, cloudSizeShortLabel, cloudTierHoldsDisk, cloudTierOfMachine, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudMemoryDownText, cloudSizeShortLabel, cloudTierHoldsDisk, cloudTierKindOf, cloudTierOfMachine, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { BRAND } from "../../../shared/brand";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
@@ -413,13 +414,19 @@ function CloudResizeDialog({
   const account = useCloudMachines(true).result?.account;
   const words = cloudUnitWords(account);
   const priced = cloudPricingOf(account) != null;
-  const view = cloudAdsViewOf(account);
+  // A computer a chat on DAEX Cloud borrowed pays the full price, ads or not.
+  const view = box.runnerChatInstanceIds?.length ? null : cloudAdsViewOf(account);
   // A resize keeps the kind: that kind's offered sizes, and the one it runs at.
   const all = cloudAllSizes(cloudCatalogOf(account));
   const current = cloudTierOfMachine(box, all);
-  const sizes = all.filter((size) => size.type === (box.type === "vm" ? "vm" : "default") && (size.offered || size.id === current?.id));
+  const sizes = all.filter((size) => size.type === cloudTierKindOf(box.type) && (size.offered || size.id === current?.id));
   const holds = (size: (typeof sizes)[number]) => cloudTierHoldsDisk(size, box.resources?.diskGb, { type: box.type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
-  const choice = sizes.find((size) => size.id === picked) ?? sizes.find((size) => size.id !== current?.id && holds(size)) ?? null;
+  // Only a bigger one is picked for them: less memory is a choice the person makes.
+  const memoryNow = box.resources?.memoryGb ?? null;
+  const choice = sizes.find((size) => size.id === picked)
+    ?? sizes.find((size) => memoryNow != null && size.memoryGb > memoryNow && holds(size))
+    ?? null;
+  const lessMemory = choice && choice.id !== current?.id ? cloudMemoryDownText(memoryNow, choice) : null;
   const choiceShape = choice && cloudShapeFor(choice);
   const running = work.runningChats > 0;
   return (
@@ -466,6 +473,7 @@ function CloudResizeDialog({
             );
           })}
         </div>
+        {lessMemory ? <p role="status" style={{ margin: 0, fontSize: 12, color: noticeTone("warning").text }}>{lessMemory}</p> : null}
       </div>
     </Dialog>
   );

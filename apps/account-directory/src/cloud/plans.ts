@@ -34,8 +34,8 @@ export type CloudSize = {
 /**
  * Two kinds in four steps each. The main list (`tier`) is Small, Medium,
  * Large and X-Large: every app in use reads those four rows by `tier`, so
- * they never change. The four new shapes (`c-4x16`, `c-4x32`, `vm-2x8`,
- * `vm-8x32`) stay `offered: false` until the apps list sizes by `offered`.
+ * they never change. All eight active shapes (`c-2x4`, `c-4x8`, `c-4x16`,
+ * `c-4x32`, `vm-2x8`, `vm-4x8`, `vm-4x16`, `vm-8x32`) are `offered: true`.
  * The two `legacy` shapes stay for the computers that run at them: without
  * a row here, the meter, a disk grow, a copy and a resize out would all
  * lose the computer's size. Their disks grow no further than Large's and
@@ -46,13 +46,13 @@ export type CloudSize = {
 const CLOUD_SIZES: readonly CloudSize[] = [
   { id: "c-2x4", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, tier: "small", label: "Small", diskMaxGb: 12, offered: true },
   { id: "c-4x8", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, tier: "medium", label: "Medium", diskMaxGb: 20, offered: true },
-  { id: "c-4x16", type: "default", cpu: 4, memoryGb: 16, multiplierMilli: 1650, tier: null, label: "Standard 4 CPU, 16 GB", diskMaxGb: 40, offered: false },
-  { id: "c-4x32", type: "default", cpu: 4, memoryGb: 32, multiplierMilli: 2900, tier: null, label: "Standard 4 CPU, 32 GB", diskMaxGb: 60, offered: false },
-  { id: "vm-2x8", type: "vm", cpu: 2, memoryGb: 8, multiplierMilli: 2000, tier: null, label: "Full 2 CPU, 8 GB", diskMaxGb: 40, offered: false },
+  { id: "c-4x16", type: "default", cpu: 4, memoryGb: 16, multiplierMilli: 1650, tier: null, label: "Standard 4 CPU, 16 GB", diskMaxGb: 40, offered: true },
+  { id: "c-4x32", type: "default", cpu: 4, memoryGb: 32, multiplierMilli: 2900, tier: null, label: "Standard 4 CPU, 32 GB", diskMaxGb: 60, offered: true },
+  { id: "vm-2x8", type: "vm", cpu: 2, memoryGb: 8, multiplierMilli: 2000, tier: null, label: "Full 2 CPU, 8 GB", diskMaxGb: 40, offered: true },
   // At least 48 GB: the Windows VM needs it (`daex-cloud` skill, `windows-vm.md`).
   { id: "vm-4x8", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, tier: "large", label: "Large", diskMaxGb: 48, offered: true },
   { id: "vm-4x16", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, tier: "xlarge", label: "X-Large", diskMaxGb: 60, offered: true },
-  { id: "vm-8x32", type: "vm", cpu: 8, memoryGb: 32, multiplierMilli: 8000, tier: null, label: "Full 8 CPU, 32 GB", diskMaxGb: 80, offered: false },
+  { id: "vm-8x32", type: "vm", cpu: 8, memoryGb: 32, multiplierMilli: 8000, tier: null, label: "Full 8 CPU, 32 GB", diskMaxGb: 80, offered: true },
   { id: "vm-2x4", type: "vm", cpu: 2, memoryGb: 4, multiplierMilli: 1250, tier: null, label: "Full 2 CPU, 4 GB", diskMaxGb: 48, offered: false, legacy: true },
   { id: "vm-4x32", type: "vm", cpu: 4, memoryGb: 32, multiplierMilli: 7250, tier: null, label: "Full 4 CPU, 32 GB", diskMaxGb: 60, offered: false, legacy: true },
 ];
@@ -264,8 +264,8 @@ export const SNAPSHOT_MIN_HEADROOM_GB = 2;
 /**
  * Pure: the disk a new computer starts at. 4 GB, or the disk this
  * repository's setup grew to before (`rememberedGb`, `cloud_repo_disks`),
- * in whole steps, inside the size's limit (there is no account-wide disk
- * since Pricing v2). What doesn't fit starts at the most that does.
+ * in whole steps, inside `diskMaxGb` (the size's limit, or the room the Free
+ * plan has left). What doesn't fit starts at the most that does.
  */
 export function setupStartDiskGb(size: Pick<CloudSize, "diskMaxGb">, rememberedGb: number | null | undefined): number {
   if (typeof rememberedGb !== "number" || !Number.isFinite(rememberedGb)) return DISK_ON_CREATE_GB;
@@ -305,8 +305,9 @@ export function snapshotStartDiskGb(
  * how many cloud computers the account may have, asleep or not; hours
  * (credits: Medium-hours) are a month's, and the ADE Cloud iPhone draws from
  * them at one credit a minute (`credits.ts`).
- * Small computers never use hours. There is no account-wide disk: each size
- * has its own maximum, and the idle cleanup deletes unused computers. A
+ * Small computers never use hours. Each size has its own disk maximum, Free
+ * has one for the whole account too (`FREE_PLAN_DISK_GB`), and the idle
+ * cleanup deletes unused computers. A
  * hidden safety cap still holds how many are awake at once
  * (`AWAKE_COMPUTER_CAP`). `extraHourCents` is what a credit past the plan
  * costs; null on the free plan, where
@@ -319,6 +320,14 @@ export const CLOUD_PLANS: Readonly<Record<CloudPlanId, CloudPlanTerms>> = {
   pro: { label: "Pro", includedMilli: 600_000, computerLimit: 10, priceUsd: 20, extraHourCents: 4, outsideAgents: true },
   max: { label: "Max", includedMilli: 2_000_000, computerLimit: 20, priceUsd: 50, extraHourCents: 4, outsideAgents: true },
 };
+
+/**
+ * The most disk a Free account's cloud computers hold together
+ * (`accountDiskLimitOf`): disk bills while they sleep, too. Only new disk is
+ * held to it (a new computer, a copy, a disk grow), so an account already
+ * over it keeps what it has. Paid and gifted plans have no such limit.
+ */
+export const FREE_PLAN_DISK_GB = 60;
 
 /** A plan as `CLOUD_PLANS` holds it, with its name on this server's own pages; the catalog adds what older builds read (`diskGb`). */
 export type CloudPlanTerms = Required<Omit<CloudPlanFacts, "diskGb">> & { label: string };

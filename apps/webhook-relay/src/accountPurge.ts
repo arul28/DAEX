@@ -30,7 +30,7 @@ const ACCOUNT_ID_MAX = 256;
  * 24 h, when the account leaves the list). It stays due until a run purges it.
  */
 const PURGE_AT_MS = [0, 15 * 60_000, 75 * 60_000, 3 * 3_600_000, 23 * 3_600_000] as const;
-/** Accounts purged in one run: 15 statements each, far below the run's query limit. The rest stay due. */
+/** Accounts purged in one run: 18 statements each, far below the run's query limit. The rest stay due. */
 const PURGES_PER_RUN = 40;
 /** A purge record goes this long after its purge: the account has left the list by then. */
 const PURGE_RECORD_KEEP_MS = 25 * 3_600_000;
@@ -44,6 +44,26 @@ function latestPurgePoint(deletedAt: number, now: number): number | null {
   return point;
 }
 
+/**
+ * Deletes the account's rows of an event table, and keeps the table's numbers
+ * going up. Clients page by `seq:<rowid>`, and SQLite gives the number of a
+ * deleted newest row to the next event, which a client that read the deleted row
+ * would never see. So when the newest row is the account's, an empty row takes
+ * the next number first. It holds nothing of the account, no read asks for it,
+ * and it expires like an event. `account` matches the account's rows, with its id as `?1`.
+ */
+function deleteEvents(db: D1Database, accountId: string, now: number, table: string, textColumns: string[], account: string): D1PreparedStatement[] {
+  return [
+    db.prepare(`
+      insert into ${table} (event_id, received_at, ${textColumns.join(", ")})
+      select 'purged:' || rowid, ?2, ${textColumns.map(() => "''").join(", ")}
+        from ${table}
+       where rowid = (select max(rowid) from ${table}) and (${account})
+    `).bind(accountId, new Date(now).toISOString()),
+    db.prepare(`delete from ${table} where ${account}`).bind(accountId),
+  ];
+}
+
 /** The account's rows and its purge record, in one batch: they all go, or none do and the next run tries again. */
 function accountPurgeStatements(db: D1Database, accountId: string, now: number): D1PreparedStatement[] {
   const one = (sql: string) => db.prepare(sql).bind(accountId);
@@ -51,17 +71,17 @@ function accountPurgeStatements(db: D1Database, accountId: string, now: number):
   return [
     one("delete from custom_hook_events where account_id = ?"),
     one("delete from custom_hooks where account_id = ?"),
-    one("delete from github_events where account_id = ?"),
+    ...deleteEvents(db, accountId, now, "github_events", ["project_id", "github_event", "summary", "payload_json"], "account_id = ?1"),
     one("update github_app_repositories set account_id = null where account_id = ?"),
     one("update github_app_repositories set unlinked_account_id = null where unlinked_account_id = ?"),
-    two("delete from linear_events where account_id = ? or routed_account_id = ?"),
+    ...deleteEvents(db, accountId, now, "linear_events", ["org_id", "event_type", "action", "body"], "account_id = ?1 or routed_account_id = ?1"),
     one("update linear_organizations set account_id = null where account_id = ?"),
     one("update linear_organizations set unlinked_account_id = null where unlinked_account_id = ?"),
     one("delete from linear_agent_members where account_id = ?"),
     one("update linear_agent_sessions set routed_account_id = null where routed_account_id = ?"),
     one("update linear_agent_installs set installed_by_account_id = null where installed_by_account_id = ?"),
     one("update linear_agent_installs set runner_account_id = null where runner_account_id = ?"),
-    one("delete from cursor_events where account_id = ?"),
+    ...deleteEvents(db, accountId, now, "cursor_events", ["secret_id", "event_type", "status", "agent_id", "body"], "account_id = ?1"),
     two("delete from cursor_webhook_secrets where account_id = ? or unlinked_account_id = ?"),
     db.prepare(`
       insert into deleted_account_purges (account_id, purged_at) values (?, ?)

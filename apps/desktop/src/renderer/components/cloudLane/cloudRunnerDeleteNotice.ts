@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 
-import { cloudRunnerDeleteSentence, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
+import { cloudRunnerDeleteSentence, runnersDeleteWarning, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { AgentChatSessionSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -20,6 +20,7 @@ import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, sav
 import { savedTerminalAddress, savedTerminalSession } from "../../state/cloudSavedTerminals";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 import { personalCallResult } from "../personalChats/personalAgentChatApi";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 
 type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId" | "sideChatParentSessionId" | "spawnKind"> & {
   laneId?: string | null;
@@ -117,7 +118,7 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
   const owners = new Set(adeCloudRunnersNow().map((runner) => runner.chatId));
   if (!owners.size) return;
   // A row read before may have changed since: only a listed one is known, by the row `allKnownSessions` takes.
-  const listed = new Map(listedSessions().reverse().map((session) => [session.id, session]));
+  const listed = new Map(listedSessions().reverse().map((session) => [borrowerIdOf(session.id), session]));
   const missing = unlistedAbove(owners, listed);
   if (!missing.length) return;
   const connected = otherMachines().flatMap((machine) => (machine.online ? [machine.binding] : []));
@@ -155,14 +156,19 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
 }
 
 /**
- * The saved chats and CLI sessions of a lane whose computer is gone, from the account: this window's lists hold only the
- * open project's, and Settings lists the lanes of every project. It reads nothing when no computer is borrowed, wakes no
- * computer and gives up after 5 seconds.
+ * The first line of the question before the delete of a lane whose computer is gone; null when no borrowed computer
+ * goes. It reads the lane's saved chats and CLI sessions from the account: this window's lists hold only the open
+ * project's, and leave out the CLI sessions of a deleted computer. It reads nothing when no computer is borrowed, wakes
+ * no computer and gives up after 5 seconds. `listed`: the lane's chats that the caller shows.
  */
-export async function readSavedSessionsOfLane(laneId: string): Promise<SessionLike[]> {
-  if (!adeCloudRunnersNow().length) return [];
-  const sessions: SessionLike[] = [];
-  const failed = (error: unknown) => console.warn("[cloud] reading the saved chats of a lane failed", error instanceof Error ? error.message : String(error));
+export async function readWarningForLaneWithoutComputer(laneId: string, listed: Iterable<SessionLike> = []): Promise<string | null> {
+  if (!adeCloudRunnersNow().length) return null;
+  const sessions: SessionLike[] = [...listed];
+  let complete = true;
+  const failed = (error: unknown) => {
+    complete = false;
+    console.warn("[cloud] reading the saved chats of a lane failed", error instanceof Error ? error.message : String(error));
+  };
   let inTime = true;
   const readPages = async (readPage: (cursor: string | null) => Promise<string | null>): Promise<void> => {
     try {
@@ -176,20 +182,28 @@ export async function readSavedSessionsOfLane(laneId: string): Promise<SessionLi
     Promise.all([
       readPages(async (cursor) => {
         const list = await window.ade.cloud?.savedChats?.list({ laneId, limit: 500, cursor });
-        for (const row of list?.chats ?? []) if (row.laneId === laneId) sessions.push(savedChatSession(row));
-        return list?.nextCursor ?? null;
+        // The app answers a read that failed with null.
+        if (!list) throw new Error("no answer");
+        for (const row of list.chats) if (row.laneId === laneId) sessions.push(savedChatSession(row));
+        return list.nextCursor ?? null;
       }),
       readPages(async (cursor) => {
         const list = await window.ade.adeCloud?.savedSessions({ laneId, cursor });
-        for (const row of list?.sessions ?? []) if (row.laneId === laneId) sessions.push(savedTerminalSession(row));
-        return list?.nextCursor ?? null;
+        if (!list) throw new Error("no answer");
+        for (const row of list.sessions) if (row.laneId === laneId) sessions.push(savedTerminalSession(row));
+        return list.nextCursor ?? null;
       }),
     ]),
-    new Promise<void>((resolve) => { timer = window.setTimeout(resolve, LANE_READ_MS); }),
+    new Promise<void>((resolve) => { timer = window.setTimeout(() => { failed("too slow"); resolve(); }, LANE_READ_MS); }),
   ]);
   inTime = false;
   window.clearTimeout(timer);
-  return sessions;
+  return runnersDeleteWarning(borrowedRunnersWarningForLanes([], "lane", sessions, [laneId]), !complete, "lane");
+}
+
+/** After a delete that can take borrowed computers with it: the account's list of computers says so now. */
+export function readBorrowedComputersAgain(): void {
+  if (adeCloudRunnersNow().length) void refreshCloudMachines();
 }
 
 let reading = false;
@@ -392,7 +406,9 @@ function chatIdsOfComputers(instanceIds: ReadonlySet<string>, lanes: ReadonlySet
 function chatIdsOnComputers(instanceIds: ReadonlySet<string>): string[] {
   if (!instanceIds.size) return [];
   const goes = (instanceId: string | null) => instanceId != null && instanceIds.has(instanceId);
-  const ids = adeCloudRunnersNow().flatMap((runner) => (runner.chatInstanceIds?.length && runner.chatInstanceIds.every(goes) ? [runner.chatId] : []));
+  // As `chatIdsOfComputers`: the copy from before this window opened can name a home that is gone by now.
+  const read = adeCloudLaneIndexRead();
+  const ids = adeCloudRunnersNow().flatMap(({ chatId, chatInstanceIds: homes = [] }) => (homes.some(goes) && (!read || homes.every(goes)) ? [chatId] : []));
   const { projectBinding } = rootAppStoreApi.getState();
   if (projectBinding && goes(adeCloudInstanceIdForBinding(projectBinding))) {
     for (const session of cachedSessionsNow(projectBinding.key)) ids.push(session.id);

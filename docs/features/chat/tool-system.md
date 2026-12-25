@@ -93,8 +93,7 @@ dropped from the sync wire. Clients read typed fields.
 ### PR issue resolution
 
 Agents drive a PR through the five live `pr_*` tools. There is no one-click
-"resolve this PR's issues" launcher; `getPrIssueResolutionAvailability()` in
-`apps/desktop/src/shared/prIssueResolution.ts` has no caller.
+"resolve this PR's issues" launcher.
 
 ### Proof capture
 

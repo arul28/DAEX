@@ -23247,8 +23247,8 @@ function AgentChatPaneContent({
           // queued bubble takes this one's place, and goes with a Cancel. A
           // shared lane may keep the message as a draft for the owner instead:
           // no turn starts and no `user_message` event arrives.
-          const queuedByAccount = adeCloudQueueHoldsMessage(sendAttemptId)
-            || Boolean(agentChatApiRef.current.consumeQueuedByAccount?.(sessionId));
+          const toldQueued = Boolean(agentChatApiRef.current.consumeQueuedByAccount?.(sessionId));
+          const queuedByAccount = toldQueued || adeCloudQueueHoldsMessage(sendAttemptId);
           const keptAsDraft = !queuedByAccount && Boolean(agentChatApiRef.current.consumeSavedAsDraft?.(sessionId));
           if (queuedByAccount || keptAsDraft) {
             heldElsewhere = true;
@@ -23318,6 +23318,8 @@ function AgentChatPaneContent({
         showOutgoing(null);
         undoListPatchForDraft();
       }
+      // The account's queue took the words meant for a running turn (its computer is moving): the queue's own row shows them.
+      if (steerResult && agentChatApiRef.current.consumeQueuedByAccount?.(sessionId)) heldElsewhere = true;
       listPatch.flush();
       if (steerResult) forgetUnconfirmedSend(identityKey, sendId);
       const takenBack = takenBackBy();
@@ -26444,6 +26446,7 @@ function AgentChatPaneContent({
     activeCrewCount: chatLeadCrewCount,
     waitingThread: chatLeadWaitingThread,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
+    onlyThreadNote: chatLeadOnlyThreadNote,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   const showsLeadWorking = chatLead != null
@@ -26459,6 +26462,7 @@ function AgentChatPaneContent({
     statusNote: chatLeadStatusNote,
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
+    onlyThreadNote: chatLeadOnlyThreadNote,
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
@@ -26472,7 +26476,7 @@ function AgentChatPaneContent({
         }
       : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
@@ -26484,7 +26488,7 @@ function AgentChatPaneContent({
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
-      && !chatLeadStatus.lead && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
+      && !chatLeadStatus.lead && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (
         <LeadPromotionCard
           key={selectedSessionId}
@@ -26510,7 +26514,7 @@ function AgentChatPaneContent({
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
+  }, [aboveComposer, adeCloudNotice, chatComputerAway, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
@@ -28386,6 +28390,7 @@ function AgentChatPaneContent({
     chatLeadStatus.isWaiting,
     chatLeadStatus.sessionSummary,
     chatRuntimePin,
+    chatComputerAway,
     selectedSession?.cursorCloudAgentId,
     selectedSession?.devinSessionId,
   ], () => <>
@@ -28395,6 +28400,7 @@ function AgentChatPaneContent({
             title={resolvedTitle}
             status={chatLeadStatus}
             binding={chatRuntimePin}
+            computerAway={chatComputerAway}
           />
         ) : null}
         {selectedSession?.cursorCloudAgentId && cursorCloudAgentWebUrl(selectedSession.cursorCloudAgentId) ? (

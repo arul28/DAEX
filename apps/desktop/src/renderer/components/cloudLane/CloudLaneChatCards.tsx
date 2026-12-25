@@ -7,6 +7,8 @@ import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
   cloudTierRequestOfCard,
+  cloudTierRequestReportOfJob,
+  cloudTierRequestTitle,
   isCloudTierRequestClosed,
   isCloudTierRequestCurrent,
   type CloudTierRequest,
@@ -21,10 +23,11 @@ import { CHAT_CARD_WIDTH_CLASS } from "../chat/chatCardPrimitives";
 import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { CloudLaneJobBar, CloudLaneJobCard } from "./CloudLaneJobCard";
-import { CloudTierChangeCard } from "./CloudTierChangeCard";
+import { CloudTierChangeCard, type TierChangeUnread } from "./CloudTierChangeCard";
 import { tierChangeComputerOf } from "./cloudTierChangeFacts";
 import { answerCloudTierRequest, cloudTierRequestAnswersAvailable } from "./cloudLaneActions";
 import { useCloudLaneJobs } from "./cloudLaneStores";
@@ -239,15 +242,13 @@ function useTierRequestAnswer(input: {
     rememberDismissed(request.requestId);
     setError(null);
   };
-  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. False when it could not. */
-  const started = async (job: CloudLaneJobSnapshot): Promise<boolean> => {
-    if (!cloudTierRequestAnswersAvailable()) return false;
+  /** The change started: the card says so for every surface at once. A wait and the end are told by what runs the change (`cloudTierRequestReportOfJob`). */
+  const started = async (job: CloudLaneJobSnapshot): Promise<void> => {
+    if (!cloudTierRequestAnswersAvailable() || cloudTierRequestReportOfJob(job)) return;
     try {
       await send(job.timing);
-      return true;
     } catch (startError) {
       console.warn("[cloud] marking the size request answered failed", ipcErrorMessage(startError));
-      return false;
     }
   };
   /** What the change card needs so the chat hears how the change ended. */
@@ -277,17 +278,22 @@ function AnswerError({ error, onHide, onClose }: { error: string; onHide: () => 
 function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): {
   account: CloudAccountState | null;
   computer: ReturnType<typeof tierChangeComputerOf> | null;
+  unread: TierChangeUnread | null;
   /** The size it runs at now, for a request that names none: one with no tier. */
   computerSize: CloudSizeId | null;
 } {
   const machines = useCloudMachines(enabled);
-  const account = machines.result?.state === "ok" ? machines.result.account : null;
-  const box = request && machines.result?.state === "ok"
-    ? machines.result.machines.find((entry) => entry.instanceId === request.instanceId) ?? null
-    : null;
+  // The read starts as the card subscribes, before this: from then on, no read running means it ended.
+  const [asked, setAsked] = useState(false);
+  useEffect(() => setAsked(enabled), [enabled]);
+  const result = machines.result?.state === "ok" ? machines.result : null;
+  const account = result?.account ?? null;
+  const box = (request && result?.machines.find((entry) => entry.instanceId === request.instanceId)) || null;
+  const why = result && !result.computersUnread && !machines.loadError ? "gone" : "unreachable";
   return {
     account,
     computer: box ? tierChangeComputerOf(box) : null,
+    unread: box || !asked || machines.loading ? null : { why, onReadAgain: machines.refresh },
     computerSize: box ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null,
   };
 }
@@ -315,13 +321,22 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
     )
     : null;
   const asking = Boolean(request) && !answered && !dismissed && !job;
-  const { account, computer, computerSize } = useRequestFacts(request, asking && !pinned);
+  const { account, computer, unread, computerSize } = useRequestFacts(request, asking && !pinned);
   const answer = useTierRequestAnswer({ request, binding });
+  // The change's card names sizes and rates too, once nothing here asks any more.
+  const jobAccount = useCloudAccount(job != null);
 
   if (!request) {
     return <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-muted px-3.5 py-2.5")}>{card.fallbackText}</p>;
   }
-  if (job) return <CloudLaneJobCard job={job} account={account} />;
+  if (job) {
+    // The chat's card is the last word: the lane is on the new computer, so there is no move to try again.
+    // Its key opens that computer, unless this job still names the old one, which is gone.
+    const ended = job.phase === "failed" && !job.keptTarget && answered?.keptTarget === true
+      ? { ...job, keptTarget: { instanceId: job.instanceId, machineKey: job.instanceId !== job.fromInstanceId ? job.machineKey : null } }
+      : job;
+    return <CloudLaneJobCard job={ended} account={account ?? jobAccount} />;
+  }
   if (answered || dismissed) {
     return (
       <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-answered")}>
@@ -349,6 +364,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
         }}
         account={account}
         computer={computer}
+        unread={unread}
         pickable={false}
         request={answer.changeRequest}
         onStarted={(next) => {
@@ -415,10 +431,10 @@ function PinnedTierRequest({
 }) {
   const [folded, setFolded] = useState(false);
   const [starting, setStarting] = useState(false);
-  /** The change started: no second answer until the jobs or the answered card close this one. */
+  /** The change started: no second answer; the jobs or the answered card close this one. */
   const [started, setStarted] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
-  const { account, computer, computerSize } = useRequestFacts(request, !folded);
+  const { account, computer, unread, computerSize } = useRequestFacts(request, !folded);
   // Closed by the dismissed store: the box above reads it again and lets this go.
   const answer = useTierRequestAnswer({ request, binding });
   return (
@@ -426,7 +442,7 @@ function PinnedTierRequest({
       <div className="adecl-tier-pinned-head">
         <span className="adecl-tier-mark" aria-hidden><CloudMark size={13} bold /></span>
         <span className="adecl-tier-pinned-title">
-          <b>{card.title || `Change ${request.computerName} to ${request.toLabel}?`}</b>
+          <b>{cloudTierRequestTitle(request, request.fromSizeId ?? computerSize)}</b>
           {folded && request.reason ? <span className="adecl-tier-pinned-reason">{request.reason}</span> : null}
         </span>
         <span className="adecl-tier-pinned-who">The agent asks</span>
@@ -466,15 +482,13 @@ function PinnedTierRequest({
             }}
             account={account}
             computer={computer}
+            unread={unread}
             pickable={false}
             headless
             request={answer.changeRequest}
             onStarted={(job) => {
               setStarted(true);
-              // Not marked: this window's jobs close the card. If they don't have it, it takes an answer again.
-              void answer.started(job).then((marked) => {
-                if (!marked) setStarted(false);
-              });
+              void answer.started(job);
             }}
             onStartingChange={setStarting}
             notNowLabel="Keep the size"

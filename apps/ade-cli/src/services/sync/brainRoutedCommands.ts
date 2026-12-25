@@ -229,12 +229,13 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       if (!targetProjectId && !targetRootPath) return false;
       const commandId = optionalString(payload.commandId) ?? optionalString(requestId) ?? `cmd-${Date.now()}`;
       const action = typeof payload.action === "string" ? payload.action : "";
-      const reject = (message: string, code: string): void => {
+      const reject = (message: string, code: string, ackCode?: string): void => {
         send(peer.ws, "command_ack", {
           commandId,
           accepted: false,
           status: "rejected",
           message,
+          ...(ackCode ? { code: ackCode } : {}),
         } satisfies SyncCommandAckPayload, requestId);
         send(peer.ws, "command_result", {
           commandId,
@@ -275,7 +276,10 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         descriptor = await router.getDescriptor(projectId, action);
       } catch (error) {
         if (!isCurrent()) return true;
-        reject(error instanceof Error ? error.message : String(error), "command_failed");
+        // Opening the project can fail here (its drive is gone): keep that
+        // code, on the ack too, which is where the web client stops listening.
+        const { code, message } = commandErrorResult(commandId, error).error ?? { code: "command_failed", message: String(error) };
+        reject(message, code, code === "command_failed" ? undefined : code);
         return true;
       }
       if (!isCurrent()) return true;

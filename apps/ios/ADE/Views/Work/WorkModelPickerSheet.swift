@@ -86,13 +86,43 @@ func workChatModelPickerTarget(
 
 /// True when a catalog read ended due to cancellation or an expected scoping /
 /// link condition (`ADE` error codes `14` not connected / unsupported, `15`
-/// offline / action unavailable on this machine, `26` account-project scope
-/// refusal / switching project / connection closed). Stops per-provider refresh
-/// loops without capturing Sentry noise (`ADE-IOS-45`).
+/// offline / action unavailable on this machine, `24` socket-close / transport
+/// abort, `26` account-project scope refusal / switching project / connection
+/// closed). Stops per-provider refresh loops without capturing Sentry noise
+/// (`ADE-IOS-45`).
 func workModelPickerShouldStopRefresh(_ error: Error, taskCancelled: Bool = false) -> Bool {
   if taskCancelled || error is CancellationError { return true }
   let nsError = error as NSError
-  return nsError.domain == "ADE" && (nsError.code == 14 || nsError.code == 15 || nsError.code == 26)
+  return nsError.domain == "ADE" && (nsError.code == 14 || nsError.code == 15 || nsError.code == 24 || nsError.code == 26)
+}
+
+/// Whether the host serving `WorkModelPickerSheet`'s main catalog currently has
+/// a live link, checking remote `.personal` chats against their own machine's
+/// fleet connection instead of the focused computer.
+@MainActor
+func workModelPickerCatalogHostConnected(
+  commandScope: WorkModelPickerScope,
+  catalogOffPrimary: Bool,
+  catalogMachine: WorkFreeModelsMachine,
+  personalMachineKey: String?,
+  focusedMachineKey: String?,
+  focusedConnected: Bool,
+  fleetConnectionConnected: (String) -> Bool
+) -> Bool {
+  if commandScope == .personal {
+    let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !key.isEmpty && key != focusedMachineKey {
+      return fleetConnectionConnected(key)
+    }
+    return focusedConnected
+  }
+  if catalogOffPrimary {
+    if case .host(let host) = catalogMachine {
+      return host.providerAccountsConnected
+    }
+    return false
+  }
+  return focusedConnected
 }
 
 /// Mobile model picker — desktop-shaped Favorites / Recents / Providers layout.
@@ -251,6 +281,10 @@ struct WorkModelPickerSheet: View {
   @State private var consentModel: WorkModelOption?
   /// A tap on an ADE Free Model in a chat that reports to its parent: the reason, nothing picked.
   @State private var blockedFreeModelNotice = false
+  /// Incremented by the fleet observer only when the target remote host's
+  /// connected boolean actually flips, so reconnect retries fire without
+  /// re-rendering on unrelated fleet updates.
+  @State private var fleetHostLinkTick = 0
   @State private var selection: ModelPickerRailSelection = .favorites
   @State private var searchText: String = ""
   /// `scopedCatalog` is O(models) and `catalog` is read ~10x per body pass, which
@@ -444,15 +478,39 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+  /// True when the active catalog target reads from a remote `MachineFleet`
+  /// connection rather than the focused primary `SyncService` link or a static
+  /// saved cloud catalog.
+  private var catalogObservesFleet: Bool {
+    guard cloudCatalog == nil else { return false }
+    if catalogOffPrimary { return true }
+    if commandScope == .personal {
+      let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return !key.isEmpty && key != syncService.focusedMachineKey
+    }
+    return false
+  }
+
+  private var catalogFleetWatchKey: String {
+    guard catalogObservesFleet else { return "none" }
+    let fleetId = syncService.machineFleet.map { String(describing: ObjectIdentifier($0)) } ?? "nil"
+    return "\(catalogMachineKey)|\(fleetId)"
+  }
+
   /// Whether the host serving the main catalog currently has a live link.
   private var catalogHostConnected: Bool {
-    if commandScope == .project, catalogOffPrimary {
-      if case .host(let host) = catalogMachine {
-        return host.providerAccountsConnected
+    let _ = fleetHostLinkTick
+    return workModelPickerCatalogHostConnected(
+      commandScope: commandScope,
+      catalogOffPrimary: catalogOffPrimary,
+      catalogMachine: catalogMachine,
+      personalMachineKey: personalMachineKey,
+      focusedMachineKey: syncService.focusedMachineKey,
+      focusedConnected: syncService.connectionState == .connected,
+      fleetConnectionConnected: { key in
+        syncService.machineFleet?.connection(for: key)?.providerAccountsConnected == true
       }
-      return false
-    }
-    return syncService.connectionState == .connected
+    )
   }
 
   /// Whose models the page lists: the machine, then the project they are read
@@ -470,7 +528,7 @@ struct WorkModelPickerSheet: View {
       case .host(let host): machine = "host:\(WorkFreeModelsStatusStore.key(for: host))"
       }
     }
-    guard commandScope == .project else { return machine }
+    guard commandScope == .project, !catalogOffPrimary else { return machine }
     let project = catalogProject.map { [$0.id, $0.rootPath ?? ""] }
       ?? [syncService.activeProjectId ?? "", syncService.activeProjectRootPath ?? ""]
     return ([machine] + project).joined(separator: "|")
@@ -697,14 +755,30 @@ struct WorkModelPickerSheet: View {
       }
       await loadAndRefreshCatalog()
     }
+    // The computer is back: read its models without a tap on Retry.
+    .task(id: catalogFleetWatchKey) {
+      guard catalogObservesFleet, let fleet = syncService.machineFleet else { return }
+      // Catch a link flip that happened between initial render and task start.
+      var last = catalogHostConnected
+      if last && machineCatalogError != nil && catalog.isEmpty {
+        fleetHostLinkTick &+= 1
+        retryCatalog()
+      }
+      for await _ in fleet.$machines.values {
+        let now = catalogHostConnected
+        if now != last {
+          last = now
+          fleetHostLinkTick &+= 1
+        }
+      }
+    }
+    .onChange(of: catalogHostConnected) { wasConnected, connected in
+      guard !wasConnected, connected, machineCatalogError != nil, catalog.isEmpty else { return }
+      retryCatalog()
+    }
     // The scoped catalog is cached, so a change to either scoping input must
     // re-scope it. Both are `let`s the parent can replace while this `@State`
     // survives, so neither can be assumed constant for the sheet's lifetime.
-    // The computer is back: read its models without a tap on Retry.
-    .onChange(of: catalogHostConnected) { _, connected in
-      guard connected, machineCatalogError != nil, catalog.isEmpty else { return }
-      retryCatalog()
-    }
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
@@ -1207,7 +1281,7 @@ struct WorkModelPickerSheet: View {
       return true
     } catch {
       guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
-      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
+      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
       machineCatalogError = error.localizedDescription
       return false
     }
@@ -1489,7 +1563,12 @@ struct WorkModelPickerSheet: View {
       guard case .host(let host) = catalogMachine else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer isn't connected. Connect it, then try again."])
       }
-      guard let catalog = try await workReadModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider) else {
+      guard let catalog = try await workReadModelCatalog(
+        on: host,
+        mode: mode,
+        refreshProvider: refreshProvider,
+        cursorSource: cursorSource
+      ) else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer's models could not be read. Try again."])
       }
       return catalog

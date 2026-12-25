@@ -20,7 +20,6 @@ import {
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason } from "../cloudChats/cloudChatMessageQueue";
-import { outboxRestWakeAfterMs } from "../power/cloudRestWake";
 import { botAskChildSessionId, createBotAskRelay } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { BOT_ASKS_PER_BOT_PER_DAY, BOT_ASK_MAX_HOPS, type BotAskArgs } from "../../../../desktop/src/shared/types/bots";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
@@ -714,8 +713,6 @@ describe("cross-scope chat wakes", () => {
     expect(handedToQueue[0]!.parentChatSessionId).toBe("parent-c");
     // Peer notices are never handed to the waking cloud queue.
     expect(handedToQueue.some((entry) => (entry.payload as { wake?: { childSessionId?: string } }).wake?.childSessionId === "child-peer")).toBe(false);
-    // Remaining non-cloud target does not schedule a polling self-wake on a resting cloud box.
-    expect(outboxRestWakeAfterMs({ nextRetryAt: service.nextRemoteRetryAt(), onMac: false, now: 1_000_000 })).toBeNull();
 
     // Receiving cloud computer drains `origin: "wake"` via `cloudChatMessageQueue` into `acceptRemoteWake`.
     const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-queue-"));

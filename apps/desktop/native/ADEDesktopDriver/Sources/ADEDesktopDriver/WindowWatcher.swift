@@ -112,6 +112,7 @@ extension WindowControl {
         guard !isSweeping else { return }
         isSweeping = true
         defer { isSweeping = false }
+        returnHiddenWindows()
         let watched = newWindows.watchedPids
         var touchedLanes = Set<String>()
 
@@ -241,8 +242,13 @@ extension WindowControl {
             guard ownership.owner(ofWindow: record.windowId) == record.laneId else { continue }
             guard let placement = placement(forLane: record.laneId) else { continue }
             guard let window = live[windowId] else {
-                // The window is gone; so is its ownership.
-                ownership.unpark(windowId: record.windowId)
+                // The window ended, or left the screen; so did its ownership.
+                forgetEnded(windowId: windowId, laneId: record.laneId)
+                if let hidden = hiddenWindow(windowId) {
+                    lock.lock()
+                    hiddenWindows[windowId] = (record.laneId, hidden.pid)
+                    lock.unlock()
+                }
                 touchedLanes.insert(record.laneId)
                 continue
             }
@@ -286,6 +292,37 @@ extension WindowControl {
 
         for laneId in touchedLanes {
             emitWindowsChanged(laneId: laneId)
+        }
+    }
+
+    /// Gives a hidden window that is on the screen again back to its lane. Only that window:
+    /// a watch of the app would take the next windows of the user too. It comes before the
+    /// new windows, because to another lane that watches the app it is one.
+    private func returnHiddenWindows() {
+        lock.lock()
+        let hidden = hiddenWindows
+        lock.unlock()
+        guard !hidden.isEmpty else { return }
+        var isOnScreen: [CGWindowID: Bool] = [:]
+        for entry in windowInfo([.optionAll, .excludeDesktopElements]) {
+            guard let windowId = entry[kCGWindowNumber as String] as? UInt32, hidden[windowId] != nil else { continue }
+            isOnScreen[windowId] = entry[kCGWindowIsOnscreen as String] as? Bool == true
+        }
+        // The app is not asked about a window that is still hidden.
+        for (windowId, hold) in hidden where isOnScreen[windowId] != false {
+            let window = window(withId: windowId)
+            if window == nil, isOnScreen[windowId] == true { continue }
+            lock.lock()
+            // A release or a stop inside the wait of the previous park gives it to the user.
+            let isExpected = hiddenWindows.removeValue(forKey: windowId) != nil
+            lock.unlock()
+            // A park of a sheet takes the window that it hangs from, which can be the user's.
+            guard isExpected, let window, window.laneId == nil, window.sheetOf == nil else { continue }
+            do {
+                _ = try park(laneId: hold.laneId, windowId: windowId, origin: newWindows.originForNewWindow(pid: hold.pid))
+            } catch {
+                log("window \(windowId) of pid \(hold.pid) did not come back to lane \(hold.laneId): \(error)")
+            }
         }
     }
 
