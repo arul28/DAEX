@@ -442,7 +442,11 @@ export function createAutomationRuleAccountSync(args: {
             continue;
           }
           if (rule.savedBy === "agent" && isAdeCloudHome(existing?.rule.home)) {
-            kept.push(rule);
+            // An offline agent edit cannot overwrite a rule the person moved to
+            // DAEX Cloud, and keeping the stale local copy under the same id
+            // would shadow the cloud rule and let this computer run it too.
+            movedIds.push(rule.id);
+            logger.warn("projectConfig.agent_offline_cloud_edit_discarded", { automationId: rule.id });
             continue;
           }
           const home = existing?.rule.home ? null : (rule.savedBy === "agent" && isAdeCloudHome(rule.home) ? here : rule.home ?? here);

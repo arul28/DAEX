@@ -538,6 +538,30 @@ describe("automation rules that follow the account", () => {
     expect(automationCloudHomeProblem(legacyCloudRule as never)).toBeNull();
     expect(automationCloudHomeProblem(personCloudRule as never)).toBeNull();
 
+    // Offline agent edit on a signed-out computer must neither overwrite a rule
+    // that another computer moved to DAEX Cloud nor remain in local.yaml to shadow
+    // and run alongside the cloud rule once signed back in.
+    const b = await createComputer({ name: "mac-b", relay });
+    await settleAll(a, b);
+    const shared = {
+      ...rule("moved-to-cloud", "Original prompt"),
+      savedBy: "person" as const,
+      execution: { kind: "agent-session", laneMode: "create", session: {} },
+    };
+    a.config.saveAutomationRule(shared as never);
+    await settleAll(a, b);
+    a.user.id = null;
+    a.config.saveAutomationRule({ ...shared, prompt: "Offline agent edit", savedBy: "agent" } as never);
+    expect(a.fileRuleIds()).toContain("moved-to-cloud");
+    b.config.saveAutomationRule(shared as never, { home: "ade-cloud" });
+    await settleAll(b);
+    a.user.id = "user-1";
+    await settleAll(a, b);
+    expect(a.rules()["moved-to-cloud"]?.prompt).toBe("Original prompt");
+    expect(a.rules()["moved-to-cloud"]?.home?.deviceId).toBe("ade-cloud");
+    expect(a.rules()["moved-to-cloud"]?.runsHere).toBe(false);
+    expect(a.fileRuleIds()).not.toContain("moved-to-cloud");
+
     // Unattended ade-action steps cannot forge savedBy: "person" on any automation-writing action.
     for (const [domain, action] of [
       ["automations", "saveRule"],
