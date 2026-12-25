@@ -2161,7 +2161,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       // An answer that was lost may still resize it: held until a retry, or until the provider's list settles it (`cron.ts`).
       if (providerMadeNothing(error)) await releaseReservation();
       else await powerLogStatement(env, computer, RESIZE_UNANSWERED_ACTION, "resize", now).run()
-        .catch((logError: unknown) => logCloud("cloud.resize_unanswered_unsaved", { instanceId: computer.instance_id, error: logError instanceof Error ? logError.message : String(logError) }));
+        .catch((logError: unknown) => reportCloudFailure("cloud.resize_unanswered_unsaved", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
       throw error;
     }
     const statements: D1PreparedStatement[] = [];
