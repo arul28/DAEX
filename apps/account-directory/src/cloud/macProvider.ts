@@ -380,7 +380,9 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
   }
   // A session NoMac ended itself is billed to its own end, not to when DAEX heard of it (a late webhook or tick).
   const endedAt = ended && session ? isoMs(session.shutdown_at) : null;
-  const at = endedAt != null ? Math.max(Math.min(endedAt, now), row.awake_since ?? endedAt) : now;
+  // Never before its stretch began, nor after now: in a free window (`free_wake_started_at`) the meter waits at the
+  // window's end, a year ahead for a Mac that owes its delete.
+  const at = endedAt != null ? Math.min(now, Math.max(endedAt, row.free_wake_started_at ?? row.awake_since ?? 0)) : now;
   statements.push(...statusChangeStatements(env, row, macStatusOf(state), at, reason));
   row.mac_state = state;
   if (ended) row.mac_session_id = null;
