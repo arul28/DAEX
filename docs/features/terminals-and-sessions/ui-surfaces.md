@@ -26,6 +26,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `sessionLifecycleActions.ts`, `renderer/lib/sessionStatusChange.ts` | Snooze/settle actions and the Change status rules. |
 | `LaneMachineMarker.tsx`, `LanePrBadge.tsx`, `useLanePrs.ts` | Machine and cloud marks; PR badge; lane→PR map ([PRs](../pull-requests/README.md#which-machine-answers-a-pr-read)). |
 | `renderer/state/crossMachineLanes.ts`, `renderer/state/cloudRestingRows.ts` | The cross-machine union and resting DAEX Cloud rows. |
+| `renderer/state/workGroupWrites.ts` | Workstream Group changes: one queue for each chat over every open tab, the hold over older reads, and the rollback to what each chat's computer confirmed. A computer that has not answered after 2 minutes no longer blocks the next change. |
 | `useChatLaunchCliDriver.ts` | Finishes brain-owned new-lane CLI launches parked at `awaiting-client`. |
 | `importSessions/`, `apps/desktop/src/shared/externalSessionPolicy.ts` | Import dialog and the one import policy ([external-session-import.md](./external-session-import.md)). |
 | `components/work/workShortcuts.ts`, `WorkShortcutSheet.tsx` | Work chords; contract in `docs/design/keyboard.md`. |

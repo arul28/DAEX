@@ -354,7 +354,8 @@ and its `restart` step answers `pending` because the process answering is the
 one being replaced. When the host's desktop app is open, the request goes to
 that app over the desktop bridge (`app_update.install`). Release tags carry a
 `v` prefix: `releaseAssetUrl` (`lib/releaseAssets.ts`) maps a bare version to
-its tag.
+its tag. `downloadReleaseAsset` there tries a GitHub 429 or 5xx, or a dropped
+connection, up to three times.
 
 **CLI on PATH from the desktop.** macOS and Linux get a launcher at
 `$HOME/.local/bin/ade` (and `daex`); `ensureUserBinOnShellPath` adds a marked

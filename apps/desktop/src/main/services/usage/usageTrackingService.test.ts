@@ -975,11 +975,11 @@ describe("createUsageTrackingService", () => {
   it("polls no provider every project has off, and an unused Grok only on a person's Refresh", async () => {
     // Nothing records a CLI run where tool downloads are off: still no request.
     vi.stubEnv("ADE_DISABLE_TOOLS_FETCH", "1");
+    // No such folder: this computer's own record of a Grok run does not count.
+    vi.stubEnv("ADE_TOOLS_ROOT", path.join(os.tmpdir(), "ade-usage-test-no-tools"));
     const dependencies = createFastDependencies();
     const pollGrokUsage = vi.fn(async (_context?: UsageProviderPollContext) => ({
-      disposition: "not_signed_in" as const,
-      windows: [] as [],
-      errors: [] as [],
+      disposition: "not_signed_in" as const, windows: [] as [], errors: [] as [],
     }));
     const service = createUsageTrackingService({ logger: createLogger(), dependencies: { ...dependencies, pollGrokUsage } });
     try {

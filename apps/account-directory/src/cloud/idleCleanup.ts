@@ -93,7 +93,11 @@ import {
  *
  * Nothing is deleted on a warning that never arrived: `idle_emailed_at` is the
  * last warning email that went out, and the delete waits for the last one
- * (`IdleRule.afterLastEmailMs`). One that failed (Resend refused it, Clerk
+ * (`IdleRule.afterLastEmailMs`). A held computer whose work is saved waits for
+ * delivered warning emails before its retry deletes it (waiting until the lead
+ * window before the retry to re-warn after an email reset or plan upgrade);
+ * an unsaved held computer waits without false delete warnings until its work
+ * is saved. One that failed (Resend refused it, Clerk
  * couldn't say the address) is sent again after 5, 10, 20 ... minutes, at most
  * 6 hours (`cloud_idle_email_tries`), under one idempotency
  * key, and each try moves the delete back so the email, once out, gives its
@@ -182,6 +186,7 @@ const MIN_IDLE_TO_WARN_MS = Math.min(...(["free", "paid"] as const).flatMap((pla
 
 type IdleColumns = Pick<ComputerRow,
   | "last_awake_at" | "created_at" | "awake_since" | "status" | "instance_id" | "multiplier_milli" | "disk_gb" | "disk_confirmed_gb" | "event_wakes"
+  | "backup_rest_at" | "backup_report_state"
   | "idle_warned_at" | "idle_deletes_at" | "idle_emailed_at" | "idle_email_try" | "idle_kept_at" | "idle_held_at" | "idle_held_reason" | "idle_held_count"
   | "idle_failed_at" | "idle_failed_count">;
 
@@ -237,6 +242,8 @@ export type IdleState = {
   deletesAt: number;
   /** A warning for this idle stretch is out, and its delete time is the one in force. */
   announced: boolean;
+  /** The warning emails required for the active deadline have been delivered and waited out. */
+  emailedForDelete: boolean;
   needsWarning: boolean;
   /** A warning email is due: a follow-up, or one that didn't go out and may be tried again. */
   needsEmail: boolean;
@@ -276,14 +283,18 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
   const emailed = warned ? computer.idle_emailed_at ?? null : null;
   const lastTry = warned ? computer.idle_email_try ?? null : null;
   const emailRetryAt = lastTry ? lastTry.tried_at + backoffMs(EMAIL_RETRY_MS, EMAIL_RETRY_MAX_MS, lastTry.tries) : 0;
-  const needsWarning = !held && !announced && now >= deletesAt - rule.leadMs;
-  const needsEmail = !held && announced && now >= emailRetryAt
-    && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
-  const deleteReady = !held && announced && now >= deletesAt && now >= failedUntil && emailed != null
+  const targetDeletesAt = Math.max(deletesAt, held?.retryAt ?? 0);
+  const emailedForDelete = announced && emailed != null
     && emailed >= lastEmailDue - EMAIL_SLACK_MS && now - emailed >= rule.afterLastEmailMs;
-  // A held retry waits for the deadline in force too: an upgrade since the hold moved it later.
-  const saveDue = deleteReady || (held != null && now >= held.retryAt && now >= failedUntil && now >= deletesAt);
-  return { since, rule, deletesAt: Math.max(deletesAt, held?.retryAt ?? 0, failedUntil), announced, needsWarning, needsEmail, deleteReady, saveDue, held };
+  // A held computer whose lanes aren't saved cannot be deleted yet: never send false delete warnings while unsaved.
+  const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current");
+  const needsWarning = !unsaved && !announced && now >= targetDeletesAt - rule.leadMs;
+  const needsEmail = !unsaved && announced && now >= emailRetryAt && (!held || now >= held.retryAt - rule.leadMs)
+    && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
+  const deleteReady = !held && emailedForDelete && now >= deletesAt && now >= failedUntil;
+  // A held retry waits for the deadline and (when saved) its delivered warning emails: an upgrade or email reset since the hold moves them later.
+  const saveDue = deleteReady || (held != null && (unsaved || emailedForDelete) && now >= held.retryAt && now >= failedUntil && now >= deletesAt);
+  return { since, rule, deletesAt: Math.max(deletesAt, held?.retryAt ?? 0, failedUntil), announced, emailedForDelete, needsWarning, needsEmail, deleteReady, saveDue, held };
 }
 
 /**
@@ -317,7 +328,7 @@ export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[]
         ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
         ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
         ignoredFiles: ignoredFilesOf(computer),
-        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.held.retryAt, kind: idleHeldKindOf(state.held.reason) } : null,
+        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
       }];
     })
     .sort((a, b) => a.deletesAt - b.deletesAt);
@@ -885,16 +896,18 @@ async function cameBack(env: CloudEnv, fresh: Fresh, now: number): Promise<CameB
  * give it back its plan's days.
  */
 async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<boolean> {
-  const { computer, account } = fresh;
+  const { computer, account, state } = fresh;
+  if (!state.emailedForDelete || computer.backup_rest_at == null || computer.backup_report_state !== "current") return false;
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and idle_claimed_at = ? and ${NOT_DELETING_SQL}
       and last_awake_at is ? and idle_kept_at is ?
       and (last_active_at is null or last_active_at <= idle_claimed_at)
-      and backup_rest_at is not null and backup_report_state = 'current'
-      and not ${bookedWakeOf("cloud_computers", now)}${fresh.state.rule.usualDays != null ? ` and not ${eventWakeSql("cloud_computers.instance_id", now)}` : ""}
+      and backup_rest_at = ? and backup_report_state = 'current'
+      and idle_emailed_at is not null
+      and not ${bookedWakeOf("cloud_computers", now)}${state.rule.usualDays != null ? ` and not ${eventWakeSql("cloud_computers.instance_id", now)}` : ""}
       and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ? and a.plan = ? and a.comp_plan is ?)
-  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
+  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, computer.backup_rest_at, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
   return (claimed.meta?.changes ?? 0) === 1;
 }
 

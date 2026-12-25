@@ -1,7 +1,7 @@
 import { useId, useRef, type KeyboardEvent } from "react";
 import { cloudRateText, cloudTierRatePair, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
 import { Check } from "@phosphor-icons/react";
-import { cloudTierFacts, cloudTierHoldsDisk, cloudTierHoursAt, cloudTierUsesHours, type CloudTier, type CloudTierId } from "../../../../shared/cloudTiers";
+import { cloudTierFacts, cloudTierHoldsDisk, cloudTierHoursAt, cloudTierUsesHours, type CloudTier, type CloudTierId, type CloudTierShape } from "../../../../shared/cloudTiers";
 import { CLOUD_CREDIT_WORDS, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { noticeTone } from "../../ui/notice/noticeTones";
 import { CloudSizeIcon } from "../../remoteTargets/cloudBrand";
@@ -29,6 +29,7 @@ export function CloudSizeCards({
   ariaLabel,
   words = CLOUD_CREDIT_WORDS,
   currentDiskGb = null,
+  currentShape = null,
   priced = null,
 }: {
   tiers: readonly CloudTier[];
@@ -47,6 +48,8 @@ export function CloudSizeCards({
    * never shrinks, so a size whose cap is below it says it can't take it.
    */
   currentDiskGb?: number | null;
+  /** The computer's kind and shape now, so grandfathered disks stay allowed on matching sizes (`cloudTierHoldsDisk`). */
+  currentShape?: CloudTierShape | null;
   /**
    * Pricing v3 (the account has `pricing`): the account's ads, so each card
    * says its two prices ("8 credits an hour with ads · 10 with no ads"). The
@@ -79,7 +82,7 @@ export function CloudSizeCards({
           const facts = cloudTierFacts(tier, words);
           const id = `${idBase}-${tier.id}`;
           const marked = tier.id === markId;
-          const tooSmall = !cloudTierHoldsDisk(tier, currentDiskGb);
+          const tooSmall = !cloudTierHoldsDisk(tier, currentDiskGb, currentShape);
           const described = [marked ? `${id}-mark` : null, `${id}-rate`, `${id}-specs`, tooSmall ? `${id}-disk` : null].filter(Boolean).join(" ");
           const usesHours = cloudTierUsesHours(tier);
           // Time on this size (Small reads "Unlimited"); the others say how long the hours left last here.

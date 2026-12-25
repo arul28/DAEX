@@ -230,8 +230,8 @@ import type {
 import { isRemoteEditorOpenRequest, type EditorTarget, type OpenPathInEditorRemote, type OpenPathTarget } from "../shared/editorTargets";
 import type { InstalledBrowser } from "../shared/browserTargets";
 import { projectBindingKey } from "../shared/projectIdentity";
-import { machineNameForBinding } from "../shared/machineIdentity";
-import { THIS_MACHINE_SCOPE_KEY } from "../shared/machineScope";
+import { machineNameForBinding, THIS_MACHINE_NAME } from "../shared/machineIdentity";
+import { machineScopePin, THIS_MACHINE_SCOPE_KEY } from "../shared/machineScope";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type {
   ProjectRemovalOutcome,
@@ -6614,18 +6614,36 @@ function bindInvokeWithArg<Input, Result>(channel: string) {
   return async (input: Input): Promise<Result> => ipcRenderer.invoke(channel, input);
 }
 
-function bindScopedInvokeWithoutArgs<Result>(domain: string, action: string, channel: string) {
+type RuntimePin = OpenProjectBinding | null | undefined;
+
+/**
+ * The route for a call about a computer's tools cache, which no project owns.
+ * A page can hold a local project's pin before this window may use that folder
+ * (a first-run gate), and main then refuses the call. The machine scope is the
+ * same brain, so a status read still sees the download that brain is running.
+ */
+function toolsCachePin(pin: RuntimePin): RuntimePin {
+  return pin?.kind === "local" ? machineScopePin({ kind: "this", name: THIS_MACHINE_NAME }) : pin;
+}
+
+function bindScopedInvokeWithoutArgs<Result>(
+  domain: string,
+  action: string,
+  channel: string,
+  route: (pin: RuntimePin) => RuntimePin = (pin) => pin,
+) {
   return async (pin?: OpenProjectBinding | null): Promise<Result> =>
-    callPinnedOrBoundRuntimeActionOr(pin, domain, action, {}, () => ipcRenderer.invoke(channel));
+    callPinnedOrBoundRuntimeActionOr(route(pin), domain, action, {}, () => ipcRenderer.invoke(channel));
 }
 
 function bindScopedInvoke<Input extends Record<string, unknown>, Result>(
   domain: string,
   action: string,
   channel: string,
+  route: (pin: RuntimePin) => RuntimePin = (pin) => pin,
 ) {
   return async (args: Input, pin?: OpenProjectBinding | null): Promise<Result> =>
-    callPinnedOrBoundRuntimeActionOr(pin, domain, action, { args }, () => ipcRenderer.invoke(channel, args));
+    callPinnedOrBoundRuntimeActionOr(route(pin), domain, action, { args }, () => ipcRenderer.invoke(channel, args));
 }
 
 // A new window can receive a request before its app shell mounts. Keep only
@@ -7816,15 +7834,15 @@ const adeBridge = {
       return aiStatusCache.get(cacheKey, pin);
     },
     getOpenCodeRuntimeDiagnostics: bindScopedInvokeWithoutArgs<OpenCodeRuntimeSnapshot>("ai", "getOpenCodeRuntimeDiagnostics", IPC.aiGetOpenCodeRuntimeDiagnostics),
-    isOpenCodeInstalled: bindScopedInvokeWithoutArgs<{ installed: boolean; source: "user-installed" | "tools-cache" | "bundled" | "missing" }>("ai", "isOpenCodeInstalled", IPC.aiIsOpenCodeInstalled),
+    isOpenCodeInstalled: bindScopedInvokeWithoutArgs<{ installed: boolean; source: "user-installed" | "tools-cache" | "bundled" | "missing" }>("ai", "isOpenCodeInstalled", IPC.aiIsOpenCodeInstalled, toolsCachePin),
     // Scoped to the machine that owns the chat/lane: Muse runs from that
     // machine's pinned binary, so its status and download go there.
-    museBinaryStatus: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "museBinaryStatus", IPC.aiMuseBinaryStatus),
-    ensureMuseBinary: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "ensureMuseBinary", IPC.aiEnsureMuseBinary),
+    museBinaryStatus: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "museBinaryStatus", IPC.aiMuseBinaryStatus, toolsCachePin),
+    ensureMuseBinary: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "ensureMuseBinary", IPC.aiEnsureMuseBinary, toolsCachePin),
     // ADE's pinned copy of a provider's tool lives in the tools cache of the
     // machine that runs the provider, so its status and Download/Retry go to
     // the machine that owns the chat, lane or Settings page.
-    pinnedToolStatus: bindScopedInvoke<{ provider: string; open?: boolean }, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus),
+    pinnedToolStatus: bindScopedInvoke<{ provider: string; open?: boolean }, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus, toolsCachePin),
     // What a provider's agent receives when a lane chat starts on the machine
     // `pin` names (a provider page's Initial context window). The service reads that
     // machine's files, so a pin always goes to its brain.
@@ -7840,7 +7858,7 @@ const adeBridge = {
     // offers the button only when the Settings page shows this computer.
     revealProviderContextPath: async (filePath: string): Promise<void> =>
       ipcRenderer.invoke(IPC.aiRevealProviderContextPath, { path: filePath }),
-    pinnedToolDownload: bindScopedInvoke<{ provider: string }, PinnedProviderToolStatus>("ai", "pinnedToolDownload", IPC.aiPinnedToolDownload),
+    pinnedToolDownload: bindScopedInvoke<{ provider: string }, PinnedProviderToolStatus>("ai", "pinnedToolDownload", IPC.aiPinnedToolDownload, toolsCachePin),
     // Antigravity sign-in runs where the provider row's machine runs the
     // agent; start, its status reads, a pasted return URL and cancel all go
     // to that same machine.
