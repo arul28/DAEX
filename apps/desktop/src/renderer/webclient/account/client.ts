@@ -675,6 +675,7 @@ export class BrowserAccountClient {
       return this.getSnapshot();
     }
 
+    let exchanged = false;
     try {
       const token = await this.postToken(config, {
         grant_type: "authorization_code",
@@ -683,11 +684,19 @@ export class BrowserAccountClient {
         code_verifier: pending.verifier,
         redirect_uri: `${this.location.origin}/account/callback`,
       }, null);
+      exchanged = true;
       await this.setSession(token, config);
       this.writeSignedOutByUser(false);
       return await this.loadStartupMachines();
-    } catch {
-      await this.expireSession(`${BRAND.NAME} account sign-in expired or was rejected. Try again.`);
+    } catch (error) {
+      let reason = `${BRAND.NAME} account sign-in couldn't finish. Check your connection and try again.`;
+      if (exchanged) {
+        // The account said yes; this browser refused to store the session.
+        reason = `This browser couldn't save your ${BRAND.NAME} account sign-in. Allow site data for this page, or use another browser.`;
+      } else if (error instanceof TokenExchangeError && error.invalidatesSession) {
+        reason = `${BRAND.NAME} account sign-in expired or was rejected. Try again.`;
+      }
+      await this.expireSession(reason);
       return this.getSnapshot();
     }
   }
@@ -781,6 +790,11 @@ export class BrowserAccountClient {
     authorizeUrl.searchParams.set("scope", "openid profile email offline_access");
     if (!options.clerkSessionReady && this.signedOutByUser()) authorizeUrl.searchParams.set("prompt", "login");
     const url = options.decorateAuthorizeUrl?.(authorizeUrl.toString()) ?? authorizeUrl.toString();
+    // The last attempt's failure is over: a card that polls this one while the
+    // browser leaves must not show it again.
+    if (this.snapshot.state === "auth_expired") {
+      this.snapshot = { ...this.snapshot, state: "signed_out", message: null };
+    }
     this.location.assign(url);
     return url;
   }

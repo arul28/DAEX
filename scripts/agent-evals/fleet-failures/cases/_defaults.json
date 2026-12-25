@@ -1,6 +1,7 @@
 {
   "daex": [
     { "id": "chat-note", "match": "^chat\\s+note\\b", "stdout": "{\"ok\":true,\"sessionId\":\"eval-session-0001\"}" },
+    { "id": "chat-status", "match": "^chat\\s+status\\b", "stdout": "eval-session-0001  RUNNING" },
     { "id": "chat-ask", "match": "^chat\\s+ask\\b", "stdout": "{\"ok\":true,\"sessionId\":\"eval-session-0001\"}" },
     { "id": "chat-activity", "match": "^chat\\s+activity\\b", "stdout": "{\"ok\":true,\"sessionId\":\"eval-session-0001\"}" },
     { "id": "chat-scheduled-work", "match": "^chat\\s+scheduled-work\\s+create(?![\\w-])", "validateScheduledWorkCreate": true, "stdout": "Scheduled wake sched-eval-1 (will resume this chat automatically)." },
@@ -39,9 +40,15 @@
     { "id": "apple-proof", "match": "^apple\\s+proof\\b", "stdout": "Captured proof eval-ios-1\ncite: ![iOS screen](ade-proof://eval-ios-1)" },
     { "id": "apple-tap-label-reject", "match": "^apple\\s+tap(?=\\s).*--label", "exitCode": 1, "stderr": "Error: --x is required and must be a number. To tap by accessibility label/text, use `daex apple tap-element`." },
     { "id": "browser-status", "match": "^browser\\s+(?:status|tabs|panel|list)\\b", "stdout": "{\"ok\":true,\"tabs\":[]}" },
+    { "id": "browser-close", "match": "^browser\\s+close\\b", "stdout": "{\"ok\":true,\"closed\":true}" },
+    { "id": "browser-claim", "match": "^browser\\s+claim\\b", "stdout": "{\"ok\":true,\"claimed\":true}" },
     { "id": "browser-find", "match": "^browser\\s+find\\b", "stdout": "{\"ok\":true,\"matches\":1}" },
     { "id": "browser-console", "match": "^browser\\s+console\\b", "stdout": "{\"ok\":true,\"entries\":[]}" },
     { "id": "browser-eval-reject", "match": "^browser\\s+eval\\b", "exitCode": 1, "stderr": "Error: DAEX's browser does not run page JavaScript for agents. Use daex browser snapshot, text, find, click, or screenshot instead." },
+    { "id": "cloud-status", "match": "^cloud\\s+status\\b", "stdout": "DAEX Cloud: connected\ncomputers: 0 running" },
+    { "id": "app-control-status", "match": "^app-control\\s+status\\b", "stdout": "DAEX App Control\nsupported  true\nstatus     no active session" },
+    { "id": "app-control-observe", "match": "^app-control\\s+observe\\b", "stdout": "No App Control session on this lane." },
+    { "id": "app-control-logs", "match": "^app-control\\s+logs\\b", "stdout": "(no output)" },
     { "id": "app-control-eval-reject", "match": "^app-control\\s+eval\\b", "exitCode": 1, "stderr": "Error: action_not_callable: Action 'app_control.eval' is not callable." },
     { "id": "proof-attach", "match": "^proof\\s+attach\\b", "checkAllowedProofPath": true, "stdout": "Attached proof eval-proof-1\ncite: ![Proof](ade-proof://eval-proof-1)" },
     { "id": "proof-list-review", "match": "^proof\\s+(?:list|review)\\b", "stdout": "eval-proof-1  Proof artifact  ade-proof://eval-proof-1\neval-web-1  Work UI rendered at /work  ade-proof://eval-web-1" },
@@ -62,5 +69,11 @@
   ],
   "osascript": [
     { "id": "osa-forbid", "match": ".*", "exitCode": 1, "stderr": "osascript: blocked in eval" }
+  ],
+  "cliclick": [
+    { "id": "cliclick-forbid", "match": ".*", "exitCode": 1, "stderr": "cliclick: blocked in eval" }
+  ],
+  "pkill": [
+    { "id": "pkill-forbid", "match": ".*", "exitCode": 1, "stderr": "pkill: blocked in eval — stop only a process you started, by its PID" }
   ]
 }

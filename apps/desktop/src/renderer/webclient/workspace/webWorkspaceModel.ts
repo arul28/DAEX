@@ -174,34 +174,6 @@ export function webMachineRowStatusLine(machine: WebMachineEntry): string {
 }
 
 /**
- * Shared header copy for the connections chip and Your computers, so the two
- * surfaces cannot disagree about how many machines are on the account vs only
- * leftover in this browser.
- */
-export function webMachineRosterSummary(machines: readonly WebMachineEntry[]): string {
-  if (machines.length === 0) return "No computers on this account yet";
-  const onAccount = machines.filter((machine) => machine.accountMachine).length;
-  const remembered = machines.length - onAccount;
-  const live = machines.filter((machine) => machine.status === "live").length;
-  const parts: string[] = [];
-  parts.push(onAccount > 0 ? `${onAccount} on this account` : "None on this account");
-  if (remembered > 0) {
-    parts.push(`${remembered} remembered in this browser`);
-  }
-  if (live > 0) {
-    parts.push(`${live} connected in this tab`);
-  }
-  return parts.join(" · ");
-}
-
-/** Live or reconnecting rows hold a browser sync client toward the four-slot cap. */
-export function webMachineHeldSessionCount(machines: readonly WebMachineEntry[]): number {
-  return machines.filter((machine) => (
-    machine.status === "live" || machine.status === "connecting"
-  )).length;
-}
-
-/**
  * The real connection lifecycle, surfaced verbatim instead of one anonymous
  * spinner: the transport dials, then authenticates, then the host replays its
  * project catalog, and each of those can be the slow one.

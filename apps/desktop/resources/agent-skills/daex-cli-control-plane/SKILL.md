@@ -382,15 +382,18 @@ Claude's own `ScheduleWakeup`, `CronCreate` and `/loop` are mirrored into the
 same scheduler, so in a Claude chat they are equivalent.
 
 **Terminals.** Watch one instead of polling `daex terminal read`:
-`daex terminal watch <terminal-id> [--match error |
+`daex terminal watch <terminal-id> [--machine <name>] [--match error |
 --match "ready|listening"] [--lifetime 30m]`, then end your turn. DAEX wakes
 you with the new output (last ~4 KB, colors and redraws removed) once it goes
 quiet, and once more when the terminal exits (with the exit code). Output
 already on screen never wakes you. `daex terminal watch --command "npm run dev"`
 starts the command in a new shell in your lane and watches it from the first
-byte. `daex terminal watches` lists yours; `daex terminal unwatch <watch-id>`
-stops one. A watch ends after 2h by default (max 24h), after 20 wakes in an
-hour, or if DAEX restarts; re-arm it then.
+byte (local only; on another machine, start the shell with `daex shell start
+--machine <name> -- <command>`, then watch its terminal id with `--machine
+<name>`). `daex terminal watches` lists yours (including remote watches);
+`daex terminal unwatch <watch-id>` stops one. A watch ends after 2h by default
+(max 24h), after 20 wakes in an hour, or if that machine's DAEX restarts;
+re-arm it then.
 
 ### Finishing: settling is not yours
 

@@ -13,6 +13,7 @@ import {
   type IosSimulatorScreenshot,
 } from "../../../shared/types/iosSimulator";
 import { createIosDeviceHub, type IosDeviceHubDeps } from "./iosDeviceHub";
+import { isLaunchedAppInFront } from "./iosDeviceTools";
 import { createSimulatorPower } from "./simulatorPower";
 import type { IosEventLogProcess } from "./iosEventLog";
 import {
@@ -122,6 +123,9 @@ function createHarness(options: {
   appSessionDeviceUdid?: string | null;
   /** Sees every helper reset the power module sends. */
   resetHelperDevice?: (udid: string) => Promise<void>;
+  /** What a `simctl` call prints; nothing when it answers undefined. */
+  simctlOutput?: (args: string[]) => string | undefined;
+  waitForForeground?: IosDeviceHubDeps["waitForForeground"];
 } = {}): Harness {
   const runs: RecordedRun[] = [];
   /** One entry per spawned log stream, so a test can see what it filters on. */
@@ -158,7 +162,7 @@ function createHarness(options: {
       const target = catalog.find((entry) => entry.udid === args[2]);
       if (target) target.state = args[1] === "boot" ? "Booted" : "Shutdown";
     }
-    return { stdout: "", stderr: "" };
+    return { stdout: options.simctlOutput?.(args) ?? "", stderr: "" };
   };
   // The real power module over the fake `run`, so boot and shutdown land in
   // `runs` the way the service's would.
@@ -218,6 +222,7 @@ function createHarness(options: {
       interactions.push({ kind: "type", detail: text, ...(secure !== undefined ? { secure } : {}) });
     },
     readElementAt: async () => null,
+    ...(options.waitForForeground ? { waitForForeground: options.waitForForeground } : {}),
     resolveBuildRoot: async () => BUILD_ROOT,
     emit: (payload) => events.push(payload),
     logger: { info: () => {}, debug: () => {} },
@@ -265,6 +270,63 @@ afterEach(() => {
 /* ------------------------------------------------------------------------- *
  * Device sessions
  * ------------------------------------------------------------------------- */
+
+describe("iosDeviceHub relaunch", () => {
+  const app = "com.example.demo";
+  /** A simulator where the app runs as pid 41, and as 42 once launched again. */
+  const simulator = (launchPrints: string) => {
+    let pid: number | null = 41;
+    return (args: string[]) => {
+      if (args[1] === "terminate") pid = null;
+      if (args[1] === "launch") {
+        pid = 42;
+        return launchPrints;
+      }
+      return args.includes("launchctl") && pid ? `${pid}\t0\tUIKitApplication:${app}[ab12][rb-legacy]\n` : undefined;
+    };
+  };
+
+  it.each([`${app}: 42\n`, ""])("answers once the new process is in front, not the one it replaced (launch printed %j)", async (launchPrints) => {
+    // Accessibility still names the old process, then nothing, then the new one.
+    const front = [{ bundleId: app, pid: 41 }, null, { bundleId: "com.example.other", pid: 7 }, { bundleId: app, pid: 42 }];
+    const { hub } = createHarness({
+      device: { state: "Booted" },
+      simctlOutput: simulator(launchPrints),
+      waitForForeground: async (_udid, bundleId, pids) => {
+        while (front.length && !isLaunchedAppInFront(front.shift()!, bundleId, pids));
+      },
+    });
+    expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    expect(front).toEqual([]);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: 42, previousPid: 41 })).toBe(false);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: 42, previousPid: null })).toBe(true);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: null, previousPid: 41 })).toBe(false);
+  });
+
+  it("still reports the relaunched app when the helper is missing or fails", async () => {
+    for (const waitForForeground of [undefined, async () => { throw new Error("The helper timed out."); }]) {
+      const { hub } = createHarness({ device: { state: "Booted" }, simctlOutput: simulator(`${app}: 42\n`), waitForForeground });
+      expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    }
+  });
+
+  it("gives up early on the old pid, and relaunches without it", async () => {
+    const prints = simulator("");
+    let lookups = 0;
+    const waited: unknown[] = [];
+    const { hub, runs } = createHarness({
+      device: { state: "Booted" },
+      simctlOutput: (args) => {
+        if (args.includes("launchctl") && lookups++ === 0) throw new Error("simctl timed out.");
+        return prints(args);
+      },
+      waitForForeground: async (_udid, _bundleId, pids) => { waited.push(pids); },
+    });
+    expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    expect(waited).toEqual([{ expectedPid: null, previousPid: null }]);
+    expect(runs.find((run) => run.args.includes("launchctl"))!.timeoutMs).toBeLessThanOrEqual(2_000);
+  });
+});
 
 describe("iosDeviceHub device sessions", () => {
   it("boots a shut-down device and records that ADE booted it", async () => {

@@ -125,6 +125,8 @@ export type CtoTakenCopyRecord = {
   ownerDeviceId?: string;
   savedAt?: string;
   forChosenAt?: string | null;
+  /** The home choice before `forChosenAt`, when the files themselves moved for it (`noteFilesMoved`). */
+  movedFromChosenAt?: string | null;
   takenAt?: string;
   transcript?: "full" | "tail" | "none" | "already";
   importedEvents?: number;
@@ -878,22 +880,27 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * False when the old computer's files weren't whole either (a copy it still
    * had to take, a restore it broke off), or the copy has a part that isn't
    * here (`copyHasMore`): this home then takes the account copy, as after any
-   * move. Throws when the account can't be read.
+   * move. Throws when the account can't be read. Safe to call again for the
+   * same move, whose home may not have been written yet.
    */
   const noteFilesMoved = async (move: { fromDeviceId: string | null; fromChosenAt: string | null; toChosenAt: string; mayBeCut: boolean }): Promise<boolean> => {
     if (!args.vault || !args.repoScope()) return true;
-    if (await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS) !== "ready") throw new Error("the account copy couldn't be read");
+    // Twice: the first may join a pass that began before the old computer's last save reached the account.
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS) !== "ready") throw new Error("the account copy couldn't be read");
+    }
     const { copy, unreadable } = readCopyRow();
     if (unreadable || recoveryHeld || fs.existsSync(recoveryPath)) return false;
     const taken = readTakenRecord();
     const owner = copy?.ownerDeviceId ?? null;
     const whole = !owner || sameDevice(owner, me()) || sameDevice(owner, move.fromDeviceId)
-      || Boolean(move.fromChosenAt && taken?.forChosenAt === move.fromChosenAt);
+      || Boolean(move.fromChosenAt && [taken?.forChosenAt, taken?.movedFromChosenAt].includes(move.fromChosenAt));
     if (!whole || (copy && copyHasMore(copy, move.mayBeCut))) return false;
     writeJson(takenCopyPath, {
       ...taken,
       ...(copy ? { ownerDeviceId: copy.ownerDeviceId, savedAt: copy.savedAt } : {}),
       forChosenAt: move.toChosenAt,
+      movedFromChosenAt: move.fromChosenAt,
       takenAt: new Date(now()).toISOString(),
       transcript: "full",
     } satisfies CtoTakenCopyRecord);

@@ -9,7 +9,7 @@ import UIKit
 // answered for every surface and tells the agent. The change itself runs with
 // the phone's own sign-in on the account server (`CloudServerClient`), as the
 // ADE Cloud page's size change does. The server can't hold a resize until the
-// agent is idle, so the phone offers "Do it now" and "Keep the size".
+// agent is idle, so the phone offers the change now and "Keep the size".
 
 private let tierRequestLog = Logger(subsystem: "com.ade.ios", category: "cloud-tier-request")
 
@@ -34,6 +34,9 @@ struct WorkCloudTierRequestFacts: Equatable {
   let answer: String?
   /// How the change ended as the card says (`online`, `failed`, `cancelled`); nil before it ends.
   let outcome: String?
+  /// The failed move left only the new computer: there is nothing to try again. The card has a
+  /// `tier_request_kept_target` row only then, whatever its detail says.
+  let keptTarget: Bool
 
   init?(_ card: WorkAdeCardModel) {
     guard card.variant == cloudTierRequestVariant, card.id.hasPrefix("cloud-tier-request:") else { return nil }
@@ -57,6 +60,18 @@ struct WorkCloudTierRequestFacts: Equatable {
     answer = ["idle", "now", "dismiss"].contains(answered ?? "") ? answered : nil
     let ended = row("tier_request_outcome")?.detail
     outcome = ["online", "failed", "cancelled"].contains(ended ?? "") ? ended : nil
+    keptTarget = row("tier_request_kept_target") != nil
+  }
+
+  /// A yes whose change failed, here (`run`) or as the card says, can run again: never once a
+  /// failed move left only the new computer, since the one to change is gone.
+  func canRetry(after run: WorkCloudTierRequestRun?) -> Bool {
+    guard !keptTarget, answer == "now" || answer == "idle" else { return false }
+    switch run {
+    case .failed: return true
+    case nil: return outcome == "failed"
+    default: return false
+    }
   }
 }
 
@@ -78,17 +93,19 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   @Published private(set) var runs: [String: WorkCloudTierRequestRun] = [:]
   /// The computers read here, by id: for a card whose computer isn't in the phone's list.
   @Published private(set) var computers: [String: CloudServerInstance] = [:]
-  /// The computers a change of this phone runs on: one change of a computer at a time.
-  private var changing: Set<String> = []
-  /// How often the person answered each request here: a report of an older answer stops at a newer one.
-  private var answerCounts: [String: Int] = [:]
+  /// The chats being told how their change ended, by request. A new answer to the request ends
+  /// its telling: a late "failed" must not land on the change that runs then. A tap that changes
+  /// nothing leaves it.
+  private var tellings: [String: Task<Void, Never>] = [:]
 
   /// A chat the phone couldn't tell how its change ended is tried again after
-  /// these waits: its computer restarts, or (a move) the chat shows up on the
-  /// new computer once the phone's machine list has it.
+  /// these waits: its computer restarts, or (a move) the new computer still
+  /// pairs or isn't in the phone's lists yet.
   private let tellRetrySeconds: [UInt64] = [15, 30, 60, 120, 180, 240]
   private let pollSeconds: UInt64 = 5
   private let moveWaitMaxSeconds: Double = 30 * 60
+  /// A failed move the server undoes can take about an hour more: its own bound, not the move's.
+  private let undoWaitMaxSeconds: Double = 75 * 60
   private let resizeWaitMaxSeconds: Double = 10 * 60
 
   func isWorking(_ requestId: String) -> Bool {
@@ -103,63 +120,89 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     computers[instanceId] = box
   }
 
-  /// Keep the size: the agent is told, on the chat's own machine.
+  private static let busySentence = "Another action is still running on this computer. Try again when it's done."
+
+  private func refuse(_ facts: WorkCloudTierRequestFacts, _ sentence: String) {
+    runs[facts.requestId] = .failed(sentence)
+    ADEHaptics.error()
+  }
+
+  /// Keep the size: the agent is told, on the chat's own machine. Not while
+  /// that computer changes, from any screen or device: the answer would be untrue.
   func keepSize(_ facts: WorkCloudTierRequestFacts, sessionId: String) async {
     guard !isWorking(facts.requestId), let sync = SyncService.shared else { return }
-    answerCounts[facts.requestId, default: 0] += 1
+    guard !CloudComputerActions.shared.isRunning(facts.instanceId) else { return refuse(facts, Self.busySentence) }
     runs[facts.requestId] = .working("Telling the agent…")
+    // The server runs a move on its own: only it knows of one started elsewhere. Unread, the answer goes on.
+    if let moves = try? await sync.cloudServerClient()?.moves(), cloudMove(of: facts.instanceId, in: moves)?.isSettled == false {
+      return refuse(facts, "\(facts.computerName) is moving to a new computer now. Answer again when it's done.")
+    }
+    tellings.removeValue(forKey: facts.requestId)?.cancel()
     do {
       try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "dismiss")
       runs[facts.requestId] = .done("You kept \(facts.computerName) at its size.")
       ADEHaptics.success()
     } catch {
       tierRequestLog.notice("tier_request answer=dismiss failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
-      runs[facts.requestId] = .failed("\(Brand.name) couldn't tell the agent: \(cloudWithoutStop(error.localizedDescription)).")
-      ADEHaptics.error()
+      refuse(facts, "\(Brand.name) couldn't tell the agent: \(cloudWithoutStop(error.localizedDescription)).")
     }
   }
 
-  /// Do it now: the agent hears the yes on its chat's machine, the change runs
-  /// on the account server with the phone's sign-in (a resize, or a move to
-  /// the other kind), and the chat hears how it ended. Again after a failed
-  /// change: the card's yes stands, and the new end is told. `said` is what the
-  /// card called the change when it was tapped: a move it didn't announce never starts.
+  /// How one tap on the change ended.
+  private enum ChangeResult {
+    /// Nothing changed, and the agent heard no yes: why.
+    case refused(String)
+    /// Still going on the server when this stopped following it.
+    case running
+    /// `landed`: a move ended on the new computer; `moved`: the asking chat went there with it.
+    case ended(CloudTierRequestEnd, tier: CloudPhoneTier, landed: Bool, moved: CloudTierRequestMovedChat?)
+  }
+
+  /// Do it now: the change runs on the account server with the phone's sign-in
+  /// (a restart at the new size, or a move to the other kind), one action per
+  /// computer across every screen; the agent hears the yes, and then how it
+  /// ended, on its chat's machine. Again after a failed change: the card's yes
+  /// stands, and the new end is told. `said` is what the card called the
+  /// change when it was tapped: a move the person didn't confirm never starts.
   func changeNow(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?) async {
     guard !isWorking(facts.requestId), let sync = SyncService.shared else { return }
-    guard !changing.contains(facts.instanceId) else {
-      runs[facts.requestId] = .failed("Another change of this computer is already running. Follow it on the \(Brand.cloudName) page.")
-      return
+    runs[facts.requestId] = .working("Starting the change…")
+
+    var result = ChangeResult.refused(Self.busySentence)
+    // `run` ends with the restart or the move: telling the chat can take minutes more, and holds nothing.
+    let outcome = await CloudComputerActions.shared.run(instanceId: facts.instanceId, using: sync) { client in
+      result = await change(facts, sessionId: sessionId, said: said, sync: sync, client: client)
+      return CloudComputerOutcome(ok: true, message: "")
     }
-    var background = UIBackgroundTaskIdentifier.invalid
-    background = UIApplication.shared.beginBackgroundTask(withName: "ade.cloud.tier-request") {
-      UIApplication.shared.endBackgroundTask(background)
-      background = .invalid
-    }
-    defer {
-      if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
-    }
-    changing.insert(facts.instanceId)
-    let ended = await runChange(facts, sessionId: sessionId, said: said, sync: sync)
-    // Free for another try at once: the report below can take minutes.
-    changing.remove(facts.instanceId)
-    guard let ended else { return }
-    let answerCount = answerCounts[facts.requestId]
-    await tellEnd(sync: sync, facts: facts, sessionId: sessionId, end: ended) { [weak self] in
-      self?.answerCounts[facts.requestId] == answerCount
+    if let outcome, !outcome.ok { result = .refused(outcome.message) }
+
+    switch result {
+    case .refused(let sentence):
+      refuse(facts, sentence)
+    case .running:
+      // Nothing to tell yet; whoever follows it there tells the chat.
+      runs[facts.requestId] = .done("The move is still running. Follow it on the \(Brand.cloudName) page.")
+    case .ended(let end, let tier, let landed, let moved):
+      switch end.outcome {
+      case "online":
+        runs[facts.requestId] = .done("\(facts.computerName) is on \(tier.label) now.")
+        ADEHaptics.success()
+      case "cancelled":
+        runs[facts.requestId] = .done("The change was cancelled. \(facts.computerName) kept its size.")
+      default:
+        let stopped = "The change to \(tier.label) stopped\(end.error.map { ": \(cloudWithoutStop($0))" } ?? "")."
+        // Only the new computer is left: nothing to try again.
+        runs[facts.requestId] = end.keptTarget ? .done("\(stopped) \(facts.computerName) is on the new computer now.") : .failed(stopped)
+        ADEHaptics.error()
+      }
+      tellings[facts.requestId] = Task {
+        await tellEnd(sync: sync, facts: facts, sessionId: sessionId, end: end, landed: landed, moved: moved)
+      }
     }
   }
 
-  /// The change itself, and what the card says of it. Nil when there is no end to tell the chat:
-  /// nothing started, or the server still works on it.
-  private func runChange(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?, sync: SyncService) async -> CloudTierRequestEnd? {
-    runs[facts.requestId] = .working("Starting the change…")
-    func refuse(_ sentence: String) -> CloudTierRequestEnd? {
-      runs[facts.requestId] = .failed(sentence)
-      ADEHaptics.error()
-      return nil
-    }
-
-    guard let client = await sync.cloudServerClient() else { return refuse("Sign in to \(Brand.name), then try again.") }
+  /// The change itself, from reading the computer to its end.
+  private func change(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?, sync: SyncService, client: CloudServerClient) async -> ChangeResult {
     let account: CloudPhoneAccount?
     if let known = AccountCloudStore.shared.account {
       account = known
@@ -167,69 +210,76 @@ final class WorkCloudTierRequestRuns: ObservableObject {
       account = try? await client.account()
     }
     guard let tier = cloudPhoneTiers(account?.catalog).first(where: { $0.id == facts.toSizeKey }) else {
-      return refuse("\(Brand.cloudName) doesn't offer that size now.")
+      return .refused("\(Brand.cloudName) doesn't offer that size now.")
     }
     let box: CloudServerInstance
     do {
       box = try await client.instance(facts.instanceId)
     } catch {
-      return refuse(cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't read this computer.")
+      return .refused(cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't read this computer.")
     }
     computers[facts.instanceId] = box
+    if box.isMac { return .refused(CloudMacWords.unsupportedSentence("resize")) }
     guard let change = cloudSizeChange(to: tier.kind, computerType: box.type, fromKey: facts.fromSizeKey) else {
-      return refuse("\(Brand.cloudName) didn't say what kind of computer this is, so nothing changed. Change its size on the \(Brand.cloudName) page.")
+      return .refused("\(cloudUnknownKindSentence) Change its size on the \(Brand.cloudName) page.")
     }
-    // A move deletes this computer: the card says so first, and the person taps again.
+    // A move deletes this computer: the card says so first, and the person confirms it.
     if change == .move, said != .move {
-      return refuse("Nothing changed yet: this turned out to be a move, not a restart.")
+      return .refused("Nothing changed yet: this turned out to be a move, not a restart.")
     }
-    // A resize can't shrink the disk: refused before anything stops.
+    // A restart can't shrink the disk: refused before anything stops.
     let from = box.resources.map { CloudComputerShape(type: box.type, cpu: $0.cpu, memoryGb: $0.memory) }
-    if let refusal = cloudSizeDiskRefusal(tier, diskGb: box.resources?.disk, from: from) { return refuse(refusal) }
+    if let refusal = cloudSizeDiskRefusal(tier, change: change, diskGb: box.resources?.disk, from: from) { return .refused(refusal) }
 
-    // Only now: a try that is refused above leaves the report of the one before it running.
-    answerCounts[facts.requestId, default: 0] += 1
-    // The yes first, while the chat's computer is still up: a resize restarts it.
-    do {
-      try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now")
-    } catch {
-      // As the desktop: the person said yes, so the change goes on; the end is told below.
-      tierRequestLog.notice("tier_request answer=now failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+    // From here the change runs: what the chat was still being told of the last one is over.
+    func sayYes() async {
+      tellings.removeValue(forKey: facts.requestId)?.cancel()
+      do {
+        try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now")
+      } catch {
+        // As the desktop: the person said yes, so the change goes on; the end is told after it.
+        tierRequestLog.notice("tier_request answer=now failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      }
     }
 
-    /// Nil: still going on the server when this stopped following it.
-    let ended: CloudTierRequestEnd?
-    if change == .move {
-      runs[facts.requestId] = .working("Moving \(facts.computerName) to \(tier.withArticle). It takes a few minutes.")
-      let request = sync.cloudTierRequestChatPin(sessionId: sessionId).map {
-        CloudMoveChatRequest(requestId: facts.requestId, chatSessionId: sessionId, pin: $0)
-      }
-      ended = await runMove(client: client, facts: facts, tier: tier, request: request)
-    } else {
+    if change == .restart {
       runs[facts.requestId] = .working("Changing \(facts.computerName) to \(tier.label). It restarts on the new size.")
-      let result = await client.changeSize(instanceId: facts.instanceId, to: tier)
-      ended = result.ok
+      // The yes first, while the chat's computer is still up.
+      await sayYes()
+      let result = await client.changeSize(instanceId: facts.instanceId, to: tier, fromKey: facts.fromSizeKey)
+      let end = result.ok
         ? await waitForSize(client: client, facts: facts, tier: tier, wasAwake: box.status == "running")
         : CloudTierRequestEnd(outcome: "failed", error: cloudPhoneWords(result.message) ?? result.message)
+      return .ended(end, tier: tier, landed: false, moved: nil)
     }
-    guard let end = ended else {
-      // Nothing to tell yet; whoever follows it there tells the chat.
-      runs[facts.requestId] = .done("The move is still running. Follow it on the \(Brand.cloudName) page.")
-      return nil
+
+    runs[facts.requestId] = .working("Moving \(facts.computerName) to \(tier.withArticle). It takes a few minutes.")
+    // Read before the move: after it, the chat's computer is another one.
+    let chat = sync.cloudTierRequestChat(sessionId: sessionId)
+    // The request rides on the move's record, so the desktop and the web tell the chat too.
+    let request = chat?.pin.map { CloudMoveChatRequest(requestId: facts.requestId, chatSessionId: sessionId, pin: $0) }
+    let moveId = UUID().uuidString.lowercased()
+    var record: CloudServerMove
+    do {
+      record = try await client.startMove(instanceId: facts.instanceId, to: tier.full ? "full" : "standard", size: cloudSizeFields(tier.id, in: [tier]), moveId: moveId, request: request)
+    } catch CloudServerClient.Failure.noAccess {
+      return .refused(cloudPhoneKindChangeReason(to: tier))
+    } catch {
+      // The server may have taken it and only its answer got lost.
+      guard let taken = try? await client.move(moveId) else {
+        return .refused(cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't start the move.")
+      }
+      record = taken
     }
-    switch end.outcome {
-    case "online":
-      runs[facts.requestId] = .done("\(facts.computerName) is on \(tier.label) now.")
-      ADEHaptics.success()
-    case "cancelled":
-      runs[facts.requestId] = .done("The change was cancelled. \(facts.computerName) kept its size.")
-    default:
-      let stopped = "The change to \(tier.label) stopped\(end.error.map { ": \(cloudWithoutStop($0))" } ?? "")."
-      // Only the new computer is left: nothing to try again.
-      runs[facts.requestId] = end.keptTarget ? .done("\(stopped) \(facts.computerName) is on the new computer now.") : .failed(stopped)
-      ADEHaptics.error()
+    // The server answers a move already running for this computer instead: not this request's.
+    guard record.moveId.lowercased() == moveId else {
+      return .refused("Another change of this computer is already running. Follow it on the \(Brand.cloudName) page.")
     }
-    return end
+    // The yes only now that the server took the move: a refused one leaves the question open.
+    await sayYes()
+    record = await followMove(record, client: client, facts: facts)
+    guard let end = CloudTierRequestEnd(record) else { return .running }
+    return .ended(end, tier: tier, landed: record.landed, moved: CloudTierRequestMovedChat(record, sourceKey: box.machineKey, chat: chat))
   }
 
   /// A resize the server took, followed until the computer reads the new CPU
@@ -247,67 +297,65 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   }
 
   /// The server's move to the other kind, followed until it ends, and a failed
-  /// one until the server settled which computer stays; nil when it takes longer. A move that
-  /// waits on the person's approval shows on the ADE Cloud page. The request
-  /// rides on the move's record, so the desktop and ADE Web tell the chat too.
-  private func runMove(client: CloudServerClient, facts: WorkCloudTierRequestFacts, tier: CloudPhoneTier, request: CloudMoveChatRequest?) async -> CloudTierRequestEnd? {
-    let moveId = UUID().uuidString.lowercased()
-    var record: CloudServerMove
-    do {
-      record = try await client.startMove(instanceId: facts.instanceId, to: tier.full ? "full" : "standard", size: cloudSizeFields(tier.id, in: [tier]), moveId: moveId, request: request)
-    } catch CloudServerClient.Failure.noAccess {
-      return CloudTierRequestEnd(outcome: "failed", error: cloudPhoneKindChangeReason(to: tier))
-    } catch {
-      return CloudTierRequestEnd(outcome: "failed", error: cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't start the move")
-    }
-    // The server answers a move already running for this computer instead: not this request's.
-    guard record.moveId.lowercased() == moveId else {
-      return CloudTierRequestEnd(outcome: "failed", error: "Another change of this computer is already running. Follow it on the \(Brand.cloudName) page")
-    }
-    let since = Date()
-    while !record.isSettled, Date().timeIntervalSince(since) < moveWaitMaxSeconds {
+  /// one until the server settled which computer stays; still unsettled when
+  /// it takes longer. A move that waits on the person's approval shows on the
+  /// DAEX Cloud page.
+  private func followMove(_ started: CloudServerMove, client: CloudServerClient, facts: WorkCloudTierRequestFacts) async -> CloudServerMove {
+    var record = started
+    var movedFor = 0.0, undoneFor = 0.0
+    while !record.isSettled, movedFor < moveWaitMaxSeconds, undoneFor < undoWaitMaxSeconds {
       if record.isUndoing {
         runs[facts.requestId] = .working("The move stopped. \(Brand.name) is cleaning up…")
       } else if record.approval != nil {
         runs[facts.requestId] = .working("The move waits for you. Finish it on the \(Brand.cloudName) page.")
       }
+      let undoing = record.isUndoing
+      let since = Date()
       try? await Task.sleep(nanoseconds: pollSeconds * 1_000_000_000)
       if let fresh = try? await client.move(record.moveId) { record = fresh }
+      let passed = Date().timeIntervalSince(since)
+      if undoing { undoneFor += passed } else { movedFor += passed }
     }
-    return CloudTierRequestEnd(record)
+    return record
   }
 
   /// How the change ended, to the chat's own machine, tried again while that
-  /// computer comes back from its restart (or the chat shows up on the new
-  /// computer after a move: the route is read again on every try). It stops when
-  /// `isNewest` says that the person answered again: that answer tells its own end.
+  /// computer comes back from its restart. A chat that moved is told on the new
+  /// computer, which the phone's lists must have first: they are read before
+  /// every try. Ends when the request is answered again (`tellings`).
   private func tellEnd(
     sync: SyncService,
     facts: WorkCloudTierRequestFacts,
     sessionId: String,
     end: CloudTierRequestEnd,
-    isNewest: () -> Bool
+    landed: Bool,
+    moved: CloudTierRequestMovedChat?
   ) async {
-    var attempt = 0
-    while isNewest() {
-      do {
-        try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now", end: end)
-        return
-      } catch {
-        guard attempt < tellRetrySeconds.count else {
-          tierRequestLog.notice("tier_request tell_end failed outcome=\(end.outcome, privacy: .public) error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
-          return
+    await cloudKeptRunning("ade.cloud.tier-request") {
+      var attempt = 0
+      while !Task.isCancelled {
+        // Also for the pages open now: a Scout's new computer reads as nobody's until the scouts are read.
+        if landed { await cloudReadAfterMove(sync: sync) }
+        guard !Task.isCancelled else { return }
+        do {
+          return try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now", end: end, moved: moved)
+        } catch {
+          guard attempt < tellRetrySeconds.count else {
+            tierRequestLog.notice("tier_request tell_end failed outcome=\(end.outcome, privacy: .public) error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+            return
+          }
+          try? await Task.sleep(nanoseconds: tellRetrySeconds[attempt] * 1_000_000_000)
+          attempt += 1
         }
-        try? await Task.sleep(nanoseconds: tellRetrySeconds[attempt] * 1_000_000_000)
-        attempt += 1
       }
     }
   }
 }
 
 /// An agent's size request in its chat: what it asks for and why, the rates
-/// now and after, and two buttons. Answered (here or anywhere), it is one
-/// line with the answer, and "Try again" after a failed change.
+/// now and after, and two buttons. A move asks once more first, as on the
+/// computer's own page: it deletes the old computer. Answered (here or
+/// anywhere), it is one line with the answer, and "Try again" after a failed change.
 struct WorkCloudTierRequestCard: View {
   let card: WorkAdeCardModel
   let sessionId: String
@@ -318,64 +366,65 @@ struct WorkCloudTierRequestCard: View {
   @ObservedObject private var accountCloud = AccountCloudStore.shared
   /// Who borrowed the computer can come after the card, and changes its prices.
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var botsStore = BotsStore.shared
+  @State private var confirmMove = false
 
   var body: some View {
     if let facts = WorkCloudTierRequestFacts(card), !sessionId.isEmpty {
-      if facts.answer != nil || card.isTerminal {
-        let run = runs.runs[facts.requestId]
-        VStack(alignment: .leading, spacing: 2) {
-          answeredLine(card.subtitle.flatMap { nonEmptyTrimmed($0) } ?? card.fallbackText)
-          // This phone's change still runs (a move waiting on approval), ended
-          // before the card says so, or stopped: say so under the answer.
-          switch run {
-          case .working(let text): runLine(text, tone: ADEColor.textSecondary)
-          case .done(let text) where facts.outcome == nil: runLine(text, tone: ADEColor.textSecondary)
-          case .failed(let text): runLine(text, tone: ADEColor.warning)
-          default: EmptyView()
-          }
-          if canRetry(facts, run: run) {
-            changeLine(facts)
-            Button {
-              let said = change(facts)
-              Task { await runs.changeNow(facts, sessionId: sessionId, said: said) }
-            } label: {
-              Text("Try again")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(ADEColor.accentBright)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(ADEColor.accent.opacity(0.12), in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).stroke(ADEColor.accent.opacity(0.36), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
-          }
+      Group {
+        if facts.answer != nil || card.isTerminal {
+          answered(facts)
+        } else {
+          asking(facts)
         }
-      } else {
-        asking(facts)
+      }
+      .alert("Move \(facts.computerName) to \(facts.toLabel)?", isPresented: $confirmMove) {
+        Button("Move to \(facts.toLabel)", role: .destructive) {
+          Task { await runs.changeNow(facts, sessionId: sessionId, said: .move) }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text(moveQuestion(facts))
       }
     } else {
       Text(card.fallbackText)
-        .font(.system(size: 12.5))
+        .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
     }
   }
 
-  private func runLine(_ text: String, tone: Color) -> some View {
-    Text(text)
-      .font(.system(size: 12))
-      .foregroundStyle(tone)
-      .fixedSize(horizontal: false, vertical: true)
+  private func answered(_ facts: WorkCloudTierRequestFacts) -> some View {
+    let run = runs.runs[facts.requestId]
+    return VStack(alignment: .leading, spacing: 2) {
+      Text(card.subtitle.flatMap { nonEmptyTrimmed($0) } ?? card.fallbackText)
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textMuted)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+      // This phone's change still runs (a move waiting on approval), ended
+      // before the card says so, or stopped: say so under the answer.
+      switch run {
+      case .working(let text): line(text)
+      case .done(let text) where facts.outcome == nil: line(text)
+      case .failed(let text): line(text, tone: ADEColor.warningText)
+      default: EmptyView()
+      }
+      if canAct, facts.canRetry(after: run) {
+        changeLines(facts)
+        Button("Try again") { tapChange(facts) }
+          .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: true))
+          .padding(.top, 4)
+      }
+    }
   }
 
-  private func answeredLine(_ text: String) -> some View {
+  private func line(_ text: String, tone: Color = ADEColor.textSecondary) -> some View {
     Text(text)
-      .font(.system(size: 12.5))
-      .foregroundStyle(ADEColor.textMuted)
+      .font(.caption)
+      .foregroundStyle(tone)
       .fixedSize(horizontal: false, vertical: true)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.vertical, 4)
   }
 
   /// The rates now → after from the account's catalog when the phone has it,
@@ -408,6 +457,17 @@ struct WorkCloudTierRequestCard: View {
     accountCloud.allSizes.first { $0.id == facts.toSizeKey }
   }
 
+  /// The kind it is now; nil while the phone can't tell, and for a Mac.
+  private func kindNow(_ facts: WorkCloudTierRequestFacts) -> CloudSizeKind? {
+    cloudSizeKindNow(computerType: computer(facts)?.type, fromKey: facts.fromSizeKey)
+  }
+
+  /// Its kind and shape now, by its own row, else by the size the request names.
+  private func shapeNow(_ facts: WorkCloudTierRequestFacts) -> CloudComputerShape? {
+    computer(facts)?.resources.map { CloudComputerShape(type: kindNow(facts)?.rawValue, cpu: $0.cpu, memoryGb: $0.memory) }
+      ?? facts.fromSizeKey.flatMap(cloudShape(ofKey:))
+  }
+
   /// Restart or move; nil while the computer's kind isn't known.
   private func change(_ facts: WorkCloudTierRequestFacts) -> CloudSizeChange? {
     cloudSizeChange(
@@ -417,13 +477,43 @@ struct WorkCloudTierRequestCard: View {
     )
   }
 
-  /// What "Do it now" does to the computer, always beside the button that does it.
-  private func changeLine(_ facts: WorkCloudTierRequestFacts) -> some View {
+  /// "Its memory goes down from 16 GB to 8 GB.", unless the row the agent's machine wrote says it already.
+  private func memoryDown(_ facts: WorkCloudTierRequestFacts) -> String? {
+    let to = target(facts)?.memoryGb ?? cloudShape(ofKey: facts.toSizeKey)?.memoryGb
+    guard let sentence = cloudMemoryDownSentence(fromGb: shapeNow(facts)?.memoryGb, toGb: to),
+          rates(facts)?.contains(sentence) != true else { return nil }
+    return sentence
+  }
+
+  /// A move asks first; a restart, or a change whose kind isn't known yet
+  /// (it never starts a move), goes on.
+  private func tapChange(_ facts: WorkCloudTierRequestFacts) {
+    let said = change(facts)
+    if said == .move {
+      confirmMove = true
+    } else {
+      Task { await runs.changeNow(facts, sessionId: sessionId, said: said) }
+    }
+  }
+
+  private func moveQuestion(_ facts: WorkCloudTierRequestFacts) -> String {
+    let box = computer(facts)
+    return cloudMoveQuestion(
+      carries: cloudMoveCarries(
+        scout: botsStore.cloudScout(instanceId: facts.instanceId, machineKey: box?.machineKey) != nil,
+        noLane: box != nil && box?.laneId == nil
+      ),
+      from: kindNow(facts),
+      then: [memoryDown(facts), rates(facts)]
+    )
+  }
+
+  /// What the change does to the computer, always beside the button that does it.
+  @ViewBuilder
+  private func changeLines(_ facts: WorkCloudTierRequestFacts) -> some View {
     let kind = change(facts)
-    return Text(changeSentence(facts, kind))
-      .font(.system(size: 11.5))
-      .foregroundStyle(ADEColor.textMuted)
-      .fixedSize(horizontal: false, vertical: true)
+    if let memoryDown = memoryDown(facts) { line(memoryDown, tone: ADEColor.warningText) }
+    line(changeSentence(facts, kind), tone: ADEColor.textMuted)
       .task(id: kind == nil) {
         if kind == nil, canAct { await runs.readComputer(facts.instanceId) }
       }
@@ -434,106 +524,59 @@ struct WorkCloudTierRequestCard: View {
     case .restart:
       return "It restarts on the new size in about 2 minutes: files and chats stay, the running turn stops."
     case .move:
-      let to = target(facts)
-      // Kept to the two kinds, as the change itself is judged.
-      let now = computer(facts)
-      let shape = now?.resources.map { CloudComputerShape(type: now?.type == "vm" ? "vm" : "default", cpu: $0.cpu, memoryGb: $0.memory) }
-        ?? facts.fromSizeKey.flatMap(cloudShape(ofKey:))
-      let leaves = (to?.kind ?? cloudSizeKind(key: facts.toSizeKey)) == .standard ? cloudMoveLeavesSentence : nil
-      let disk = to.flatMap { size in shape.flatMap { cloudSizeDiskLine(size, diskGb: now?.resources?.disk, from: $0) } } ?? leaves
-      return [
-        "This is a move: files and chats are copied to a new computer in a few minutes, then this one is deleted. The running turn stops.",
-        disk,
-      ].compactMap { $0 }.joined(separator: " ")
+      let disk = target(facts).flatMap { cloudSizeDiskLine($0, diskGb: computer(facts)?.resources?.disk, from: shapeNow(facts)) }
+        ?? cloudMoveLeavesSentence(from: kindNow(facts))
+      return "This is a move: files and chats are copied to a new computer in a few minutes, then this one is deleted. The running turn stops. \(disk)"
     case nil:
+      if computer(facts)?.isMac == true { return CloudMacWords.unsupportedSentence("resize") }
       return "\(Brand.name) hasn't read this computer yet. If the new size only needs a restart, it starts when you tap, and the running turn stops. If it needs a move to a new computer, \(Brand.name) asks you again first."
+    }
+  }
+
+  private func changeLabel(_ facts: WorkCloudTierRequestFacts) -> String {
+    switch change(facts) {
+    case .restart: return "Restart on \(facts.toLabel)"
+    case .move: return "Move to \(facts.toLabel)"
+    case nil: return "Do it now"
     }
   }
 
   private func asking(_ facts: WorkCloudTierRequestFacts) -> some View {
     let run = runs.runs[facts.requestId]
     let now = facts.fromLabel ?? computer(facts)?.cloudTier(accountCloud.account?.catalog)?.label
-    let working = runs.isWorking(facts.requestId)
     return VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 6) {
-        Image(systemName: "cloud")
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(ADEColor.accent)
-        Text(card.title.isEmpty ? "Change \(facts.computerName) to \(facts.toLabel)?" : card.title)
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 0)
-        Text("The agent asks")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      // The note goes under a title that needs the whole width.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { title(facts); Spacer(minLength: 0); askedBy }
+        VStack(alignment: .leading, spacing: 2) { title(facts); askedBy }
       }
-      HStack(spacing: 6) {
-        Text(now ?? "Now")
-        Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold))
-        Text(facts.toLabel).fontWeight(.semibold)
-      }
-      .font(.system(size: 12.5))
-      .foregroundStyle(ADEColor.textSecondary)
-      .accessibilityElement(children: .combine)
-      .accessibilityLabel("From \(now ?? "its size") to \(facts.toLabel)")
+      Text("\(now ?? "Now") \(Image(systemName: "arrow.right")) \(Text(facts.toLabel).fontWeight(.semibold))")
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityLabel("From \(now ?? "its size") to \(facts.toLabel)")
       if let rates = rates(facts) {
         Text(rates)
-          .font(.system(size: 12).monospacedDigit())
+          .font(.caption.monospacedDigit())
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
-      if !facts.reason.isEmpty {
-        Text("Why: \(facts.reason)")
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      if !facts.reason.isEmpty { line("Why: \(facts.reason)", tone: ADEColor.textMuted) }
       switch run {
       case .working(let text), .done(let text):
-        Text(text)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
+        line(text)
       case .failed(let text):
-        Text(text)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.warning)
-          .fixedSize(horizontal: false, vertical: true)
-        changeLine(facts)
+        line(text, tone: ADEColor.warningText)
+        changeLines(facts)
       case nil:
-        changeLine(facts)
+        changeLines(facts)
       }
       if canAct && !isDone(run) {
-        HStack(spacing: 8) {
-          Button {
-            let said = change(facts)
-            Task { await runs.changeNow(facts, sessionId: sessionId, said: said) }
-          } label: {
-            Text(working ? "Working…" : "Do it now")
-              .font(.system(size: 12.5, weight: .semibold))
-              .foregroundStyle(ADEColor.accentBright)
-              .padding(.horizontal, 12)
-              .padding(.vertical, 7)
-              .background(ADEColor.accent.opacity(0.12), in: Capsule(style: .continuous))
-              .overlay(Capsule(style: .continuous).stroke(ADEColor.accent.opacity(0.36), lineWidth: 1))
-          }
-          .buttonStyle(.plain)
-          .disabled(working)
-          Button {
-            Task { await runs.keepSize(facts, sessionId: sessionId) }
-          } label: {
-            Text("Keep the size")
-              .font(.system(size: 12.5, weight: .medium))
-              .foregroundStyle(ADEColor.textSecondary)
-              .padding(.horizontal, 12)
-              .padding(.vertical, 7)
-              .overlay(Capsule(style: .continuous).stroke(ADEColor.glassBorder, lineWidth: 1))
-          }
-          .buttonStyle(.plain)
-          .disabled(working)
-          Spacer(minLength: 0)
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) { buttons(facts) }
+          VStack(alignment: .leading, spacing: 8) { buttons(facts) }
         }
+        .disabled(runs.isWorking(facts.requestId))
         .padding(.top, 2)
       }
     }
@@ -543,14 +586,33 @@ struct WorkCloudTierRequestCard: View {
     .accessibilityElement(children: .contain)
   }
 
-  /// A yes whose change failed, here or as the card says: the same change again.
-  private func canRetry(_ facts: WorkCloudTierRequestFacts, run: WorkCloudTierRequestRun?) -> Bool {
-    guard canAct, facts.answer == "now" || facts.answer == "idle" else { return false }
-    switch run {
-    case .failed: return true
-    case nil: return facts.outcome == "failed"
-    default: return false
+  private func title(_ facts: WorkCloudTierRequestFacts) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Image(systemName: "cloud")
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(ADEColor.accent)
+        .accessibilityHidden(true)
+      Text(card.title.isEmpty ? "Change \(facts.computerName) to \(facts.toLabel)?" : card.title)
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
     }
+  }
+
+  private var askedBy: some View {
+    Text("The agent asks")
+      .font(.caption2)
+      .foregroundStyle(ADEColor.textMuted)
+  }
+
+  @ViewBuilder
+  private func buttons(_ facts: WorkCloudTierRequestFacts) -> some View {
+    Button(runs.isWorking(facts.requestId) ? "Working…" : changeLabel(facts)) { tapChange(facts) }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: true))
+      .adeInspectable("Cloud.TierRequest.Change")
+    Button("Keep the size") { Task { await runs.keepSize(facts, sessionId: sessionId) } }
+      .buttonStyle(ADEKitButtonStyle(adaptive: true))
+      .adeInspectable("Cloud.TierRequest.Keep")
   }
 
   private func isDone(_ run: WorkCloudTierRequestRun?) -> Bool {

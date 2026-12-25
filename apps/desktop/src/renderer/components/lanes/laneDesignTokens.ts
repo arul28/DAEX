@@ -41,15 +41,6 @@ export const SPACING = {
   xxl: 32,
 } as const;
 
-export const FONT_SIZES = {
-  xs: 9,
-  sm: 10,
-  md: 11,
-  base: 12,
-  lg: 13,
-  xl: 14,
-} as const;
-
 export const RADII = {
   sm: 6,
   md: 8,
@@ -280,20 +271,6 @@ export function floatingPane(overrides?: CSSProperties): CSSProperties {
     boxShadow: "var(--shadow-panel)",
     ...overrides,
   };
-}
-
-export function healthColor(status: string): string {
-  switch (status) {
-    case "healthy":
-      return COLORS.success;
-    case "degraded":
-      return COLORS.warning;
-    case "unhealthy":
-      return COLORS.danger;
-    case "unknown":
-    default:
-      return COLORS.textDim;
-  }
 }
 
 export function formatTimestamp(iso: string): string {

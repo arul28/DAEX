@@ -102,4 +102,22 @@ describe("grandfathered and legacy disks stay allowed on matching sizes (keepsIt
     expect(tierChangeRefusal({ to: tiers.xlarge, computer, from })).toBeNull();
     expect(tierChangeRefusal({ to: tiers.large, computer, from })).toContain("up to 48 GB");
   });
+
+  // The server refuses a move on a report from long before the computer last ran (`USAGE_FRESH_MS`); saying yes here first would only fail later.
+  it("goes by the files' last measure for a move while it is a day old at most, and never moves a Mac", () => {
+    const now = 1_750_000_000_000;
+    const hour = 60 * 60_000;
+    const box = (hoursOld: number, more: Partial<Parameters<typeof tierChangeComputerOf>[0]> = {}) => tierChangeComputerOf({
+      type: "vm", resources: { cpu: 4, memoryGb: 8, diskGb: 48 }, state: "running",
+      diskUsage: { measuredAt: now - hoursOld * hour, totalGb: 8, items: [] }, ...more,
+    }, now);
+    const to = tiers.medium;
+    expect(tierChangeRefusal({ to, computer: box(23), from: tiers.large })).toBeNull();
+    expect(tierChangeRefusal({ to, computer: box(25), from: tiers.large })).not.toBeNull();
+    // Asleep since just after the measure: nothing was written meanwhile.
+    expect(tierChangeRefusal({ to, computer: box(200, { state: "stopped", lastActiveAtMs: now - 199 * hour }), from: tiers.large })).toBeNull();
+    // A size this app can't name is no reason to read a move as a resize that shrinks the disk.
+    expect(tierChangeRefusal({ to, computer: box(1), from: null })).toBeNull();
+    expect(tierChangeRefusal({ to, computer: box(1, { type: "performance", os: "mac" }), from: null })).toContain("Mac");
+  });
 });

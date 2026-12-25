@@ -300,6 +300,26 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
     return { queued: true, messageId: answer.messageId, wake: { state: answer.wake.state, launchId: answer.wake.launchId ?? null } };
   };
 
+  /**
+   * One call to a cloud home. One that is moving to a new computer took
+   * nothing: the account's queue holds the words, and the new one sends them.
+   */
+  const callCloudTarget = async (
+    targetId: string,
+    machineKey: string | null,
+    req: BotsCallRequest,
+    rpcOptions: BotCallRpcOptions,
+  ): Promise<unknown> => {
+    try {
+      return await callRemoteTarget(targetId, req as unknown as Record<string, unknown>, true, rpcOptions);
+    } catch (error) {
+      const send = parseCodedErrorMessage(error).code === CLOUD_COMPUTER_MOVING_CODE ? queueableSend(req, true) : null;
+      const queued = send && machineKey ? await queueSend(machineKey, send) : null;
+      if (queued) return queued;
+      throw error;
+    }
+  };
+
   return {
     /**
      * A plain chat made a scout on the machine the chat lives on, never
@@ -386,16 +406,9 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
             if (queued) return queued;
           }
         }
-        try {
-          return await callRemoteTarget(targetId, params, cloud, rpcOptions);
-        } catch (error) {
-          // It is moving to a new computer and took nothing: the account's queue holds the words, and the new one sends them.
-          const send = cloud && parseCodedErrorMessage(error).code === CLOUD_COMPUTER_MOVING_CODE ? queueableSend(req, true) : null;
-          const machineKey = send ? deps.machineKeyOf(targetId) : null;
-          const queued = send && machineKey ? await queueSend(machineKey, send) : null;
-          if (queued) return queued;
-          throw error;
-        }
+        return cloud
+          ? await callCloudTarget(targetId, deps.machineKeyOf(targetId), req, rpcOptions)
+          : await callRemoteTarget(targetId, params, false, rpcOptions);
       }
 
       if (!cloud) {
@@ -415,7 +428,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
           "environment",
         );
       }
-      return await callRemoteTarget(targetId, params, true, rpcOptions);
+      return await callCloudTarget(targetId, machineId, req, rpcOptions);
     },
   };
 }

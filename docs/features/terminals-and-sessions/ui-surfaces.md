@@ -21,7 +21,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `WorkKanbanBoard.tsx`, `sessionBoardMoveUi.ts` | The board view and board moves with undo. |
 | `workLaneOrder.ts`, `shared/workSort.ts`, `shared/workGroups.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers, Workstream Group folding/order (`workGroupFolds`, `compareWorkGroupOrder`), shared sort helpers, and chip filters. |
 | `workLaneBranchClusters.ts` | Same-branch lanes grouped in a dashed cluster. |
-| `useWorkLaneContextMenu.tsx`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, Manage lane, delete progress. |
+| `useWorkLaneContextMenu.tsx`, `useWorkLaneMenuGroups.ts`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, checkout routing, Manage lane, delete progress. |
 | `SessionContextMenu.tsx`, `SessionInfoPopover.tsx`, `LaneActionsSubmenu.tsx`, `AutoHandoffModal.tsx` | Row menu, info overlay, lane submenu, auto-handoff rules. |
 | `sessionLifecycleActions.ts`, `renderer/lib/sessionStatusChange.ts` | Snooze/settle actions and the Change status rules. |
 | `LaneMachineMarker.tsx`, `LanePrBadge.tsx`, `useLanePrs.ts` | Machine and cloud marks; PR badge; lane→PR map ([PRs](../pull-requests/README.md#which-machine-answers-a-pr-read)). |
@@ -127,7 +127,7 @@ one rule for the shelf, headers, board, Focus grid, palette and iOS.
 - **Lane ownership:** active Leads and Workstream Group members (and nested children/attached shells filed under any unarchived, unhidden Workstream Group member or effective Lead, including quiet settled/snoozed parents) are drawn outside their ungrouped lane so they never decide that lane's fold.
   - `collectOwnedOutsideLaneIds`, `collectNestedOwnedByRoots`, `selectFocusQueueSlices`, `mergeNestedChildToRootParentMaps`, `resolveNestedRootParentId`, and `collectWorkGroupFocus` (`workLaneFocus.ts`, backed by `workGroupFolds`) are shared by the sidebar and the Notch desk (`NotchDeskFeed.tsx` / `notchFocusDesk.ts`), with Notch always applying Focus folding rules regardless of the sidebar's `workFoldBusyLanes` toggle.
   - Lane-shape ownership (without `liveGroupRootIds`, decoupled from `workFoldBusyLanes`) is split from Focus-slice ownership (gated on `collectWorkGroupFocus(...).allSessionIds` and `activeLeadIds`), rescuing asking nested children of quiet or remote-nested parents via `rescuedNested` even when unrelated work folds their host lane.
-  - Active promoted subagent Leads stay top-level on the Leads shelf (including pinned+settled unsnoozed Leads), subagent and attached-shell flattening stops at any effective Lead ancestor (`indexNestedSubagents` / `groupAttachedShellsByParentId` / `resolveNestedRootParentId`, with attached CLIs inspecting their direct parent before walking `nestedToRoot`), and remote attached agent CLIs (`remote:<device>:<chat>`) hold their owning Workstream Group unfolded across all online machines (`parentSessions`, `busySubagentParentIds`, `crossRosterNestedToRoot`, and cross-machine `groupFocus`) when asking, overdue, stalled, or stale.
+  - Active promoted subagent Leads stay top-level on the Leads shelf (including pinned+settled unsnoozed Leads; pinned+settled unsnoozed parents generally remain active in `isQuietParent` / SQL `parent_quiet` and `effectiveSessionFilingBuckets`), subagent/attached-shell flattening and filing inheritance stop at any effective Lead ancestor (`indexNestedSubagents` / `groupAttachedShellsByParentId` / `resolveNestedRootParentId` / `effectiveSessionFilingBuckets`, with attached CLIs inspecting their direct parent before walking `nestedToRoot`), settle/unsettle cascades (`listSubagentLinks`) stop at persisted Leads, and remote attached agent CLIs (`remote:<device>:<chat>`) hold their owning Workstream Group unfolded across all online machines (`parentSessions`, `busySubagentParentIds`, `crossRosterNestedToRoot`, and cross-machine `groupFocus`) when asking, overdue, stalled, or stale.
 - **Collapsed done counts:** the collapsed **Working** shelf header and collapsed Working Workstream Group headers show an inline `N done` count of top-level finished agent chats (clean finishes, stopped, ended — excluding failed, missed wakes, nested rows, and plain shells); ungrouped lanes in the **Working** shelf header also exclude deferred busy-launcher helpers (via `countDoneAgentSessions`), while collapsed Working Workstream Group headers count non-failed/non-needs-you/non-working/non-waiting members without the lane-level `deferredToBusyLauncher` check.
 - **Return-float:** lanes and Workstream Groups returning from the **Working** shelf float to the top of the active tier, newest return first (pins and the primary lane keep their fixed places above; lanes skip return-float in Manual sort, while Workstream Groups have no draggable manual order and always float unpinned returning groups).
 - Surfaces re-evaluate at the next deadline; nothing polls.
@@ -400,6 +400,13 @@ Compact 8–10 top-level rows with at most two submenu levels.
   **Workstream group ▸**, **Lane ▸** (top-level), **Notifications ▸**,
   **Session ▸** (Hand off section, Fallback chain…, parent reporting, Pop out,
   Open in web, Copy ▸, Archive / Restart), then the destructive block.
+
+The **Lane ▸** submenu and foreign lane headers share the same actions for
+the selected checkout. **Pin lane** affects the lane, while **Pin** in the
+parent menu affects the thread. Color usage, emoji changes and branch renames
+follow the lane's machine and checkout, even when another computer owns the
+active tab. Cloud computer removal and lane deletion appear together at the
+bottom. A session on an offline machine keeps its web and copy actions.
 
 **Change status** offers Working, Needs you, Done, snooze presets and
 Unsettle / Keep active. Columns call `session.moveOnBoard` through

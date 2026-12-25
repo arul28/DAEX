@@ -344,12 +344,32 @@ func cloudTimedWakesCancelledSentence(_ notice: CloudPhoneAccount.TimedWakesCanc
 /// plan named as a fact ("Plus allows 40 GB") stays. Nil when nothing is left.
 func cloudPhoneWords(_ message: String?) -> String? {
   guard let message else { return nil }
-  let purchase = ["get plus", "get pro", "get a paid plan", "paid plan", "pick a plan", "upgrade", "add hours", "buy", "extra hours", "extra credits", "extra disk"]
+  // Preserve the non-billing GitHub remedy when a server refusal offers
+  // "Connect GitHub or add a card …" before stripping purchase sentences.
+  let rewritten = message.replacingOccurrences(
+    of: #"connect github or add a card"#,
+    with: "Connect GitHub",
+    options: [.regularExpression, .caseInsensitive]
+  )
+  let purchase = [
+    "get plus", "get pro", "get max", "get a paid plan", "paid plan",
+    "pick a plan", "pick a bigger plan", "bigger plan", "choose a plan",
+    "move to plus", "move to pro", "move to max",
+    "switch to plus", "switch to pro", "switch to max",
+    "upgrade", "add hours", "add credits", "top up your credits", "get more credits",
+    "add a card", "update your card", "payment card", "payment method",
+    "buy", "subscribe", "manage billing",
+    "extra hours", "extra credits", "extra disk",
+    "see plans", "settings › daex cloud › plans", "settings › ade cloud › plans", "› plans",
+  ]
+  let planPromptPattern = #"\b(pick|choose|move to|switch to)\b[^.!?]*\bplan\b|\bget\s+(?:a\s+)?(?:new|paid|bigger|higher|plus|pro|max)\b[^.!?]*\bplan\b"#
   var kept: [String] = []
-  message.enumerateSubstrings(in: message.startIndex..., options: .bySentences) { sentence, _, _, _ in
+  rewritten.enumerateSubstrings(in: rewritten.startIndex..., options: .bySentences) { sentence, _, _, _ in
     guard let sentence = sentence?.trimmingCharacters(in: .whitespacesAndNewlines), !sentence.isEmpty else { return }
     let lower = sentence.lowercased()
-    if !purchase.contains(where: lower.contains) { kept.append(sentence) }
+    let hasPurchasePhrase = purchase.contains(where: lower.contains)
+      || lower.range(of: planPromptPattern, options: .regularExpression) != nil
+    if !hasPurchasePhrase { kept.append(sentence) }
   }
   return kept.isEmpty ? nil : kept.joined(separator: " ")
 }
@@ -439,8 +459,10 @@ struct CloudPhoneTier: Identifiable, Equatable {
   var kind: CloudSizeKind { full ? .full : .standard }
   /// "Medium"; "4 CPU, 16 GB" for a size with no tier, where there is no room for its kind.
   var shortLabel: String { isTier ? label : "\(cpu) CPU, \(cloudGbText(memoryGb)) GB" }
-  /// Beside its CPU and memory: "Medium"; "Standard" for a size with no tier.
+  /// Beside its CPU and memory, where nothing else says its kind: "Medium"; "Standard" for a size with no tier.
   var nameBesideShape: String { isTier ? label : kind.label }
+  /// Beside its CPU and memory in a list that already says the kind: "Medium"; nil for a size with no tier.
+  var tierName: String? { isTier ? label : nil }
 
   /// The full and ad price, for `CloudAdPriceWords.rate`. Without an ad price both are the full one.
   var ratePair: CloudRatePair { CloudRatePair(fullMilli: multiplierMilli, adMilli: adMultiplierMilli ?? multiplierMilli) }
@@ -1217,7 +1239,7 @@ enum CloudMacWords {
   }
 
   /// `CLOUD_MAC_DRIVE_FILLING_NEXT`: what happens as a running Mac's drive fills, shown from 80% used.
-  static let driveFillingNext = "When only 15% of it is free, DAEX removes download caches by itself, and at 10% also the Xcode build data when Xcode is not running. New agent work pauses when only 5% of it is free."
+  static let driveFillingNext = "When only 15% of it is free, \(Brand.name) removes download caches by itself, and at 10% also the Xcode build data when Xcode is not running. New agent work pauses when only 5% of it is free."
 
   /// "6 CPU · 8 GB · 20 GB drive".
   static func shapeText(_ offer: CloudMacOffer) -> String {

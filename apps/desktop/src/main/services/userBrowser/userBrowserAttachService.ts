@@ -25,16 +25,18 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { isRecord, stringOrNull } from "../../../shared/agentObservationNormalizers";
+import { agentHasElementTarget, isRecord, stringOrNull } from "../../../shared/agentObservationNormalizers";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type {
   AppControlAgentPressArgs,
+  AppControlAgentScrollArgs,
   AppControlAgentTypeArgs,
   AppControlConsoleDiagnostic,
   AppControlDiagnostics,
   AppControlNetworkDiagnostic,
   AppControlSession,
 } from "../../../shared/types";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../shared/types/appControl";
 import {
   USER_BROWSER_ATTACHED_PREFIX,
   USER_BROWSER_DETACHED_PREFIX,
@@ -979,8 +981,12 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     signin: (attachment, args) => passwordStep(attachment, "signin", args),
     signup: (attachment, args) => passwordStep(attachment, "signup", args),
     dispatchKey: (attachment, args) => attachment.actions.agentPress(args as AppControlAgentPressArgs),
-    scroll: async (attachment, args) => {
-      if (args.x == null || args.y == null) {
+    scroll: async (attachment, input) => {
+      // `browser scroll --down 999999` means "to the bottom", so a long one is cut to the engine's limit, not refused.
+      const within = (px: unknown): number | null =>
+        typeof px === "number" ? Math.max(-APP_CONTROL_SCROLL_MAX_PX, Math.min(APP_CONTROL_SCROLL_MAX_PX, px)) : null;
+      const args: AppControlAgentScrollArgs = { ...input, deltaX: within(input.deltaX), deltaY: within(input.deltaY) };
+      if ((args.x == null || args.y == null) && !agentHasElementTarget(input)) {
         // No point given: wheel at the middle of the viewport, as a person would.
         const { width, height } = await viewportSize(attachment);
         return await attachment.actions.agentScroll({ ...args, x: width / 2, y: height / 2, coordinateSpace: "viewport" });

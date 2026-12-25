@@ -172,44 +172,6 @@ export function androidLaneDeviceName(lane: AndroidLaneDeviceStatus | null | und
   return folder ? androidAvdDisplayName(folder) || folder : "Android device";
 }
 
-export type AndroidStockProfileChoice = {
-  /** What the button says. */
-  label: string;
-  profile: AndroidHardwareProfile;
-};
-
-/**
- * The short "New device" list: a phone, a small phone, a tablet and a
- * foldable, from the profiles this SDK has. The ids are the SDK's stock ones;
- * a form factor stands in when an SDK names them differently. The brand grid
- * (plan §7.1, P1) replaces this list.
- */
-export function androidStockProfiles(profiles: readonly AndroidHardwareProfile[]): AndroidStockProfileChoice[] {
-  const byId = new Map(profiles.map((profile) => [profile.id, profile]));
-  const used = new Set<string>();
-  const pick = (ids: string[], formFactor: string | null, test?: (profile: AndroidHardwareProfile) => boolean) => {
-    for (const id of ids) {
-      const profile = byId.get(id);
-      if (profile && !used.has(profile.id)) return profile;
-    }
-    return profiles.find((profile) => !used.has(profile.id)
-      && (formFactor == null || profile.formFactor === formFactor)
-      && (test ? test(profile) : true)) ?? null;
-  };
-  const choices: AndroidStockProfileChoice[] = [];
-  const add = (label: string, profile: AndroidHardwareProfile | null) => {
-    if (!profile) return;
-    used.add(profile.id);
-    choices.push({ label, profile });
-  };
-  add("Phone", pick(["medium_phone"], "phone"));
-  add("Small phone", pick(["small_phone"], "phone", (profile) => (profile.screenInches ?? 99) < 6));
-  add("Tablet", pick(["medium_tablet", "pixel_tablet"], "tablet"));
-  add("Foldable", pick(["pixel_9_pro_fold", "pixel_fold"], "foldable", undefined)
-    ?? pick([], null, (profile) => /fold/i.test(profile.id)));
-  return choices;
-}
-
 /** Phones, tablets and foldables first in "More…"; watch, TV and car profiles after them. */
 export function androidProfileGroup(profile: AndroidHardwareProfile): string {
   switch (profile.formFactor) {

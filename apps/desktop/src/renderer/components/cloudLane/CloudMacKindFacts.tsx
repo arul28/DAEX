@@ -1,8 +1,8 @@
 import { useId, useState } from "react";
 import { AppleLogo, CaretDown } from "@phosphor-icons/react";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
-import type { CloudAdsView } from "../../../shared/cloudAdPriceWords";
-import { cloudMacRateText, cloudMacShapeText, cloudMacStopText, cloudMacTimeAt, type CloudMacOffer } from "../../../shared/cloudMac";
+import { cloudRateCompactCounted, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
+import { cloudMacRatePair, cloudMacRateText, cloudMacShapeText, cloudMacStopText, cloudMacTimeAt, type CloudMacOffer } from "../../../shared/cloudMac";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cn } from "../ui/cn";
 import type { CloudSizeExtraKind } from "./CloudSizeStepper";
@@ -13,20 +13,29 @@ type MacFacts = {
   leftMilli: number | null;
   words: CloudUnitWords;
   view: CloudAdsView | null;
-  /** The start pays the full price whatever the ads (a CLI session): time left counts at it. */
+  /** The start pays the full price whatever the ads (a CLI session): its price and the time left are at it. */
   fullPrice?: boolean;
 };
 
 /** The DAEX Cloud Mac as the size picker's third kind (`CloudSizeStepper`), where the account is offered one. */
 export function cloudMacKind({ on, onPick, ...facts }: MacFacts & { on: boolean; onPick: () => void }): CloudSizeExtraKind {
-  return { label: "Mac", runs: "Xcode and the iOS Simulator", on, onPick, facts: <CloudMacKindFacts {...facts} /> };
+  const { offer, words, view, fullPrice } = facts;
+  return {
+    label: "Mac",
+    runs: "Xcode and the iOS Simulator",
+    rate: cloudRateCompactCounted(cloudMacRatePair(offer), fullPrice ? null : view, words, "minute"),
+    on,
+    onPick,
+    facts: <CloudMacKindFacts {...facts} />,
+  };
 }
 
 /** The Mac has one size: what it is, its price, and what a stop keeps (closed until asked for). */
-function CloudMacKindFacts({ offer, leftMilli, words, view, fullPrice = false }: MacFacts) {
+function CloudMacKindFacts({ offer, leftMilli, words, view: adsView, fullPrice = false }: MacFacts) {
+  const view = fullPrice ? null : adsView;
   const [stopOpen, setStopOpen] = useState(false);
   const stopId = useId();
-  const time = leftMilli == null ? null : cloudMacTimeAt(offer, leftMilli, fullPrice ? null : view);
+  const time = leftMilli == null ? null : cloudMacTimeAt(offer, leftMilli, view);
   return (
     <div className="adecs-mac" data-ade-cloud-mac-offer>
       <span className="adecs-face-title">

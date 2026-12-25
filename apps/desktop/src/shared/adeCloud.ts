@@ -56,7 +56,7 @@ import type {
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
-import { cloudSizeNoun, cloudTiers, type CloudTier } from "./cloudTiers";
+import { cloudSizeNoun, cloudTierKindOf, cloudTiers, type CloudTier } from "./cloudTiers";
 import { promoRewardWords, type PromoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
@@ -656,13 +656,12 @@ export function cloudMachineSettling(state: CloudMachineState): boolean {
   return state === "starting" || state === "stopping" || state === "deleting";
 }
 
-/** What the person calls the instance type. */
+/** What the person calls the instance type. `performance` is every kind with no sizes of ours: a Mac (its `os` says so), one a newer server has. */
 export type CloudMachineType = "box" | "vm" | "performance";
 
 export function cloudMachineType(type: string | null): CloudMachineType {
-  if (type === "vm") return "vm";
-  if (type === "performance") return "performance";
-  return "box";
+  const kind = cloudTierKindOf(type);
+  return kind === "vm" ? "vm" : kind ? "box" : "performance";
 }
 
 /** One cloud box that ADE made (or that is signed in to the account), for the machine list. */
@@ -737,6 +736,8 @@ export type CloudMachine = {
   runnerProjectOrigin?: string | null;
   /** The cloud computers the borrowing chat itself lives on (`CloudInstance.runnerChatInstanceIds`); absent when the server didn't say. */
   runnerChatInstanceIds?: readonly string[];
+  /** Previous machine keys replaced by this computer during a move/resize (contract C3). */
+  formerMachineKeys?: readonly string[];
 };
 
 /**
@@ -862,11 +863,12 @@ export function cloudDiskGrowRefusedWayOut(
   reason: string | null | undefined,
   exactReason?: string | null,
 ): string | null {
-  // There is no plan or account disk: a size's own disk maximum
-  // (`tier_limit`) stops a grow, or ADE Cloud can't grow disks right now.
+  // A size's own disk maximum (`tier_limit`) stops a grow, the Free plan's for
+  // all its computers together (`plan_disk`), or ADE Cloud can't grow disks right now.
   const value = exactReason || reason;
   if (!value) return null;
   if (value === "tier_limit") return "This size can't have a bigger disk. Move it to a bigger size.";
+  if (value === "plan_disk" || value === "free_limit") return "Your cloud computers are at the Free plan's disk limit. Free up space on this one, or delete a lane you don't use. Paid plans have no such limit.";
   if (value === "unavailable") return `${BRAND.CLOUD_NAME} can't grow it right now.`;
   return "Free up space on it, or move it to a bigger size.";
 }

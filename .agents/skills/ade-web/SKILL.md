@@ -90,12 +90,13 @@ not have opens the plain Work tab.
 
 ### 5. Open in the DAEX browser and capture proof
 
-Load the page, switch to the tab and show the panel BEFORE verifying content or
-capturing proof — a hidden `--background --no-panel` tab can stay stuck on the
-`"Starting DAEX..."` splash until focused and rendered:
+Pass `--keep-rendering` when you open the tab in the background: an idle hidden tab
+stops drawing after a few seconds, and the app can stay stuck on the
+`"Starting DAEX..."` splash. Then switch to the tab and show the panel BEFORE
+verifying content or capturing proof:
 
 ```bash
-daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --text   # prints the tab id
+daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --keep-rendering --text   # prints the tab id
 daex browser wait --tab <tab-id> --load-state network-idle --text
 daex browser switch --tab <tab-id> --text
 daex browser panel --text

@@ -237,8 +237,37 @@ export function provide(data: Harness, id = INSTANCE, status = "running", metada
 /** A computer's row with its bot link (`cloud_bot_computers`), as `withBotLinks` reads it: one query would pass D1's 100 columns. */
 export const computer = (data: Harness, id = INSTANCE): Row => {
   const row = data.row("select * from cloud_computers where instance_id = ?", id);
-  const link = data.rows("select bot_id, bot_project_origin from cloud_bot_computers where instance_id = ?", id)[0];
+  const link = data.rows("select bot_id, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id = ?", id)[0];
   return row && { ...row, bot_id: link?.bot_id ?? null, bot_project_origin: link?.bot_project_origin ?? null };
 };
 
 export const providerCalls = (data: Harness, pattern: RegExp) => data.net.calls.filter((call) => pattern.test(`${call.method} ${call.url}`));
+
+/** The race, written down: `run` (the other request) lands just before the first statement matching `match`. */
+export function landBeforeIn(data: Harness, match: RegExp, run: () => Promise<unknown>): void {
+  const db = data.env.DB;
+  let armed = true;
+  const hold = async () => {
+    if (!armed) return;
+    armed = false;
+    await run();
+  };
+  const wrap = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const hit = () => (match.test(sql) ? hold() : Promise.resolve());
+    return {
+      ...statement,
+      sql,
+      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
+      run: async () => { await hit(); return statement.run(); },
+      first: async (...args: []) => { await hit(); return statement.first(...args); },
+      all: async () => { await hit(); return statement.all(); },
+    } as unknown as D1PreparedStatement;
+  };
+  data.env.DB = {
+    prepare: (sql: string) => wrap(db.prepare(sql), sql),
+    batch: async (statements: Array<D1PreparedStatement & { sql?: string }>) => {
+      if (statements.some((statement) => match.test(statement.sql ?? ""))) await hold();
+      return db.batch(statements);
+    },
+  } as unknown as D1Database;
+}

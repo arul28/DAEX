@@ -365,7 +365,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tier_request: {
       description: "Ask the person to change a lane computer's size (for example Android needs Large): posts a card in your chat with the size, its credits rate and your reason. It changes nothing; the person confirms on the card (when you are idle, or now). An agent never changes a size itself.",
-      input: `object { size: string (${CLOUD_SIZE_WORDS}), reason: string, machine?: string (default: the cloud computer this runs on) }`,
+      input: `object { size: string (${CLOUD_SIZE_WORDS}) or shape: string (as resize reads it), reason: string, machine?: string (default: the cloud computer this runs on) }`,
       example: "daex cloud resize --request --size large --reason \"Android needs a full computer\"",
     },
     tier_request_answer: {
@@ -399,7 +399,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run cloud.clear_caches (on a lane's cloud computer), or Settings › DAEX Cloud › a lane › Clear caches",
     },
     grow_disk: {
-      description: "Grow the disk of the DAEX Cloud computer this runs on, to fit `needFreeGb` more free space or to `toGb`. Up to the size's own disk maximum it grows with nothing to ask, unattended chats too; there is no plan or account disk. Past the size's maximum it is refused (limit, reason tier_limit): move the lane to a bigger size. A grow restarts the computer: DAEX saves the chats, the call waits for the restart, and your chat continues after it with a note that the disk grew. Answers { state: \"fits\" | \"grown\" | \"growing\" | \"limit\" | \"declined\" | \"busy\" | \"unavailable\", fromGb?, toGb?, message }.",
+      description: "Grow the disk of the DAEX Cloud computer this runs on, to fit `needFreeGb` more free space or to `toGb`. Up to the size's own disk maximum it grows with nothing to ask, unattended chats too. Past the size's maximum it is refused (limit, reason tier_limit): move the lane to a bigger size. A Free account's computers also hold 60 GB together; past that it is refused too (limit, reason plan_disk): free up space here, or tell the person which unused lane they could delete. A grow restarts the computer: DAEX saves the chats, the call waits for the restart, and your chat continues after it with a note that the disk grew. Answers { state: \"fits\" | \"grown\" | \"growing\" | \"limit\" | \"declined\" | \"busy\" | \"unavailable\", fromGb?, toGb?, message }.",
       input: "object { needFreeGb?: number (GB that must be free), toGb?: number (the disk's new size), reason: string }",
       example: "daex cloud resize --free 8 --reason \"the Android emulator's first boot needs 7.2 GB\"",
     },

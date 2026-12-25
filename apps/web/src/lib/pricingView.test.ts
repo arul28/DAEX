@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { cloudCatalog, pricingV3Rates } from "../../../account-directory/src/cloud/plans";
-import { NAMED_SIZES, PRICING_SIZES, pricingSizesOf } from "./cloudPricing";
-import { linuxGroupsOf, pricingViewFor } from "./pricingView";
+import { NAMED_SIZES, PRICING_SIZES, hoursOnSizesLine, pricingSizesOf } from "./cloudPricing";
+import { hourPriceOf, linuxGroupsOf, pricingViewFor } from "./pricingView";
 import type { SiteOffer } from "./siteOffer";
 
 const LEGACY = ["vm-2x4", "vm-4x32"];
@@ -46,5 +46,12 @@ describe("the website's Linux rates", () => {
       expect(eight.find((machine) => machine.id === tier)?.price.now).toBe(adMilli / 100);
     }
     expect(NAMED_SIZES.map((size) => size.label)).toEqual(["Small", "Medium", "Large", "X-Large"]);
+    expect(hoursOnSizesLine(50, ", ", EIGHT)).toBe(hoursOnSizesLine(50, ", ", FOUR));
+  });
+
+  it("gives a machine priced by the minute its price for an hour, beside the sizes priced by the hour", () => {
+    const hours = (withAds: boolean) => Object.fromEntries(pricingViewFor(OFFER, withAds, FOUR).machines.map((machine) => [machine.id, hourPriceOf(machine)]));
+    expect(hours(false)).toMatchObject({ medium: 10, mac: 300, iphone: 300 });
+    expect(hours(true)).toMatchObject({ medium: 8, mac: 240 });
   });
 });

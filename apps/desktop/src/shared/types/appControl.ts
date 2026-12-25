@@ -525,7 +525,11 @@ export type AppControlAgentPressArgs = AppControlAgentActionArgs & AppControlEle
   key: string;
 };
 
-export type AppControlAgentScrollArgs = AppControlAgentActionArgs & {
+/** The farthest one app-control scroll goes, in CSS pixels, either way on each axis. */
+export const APP_CONTROL_SCROLL_MAX_PX = 100_000;
+
+/** A point or an element, never both. With neither, the wheel turns in the middle of the view. */
+export type AppControlAgentScrollArgs = AppControlAgentActionArgs & AppControlElementTargetArgs & {
   x?: number | null;
   y?: number | null;
   deltaX?: number | null;

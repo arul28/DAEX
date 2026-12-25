@@ -76,16 +76,17 @@ export function botFactsOf(metadata: Record<string, string> | null | undefined):
  * id, except (or ""), cutoff (`now - PENDING_TIMEOUT_MS`).
  */
 export const LIVE_BOT_COMPUTER_SQL = `exists (select 1 from cloud_bot_computers bb join cloud_computers cb on cb.instance_id = bb.instance_id
-  where bb.user_id = ? and bb.bot_id = ? and cb.instance_id <> ? and cb.user_id = bb.user_id
+  where bb.user_id = ? and bb.bot_id = ? and bb.unlinked_at is null and cb.instance_id <> ? and cb.user_id = bb.user_id
   and cb.deleted_at is null and cb.mac_delete_after_save_at is null and (cb.instance_id not like 'pending:%' or cb.created_at > ?))`;
 export const liveBotComputerBinds = (userId: string, botId: string, except: string | null, now: number): unknown[] =>
   [userId, botId, except ?? "", now - PENDING_TIMEOUT_MS];
 
 /**
  * Records the bot an older computer's metadata names on its row, or null when
- * nothing would change. One statement: only while the row has no bot yet and
- * no other live computer of the account is that bot's (a second CTO home an
- * old desktop made stays a plain computer). `computer` is left as it is: the
+ * nothing would change. One statement: only while the row never had a bot (one
+ * a move left behind stays without, `unlinked_at`) and no other live computer
+ * of the account is that bot's (a second CTO home an old desktop made stays a
+ * plain computer), and not on a launch's Mac that waits only for its delete. `computer` is left as it is: the
  * write decides, so a caller that shows the row applies `botFactsApplied` only
  * when the statement changed it.
  */
@@ -102,7 +103,7 @@ export function botFactsStatement(
   return env.DB.prepare(`
     insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
     select instance_id, user_id, ?, ?, ?, ? from cloud_computers
-    where instance_id = ? and user_id = ? and deleted_at is null
+    where instance_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
       and not exists (select 1 from cloud_bot_computers where instance_id = ?)
       and not ${LIVE_BOT_COMPUTER_SQL}
   `).bind(facts.botId, facts.projectOrigin, facts.launched ? 1 : 0, now, instanceId, computer.user_id, instanceId, ...liveBotComputerBinds(computer.user_id, facts.botId, instanceId, now));
@@ -123,7 +124,7 @@ export function botFactsApplied(
 export async function liveBotComputer(env: CloudDb, userId: string, botId: string): Promise<ComputerRow | null> {
   return await withBotLink(env, await env.DB.prepare(`
     select * from cloud_computers
-    where instance_id in (select instance_id from cloud_bot_computers where user_id = ? and bot_id = ?)
+    where instance_id in (select instance_id from cloud_bot_computers where user_id = ? and bot_id = ? and unlinked_at is null)
       and deleted_at is null and mac_delete_after_save_at is null and instance_id not like 'pending:%'
     order by created_at desc limit 1
   `).bind(userId, botId).first<ComputerRow>());
@@ -131,6 +132,6 @@ export async function liveBotComputer(env: CloudDb, userId: string, botId: strin
 
 /** Whether a computer's bot link came from a scout launch (`cloud_bot_computers.launched`), for a move to carry. */
 export async function botLinkLaunched(env: CloudDb, instanceId: string): Promise<boolean> {
-  const row = await env.DB.prepare("select launched from cloud_bot_computers where instance_id = ?").bind(instanceId).first<{ launched: number }>();
+  const row = await env.DB.prepare("select launched from cloud_bot_computers where instance_id = ? and unlinked_at is null").bind(instanceId).first<{ launched: number }>();
   return row?.launched === 1;
 }

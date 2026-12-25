@@ -820,12 +820,13 @@ final class AccountCloudLaunchStore: ObservableObject {
       return .started
     } catch CloudServerClient.Failure.refused(let code, let message, _) {
       switch code {
-      case "free_models_consent": return .needsConsent(message)
+      case "free_models_consent":
+        return .needsConsent(cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now.")
       case "launch_not_waiting":
         // The step is over: the launch as it is now.
         await refresh(launchId, using: sync)
         return .started
-      default: return .failed(message)
+      default: return .failed(cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now.")
       }
     } catch {
       return .failed(cloudServerFailureMessage(error))

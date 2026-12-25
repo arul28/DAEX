@@ -7,6 +7,7 @@ import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
   FREE_INCLUDED_MILLI,
+  FREE_PLAN_DISK_GB,
   PAID_PLAN_RANK,
   computeCostMicrosFor,
   isPaidPlanId,
@@ -953,7 +954,7 @@ export async function withBotLinks<
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
@@ -2157,7 +2158,7 @@ export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | 
 /**
  * Pro and Max are sold only once their Stripe prices are set
  * (`scripts/stripe-setup.mjs`). Extra disk is no longer sold (Pricing v2):
- * each size has its own disk maximum instead of a disk the account shares.
+ * each size has its own disk maximum.
  */
 export function cloudOffers(env: Pick<CloudEnv, "STRIPE_PLAN_PRICE_ID" | "STRIPE_PRO_PRICE_ID" | "STRIPE_MAX_PRICE_ID">): CloudOffers {
   const pro = Boolean(env.STRIPE_PLAN_PRICE_ID?.trim() && env.STRIPE_PRO_PRICE_ID?.trim());
@@ -2181,6 +2182,14 @@ export function computerLimitOf(account: Pick<AccountRow, "plan" | "paid_plan" |
 export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return shownPlanIdOf(account);
 }
+
+/**
+ * The most disk the account's computers may hold together
+ * (`planDiskSql`), or null for no limit: only the Free plan has one. It
+ * follows the plan the computer limit does, so a `past_due` account has none.
+ */
+export const accountDiskLimitOf = (account: Parameters<typeof computerLimitPlanOf>[0]): number | null =>
+  computerLimitPlanOf(account) === "free" ? FREE_PLAN_DISK_GB : null;
 
 /**
  * SQL for how many computers count toward the computer limit, as a scalar
@@ -2271,10 +2280,13 @@ export function freeShareSql(userIdSql: string, costSql: string): string {
  * about to change size). `billable` counts only disk the provider made: a
  * create or copy not yet adopted (`pending:`) counts nothing, and a computer
  * whose grow it hasn't confirmed (`disk_reserved_at`) counts its confirmed size.
- * `largest`: the biggest of those disks, not their sum.
+ * `largest`: the biggest of those disks, not their sum. `eitherEnd`: a running
+ * move counts the larger of its two disks, not its new computer's.
  */
-export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean } = {}): string {
-  const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end" : "dc.disk_gb";
+export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean; eitherEnd?: boolean } = {}): string {
+  const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end"
+    : options.eitherEnd ? "max(dc.disk_gb, coalesce((select ds.disk_gb from cloud_computers ds where ds.instance_id = dc.moving_from and ds.deleted_at is null and ds.type <> 'mac'), 0))"
+    : "dc.disk_gb";
   return `(select coalesce(${options.largest ? "max" : "sum"}(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
     // A Mac's drive comes with the Mac (its minute price); it is no disk of the plan.
     + " and dc.type <> 'mac'"
@@ -2288,10 +2300,17 @@ export function countedDiskGb(computers: Pick<ComputerRow, "instance_id" | "disk
   return computers.reduce((sum, computer) => (moving.has(computer.instance_id) || computer.type === "mac" ? sum : sum + computer.disk_gb), 0);
 }
 
-/** Disk the account's computers hold now, reservations included; `except` leaves one computer out. */
-export async function accountDiskGb(env: CloudDb, userId: string, except = ""): Promise<number> {
-  const row = await env.DB.prepare(`select ${accountDiskSql("?", { except: true })} as gb`)
-    .bind(userId, except).first<{ gb: number }>();
+/**
+ * SQL for the disk that counts toward `accountDiskLimitOf`: reservations
+ * included, and a move onto a smaller disk at its old one's until it ends, as
+ * a cancel gives the old computer back. Takes the account, then a computer to
+ * leave out ("" for none).
+ */
+export const planDiskSql = accountDiskSql("?", { except: true, eitherEnd: true });
+
+/** `planDiskSql`, read now. */
+export async function planDiskGb(env: CloudDb, userId: string, except = ""): Promise<number> {
+  const row = await env.DB.prepare(`select ${planDiskSql} as gb`).bind(userId, except).first<{ gb: number }>();
   return row?.gb ?? 0;
 }
 
@@ -2303,8 +2322,8 @@ export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_statu
  * Run once the provider has made every change that adds disk (a reservation
  * alone counts nothing), after every plan change, and when a move runs past
  * `MOVE_GRACE_MS`; the daily run writes each day's starting row. The rows
- * feed the owner's cost report only: there is no account-wide disk and no
- * extra disk since Pricing v2, so `plan_gb` and `billable` are always 0 (the
+ * feed the owner's cost report only: no plan's disk is billed and no extra
+ * disk is sold since Pricing v2, so `plan_gb` and `billable` are always 0 (the
  * columns stay for the days billed before). A day counts as free use (`free`)
  * only if the account was on free rules at every write, so a paid account
  * that drops to free mid-day doesn't charge its paid peak to free use.

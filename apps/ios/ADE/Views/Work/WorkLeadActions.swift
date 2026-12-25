@@ -473,8 +473,23 @@ struct WorkLeadPromotionOffer: Equatable {
   let threadCount: Int
 }
 
+/// The round fluffy blob on the card, in the color this chat's Lead would get.
+/// Desktop: `promotionPreviewAvatar` in `LeadPromotionCard.tsx`.
+private func workLeadPromotionPreview(seed: String) -> SessionLeadConfig {
+  let color = defaultLeadColorPreset(seed: seed)
+  // Violet, indigo and cocoa sink into the night sky; coral stands out on it.
+  let lostOnSky = ["violet", "indigo", "cocoa"].contains(color.id)
+  return createDefaultLeadConfig(
+    seed: seed,
+    promotedAt: "", // Never saved; a fixed value keeps the avatar equal between renders.
+    color: lostOnSky ? "#ff5470" : nil,
+    material: .fluffy,
+    definition: lookupLeadCatalogItem("pebble")?.spec
+  )
+}
+
 /// Offers a chat that already runs several threads to become a Lead. Mirrors
-/// desktop `LeadPromotionCard`; Dismiss is kept per chat on this phone.
+/// desktop `LeadPromotionCard`; "Not now" is kept per chat on this phone.
 struct WorkLeadPromotionCard: View {
   /// Desktop's `LEAD_PROMOTION_MANAGED_THRESHOLD`.
   static let threadThreshold = 3
@@ -495,56 +510,94 @@ struct WorkLeadPromotionCard: View {
     _dismissed = SavedSetting(wrappedValue: false, "ade.lead.promotionDismissed.v1:\(sessionId)")
   }
 
+  private var threads: String {
+    "\(offer.threadCount) \(offer.threadCount == 1 ? "thread" : "threads")"
+  }
+
   var body: some View {
     if !dismissed {
-      HStack(alignment: .top, spacing: 10) {
-        LeadAvatarView(lead: nil, seed: leadAvatarSeed(title: offer.title, sessionId: sessionId), size: 32, animated: false)
+      HStack(alignment: .top, spacing: 12) {
+        LeadAvatarView(
+          lead: workLeadPromotionPreview(seed: leadAvatarSeed(title: offer.title, sessionId: sessionId)),
+          appearance: promoting ? .working : LeadAvatarAppearance(state: .idle, mood: .happy),
+          size: 48
+        )
         VStack(alignment: .leading, spacing: 8) {
           VStack(alignment: .leading, spacing: 2) {
-            Text("Turn into a Lead?")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            Text("Let this chat run your \(offer.threadCount) threads. They move under it, and you get one answer.")
+            Text("Manage these \(threads) as a Lead")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.white)
+            Text("Built for longer tasks spanning multiple agents and threads.")
               .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
+              .foregroundStyle(.white.opacity(0.84))
           }
-          HStack(spacing: 8) {
-            Button {
-              ADEHaptics.light()
-              promoting = true
-              Task {
-                await onMakeLead()
-                promoting = false
-              }
-            } label: {
-              buttonLabel(promoting ? "Making Lead…" : "Make Lead")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!enabled || promoting)
-            Button {
-              withAnimation(.snappy) { dismissed = true }
-            } label: {
-              buttonLabel("Dismiss")
-            }
-            .buttonStyle(.bordered)
-            .disabled(promoting)
+          .fixedSize(horizontal: false, vertical: true)
+          // Clear of the close button.
+          .padding(.trailing, 24)
+          LaneChipFlowLayout(spacing: 12, lineSpacing: 4) {
+            perk("Groups \(threads)", symbol: "square.stack.3d.up")
+            perk("Tracks progress in one place", symbol: "clock")
+            perk("Pings only when needed", symbol: "checkmark")
           }
+          makeLeadButton
         }
         Spacer(minLength: 0)
       }
-      .padding(10)
+      .padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .workChatGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      // The sky darkens only at its top; the perks sit lower, over bright clouds.
+      .background(
+        LinearGradient(
+          colors: [settingsProviderHexColor(0x130E36).opacity(0.62), settingsProviderHexColor(0x130E36).opacity(0.3)],
+          startPoint: .leading,
+          endPoint: .trailing
+        ),
+        in: RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous)
+      )
+      .workSkyCard(padding: 0, glow: nil)
+      .overlay(alignment: .topTrailing) {
+        TextingCloseButton(label: "Not now") {
+          withAnimation(.snappy) { dismissed = true }
+        }
+        .disabled(promoting)
+      }
       .accessibilityElement(children: .contain)
       .accessibilityIdentifier("Work.Chat.LeadPromotionCard")
     }
   }
 
-  private func buttonLabel(_ text: String) -> some View {
-    Text(text)
-      .font(.caption.weight(.semibold))
-      .padding(.horizontal, 10)
-      .padding(.vertical, 6)
+  private var makeLeadButton: some View {
+    Button {
+      ADEHaptics.light()
+      promoting = true
+      Task {
+        await onMakeLead()
+        promoting = false
+      }
+    } label: {
+      Text(promoting ? "Making Lead…" : "Make Lead")
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(WorkSkyCard.ink)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.white.opacity(enabled && !promoting ? 1 : 0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        // A full-height target around the slimmer button.
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(!enabled || promoting)
+    .padding(.vertical, -5)
+  }
+
+  private func perk(_ text: String, symbol: String) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: symbol)
+        .foregroundStyle(settingsProviderHexColor(0xFFD0A1))
+        .accessibilityHidden(true)
+      Text(text)
+        .foregroundStyle(.white.opacity(0.92))
+    }
+    .font(.caption2.weight(.medium))
   }
 }

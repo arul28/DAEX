@@ -91,7 +91,8 @@ import {
   MenuSubmenu,
 } from "../ui/MenuSubmenu";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
-import { useTabCopyPin } from "../../state/repositoryScope";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useRemoteTargetState } from "../../state/projectMachines";
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
 import { LaneActionsSubmenu } from "./LaneActionsSubmenu";
 import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
@@ -124,6 +125,7 @@ import { CrossMachineMoveSubmenu } from "./CrossMachineMoveSubmenu";
 import { FallbackChainEditor } from "../chat/fallbackChain/FallbackChainEditor";
 import { fallbackChainUnsupportedReason } from "../../../shared/chatFallbackChain";
 import { isImeComposing } from "../../lib/imeComposition";
+import { usePageKeydown } from "../app/usePageKeydown";
 import {
   setLeadBackgroundActivityShown,
   useEffectiveSessionLead,
@@ -155,7 +157,6 @@ export type SessionContextMenuLaneActions = {
   lane: LaneSummary;
   onToggleWorkPin?: (laneId: string) => void;
   workPinnedLaneIds?: string[];
-  workPinLaneId?: string;
 };
 
 export type SessionContextMenuExtras = {
@@ -438,18 +439,27 @@ function SessionContextMenuPanel({
   } = menu;
   const notificationMute = useSessionNotificationMute(session.id);
   const cloud = useCloudLaneMenu({ laneId: session.laneId, laneName: session.laneName, pin: binding, onClose });
-  // Reconnecting tabs can retain their last rows. The account still handles
-  // resting Cloud lanes, and foreign rows have their own connection status.
-  const tabPin = useTabCopyPin();
+  // Header and grid rows can outlive their union slice. Check the session's
+  // own connection even then. Resting Cloud actions run on the account.
+  const remote = binding?.kind === "remote" && !isAdeCloudBinding(binding) ? binding : null;
+  const targetState = useRemoteTargetState(remote?.targetId ?? null);
   const readOnlyReason = menu.readOnlyReason ?? (
-    !machineId && binding?.kind === "remote" && !tabPin && !cloud?.rest
-      ? `${binding.runtimeName || "The machine"} is unavailable`
+    remote && targetState === "offline" && !cloud?.rest
+      ? `${remote.runtimeName || "The machine"} is unavailable`
       : null
   );
   const { ref: menuRef, position: clampedPosition } = useClampedFixedPosition(
     { x, y },
-    `${renaming}:${notificationMute.available}`,
+    `${renaming}:${notificationMute.available}:${readOnlyReason ?? ""}:${cloud?.rest ?? ""}:${cloud?.wake?.key ?? ""}`,
   );
+
+  // Nested panels consume Escape first. Once back on a session row it
+  // dismisses the outer menu and the surface restores the previous focus.
+  usePageKeydown((event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+    event.preventDefault();
+    onClose();
+  });
 
   // Reset inline edit state when the target menu changes.
   useEffect(() => {
@@ -471,6 +481,8 @@ function SessionContextMenuPanel({
   // portal keeps tall lane submenus above the Work title bar.
   const surfaceProps = {
     menuRef,
+    role: "menu" as const,
+    label: "Session actions",
     left: clampedPosition?.left ?? x,
     top: clampedPosition?.top ?? y,
     positioned: Boolean(clampedPosition),
@@ -632,6 +644,7 @@ function SessionContextMenuPanel({
   /** The presets, or Wake now when the row is snoozed. */
   const snoozeItems = isSnoozed ? (
       <button
+        role="menuitem"
         type="button"
         className={MENU_ITEM_CLASS}
         onClick={() => { void wakeSessionNow(session, binding); onClose(); }}
@@ -646,6 +659,7 @@ function SessionContextMenuPanel({
       <>
         {snoozePresets.map((preset) => (
           <button
+            role="menuitem"
             key={preset.key}
             type="button"
             className={MENU_ITEM_CLASS}
@@ -673,6 +687,7 @@ function SessionContextMenuPanel({
           const enabled = option.enabled && !current;
           return (
             <button
+              role="menuitem"
               key={option.target}
               type="button"
               data-testid={`session-menu-status-${option.target}`}
@@ -703,6 +718,7 @@ function SessionContextMenuPanel({
       {isSettled ? (
         <>
           <button
+            role="menuitem"
             type="button"
             className={MENU_ITEM_CLASS}
             onClick={() => {
@@ -718,6 +734,7 @@ function SessionContextMenuPanel({
           </button>
           {isDeclaredSettled ? (
             <button
+              role="menuitem"
               type="button"
               className={MENU_ITEM_CLASS}
               title="Pin this session active so a clean exit cannot re-settle it"
@@ -759,6 +776,7 @@ function SessionContextMenuPanel({
         {canRename ? renameItem : null}
         {offersTag ? (
           <button
+            role="menuitem"
             type="button"
             className={MENU_ITEM_CLASS}
             onClick={() => {
@@ -780,6 +798,7 @@ function SessionContextMenuPanel({
               const disabled = isRegeneratingMetadata || (action.laneNameOnly === true && isPrimaryLane);
               return (
                 <button
+                  role="menuitem"
                   key={action.label}
                   type="button"
                   className={`${MENU_ITEM_CLASS}${action.laneNameOnly ? " disabled:cursor-not-allowed disabled:text-muted-fg/45" : ""}${action.emphasis ? " font-medium" : ""}`}
@@ -800,6 +819,7 @@ function SessionContextMenuPanel({
 
   const renameItem = (
     <button
+      role="menuitem"
       type="button"
       className={MENU_ITEM_CLASS}
       onClick={() => { finalizedRef.current = false; setDraft(session.title); setRenaming(true); }}
@@ -812,6 +832,7 @@ function SessionContextMenuPanel({
     if (showNameStatusSubmenu) {
       return (
         <MenuSubmenu
+          role="menuitem"
           label={canRename ? "Name & status" : "Status"}
           icon={<MenuRowIcon icon={TextT} />}
           className={MENU_ITEM_CLASS}
@@ -835,6 +856,7 @@ function SessionContextMenuPanel({
     <>
       {onTogglePinned ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           title={pinned ? SESSION_UNPIN_TOOLTIP : SESSION_PIN_TOOLTIP}
@@ -846,6 +868,7 @@ function SessionContextMenuPanel({
       ) : null}
       {onRemoveFromGrid && (gridSessionIds ?? []).includes(session.id) ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           onClick={() => { onRemoveFromGrid(session); onClose(); }}
@@ -871,6 +894,7 @@ function SessionContextMenuPanel({
         <MenuSectionLabel>{launchRow.failed ? "Setup failed" : "Setting up the lane"}</MenuSectionLabel>
         {launchRow.failed ? (
           <button
+            role="menuitem"
             type="button"
             data-testid="session-menu-launch-retry"
             className={MENU_ITEM_CLASS}
@@ -881,6 +905,7 @@ function SessionContextMenuPanel({
           </button>
         ) : null}
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-launch-cancel"
           className={DESTRUCTIVE_ITEM_CLASS}
@@ -893,6 +918,7 @@ function SessionContextMenuPanel({
         <MenuSeparator />
         {pinAndGridItems}
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           onClick={() => { onCopySessionId(session.id); onClose(); }}
@@ -907,6 +933,7 @@ function SessionContextMenuPanel({
   // Rows the live menu and the resting one share.
   const muteItem = notificationMute.available ? (
     <button
+      role="menuitem"
       type="button"
       className={MENU_ITEM_CLASS}
       data-testid="session-menu-mute-notifications"
@@ -919,6 +946,7 @@ function SessionContextMenuPanel({
   ) : null;
   const openParentItem = session.orchestrationParentSessionId && session.parentIdentityKey !== "cto" ? (
     <button
+      role="menuitem"
       type="button"
       className={MENU_ITEM_CLASS}
       data-testid="session-menu-open-parent"
@@ -930,6 +958,7 @@ function SessionContextMenuPanel({
   ) : null;
   const goToLaneItem = (
     <button
+      role="menuitem"
       type="button"
       className={MENU_ITEM_CLASS}
       onClick={() => { onGoToLane(session, binding); onClose(); }}
@@ -952,6 +981,7 @@ function SessionContextMenuPanel({
   ) : null;
   const openInWebItem = onOpenSessionInWeb ? (
     <button
+      role="menuitem"
       type="button"
       className={MENU_ITEM_CLASS}
       onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
@@ -961,8 +991,9 @@ function SessionContextMenuPanel({
     </button>
   ) : null;
   const copyItems = (
-    <MenuSubmenu label="Copy" icon={<MenuRowIcon icon={Copy} />} className={MENU_ITEM_CLASS}>
+    <MenuSubmenu role="menuitem" label="Copy" icon={<MenuRowIcon icon={Copy} />} className={MENU_ITEM_CLASS}>
       <button
+        role="menuitem"
         type="button"
         className={MENU_ITEM_CLASS}
         onClick={() => { onCopySessionId(session.id); onClose(); }}
@@ -972,6 +1003,7 @@ function SessionContextMenuPanel({
       </button>
       {onCopySessionDeepLink ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           onClick={() => { onCopySessionDeepLink(session, binding); onClose(); }}
@@ -984,6 +1016,7 @@ function SessionContextMenuPanel({
   );
   const restartItem = (
     <button
+      role="menuitem"
       type="button"
       data-testid="session-menu-restart-agent"
       className={MENU_ITEM_CLASS}
@@ -996,6 +1029,7 @@ function SessionContextMenuPanel({
   );
   const deleteItem = (
     <button
+      role="menuitem"
       type="button"
       data-testid={isLead ? "session-menu-delete-lead" : undefined}
       className={DESTRUCTIVE_ITEM_CLASS}
@@ -1016,6 +1050,7 @@ function SessionContextMenuPanel({
   const cliHandoffItems = (
     <>
       <button
+        role="menuitem"
         type="button"
         data-testid="session-menu-cli-fork"
         className={MENU_ITEM_CLASS}
@@ -1026,6 +1061,7 @@ function SessionContextMenuPanel({
         Fork into a chat
       </button>
       <button
+        role="menuitem"
         type="button"
         data-testid="session-menu-cli-brief"
         className={MENU_ITEM_CLASS}
@@ -1040,6 +1076,7 @@ function SessionContextMenuPanel({
 
   const workGroupItem = onAssignWorkGroup || onCreateWorkGroupForSession ? (
     <MenuSubmenu
+      role="menuitem"
       label="Workstream group"
       hint={session.workGroup?.name}
       icon={<MenuRowIcon icon={Stack} />}
@@ -1050,6 +1087,7 @@ function SessionContextMenuPanel({
         const inGroup = sameWorkGroup(session.workGroup, group);
         return (
           <button
+            role="menuitem"
             key={group.id}
             type="button"
             className={MENU_ITEM_CLASS}
@@ -1067,6 +1105,7 @@ function SessionContextMenuPanel({
       {workGroups.length > 0 ? <MenuSeparator /> : null}
       {onCreateWorkGroupForSession ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-work-group-new"
@@ -1081,6 +1120,7 @@ function SessionContextMenuPanel({
       ) : null}
       {session.workGroup && onAssignWorkGroup ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-work-group-remove"
@@ -1106,6 +1146,7 @@ function SessionContextMenuPanel({
         <MenuSectionLabel>{readOnlyReason}</MenuSectionLabel>
         {inGrid && onRemoveFromGrid ? (
           <button
+            role="menuitem"
             type="button"
             className={MENU_ITEM_CLASS}
             onClick={() => { onRemoveFromGrid(session); onClose(); }}
@@ -1117,6 +1158,7 @@ function SessionContextMenuPanel({
         {openInWebItem}
         {hasTopItems ? <MenuSeparator /> : null}
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-copy-id"
           className={MENU_ITEM_CLASS}
@@ -1127,6 +1169,7 @@ function SessionContextMenuPanel({
         </button>
         {onCopySessionDeepLink ? (
           <button
+            role="menuitem"
             type="button"
             data-testid="session-menu-copy-deep-link"
             className={MENU_ITEM_CLASS}
@@ -1154,6 +1197,7 @@ function SessionContextMenuPanel({
           { key: "demote", label: "Demote to chat", icon: UserCircleMinus },
         ]).map((item) => (
           <button
+            role="menuitem"
             key={item.key}
             type="button"
             className={statusDisabledItemClass}
@@ -1183,6 +1227,7 @@ function SessionContextMenuPanel({
           </button>
         )}
         <MenuSubmenu
+          role="menuitem"
           label="Snooze"
           icon={<MenuRowIcon icon={ClockCountdown} />}
           className={MENU_ITEM_CLASS}
@@ -1195,10 +1240,11 @@ function SessionContextMenuPanel({
         {pinAndGridItems}
         {muteItem}
         {cloud.rest === "asleep" && (isLiveChat || isAgentCli) ? (
-          <MenuSubmenu label="Hand off" icon={<MenuRowIcon icon={ArrowBendUpRight} />} className={MENU_ITEM_CLASS}>
+          <MenuSubmenu role="menuitem" label="Hand off" icon={<MenuRowIcon icon={ArrowBendUpRight} />} className={MENU_ITEM_CLASS}>
             {isAgentCli ? cliHandoffItems : (
               <>
                 <button
+                  role="menuitem"
                   type="button"
                   className={MENU_ITEM_CLASS}
                   onClick={() => {
@@ -1237,6 +1283,7 @@ function SessionContextMenuPanel({
 
   const notificationsItem = notificationMute.available ? (
     <MenuSubmenu
+      role="menuitem"
       label="Notifications"
       hint={notificationMute.muted ? "Muted" : undefined}
       icon={<MenuRowIcon icon={notificationMute.muted ? BellSlash : Bell} />}
@@ -1245,6 +1292,7 @@ function SessionContextMenuPanel({
     >
       {muteItem}
       <button
+        role="menuitem"
         type="button"
         className={MENU_ITEM_CLASS}
         title="What each event does, per project, computer and phone"
@@ -1260,6 +1308,7 @@ function SessionContextMenuPanel({
   ) : null;
   const changeStatusItem = (
     <MenuSubmenu
+      role="menuitem"
       label="Change status"
       hint={statusModel.currentLabel}
       icon={<MenuRowIcon icon={SquaresFour} />}
@@ -1281,6 +1330,7 @@ function SessionContextMenuPanel({
     : null;
   const laneItem = renderLaneActions(goToLaneItem) ?? (
     <MenuSubmenu
+      role="menuitem"
       label="Lane"
       icon={<MenuRowIcon icon={GitBranch} />}
       className={MENU_ITEM_CLASS}
@@ -1299,6 +1349,7 @@ function SessionContextMenuPanel({
    */
   const sessionItem = (
     <MenuSubmenu
+      role="menuitem"
       label="Session"
       icon={<MenuRowIcon icon={isChat ? ChatCircle : TerminalWindow} />}
       className={MENU_ITEM_CLASS}
@@ -1310,6 +1361,7 @@ function SessionContextMenuPanel({
         <div role="group" aria-label="Hand off" data-testid="session-menu-handoff">
           <MenuSectionLabel>Hand off</MenuSectionLabel>
           <button
+            role="menuitem"
             type="button"
             data-testid="session-menu-handoff-local"
             className={MENU_ITEM_CLASS}
@@ -1329,6 +1381,7 @@ function SessionContextMenuPanel({
             onOpenFullSetup={(machine) => onOpenChatHandoff(session, "remote", binding, { machine })}
           />
           <button
+            role="menuitem"
             type="button"
             data-testid="session-menu-auto-handoff"
             className={MENU_ITEM_CLASS}
@@ -1344,6 +1397,7 @@ function SessionContextMenuPanel({
           </button>
           {scopedHandoffRules?.length ? (
             <button
+              role="menuitem"
               type="button"
               data-testid="session-menu-remove-auto-handoff"
               className={MENU_ITEM_CLASS}
@@ -1382,6 +1436,7 @@ function SessionContextMenuPanel({
           The editor reads and writes on the row's own machine (`binding`). */}
       {isLiveChat && !launchPending && !fallbackChainUnsupportedReason(session) && binding ? (
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-fallback-chain"
           className={MENU_ITEM_CLASS}
@@ -1399,6 +1454,7 @@ function SessionContextMenuPanel({
           The stored kinds stay `subagent` / `peer`; the menu says what they do. */}
       {isChat && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-stop-reports"
@@ -1413,6 +1469,7 @@ function SessionContextMenuPanel({
           report back: the item stays, dimmed, with the reason. */}
       {isChat && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
         <button
+          role="menuitem"
           type="button"
           className={reportBackBlocked ? statusDisabledItemClass : MENU_ITEM_CLASS}
           data-testid="session-menu-report-back"
@@ -1433,6 +1490,7 @@ function SessionContextMenuPanel({
       ) : null}
       {popoutAction ? (
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-pop-out"
           className={MENU_ITEM_CLASS}
@@ -1450,6 +1508,7 @@ function SessionContextMenuPanel({
       {isAgentCli || isLiveChat ? <MenuSeparator /> : null}
       {isAgentCli ? (
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-cli-archive"
           className={MENU_ITEM_CLASS}
@@ -1471,6 +1530,7 @@ function SessionContextMenuPanel({
     <ContextMenuSurface {...surfaceProps}>
       {isLead && onCustomizeLead ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-customize-lead"
@@ -1487,10 +1547,11 @@ function SessionContextMenuPanel({
       {pinAndGridItems}
       {isLiveChat && !isLead && onPromoteToLead ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-promote-lead"
-          title="Let this chat run other threads for you. They move under it, and you get one answer."
+          title="Group spawned threads cleanly under this chat and track multi-agent work from one place."
           onClick={() => {
             onPromoteToLead(session, binding);
             onClose();
@@ -1504,6 +1565,7 @@ function SessionContextMenuPanel({
       {isLead ? (
         <>
           <MenuSubmenu
+            role="menuitem"
             label="Lead"
             icon={<MenuRowIcon icon={Robot} />}
             className={MENU_ITEM_CLASS}
@@ -1526,6 +1588,7 @@ function SessionContextMenuPanel({
             </button>
             {onSaveLeadAsScout ? (
               <button
+                role="menuitem"
                 type="button"
                 className={MENU_ITEM_CLASS}
                 data-testid="session-menu-save-lead-as-scout"
@@ -1540,6 +1603,7 @@ function SessionContextMenuPanel({
             ) : null}
             {onDemoteFromLead ? (
               <button
+                role="menuitem"
                 type="button"
                 className={MENU_ITEM_CLASS}
                 data-testid="session-menu-demote-lead"
@@ -1556,6 +1620,7 @@ function SessionContextMenuPanel({
           </MenuSubmenu>
           {laneItem}
           <MenuSubmenu
+            role="menuitem"
             label="Organize"
             icon={<MenuRowIcon icon={SquaresFour} />}
             className={MENU_ITEM_CLASS}
@@ -1578,6 +1643,7 @@ function SessionContextMenuPanel({
       <MenuSeparator />
       {canStopRuntime ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           onClick={() => {
@@ -1591,6 +1657,7 @@ function SessionContextMenuPanel({
       ) : null}
       {canStopRuntime ? (
         <button
+          role="menuitem"
           type="button"
           className={DESTRUCTIVE_ITEM_CLASS}
           disabled={deletingSessionId === session.id}

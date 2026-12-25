@@ -826,7 +826,12 @@ struct WorkCloudLaunchSetupCard: View {
       if record?.keptComputerId != nil, let kept = record?.error.flatMap({ nonEmptyTrimmed($0) }) { return kept + endNote }
       return (entry.isLane ? "Making this computer was stopped." : "This chat was cancelled. Its messages were not sent.") + endNote
     }
-    if entry.failed { return (entry.startError ?? record?.error ?? "\(Brand.cloudName) didn't say why.") + (entry.startError == nil ? endNote : "") }
+    if entry.failed {
+      let raw = entry.startError ?? record?.error
+      let fallback = raw == nil ? "\(Brand.cloudName) didn't say why." : "\(Brand.cloudName) couldn't start this right now."
+      let reason = cloudPhoneWords(raw) ?? fallback
+      return reason + (entry.startError == nil ? endNote : "")
+    }
     guard entry.isLane else { return nil }
     return running
       ? "Back in your lanes, on the same branch."

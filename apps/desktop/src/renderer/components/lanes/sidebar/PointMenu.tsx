@@ -47,7 +47,7 @@ export function PointMenu({
       portal
       className={[
         minWidth === 200 ? "min-w-[200px]" : "min-w-[180px]",
-        maxHeight ? "max-h-[calc(100vh-20px)] overflow-y-auto" : "",
+        maxHeight ? "max-h-[calc(100vh_/_var(--ade-web-zoom-factor,1)_-_20px)] overflow-y-auto" : "",
       ].join(" ")}
     >
       {children}

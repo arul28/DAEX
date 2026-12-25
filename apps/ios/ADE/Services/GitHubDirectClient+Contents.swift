@@ -67,8 +67,8 @@ extension GitHubDirectClient {
     #if DEBUG
     if let contentsPreview { return contentsPreview.listFolder(path) }
     #endif
-    return await read(repo: repo, background: false) { token, scope in
-      let body = try await self.single(path: Self.contentsPath(repo, path: path), query: ["ref": ref], token: token, scope: scope, repo: repo)
+    return await read(repo: repo, background: false) { token, scope, epoch in
+      let body = try await self.single(path: Self.contentsPath(repo, path: path), query: ["ref": ref], token: token, scope: scope, repo: repo, epoch: epoch)
       guard let items = body as? [Any] else {
         // A path that names a file answers an object, not a list.
         return .failure(GitHubDirectError(kind: .invalidRequest))
@@ -96,8 +96,8 @@ extension GitHubDirectClient {
     #if DEBUG
     if let contentsPreview { return contentsPreview.file(path) }
     #endif
-    return await read(repo: repo, background: false) { token, scope in
-      let body = try await self.single(path: Self.contentsPath(repo, path: path), query: ["ref": ref], token: token, scope: scope, repo: repo)
+    return await read(repo: repo, background: false) { token, scope, epoch in
+      let body = try await self.single(path: Self.contentsPath(repo, path: path), query: ["ref": ref], token: token, scope: scope, repo: repo, epoch: epoch)
       guard let object = body as? [String: Any], (object["type"] as? String) == "file" else {
         return .failure(GitHubDirectError(kind: .invalidRequest))
       }
@@ -118,11 +118,11 @@ extension GitHubDirectClient {
     #if DEBUG
     if let contentsPreview { return contentsPreview.commits() }
     #endif
-    return await read(repo: repo, background: false) { token, scope in
+    return await read(repo: repo, background: false) { token, scope, epoch in
       let body = try await self.single(
         path: "/repos/\(repo.owner)/\(repo.name)/commits",
         query: ["sha": ref, "per_page": String(Self.commitsPageSize)],
-        token: token, scope: scope, repo: repo
+        token: token, scope: scope, repo: repo, epoch: epoch
       )
       let commits = (body as? [Any] ?? []).compactMap { item -> GitHubDirectCommit? in
         guard let object = item as? [String: Any], let sha = object["sha"] as? String else { return nil }

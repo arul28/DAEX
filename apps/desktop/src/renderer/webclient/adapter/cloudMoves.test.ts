@@ -118,6 +118,16 @@ describe("a move that stopped, while the server still undoes it", () => {
   it("ends at once on an older server, which names no step", () => {
     expect(laneJobOfMove(makeMove(stopped)).phase).toBe("failed");
   });
+
+  it.each<[string, Parameters<typeof makeMove>[0], string[]]>([
+    ["cancelled while it waited for the agent", { state: "cancelled", step: "wait_idle" }, ["skipped", "pending", "pending", "pending", "pending", "pending"]],
+    ["cancelled while the new computer was made", { state: "cancelled", step: "end", saveState: "done" }, ["done", "skipped", "pending", "pending", "pending", "pending"]],
+    ["failed before the new computer was there", { state: "failed", step: "end", saveState: "done", copyStarted: false, targetMachineKey: "machine-new" }, ["done", "failed", "pending", "pending", "pending", "pending"]],
+    ["undone after its copy began", { state: "failed", step: "undo", saveState: "done", copyStarted: true }, ["done", "done", "running", "pending", "pending", "pending"]],
+    ["kept its new computer", { ...stopped, step: "end", saveState: "done", sourceDeleted: true }, ["done", "done", "failed", "pending", "pending", "pending"]],
+  ])("shows no step it never reached as done, and never removes the old computer: %s", (_name, record, statuses) => {
+    expect(laneJobOfMove(makeMove(record)).stages.map((stage) => stage.status)).toEqual(statuses);
+  });
 });
 
 // The asking agent waits for this answer; each telling may wake its computer.
@@ -189,6 +199,56 @@ describe("a move that ended while no tab was open", () => {
   });
 });
 
+describe("one change of a computer at a time, from this tab", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const box = { id: "box-old", type: "default", os: "linux", resources: { cpu: 2, memory: 4, disk: 10 } };
+  const teller = { note: () => {} } as unknown as Parameters<typeof createWebCloudMoves>[1]["teller"];
+  function tab(api: Record<string, unknown>) {
+    const startMove = vi.fn(async (_id: string, input: { moveId: string }) => makeMove({ moveId: input.moveId, step: "make", message: "Making the new computer" }));
+    const client = { computer: async () => box, account: async () => null, startMove, ...api };
+    const moves = createWebCloudMoves(() => client as unknown as CloudApiClient, { resizeInPlace: () => { throw new Error("no resize"); }, resizing: () => false, teller });
+    const seen: Array<{ jobId: string; phase: string; dismissedAt?: string | null }> = [];
+    moves.onLaneJob((job) => seen.push(job));
+    return { moves, startMove, seen };
+  }
+  const change = { instanceId: "box-old", sizeId: "large", timing: "now" };
+
+  it("refuses a second confirm while the first is on its way, and takes one again once it failed", async () => {
+    let fail = true;
+    const { moves, startMove } = tab({ account: async () => { if (fail) throw new Error("No connection."); return null; } });
+    const both = await Promise.allSettled([moves.changeTier(change), moves.changeTier(change)]);
+    expect(both.map((entry) => entry.status === "rejected" && String(entry.reason))).toEqual([expect.stringContaining("No connection"), expect.stringContaining("already")]);
+    fail = false;
+    await moves.changeTier(change);
+    await expect(moves.changeTier(change)).rejects.toThrow(/already/);
+    expect(startMove).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts one move for two Retries, and the failed card leaves every view", async () => {
+    const { moves, startMove, seen } = tab({ moves: async () => [makeMove({ state: "failed", step: "end", error: "No room." })] });
+    await moves.listJobs();
+    const again = await Promise.allSettled([moves.retryJob({ jobId: "move-1" }), moves.retryJob({ jobId: "move-1" })]);
+    expect(again.map((entry) => entry.status)).toEqual(["fulfilled", "rejected"]);
+    expect(startMove).toHaveBeenCalledTimes(1);
+    expect(seen.map((job) => [job.jobId === "move-1", job.phase, job.dismissedAt != null])).toEqual([[true, "failed", true], [false, "running", false]]);
+  });
+
+  it("shows a change that came in the same millisecond as the one before", async () => {
+    vi.useFakeTimers();
+    const { moves, seen } = tab({ moves: async () => [makeMove({ step: "make" })], move: async () => makeMove({ state: "failed", step: "end", error: "No room." }) });
+    await moves.listJobs();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(seen.map((job) => job.phase)).toEqual(["failed"]);
+  });
+
+  // A Mac has no Linux size: read as Standard, it would be "moved" to a Linux computer and deleted.
+  it.each([["a Mac", { type: "mac", os: "mac" }], ["a kind this app doesn't know", { type: "gpu" }]])("starts nothing for %s", async (_name, facts) => {
+    const { moves, startMove } = tab({ computer: async () => ({ ...box, ...facts }) });
+    await expect(moves.changeTier(change)).rejects.toThrow(/size/);
+    expect(startMove).not.toHaveBeenCalled();
+  });
+});
+
 describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -196,9 +256,11 @@ describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
     // As another computer's brain answers over the wire.
     let refusal = "Remote DAEX service method bots.call failed (code -32000): computer_moving: This DAEX Cloud computer is moving.";
     const queue = vi.fn(async (sent: { messageId: string }): Promise<BotQueueAnswer> => ({ state: "sent", messageId: sent.messageId, wake: { state: "moving" as never } }));
+    let savedTarget: string | null = "t-1";
+    const onThisComputer = vi.fn(async (_params: Record<string, unknown>) => ({}));
     const router = createBotCallRouter({
-      localMachineKey: () => null, callLocal: null, savedTargetId: () => "t-1", targetName: () => "Ops box", isConnected: () => true, connect: async () => {},
-      callRemote: async () => { throw new Error(refusal); }, machineKeyOf: () => "mk-old", queueCloudSend: () => queue, newMessageId: () => "new-id",
+      localMachineKey: () => null, callLocal: onThisComputer, savedTargetId: () => savedTarget, targetName: () => "Ops box", isConnected: () => true, connect: async () => {},
+      callRemote: async () => { throw new Error(refusal); }, machineKeyOf: () => "mk-old", queueCloudSend: () => queue, newMessageId: () => "new-id", pairMachineKey: () => async () => "t-1",
     });
     const messageId = "5f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
     // As the message box sends it (`AgentChatPane`).
@@ -213,6 +275,11 @@ describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
 
     await expect(send("chat.send")).resolves.toMatchObject({ queued: true, messageId });
     expect(queue.mock.calls).toEqual([[{ machineKey: "mk-old", chatId: "chat-1", messageId, text: "go on" }]]);
+    // The first message this desktop ever sends there, too.
+    savedTarget = null;
+    await expect(send("chat.send")).resolves.toMatchObject({ queued: true, messageId });
+    expect(queue.mock.calls[1]).toEqual(queue.mock.calls[0]);
+    savedTarget = "t-1";
 
     // The chat shows it as waiting in the queue, not as a turn that started: also one meant for a turn the page still thinks runs.
     queue.mockClear();
@@ -222,9 +289,16 @@ describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
     const chat = createBotAgentChatApi(botId, { target, resting: false, machineKey: "mk-old", sessionId: "chat-1" });
     const ownId = "send_1";
     await chat.send({ ...composer, clientSendId: ownId } as never);
-    const steered = await chat.steer({ sessionId: "chat-1", text: "and this" }, undefined as never);
+    // Under the id the page knows it by, so a Cancel there takes it back.
+    const steered = await chat.steer({ sessionId: "chat-1", text: "and this", clientSendId: "send_2" }, undefined as never);
+    expect(steered).toEqual({ steerId: "send_2", queued: true });
     for (const id of [ownId, steered.steerId]) expect([adeCloudQueueHoldsMessage(id), chat.consumeQueuedByAccount?.("chat-1")]).toEqual([true, true]);
     expect(queue.mock.calls.map(([sent]) => sent.messageId)).toEqual([ownId, steered.steerId]);
+
+    // Its old computer is gone by then: this computer keeps the words and starts a new one for them.
+    queue.mockResolvedValueOnce({ state: "refused", code: "bot_computer_gone", message: "This Scout's computer was deleted." });
+    await chat.send({ ...composer, clientSendId: "send_3" } as never);
+    expect(onThisComputer.mock.calls.map(([call]) => call)).toEqual([expect.objectContaining({ method: "chat.startScout", args: expect.objectContaining({ text: "go on", clientSendId: "send_3" }) })]);
     queue.mockClear();
 
     // The queue takes text only: a file stays with the person until the new computer is up.

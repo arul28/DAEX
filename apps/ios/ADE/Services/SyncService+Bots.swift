@@ -1921,6 +1921,12 @@ final class BotsStore: ObservableObject {
     await task.value
   }
 
+  /// Reads the registry after something changed it on the server: a read already out may have started before.
+  func reloadAfterChange() async {
+    await readTask?.value
+    await reload()
+  }
+
   /// Reads the registry when this launch has not yet (events keep it current
   /// after that). Waits a short time: a slow account must not hold up the caller.
   func loadOnce() async {
