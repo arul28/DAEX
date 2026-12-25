@@ -819,7 +819,13 @@ export async function cloneWorktreeTreeCow(
   srcRoot: string,
   dstRoot: string,
   _platform: NodeJS.Platform,
+  stillInPlace?: () => boolean,
 ): Promise<void> {
+  const assertInPlace = (): void => {
+    if (stillInPlace && !stillInPlace()) {
+      throw new Error("The hot spare pool is no longer at its own place.");
+    }
+  };
   // Clone ONLY git-tracked files so `.gitignore`d secrets (`.env`), build
   // outputs, `node_modules`, and `.ade/ade.db`/`.ade/worktrees` are never
   // copied from the source checkout into a hot spare.
@@ -831,11 +837,14 @@ export async function cloneWorktreeTreeCow(
     throw new Error(`git ls-files -z failed: ${(trackedRes.stderr || trackedRes.stdout).trim()}`);
   }
 
+  assertInPlace();
   await nonAsarFs.promises.mkdir(dstRoot, { recursive: true });
+  assertInPlace();
   const createdDirs = new Set<string>([dstRoot]);
   const ensureParentDir = async (dstFile: string): Promise<void> => {
     const parent = path.dirname(dstFile);
     if (createdDirs.has(parent)) return;
+    assertInPlace();
     await nonAsarFs.promises.mkdir(parent, { recursive: true });
     let cur = parent;
     while (!createdDirs.has(cur) && cur.length >= dstRoot.length) {
@@ -854,6 +863,7 @@ export async function cloneWorktreeTreeCow(
     const srcFile = path.join(srcRoot, ...segments);
     const dstFile = path.join(dstRoot, ...segments);
     await ensureParentDir(dstFile);
+    assertInPlace();
     const stat = await nonAsarFs.promises.lstat(srcFile);
     if (stat.isSymbolicLink()) {
       await cloneSymlink(srcFile, dstFile);
@@ -1375,7 +1385,7 @@ export function quarantineAndRemoveDir(
   label: string,
   renameSyncFn: (src: string, dst: string) => void,
   logger: Logger,
-  guards?: { isSourceInPlace?: () => boolean; isQuarantineInPlace?: () => boolean },
+  guards?: { isSourceInPlace?: () => boolean; isQuarantineInPlace?: () => boolean; noInPlaceFallback?: boolean },
 ): boolean {
   let sourceRealPath: string;
   try {
@@ -1412,6 +1422,7 @@ export function quarantineAndRemoveDir(
     removeLaneTrashInBackground(target, logger, { expectedRealPath: expectedTargetRealPath });
     return true;
   } catch {
+    if (guards?.noInPlaceFallback) return false;
     if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return false;
     try {
       const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });

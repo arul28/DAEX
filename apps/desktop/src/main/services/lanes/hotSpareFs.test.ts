@@ -657,8 +657,8 @@ describe("a lock that another worker takes over", () => {
     await expect(removeTreeOffProcess(entry, { expectedRealPath })).rejects.toMatchObject({ code: "ECHANGED" });
     expect(fs.readFileSync(path.join(outsideEntry, "keep.txt"), "utf8")).toBe("keep");
 
-    // 4. makeTreeWritableForRemoval aborts with ECHANGED (without calling chmod on outsideEntry)
-    //    if quarantine is swapped to a link during its async lstat/chmod walk.
+    // 4. makeTreeWritableForRemoval aborts with ECHANGED (without calling chmod on outsideEntry or
+    //    sync realpathSync on the event loop) if quarantine is swapped to a link during lstat.
     const root4 = tempDir();
     const elsewhere4 = tempDir();
     const q4 = path.join(root4, "quarantine");
@@ -684,10 +684,69 @@ describe("a lock that another worker takes over", () => {
       return res;
     });
     const chmodSpy = vi.spyOn(nonAsarFs.promises, "chmod");
+    const realpathSyncSpy = vi.spyOn(nonAsarFs.realpathSync, "native");
     await expect(removeWorktreeDirectoryWithRecovery(entry4, { expectedRealPath: expected4 })).rejects.toMatchObject({ code: "ECHANGED" });
     expect(swapped).toBe(true);
     expect(chmodSpy).not.toHaveBeenCalled();
+    expect(realpathSyncSpy).not.toHaveBeenCalled();
     expect(fs.readFileSync(path.join(outside4, "nested", "keep.txt"), "utf8")).toBe("keep");
+    vi.restoreAllMocks();
+
+    // 5. Nested subfolder swap during lstat also aborts with ECHANGED before chmod touches outside target.
+    const root5 = tempDir();
+    const elsewhere5 = tempDir();
+    const entry5 = path.join(root5, "trash-nested");
+    const nested5 = path.join(entry5, "nested");
+    fs.mkdirSync(nested5, { recursive: true });
+    fs.writeFileSync(path.join(nested5, "a.txt"), "pool");
+    const expected5 = fs.realpathSync.native(entry5);
+    const outsideNested5 = path.join(elsewhere5, "outside-nested");
+    fs.mkdirSync(outsideNested5, { recursive: true });
+    fs.writeFileSync(path.join(outsideNested5, "keep.txt"), "keep");
+    vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess").mockRejectedValueOnce(
+      Object.assign(new Error("permission denied"), { code: "EPERM" }),
+    );
+    let swappedNested = false;
+    vi.spyOn(nonAsarFs.promises, "lstat").mockImplementation(async (...args: Parameters<typeof realLstat>) => {
+      const res = await realLstat(...args);
+      if (!swappedNested && String(args[0]) === nested5) {
+        swappedNested = true;
+        fs.renameSync(nested5, path.join(root5, "old-nested"));
+        createTestDirectoryLink(outsideNested5, nested5);
+      }
+      return res;
+    });
+    const chmodSpy5 = vi.spyOn(nonAsarFs.promises, "chmod");
+    await expect(removeWorktreeDirectoryWithRecovery(entry5, { expectedRealPath: expected5 })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(swappedNested).toBe(true);
+    expect(chmodSpy5.mock.calls.some(([p]) => String(p) === nested5 || String(p).startsWith(`${nested5}${path.sep}`))).toBe(false);
+    expect(fs.readFileSync(path.join(outsideNested5, "keep.txt"), "utf8")).toBe("keep");
+    vi.restoreAllMocks();
+
+    // 6. A single transient EPERM on realpath.native does NOT abort removal retries.
+    const root6 = tempDir();
+    const entry6 = path.join(root6, "trash-transient");
+    fs.mkdirSync(entry6, { recursive: true });
+    fs.writeFileSync(path.join(entry6, "a.txt"), "pool");
+    const expected6 = fs.realpathSync.native(entry6);
+    const realRemoveOff = removeTreeOffProcessMod.removeTreeOffProcess;
+    vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess")
+      .mockRejectedValueOnce(Object.assign(new Error("permission denied"), { code: "EPERM" }))
+      .mockImplementationOnce((...args: Parameters<typeof realRemoveOff>) => realRemoveOff(...args));
+    const realRealpathNative = nonAsarFs.realpath.native;
+    let failedRealpathOnce = false;
+    vi.spyOn(nonAsarFs.realpath, "native").mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      const cb = rest[rest.length - 1] as (err: NodeJS.ErrnoException | null, resolved?: string) => void;
+      if (!failedRealpathOnce && String(p) === entry6) {
+        failedRealpathOnce = true;
+        cb(Object.assign(new Error("transient eperm"), { code: "EPERM" }));
+        return;
+      }
+      return (realRealpathNative as (...a: unknown[]) => void)(p, ...rest);
+    }) as never);
+    await expect(removeWorktreeDirectoryWithRecovery(entry6, { expectedRealPath: expected6 })).resolves.toBeUndefined();
+    expect(failedRealpathOnce).toBe(true);
+    expect(fs.existsSync(entry6)).toBe(false);
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {

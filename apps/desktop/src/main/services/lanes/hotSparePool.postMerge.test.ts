@@ -705,7 +705,7 @@ describe("the record of a lane whose setup copies packages itself", () => {
     fs.renameSync(path.join(pool.poolRoot, "old-quarantine"), path.join(pool.poolRoot, "quarantine"));
 
     // 4. recycleOrRemoveTrash aborts cleanly if quarantineDir is redirected during freeDisk,
-    //    passes expectedRealPath on fallbackRemove, and never writes into elsewhere/quarantine.
+    //    passes exact expectedRealPath on fallbackRemove, and never writes into elsewhere/quarantine.
     hooks.freeDisk = async () => {
       redirect(pool.poolRoot, "quarantine", elsewhere);
       return null;
@@ -716,57 +716,220 @@ describe("the record of a lane whose setup copies packages itself", () => {
     });
     expect(recycleRes).toEqual({ recycled: false, reason: "disabled" });
     expect(fallbackCalls).toHaveLength(1);
-    expect(fallbackCalls[0]!.opts?.expectedRealPath).toBeTruthy();
-    expect(fallbackCalls[0]!.p).not.toContain(elsewhere);
+    expect(fallbackCalls[0]!.p.startsWith(path.join(pool.poolRoot, "slots") + path.sep)).toBe(true);
+    expect(fallbackCalls[0]!.opts?.expectedRealPath).toBe(fs.realpathSync.native(fallbackCalls[0]!.p));
     expect(fs.readdirSync(path.join(elsewhere, "quarantine"))).toEqual(["existing"]);
-  });
+    // Restore real quarantineDir and clean moved slot for sub-case 5.
+    fs.unlinkSync(path.join(pool.poolRoot, "quarantine"));
+    fs.renameSync(path.join(pool.poolRoot, "old-quarantine"), path.join(pool.poolRoot, "quarantine"));
+    fs.rmSync(fallbackCalls[0]!.p, { recursive: true, force: true });
 
-  it("keeps surviving spare during an in-flight claimSpare and protects active cross-process claim in Step 2b", async () => {
-    // 1. In-flight claimSpare on 1 of 2 spares (targetCount=1) holds .claim.lock while meta.json is still "ready":
-    //    maintenance must NOT evict the surviving second spare as excess.
-    const { root, pool, poolFor } = await claimedLane();
-    const worktreesDir = path.join(root, ".ade", "worktrees");
-    const twoSparePool = createLaneHotSparePool({
-      projectRoot: root,
-      worktreesDir,
-      defaultBaseRef: "main",
-      getConfig: () => ({ targetCount: 2 }),
-      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
-      getFreeDiskBytesFn: async () => null,
-      defaultRacyWaitMs: 0,
+    // 5. recycleOrRemoveTrash rejects a linked trash folder by unlinking only the link (no leak into slots/).
+    hooks.freeDisk = async () => null;
+    const victimTrashTarget = path.join(elsewhere, "linked-trash-victim");
+    write(victimTrashTarget, "keep.txt", "keep");
+    const linkedTrashPath = path.join(root, ".ade", "worktrees", ".ade-deleting-linked-trash");
+    createTestDirectoryLink(victimTrashTarget, linkedTrashPath);
+    const slotsBefore = fs.readdirSync(path.join(pool.poolRoot, "slots"));
+    const linkedFallbackCalls: string[] = [];
+    const linkedRecycleRes = await pool.recycleOrRemoveTrash({
+      laneId: "00000009-1111-4111-8111-111111111111",
+      trashPath: linkedTrashPath,
+      fallbackRemove: (p) => { linkedFallbackCalls.push(p); },
     });
-    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
-    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
-    let releaseClaim!: () => void;
-    const claimPaused = new Promise<void>((resolve) => { releaseClaim = resolve; });
-    let hitPause!: () => void;
-    const reachedPause = new Promise<void>((resolve) => { hitPause = resolve; });
-    const inFlightClaim = pool.claimSpare({
-      laneId: "00000005-1111-4111-8111-111111111111",
-      branchRef: "daex/lane-5",
+    expect(linkedRecycleRes).toEqual({ recycled: false, reason: "linked-trash" });
+    expect(fs.lstatSync(linkedTrashPath, { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.readFileSync(path.join(victimTrashTarget, "keep.txt"), "utf8")).toBe("keep");
+    expect(fs.readdirSync(path.join(pool.poolRoot, "slots"))).toEqual(slotsBefore);
+    expect(linkedFallbackCalls).toHaveLength(0);
+
+    // 6. warmSpare refuses to clone deps outside the pool if the slot folder is redirected during scanDepTreeSafety.
+    const outsideSlotWarm = path.join(elsewhere, "warm-slot-victim");
+    write(outsideSlotWarm, "apps/web/keep.txt", "keep");
+    const realReaddirPromises = fs.promises.readdir;
+    let swappedDuringDepScan = false;
+    let swappedSlotDir = "";
+    vi.spyOn(fs.promises, "readdir").mockImplementation((async (...args: Parameters<typeof realReaddirPromises>) => {
+      const res = await realReaddirPromises(...args);
+      if (!swappedDuringDepScan && String(args[0]).endsWith(path.join("apps", "web", "node_modules"))) {
+        const slotsRoot = path.join(pool.poolRoot, "slots");
+        const activeSlot = fs.readdirSync(slotsRoot).find((n) => n.startsWith("spare-") && !n.includes("."));
+        if (activeSlot) {
+          swappedDuringDepScan = true;
+          swappedSlotDir = path.join(slotsRoot, activeSlot);
+          fs.renameSync(swappedSlotDir, path.join(pool.poolRoot, "old-slot-warm"));
+          createTestDirectoryLink(outsideSlotWarm, swappedSlotDir);
+        }
+      }
+      return res;
+    }) as never);
+    const warmSwapRes = await pool.warmSpare({ depRootsToClone: [WEB], racyWaitMs: 0 });
+    expect(swappedDuringDepScan).toBe(true);
+    expect(warmSwapRes.warmed).toBe(false);
+    expect(fs.existsSync(path.join(outsideSlotWarm, "apps", "web", "node_modules"))).toBe(false);
+    expect(fs.readFileSync(path.join(outsideSlotWarm, "apps", "web", "keep.txt"), "utf8")).toBe("keep");
+    vi.restoreAllMocks();
+    if (swappedSlotDir && fs.lstatSync(swappedSlotDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      fs.unlinkSync(swappedSlotDir);
+    }
+    fs.rmSync(path.join(pool.poolRoot, "old-slot-warm"), { recursive: true, force: true });
+
+    // 7. claimSpare with a dep-carrying spare fails & rolls back (and vacates targetWorktreePath synchronously)
+    //    if lane-manifests AND quarantine are redirected before provenance is persisted.
+    expect(await pool.warmSpare({ depRootsToClone: [WEB], racyWaitMs: 0 })).toMatchObject({ warmed: true });
+    fs.mkdirSync(path.join(elsewhere, "lane-manifests"), { recursive: true });
+    const target7 = path.join(root, ".ade", "worktrees", "lane-7-rollback");
+    const rollbackClaimRes = await pool.claimSpare({
+      laneId: "00000007-1111-4111-8111-111111111111",
+      branchRef: "daex/lane-7-rollback",
       startPoint: "main",
-      targetWorktreePath: path.join(worktreesDir, "lane-5"),
+      targetWorktreePath: target7,
       branchPreexisted: false,
       onClaimStep: async (step) => {
         if (step === "advance_branch") {
-          hitPause();
-          await claimPaused;
+          redirect(pool.poolRoot, "lane-manifests", elsewhere);
+          redirect(pool.poolRoot, "quarantine", elsewhere);
         }
       },
     });
-    await reachedPause;
-    // While claimSpare is mid-flight (slot dir moved, .claim.lock held, meta.json still ready), run targetCount=1 maintenance.
-    const maintRes = await poolFor([LANE_ID, "00000005-1111-4111-8111-111111111111"]).recoverAndMaintain();
+    expect(rollbackClaimRes.hit).toBe(false);
+    // Target path must already be vacated synchronously so fallback `git worktree add` succeeds!
+    expect(fs.existsSync(target7)).toBe(false);
+    expect(fs.readdirSync(path.join(elsewhere, "lane-manifests"))).toEqual([]);
+    expect(fs.readdirSync(path.join(elsewhere, "quarantine"))).toEqual(["existing"]);
+    const addFallback = await gitModule.runGit(["worktree", "add", "-b", "daex/lane-7-rollback", target7, "main"], { cwd: root });
+    expect(addFallback.exitCode).toBe(0);
+    // Restore real folders so teardown runs cleanly.
+    fs.unlinkSync(path.join(pool.poolRoot, "lane-manifests"));
+    fs.renameSync(path.join(pool.poolRoot, "old-lane-manifests"), path.join(pool.poolRoot, "lane-manifests"));
+    fs.unlinkSync(path.join(pool.poolRoot, "quarantine"));
+    fs.renameSync(path.join(pool.poolRoot, "old-quarantine"), path.join(pool.poolRoot, "quarantine"));
+
+    // 8. recordLaneDepManifest does NOT retire the previous manifest if saveLaneProvenance returns false.
+    const sub8 = await claimedLane();
+    const elsewhere8 = tempDir();
+    fs.mkdirSync(path.join(elsewhere8, "lane-manifests"), { recursive: true });
+    const prevMetaPath = path.join(sub8.pool.poolRoot, "lane-manifests", `${LANE_ID}.meta.json`);
+    const prevManifestFile = (JSON.parse(fs.readFileSync(prevMetaPath, "utf8")) as { depManifestFile: string }).depManifestFile;
+    const prevManifestPath = path.join(sub8.pool.poolRoot, "lane-manifests", prevManifestFile);
+    expect(fs.existsSync(prevManifestPath)).toBe(true);
+    const realRenameSync = fs.renameSync;
+    let swappedBeforeProvenance = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((src, dst) => {
+      realRenameSync(src, dst);
+      if (!swappedBeforeProvenance && String(dst).endsWith(".dep-manifest.json")) {
+        swappedBeforeProvenance = true;
+        // Redirect lane-manifests right after the new manifest is written, before saveLaneProvenance runs.
+        realRenameSync(path.join(sub8.pool.poolRoot, "lane-manifests"), path.join(sub8.pool.poolRoot, "old-lane-manifests-8"));
+        createTestDirectoryLink(path.join(elsewhere8, "lane-manifests"), path.join(sub8.pool.poolRoot, "lane-manifests"));
+      }
+    });
+    fs.cpSync(path.join(sub8.root, "docs", "node_modules"), path.join(sub8.lane, "docs", "node_modules"), { recursive: true });
+    await sub8.pool.recordLaneDepManifest(LANE_ID, sub8.lane, [DOCS]);
+    vi.restoreAllMocks();
+    expect(swappedBeforeProvenance).toBe(true);
+    expect(fs.readdirSync(path.join(elsewhere8, "lane-manifests"))).toEqual([]);
+    // Restore real lane-manifests and confirm previous manifest & record stayed intact!
+    fs.unlinkSync(path.join(sub8.pool.poolRoot, "lane-manifests"));
+    fs.renameSync(path.join(sub8.pool.poolRoot, "old-lane-manifests-8"), path.join(sub8.pool.poolRoot, "lane-manifests"));
+    expect((JSON.parse(fs.readFileSync(prevMetaPath, "utf8")) as { depManifestFile: string }).depManifestFile).toBe(prevManifestFile);
+    expect(fs.existsSync(prevManifestPath)).toBe(true);
+  });
+
+  it("keeps surviving spare during an in-flight claimSpare and protects active cross-process claim in Step 2b", async () => {
+    // 1a. In-flight claimSpare starts DURING `getFreeDiskBytesFn` on 1 of 2 spares (targetCount=1):
+    //     Step 2 already collected both unlocked ready spares, so Step 4's refresh must prevent over-eviction.
+    const { root, pool, poolFor } = await claimedLane();
+    const worktreesDir = path.join(root, ".ade", "worktrees");
+    const makeTwoSparePool = () =>
+      createLaneHotSparePool({
+        projectRoot: root,
+        worktreesDir,
+        defaultBaseRef: "main",
+        getConfig: () => ({ targetCount: 2 }),
+        logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+        getFreeDiskBytesFn: async () => null,
+        defaultRacyWaitMs: 0,
+      });
+    const twoSparePool = makeTwoSparePool();
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+
+    let releaseClaim = (): void => {};
+    let inFlightClaim: ReturnType<typeof pool.claimSpare> | null = null;
+    const maintPool1a = createLaneHotSparePool({
+      projectRoot: root,
+      worktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 1 }),
+      listActiveLaneIds: () => new Set([LANE_ID, "00000005-1111-4111-8111-111111111111"]),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      getFreeDiskBytesFn: async () => {
+        const claimPaused = new Promise<void>((resolve) => { releaseClaim = resolve; });
+        let hitPause!: () => void;
+        const reachedPause = new Promise<void>((resolve) => { hitPause = resolve; });
+        inFlightClaim = pool.claimSpare({
+          laneId: "00000005-1111-4111-8111-111111111111",
+          branchRef: "daex/lane-5",
+          startPoint: "main",
+          targetWorktreePath: path.join(worktreesDir, "lane-5"),
+          branchPreexisted: false,
+          onClaimStep: async (step) => {
+            if (step === "advance_branch") {
+              hitPause();
+              await claimPaused;
+            }
+          },
+        });
+        await reachedPause;
+        return null;
+      },
+      defaultRacyWaitMs: 0,
+    });
+    let maintRes: Awaited<ReturnType<typeof maintPool1a.recoverAndMaintain>>;
+    try {
+      maintRes = await maintPool1a.recoverAndMaintain();
+    } finally {
+      releaseClaim();
+    }
     expect(maintRes.evictedSpares).toBe(0);
-    releaseClaim();
-    expect(await inFlightClaim).toMatchObject({ hit: true });
-    const survivingMetas = fs.readdirSync(path.join(pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"));
-    expect(survivingMetas).toHaveLength(1);
-    const survivorId = survivingMetas[0]!.slice(0, -".meta.json".length);
-    expect(fs.existsSync(path.join(pool.poolRoot, "slots", survivorId))).toBe(true);
+    expect(await inFlightClaim!).toMatchObject({ hit: true });
+    const survivingMetas1a = fs.readdirSync(path.join(pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"));
+    expect(survivingMetas1a).toHaveLength(1);
+
+    // 1b. Oldest-first eviction vs newest-first claim AFTER Step 4's `liveReadySlots` refresh:
+    //     warm a second spare so we have [older, newer]; when maintenance acquires older's eviction lock,
+    //     simulate another process locking `newer` — under-lock recount must abort excess eviction.
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    const slotsPath = path.join(pool.poolRoot, "slots");
+    const metas1b = fs.readdirSync(slotsPath)
+      .filter((n) => n.endsWith(".meta.json"))
+      .map((n) => JSON.parse(fs.readFileSync(path.join(slotsPath, n), "utf8")) as { slotId: string; lastUsedAt: string })
+      .sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
+    expect(metas1b).toHaveLength(2);
+    const olderSlot = metas1b[0]!;
+    const newerSlot = metas1b[1]!;
+    const realOpenSync = fs.openSync;
+    let lockedNewerDuringEvict = false;
+    vi.spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof realOpenSync>) => {
+      const fd = realOpenSync(...args);
+      if (!lockedNewerDuringEvict && String(args[0]) === path.join(slotsPath, `${olderSlot.slotId}.claim.lock`)) {
+        lockedNewerDuringEvict = true;
+        write(pool.poolRoot, `slots/${newerSlot.slotId}.claim.lock`, { pid: process.pid, laneId: "concurrent-claim" });
+      }
+      return fd;
+    }) as never);
+    const maintRes1b = await poolFor([LANE_ID, "00000005-1111-4111-8111-111111111111"]).recoverAndMaintain();
+    vi.restoreAllMocks();
+    fs.rmSync(path.join(slotsPath, `${newerSlot.slotId}.claim.lock`), { force: true });
+    expect(lockedNewerDuringEvict).toBe(true);
+    expect(maintRes1b.evictedSpares).toBe(0);
+    expect(fs.existsSync(path.join(slotsPath, olderSlot.slotId))).toBe(true);
+    expect(fs.existsSync(path.join(slotsPath, `${olderSlot.slotId}.meta.json`))).toBe(true);
 
     // 2. Step 2b live .claim.lock recheck: if another process acquires .claim.lock and moves slots/<slotId>
     //    right after Step 2a's readdirSync, maintenance must NOT delete its git admin dir, meta.json, or manifest.
+    const survivorId = olderSlot.slotId;
     const survivorMeta = JSON.parse(fs.readFileSync(path.join(pool.poolRoot, "slots", `${survivorId}.meta.json`), "utf8")) as { gitWorktreeId: string };
     write(pool.poolRoot, `manifests/${survivorId}.dep-manifest.json`, "{}");
     const realReaddirSync = fs.readdirSync;
