@@ -1594,16 +1594,15 @@ struct WorkRootListScreen: View, Equatable {
     workStreamGroups.filter { $0.shelf == .active }
   }
 
-  var workingWorkStreamGroups: [WorkStreamGroupBucket] {
-    workStreamGroups.filter { $0.shelf == .working }
-  }
-
-  var snoozedWorkStreamGroups: [WorkStreamGroupBucket] {
-    workStreamGroups.filter { $0.shelf == .snoozed }
-  }
-
-  var settledWorkStreamGroups: [WorkStreamGroupBucket] {
-    workStreamGroups.filter { $0.shelf == .settled }
+  private func workStreamGroups(inShelfSection sectionId: String) -> [WorkStreamGroupBucket] {
+    let shelf: WorkStreamGroupShelf
+    switch sectionId {
+    case workWorkingSectionId: shelf = .working
+    case workSnoozedSectionId: shelf = .snoozed
+    case workSettledSectionId: shelf = .settled
+    default: return []
+    }
+    return workStreamGroups.filter { $0.shelf == shelf }
   }
 
   /// The row menu's group callbacks, typed once here so the row initializer
@@ -3320,7 +3319,7 @@ struct WorkRootListScreen: View, Equatable {
               workStreamGroupSection(bucket, notePlaces: notePlaces)
             }
             ForEach(visibleSessionGroups, id: \.listId) { group in
-              workSessionGroupWithWorkStreamGroups(group, notePlaces: notePlaces)
+              workSessionGroupSection(group, notePlaces: notePlaces)
             }
           }
           if selectedStatus != .archived,
@@ -3990,15 +3989,11 @@ struct WorkRootListScreen: View, Equatable {
     }
     visitBuckets(activeWorkStreamGroups)
     for group in visibleSessionGroups where !unnamed.isEmpty {
-      if group.id == workWorkingSectionId {
-        if !workGroupIsCollapsed(group) { visitBuckets(workingWorkStreamGroups) }
-        continue
+      let shelfBuckets = workStreamGroups(inShelfSection: group.id)
+      if !shelfBuckets.isEmpty && !workGroupIsCollapsed(group) {
+        visitBuckets(shelfBuckets)
       }
-      if group.id == workSnoozedSectionId, !workGroupIsCollapsed(group) {
-        visitBuckets(snoozedWorkStreamGroups)
-      } else if group.id == workSettledSectionId, !workGroupIsCollapsed(group) {
-        visitBuckets(settledWorkStreamGroups)
-      }
+      if group.id == workWorkingSectionId { continue }
       if let laneId = group.laneId, !group.isHeaderless {
         if isFirst(laneId) { places.headers.insert(group.listId) }
       } else if !workGroupIsCollapsed(group) {
@@ -4052,46 +4047,30 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
+  /// Unified Working / Snoozed / Settled shelf rendering: keeps one stable
+  /// `@ViewBuilder` shape whether or not the shelf currently holds Workstream
+  /// Groups so quiet groups appearing/disappearing never swap branch identity.
+  /// Workstream Groups always render ahead of ungrouped rows, matching desktop.
   @ViewBuilder
-  private func workSessionGroupWithWorkStreamGroups(
+  private func workShelfSection(
     _ group: WorkSessionGroup,
-    notePlaces: WorkComputerNotePlaces
-  ) -> some View {
-    if group.id == workWorkingSectionId {
-      workSessionGroupSection(group, notePlaces: notePlaces)
-      if !workGroupIsCollapsed(group) {
-        ForEach(workingWorkStreamGroups) { bucket in
-          workStreamGroupSection(bucket, notePlaces: notePlaces)
-        }
-      }
-    } else if group.id == workSnoozedSectionId, !snoozedWorkStreamGroups.isEmpty {
-      workShelfWithWorkStreamGroupsSection(
-        group,
-        buckets: snoozedWorkStreamGroups,
-        notePlaces: notePlaces
-      )
-    } else if group.id == workSettledSectionId, !settledWorkStreamGroups.isEmpty {
-      workShelfWithWorkStreamGroupsSection(
-        group,
-        buckets: settledWorkStreamGroups,
-        notePlaces: notePlaces
-      )
-    } else {
-      workSessionGroupSection(group, notePlaces: notePlaces)
-    }
-  }
-
-  /// Snoozed or Settled shelf when it also holds fully quiet Workstream Groups:
-  /// shelf header first, then its Workstream Groups, then ungrouped rows (and
-  /// "Show older settled" at the bottom of Settled), matching desktop order.
-  @ViewBuilder
-  private func workShelfWithWorkStreamGroupsSection(
-    _ group: WorkSessionGroup,
-    buckets: [WorkStreamGroupBucket],
     notePlaces: WorkComputerNotePlaces
   ) -> some View {
     let collapsed = workGroupIsCollapsed(group)
+    let shelfBuckets = workStreamGroups(inShelfSection: group.id)
+    let rows = collapsed ? [] : workTopLevelSessions(in: group)
+    let showsOlderSettled = !collapsed
+      && group.id == workSettledSectionId
+      && hasAnyMoreOlderWorkSessions
+      && !hasMoreBeyondSettledShelf
     Section {
+      if !collapsed && shelfBuckets.isEmpty {
+        workShelfUngroupedRows(
+          rows,
+          showsOlderSettled: showsOlderSettled,
+          notePlaces: notePlaces
+        )
+      }
     } header: {
       workSidebarSectionHeaderView(
         group,
@@ -4102,33 +4081,42 @@ struct WorkRootListScreen: View, Equatable {
     }
     .id(group.listId)
 
-    if !collapsed {
-      ForEach(buckets) { bucket in
+    if !collapsed && !shelfBuckets.isEmpty {
+      ForEach(shelfBuckets) { bucket in
         workStreamGroupSection(bucket, notePlaces: notePlaces)
       }
-      let rows = workTopLevelSessions(in: group)
-      let showsOlderSettled = group.id == workSettledSectionId
-        && hasAnyMoreOlderWorkSessions
-        && !hasMoreBeyondSettledShelf
       if !rows.isEmpty || showsOlderSettled {
         Section {
-          ForEach(workListCells(rows)) { cell in
-            workListCellView(
-              cell,
-              firstRowId: rows.first?.id,
-              lastRowId: rows.last?.id,
-              compact: false,
-              showsLaneIdentity: true,
-              railColor: nil,
-              notePlaces: notePlaces
-            )
-          }
-          if showsOlderSettled {
-            workLoadMoreSessionsRow(allHistory: false)
-          }
+          workShelfUngroupedRows(
+            rows,
+            showsOlderSettled: showsOlderSettled,
+            notePlaces: notePlaces
+          )
         }
         .id("\(group.listId):ungrouped")
       }
+    }
+  }
+
+  @ViewBuilder
+  private func workShelfUngroupedRows(
+    _ rows: [TerminalSessionSummary],
+    showsOlderSettled: Bool,
+    notePlaces: WorkComputerNotePlaces
+  ) -> some View {
+    ForEach(workListCells(rows)) { cell in
+      workListCellView(
+        cell,
+        firstRowId: rows.first?.id,
+        lastRowId: rows.last?.id,
+        compact: false,
+        showsLaneIdentity: true,
+        railColor: nil,
+        notePlaces: notePlaces
+      )
+    }
+    if showsOlderSettled {
+      workLoadMoreSessionsRow(allHistory: false)
     }
   }
 
@@ -4192,6 +4180,8 @@ struct WorkRootListScreen: View, Equatable {
         }
       }
       .id(group.listId)
+    } else if group.isShelf {
+      workShelfSection(group, notePlaces: notePlaces)
     } else {
       workSessionGroupSectionWithHeader(group, notePlaces: notePlaces)
     }
@@ -4255,11 +4245,6 @@ struct WorkRootListScreen: View, Equatable {
             railColor: railColor,
             notePlaces: notePlaces
           )
-        }
-        if group.id == workSettledSectionId,
-           hasAnyMoreOlderWorkSessions,
-           !hasMoreBeyondSettledShelf {
-          workLoadMoreSessionsRow(allHistory: false)
         }
       }
     } header: {

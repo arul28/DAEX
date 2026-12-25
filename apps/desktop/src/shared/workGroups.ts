@@ -1,4 +1,5 @@
 import { compareTextNatural } from "./formatting";
+import { compareBySortMode, compareDescNullsLast, type WorkLaneSortMode } from "./workSort";
 import type { PrSummary } from "./types/prs";
 import type { LaneSummary } from "./types/lanes";
 import type { TerminalSessionSummary } from "./types/sessions";
@@ -257,24 +258,12 @@ export function createSessionWorkGroupId(name: string, randomSuffix?: string): s
 }
 
 export type WorkGroupMemberFocusInput = {
-  id: string;
   /** Actively running (or active PR watch without an overdue wake). */
   isRunning: boolean;
-  /** Waiting on subagents, a pending scheduled wake, a PR wait, or own launched work. */
+  /** Waiting on subagents, a pending scheduled wake, or own launched work. */
   isWaiting: boolean;
   /** Needs the user right now (needs_you, unacknowledged failure, stale/stalled, overdue wake, or pinned lane). */
   holdsOut: boolean;
-  /** Unwrapped parent/launcher session id (handles `remote:<deviceId>:<chatId>`). */
-  parentSessionId?: string | null;
-};
-
-export type WorkGroupFocusDecision = {
-  /** True when the entire group should fold intact into Working under Focus mode. */
-  folds: boolean;
-  /** Count of members actively running or waiting. */
-  busyCount: number;
-  /** Count of members actively running (used for collapsed-header running counter). */
-  runningCount: number;
 };
 
 /**
@@ -284,41 +273,22 @@ export type WorkGroupFocusDecision = {
  *   stale/stalled, overdue wake, a nested child holding out, or membership in a
  *   pinned lane) keeps the whole group anchored upstairs.
  * - Running and Waiting agent members (including coordinators lifted to Waiting
- *   by busy subagents, `awaitingOwnWorkAt`, or PR-waiting lanes) count as busy.
+ *   by busy subagents, pending scheduled wakes, or `awaitingOwnWorkAt`) count as busy.
  * - Cleanly finished / stopped / ended sibling chats do NOT hold a busy group
  *   out of Working.
  * - A group with zero busy agents (e.g. empty or all Done) stays upstairs in
  *   Active so the user sees finished work.
  */
-export function evaluateWorkGroupFocus(
+export function workGroupFolds(
   members: readonly WorkGroupMemberFocusInput[],
-): WorkGroupFocusDecision {
-  if (members.length === 0) {
-    return { folds: false, busyCount: 0, runningCount: 0 };
-  }
-  let busyCount = 0;
-  let runningCount = 0;
-  let anyHoldsOut = false;
-
+): boolean {
+  let hasBusy = false;
   for (const member of members) {
-    if (member.isRunning) runningCount += 1;
-    if (member.holdsOut) {
-      anyHoldsOut = true;
-      continue;
-    }
-    if (member.isRunning || member.isWaiting) {
-      busyCount += 1;
-    }
+    if (member.holdsOut) return false;
+    if (member.isRunning || member.isWaiting) hasBusy = true;
   }
-
-  return {
-    folds: !anyHoldsOut && busyCount > 0,
-    busyCount,
-    runningCount,
-  };
+  return hasBusy;
 }
-
-export type WorkGroupSortMode = "activity" | "name" | "created" | "manual";
 
 export type WorkGroupOrderInput = {
   canonicalKey: string;
@@ -348,16 +318,6 @@ export type WorkGroupMemberOrderInput = {
   startedAtMs: number | null;
 };
 
-/** Descending numeric compare that always sorts null/non-finite values last. */
-function compareDescNullsLast(a: number | null, b: number | null): number {
-  const aValid = a !== null && Number.isFinite(a);
-  const bValid = b !== null && Number.isFinite(b);
-  if (!aValid && !bValid) return 0;
-  if (!aValid) return 1;
-  if (!bValid) return -1;
-  return b! - a!;
-}
-
 /**
  * Total, deterministic comparator for Workstream Groups within the same shelf:
  * 1. Groups containing a pinned lane sort above unpinned groups.
@@ -371,26 +331,13 @@ function compareDescNullsLast(a: number | null, b: number | null): number {
 export function compareWorkGroupOrder(
   a: WorkGroupOrderInput,
   b: WorkGroupOrderInput,
-  mode: WorkGroupSortMode,
+  mode: WorkLaneSortMode,
 ): number {
   if (a.hasPinnedLane !== b.hasPinnedLane) {
     return a.hasPinnedLane ? -1 : 1;
   }
 
-  let modeDelta = 0;
-  switch (mode) {
-    case "name":
-      modeDelta = compareTextNatural(a.name, b.name);
-      break;
-    case "activity":
-      modeDelta = compareDescNullsLast(a.latestMs, b.latestMs);
-      break;
-    case "created":
-    case "manual":
-    default:
-      modeDelta = compareDescNullsLast(a.createdMs, b.createdMs);
-      break;
-  }
+  const modeDelta = compareBySortMode(a, b, mode);
   if (modeDelta !== 0) return modeDelta;
 
   const createdDelta = compareDescNullsLast(a.createdMs, b.createdMs);
@@ -413,26 +360,17 @@ export function compareWorkGroupOrder(
 export function compareWorkGroupLaneClusterOrder(
   a: WorkGroupLaneClusterOrderInput,
   b: WorkGroupLaneClusterOrderInput,
-  mode: WorkGroupSortMode,
+  mode: WorkLaneSortMode,
 ): number {
   if (a.lanePinned !== b.lanePinned) {
     return a.lanePinned ? -1 : 1;
   }
 
-  let modeDelta = 0;
-  switch (mode) {
-    case "name":
-      modeDelta = compareTextNatural(a.laneName, b.laneName);
-      break;
-    case "activity":
-      modeDelta = compareDescNullsLast(a.latestMs, b.latestMs);
-      break;
-    case "created":
-    case "manual":
-    default:
-      modeDelta = compareDescNullsLast(a.createdMs, b.createdMs);
-      break;
-  }
+  const modeDelta = compareBySortMode(
+    { name: a.laneName, createdMs: a.createdMs, latestMs: a.latestMs },
+    { name: b.laneName, createdMs: b.createdMs, latestMs: b.latestMs },
+    mode,
+  );
   if (modeDelta !== 0) return modeDelta;
 
   const createdDelta = compareDescNullsLast(a.createdMs, b.createdMs);

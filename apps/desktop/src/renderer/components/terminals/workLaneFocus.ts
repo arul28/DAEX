@@ -51,7 +51,7 @@ import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
 /** The board's columns, used as a lane's rolled-up status. */
 export type WorkLaneFocusStatus = WorkBoardColumn;
 
-type WorkRowFocus = {
+export type WorkRowFocus = {
   status: WorkLaneFocusStatus;
   /** The row's last turn failed (it files under Done, but the lane dot turns red). */
   failed?: boolean;
@@ -103,7 +103,7 @@ function finishedAtMs(session: TerminalSessionSummary): number {
  * stamp at all: Done is not a request, so its lane folds whether or not the
  * user ever opened it.
  */
-function isWorkRowSeen(session: TerminalSessionSummary, seenAt: string | null | undefined): boolean {
+export function isWorkRowSeen(session: TerminalSessionSummary, seenAt: string | null | undefined): boolean {
   if (!seenAt) return false;
   const seenMs = parseIsoTimestampCached(seenAt);
   return Number.isFinite(seenMs) && seenMs >= finishedAtMs(session);
@@ -111,14 +111,10 @@ function isWorkRowSeen(session: TerminalSessionSummary, seenAt: string | null | 
 
 /**
  * One row's place in its lane's focus, or null for a snoozed/settled row.
- *
- * `laneWaiting` is the lane's PR wait (CI running or a review requested). A
- * live turn stays Working regardless, exactly as the board files it.
  */
-function workRowFocus(args: {
+export function workRowFocus(args: {
   session: TerminalSessionSummary;
   filingBucket: SessionFilingBucket | null | undefined;
-  laneWaiting: boolean;
   seen: boolean;
   nowMs?: number;
 }): WorkRowFocus | null {
@@ -207,7 +203,6 @@ function laneRowFocus(session: TerminalSessionSummary, seen: boolean, inputs: La
   const row = workRowFocus({
     session,
     filingBucket: inputs.filingBuckets.get(session.id),
-    laneWaiting: inputs.laneWaiting,
     seen,
     nowMs: inputs.nowMs,
   });

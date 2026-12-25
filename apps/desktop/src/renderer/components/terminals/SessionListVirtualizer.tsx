@@ -30,7 +30,7 @@ const OVERSCAN_PX = 420;
 /** Average compact SessionCard height + 4px row gap (used only before first measurement). */
 const DEFAULT_ROW_HEIGHT_PX = 54;
 
-export type MeasuredChunkHeight = {
+type MeasuredChunkHeight = {
   height: number;
   count: number;
 };
@@ -40,7 +40,7 @@ export type MeasuredChunkHeight = {
  * measured per-row average across row-count changes instead of dropping to a
  * stale fixed height or resetting to the unmeasured default.
  */
-export function estimateVirtualizedChunkHeight(
+function estimateVirtualizedChunkHeight(
   sessionCount: number,
   measured: MeasuredChunkHeight | null,
   estimatedRowHeightPx: number = DEFAULT_ROW_HEIGHT_PX,
@@ -50,7 +50,7 @@ export function estimateVirtualizedChunkHeight(
     if (sessionCount === measured.count) return measured.height;
     return Math.max(1, Math.round((measured.height / measured.count) * sessionCount));
   }
-  return Math.max(estimatedRowHeightPx, sessionCount * estimatedRowHeightPx);
+  return sessionCount * estimatedRowHeightPx;
 }
 
 /** Maps each virtualized chunk container element to a synchronous reveal trigger. */

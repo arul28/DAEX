@@ -270,8 +270,10 @@ struct WorkRootSessionPresentation: Equatable {
   private(set) var sessionGroups: [WorkSessionGroup]
   /// Every Workstream Group in the roster, for the row menu's assignment list.
   let workGroupsForAssignment: [SessionWorkGroup]
-  /// Workstream Groups above the lane folders (by-lane only). Their members are
-  /// lifted out of `sessionGroups`, so no chat renders twice.
+  /// Workstream Groups across the four by-lane shelves (`active`, `working`,
+  /// `snoozed`, `settled`). Active groups render above the lane folders and
+  /// shelved groups render inside their shelf; all members are lifted out of
+  /// `sessionGroups`, so no chat renders twice.
   private(set) var workStreamGroups: [WorkStreamGroupBucket]
   let workOrderedLanes: [LaneSummary]
   let laneById: [String: LaneSummary]
@@ -484,10 +486,17 @@ func buildWorkRootSessionPresentation(
     pullRequests: pullRequests
   )
   let mergedSessions = workListSortedSessions(sessions + draftValues, chatSummaries: chatSummaries)
+  let unfilteredNesting = workIndexNestedSubagents(
+    sessions: mergedSessions,
+    chatSummaries: chatSummaries,
+    now: now,
+    visibleParentIds: Set(mergedSessions.map(\.id))
+  )
   let busySubagentParentIds = workBusySubagentParentIds(
     sessions: mergedSessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
+    nesting: unfilteredNesting,
     now: now
   )
 
@@ -554,13 +563,31 @@ func buildWorkRootSessionPresentation(
       pinnedLaneIds: pinnedLaneIds,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
+      nesting: unfilteredNesting,
       now: now
     ),
     sortMode: laneSortMode
   )
 
-  let workStreamGroups = organization == .byLane
-    ? buildWorkStreamGroupBuckets(
+  let hasByLaneWorkGroups = organization == .byLane
+    && mergedSessions.contains(where: { $0.workGroup != nil })
+  let unfilteredShells: WorkAttachedShellFiling? = hasByLaneWorkGroups
+    ? workAttachedShellGroupsByParentId(
+      sessions: mergedSessions,
+      nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
+      chatSummaries: chatSummaries,
+      now: now
+    )
+    : nil
+  let workStreamGroups: [WorkStreamGroupBucket]
+  if hasByLaneWorkGroups, let unfilteredShells {
+    let anyBusySubagentParentIds = workParentsWithAnyBusySubagents(
+      sessions: mergedSessions,
+      chatSummaries: chatSummaries,
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    )
+    workStreamGroups = buildWorkStreamGroupBuckets(
       // Only rows the list draws at the top level: a nested subagent or an
       // attached shell renders under its parent, so a group must not count
       // it. Focus evaluation, shelf assignment, edit and dissolve read the
@@ -569,35 +596,27 @@ func buildWorkRootSessionPresentation(
       allSessions: mergedSessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
+      lanesById: laneById,
+      showingArchived: selectedStatus == .archived,
       foldBusyLanes: foldBusyLanes,
-      laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
-      busySubagentParentIds: busySubagentParentIds,
+      busySubagentParentIds: anyBusySubagentParentIds,
       seenAtBySessionId: seenAtBySessionId,
       pinnedLaneIds: pinnedLaneIds,
-      nestedChildIds: childSessionIds,
+      unfilteredNesting: unfilteredNesting,
+      unfilteredShells: unfilteredShells,
       sortMode: laneSortMode,
       now: now
     )
-    : []
+  } else {
+    workStreamGroups = []
+  }
   let workGroupsForAssignment = collectWorkGroups(mergedSessions)
   let workStreamGroupedIds = Set(workStreamGroups.flatMap { $0.members.map(\.id) })
   let laneDisplaySessions = organization == .byLane && !workStreamGroupedIds.isEmpty
     ? displaySessions.filter { !workStreamGroupedIds.contains($0.id) }
     : displaySessions
   let laneQuietReferenceSessions: [TerminalSessionSummary]
-  if organization == .byLane, mergedSessions.contains(where: { $0.workGroup != nil }) {
-    let unfilteredNesting = workIndexNestedSubagents(
-      sessions: mergedSessions,
-      chatSummaries: chatSummaries,
-      now: now,
-      visibleParentIds: Set(mergedSessions.map(\.id))
-    )
-    let unfilteredShells = workAttachedShellGroupsByParentId(
-      sessions: mergedSessions,
-      nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
-      chatSummaries: chatSummaries,
-      now: now
-    )
+  if hasByLaneWorkGroups, let unfilteredShells {
     let unfilteredChildIds = unfilteredNesting.nestedChildIds.union(unfilteredShells.filedShellIds)
     let topLevelGroupedIds = Set(
       mergedSessions.compactMap { session -> String? in
@@ -788,7 +807,6 @@ private func workRootSessionPresentationRenderSignature(
   for bucket in workStreamGroups {
     hasher.combine(bucket.canonicalKey)
     hasher.combine(bucket.shelf)
-    hasher.combine(bucket.createdAt)
     hasher.combine(bucket.group.name)
     hasher.combine(bucket.group.icon)
     hasher.combine(bucket.group.color)
@@ -909,10 +927,11 @@ func workHeaderlessLaneInputs(
   pinnedLaneIds: Set<String>,
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
+  nesting: WorkSpawnNestingIndex? = nil,
   now: Date
 ) -> [WorkHeaderlessLaneInput] {
   let rosterById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  let nesting = workIndexNestedSubagents(
+  let resolvedNesting = nesting ?? workIndexNestedSubagents(
     sessions: sessions,
     chatSummaries: chatSummaries,
     now: now,
@@ -923,7 +942,7 @@ func workHeaderlessLaneInputs(
     if !workIsTopLevelWorkSession(
       session: session,
       rosterById: rosterById,
-      nesting: nesting,
+      nesting: resolvedNesting,
       chatSummaries: chatSummaries,
       now: now
     ) {

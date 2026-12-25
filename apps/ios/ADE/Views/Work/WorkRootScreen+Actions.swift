@@ -1467,18 +1467,23 @@ extension WorkRootListScreen {
     // then ungrouped quiet shelves, then a quiet Workstream Group.
     let laneSection = sessionPresentation.sessionGroups.first { $0.id == sectionId || $0.listId == sectionId }
     var scrollTarget = laneSection?.listId ?? sectionId
+    func openWorkStreamGroup(_ bucket: WorkStreamGroupBucket) async -> String? {
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
+        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
+      )
+      try? await Task.sleep(for: .milliseconds(100))
+      guard !Task.isCancelled, syncService.requestedWorkLaneNavigation?.id == request.id else {
+        return nil
+      }
+      return "work-group-section:\(bucket.canonicalKey)"
+    }
     if laneSection == nil,
        let bucket = sessionPresentation.workStreamGroups.first(where: { bucket in
          !bucket.isQuiet && bucket.members.contains { $0.laneId == request.laneId }
        })
     {
-      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
-        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
-      )
-      scrollTarget = "work-group-section:\(bucket.canonicalKey)"
-      try? await Task.sleep(for: .milliseconds(100))
-      guard !Task.isCancelled else { return }
-      guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
+      guard let target = await openWorkStreamGroup(bucket) else { return }
+      scrollTarget = target
     } else if laneSection == nil,
               let shelf = workQuietShelfHoldingLane(sessionPresentation.sessionGroups, laneId: request.laneId)
     {
@@ -1497,13 +1502,8 @@ extension WorkRootListScreen {
     {
       // Every row of the lane moved into a quiet Workstream Group: open its
       // parent shelf, the group itself, and its quiet tails, then land on it.
-      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
-        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
-      )
-      scrollTarget = "work-group-section:\(bucket.canonicalKey)"
-      try? await Task.sleep(for: .milliseconds(100))
-      guard !Task.isCancelled else { return }
-      guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
+      guard let target = await openWorkStreamGroup(bucket) else { return }
+      scrollTarget = target
     }
 
     withAnimation(.snappy) {

@@ -24,7 +24,7 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   /// Canonical cross-machine key (`name:<lowercased name>`), which merged
   /// same-named groups on two computers share.
   let canonicalKey: String
-  let group: SessionWorkGroup
+  var group: SessionWorkGroup
   /// Every raw group id merged into this bucket (legacy cross-machine splits),
   /// including ids only chats hidden by a filter carry.
   let groupIds: [String]
@@ -42,13 +42,9 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   /// of sitting between its live chats.
   let snoozedMembers: [TerminalSessionSummary]
   let settledMembers: [TerminalSessionSummary]
-  let needsYouCount: Int
-  let workingCount: Int
-  let failedCount: Int
-  /// Newest creation anchor (`max(startedAt)`) across the group's members,
-  /// immune to live `lastActivityAt` streaming ticks.
-  let createdAt: Date?
-  let latestActivityAt: Date?
+  var needsYouCount: Int
+  var workingCount: Int
+  var failedCount: Int
   let shelf: WorkStreamGroupShelf
 
   /// Every member is snoozed, settled or archived, so the group sits inside the
@@ -92,22 +88,12 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   /// Keep this bucket's shelf and row placement while refreshing header display
   /// metadata from a newer build (used by `keepingPlaces` while scrolling).
   func updatingDisplayMetadata(from fresh: WorkStreamGroupBucket) -> WorkStreamGroupBucket {
-    WorkStreamGroupBucket(
-      canonicalKey: canonicalKey,
-      group: fresh.group,
-      groupIds: groupIds,
-      members: members,
-      allMemberIds: allMemberIds,
-      laneClusters: laneClusters,
-      snoozedMembers: snoozedMembers,
-      settledMembers: settledMembers,
-      needsYouCount: fresh.needsYouCount,
-      workingCount: fresh.workingCount,
-      failedCount: fresh.failedCount,
-      createdAt: createdAt,
-      latestActivityAt: latestActivityAt,
-      shelf: shelf
-    )
+    var copy = self
+    copy.group = fresh.group
+    copy.needsYouCount = fresh.needsYouCount
+    copy.workingCount = fresh.workingCount
+    copy.failedCount = fresh.failedCount
+    return copy
   }
 
   /// The editor and dissolve sheets act on every member and every merged raw
@@ -133,8 +119,6 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
       && lhs.needsYouCount == rhs.needsYouCount
       && lhs.workingCount == rhs.workingCount
       && lhs.failedCount == rhs.failedCount
-      && lhs.createdAt == rhs.createdAt
-      && lhs.latestActivityAt == rhs.latestActivityAt
   }
 }
 
@@ -211,15 +195,6 @@ private func compareWorkStreamClusterSession(_ lhs: TerminalSessionSummary, _ rh
   return lhs.id < rhs.id
 }
 
-private func compareWorkStreamQuietMember(_ lhs: TerminalSessionSummary, _ rhs: TerminalSessionSummary) -> Bool {
-  let started = compareWorkStreamDatesDescNilsLast(
-    workParsedDate(lhs.startedAt),
-    workParsedDate(rhs.startedAt)
-  )
-  if started != .orderedSame { return started == .orderedAscending }
-  return lhs.id < rhs.id
-}
-
 /// Collect Workstream Groups out of the visible Work roster.
 ///
 /// Mirrors desktop's `workGroupBuckets` across all four shelves (`active`,
@@ -233,15 +208,20 @@ func buildWorkStreamGroupBuckets(
   allSessions: [TerminalSessionSummary]? = nil,
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String>,
+  lanesById: [String: LaneSummary] = [:],
+  showingArchived: Bool = false,
   foldBusyLanes: Bool = false,
-  laneWaitingReasonByLaneId: [String: WorkBoardWaitingReason] = [:],
-  busySubagentParentIds: Set<String> = [],
+  busySubagentParentIds: Set<String>? = nil,
   seenAtBySessionId: [String: Date] = [:],
   pinnedLaneIds: Set<String> = [],
-  nestedChildIds: Set<String> = [],
+  unfilteredNesting: WorkSpawnNestingIndex? = nil,
+  unfilteredShells: WorkAttachedShellFiling? = nil,
   sortMode: WorkLaneSortMode = .created,
   now: Date = Date()
 ) -> [WorkStreamGroupBucket] {
+  let unfiltered = allSessions ?? sessions
+  guard unfiltered.contains(where: { $0.workGroup != nil }) else { return [] }
+
   struct SessionFocusEval {
     let rowHoldsOut: Bool
     let isRunning: Bool
@@ -254,6 +234,8 @@ func buildWorkStreamGroupBuckets(
     var hasUnfilteredLive = false
     var busyCount = 0
     var anyHoldsOut = false
+    var unfilteredSnoozedCount = 0
+    var unfilteredSettledCount = 0
   }
 
   struct Builder {
@@ -267,7 +249,13 @@ func buildWorkStreamGroupBuckets(
     var failedCount = 0
     var createdAt: Date?
     var latestActivityAt: Date?
-    var hasPinnedLane = false
+  }
+
+  struct BucketSortEntry {
+    let bucket: WorkStreamGroupBucket
+    let hasPinnedLane: Bool
+    let createdAt: Date?
+    let latestActivityAt: Date?
   }
 
   func isArchived(_ session: TerminalSessionSummary) -> Bool {
@@ -276,71 +264,48 @@ func buildWorkStreamGroupBuckets(
     return !archivedAt.isEmpty
   }
 
-  let unfiltered = allSessions ?? sessions
-  let unfilteredIds = Set(unfiltered.map(\.id))
-  let unfilteredNesting = workIndexNestedSubagents(
+  let resolvedNesting = unfilteredNesting ?? workIndexNestedSubagents(
     sessions: unfiltered,
     chatSummaries: chatSummaries,
     now: now,
-    visibleParentIds: unfilteredIds
+    visibleParentIds: Set(unfiltered.map(\.id))
   )
-  let unfilteredShells = workAttachedShellGroupsByParentId(
+  let resolvedShells = unfilteredShells ?? workAttachedShellGroupsByParentId(
     sessions: unfiltered,
-    nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
+    nestedChildToRootParentId: resolvedNesting.nestedChildToRootParentId,
     chatSummaries: chatSummaries,
     now: now
   )
-  let unfilteredNestedChildIds = nestedChildIds
-    .union(unfilteredNesting.nestedChildIds)
-    .union(unfilteredShells.filedShellIds)
+  let unfilteredNestedChildIds = resolvedNesting.nestedChildIds.union(resolvedShells.filedShellIds)
+  let effectiveBusySubagentParentIds = busySubagentParentIds ?? workParentsWithAnyBusySubagents(
+    sessions: unfiltered,
+    chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
+    now: now
+  )
 
-  // Map every nested child (subagents, attached shells, and any caller-supplied
-  // nested child ids) to its root parent so a nested child holding out keeps
-  // its group upstairs.
-  var nestedChildrenByParentId = unfilteredNesting.childrenByRootParentId
+  // Map every nested child (subagents and attached shells) to its root parent
+  // so a nested child holding out keeps its group upstairs.
+  var nestedChildrenByParentId = resolvedNesting.childrenByRootParentId
   var nestedChildSeenByParentId: [String: Set<String>] = nestedChildrenByParentId.mapValues { Set($0.map(\.id)) }
-  for (parentId, drawer) in unfilteredShells.groupsByParentId {
+  for (parentId, drawer) in resolvedShells.groupsByParentId {
     for child in drawer.children where nestedChildSeenByParentId[parentId, default: []].insert(child.id).inserted {
       nestedChildrenByParentId[parentId, default: []].append(child)
     }
   }
-  if !nestedChildIds.isEmpty {
-    for session in unfiltered where nestedChildIds.contains(session.id) {
-      let rawParent = workLauncherSessionId(session, summary: chatSummaries[session.id]) ?? session.chatSessionId
-      guard let directParent = workParentChatRowId(rawParent), directParent != session.id else { continue }
-      let rootParent = unfilteredNesting.nestedChildToRootParentId[directParent] ?? directParent
-      if nestedChildSeenByParentId[rootParent, default: []].insert(session.id).inserted {
-        nestedChildrenByParentId[rootParent, default: []].append(session)
-      }
-    }
-  }
 
+  // Matches `WorkLaneFocus.swift` / `workLaneFocus.ts`: nested rows can hold a
+  // group out for needs-you, stale/stalled runs, or overdue wakes, while
+  // finished nested rows (including `.failed`) do not pin the group open.
   func nestedChildHoldsOut(_ child: TerminalSessionSummary) -> Bool {
-    if isArchived(child) { return false }
-    let summary = chatSummaries[child.id]
-    if child.isFiledAsSnoozed(summary: summary, now: now) { return false }
-    let state = workCanonicalSessionState(session: child, summary: summary, now: now)
-    switch state.phase {
-    case .needsYou, .stale:
-      return true
-    case .starting, .running:
-      if state.restingOnPrWatch,
-         workParsedDate(summary?.nextWakeAt) != nil,
-         !workScheduledWakeIsPending(summary?.nextWakeAt, now: now) {
-        return true
-      }
-      return workTurnIsStalled(
-        currentTurnStartedAt: summary?.currentTurnStartedAt ?? child.currentTurnStartedAt,
-        lastActivityAt: summary?.lastActivityAt ?? child.lastActivityAt,
-        turnOpenWorkCount: summary?.turnOpenWorkCount,
-        now: now
-      )
-    case .ready, .idle:
-      return workParsedDate(summary?.nextWakeAt) != nil
-        && !workScheduledWakeIsPending(summary?.nextWakeAt, now: now)
-    case .failed, .stopped, .ended, .settled:
-      return false
-    }
+    workRowFocus(
+      session: child,
+      summary: chatSummaries[child.id],
+      archived: isArchived(child),
+      laneWaiting: false,
+      seen: true,
+      now: now
+    )?.holdsOut == true
   }
 
   // Pass 1: evaluate live Focus state for every active session in `unfiltered`
@@ -348,62 +313,67 @@ func buildWorkStreamGroupBuckets(
   // in the workspace.
   var evalBySessionId: [String: SessionFocusEval] = [:]
   evalBySessionId.reserveCapacity(unfiltered.count)
+  var quietShelfBySessionId: [String: WorkQuietShelf] = [:]
   var busySessionIds: Set<String> = []
   for session in unfiltered {
     if isArchived(session) { continue }
     let summary = chatSummaries[session.id]
-    if workQuietShelf(
+    if let quietShelf = workQuietShelf(
       for: session,
       summary: summary,
       archived: false,
-      keepsSettledInLane: false,
+      keepsSettledInLane: session.pinned,
       now: now
-    ) != nil {
+    ) {
+      if session.workGroup != nil {
+        quietShelfBySessionId[session.id] = quietShelf
+      }
       continue
     }
-    let state = workCanonicalSessionState(session: session, summary: summary, now: now)
-    let phase = state.phase
-    let isNeedsYou = phase == .needsYou
-    let unseenFailed = phase == .failed
-      && !workIsRowSeen(session: session, seenAt: seenAtBySessionId[session.id])
-    let isStale = phase == .stale
-    let isStalledRunning = (phase == .starting || phase == .running)
-      && workTurnIsStalled(
-        currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
-        lastActivityAt: summary?.lastActivityAt ?? session.lastActivityAt,
-        turnOpenWorkCount: summary?.turnOpenWorkCount,
-        now: now
-      )
-    let isOverdueWake = workParsedDate(summary?.nextWakeAt) != nil
-      && !workScheduledWakeIsPending(summary?.nextWakeAt, now: now)
-      && (phase == .ready || phase == .idle || state.restingOnPrWatch)
     let anyNestedHoldsOut = (nestedChildrenByParentId[session.id] ?? []).contains(where: nestedChildHoldsOut)
-    let rowHoldsOut = isNeedsYou
-      || unseenFailed
-      || isStale
-      || isStalledRunning
-      || isOverdueWake
-      || anyNestedHoldsOut
     let isAgent = isWorkAgentToolType(session.toolType)
-    let isRunning = !rowHoldsOut
-      && isAgent
-      && (phase == .starting || phase == .running || summary?.activePrWatch != nil)
-    let isResting = phase == .ready || phase == .idle
-    let isWaiting = !rowHoldsOut
-      && !isRunning
-      && isAgent
-      && isResting
-      && (busySubagentParentIds.contains(session.id)
-        || workScheduledWakeIsPending(summary?.nextWakeAt, now: now)
-        || laneWaitingReasonByLaneId[session.laneId] != nil)
-    evalBySessionId[session.id] = SessionFocusEval(
-      rowHoldsOut: rowHoldsOut,
-      isRunning: isRunning,
-      isWaiting: isWaiting,
-      isAgent: isAgent,
-      isResting: isResting
-    )
-    if !rowHoldsOut && (isRunning || isWaiting) {
+    let eval: SessionFocusEval
+    if let focus = workRowFocus(
+      session: session,
+      summary: summary,
+      archived: false,
+      laneWaiting: false,
+      seen: true,
+      now: now
+    ) {
+      // Groups match desktop's "Done is not a request": unseen failures hold out,
+      // while unseen clean finishes/stopped/ended rows do not block folding.
+      let unseenFailed = focus.failed
+        && !workIsRowSeen(session: session, seenAt: seenAtBySessionId[session.id])
+      let rowHoldsOut = focus.holdsOut || unseenFailed || anyNestedHoldsOut
+      let isRunning = !rowHoldsOut
+        && isAgent
+        && focus.status == .working
+      let isWaiting = !rowHoldsOut
+        && !isRunning
+        && isAgent
+        && (focus.status == .waiting
+          || (focus.resting && effectiveBusySubagentParentIds.contains(session.id)))
+      eval = SessionFocusEval(
+        rowHoldsOut: rowHoldsOut,
+        isRunning: isRunning,
+        isWaiting: isWaiting,
+        isAgent: isAgent,
+        isResting: focus.resting
+      )
+    } else {
+      // A pinned `.settled` chat stays live (`keepsSettledInLane: session.pinned`),
+      // keeping its group out of the Settled shelf without counting as busy.
+      eval = SessionFocusEval(
+        rowHoldsOut: anyNestedHoldsOut,
+        isRunning: false,
+        isWaiting: false,
+        isAgent: isAgent,
+        isResting: false
+      )
+    }
+    evalBySessionId[session.id] = eval
+    if !eval.rowHoldsOut && (eval.isRunning || eval.isWaiting) {
       busySessionIds.insert(session.id)
     }
   }
@@ -413,8 +383,7 @@ func buildWorkStreamGroupBuckets(
   // chained coordinators without cycles, matching desktop).
   var busyLauncherIds: Set<String> = []
   for session in unfiltered where busySessionIds.contains(session.id) {
-    if let rawLauncher = workLauncherSessionId(session, summary: chatSummaries[session.id]),
-       let launcher = workParentChatRowId(rawLauncher),
+    if let launcher = workUnwrappedLauncherSessionId(session, summary: chatSummaries[session.id]),
        launcher != session.id {
       busyLauncherIds.insert(launcher)
     }
@@ -433,8 +402,7 @@ func buildWorkStreamGroupBuckets(
         eval.isWaiting = true
         evalBySessionId[session.id] = eval
         busySessionIds.insert(session.id)
-        if let rawLauncher = workLauncherSessionId(session, summary: chatSummaries[session.id]),
-           let launcher = workParentChatRowId(rawLauncher),
+        if let launcher = workUnwrappedLauncherSessionId(session, summary: chatSummaries[session.id]),
            launcher != session.id {
           busyLauncherIds.insert(launcher)
         }
@@ -443,12 +411,14 @@ func buildWorkStreamGroupBuckets(
     }
   }
 
-  // Pass 3: collect unfiltered edit/dissolve reach, Focus roll-ups, creation
-  // anchors, and pinned-lane membership per canonical key.
+  // Pass 3: collect unfiltered edit/dissolve reach, Focus roll-ups, dominant
+  // quiet shelf counts, creation/activity anchors, and live-first pinned-lane membership.
   var allIdsByKey: [String: (sessionIds: Set<String>, groupIds: Set<String>)] = [:]
   var focusByKey: [String: GroupFocusRollup] = [:]
   var unfilteredCreatedAtByKey: [String: Date] = [:]
-  var pinnedGroupKeys: Set<String> = []
+  var unfilteredLatestActivityByKey: [String: Date] = [:]
+  var pinnedLiveGroupKeys: Set<String> = []
+  var pinnedAnyGroupKeys: Set<String> = []
   for session in unfiltered {
     guard let group = session.workGroup else { continue }
     let key = workGroupKey(group)
@@ -456,20 +426,41 @@ func buildWorkStreamGroupBuckets(
     allIdsByKey[key, default: ([], [])].groupIds.insert(group.id)
     if unfilteredNestedChildIds.contains(session.id) { continue }
 
-    if let started = workParsedDate(session.startedAt),
-       unfilteredCreatedAtByKey[key].map({ started > $0 }) ?? true {
-      unfilteredCreatedAtByKey[key] = started
-    }
-    if pinnedLaneIds.contains(session.laneId) {
-      pinnedGroupKeys.insert(key)
+    let archived = isArchived(session)
+    let isPinnedLane = pinnedLaneIds.contains(session.laneId)
+    if showingArchived ? archived : !archived {
+      if let started = workParsedDate(session.startedAt),
+         unfilteredCreatedAtByKey[key].map({ started > $0 }) ?? true {
+        unfilteredCreatedAtByKey[key] = started
+      }
+      if let activity = workParsedDate(
+        workSessionActivityTimestamp(session: session, summary: chatSummaries[session.id])
+      ), unfilteredLatestActivityByKey[key].map({ activity > $0 }) ?? true {
+        unfilteredLatestActivityByKey[key] = activity
+      }
+      if isPinnedLane {
+        pinnedAnyGroupKeys.insert(key)
+      }
     }
     if let eval = evalBySessionId[session.id] {
       var rollup = focusByKey[key] ?? GroupFocusRollup()
       rollup.hasUnfilteredLive = true
-      if eval.rowHoldsOut || pinnedLaneIds.contains(session.laneId) {
+      if isPinnedLane {
+        pinnedLiveGroupKeys.insert(key)
+      }
+      if eval.rowHoldsOut || isPinnedLane {
         rollup.anyHoldsOut = true
       } else if eval.isRunning || eval.isWaiting {
         rollup.busyCount += 1
+      }
+      focusByKey[key] = rollup
+    } else if let quietShelf = quietShelfBySessionId[session.id] {
+      var rollup = focusByKey[key] ?? GroupFocusRollup()
+      switch quietShelf {
+      case .snoozed:
+        rollup.unfilteredSnoozedCount += 1
+      case .settled:
+        rollup.unfilteredSettledCount += 1
       }
       focusByKey[key] = rollup
     }
@@ -479,51 +470,54 @@ func buildWorkStreamGroupBuckets(
   var byKey: [String: Builder] = [:]
   for session in sessions {
     guard let group = session.workGroup else { continue }
-    if nestedChildIds.contains(session.id) { continue }
     let key = workGroupKey(group)
     var builder = byKey[key] ?? Builder(group: group)
     builder.group = mergeWorkGroup(builder.group, group)
     builder.groupIds.insert(group.id)
-    if pinnedLaneIds.contains(session.laneId) {
-      builder.hasPinnedLane = true
-    }
 
-    let canonical = workCanonicalSessionState(
-      session: session,
-      summary: chatSummaries[session.id],
-      now: now
-    )
     let archived = isArchived(session)
-    let quietShelf = workQuietShelf(
-      for: session,
-      summary: chatSummaries[session.id],
-      archived: archived,
-      keepsSettledInLane: false,
-      now: now
-    )
-    switch quietShelf {
-    case .snoozed:
-      builder.snoozed.append(session)
-    case .settled:
-      builder.settled.append(session)
-    case nil where archived:
-      // Archived rows are not awake either; they ride with the settled tail.
-      builder.settled.append(session)
-    case nil:
+    if showingArchived && archived {
+      // Archived filter shows grouped archived chats directly in Active so
+      // they are never trapped inside a collapsed quiet shelf or closed tail.
       builder.live.append(session)
-      switch canonical.phase {
-      case .needsYou:
-        builder.needsYouCount += 1
-      case .failed:
-        builder.failedCount += 1
-      case .running, .starting:
-        builder.workingCount += 1
-      default:
-        break
-      }
-      if chatSummaries[session.id]?.activePrWatch != nil,
-         canonical.phase == .ready || canonical.phase == .idle {
-        builder.workingCount += 1
+    } else {
+      let summary = chatSummaries[session.id]
+      let quietShelf = workQuietShelf(
+        for: session,
+        summary: summary,
+        archived: archived,
+        keepsSettledInLane: session.pinned,
+        now: now
+      )
+      switch quietShelf {
+      case .snoozed:
+        builder.snoozed.append(session)
+      case .settled:
+        builder.settled.append(session)
+      case nil where archived:
+        // Archived rows are not awake either; they ride with the settled tail.
+        builder.settled.append(session)
+      case nil:
+        builder.live.append(session)
+        let canonical = workCanonicalSessionState(
+          session: session,
+          summary: summary,
+          now: now
+        )
+        switch canonical.phase {
+        case .needsYou:
+          builder.needsYouCount += 1
+        case .failed:
+          builder.failedCount += 1
+        case .running, .starting:
+          builder.workingCount += 1
+        default:
+          break
+        }
+        if summary?.activePrWatch != nil,
+           canonical.phase == .ready || canonical.phase == .idle {
+          builder.workingCount += 1
+        }
       }
     }
 
@@ -541,24 +535,32 @@ func buildWorkStreamGroupBuckets(
   }
 
   return byKey.values
-    .map { builder -> (bucket: WorkStreamGroupBucket, hasPinnedLane: Bool) in
+    .map { builder -> BucketSortEntry in
       let key = workGroupKey(builder.group)
       let everyone = allIdsByKey[key]
       let laneClusters = workStreamLaneClusters(
         builder.live,
         chatSummaries: chatSummaries,
+        lanesById: lanesById,
         pinnedLaneIds: pinnedLaneIds,
         sortMode: sortMode
       )
-      let sortedSnoozed = builder.snoozed.sorted(by: compareWorkStreamQuietMember)
-      let sortedSettled = builder.settled.sorted(by: compareWorkStreamQuietMember)
+      let sortedSnoozed = builder.snoozed.sorted(by: compareWorkStreamClusterSession)
+      let sortedSettled = builder.settled.sorted(by: compareWorkStreamClusterSession)
       let orderedMembers = laneClusters.flatMap(\.sessions) + sortedSnoozed + sortedSettled
       let createdAt = maxWorkStreamDate(unfilteredCreatedAtByKey[key], builder.createdAt)
+      let latestActivityAt = maxWorkStreamDate(unfilteredLatestActivityByKey[key], builder.latestActivityAt)
       let focus = focusByKey[key] ?? GroupFocusRollup()
       let hasLive = !builder.live.isEmpty || focus.hasUnfilteredLive
       let shelf: WorkStreamGroupShelf
-      if hasLive {
+      if showingArchived {
+        shelf = .active
+      } else if hasLive {
         shelf = (foldBusyLanes && focus.busyCount > 0 && !focus.anyHoldsOut) ? .working : .active
+      } else if focus.unfilteredSettledCount > focus.unfilteredSnoozedCount {
+        shelf = .settled
+      } else if focus.unfilteredSnoozedCount + focus.unfilteredSettledCount > 0 {
+        shelf = .snoozed
       } else if sortedSettled.count > sortedSnoozed.count {
         shelf = .settled
       } else if sortedSnoozed.count + sortedSettled.count > 0 {
@@ -580,11 +582,17 @@ func buildWorkStreamGroupBuckets(
         needsYouCount: builder.needsYouCount,
         workingCount: builder.workingCount,
         failedCount: builder.failedCount,
-        createdAt: createdAt,
-        latestActivityAt: builder.latestActivityAt,
         shelf: shelf
       )
-      return (bucket, pinnedGroupKeys.contains(key) || builder.hasPinnedLane)
+      let hasPinnedLane = showingArchived
+        ? pinnedAnyGroupKeys.contains(key)
+        : (focus.hasUnfilteredLive ? pinnedLiveGroupKeys.contains(key) : pinnedAnyGroupKeys.contains(key))
+      return BucketSortEntry(
+        bucket: bucket,
+        hasPinnedLane: hasPinnedLane,
+        createdAt: createdAt,
+        latestActivityAt: latestActivityAt
+      )
     }
     .sorted { lhs, rhs in
       if lhs.bucket.shelf != rhs.bucket.shelf {
@@ -596,16 +604,16 @@ func buildWorkStreamGroupBuckets(
       let modeResult: ComparisonResult
       switch sortMode {
       case .created, .manual:
-        modeResult = compareWorkStreamDatesDescNilsLast(lhs.bucket.createdAt, rhs.bucket.createdAt)
+        modeResult = compareWorkStreamDatesDescNilsLast(lhs.createdAt, rhs.createdAt)
       case .name:
         modeResult = compareWorkStreamNaturalName(lhs.bucket.group.name, rhs.bucket.group.name)
       case .activity:
-        modeResult = compareWorkStreamDatesDescNilsLast(lhs.bucket.latestActivityAt, rhs.bucket.latestActivityAt)
+        modeResult = compareWorkStreamDatesDescNilsLast(lhs.latestActivityAt, rhs.latestActivityAt)
       }
       if modeResult != .orderedSame {
         return modeResult == .orderedAscending
       }
-      let createdResult = compareWorkStreamDatesDescNilsLast(lhs.bucket.createdAt, rhs.bucket.createdAt)
+      let createdResult = compareWorkStreamDatesDescNilsLast(lhs.createdAt, rhs.createdAt)
       if createdResult != .orderedSame {
         return createdResult == .orderedAscending
       }
@@ -622,11 +630,12 @@ func buildWorkStreamGroupBuckets(
 /// sessions inside each cluster sort by pinned chat first → `startedAt` desc →
 /// `id` asc; clusters sort by pinned lane first → `sortMode` → newest cluster
 /// `startedAt` desc → `laneId` asc.
-func workStreamLaneClusters(
+private func workStreamLaneClusters(
   _ sessions: [TerminalSessionSummary],
-  chatSummaries: [String: AgentChatSessionSummary] = [:],
-  pinnedLaneIds: Set<String> = [],
-  sortMode: WorkLaneSortMode = .created
+  chatSummaries: [String: AgentChatSessionSummary],
+  lanesById: [String: LaneSummary],
+  pinnedLaneIds: Set<String>,
+  sortMode: WorkLaneSortMode
 ) -> [WorkStreamLaneCluster] {
   var byLane: [String: [TerminalSessionSummary]] = [:]
   for session in sessions {
@@ -657,7 +666,7 @@ func workStreamLaneClusters(
     return ClusterSortEntry(
       cluster: WorkStreamLaneCluster(
         laneId: laneId,
-        laneName: sortedSessions.first?.laneName ?? "",
+        laneName: lanesById[laneId]?.displayName ?? sortedSessions.first?.laneName ?? "",
         sessions: sortedSessions
       ),
       isPinnedLane: pinnedLaneIds.contains(laneId),

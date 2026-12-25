@@ -1,12 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   collectWorkGroups,
-  compareWorkGroupLaneClusterOrder,
-  compareWorkGroupMemberOrder,
-  compareWorkGroupOrder,
   createSessionWorkGroupId,
-  evaluateWorkGroupFocus,
   sameWorkGroup,
+  workGroupFolds,
 } from "./workGroups";
 import {
   indexNestedSubagents,
@@ -91,141 +88,55 @@ describe("workGroups cross-machine identity and Focus folding", () => {
 
   it("matches normal-lane Focus folding: folds when busy with no hold-outs, stays upstairs when idle or held out", () => {
     // Zero members -> stays upstairs
-    expect(evaluateWorkGroupFocus([])).toEqual({ folds: false, busyCount: 0, runningCount: 0 });
+    expect(workGroupFolds([])).toBe(false);
 
     // Busy agent alongside independent cleanly finished / stopped Done sibling -> folds ("Done is not a request")
     expect(
-      evaluateWorkGroupFocus([
-        { id: "peer-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: null },
-        { id: "peer-2", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: null },
+      workGroupFolds([
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
       ]),
-    ).toEqual({ folds: true, busyCount: 1, runningCount: 1 });
+    ).toBe(true);
 
-    // Waiting-only member (e.g. PR-waiting lane or awaitingOwnWorkAt coordinator) + Done sibling -> folds
+    // Waiting-only member (e.g. pending scheduled wake or awaitingOwnWorkAt coordinator) + Done sibling -> folds
     expect(
-      evaluateWorkGroupFocus([
-        { id: "wait-1", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "done-1", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: null },
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
       ]),
-    ).toEqual({ folds: true, busyCount: 1, runningCount: 0 });
+    ).toBe(true);
 
     // Coordinator waiting on running subagents + finished descendants -> folds
     expect(
-      evaluateWorkGroupFocus([
-        { id: "coord", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "sub-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-2", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
       ]),
-    ).toEqual({ folds: true, busyCount: 2, runningCount: 1 });
+    ).toBe(true);
 
     // All Done (zero busy agents) -> stays upstairs so finished work stays visible
     expect(
-      evaluateWorkGroupFocus([
-        { id: "done-1", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: null },
-        { id: "done-2", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: null },
+      workGroupFolds([
+        { isRunning: false, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
       ]),
-    ).toEqual({ folds: false, busyCount: 0, runningCount: 0 });
+    ).toBe(false);
 
-    // Any member holding out (Needs you, unacknowledged failure, stale/stalled, overdue wake, or pinned lane) -> stays upstairs
+    // Any member holding out (Needs you, unacknowledged failure, stale/stalled, overdue wake, nested hold-out, or pinned lane) -> stays upstairs
     expect(
-      evaluateWorkGroupFocus([
-        { id: "coord", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "sub-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-2", isRunning: false, isWaiting: false, holdsOut: true, parentSessionId: "coord" },
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: true },
       ]),
-    ).toEqual({ folds: false, busyCount: 2, runningCount: 1 });
+    ).toBe(false);
 
-    // Pinned live running member marked holdsOut -> stays upstairs while keeping runningCount accurate
+    // Pinned live running member marked holdsOut -> stays upstairs
     expect(
-      evaluateWorkGroupFocus([
-        { id: "pinned-live", isRunning: true, isWaiting: false, holdsOut: true, parentSessionId: null },
+      workGroupFolds([
+        { isRunning: true, isWaiting: false, holdsOut: true },
       ]),
-    ).toEqual({ folds: false, busyCount: 0, runningCount: 1 });
-  });
-
-  it("sorts Workstream Groups, lane clusters, and members deterministically across sort modes without jumping on live activity", () => {
-    const groups = [
-      { canonicalKey: "name:sprint 10", name: "Sprint 10", hasPinnedLane: false, createdMs: 2_000, latestMs: 9_000 },
-      { canonicalKey: "name:sprint 2", name: "Sprint 2", hasPinnedLane: false, createdMs: 4_000, latestMs: 4_000 },
-      { canonicalKey: "name:pinned", name: "Zebra Pinned", hasPinnedLane: true, createdMs: 1_000, latestMs: 1_000 },
-      { canonicalKey: "name:alpha-b", name: "Alpha", hasPinnedLane: false, createdMs: 3_000, latestMs: 5_000 },
-      { canonicalKey: "name:alpha-a", name: "Alpha", hasPinnedLane: false, createdMs: 3_000, latestMs: 5_000 },
-    ];
-
-    // Default ("created") and "manual": pinned first, then createdMs desc (immune to latestMs), then natural name -> canonicalKey
-    expect([...groups].sort((a, b) => compareWorkGroupOrder(a, b, "created")).map((g) => g.canonicalKey)).toEqual([
-      "name:pinned",
-      "name:sprint 2",
-      "name:alpha-a",
-      "name:alpha-b",
-      "name:sprint 10",
-    ]);
-    expect([...groups].sort((a, b) => compareWorkGroupOrder(a, b, "manual")).map((g) => g.canonicalKey)).toEqual([
-      "name:pinned",
-      "name:sprint 2",
-      "name:alpha-a",
-      "name:alpha-b",
-      "name:sprint 10",
-    ]);
-
-    // "name": pinned first, then natural case-insensitive name ("Sprint 2" before "Sprint 10"), then createdMs -> canonicalKey
-    expect([...groups].sort((a, b) => compareWorkGroupOrder(a, b, "name")).map((g) => g.canonicalKey)).toEqual([
-      "name:pinned",
-      "name:alpha-a",
-      "name:alpha-b",
-      "name:sprint 2",
-      "name:sprint 10",
-    ]);
-
-    // "activity": pinned first, then latestMs desc, then deterministic createdMs/name/canonicalKey tie-breakers
-    expect([...groups].sort((a, b) => compareWorkGroupOrder(a, b, "activity")).map((g) => g.canonicalKey)).toEqual([
-      "name:pinned",
-      "name:sprint 10",
-      "name:alpha-a",
-      "name:alpha-b",
-      "name:sprint 2",
-    ]);
-
-    // Lane clusters inside a group: pinned lane first, then mode, then createdMs desc, then laneKey asc
-    const clusters = [
-      { laneKey: "local:lane-b", laneName: "Lane 10", lanePinned: false, createdMs: 500, latestMs: 9_000 },
-      { laneKey: "local:lane-a", laneName: "Lane 2", lanePinned: false, createdMs: 800, latestMs: 1_000 },
-      { laneKey: "local:lane-c", laneName: "Alpha", lanePinned: false, createdMs: 600, latestMs: 2_000 },
-      { laneKey: "remote-1:lane-p", laneName: "Zeta", lanePinned: true, createdMs: 100, latestMs: 100 },
-    ];
-    expect([...clusters].sort((a, b) => compareWorkGroupLaneClusterOrder(a, b, "created")).map((c) => c.laneKey)).toEqual([
-      "remote-1:lane-p",
-      "local:lane-a",
-      "local:lane-c",
-      "local:lane-b",
-    ]);
-    expect([...clusters].sort((a, b) => compareWorkGroupLaneClusterOrder(a, b, "name")).map((c) => c.laneKey)).toEqual([
-      "remote-1:lane-p",
-      "local:lane-c",
-      "local:lane-a",
-      "local:lane-b",
-    ]);
-    expect([...clusters].sort((a, b) => compareWorkGroupLaneClusterOrder(a, b, "activity")).map((c) => c.laneKey)).toEqual([
-      "remote-1:lane-p",
-      "local:lane-b",
-      "local:lane-c",
-      "local:lane-a",
-    ]);
-
-    // Members inside a cluster: pinned chat first -> startedAt desc -> id asc (null timestamps last)
-    const members = [
-      { id: "s-2", pinned: false, startedAtMs: 1_000 },
-      { id: "s-1", pinned: false, startedAtMs: 1_000 },
-      { id: "s-null", pinned: false, startedAtMs: null },
-      { id: "s-new", pinned: false, startedAtMs: 2_000 },
-      { id: "s-pin", pinned: true, startedAtMs: 500 },
-    ];
-    expect([...members].sort(compareWorkGroupMemberOrder).map((m) => m.id)).toEqual([
-      "s-pin",
-      "s-new",
-      "s-1",
-      "s-2",
-      "s-null",
-    ]);
+    ).toBe(false);
   });
 });
