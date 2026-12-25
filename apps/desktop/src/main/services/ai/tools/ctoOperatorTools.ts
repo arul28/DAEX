@@ -5167,8 +5167,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         });
         if (declined) return declined;
       }
+      const { savedBy: _ignoredSavedBy, ...cleanDraft } = draft;
       return attempt(() => automationPlanner.saveDraft({
-        draft,
+        draft: cleanDraft,
+        savedBy: "agent",
         ...(confirmations?.length ? { confirmations } : {}),
       }));
     },

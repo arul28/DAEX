@@ -3,7 +3,7 @@ import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import { createHash, randomUUID } from "node:crypto";
 import { automationCloudHomeProblem, automationCloudProblem, automationCloudTarget, localTimeZone, parseAutomationCloudTarget } from "../../../shared/automationCloud";
 import { AUTOMATION_WEBHOOK_UNTRUSTED_NOTICE, type CloudAutomationSpec, type CloudAutomationTrigger } from "../../../../../account-directory/src/cloud/contract";
-import { isAdeCloudHome } from "../../../shared/automationHome";
+import { ADE_CLOUD_HOME_DEVICE_ID, AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -997,6 +997,20 @@ export function scopeAutomationAdeActionArgs(
     const requestedBy: AutomationRunRequester = { by: "agent", chatSessionId: runChatSessionId?.trim() || null };
     for (const candidate of candidates) {
       if (isRecord(candidate)) candidate.requestedBy = requestedBy;
+    }
+  } else if (
+    (domain === "automations" && (action === "saveRule" || action === "setRunOn" || action === "webhookCreateAutomation"))
+    || (domain === "automation_planner" && action === "saveDraft")
+  ) {
+    // An unattended automation step is never the person: any rule it creates or
+    // re-homes stays agent-authored and cannot claim DAEX Cloud trust.
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      candidate.savedBy = "agent";
+      if (isRecord(candidate.draft)) delete candidate.draft.savedBy;
+      if (domain === "automations" && action === "webhookCreateAutomation") {
+        delete candidate.callerChatSessionId;
+      }
     }
   } else if (domain === "chat") {
     for (const candidate of candidates) {
@@ -6810,7 +6824,7 @@ export function createAutomationService({
      * No device id means this computer. A rule kept on this computer only
      * (no remote, chat-scoped, signed out) has no other computer to go to.
      */
-    setRunOn(args: { id: string; deviceId?: string | null; name?: string | null; cloud?: boolean }): AutomationRuleSummary[] {
+    setRunOn(args: { id: string; deviceId?: string | null; name?: string | null; cloud?: boolean; savedBy?: "person" | "agent" }): AutomationRuleSummary[] {
       const id = args.id?.trim();
       if (!id) throw new AdeExpectedError("Automation id is required", "user");
       const stored = (projectConfigService.get().local.automations ?? []).find((rule) => rule?.id === id);
@@ -6819,11 +6833,16 @@ export function createAutomationService({
       const name = args.name?.trim() || null;
       if (args.cloud && deviceId) throw new AdeExpectedError(`Pick ${BRAND.CLOUD_NAME} or a computer, not both.`, "user");
       if (deviceId && !name) throw new AdeExpectedError("Name the computer too (--name), so other computers can show it.", "user");
+      const toCloud = Boolean(args.cloud) || deviceId === ADE_CLOUD_HOME_DEVICE_ID;
+      if (toCloud && args.savedBy === "agent") {
+        throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+      }
       const current = findRule(id);
+      const ruleToSave = toCloud && args.savedBy === "person" ? { ...stored, savedBy: "person" as const } : stored;
       // ADE Cloud as the home: ADE's server watches the trigger (C9); the brain's
       // registrar sends it the rule after the sync this write starts.
-      projectConfigService.saveAutomationRule(stored, {
-        home: args.cloud ? "ade-cloud" : deviceId ? { deviceId, name: name!, chosenAt: nowIso() } : "this-computer",
+      projectConfigService.saveAutomationRule(ruleToSave, {
+        home: toCloud ? "ade-cloud" : deviceId ? { deviceId, name: name!, chosenAt: nowIso() } : "this-computer",
       });
       const saved = findRule(id);
       if (!saved?.home) {

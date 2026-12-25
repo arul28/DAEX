@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
 import { createProjectConfigService } from "../config/projectConfigService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { automationCloudHomeProblem } from "../../../shared/automationCloud";
 import { createAutomationRuleAccountStore } from "./automationRuleAccountStore";
+import { scopeAutomationAdeActionArgs } from "./automationService";
 
 /**
  * Rules that follow the account, across two computers that share one account.
@@ -479,5 +481,81 @@ describe("automation rules that follow the account", () => {
     expect(account.get(SCOPE, "automations.rule.other")).toBeUndefined();
     // The person's own copy still works.
     expect(readWith({ ownScope: SCOPE, accountUserId: "user-1" })).toEqual(["saved"]);
+  });
+
+  it("refuses agent-saved rules on DAEX Cloud (including staysOnCloud edits) while keeping legacy and person cloud rules", async () => {
+    const relay = createRelay();
+    const a = await createComputer({ name: "mac-a", relay });
+    await settleAll(a);
+
+    const legacyCloudRule = {
+      ...rule("legacy-cloud", "Legacy prompt"),
+      execution: { kind: "agent-session", laneMode: "create", session: {} },
+    };
+    const personCloudRule = {
+      ...rule("person-cloud", "Person prompt"),
+      savedBy: "person" as const,
+      execution: { kind: "agent-session", laneMode: "create", session: {} },
+    };
+    a.config.saveAutomationRule(legacyCloudRule as never, { home: "ade-cloud" });
+    a.config.saveAutomationRule(personCloudRule as never, { home: "ade-cloud" });
+    await settleAll(a);
+
+    // Agent cannot create a cloud-homed rule via string, object, or whitespace-padded deviceId.
+    const agentRule = {
+      ...rule("agent-cloud", "Agent prompt"),
+      savedBy: "agent" as const,
+      execution: { kind: "agent-session", laneMode: "create", session: {} },
+    };
+    for (const home of [
+      "ade-cloud",
+      { deviceId: "ade-cloud", name: "DAEX Cloud", chosenAt: "2026-12-01T00:00:00.000Z" },
+      { deviceId: " ade-cloud ", name: "DAEX Cloud", chosenAt: "2026-12-01T00:00:00.000Z" },
+      { kind: "cloud", deviceId: "other", name: "DAEX Cloud", chosenAt: "2026-12-01T00:00:00.000Z" },
+    ]) {
+      expect(() => a.config.saveAutomationRule(agentRule as never, { home: home as never })).toThrow(/Only you can set an automation to run on/);
+    }
+
+    // Agent cannot edit an existing person-saved cloud rule while omitting home (staysOnCloud); rule remains unmutated.
+    expect(() =>
+      a.config.saveAutomationRule({ ...personCloudRule, prompt: "Hijacked", savedBy: "agent" } as never),
+    ).toThrow(/Only you can set an automation to run on/);
+    expect(a.rules()["person-cloud"]?.prompt).toBe("Person prompt");
+
+    // Legacy (savedBy undefined) and person-saved cloud rules remain in cloudHomes().onCloud,
+    // while any pre-existing rogue savedBy: "agent" row in the account is excluded from onCloud and marked released.
+    const storedPersonRule = a.account.get(SCOPE, "automations.rule.person-cloud") as Record<string, unknown>;
+    a.account.set(SCOPE, "automations.rule.rogue-agent", { ...storedPersonRule, id: "rogue-agent", savedBy: "agent" });
+    a.account.set(SCOPE, "automations.home.rogue-agent", { kind: "cloud", deviceId: "ade-cloud", name: "DAEX Cloud", chosenAt: "2026-12-01T00:00:00.000Z" });
+    await settleAll(a);
+
+    const view = a.config.cloudHomedAutomationRules();
+    expect(view?.onCloud.map((entry) => entry.rule.id).sort()).toEqual(["legacy-cloud", "person-cloud"]);
+    expect(view?.released.has("rogue-agent")).toBe(true);
+
+    // Cloud-home compiler problem check refuses savedBy: "agent", allows legacy (undefined) and person-saved.
+    expect(automationCloudHomeProblem(agentRule as never)).toMatch(/Only you can set an automation to run on/);
+    expect(automationCloudHomeProblem(legacyCloudRule as never)).toBeNull();
+    expect(automationCloudHomeProblem(personCloudRule as never)).toBeNull();
+
+    // Unattended ade-action steps cannot forge savedBy: "person" on any automation-writing action.
+    for (const [domain, action] of [
+      ["automations", "saveRule"],
+      ["automations", "setRunOn"],
+      ["automations", "webhookCreateAutomation"],
+      ["automation_planner", "saveDraft"],
+    ] as const) {
+      const actionArgs: Record<string, unknown> = {
+        savedBy: "person",
+        callerChatSessionId: "chat-other",
+        draft: { name: "x", savedBy: "person" },
+      };
+      scopeAutomationAdeActionArgs(domain, actionArgs, "rule-1", action);
+      expect(actionArgs.savedBy, `${domain}.${action}`).toBe("agent");
+      expect((actionArgs.draft as Record<string, unknown>).savedBy, `${domain}.${action}`).toBeUndefined();
+      if (action === "webhookCreateAutomation") {
+        expect(actionArgs.callerChatSessionId).toBeUndefined();
+      }
+    }
   });
 });

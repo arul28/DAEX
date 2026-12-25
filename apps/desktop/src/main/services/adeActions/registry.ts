@@ -399,6 +399,7 @@ import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
+import { ADE_CLOUD_HOME_DEVICE_ID, AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
 import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
 import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
@@ -564,6 +565,48 @@ async function requireAdeCloudHome(runtime: AdeRuntime): Promise<void> {
   if (!(await cloudAccessEnabled(cloudAccessDeps(runtime)))) throw new AdeExpectedError(ADE_CLOUD_HOME_UNAVAILABLE, "user");
 }
 
+async function saveAutomationDraftGuarded(
+  runtime: AdeRuntime,
+  plannerService: NonNullable<AdeRuntime["automationPlannerService"]>,
+  args: AutomationSaveDraftRequest,
+): Promise<AutomationSaveDraftResult> {
+  const draftHome = args?.draft?.home;
+  const toCloud = isAdeCloudHome(draftHome);
+  const existingId = typeof args?.draft?.id === "string" ? args.draft.id.trim() : "";
+  const snapshot = existingId ? runtime.projectConfigService?.get() : null;
+  const existingAutomations = snapshot?.effective?.automations ?? snapshot?.local?.automations ?? [];
+  const existing = existingId
+    ? existingAutomations.find((rule) => rule?.id === existingId) ?? null
+    : null;
+  const staysOnCloud = !draftHome && isAdeCloudHome(existing?.home);
+  if (toCloud || staysOnCloud) {
+    if (args?.savedBy === "agent") {
+      throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+    }
+    await requireAdeCloudHome(runtime);
+  }
+  return plannerService.saveDraft(args);
+}
+
+function buildAutomationPlannerDomainService(runtime: AdeRuntime): OpaqueService | null {
+  const plannerService = runtime.automationPlannerService;
+  if (!plannerService) return null;
+  return toService({
+    ...(typeof plannerService.parseNaturalLanguage === "function"
+      ? { parseNaturalLanguage: (req: Parameters<typeof plannerService.parseNaturalLanguage>[0]) => plannerService.parseNaturalLanguage(req) }
+      : {}),
+    ...(typeof plannerService.validateDraft === "function"
+      ? { validateDraft: (req: Parameters<typeof plannerService.validateDraft>[0]) => plannerService.validateDraft(req) }
+      : {}),
+    ...(typeof plannerService.simulate === "function"
+      ? { simulate: (req: Parameters<typeof plannerService.simulate>[0]) => plannerService.simulate(req) }
+      : {}),
+    ...(typeof plannerService.saveDraft === "function"
+      ? { saveDraft: (req: AutomationSaveDraftRequest) => saveAutomationDraftGuarded(runtime, plannerService, req) }
+      : {}),
+  });
+}
+
 function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainService | null {
   const automationService = runtime.automationService;
   const plannerService = runtime.automationPlannerService;
@@ -576,21 +619,14 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       if (!trimmed) return null;
       return projectConfigService.get().effective.automations.find((r) => r.id === trimmed) ?? null;
     },
-    saveRule: async (args) => {
-      if (args?.draft?.home === "ade-cloud") {
-        if (args.savedBy === "agent") {
-          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
-        }
-        await requireAdeCloudHome(runtime);
-      }
-      return plannerService.saveDraft(args);
-    },
+    saveRule: (args) => saveAutomationDraftGuarded(runtime, plannerService, args),
     deleteRule: ({ id }) => automationService.deleteRule({ id }),
     toggleRule: ({ id, enabled }) => automationService.toggle({ id, enabled }),
     setRunOn: async (args) => {
-      if (args?.cloud) {
+      const toCloud = Boolean(args?.cloud) || args?.deviceId?.trim() === ADE_CLOUD_HOME_DEVICE_ID;
+      if (toCloud) {
         if (args.savedBy === "agent") {
-          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
+          throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
         }
         await requireAdeCloudHome(runtime);
       }
@@ -7350,7 +7386,7 @@ export function getAdeActionDomainServices(
     keybindings: () => toService(runtime.keybindingsService),
     ai: () => toService(buildAiDomainService(runtime)),
     onboarding: () => toService(runtime.onboardingService),
-    automation_planner: () => automationsEnabled ? toService(runtime.automationPlannerService) : null,
+    automation_planner: () => automationsEnabled ? buildAutomationPlannerDomainService(runtime) : null,
     cto_state: () => toService(buildCtoStateDomainService(runtime)),
     cto_memory: () => toService(buildCtoMemoryDomainService(runtime)),
     bots: () => buildBotsDomainService(runtime),
