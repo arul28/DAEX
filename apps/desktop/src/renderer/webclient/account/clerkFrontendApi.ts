@@ -363,10 +363,10 @@ export class ClerkFrontendApi {
       }
       return false;
     };
-    const runOnce = async (): Promise<Response> => {
+    const runOnce = async (): Promise<{ response: Response; payload: unknown }> => {
       const timed = createTimedAbortSignal(REQUEST_TIMEOUT_MS, callerSignal);
       try {
-        return await fetchImpl(url.toString(), {
+        const response = await fetchImpl(url.toString(), {
           method: method === "GET" ? "GET" : "POST",
           credentials: "include",
           ...(method === "GET" ? {} : {
@@ -375,6 +375,16 @@ export class ClerkFrontendApi {
           }),
           signal: timed.signal,
         });
+        let payload: unknown = null;
+        try {
+          payload = await response.json();
+        } catch (parseError) {
+          // Keep timeout/abort active through body read so a stalled partial
+          // response propagates and retries instead of hanging forever.
+          if (timed.signal.aborted) throw parseError;
+          payload = null;
+        }
+        return { response, payload };
       } finally {
         timed.cleanup();
       }
@@ -382,11 +392,11 @@ export class ClerkFrontendApi {
     // Retry idempotent GET bootstrap calls (`/v1/environment`, `/v1/client`) once
     // on transient timeout/network error before degrading to hosted sign-in (ADE-WEB-N).
     const maxAttempts = method === "GET" ? 2 : 1;
-    let response: Response | null = null;
+    let result: { response: Response; payload: unknown } | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        response = await runOnce();
-        if (attempt < maxAttempts && response.status >= 500) {
+        result = await runOnce();
+        if (attempt < maxAttempts && result.response.status >= 500) {
           await new Promise((resolve) => setTimeout(resolve, 600));
           continue;
         }
@@ -402,13 +412,8 @@ export class ClerkFrontendApi {
         throw cause;
       }
     }
-    if (!response) throw markExpected(new Error("Sign-in request did not complete."), "network");
-    let payload: unknown = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
-    }
+    if (!result) throw markExpected(new Error("Sign-in request did not complete."), "network");
+    const { response, payload } = result;
     if (!response.ok) {
       const errors = isRecord(payload) && Array.isArray(payload.errors) ? payload.errors.filter(isRecord) : [];
       const first = errors[0] ?? {};

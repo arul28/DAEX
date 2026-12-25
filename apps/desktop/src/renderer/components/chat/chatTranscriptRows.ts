@@ -2220,15 +2220,26 @@ function stitchContinuedText(
   nextText: string,
   interveningRows: readonly ChatTranscriptRenderEnvelope[],
 ): string {
+  const hasLeakedChild = interveningRows.some(isLeakedChildWorkLogRow);
   // Self-heal historical transcripts where the old ACP translator spliced `\n\n`
   // straight into the middle of a word across a leaked `<childUuid>:<callId>` row
   // (e.g. `**ro` + `\n\nuted/delegated**`).
   if (
-    /\p{L}$/u.test(previousText)
+    hasLeakedChild
+    && /\p{L}$/u.test(previousText)
     && /^\n\n\p{Ll}/u.test(nextText)
-    && interveningRows.some(isLeakedChildWorkLogRow)
   ) {
     return `${previousText}${nextText.slice(2)}`;
+  }
+  // When leaked child rows split two finished sentences/blocks under one
+  // `messageId` with no separating whitespace, restore a paragraph break so
+  // they never glue together (`Done.Next.`).
+  if (
+    hasLeakedChild
+    && /[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)
+    && !/^\s/u.test(nextText)
+  ) {
+    return `${previousText}\n\n${nextText}`;
   }
   return `${previousText}${nextText}`;
 }
@@ -2284,6 +2295,8 @@ function continuedTextRowIndex(
 ): number {
   if (!getTextIdentity(event)) return -1;
   let allInterveningNonBlocking = true;
+  let hasLeakedChildIntervening = false;
+  let interveningCount = 0;
   let blockingRowsScanned = 0;
   let totalScanned = 0;
   for (let index = rows.length - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
@@ -2292,6 +2305,10 @@ function continuedTextRowIndex(
     const candidate = row.event;
     if (candidate.type === "user_message" || candidate.type === "done") return -1;
     if (candidate.type !== "text") {
+      interveningCount += 1;
+      if (isLeakedChildWorkLogRow(row)) {
+        hasLeakedChildIntervening = true;
+      }
       if (!isNonBlockingInterveningRow(row)) {
         allInterveningNonBlocking = false;
         blockingRowsScanned += 1;
@@ -2305,11 +2322,24 @@ function continuedTextRowIndex(
     if (candidate.itemId && event.itemId && candidate.itemId !== event.itemId && !samePhasedTextItem(candidate, event)) {
       return -1;
     }
+    // Never cross a real parent tool row except for phased items, open code
+    // spans, or an already-watermarked continuation. Across non-blocking rows:
+    // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
+    //   interrupted `step-N` fragments back together.
+    // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
+    //   only stitch genuine mid-word continuations without a leading `\n\n`,
+    //   so post-anchor/post-approval paragraphs stay below those rows.
+    const stitchedAcrossLeakedChild = interveningCount > 0 && allInterveningNonBlocking && hasLeakedChildIntervening;
+    const midWordAcrossAsync =
+      interveningCount > 0
+      && allInterveningNonBlocking
+      && !/^\n\n/.test(event.text)
+      && isMidWordContinuation(candidate.text, event.text);
     if (
       samePhasedTextItem(candidate, event)
       || markdownEndsInsideCode(candidate.text)
-      || allInterveningNonBlocking
-      || isMidWordContinuation(candidate.text, event.text)
+      || stitchedAcrossLeakedChild
+      || midWordAcrossAsync
     ) {
       return index;
     }

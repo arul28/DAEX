@@ -210,6 +210,10 @@ describe("buildAcpPromptBlocks", () => {
       };
       expect(translateMessages([say("Swarm **ro", "step-1"), run("t1"), say("uted/delegated** cleanly.", "step-1")]))
         .toEqual(["Swarm **routed/delegated** cleanly."]);
+      expect(translateMessages([say("I'll check that", "step-1b"), run("t1"), say("Here is the result.", "step-1b")]))
+        .toEqual(["I'll check that\n\nHere is the result."]);
+      expect(translateMessages([say("I'll check that", "step-1c"), run("t1"), say("**Result:** ok", "step-1c")]))
+        .toEqual(["I'll check that\n\n**Result:** ok"]);
       expect(translateMessages([say("完了。", "step-2"), run("t1"), say("次へ。", "step-2")]))
         .toEqual(["完了。\n\n次へ。"]);
       expect(translateMessages([say("**Done.**", "step-3"), run("t1"), say("Next.", "step-3")]))

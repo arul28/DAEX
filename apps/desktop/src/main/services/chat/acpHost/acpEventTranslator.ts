@@ -655,20 +655,24 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
   };
 
   /**
-   * True when splicing `\n\n` between two chunks of the same explicit message id
-   * reflects a real block break rather than an interleaved child/async row
-   * landing mid-word or mid-sentence (e.g. `**ro` + `uted/delegated**`).
-   * Preserves paragraph breaks after terminal punctuation, CJK punctuation,
-   * and markdown closers (`` ` ``, `*`, `_`, `~`), while suppressing mid-word
-   * and mid-clause splices.
+   * True when two chunks under one explicit message id were split mid-word or
+   * mid-inline token (e.g. `**ro` + `uted/delegated**`) rather than separated
+   * by a real paragraph break after a tool call or thought.
    */
-  const isParagraphBreakBoundary = (previousText: string, nextText: string): boolean => {
+  const isMidWordOrInlineSplit = (previousText: string, nextText: string): boolean => {
     if (!previousText || /\s$/u.test(previousText) || /^\s/u.test(nextText)) return false;
-    // Never splice straight into a lowercase word continuation or closing punctuation
-    // when the prior text stopped mid-word/mid-clause without sentence/block punctuation.
-    if (/[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)) return true;
+    // Sentence/block punctuation is always a real break boundary.
+    if (/[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)) return false;
+    // Word/inline token followed immediately by a lowercase continuation,
+    // mid-token digit, closing emphasis, or inline punctuation (not a new
+    // sentence, heading, numbered list item, or opening emphasis).
+    if (/[\p{L}\p{N}_/-]$/u.test(previousText)) {
+      if (/^\d+[.)](?:\s|$)/u.test(nextText)) return false;
+      if (/^(?:\*{1,2}|_{1,2}|~~)(?:[\s,;.)\]!?:]|$)/u.test(nextText)) return true;
+      return /^[\p{Ll}\p{N},;.)\]}'”’`]/u.test(nextText);
+    }
     if (/[`*~_)\]}」』】）]$/u.test(previousText)) {
-      return !/^[\p{Ll},;.)\]}'”’]/u.test(nextText);
+      return /^[\p{Ll},;.)\]}'”’]/u.test(nextText);
     }
     return false;
   };
@@ -759,7 +763,7 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
           if (acpResourceLinkSourceRef(update.content)) text = `\n${text}`;
           else if (
             update.content.type === "resource"
-            || (textBlockBroken && isParagraphBreakBoundary(previousText, text))
+            || (textBlockBroken && !isMidWordOrInlineSplit(previousText, text))
           ) {
             text = `\n\n${text}`;
           }

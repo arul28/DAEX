@@ -85,6 +85,8 @@ import { errorMessage } from "./runtimeErrors";
 
 type RemoteBinding = Extract<OpenProjectBinding, { kind: "remote" }>;
 export type CloudChatLaunchBridge = Required<Window["ade"]["chatLaunch"]>;
+/** Consecutive `brain.get` errors tolerated before falling back to opening via `server.sessionId`. */
+const DIRECT_COMPLETE_AFTER_BRAIN_GET_FAILURES = 3;
 
 /** Where the files of a message are: in this window, or on the machine they were attached on. */
 export type AttachmentSources = Record<string, CloudLaneLaunchAttachmentSource> | null | undefined;
@@ -731,12 +733,17 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       record.brainGetFailures += 1;
       // When the server already confirmed the target is live (`server.sessionId`
       // for chats, or `state === "done"` for lanes) and we have a live project
-      // binding with no local queued messages awaiting hand-off, open the chat
-      // directly instead of stalling until the 10-minute bind timeout.
+      // binding with no local queued messages awaiting hand-off, tolerate brief
+      // transient `brain.get` blips before opening directly instead of stalling
+      // until the 10-minute bind timeout.
       const readyToCompleteDirect = record.snapshot.kind === "chat"
         ? Boolean(record.server.sessionId)
         : record.snapshot.kind === "lane" && record.server.state === "done";
-      if (readyToCompleteDirect && record.waiting.length === 0) {
+      if (
+        readyToCompleteDirect
+        && record.waiting.length === 0
+        && record.brainGetFailures >= DIRECT_COMPLETE_AFTER_BRAIN_GET_FAILURES
+      ) {
         noteFailure("brain.get", error);
         record.lastBindBlocker = null;
         complete(record);

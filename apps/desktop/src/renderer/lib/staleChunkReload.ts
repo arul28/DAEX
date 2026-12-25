@@ -103,25 +103,50 @@ function readWindowNameGuard(now: number): { record: ReloadGuardRecord; write: (
   }
 }
 
+function mergeGuardRecords(a: ReloadGuardRecord, b: ReloadGuardRecord): ReloadGuardRecord {
+  const merged: Record<string, number> = { ...a.chunks };
+  for (const [key, stamp] of Object.entries(b.chunks)) {
+    if (merged[key] === undefined || stamp > merged[key]!) {
+      merged[key] = stamp;
+    }
+  }
+  return { chunks: merged };
+}
+
 function readGuardRecord(now: number): { record: ReloadGuardRecord; write: (next: ReloadGuardRecord) => boolean } | null {
+  const windowNameGuard = readWindowNameGuard(now);
+  let storage: Storage | null = null;
+  let storageRecord: ReloadGuardRecord = { chunks: {} };
   try {
-    const storage = window.sessionStorage;
-    const record = parseGuardRecord(storage.getItem(RELOAD_GUARD_KEY), now);
-    return {
-      record,
-      write: (next) => {
+    storage = window.sessionStorage;
+    storageRecord = parseGuardRecord(storage.getItem(RELOAD_GUARD_KEY), now);
+  } catch {
+    storage = null;
+  }
+  if (!storage && !windowNameGuard) return null;
+  // Always merge `window.name` with `sessionStorage` so a previous reload that
+  // fell back to `window.name` (e.g. `sessionStorage.setItem` threw
+  // `QuotaExceededError` while `getItem` succeeded) is still honored after reload.
+  const record = windowNameGuard ? mergeGuardRecords(storageRecord, windowNameGuard.record) : storageRecord;
+  return {
+    record,
+    write: (next) => {
+      if (storage) {
         try {
           storage.setItem(RELOAD_GUARD_KEY, JSON.stringify(next));
+          try {
+            if ((window.name ?? "").startsWith(WINDOW_NAME_PREFIX)) window.name = "";
+          } catch {
+            // Ignore if `window.name` cannot be cleared.
+          }
           return true;
         } catch {
           // `QuotaExceededError` or private-mode write block: fall back to `window.name`.
-          return readWindowNameGuard(now)?.write(next) ?? false;
         }
-      },
-    };
-  } catch {
-    return readWindowNameGuard(now);
-  }
+      }
+      return windowNameGuard?.write(next) ?? false;
+    },
+  };
 }
 
 /**

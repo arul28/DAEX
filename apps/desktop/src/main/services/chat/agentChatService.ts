@@ -52045,11 +52045,14 @@ export function createAgentChatService(args: {
           if (graceTimer) clearTimeout(graceTimer);
         }
         if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
-        // Stop never produced a terminal SSE event: finish the turn and detach
-        // this runtime so a late `session.execution.interrupted` cannot end a new turn.
-        // Skip tearing down if `finishCapped` handed the turn straight to a live Zen fallback retry.
+        // Stop never produced a terminal SSE event: do not reuse this hung
+        // OpenCode session for an automatic Zen fallback retry (a late
+        // `session.execution.interrupted` from the old execution could end the
+        // replacement turn). Emit a clean capped error (with inline recovery
+        // UI) and detach this runtime unconditionally.
+        turn.zenFallbackRetry = null;
         finishCapped();
-        if (managed.runtime === runtime && !turn.zenFallbackTriggered) {
+        if (managed.runtime === runtime) {
           teardownRuntime(managed, "handle_close");
         }
         return;

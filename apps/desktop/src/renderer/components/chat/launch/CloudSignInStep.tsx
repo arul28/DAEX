@@ -46,7 +46,7 @@ export type CloudSignInStepProps = {
  * instance id, model switching by the launch id. No pin.
  */
 export function CloudSignInStep(props: CloudSignInStepProps) {
-  const stepKey = `${props.launchId ?? ""}:${props.signIn.provider ?? ""}:${props.signIn.jobId ?? ""}`;
+  const stepKey = `${props.launchId ?? ""}:${props.signIn.provider ?? ""}:${props.signIn.jobId ?? ""}:${props.currentModelId ?? ""}`;
   return <CloudSignInStepBody key={stepKey} {...props} />;
 }
 

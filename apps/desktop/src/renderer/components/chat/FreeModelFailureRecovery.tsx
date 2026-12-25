@@ -54,7 +54,6 @@ export function FreeModelFailureRecovery({
   const scope = useChatRuntimeScope();
   const { retryPending, retryError, retry } = useChatTurnRetry(onRetry);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [switchedModel, setSwitchedModel] = useState(false);
 
   const info = classifyFreeModelFailure(event, modelLabel);
   const tone = noticeTone("warning");
@@ -126,7 +125,6 @@ export function FreeModelFailureRecovery({
                 disabled={disabled}
                 onClick={() => {
                   onTryAnotherFreeModel();
-                  setSwitchedModel(true);
                 }}
               >
                 <Sparkle size={13} weight="fill" aria-hidden />
@@ -160,15 +158,6 @@ export function FreeModelFailureRecovery({
               </button>
             ) : null}
           </div>
-
-          {switchedModel ? (
-            <p
-              role="status"
-              className="mt-2 text-[length:calc(var(--chat-font-size)*11/14)] text-fg/75"
-            >
-              Switched to another free model in the composer{onRetry ? " — click Retry to resend." : "."}
-            </p>
-          ) : null}
 
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-fg/[0.08] pt-2.5">
             <span className="mr-1 text-[length:calc(var(--chat-font-size)*11/14)] text-muted-fg">

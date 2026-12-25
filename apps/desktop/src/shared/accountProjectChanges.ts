@@ -34,10 +34,12 @@ export function watchAccountProjects(options: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const fetchFn = options.fetchImpl ?? fetch;
 
-  async function requestChanges(auth: { baseUrl: string; accessToken: string; cursor: number }): Promise<Response> {
+  async function requestChanges(
+    auth: { baseUrl: string; accessToken: string; cursor: number },
+  ): Promise<{ status: number; ok: boolean; cursor: number | null }> {
     const timed = createTimedAbortSignal(LONG_POLL_TIMEOUT_MS, controller.signal);
     try {
-      return await fetchFn(
+      const response = await fetchFn(
         new URL("/account/projects/changes?since=" + auth.cursor, auth.baseUrl),
         {
           headers: { authorization: "Bearer " + auth.accessToken },
@@ -47,6 +49,17 @@ export function watchAccountProjects(options: {
           signal: timed.signal,
         },
       );
+      if (!response.ok) {
+        return { status: response.status, ok: false, cursor: null };
+      }
+      // Keep the timeout signal alive through body read so a stalled partial
+      // long-poll response cannot hang the watcher indefinitely.
+      const payload = await response.json() as { cursor?: unknown };
+      return {
+        status: response.status,
+        ok: true,
+        cursor: typeof payload?.cursor === "number" && Number.isSafeInteger(payload.cursor) ? payload.cursor : null,
+      };
     } finally {
       timed.cleanup();
     }
@@ -81,8 +94,8 @@ export function watchAccountProjects(options: {
         retry = Math.min(MAX_RETRY_MS, BASE_RETRY_MS * 2 ** Math.min(backoffStep - 1, 5));
         return;
       }
-      const { cursor } = await response.json() as { cursor: number };
-      if (controller.signal.aborted || !Number.isSafeInteger(cursor)) return;
+      const { cursor } = response;
+      if (controller.signal.aborted || cursor == null) return;
       consecutiveFailures = 0;
       backoffStep = 0;
       if (cursor !== auth.cursor) {
