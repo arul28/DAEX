@@ -3202,12 +3202,16 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **Native typechecking** in desktop and CLI uses TypeScript 7 via
   `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
   swap within container limits. Set `GOMEMLIMIT` to override the target.
-  Peak memory can exceed it.
+  Peak memory can exceed it. The desktop's `tsconfig.json` `paths` skip about
+  4,800 package declaration files: `@phosphor-icons/react` reads one generated
+  file, and `@lobehub/ui` and `antd-style` read the modules Vite aliases them
+  to. `npm run typecheck` first fails if the generated file does not match the
+  installed icons. After an icon update, run `npm run types:phosphor` in
+  `apps/desktop`.
 - **Node heap sizing** for desktop lint (`lint`, `lint:ci`) and the CLI's
   tsup build comes from `scripts/run-node-sized.mjs`. On macOS and Linux,
   the tool replaces the launcher process.
-  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
-  and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
+  `lint:ci` (`apps/desktop/scripts/lint-ratchet.mjs`) runs oxlint and keeps an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`
   outside CI (`--no-cache` disables it).
 - **A Mac's drive** is a fixed 20 GB and never grows. Its refusal says how to
