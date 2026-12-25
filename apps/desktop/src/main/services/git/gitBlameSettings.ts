@@ -6,8 +6,8 @@ import { resolveGitMetadataDirectory } from "../projects/worktreeParent";
 
 /** More config files than a person has, so files that include each other end. */
 const MAX_CONFIG_FILES = 50;
-/** More than a config file has. The `path` of a merge tool names a program, and not an included file. */
-const MAX_CONFIG_BYTES = 1_000_000;
+/** More than an included file has. The `path` of a merge tool names a program, and not such a file. */
+const MAX_INCLUDED_BYTES = 1_000_000;
 
 /**
  * The text without its comments, and with each value on one line. Outside quotes
@@ -34,10 +34,11 @@ function decodeValue(raw: string): string {
  */
 export function readIgnoredRevisionFiles(top: string): string[] {
   const gitDir = resolveGitMetadataDirectory(top);
-  const configs = new Set([
+  const own = [
     ...(gitDir ? [path.join(resolveGitConfigDirectory(gitDir), "config"), path.join(gitDir, "config.worktree")] : []),
     ...globalGitConfigFiles(),
-  ]);
+  ];
+  const configs = new Set(own);
   const found: string[] = [];
   // The set grows while the loop runs.
   for (const config of configs) {
@@ -45,16 +46,17 @@ export function readIgnoredRevisionFiles(top: string): string[] {
     try {
       const stat = fs.statSync(config);
       // A read of a pipe would never end.
-      if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) continue;
+      if (!stat.isFile() || (stat.size > MAX_INCLUDED_BYTES && !own.includes(config))) continue;
       text = plainLines(fs.readFileSync(config, "utf8"));
     } catch {
       continue;
     }
+    const includes = /\[\s*include/i.test(text);
     for (const [, name, raw] of text.matchAll(/(?:^|[\]\s])(path|ignoreRevsFile)[ \t]*=([^\n]*)/gim)) {
       const value = decodeValue(raw!).replace(/^:\(optional\)/, "").replace(/^~(?=[\\/])/, () => os.homedir());
       if (!value) continue;
       if (name!.toLowerCase() !== "path") found.push(path.resolve(top, value));
-      else if (/\[\s*include/i.test(text) && configs.size < MAX_CONFIG_FILES) configs.add(path.resolve(path.dirname(config), value));
+      else if (includes && configs.size < MAX_CONFIG_FILES) configs.add(path.resolve(path.dirname(config), value));
     }
   }
   return found;
