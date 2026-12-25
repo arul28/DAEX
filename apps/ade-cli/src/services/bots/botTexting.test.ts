@@ -482,6 +482,18 @@ describe("texting a scout from its home computer", () => {
     scout.line.failHost = false;
     await vi.advanceTimersByTimeAsync(15 * 60_000);
     expect([taken().slice(12), scout.words(), scout.texting().nextWakeAt()]).toEqual([["patient"], before, null]);
+
+    // One that stays closed ends the tries, also over a restart: the person hears it once, and nothing wakes the computer for it any more.
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t10", text: "too late" });
+    const asked = scout.words();
+    scout.open.splice(0);
+    scout.line.failHost = true;
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    scout.restart();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect([taken().slice(13), scout.words().slice(asked.length), scout.texting().nextWakeAt()]).toEqual([[], [expect.stringMatching(/^Sorry, I couldn't get to that/)], null]);
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

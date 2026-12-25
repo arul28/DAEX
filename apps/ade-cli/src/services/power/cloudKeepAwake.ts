@@ -881,6 +881,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
 
   /** The person's Sleep runs: its save of the chats, then the server's sleep. */
   const personSleepHolds = (): boolean => cloudFreezeHolds("sleep", now());
+  /** `woke` would open the door in the middle of that: a check after it counts the wake, and no idle sleep starts before. */
+  const wokeDuringPersonSleep = (at: number): void => {
+    askedToSleep = true;
+    lastBusyAt = at;
+  };
 
   /**
    * Someone's use while the freeze holds and the ask has not gone out: the
@@ -915,7 +920,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     options.logger?.info("cloud.idle_sleep_freeze_lifted", { why, askedMsAgo });
     if (why === "did_not_sleep") options.logger?.warn("cloud.idle_sleep_did_not_happen", { askedMsAgo, askOpen: sleepAskedAt != null });
     if (why === "came_work") return;
-    if (leavesPersonSleep) askedToSleep = true;
+    if (leavesPersonSleep) wokeDuringPersonSleep(now());
     else woke(now(), why === "woke");
   };
 
@@ -1336,7 +1341,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // and may have ended again (`woke`): the computer then gets its full idle wait.
       if (disposed || freeze || !askedToSleep) return;
       if (personSleepHolds()) {
-        askedToSleep = rest.slept();
+        askedToSleep = false;
+        if (rest.slept()) wokeDuringPersonSleep(now());
         return;
       }
       if (rest.slept()) {
@@ -1592,7 +1598,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         if (gapWake && !(freeze.watch && options.readSleepState)) endFreeze("woke");
       } else if (askedToSleep || gapWake) {
         // A wake: messages queued while it slept go now (`cloudChatMessageQueue.ts`), or after the person's Sleep that began since.
-        if (personSleepHolds()) askedToSleep = true;
+        if (personSleepHolds()) wokeDuringPersonSleep(at);
         else woke(at, gapWake);
       }
       lastTickAt = at;

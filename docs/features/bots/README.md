@@ -701,7 +701,8 @@ once those are taken.
   it, the newer ones wait behind it for up to three tries, 15 seconds apart; then the
   person hears that it didn't go, and the others go on. When the scout's chat doesn't
   open at all, the texts that wait are tried again after 15 seconds, 1, 5 and 15 minutes
-  (`HOST_RETRY_MS`; a cloud computer stays up or wakes for it); then the person hears it.
+  (`HOST_RETRY_MS`; a cloud computer stays up or wakes for it, and a restart keeps the
+  count); then the person hears it.
 - **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
   with no text a warning email goes out, and on day 15 the number is given back.
   Deleting the texted scout gives it back too, from any of the person's computers.

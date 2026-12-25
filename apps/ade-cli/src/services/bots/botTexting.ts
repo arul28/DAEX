@@ -143,6 +143,8 @@ type State = {
   held: TextEvent[];
   /** The card a restart left open that the newest text closes: `held` doesn't wait for it. */
   closes: string | null;
+  /** How often in a row the scout's chat didn't open for `held`. On disk: a cloud Mac starts anew for each try. */
+  hostTries: number;
   outgoing: Outgoing[];
   /** Relay deliveries already handled, newest last. */
   seen: string[];
@@ -183,7 +185,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -251,8 +253,6 @@ export function createBotTexting(deps: BotTextingDeps) {
   let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
   let outbox: Promise<unknown> = Promise.resolve();
   const tries = new Map<string, number>();
-  /** How often in a row the scout's chat didn't open for the texts that wait. */
-  let hostTries = 0;
   /** The assistant message being written now (`worked`: the scout went on to do something), and whether the running turn is a report coming back (a child, a scout). */
   let message: Written = NOTHING_WRITTEN;
   let reaction: string | null = null;
@@ -595,16 +595,18 @@ export function createBotTexting(deps: BotTextingDeps) {
     try {
       host = await deps.host(botId);
       if (state.botId !== botId) return;
-      hostTries = 0;
+      state.sessionId = host.sessionId;
+      state.hostTries = 0;
+      save();
     } catch (error) {
       logger.warn("bots.text_not_taken", { botId, held: true, tried: 0, error: errorText(error) });
       const [first, ...others] = state.botId === botId ? state.held : [];
       if (!first) return;
-      const wait = HOST_RETRY_MS[hostTries++];
-      if (wait !== undefined) return releaseHeldSoon(wait);
-      hostTries = 0;
-      state.held = [];
+      const wait = HOST_RETRY_MS[state.hostTries];
+      state.hostTries += 1;
+      if (wait === undefined) Object.assign(state, { hostTries: 0, held: [] });
       save();
+      if (wait !== undefined) return releaseHeldSoon(wait);
       for (const { id } of others) markSeen(id);
       await giveUpOn(botId, first.id);
       return;
@@ -706,7 +708,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
     // A try that waits for its time stays there: quick texts must not use up the tries of the one before them.
     // One that waited for the chat to open goes now: it did.
-    if (!retryHeldTimer || hostTries) await releaseHeld(botId);
+    if (!retryHeldTimer || state.hostTries) await releaseHeld(botId);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
@@ -1086,12 +1088,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       flushOutgoing(botId);
       askAgainForLost(botId);
       waitForQuiet(botId);
-      // The chat this scout has now: its turns may already owe an answer from before a restart.
-      if (owed() || state.asked || state.unread.length || state.held.length) state.sessionId = (await deps.host(botId)).sessionId;
       // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.
-      if (state.asked || state.held.length) {
-        askSoon(botId);
-        await releaseHeld(botId);
+      if (state.asked || state.held.length) askSoon(botId);
+      // Before the read below: when the chat doesn't open, these have tries of their own, and in the end the person hears it.
+      if (!retryHeldTimer || !state.hostTries) await releaseHeld(botId);
+      if (disposed || key !== currentKey) return;
+      // The chat this scout has now: its turns may already owe an answer from before a restart.
+      if (owed() || state.asked || state.unread.length || state.held.length) {
+        const { sessionId } = await deps.host(botId);
+        if (state.botId === botId) state.sessionId = sessionId;
       }
     } catch (error) {
       if (disposed || key !== currentKey) return;
@@ -1136,7 +1141,6 @@ export function createBotTexting(deps: BotTextingDeps) {
       turnReports = false;
       startedWork.clear();
       tries.clear();
-      hostTries = 0;
       stopHeldTimer();
       stopQuietWait();
     }

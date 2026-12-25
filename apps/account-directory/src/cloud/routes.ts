@@ -3602,8 +3602,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       }
       const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
       // Asleep, or on its way up from that. One that still runs with a cleanup's claim on it did not sleep. The time is
-      // not later than the row's read: another wake and a new Sleep may have come since.
-      let sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : now;
+      // not later than the row's read, or than the start of a wake under way: a new Sleep may have come since.
+      let sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : isRestingStatus(computer.status) ? now : computer.status_changed_at;
       if (sleptAt != null && isRestingStatus(computer.status) && now - computer.status_changed_at < JUST_RESTED_MS) {
         const seen = await settledStatus(provider, computer.instance_id);
         if (seen) sleptAt = seen === "running" ? null : Date.now();
