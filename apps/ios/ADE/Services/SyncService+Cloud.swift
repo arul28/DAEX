@@ -961,10 +961,9 @@ extension SyncService {
   /// change ended (`cloud.tier_request_answer`), on the CHAT's own machine:
   /// that machine marks the card answered for every surface and tells the
   /// agent. Routed by the chat (`chatCommandScope`), never the focused machine.
-  func answerCloudTierRequest(chatSessionId: String, requestId: String, answer: String, outcome: String? = nil, error: String? = nil) async throws {
+  func answerCloudTierRequest(chatSessionId: String, requestId: String, answer: String, end: CloudTierRequestEnd? = nil) async throws {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "requestId": requestId, "answer": answer]
-    if let outcome { args["outcome"] = outcome }
-    if let error, !error.isEmpty { args["error"] = error }
+    if let end { args.merge(end.fields) { _, field in field } }
     if let botId = botChatId(for: chatSessionId) {
       try await wakeCloudComputerForChat(sessionId: chatSessionId)
       let seatProjectId = botTierRequestScopeProjectId(for: botId)

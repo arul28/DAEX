@@ -173,16 +173,44 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(cloudSizeLabel(key: record.sizeKey, in: []), "Standard 4 CPU, 16 GB")
   }
 
-  /// A failed move opens the new computer only when the server kept it.
-  func testAFailedMoveNamesTheComputerItKept() throws {
-    func kept(_ state: String, _ deleted: String) throws -> String? {
-      let json = #"{"moveId":"m1","sourceInstanceId":"old","targetInstanceId":"new","to":"full","state":"\#(state)","sourceDeleted":\#(deleted)}"#
-      return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8)).keptTargetId
+  /// A failed move opens the new computer, and tells the agent that asked there is nothing to
+  /// retry, only when the server kept it; neither before the server settled which computer stays.
+  func testAFailedMoveNamesTheComputerItKeptOnceTheServerSettles() throws {
+    func move(_ state: String, deleted: String, step: String = "done", target: String = #""new""#) throws -> CloudServerMove {
+      let json = #"{"moveId":"m1","sourceInstanceId":"old","targetInstanceId":\#(target),"to":"full","state":"\#(state)","step":"\#(step)","error":"The copy stopped.","sourceDeleted":\#(deleted)}"#
+      return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8))
     }
-    XCTAssertEqual(try kept("failed", "true"), "new")
-    XCTAssertNil(try kept("failed", "false"))
-    XCTAssertNil(try kept("failed", "null"))
-    XCTAssertNil(try kept("done", "true"))
+    let kept = try move("failed", deleted: "true")
+    XCTAssertEqual(kept.keptTargetId, "new")
+    XCTAssertEqual(CloudTierRequestEnd(kept)?.fields as NSDictionary?, ["outcome": "failed", "error": "The copy stopped.", "keptTarget": true])
+
+    for other in [try move("failed", deleted: "false"), try move("failed", deleted: "null"), try move("failed", deleted: "true", target: "null")] {
+      XCTAssertNil(other.keptTargetId)
+      XCTAssertEqual(CloudTierRequestEnd(other)?.fields as NSDictionary?, ["outcome": "failed", "error": "The copy stopped."])
+    }
+    XCTAssertEqual(CloudTierRequestEnd(try move("done", deleted: "true"))?.fields as NSDictionary?, ["outcome": "online"])
+    XCTAssertEqual(CloudTierRequestEnd(try move("cancelled", deleted: "null"))?.fields as NSDictionary?, ["outcome": "cancelled"])
+
+    let undoing = try move("failed", deleted: "true", step: "undo")
+    XCTAssertNil(undoing.keptTargetId)
+    XCTAssertNil(CloudTierRequestEnd(undoing), "nothing to tell while the server still undoes it")
+    XCTAssertNil(CloudTierRequestEnd(try move("copying", deleted: "null", step: "copy")))
+  }
+
+  /// The request's rows name each size by its tier, or by its own id when it has none.
+  func testAnAgentsRequestNamesAnySize() throws {
+    func facts(to: String, from: String?) throws -> WorkCloudTierRequestFacts? {
+      let fromRow = from.map { #",{"key":"tier_request_from","icon":"info","text":"Now","detail":"\#($0)"}"# } ?? ""
+      let json = #"{"cardId":"cloud-tier-request:r1","variant":"cloud_tier_request","rows":[{"key":"tier_request_computer","icon":"info","text":"lane","detail":"box"},{"key":"tier_request_size","icon":"info","text":"To it","detail":"\#(to)"}\#(fromRow)]}"#
+      return WorkCloudTierRequestFacts(makeWorkAdeCardModel(from: try JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(json.utf8))))
+    }
+    for (to, from, toKey, fromKey) in [
+      ("vm-2x8", "c-4x16", "vm-2x8", "c-4x16"), ("large", "small", "large", "small"), ("c-4x8", "vm-4x16", "medium", "xlarge"), ("gpu-8x64", nil, "gpu-8x64", nil),
+    ] as [(String, String?, String, String?)] {
+      let read = try XCTUnwrap(try facts(to: to, from: from))
+      XCTAssertEqual(read.toSizeKey, toKey)
+      XCTAssertEqual(read.fromSizeKey, fromKey)
+    }
   }
 
   func testABootingChatIsInItsWorkstreamGroup() throws {

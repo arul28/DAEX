@@ -916,7 +916,7 @@ final class CloudPaneStore: ObservableObject {
 
   /// A failed move the person has read, once the server settled it.
   func dismissMove(_ moveId: String) {
-    guard let move = moves[moveId], move.isFinished, !move.isUndoing else { return }
+    guard let move = moves[moveId], move.isSettled else { return }
     moves[moveId] = nil
   }
 
@@ -925,7 +925,7 @@ final class CloudPaneStore: ObservableObject {
   /// Two screens following one move read it once.
   func followMove(_ moveId: String) async {
     while !Task.isCancelled {
-      guard let current = moves[moveId], !current.isFinished || current.isUndoing else { return }
+      guard let current = moves[moveId], !current.isSettled else { return }
       try? await Task.sleep(for: .seconds(5))
       if Task.isCancelled { return }
       guard UIApplication.shared.applicationState == .active else { continue }
@@ -952,7 +952,7 @@ final class CloudPaneStore: ObservableObject {
   /// "Moved"; failed keeps the move to show its reason; cancelled leaves.
   private func apply(_ fresh: CloudServerMove, was: CloudServerMove?) async {
     moves[fresh.moveId] = fresh
-    guard fresh.isFinished, !fresh.isUndoing, was?.isFinished != true || was?.isUndoing == true, moveEndings[fresh.moveId] == nil else {
+    guard fresh.isSettled, was?.isSettled != true, moveEndings[fresh.moveId] == nil else {
       await moveEndings[fresh.moveId]?.value
       return
     }

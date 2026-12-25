@@ -1638,9 +1638,13 @@ struct CloudServerMove: Decodable, Equatable, Identifiable {
   var isFinished: Bool { state == "done" || state == "failed" || state == "cancelled" }
   /// It failed, and the server hasn't settled which computer stays yet (`UNDO_STEP`).
   var isUndoing: Bool { state == "failed" && step == "undo" }
+  /// Finished, and which computer stays is known: only now is there an end to act on or tell.
+  var isSettled: Bool { isFinished && !isUndoing }
   /// It failed after the old computer was deleted (from elsewhere), so the server
   /// kept the new one, with the files that arrived (`keepTarget`): its id.
-  var keptTargetId: String? { state == "failed" && sourceDeleted == true ? targetInstanceId : nil }
+  var keptTargetId: String? { state == "failed" && isSettled && sourceDeleted == true ? targetInstanceId : nil }
+  /// It failed with no new computer to go on to.
+  var failedForGood: Bool { state == "failed" && isSettled && keptTargetId == nil }
   /// The key of the size it moves to (`cloudSizeKey`).
   var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
   /// The server still lets the person cancel it: its copy hasn't started.
@@ -1656,6 +1660,36 @@ struct CloudServerMove: Decodable, Equatable, Identifiable {
   var kindWords: String { toFull ? "a full computer" : "a standard computer" }
   /// Whether it moves this computer, from it or onto it.
   func involves(_ instanceId: String) -> Bool { sourceInstanceId == instanceId || targetInstanceId == instanceId }
+}
+
+/// How the change an agent asked for ended, as its chat is told
+/// (`cloudTierRequestEndArgs`): `online`, `failed` or `cancelled`.
+struct CloudTierRequestEnd: Equatable {
+  let outcome: String
+  /// A failed change's reason.
+  var error: String? = nil
+  /// A failed move that left only the new computer: there is nothing to retry.
+  var keptTarget = false
+
+  /// The end's fields of `cloud.tier_request_answer`. An older machine ignores `keptTarget`.
+  var fields: [String: Any] {
+    var out: [String: Any] = ["outcome": outcome]
+    if outcome == "failed", let error, !error.isEmpty { out["error"] = error }
+    if keptTarget { out["keptTarget"] = true }
+    return out
+  }
+}
+
+extension CloudTierRequestEnd {
+  /// A move's end; nil while it runs, and while the server still settles which computer a failed one leaves.
+  init?(_ move: CloudServerMove) {
+    guard move.isSettled else { return nil }
+    self.init(
+      outcome: move.state == "done" ? "online" : move.state,
+      error: move.state == "failed" ? move.error ?? cloudPhoneWords(move.message) : nil,
+      keptTarget: move.keptTargetId != nil
+    )
+  }
 }
 
 /// What `POST /cloud/instances/:id/exec` answered. An answer missing a part reads as a failed run.

@@ -50,7 +50,7 @@ struct CloudMachineScreen: View {
       } else if store.phase == .loading {
         ADELoadingStateView(title: "Loading computer…")
           .containerRelativeFrame(.vertical)
-      } else if let move = store.move(for: shownId), move.state != "failed" || move.keptTargetId != nil {
+      } else if let move = store.move(for: shownId), !move.failedForGood {
         // The move deleted this computer and hasn't said it's done yet: its card until it does. Or
         // the move failed after this computer went, and its card opens the new one it kept.
         CloudMoveCard(store: store, move: move, onOpenKept: openKept)
@@ -90,8 +90,9 @@ struct CloudMachineScreen: View {
       // A move of this computer deletes it before it says it's done, and its
       // ending reads the lists before it is noted as ended: go on to the new
       // computer when the lists have it, else wait for the move's end below.
-      if let move = store.move(for: shownId), move.state != "failed" || move.keptTargetId != nil, move.sourceInstanceId == shownId {
-        if let target = move.targetInstanceId, store.machine(target) != nil {
+      if let move = store.move(for: shownId), !move.failedForGood, move.sourceInstanceId == shownId {
+        // Not while a failed move settles: the new computer may be the one that goes.
+        if !move.isUndoing, let target = move.targetInstanceId, store.machine(target) != nil {
           if store.selectedId == shownId { store.selectedId = target }
           movedTo = target
         }
@@ -146,7 +147,7 @@ struct CloudMoveCard: View {
   /// What a failed move left when the server gave no reason.
   private var failedSentence: String {
     cloudPhoneWords(move.error) ?? (move.keptTargetId == nil
-      ? "\(Brand.cloudName) couldn't finish the move.\(move.sourceDeleted == true ? "" : " The computer stays as it was.")"
+      ? "\(Brand.cloudName) couldn't finish the move.\(move.sourceDeleted == true || move.isUndoing ? "" : " The computer stays as it was.")"
       : "The old computer was deleted before the move finished, so \(Brand.name) kept the new one with the files that arrived.")
   }
 
@@ -206,8 +207,8 @@ struct CloudMoveCard: View {
       }
     }
     // Keyed on the move's id: a newer read of the same move keeps one follow.
-    .task(id: move.isFinished && !move.isUndoing ? nil : move.moveId) {
-      guard !move.isFinished || move.isUndoing else { return }
+    .task(id: move.isSettled ? nil : move.moveId) {
+      guard !move.isSettled else { return }
       await store.followMove(move.moveId)
     }
   }

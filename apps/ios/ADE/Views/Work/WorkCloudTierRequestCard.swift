@@ -21,8 +21,8 @@ struct WorkCloudTierRequestFacts: Equatable {
   let requestId: String
   let instanceId: String
   let computerName: String
-  /// Keys of the two sizes (`cloudSizeKey`): a tier, or a shape id for a size with none.
-  /// The machine leaves the size it has now out when that has no tier: `cloudSizeChange` then goes by the computer.
+  /// Keys of the two sizes (`cloudSizeKey`): a tier, or a shape id for a size with none, as the rows' details say.
+  /// The machine leaves out a size it doesn't know the computer by: `cloudSizeChange` then goes by the computer.
   let fromSizeKey: String?
   let fromLabel: String?
   let toSizeKey: String
@@ -45,8 +45,7 @@ struct WorkCloudTierRequestFacts: Equatable {
     self.requestId = requestId
     self.instanceId = instanceId
     computerName = computer.text
-    // The size's own id beside its tier (`toShapeId`); a card without it names a tier only.
-    toSizeKey = cloudSizeKey(shapeId: row("tier_request_shape")?.detail, sizeId: sizeId) ?? sizeId
+    toSizeKey = cloudSizeKey(shapeId: nil, sizeId: sizeId) ?? sizeId
     toLabel = row("tier_request_to_label").flatMap { nonEmptyTrimmed($0.text) } ?? sizeId
     let from = row("tier_request_from")
     fromSizeKey = cloudSizeKey(shapeId: nil, sizeId: from?.detail)
@@ -176,102 +175,98 @@ final class WorkCloudTierRequestRuns: ObservableObject {
       tierRequestLog.notice("tier_request answer=now failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
 
-    let outcome: (end: String, error: String?)
+    /// Nil: still going on the server when this stopped following it.
+    let ended: CloudTierRequestEnd?
     if change == .move {
       runs[facts.requestId] = .working("Moving \(facts.computerName) to \(tier.withArticle). It takes a few minutes.")
       let request = sync.cloudTierRequestChatPin(sessionId: sessionId).map {
         CloudMoveChatRequest(requestId: facts.requestId, chatSessionId: sessionId, pin: $0)
       }
-      outcome = await runMove(client: client, facts: facts, tier: tier, request: request)
+      ended = await runMove(client: client, facts: facts, tier: tier, request: request)
     } else {
       runs[facts.requestId] = .working("Changing \(facts.computerName) to \(tier.label). It restarts on the new size.")
       let result = await client.changeSize(instanceId: facts.instanceId, to: tier)
-      outcome = result.ok
+      ended = result.ok
         ? await waitForSize(client: client, facts: facts, tier: tier, wasAwake: box.status == "running")
-        : ("failed", cloudPhoneWords(result.message) ?? result.message)
+        : CloudTierRequestEnd(outcome: "failed", error: cloudPhoneWords(result.message) ?? result.message)
     }
-    switch outcome.end {
+    guard let end = ended else {
+      // Nothing to tell yet; whoever follows it there tells the chat.
+      runs[facts.requestId] = .done("The move is still running. Follow it on the \(Brand.cloudName) page.")
+      return
+    }
+    switch end.outcome {
     case "online":
       runs[facts.requestId] = .done("\(facts.computerName) is on \(tier.label) now.")
       ADEHaptics.success()
     case "cancelled":
       runs[facts.requestId] = .done("The change was cancelled. \(facts.computerName) kept its size.")
-    case "running":
-      // Still going on the server: nothing to tell yet; whoever follows it there tells the chat.
-      runs[facts.requestId] = .done(outcome.error ?? "The move is still running. Follow it on the \(Brand.cloudName) page.")
-      return
     default:
-      runs[facts.requestId] = .failed("The change to \(tier.label) stopped\(outcome.error.map { ": \(cloudWithoutStop($0))" } ?? "").")
+      let stopped = "The change to \(tier.label) stopped\(end.error.map { ": \(cloudWithoutStop($0))" } ?? "")."
+      // Only the new computer is left: nothing to try again.
+      runs[facts.requestId] = end.keptTarget ? .done("\(stopped) \(facts.computerName) is on the new computer now.") : .failed(stopped)
       ADEHaptics.error()
     }
-    await tellEnd(sync: sync, facts: facts, sessionId: sessionId, outcome: outcome)
+    await tellEnd(sync: sync, facts: facts, sessionId: sessionId, end: end)
   }
 
   /// A resize the server took, followed until the computer reads the new CPU
   /// and memory (and runs again, when it was awake): then it is online.
-  private func waitForSize(client: CloudServerClient, facts: WorkCloudTierRequestFacts, tier: CloudPhoneTier, wasAwake: Bool) async -> (end: String, error: String?) {
+  private func waitForSize(client: CloudServerClient, facts: WorkCloudTierRequestFacts, tier: CloudPhoneTier, wasAwake: Bool) async -> CloudTierRequestEnd {
     let since = Date()
     while Date().timeIntervalSince(since) < resizeWaitMaxSeconds {
       if let box = try? await client.instance(facts.instanceId), let size = box.resources,
          size.cpu == tier.cpu, size.memory == tier.memoryGb, !wasAwake || box.status == "running" {
-        return ("online", nil)
+        return CloudTierRequestEnd(outcome: "online")
       }
       try? await Task.sleep(nanoseconds: pollSeconds * 1_000_000_000)
     }
-    return ("failed", "It isn't back on \(tier.label) after 10 minutes. Check it on the \(Brand.cloudName) page")
+    return CloudTierRequestEnd(outcome: "failed", error: "It isn't back on \(tier.label) after 10 minutes. Check it on the \(Brand.cloudName) page")
   }
 
-  /// The server's move to the other kind, followed until it ends. A move that
+  /// The server's move to the other kind, followed until it ends, and a failed
+  /// one until the server settled which computer stays; nil when it takes longer. A move that
   /// waits on the person's approval shows on the ADE Cloud page. The request
   /// rides on the move's record, so the desktop and ADE Web tell the chat too.
-  private func runMove(client: CloudServerClient, facts: WorkCloudTierRequestFacts, tier: CloudPhoneTier, request: CloudMoveChatRequest?) async -> (end: String, error: String?) {
+  private func runMove(client: CloudServerClient, facts: WorkCloudTierRequestFacts, tier: CloudPhoneTier, request: CloudMoveChatRequest?) async -> CloudTierRequestEnd? {
     let moveId = UUID().uuidString.lowercased()
     var record: CloudServerMove
     do {
       record = try await client.startMove(instanceId: facts.instanceId, to: tier.full ? "full" : "standard", size: cloudSizeFields(tier.id, in: [tier]), moveId: moveId, request: request)
     } catch CloudServerClient.Failure.noAccess {
-      return ("failed", cloudPhoneKindChangeReason(to: tier))
+      return CloudTierRequestEnd(outcome: "failed", error: cloudPhoneKindChangeReason(to: tier))
     } catch {
-      return ("failed", cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't start the move")
+      return CloudTierRequestEnd(outcome: "failed", error: cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't start the move")
     }
     // The server answers a move already running for this computer instead: not this request's.
     guard record.moveId.lowercased() == moveId else {
-      return ("failed", "Another change of this computer is already running. Follow it on the \(Brand.cloudName) page")
+      return CloudTierRequestEnd(outcome: "failed", error: "Another change of this computer is already running. Follow it on the \(Brand.cloudName) page")
     }
     let since = Date()
-    while !record.isFinished, Date().timeIntervalSince(since) < moveWaitMaxSeconds {
-      if record.approval != nil {
+    while !record.isSettled, Date().timeIntervalSince(since) < moveWaitMaxSeconds {
+      if record.isUndoing {
+        runs[facts.requestId] = .working("The move stopped. \(Brand.name) is cleaning up…")
+      } else if record.approval != nil {
         runs[facts.requestId] = .working("The move waits for you. Finish it on the \(Brand.cloudName) page.")
       }
       try? await Task.sleep(nanoseconds: pollSeconds * 1_000_000_000)
       if let fresh = try? await client.move(record.moveId) { record = fresh }
     }
-    switch record.state {
-    case "done": return ("online", nil)
-    case "cancelled": return ("cancelled", nil)
-    case "failed": return ("failed", record.error ?? cloudPhoneWords(record.message))
-    default: return ("running", "The move is still running. Follow it on the \(Brand.cloudName) page.")
-    }
+    return CloudTierRequestEnd(record)
   }
 
   /// How the change ended, to the chat's own machine, tried again while that
   /// computer comes back from its restart (or the chat shows up on the new
   /// computer after a move: the route is read again on every try).
-  private func tellEnd(sync: SyncService, facts: WorkCloudTierRequestFacts, sessionId: String, outcome: (end: String, error: String?)) async {
+  private func tellEnd(sync: SyncService, facts: WorkCloudTierRequestFacts, sessionId: String, end: CloudTierRequestEnd) async {
     var attempt = 0
     while true {
       do {
-        try await sync.answerCloudTierRequest(
-          chatSessionId: sessionId,
-          requestId: facts.requestId,
-          answer: "now",
-          outcome: outcome.end,
-          error: outcome.end == "failed" ? outcome.error : nil
-        )
+        try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now", end: end)
         return
       } catch {
         guard attempt < tellRetrySeconds.count else {
-          tierRequestLog.notice("tier_request tell_end failed outcome=\(outcome.end, privacy: .public) error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+          tierRequestLog.notice("tier_request tell_end failed outcome=\(end.outcome, privacy: .public) error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
           return
         }
         try? await Task.sleep(nanoseconds: tellRetrySeconds[attempt] * 1_000_000_000)

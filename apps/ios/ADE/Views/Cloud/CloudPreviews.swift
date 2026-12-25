@@ -1180,7 +1180,6 @@ private struct CloudTierRequestChatFixture: View {
       "rows": [
         ["key": "tier_request_computer", "icon": "info", "text": computer, "detail": computer],
         ["key": "tier_request_size", "icon": "info", "text": "8 credits an hour on Medium", "detail": "medium"],
-        ["key": "tier_request_shape", "icon": "info", "text": "c-4x8", "detail": "c-4x8"],
         ["key": "tier_request_to_label", "icon": "info", "text": "Medium"],
         ["key": "tier_request_reason", "icon": "info", "text": "The build is done; the tests run fine on a Medium."],
       ],
