@@ -293,11 +293,9 @@ final class MachineDesktopPlayerController: ObservableObject {
       subscriptionId: UUID().uuidString,
       viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
       hostName: name,
-      machineDesktop: target
+      machineDesktop: target,
+      defaultVirtualDisplay: desktop.platform != "win32"
     )
-    // Windows shares the selected monitor as-is. Preserve an already-fitted
-    // virtual display when joining so taking control does not tear it down.
-    if desktop.platform == "win32" { session.wantsVirtualDisplay = desktop.displayMode == "virtual" }
   }
 
   // MARK: - Lifecycle binding
