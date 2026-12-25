@@ -531,7 +531,11 @@ export function createClaudeSubprocessReaper(args: {
 
   const upsertRegistryRecord = (record: ClaudeSubprocessRecord): void => {
     if (!registryPath) return;
-    writeRegistry([...withoutPid(readRegistry(), record.pid), record]);
+    // This Claude has the pid now, so an older one with it is gone: nothing may
+    // stop this one from that record, also not another DAEX on this computer.
+    const others = withoutPid(readRegistry(), record.pid).map((entry) =>
+      entry.pid === record.pid ? { ...entry, goneSinceMs: entry.goneSinceMs ?? Date.now() } : entry);
+    writeRegistry([...others, record]);
   };
 
   /** Windows: by when this Claude's owner was dead, if it is the brain that crashed; else undefined. */

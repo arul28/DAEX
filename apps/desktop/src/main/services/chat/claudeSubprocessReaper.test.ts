@@ -882,7 +882,7 @@ describe("createClaudeSubprocessReaper", () => {
     taskkill.capture = [];
     vi.useFakeTimers();
     try {
-      createClaudeSubprocessReaper({
+      const reaper = createClaudeSubprocessReaper({
         logger: createLogger(),
         platform: "win32",
         registryPath,
@@ -894,7 +894,15 @@ describe("createClaudeSubprocessReaper", () => {
       });
       // The mark for the orphan cleanup: from this reaper, or meanwhile from the one of another open project.
       const marked = { ...record, goneSinceMs: Date.now(), ownerAliveUntilMs: createdAt + 60_000 };
-      if (!marksItself) fs.writeFileSync(registryPath, JSON.stringify([marked]));
+      if (marksItself) {
+        // First a new Claude gets the pid: no DAEX on this computer may stop that one from the old record.
+        const next = createProcess(7300);
+        reaper.register(next, { sessionId: "chat-new", laneId: "lane-1", cwd: "C:\\lane" }, "claude.exe", []);
+        expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))[0]).toEqual({ ...record, goneSinceMs: Date.now() });
+        next.emitExit();
+      } else {
+        fs.writeFileSync(registryPath, JSON.stringify([marked]));
+      }
       // `node.exe` proves nothing: a shim's Claude and the person's own program both run as it.
       taskkill.capture.shift()!.done(tasklistError, '"node.exe","7300","Console","1","12,345 K"');
       await vi.advanceTimersByTimeAsync(0);
