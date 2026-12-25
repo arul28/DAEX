@@ -759,12 +759,30 @@ async function main() {
         );
         promptTargets.push([pid, promptPath]);
       }
-      const res = spawnSync(process.execPath, [tsxCli, path.join(here, "render-context.ts"), renderOut, repoRoot, shell, variantDir], {
-        cwd: path.join(repoRoot, "apps/desktop"),
-        encoding: "utf8",
-        // POSIX tsx opens `${TMPDIR}/tsx-${uid}/${pid}.pipe`, which exceeds macOS's 104-byte SUN_LEN limit under long /var/folders paths.
-        ...(process.platform !== "win32" ? { env: { ...process.env, TMPDIR: "/tmp" } } : {}),
-      });
+      // Per-invocation short POSIX TMPDIR keeps tsx's IPC socket well under macOS's 104-byte SUN_LEN
+      // limit and avoids PID-namespace EADDRINUSE collisions, falling back gracefully if `/tmp` is read-only.
+      let tsxTmpDir = null;
+      let tsxTmpOwned = false;
+      if (!isWin) {
+        try {
+          tsxTmpDir = fs.mkdtempSync("/tmp/fe-");
+          tsxTmpOwned = true;
+        } catch {
+          tsxTmpDir = os.tmpdir();
+        }
+      }
+      let res;
+      try {
+        res = spawnSync(process.execPath, [tsxCli, path.join(here, "render-context.ts"), renderOut, repoRoot, shell, variantDir], {
+          cwd: path.join(repoRoot, "apps/desktop"),
+          encoding: "utf8",
+          ...(tsxTmpDir ? { env: { ...process.env, TMPDIR: tsxTmpDir } } : {}),
+        });
+      } finally {
+        if (tsxTmpOwned && tsxTmpDir) {
+          try { fs.rmSync(tsxTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
       if (res.status !== 0) {
         throw new Error(`render-context failed (${variant}/${shell}): ${res.stderr || res.stdout}`);
       }

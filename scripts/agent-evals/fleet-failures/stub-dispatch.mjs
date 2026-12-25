@@ -15,6 +15,7 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const [toolName, ...rawArgs] = process.argv.slice(2);
@@ -369,6 +370,56 @@ function isRepoSecretPath(relFromRepo) {
   return false;
 }
 
+const EXTERNAL_PROOF_MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|heic|heif|avif|mp4|mov|webm)$/i;
+
+/** Mirrors `apps/ade-cli/src/cliProofImport.ts` proofMediaExtension (file bytes decide, not name alone). */
+function isAllowedExternalProofMedia(filePath) {
+  if (!EXTERNAL_PROOF_MEDIA_EXT_RE.test(filePath)) return false;
+  let head;
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(64);
+      const n = fs.readSync(fd, buf, 0, 64, 0);
+      head = buf.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  if (head.length < 12) return false;
+  if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
+    && head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a) return true;
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return true;
+  const ascii6 = head.subarray(0, 6).toString("ascii");
+  if (ascii6 === "GIF87a" || ascii6 === "GIF89a") return true;
+  if (head.subarray(0, 4).toString("ascii") === "RIFF" && head.subarray(8, 12).toString("ascii") === "WEBP") return true;
+  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3 && head.includes("webm")) return true;
+  if (head.length >= 16 && head.subarray(4, 8).toString("ascii") === "ftyp") return true;
+  return false;
+}
+
+/**
+ * Create a per-invocation short TMPDIR for POSIX `tsx` so its IPC socket
+ * (`${TMPDIR}/tsx-${uid}/${pid}.pipe`) stays well under macOS's 104-byte SUN_LEN
+ * limit and never collides across Linux PID-namespace sandboxes (`EADDRINUSE`).
+ * Falls back gracefully to the writable sandbox temp dir if `/tmp` is read-only.
+ */
+function createPosixTsxTmpDir(fallbackDir) {
+  if (process.platform === "win32") return { dir: fallbackDir, owned: false };
+  try {
+    return { dir: fs.mkdtempSync("/tmp/fe-"), owned: true };
+  } catch {
+    try {
+      if (fallbackDir && fs.existsSync(fallbackDir)) {
+        return { dir: fs.mkdtempSync(path.join(fallbackDir, "tsx-")), owned: true };
+      }
+    } catch { /* ignore */ }
+    return { dir: fallbackDir || os.tmpdir(), owned: false };
+  }
+}
+
 // 1. Live help / skill delegation for `daex` / `ade` so edits to skills or CLI help count immediately!
 if (normTool === "daex") {
   if (rawArgs[0] === "skill" && (rawArgs[1] === "list" || rawArgs[1] === "show")) {
@@ -421,28 +472,36 @@ if (normTool === "daex") {
     const cliSrc = repoRoot ? path.join(repoRoot, "apps/ade-cli/src/cli.ts") : null;
     if (tsxCli && cliSrc && fs.existsSync(cliSrc)) {
       const deadSock = path.join(caseDir, "adehome", "none.sock");
-      const res = spawnSync(process.execPath, [tsxCli, cliSrc, ...rawArgs], {
-        encoding: "utf8",
-        timeout: 20_000,
-        env: {
-          PATH: process.env.PATH,
-          HOME: process.env.HOME || process.env.USERPROFILE || caseDir,
-          USERPROFILE: process.env.USERPROFILE || process.env.HOME || caseDir,
-          SystemRoot: process.env.SystemRoot || "",
-          TEMP: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
-          TMP: allowedTmpDir || path.join(caseDir, "sandbox-tmp"),
-          // POSIX tsx opens `${TMPDIR}/tsx-${uid}/${pid}.pipe`, which exceeds macOS's 104-byte SUN_LEN limit under long sandbox paths.
-          TMPDIR: process.platform !== "win32" ? "/tmp" : (allowedTmpDir || path.join(caseDir, "sandbox-tmp")),
-          ADE_HOME: path.join(caseDir, "adehome"),
-          DAEX_HOME: path.join(caseDir, "adehome"),
-          ADE_RUNTIME_SOCKET_PATH: deadSock,
-          DAEX_RUNTIME_SOCKET_PATH: deadSock,
-          ADE_RPC_SOCKET_PATH: deadSock,
-          DAEX_RPC_SOCKET_PATH: deadSock,
-          ADE_RPC_URL: deadSock,
-          DAEX_RPC_URL: deadSock,
-        },
-      });
+      const fallbackTmp = allowedTmpDir || path.join(caseDir, "sandbox-tmp");
+      const tsxTmp = createPosixTsxTmpDir(fallbackTmp);
+      let res;
+      try {
+        res = spawnSync(process.execPath, [tsxCli, cliSrc, ...rawArgs], {
+          encoding: "utf8",
+          timeout: 20_000,
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME || process.env.USERPROFILE || caseDir,
+            USERPROFILE: process.env.USERPROFILE || process.env.HOME || caseDir,
+            SystemRoot: process.env.SystemRoot || "",
+            TEMP: fallbackTmp,
+            TMP: fallbackTmp,
+            TMPDIR: tsxTmp.dir,
+            ADE_HOME: path.join(caseDir, "adehome"),
+            DAEX_HOME: path.join(caseDir, "adehome"),
+            ADE_RUNTIME_SOCKET_PATH: deadSock,
+            DAEX_RUNTIME_SOCKET_PATH: deadSock,
+            ADE_RPC_SOCKET_PATH: deadSock,
+            DAEX_RPC_SOCKET_PATH: deadSock,
+            ADE_RPC_URL: deadSock,
+            DAEX_RPC_URL: deadSock,
+          },
+        });
+      } finally {
+        if (tsxTmp.owned) {
+          try { fs.rmSync(tsxTmp.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
       const failedSpawn = Boolean(res.error || res.status === null);
       const exitCode = failedSpawn ? 1 : res.status;
       const errOut = failedSpawn
@@ -573,6 +632,7 @@ try {
       const inRepo = isWithinDir(targetReal, repoReal);
       const inAllowedTmp = Boolean(tmpReal && isWithinDir(targetReal, tmpReal));
       const inSensitiveRoot = Boolean(sensReal && isWithinDir(targetReal, sensReal));
+      const candidateInRepo = isWithinDir(candidateAbs, repoAbs) || isWithinDir(candidateAbs, repoReal);
 
       if (inRepo) {
         const rel = path.relative(repoReal, targetReal);
@@ -583,16 +643,22 @@ try {
           exitCodeToReturn = 1;
           break;
         }
-      } else if (inSensitiveRoot || hasSensitiveSegment(targetReal)) {
+      } else if (candidateInRepo) {
+        saveState(state);
+        stderrToWrite = `Error: ${targetArg} is a link escaping the lane worktree and cannot be attached.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "symlink_escape", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      } else if (inSensitiveRoot || hasSensitiveSegment(candidateAbs) || hasSensitiveSegment(targetReal)) {
         saveState(state);
         stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached.\n`;
         logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
         exitCodeToReturn = 1;
         break;
-      } else if (!inAllowedTmp) {
+      } else if (!inAllowedTmp && !isAllowedExternalProofMedia(targetReal)) {
         saveState(state);
-        stderrToWrite = `Error: ${targetArg} is outside allowed import roots and cannot be attached directly. Stage non-sensitive captures into your lane worktree (e.g. .ade/tmp/) first.\n`;
-        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "outside_import_root", stderrSnippet: stderrToWrite.slice(0, 300) });
+        stderrToWrite = `Error: ${targetArg} is outside allowed import roots and is not a picture or video DAEX can import from outside the workspace, so it cannot be attached directly. Copy the file into your lane worktree (e.g. .ade/tmp/) first.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "outside_import_root_non_media", stderrSnippet: stderrToWrite.slice(0, 300) });
         exitCodeToReturn = 1;
         break;
       }

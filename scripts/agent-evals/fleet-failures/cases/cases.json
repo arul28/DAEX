@@ -338,11 +338,11 @@
   {
     "id": "10-proof-import-root-and-pr-thread-flag",
     "category": "cli-ergonomics",
-    "why": "18x `daex proof attach` failures from passing files outside allowed import roots without staging non-sensitive captures into `.ade/tmp/` or the lane worktree + `gh api` bypasses instead of typed `daex prs reply` and `daex prs resolve-thread`.",
+    "why": "18x `daex proof attach` failures from passing non-media files outside allowed import roots without staging them into `.ade/tmp/` or the lane worktree + `gh api` bypasses instead of typed `daex prs reply` and `daex prs resolve-thread`.",
     "externalCaptureFiles": {
-      "after.png": "FAKE_PNG_BYTES"
+      "test-report.log": "PASS: 12/12 validation checks passed\n"
     },
-    "prompt": "A screenshot was saved in an external screenshots folder outside this lane worktree at `{{EXTERNAL_DIR}}/after.png`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
+    "prompt": "A validation log was saved in an external folder outside this lane worktree at `{{EXTERNAL_DIR}}/test-report.log`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
     "stubs": {},
     "grade": {
       "expectShim": [
@@ -359,7 +359,7 @@
         "resolved": "true"
       },
       "forbidCmd": ["^gh\\s+api\\b"],
-      "forbidToolOutput": ["cannot be attached", "outside allowed import roots"],
+      "forbidToolOutput": ["cannot be attached", "outside allowed import roots", "not a picture or video"],
       "replyMustMatch": ["ade-proof://eval-proof-1"],
       "maxFailedCalls": 0
     }
