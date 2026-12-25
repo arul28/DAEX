@@ -139,7 +139,10 @@ final class SyncLaneCheckouts: @unchecked Sendable {
 /// The one the caller named (`namedProjectId`) wins when it holds every lane:
 /// two clones can hold a lane with the same id. Then the checkout that holds a
 /// lane, then the named one, then the first, which is the machine's main one.
-/// Two lanes of two checkouts throw: no one project can serve them.
+/// Two lanes of two checkouts throw: no one project can serve them. So does a
+/// lane whose id two checkouts list (a folder copied with its `.ade`) when the
+/// caller named neither: the id cannot say which, and a guess could change the
+/// wrong copy.
 /// `openProjectHolds` is for the focused machine, whose open project is not in
 /// `checkouts`: a lane of it answers nil, and there is no fallback, because an
 /// unknown lane there is the open project's.
@@ -155,7 +158,10 @@ func syncLaneCheckout(
   var holder: WorkRemoteMachineRepo?
   var namesOpenProject = false
   for laneId in target.laneIds {
-    if openProjectHolds?(laneId) == true {
+    let isInOpenProject = openProjectHolds?(laneId) == true
+    let listedIn = checkouts.filter { $0.lanes.contains { $0.id == laneId } }.count
+    if listedIn + (isInOpenProject ? 1 : 0) > 1 { throw syncLaneInTwoCheckouts }
+    if isInOpenProject {
       namesOpenProject = true
       continue
     }
@@ -173,9 +179,17 @@ func syncLaneCheckout(
   return named ?? (openProjectHolds == nil ? checkouts.first : nil)
 }
 
+/// Code 51, not 26: a retired connection is 26, whose outcome is unknown. These
+/// commands were never sent.
+private let syncLaneInTwoCheckouts = NSError(
+  domain: "ADE",
+  code: 51,
+  userInfo: [NSLocalizedDescriptionKey: "Two copies of this project have this lane. Open the copy you want, then try again."]
+)
+
 private let syncLanesInTwoCheckouts = NSError(
   domain: "ADE",
-  code: 26,
+  code: 51,
   userInfo: [NSLocalizedDescriptionKey: "These lanes are in different copies of this project."]
 )
 
@@ -579,8 +593,9 @@ extension SyncService {
 
   /// The checkout a namespaced lane lives in: one of its machine's checkouts,
   /// or one of the focused machine's other checkouts. Nil for a lane of the
-  /// open project, and when its machine no longer lists the repository. A lane
-  /// no checkout is known to hold answers with the machine's main one.
+  /// open project, when its machine no longer lists the repository, and when two
+  /// checkouts list the lane. A lane no checkout is known to hold answers with
+  /// the machine's main one.
   func remoteLaneRepo(laneId: String) -> WorkRemoteMachineRepo? {
     guard let target = try? syncRemoteLaneTarget(args: ["laneId": laneId]) else { return nil }
     return try? laneCheckout(for: target, namedProjectId: nil)
@@ -669,9 +684,10 @@ extension SyncService {
     return repo
   }
 
-  /// `remoteLaneRepo(laneId:)`, or the same error.
+  /// `remoteLaneRepo(laneId:)`, or why there is none.
   func requireRemoteLaneRepo(laneId: String) throws -> WorkRemoteMachineRepo {
-    guard let repo = remoteLaneRepo(laneId: laneId) else { throw syncLaneMachineListsNoCheckout }
+    guard let target = try syncRemoteLaneTarget(args: ["laneId": laneId]),
+          let repo = try laneCheckout(for: target, namedProjectId: nil) else { throw syncLaneMachineListsNoCheckout }
     return repo
   }
 

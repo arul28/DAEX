@@ -75,10 +75,11 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(try owner(["lane-new"]), "main")
     XCTAssertThrowsError(try owner(["lane-main", "lane-clone"]), "No one project can serve both.")
 
-    // Two clones with a lane of the same id: the one the caller named has it.
+    // Two clones with a lane of the same id: the one the caller named, never a guess.
     checkouts = [try checkout("main", lanes: ["lane-both"]), try checkout("clone", lanes: ["lane-both", "lane-clone"])]
     XCTAssertEqual(try owner(["lane-both"], named: "clone"), "clone")
-    XCTAssertEqual(try owner(["lane-both"]), "main")
+    XCTAssertThrowsError(try owner(["lane-both"]))
+    XCTAssertThrowsError(try owner(["lane-clone"], openProject: ["lane-clone"]))
 
     // On the open computer the open project keeps its own and unknown lanes.
     XCTAssertEqual(try owner(["lane-clone"], openProject: ["lane-open"]), "clone")

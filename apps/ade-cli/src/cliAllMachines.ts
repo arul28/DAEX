@@ -82,17 +82,19 @@ function repositoryCheckouts(
     match !== routed && !match.worktree && match.exists !== false && match.catalogVisibility !== "system")];
 }
 
-/** What one row of a list is about, so a chat two folders both list shows once. */
+/** The chat a row is about, so a chat two folders both list shows once. */
 function listRowId(row: JsonObject): string | null {
   return asString(row.sessionId) ?? asString(row.id);
 }
 
 /**
- * One machine's rows from its folders, in order: a chat or lane an earlier
- * folder already listed is left out of a later one. Rows of one folder are kept
- * as they are (an inbox can hold two questions of one chat).
+ * One machine's rows from its folders, in order: a chat an earlier folder
+ * already listed is left out of a later one. Rows of one folder are kept as
+ * they are (an inbox can hold two questions of one chat). Lanes all stay: a
+ * folder copied with its `.ade` holds its own lane under the same id.
  */
-function mergeCheckoutRows(lists: JsonObject[][]): JsonObject[] {
+function mergeCheckoutRows(kind: MachineListKind, lists: JsonObject[][]): JsonObject[] {
+  if (kind === "lanes") return lists.flat();
   const listed = new Set<string>();
   return lists.flatMap((rows) => {
     const kept = rows.filter((row) => {
@@ -222,7 +224,7 @@ export async function executePlanOnAllMachines(
           (error): JsonObject[] => [{ [MACHINE_ROW_KEY]: localName, [MACHINE_PROJECT_ROW_KEY]: label, unavailable: failureCause(error) }],
         );
       }),
-    ]).then(mergeCheckoutRows),
+    ]).then((lists) => mergeCheckoutRows(kind, lists)),
     ...machines
       .filter((machine) => machine.isThisMachine !== true)
       .map(async (machine): Promise<JsonObject[]> => {
@@ -247,7 +249,7 @@ export async function executePlanOnAllMachines(
             { label: nameThere, projectId: routed!.projectId },
             ...others.map((checkout) => ({ label: projectLabel(checkout, nameThere), projectId: checkout.projectId })),
           ];
-        return mergeCheckoutRows(await Promise.all(reads.map(async ({ label, projectId }): Promise<JsonObject[]> => {
+        return mergeCheckoutRows(kind, await Promise.all(reads.map(async ({ label, projectId }): Promise<JsonObject[]> => {
           try {
             const value = await executePlan(plan, { ...single, machine: selector, ...(projectId ? { machineProject: projectId } : {}) });
             keepReportExtras(value, name, false);
