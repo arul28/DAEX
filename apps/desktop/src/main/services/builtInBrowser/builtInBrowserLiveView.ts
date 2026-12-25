@@ -342,8 +342,9 @@ export function createBuiltInBrowserLiveView(deps: {
             deps.logger()?.debug("built_in_browser.live_input_failed", { tabId, kind: event.t, err: errorMessage(error) });
             continue;
           }
-          if (event.t !== "ptr") deps.keepTabForPerson(tab, event.t === "wheel" ? "scroll" : "typed");
-          else if (event.p === "down") deps.keepTabForPerson(tab, "input");
+          if (event.t !== "ptr" || event.p === "down") {
+            deps.keepTabForPerson(tab, event.t === "wheel" ? "scroll" : event.t === "text" ? "typed" : "input");
+          }
         }
         return { ok: true };
       });

@@ -723,10 +723,10 @@ export type BrowserTabState = {
    */
   keptByPerson: boolean;
   /**
-   * The chat that holds this tab may load another page over this one: an agent
-   * opened it, or a person gave it to the chat (attached it, or handed it back
-   * after a sign-in), and no person has clicked or typed in it since. Scrolling
-   * to read along does not count.
+   * The chat that holds this tab (or the outside app that opened it) may load
+   * another page over this one: an agent opened it, or a person gave it to the
+   * chat (attached it, or handed it back after a sign-in), and no person has
+   * clicked or typed in it since. Scrolling to read along does not count.
    */
   ownerMayReplace: boolean;
   /** A person typed in the page now on this tab. */
@@ -902,6 +902,13 @@ export type BuiltInBrowserHandoffLifecycleEvent =
 
 /** What a person did on a tab: typed or clicked in the page, scrolled it, or pressed Keep. */
 type PersonUse = "typed" | "input" | "scroll" | "keep";
+
+function personKeyUse(input: Electron.Input): PersonUse {
+  if (/^(PageUp|PageDown|Shift|Control|Alt|AltGraph|Meta|CapsLock)$/.test(input.key)) return "scroll";
+  // AltGr arrives as Control+Alt and types a character. A paste types too.
+  const shortcut = input.meta || (input.control && !input.alt);
+  return (shortcut ? /^[vx]$/i : /^(.|Process|Backspace|Delete)$/u).test(input.key) ? "typed" : "input";
+}
 
 type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {
   startedAtMs: number;
@@ -3175,7 +3182,8 @@ function createBuiltInBrowserWindowService(args: {
   /** What outside apps opened, less what the person sent elsewhere since. */
   const outsideAppTabs = new WeakSet<BrowserTabState>();
   const outsideAppWorksIn = (tab: BrowserTabState): boolean =>
-    outsideAppTabs.has(tab) && !tab.ownerChatSessionId && !tab.ownerLaneId;
+    outsideAppTabs.has(tab) && !tab.ownerChatSessionId && !tab.ownerLaneId
+    && !tab.handoff?.previousOwner.chatSessionId && !tab.handoff?.previousOwner.laneId;
   /** One no person used either, so the app may load over it. */
   const isOutsideAppTab = (tab: BrowserTabState): boolean => outsideAppWorksIn(tab) && !tab.keptByPerson;
   /** The tab an outside app last opened, loaded or switched to, until the person sends it elsewhere. */
@@ -3703,9 +3711,8 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return false;
     assertTabLeaseAvailable(tab, input);
-    // What a person gave to one chat is not the next one's to replace. A tab
-    // attached to a draft has no owner until the new chat claims it.
-    if ((tab.ownerChatSessionId || tab.ownerLaneId) && !tabMatchesOwnerInput(tab, input)) tab.ownerMayReplace = isAgentWorkTab(tab);
+    // What a person gave to one chat is not the next one's to replace.
+    if (!tabMatchesOwnerInput(tab, input)) tab.ownerMayReplace = isAgentWorkTab(tab);
     let changed = false;
     let ownerChanged = false;
     if (laneId && laneId !== tab.ownerLaneId) {
@@ -3767,7 +3774,7 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     const laneId = stringOrNull(input.laneId);
     tab.openedBy = chatSessionId || laneId ? "chat" : "human";
-    tab.ownerMayReplace = tab.openedBy === "chat";
+    tab.ownerMayReplace = !isPersonCall(input);
     tab.openedByChatSessionId = chatSessionId;
     tab.openedByLaneId = laneId;
   };
@@ -5124,6 +5131,8 @@ function createBuiltInBrowserWindowService(args: {
       if (!tab || !host || host.isDestroyed() || !host.isFocused()) return;
       if (!visible || tab.id !== activeTabId) return;
       const tabId = tab.id;
+      // Its Paste and Cut report nothing back: a field's menu counts as typing.
+      if (params.isEditable) notePersonUse(tab, "typed");
       // The menu can outlive the page: every action re-finds it first.
       const live = (): BrowserTabState | null => (wc.isDestroyed() ? null : tabById(tabId));
       const runTabAction = (action: (input: BuiltInBrowserTabTargetArgs) => Promise<unknown>) => {
@@ -5374,7 +5383,7 @@ function createBuiltInBrowserWindowService(args: {
       else notePersonUse(tab, use);
     };
     wc.on("before-input-event", (_event, input) => {
-      if (input.type === "keyDown") noteHumanInput(input.control || input.meta ? "input" : "typed");
+      if (input.type === "keyDown") noteHumanInput(personKeyUse(input));
     });
     wc.on("focus", () => {
       const tab = tabForWebContents(wc);
@@ -7694,7 +7703,7 @@ function createBuiltInBrowserWindowService(args: {
     } else {
       return { ok: false };
     }
-    keepTabForPerson(tab, event.type === "scroll" ? "scroll" : event.type === "click" ? "input" : "typed");
+    keepTabForPerson(tab, event.type === "scroll" ? "scroll" : event.type === "text" ? "typed" : "input");
     return { ok: true };
   }
 
@@ -7893,9 +7902,9 @@ function createBuiltInBrowserWindowService(args: {
       tab.ownerClaimedAt = restoredAt;
       tab.ownerLastActiveAt = restoredAt;
       tab.ownerLeaseExpiresAt = new Date(Date.now() + normalizeLeaseTtlMs(null)).toISOString();
-      // Nobody gave it back when the time ran out: they may be typing still.
-      if (endedBy !== "timeout") tab.ownerMayReplace = true;
     }
+    // Nobody gave it back when the time ran out: they may be typing still.
+    if (endedBy !== "timeout") tab.ownerMayReplace = true;
     const traceDraft = beginActionTrace(tab, "handoff-end", {
       reason: handoff.reason,
       endedBy,
@@ -8350,8 +8359,11 @@ function createBuiltInBrowserWindowService(args: {
     // a background open. A tab they are signing in on counts as given, so the
     // open is refused below and does not start a second tab beside it.
     const mayLoadOver = (tab: BrowserTabState): boolean => {
-      if (isOutsideAppCall(input)) return isOutsideAppTab(tab);
-      return isBackground ? isAgentWorkTab(tab) : tab.ownerMayReplace || tab.handoff !== null;
+      const outside = isOutsideAppCall(input);
+      if (outside && !outsideAppWorksIn(tab)) return false;
+      if (tab.handoff) return true;
+      if (isBackground) return !tab.keptByPerson && (outside || isAgentWorkTab(tab));
+      return tab.ownerMayReplace;
     };
     const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab) && mayLoadOver(tab);
     // With no tab named, the page in front is loaded over. That is right for
@@ -8537,8 +8549,9 @@ function createBuiltInBrowserWindowService(args: {
     const laneId = chatSessionId ? stringOrNull(input.laneId) : null;
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
-    // What they typed there is not the chat's to lose.
-    tab.ownerMayReplace = !tab.typedOnPage;
+    // What they typed there is not the chat's to lose. With no chat yet (a
+    // draft), any chat could claim the tab, so it is given to none.
+    tab.ownerMayReplace = chatSessionId !== null && !tab.typedOnPage;
     tab.ownerChatSessionId = chatSessionId;
     tab.ownerLaneId = laneId;
     tab.ownerClaimedAt = chatSessionId ? new Date().toISOString() : null;

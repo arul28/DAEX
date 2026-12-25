@@ -355,14 +355,16 @@ describe("built-in browser — agents beside the person", () => {
     const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
     const open = async (named = {}) =>
       (await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true, ...named })).targetTabId!;
-    const type = () => fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown" });
+    const type = (key: Record<string, unknown> = { key: "a" }) =>
+      fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown", ...key });
     try {
       const first = await open();
       await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
       // Scrolling to read along leaves it the agent's.
       fakes.webContentsInstances[0]!.emit("before-mouse-event", {}, { type: "mouseWheel" });
+      type({ key: "PageDown" });
       expect(await open()).toBe(first);
-      type();
+      type({ key: "v", control: true });
       await expect(open({ tabId: first, background: true })).rejects.toThrow(/used by the person/);
       const second = await open();
       expect(second).not.toBe(first);
@@ -374,6 +376,10 @@ describe("built-in browser — agents beside the person", () => {
       service.handTabToChat({ tabId: first, ...agent });
       expect(await open()).toBe(second);
       await service.navigate({ tabId: first, url: "https://mine.test" });
+      // With a draft that has no chat yet, it is nobody's to replace, whichever chat claims it.
+      service.handTabToChat({ tabId: first, chatSessionId: null });
+      service.claim({ tabId: first, ...agent });
+      expect(await open()).toBe(second);
       service.handTabToChat({ tabId: first, ...agent });
       expect(await open()).toBe(first);
       type();
@@ -383,6 +389,7 @@ describe("built-in browser — agents beside the person", () => {
       service.startHandoff({ tabId: first, ...agent, reason: "sign in" });
       type();
       await expect(open()).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+      await expect(open({ background: true })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
       service.endHandoff({ tabId: first });
       expect(await open()).toBe(first);
     } finally {
@@ -397,7 +404,7 @@ describe("built-in browser — agents beside the person", () => {
       onAgentAccessChange: ({ prompts }) => {
         for (const { id } of prompts.filter((prompt) => !answered.has(prompt.id))) {
           answered.add(id);
-          fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown" });
+          fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown", key: "a" });
           queueMicrotask(() => service.answerAgentAccessPrompt(id, "chat"));
         }
       },
@@ -462,6 +469,12 @@ describe("built-in browser — agents beside the person", () => {
       const first = await service.navigate({ ...app, url: "https://app.test/1" });
       expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
       expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // A sign-in it asked for is not begun again in a second tab, and it goes on there after.
+      service.startHandoff({ ...app, tabId: first.targetTabId, reason: "sign in" });
+      service.keepTab({ tabId: first.targetTabId! });
+      await expect(service.navigate({ ...app, url: "https://app.test/2" })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+      service.endHandoff({ tabId: first.targetTabId! });
+      expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
       // A tab the person used, or gave to a chat, is no longer the app's to load over.
       await service.navigate({ tabId: first.targetTabId, url: "https://mine.test" });
       await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
