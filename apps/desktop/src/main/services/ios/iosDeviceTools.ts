@@ -110,7 +110,8 @@ export type IosDeviceTools = {
   setPermission: (args: IosDeviceToolsPermissionArgs) => Promise<void>;
   sendPush: (args: IosDeviceToolsPushArgs) => Promise<void>;
   openUrl: (deviceUdid: string, url: string) => Promise<void>;
-  launchApp: (deviceUdid: string, bundleId: string, launchArguments?: readonly string[]) => Promise<void>;
+  /** Resolves to the started app's pid, or null when `simctl` did not print one. */
+  launchApp: (deviceUdid: string, bundleId: string, launchArguments?: readonly string[]) => Promise<number | null>;
   terminateApp: (deviceUdid: string, bundleId: string) => Promise<void>;
   uninstallApp: (deviceUdid: string, bundleId: string) => Promise<void>;
   setStatusBar: (args: IosDeviceToolsStatusBarArgs) => Promise<void>;
@@ -288,6 +289,21 @@ export function parseAppStateFromLaunchctlList(stdout: string, bundleId: string)
     return { running: true, pid };
   }
   return { running: false, pid: null };
+}
+
+/**
+ * Whether the app accessibility reports in front is the process a launch just
+ * started. Without the new pid (`simctl` printed none), any process but the
+ * one it replaced counts; a front app with no pid counts only when nothing ran before.
+ */
+export function isLaunchedAppInFront(
+  front: { bundleId: string; pid: number | null } | null,
+  bundleId: string,
+  { expectedPid = null, previousPid = null }: { expectedPid?: number | null; previousPid?: number | null },
+): boolean {
+  if (front?.bundleId !== bundleId) return false;
+  if (expectedPid != null) return front.pid === expectedPid || (front.pid == null && previousPid == null);
+  return previousPid == null || front.pid !== previousPid;
 }
 
 function parseToggleOutput(stdout: string): boolean | null {
@@ -498,9 +514,14 @@ export function createIosDeviceTools(deps: IosDeviceToolsDeps): IosDeviceTools {
   }
 
   /** Starts an app that is already installed. Does not build anything. */
-  async function launchApp(deviceUdid: string, bundleId: string, launchArguments: readonly string[] = []): Promise<void> {
+  async function launchApp(deviceUdid: string, bundleId: string, launchArguments: readonly string[] = []): Promise<number | null> {
     const udid = assertDeviceUdid(deviceUdid);
-    await simctl(["launch", udid, assertBundleId(bundleId), ...launchArguments], LAUNCH_TIMEOUT_MS);
+    const app = assertBundleId(bundleId);
+    const stdout = await simctl(["launch", udid, app, ...launchArguments], LAUNCH_TIMEOUT_MS);
+    // `<bundle id>: <pid>`
+    const line = stdout.split(/\r?\n/).find((entry) => entry.startsWith(`${app}:`));
+    const pid = Number(line?.slice(app.length + 1).trim() || Number.NaN);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
   }
 
   async function terminateApp(deviceUdid: string, bundleId: string): Promise<void> {

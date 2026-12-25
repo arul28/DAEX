@@ -384,7 +384,7 @@ function parseSteps(domain: string, steps: unknown): Step[] {
       checkAllowed(
         "direction", "amount", "deltaX", "deltaY", "dx", "dy", "x", "y",
         ...(mobile ? ["anchorX", "anchorY"] : []),
-        ...(domain === "built_in_browser" ? ["handle", "ref", "selector", "testId", "text", "label"] : []),
+        ...(web ? ["handle", "ref", "selector", "testId", "text", "label"] : []),
         ...(domain === "mac_desktop" ? ["handle", "ref", "text", "label"] : []),
       );
       const dir = typeof args.direction === "string" ? args.direction.toLowerCase() : null;
@@ -415,12 +415,11 @@ function parseSteps(domain: string, steps: unknown): Step[] {
         if (deltaX === 0 && deltaY === 0) {
           throw err(`(scroll): requires "direction" or non-zero "deltaX"/"deltaY".`);
         }
-        const target = domain === "built_in_browser" ? extractWebTarget() : {};
         return makeAction(methods[domain]!.scroll!, {
           deltaX,
           deltaY,
-          ...target,
-          ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : domain === "app_control" ? { x: 0, y: 0 } : {}),
+          ...extractWebTarget(),
+          ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : {}),
         });
       }
       let direction = dir;

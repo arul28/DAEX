@@ -263,6 +263,11 @@ export type IosDeviceHubDeps = {
    * answers there or the helper cannot read one point.
    */
   readElementAt: (deviceUdid: string, x: number, y: number) => Promise<IosScreenElement[] | null>;
+  /**
+   * A short, advisory wait until the relaunched app is the one accessibility
+   * reports in front, so the next `snapshot` reads it, not the process it replaced.
+   */
+  waitForForeground?: (deviceUdid: string, bundleId: string, pids: { expectedPid: number | null; previousPid: number | null }) => Promise<void>;
   resolveBuildRoot: (args: { projectRoot?: string | null; laneId?: string | null }) => Promise<string>;
   /**
    * The chat holding the APP session, when there is one.
@@ -1364,11 +1369,12 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       // `launch` anyway.
       if (!args.bundleId?.trim()) throw new Error("A relaunch needs a bundle id.");
       const launchArguments = normalizeLaunchArguments(args.arguments);
+      const previousPid = deps.waitForForeground ? (await tools.getAppState(udid, args.bundleId)).pid : null;
       await tools.terminateApp(udid, args.bundleId).catch(() => {
         // Terminating an app that is not running is not a failure; the launch
         // below is what the caller actually asked for.
       });
-      await tools.launchApp(udid, args.bundleId, launchArguments);
+      const expectedPid = await tools.launchApp(udid, args.bundleId, launchArguments);
       recordAction(
         `Relaunched ${args.bundleId}.`,
         // The arguments are not recorded: one can carry a token, and the
@@ -1376,6 +1382,8 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         `daex ios-sim relaunch --bundle-id ${args.bundleId} --device ${udid}${launchArguments.length ? ` -- <${launchArguments.length} launch arguments>` : ""}`,
         udid,
       );
+      // The app has started either way: a helper that cannot answer never fails the relaunch.
+      await deps.waitForForeground?.(udid, args.bundleId.trim(), { expectedPid, previousPid }).catch(() => undefined);
       return tools.getAppState(udid, args.bundleId);
     },
 

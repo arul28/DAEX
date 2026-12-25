@@ -195,6 +195,7 @@ import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
 import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree } from "../shared/utils";
 import { createIosDeviceHub, isSecureField, type IosDeviceHub } from "./iosDeviceHub";
+import { isLaunchedAppInFront } from "./iosDeviceTools";
 import { buildElementRef, describeElement } from "./iosSemanticActions";
 import { AppleDeviceExistsError, AppleDeviceNotLaneOwnedError, AppleLaneDeviceReleasedError } from "./appleDeviceErrors";
 import { createLaneDeviceRegistry, type AppleLaneDeviceRelease } from "./laneDeviceRegistry";
@@ -3507,6 +3508,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // `fill-element` reads its field back itself, a better check than focus.
         typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, ...stayIn(runtime) }, { checkFocus: false, secure, clear }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
+        waitForForeground: (deviceUdid, bundleId, pids) => waitForLaunchForeground(deviceUdid, bundleId, pids),
         bootDevice: (device) => ensureDeviceBooted(device, runtime.laneId),
         powerOffDevice: (deviceUdid) => power.powerOffDevice(deviceUdid, "hub-power"),
         resolveBuildRoot: (scope) => resolveScopedRootForSession(scope, runtime),
@@ -6397,13 +6399,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   // simctl returns before AX stops reporting SpringBoard or the previous app.
   // Readiness is advisory, including when the helper has not started yet.
-  const waitForLaunchForeground = async (udid: string, bundleId: string) => {
+  // `expectedPid` and `previousPid` tell a restarted app from the process it replaced.
+  const waitForLaunchForeground = async (
+    udid: string,
+    bundleId: string,
+    { timeoutMs = 2_000, ...pids }: { expectedPid?: number | null; previousPid?: number | null; timeoutMs?: number } = {},
+  ) => {
     if (!helperToolInfo().present || helperClient?.refusedProtocol() != null) return;
-    const deadline = Date.now() + 1_000;
+    const deadline = Date.now() + timeoutMs;
     while (!disposed && Date.now() < deadline) {
       try {
-        const app = await withDeadline(readFrontmost(udid), deadline - Date.now());
-        if (app?.bundleId === bundleId) break;
+        if (isLaunchedAppInFront(await withDeadline(readFrontmost(udid), deadline - Date.now()), bundleId, pids)) break;
       } catch (error) {
         args.logger.warn("ios_simulator.launch_foreground_unavailable", { udid, error: getErrorMessage(error) });
         break;
@@ -6723,7 +6729,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         env: childEnv,
         timeoutMs: 60_000,
       });
-      await waitForLaunchForeground(device.udid, bundleId);
+      await waitForLaunchForeground(device.udid, bundleId, { timeoutMs: 1_000 });
       if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
         throw new Error("This iOS simulator launch was superseded before it finished.");
       }

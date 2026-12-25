@@ -120,3 +120,134 @@ export async function drawPath(points: Point[], send: (event: Point & { type: st
     await send({ type: "mouseReleased", ...point, button: "left", clickCount: 1 });
   }
 }
+
+/** How long a wheel gets to start moving its container before the script fallback scrolls it. */
+const SCROLL_WHEEL_SETTLE_MS = 400;
+const SCROLL_WHEEL_POLL_MS = 50;
+
+export type ScrollProbePhase = "begin" | "check" | "script" | "end";
+export type ScrollProbeArgs = { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean };
+export type ScrollProbeAnswer = {
+  /** A container under the point can scroll in the asked direction. */
+  found: boolean;
+  /** `div#feed.panel`, `document` — what the scroll moved, for the effect line. */
+  label: string | null;
+  /** Pixels the container moved since `begin`. */
+  movedX: number;
+  movedY: number;
+};
+
+/**
+ * One step of `scroll`'s check, run in the top frame.
+ *
+ * `begin` picks the container a wheel at the point would scroll, the way
+ * Chromium chains it: the element under the point (inside open shadow roots),
+ * then each ancestor in the flat tree (slots, shadow hosts), the first that
+ * can still scroll in the asked direction, and the document last. `check`
+ * reports how far it has moved since. `script` scrolls it directly: the
+ * fallback for a wheel that cannot move it (a tab off screen). `end` forgets
+ * it. Each scroll keys its container by its own `id`, so two scrolls of one
+ * tab that overlap never move each other's container.
+ */
+export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs): string {
+  return `(() => {
+  const a = ${JSON.stringify({ phase, ...args })};
+  const probes = globalThis.__daexScrollProbes || (globalThis.__daexScrollProbes = new Map());
+  if (a.phase === "end") { probes.delete(a.id); return null; }
+  const root = document.scrollingElement || document.documentElement;
+  const answer = (found, el) => {
+    const p = probes.get(a.id);
+    const label = !el ? null : el === root ? "document"
+      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
+    return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
+  };
+  if (a.phase === "begin") {
+    // A scroll whose 'end' never ran (its page call failed) must not pile up.
+    if (probes.size > 16) probes.clear();
+    const roomY = (el, h) => (a.dy > 0 && el.scrollTop + h < el.scrollHeight - 1) || (a.dy < 0 && el.scrollTop > 0);
+    const roomX = (el, w) => (a.dx > 0 && el.scrollLeft + w < el.scrollWidth - 1) || (a.dx < 0 && el.scrollLeft > 0);
+    const canScroll = (el) => {
+      if (el === root) return roomY(el, innerHeight) || roomX(el, innerWidth);
+      const s = getComputedStyle(el);
+      return (/(auto|scroll|overlay)/.test(s.overflowY) && roomY(el, el.clientHeight))
+        || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
+    };
+    let target = null;
+    const probeX = a.untargeted ? Math.round(innerWidth / 2) : a.x;
+    const probeY = a.untargeted ? Math.round(innerHeight / 2) : a.y;
+    let hit = document.elementFromPoint(probeX, probeY);
+    // The document answers with the shadow host; the panel under the point
+    // may be inside its (open) shadow root, or one nested in it.
+    for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
+      const inner = hit.shadowRoot.elementFromPoint(probeX, probeY);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    // Over an embedded frame the wheel scrolls inside it, which this document
+    // cannot see: report nothing to scroll here, so no fallback moves the outer page.
+    if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
+      probes.delete(a.id);
+      return answer(false, null);
+    }
+    for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
+      if (canScroll(n)) { target = n; break; }
+      const rootNode = n.getRootNode && n.getRootNode();
+      n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
+    }
+    if (!target && canScroll(root)) target = root;
+    // Untargeted scroll when the outer document has no room (e.g. fixed-viewport
+    // apps, virtualized tables, split panes): pick the largest visible scrollable
+    // container in the viewport that has room in the requested direction.
+    if (!target && a.untargeted) {
+      let bestArea = 0;
+      const all = document.querySelectorAll("*");
+      const maxScan = Math.min(all.length, 1500);
+      for (let i = 0; i < maxScan; i += 1) {
+        const el = all[i];
+        if (el === root || el === document.body || !canScroll(el)) continue;
+        const st = getComputedStyle(el);
+        if (st.visibility === "hidden" || st.display === "none" || Number(st.opacity || "1") <= 0) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 40 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+        const area = r.width * r.height;
+        if (area > bestArea) { bestArea = area; target = el; }
+      }
+    }
+    if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
+    else probes.delete(a.id);
+    return answer(Boolean(target), target);
+  }
+  const p = probes.get(a.id);
+  if (!p || !p.el.isConnected) return answer(false, null);
+  if (a.phase === "script") p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
+  return answer(true, p.el);
+})()`;
+}
+
+/** A `scrollProbeSource` reply, or null when the page gave none. */
+export function scrollProbeAnswer(value: unknown): ScrollProbeAnswer | null {
+  if (!value || typeof value !== "object") return null;
+  const { found, label, movedX, movedY } = value as Record<string, unknown>;
+  return {
+    found: found === true,
+    label: typeof label === "string" && label ? label : null,
+    movedX: typeof movedX === "number" && Number.isFinite(movedX) ? movedX : 0,
+    movedY: typeof movedY === "number" && Number.isFinite(movedY) ? movedY : 0,
+  };
+}
+
+/**
+ * After the wheel: give the container a moment to start moving (smooth
+ * scrolling animates), then scroll the same container directly.
+ */
+export async function finishWheelScroll(
+  probe: (phase: "check" | "script") => Promise<ScrollProbeAnswer | null>,
+): Promise<ScrollProbeAnswer | null> {
+  const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
+  do {
+    const outcome = await probe("check");
+    if (!outcome?.found || outcome.movedX !== 0 || outcome.movedY !== 0) return outcome;
+    await new Promise((resolve) => setTimeout(resolve, SCROLL_WHEEL_POLL_MS));
+  } while (Date.now() < deadline);
+  return probe("script");
+}

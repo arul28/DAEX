@@ -525,7 +525,8 @@ export type AppControlAgentPressArgs = AppControlAgentActionArgs & AppControlEle
   key: string;
 };
 
-export type AppControlAgentScrollArgs = AppControlAgentActionArgs & {
+/** With no point and no element, the wheel turns in the middle of the view. */
+export type AppControlAgentScrollArgs = AppControlAgentActionArgs & AppControlElementTargetArgs & {
   x?: number | null;
   y?: number | null;
   deltaX?: number | null;

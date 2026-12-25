@@ -28,8 +28,10 @@ const POS_NUM_RE = /^\d{1,6}(?:\.\d+)?$/;
 const SCROLL_DIRS = new Set(["up", "down", "left", "right"]);
 
 /** Verbs where `--text <val>` is a value-carrying flag rather than the `--text` output switch. */
-function takesValueTextFlag(surface: string, verb: string): boolean {
+function takesValueTextFlag(surface: string, verb: string, next: string): boolean {
   if (surface === "screen") return verb === "click" || verb === "watch" || verb === "wait";
+  // `apple tap --text 120 420`: the output switch before a point.
+  if (surface === "apple" && verb === "tap") return !FINITE_NUM_RE.test(next);
   if (surface === "apple" || surface === "android") return verb === "tap-element" || verb === "fill-element" || verb === "scroll-to";
   if (surface === "app-control") return verb === "type";
   return false;
@@ -38,7 +40,8 @@ function takesValueTextFlag(surface: string, verb: string): boolean {
 /** Value-carrying flags across fast-path CUA verbs (used when stripping flexible `--text`/`--json`). */
 const VALUE_CARRIER_FLAGS = new Set([
   "--tab", "--tab-id", "--session", "--session-id", "--handle", "--ref", "--selector", "--css",
-  "--text-match", "--label", "--test-id", "--identifier", "--role", "--index", "--value", "--input-text",
+  "--text-match", "--contains", "--label", "--test-id", "--identifier", "--id", "--accessibility-id",
+  "--role", "--index", "--nth", "--value", "--input-text",
   "--key", "--x", "--y", "--dx", "--delta-x", "--dy", "--delta-y",
   "--direction", "--amount", "--distance", "--anchor-x", "--anchor-y", "--timeout-ms", "--timeout",
   "--network-idle-ms", "--url", "--load-state", "--state", "--button", "--click-count", "--count",
@@ -52,7 +55,7 @@ const VALUE_CARRIER_FLAGS = new Set([
 ]);
 
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {
-  if (surface === "browser" && verb === "scroll" && (token === "--down" || token === "--up" || token === "--left" || token === "--right")) {
+  if ((surface === "browser" || surface === "app-control") && verb === "scroll" && (token === "--down" || token === "--up" || token === "--left" || token === "--right")) {
     return true;
   }
   return VALUE_CARRIER_FLAGS.has(token);
@@ -63,6 +66,7 @@ export function isFastPathCuaArgv(argv: readonly string[]): boolean {
   let i = 0;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   if (argv[i] === "--socket" && typeof argv[i + 1] === "string") i += 2;
+  else if (argv[i]?.startsWith("--socket=")) i += 1;
   while (i < argv.length && (argv[i] === "--text" || argv[i] === "--json")) i += 1;
   const surface = argv[i] ?? "";
   const verbs = Object.hasOwn(FAST_CUA_VERBS, surface) ? FAST_CUA_VERBS[surface] : undefined;
@@ -201,7 +205,6 @@ function stripFlexibleOutputFlags(argv: readonly string[]): {
   }
   const verb = argv[i];
   if (!verb || !FAST_CUA_VERBS[surface]!.has(verb)) return null;
-  const textIsValue = takesValueTextFlag(surface, verb);
   const rest: string[] = [];
   for (let k = i + 1; k < argv.length; k += 1) {
     const token = argv[k]!;
@@ -211,7 +214,7 @@ function stripFlexibleOutputFlags(argv: readonly string[]): {
     }
     if (token === "--text") {
       const next = argv[k + 1];
-      if (textIsValue && next !== undefined && !next.startsWith("-")) {
+      if (next !== undefined && !next.startsWith("-") && takesValueTextFlag(surface, verb, next)) {
         rest.push(token, next);
         k += 1;
         continue;
@@ -247,13 +250,25 @@ function parseWebTarget(tokens: string[]): { ok: true; target: Record<string, un
   return { ok: true, target };
 }
 
-function parseMobileQuery(tokens: string[]): { ok: true; query: Record<string, unknown> } | { ok: false } {
-  const ref = parseFlagValue(tokens, ["--ref"]);
-  const label = parseFlagValue(tokens, ["--label"]);
-  const identifier = parseFlagValue(tokens, ["--identifier"]);
-  const text = parseFlagValue(tokens, ["--text", "--text-match"]);
-  const role = parseFlagValue(tokens, ["--role"]);
-  const index = parseIntFlag(tokens, ["--index"]);
+/** The element-query flags of `daex android`; `daex apple` takes a few more spellings. */
+const ANDROID_QUERY_FLAGS = {
+  ref: ["--ref"], identifier: ["--identifier"], label: ["--label"], text: ["--text", "--text-match"], role: ["--role"], index: ["--index"],
+};
+const APPLE_QUERY_FLAGS: typeof ANDROID_QUERY_FLAGS = {
+  ...ANDROID_QUERY_FLAGS,
+  identifier: ["--identifier", "--accessibility-id", "--id"],
+  text: ["--text", "--text-match", "--contains"],
+  index: ["--index", "--nth"],
+};
+
+function parseMobileQuery(tokens: string[], apple: boolean): { ok: true; query: Record<string, unknown> } | { ok: false } {
+  const flags = apple ? APPLE_QUERY_FLAGS : ANDROID_QUERY_FLAGS;
+  const ref = parseFlagValue(tokens, flags.ref);
+  const label = parseFlagValue(tokens, flags.label);
+  const identifier = parseFlagValue(tokens, flags.identifier);
+  const text = parseFlagValue(tokens, flags.text);
+  const role = parseFlagValue(tokens, flags.role);
+  const index = parseIntFlag(tokens, flags.index);
   if (ref === null || label === null || identifier === null || text === null || role === null || index === null) {
     return { ok: false };
   }
@@ -449,7 +464,10 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(pollMs != null ? { pollMs } : {}),
       }, { androidAsked: { laneId, action: "settle" }, failOnOkFalse: true });
     }
-    if (verb === "tap") {
+    // A tap naming an element is `tap-element`; one that also has a point is refused by the full CLI.
+    const tapsElement = verb === "tap-element"
+      || (apple && verb === "tap" && Object.values(APPLE_QUERY_FLAGS).flat().some((flag) => rest.includes(flag)));
+    if (verb === "tap" && !tapsElement) {
       const flagX = parseNumFlag(rest, ["--x"]);
       const flagY = parseNumFlag(rest, ["--y"]);
       const count = parseIntFlag(rest, ["--count"]);
@@ -471,13 +489,13 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(!apple ? { androidAsked: { laneId, action: "tap", x, y } } : {}),
       });
     }
-    if (verb === "tap-element") {
+    if (tapsElement) {
       const holdMs = parseIntFlag(rest, ["--hold-ms"]);
       const count = parseIntFlag(rest, ["--count"]);
       if (holdMs === null || count === null) return null;
       if (count != null && (count < 1 || count > 3)) return null;
       if (holdMs != null && count != null && count > 1) return null;
-      const q = parseMobileQuery(rest);
+      const q = parseMobileQuery(rest, apple);
       if (!q.ok || rest.length) return null;
       return mobile("tapElement", { query: q.query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) }, {
         appleActionVerb: "tap",
@@ -486,7 +504,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     }
     if (verb === "fill-element") {
       const noFocus = takeBoolFlag(rest, ["--no-focus"]);
-      const q = parseMobileQuery(rest);
+      const q = parseMobileQuery(rest, apple);
       if (!q.ok) return null;
       const explicitVal = parseFlagValue(rest, ["--value", "--input-text"], true);
       if (explicitVal === null) return null;
@@ -550,7 +568,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (verb === "scroll-to") {
       const maxSteps = parseIntFlag(rest, ["--max-scrolls", "--max-steps"]);
       if (maxSteps === null) return null;
-      const q = parseMobileQuery(rest);
+      const q = parseMobileQuery(rest, apple);
       if (!q.ok || rest.length) return null;
       return mobile("scrollToElement", {
         query: q.query,
@@ -614,6 +632,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
     if (isBrowser && verb === "open") {
       const background = takeBoolFlag(rest, ["--background", "--bg"]);
       const newTab = takeBoolFlag(rest, ["--new-tab"]);
+      const keepRendering = takeBoolFlag(rest, ["--keep-rendering"]);
       const activeTab = takeBoolFlag(rest, ["--active-tab", "--current-tab", "--same-tab"]);
       const showPanel = takeBoolFlag(rest, ["--panel", "--show-panel", "--reveal-panel"]);
       const hidePanel = takeBoolFlag(rest, ["--no-panel", "--hidden"]);
@@ -628,6 +647,7 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
         ...(newTab ? { newTab: true } : {}),
         ...(background || (!activeTab && !showPanel) ? { activate: false } : {}),
         ...(background ? { background: true } : {}),
+        ...(keepRendering ? { keepRendering: true } : {}),
         ...(autoReuseOwnedTab ? { reuseOwnedTab: true } : {}),
         openPanel: background ? false : showPanel,
       });
@@ -739,14 +759,14 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       });
     }
     if (verb === "scroll") {
-      const target = isBrowser ? parseWebTarget(rest) : { ok: true as const, target: {} };
+      const target = parseWebTarget(rest);
       if (!target.ok) return null;
       const dy = parseNumFlag(rest, ["--dy", "--delta-y"]);
       const dx = parseNumFlag(rest, ["--dx", "--delta-x"]);
-      const down = isBrowser ? parseNumFlag(rest, ["--down"]) : undefined;
-      const up = isBrowser ? parseNumFlag(rest, ["--up"]) : undefined;
-      const right = isBrowser ? parseNumFlag(rest, ["--right"]) : undefined;
-      const left = isBrowser ? parseNumFlag(rest, ["--left"]) : undefined;
+      const down = parseNumFlag(rest, ["--down"]);
+      const up = parseNumFlag(rest, ["--up"]);
+      const right = parseNumFlag(rest, ["--right"]);
+      const left = parseNumFlag(rest, ["--left"]);
       const x = parseNumFlag(rest, ["--x"]);
       const y = parseNumFlag(rest, ["--y"]);
       if ([dy, dx, down, up, right, left, x, y].some((v) => v === null)) return null;

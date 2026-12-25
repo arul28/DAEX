@@ -8,7 +8,8 @@ import { isForeignUncPath } from "../../desktop/src/main/services/shared/utils";
 import { isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import type { MobilePlan } from "../../desktop/src/shared/applePlan";
 import { applePlanActionArgs, formatApplePlanText, parseApplePlanArgs } from "./cliApplePlan";
-import { looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
+import { buildLedgerCliPlan, formatLedgerCliOutput, type LedgerPlanHelpers } from "./cliLedger";
+import { looksLikeSocketPathOverride, restoreNamedPipePath } from "./lib/cliGlobalArgs";
 import {
   automaticProjectRegistrationParams,
   buildInitializeParams,
@@ -19,7 +20,7 @@ import {
 } from "./lib/cliRequest";
 import { readMachineRuntimeInfo, runningRuntimeStatus } from "./lib/runtimeStatus";
 import { CliToolError, isActionRecord, unwrapActionEnvelope, unwrapToolResult, waitThroughBrowserApproval } from "./lib/cliActionResult";
-import { formatBrainStatus, omitIosPreview } from "./cliObservationFormat";
+import { formatBrainStatus, omitIosPreview, renderKeyValues } from "./cliObservationFormat";
 import { formatLocalCuaText, isFastPathCuaArgv, localCuaCall } from "./lib/cliCua";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { canDefaultRoleServeRequestedRole, normalizeAdeRuntimeRole, resolveAdeDefaultRole } from "./runtimeRoles";
@@ -33,6 +34,7 @@ export type CliFastPathResult =
 
 const VERSION_FLAGS = new Set(["--version", "-v"]);
 const VERSION_HARMLESS_FLAGS = new Set(["--json", "--text"]);
+const LEDGER_RECORD_VERBS = new Set(["record", "log", "add", "update"]);
 
 /**
  * Matches `cli.ts` for pure version queries without loading the ~18 MB CLI
@@ -59,9 +61,88 @@ export function isFastVersionArgv(argv: readonly string[]): boolean {
       }
       continue;
     }
+    if (token.startsWith("--socket=") && token.length > "--socket=".length) continue;
     return false;
   }
   return sawVersion;
+}
+
+type LeadingFlags = {
+  text: boolean;
+  json: boolean;
+  /** The brain `--socket` names, with a pipe path a POSIX shell broke put back together. */
+  socket: string | null;
+  command: string[];
+};
+
+/**
+ * The output switches and one `--socket <path>` (or `--socket=<path>`) before
+ * the command. Any other global flag stays in `command`, where no fast command
+ * matches it.
+ */
+function takeLeadingFlags(argv: readonly string[]): LeadingFlags {
+  const flags: LeadingFlags = { text: false, json: false, socket: null, command: [] };
+  let index = 0;
+  for (; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (token === "--text") flags.text = true;
+    else if (token === "--json") flags.json = true;
+    else {
+      const inline = token.startsWith("--socket=") ? token.slice("--socket=".length) : null;
+      const value = inline ?? (token === "--socket" ? argv[index + 1] ?? "" : "");
+      if (flags.socket || !value || (inline === null && !looksLikeSocketPathOverride(value))) break;
+      flags.socket = restoreNamedPipePath(value);
+      if (inline === null) index += 1;
+    }
+  }
+  flags.command = argv.slice(index);
+  return flags;
+}
+
+/** `chat note` and `ledger record`: the two short reports an agent sends most. */
+function isFastReportArgv(argv: readonly string[]): boolean {
+  const [family, verb] = takeLeadingFlags(argv).command;
+  return (family === "chat" && verb === "note") || (family === "ledger" && LEDGER_RECORD_VERBS.has(verb ?? ""));
+}
+
+/**
+ * The local brain endpoint the full CLI would use, or null when that choice is
+ * the full CLI's: a URL, a relative path, or a second endpoint in the environment.
+ */
+function fastPathEndpoint(env: NodeJS.ProcessEnv, explicitSocket: string | null): string | null {
+  const named = (value: string | undefined): string => restoreNamedPipePath(value?.trim() ?? "");
+  const socket = explicitSocket || named(env.ADE_RUNTIME_SOCKET_PATH) || resolveReachableMachineRuntimeSocketPath();
+  if (!path.isAbsolute(socket)) return null;
+  const elsewhere = [env.ADE_RPC_URL, env.ADE_RPC_SOCKET_PATH].map(named).some((other) => other && other !== socket);
+  return elsewhere && !explicitSocket ? null : socket;
+}
+
+/**
+ * Runs `run` on the brain at `socket` once it proves to be this CLI's own build
+ * and able to serve this role; anything else is the full CLI's to repair or word.
+ * `run` decides from what point a failure is final.
+ */
+async function onMatchingBrain(
+  socket: string,
+  run: (client: JsonRpcClient) => Promise<CliFastPathResult>,
+): Promise<CliFastPathResult> {
+  const buildHash = resolveFastPathExpectedBuildHash();
+  if (!buildHash) return { handled: false };
+  const role = resolveAdeDefaultRole(process.env.ADE_DEFAULT_ROLE, "agent");
+  const client = await JsonRpcClient.connect(socket);
+  try {
+    // Always verify runtime identity BEFORE dispatching any action or registration call.
+    const info = readMachineRuntimeInfo(await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy")));
+    if (
+      info.version !== VERSION
+      || info.buildHash !== buildHash
+      || !info.defaultRole
+      || !canDefaultRoleServeRequestedRole(normalizeAdeRuntimeRole(info.defaultRole), role)
+    ) return { handled: false };
+    return await run(client);
+  } finally {
+    client.close();
+  }
 }
 
 /**
@@ -71,7 +152,7 @@ export function isFastVersionArgv(argv: readonly string[]): boolean {
 export function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   if (isFastVersionArgv(argv)) return true;
   if (argv[0] === "runtime" && argv[1] === "status") return true;
-  if (isFastPathCuaArgv(argv)) return true;
+  if (isFastPathCuaArgv(argv) || isFastReportArgv(argv)) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -265,9 +346,11 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     return { handled: false };
   }
   let explicitSocket: string | null = null;
-  if (argv[0] === "--socket" && path.isAbsolute(argv[1] ?? "")) {
-    explicitSocket = argv[1]!;
-    argv = argv.slice(2);
+  if (argv[0] === "--socket" || argv[0]?.startsWith("--socket=")) {
+    const leading = takeLeadingFlags(argv);
+    if (leading.text || leading.json) return { handled: false };
+    explicitSocket = leading.socket;
+    argv = leading.command;
   }
   let leadingProjectRoot: string | null = null;
   if (argv[0] === "--project-root" && typeof argv[1] === "string" && argv[1].trim()) {
@@ -302,7 +385,6 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     || env.ADE_RPC_URL?.trim()
     || env.ADE_RPC_SOCKET_PATH?.trim(),
   );
-  const endpoint = explicitSocket ?? env.ADE_RUNTIME_SOCKET_PATH?.trim();
 
   const adeDir = resolveMachineAdeDir(env);
   const envRoot = env.ADE_PROJECT_ROOT?.trim();
@@ -338,28 +420,11 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   // The caller's own folder goes to the brain as typed (e.g. a worktree), never rewritten to the parent checkout.
   const projectRootArg = namedFolder;
 
-  const socket = endpoint || resolveReachableMachineRuntimeSocketPath();
+  const socket = explicitSocket || restoreNamedPipePath(env.ADE_RUNTIME_SOCKET_PATH?.trim() ?? "") || resolveReachableMachineRuntimeSocketPath();
   if (!path.isAbsolute(socket)) return { handled: false };
-  const expectedBuildHash = resolveFastPathExpectedBuildHash();
-  if (!expectedBuildHash) return { handled: false };
-  const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
   const actionArgs = { ...proofCallerRootArgs(), domain: "ios_simulator", action: "plan", args: applePlanActionArgs(plan, projectRootArg) };
-  const client = await JsonRpcClient.connect(socket);
-  try {
-    type InitResp = { runtimeInfo?: { defaultRole: string; version: string; buildHash: string } };
+  return await onMatchingBrain(socket, async (client) => {
     type PlanCallResp = { structuredContent?: { result: MobilePlan }; result?: MobilePlan };
-    // Always verify runtime identity BEFORE dispatching any action or registration call.
-    const init = await client.request<InitResp>("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy"));
-    const info = init.runtimeInfo;
-    if (
-      !info
-      || info.version !== VERSION
-      || !info.buildHash
-      || info.buildHash !== expectedBuildHash
-      || !canDefaultRoleServeRequestedRole(normalizeAdeRuntimeRole(info.defaultRole), role)
-    ) {
-      return { handled: false };
-    }
     const projectId = knownProjectId
       ?? (await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root))).projectId;
     if (!projectId) return { handled: false };
@@ -372,9 +437,7 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     if (value?.intent !== plan.intent || !value.planId) return { handled: false };
     const output = text ? formatApplePlanText(value) : JSON.stringify(value, null, 2);
     return { handled: true, stdout: `${output}\n` };
-  } finally {
-    client.close();
-  }
+  });
 }
 
 // Only the ordinary local success case. The full CLI owns remote
@@ -387,7 +450,7 @@ async function readRuntimeStatus(text: boolean): Promise<CliFastPathResult> {
   if (process.platform === "win32" || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) {
     return { handled: false };
   }
-  const socket = env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
+  const socket = restoreNamedPipePath(env.ADE_RUNTIME_SOCKET_PATH?.trim() ?? "") || resolveReachableMachineRuntimeSocketPath();
   if (!path.isAbsolute(socket)) return { handled: false };
   const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
   const client = await JsonRpcClient.connect(socket);
@@ -408,29 +471,14 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
   if (!lane || !chat || chat.startsWith("remote:") || !root || !path.isAbsolute(root) || !env.ADE_WORKSPACE_ROOT?.trim()
     || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS
     || env.ADE_ACTIVITY_SESSION_ID === chat) return { handled: false };
-  let explicitSocket: string | null = null;
-  const cuaArgv = [...argv];
-  let prefixIdx = 0;
-  while (prefixIdx < cuaArgv.length && (cuaArgv[prefixIdx] === "--text" || cuaArgv[prefixIdx] === "--json")) prefixIdx += 1;
-  if (cuaArgv[prefixIdx] === "--socket" && looksLikeSocketPathOverride(cuaArgv[prefixIdx + 1] ?? "") && path.isAbsolute(cuaArgv[prefixIdx + 1] ?? "")) {
-    explicitSocket = cuaArgv[prefixIdx + 1]!;
-    cuaArgv.splice(prefixIdx, 2);
-  }
+  const leading = takeLeadingFlags(argv);
+  const cuaArgv = [...(leading.text ? ["--text"] : []), ...(leading.json ? ["--json"] : []), ...leading.command];
   const plan = localCuaCall(cuaArgv, lane, chat);
   const registered = plan ? lookupRegisteredProject(root, resolveMachineAdeDir(env), false) : null;
   if (!plan || !registered) return { handled: false };
-  const socket = explicitSocket || env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
-  if (!path.isAbsolute(socket) || (!explicitSocket && [env.ADE_RPC_URL, env.ADE_RPC_SOCKET_PATH].some(
-    (endpoint) => endpoint?.trim() && endpoint.trim() !== socket,
-  ))) return { handled: false };
-  const hash = resolveFastPathExpectedBuildHash();
-  if (!hash) return { handled: false };
-  const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
-  const client = await JsonRpcClient.connect(socket);
-  try {
-    const init = readMachineRuntimeInfo(await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy")));
-    if (init.version !== VERSION || init.buildHash !== hash || !init.defaultRole
-      || !canDefaultRoleServeRequestedRole(normalizeAdeRuntimeRole(init.defaultRole), role)) return { handled: false };
+  const socket = fastPathEndpoint(env, leading.socket);
+  if (!socket) return { handled: false };
+  return await onMatchingBrain(socket, async (client) => {
     const projectId = registered.projectId
       || (await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root))).projectId;
     if (!projectId) return { handled: false };
@@ -456,12 +504,156 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
         : JSON.stringify(output, plan.kind === "ios" ? omitIosPreview : undefined, 2) + "\n";
       return { handled: true, stdout, exitCode: failed ? 1 : 0 };
     } catch (error) {
-      const detail = error instanceof CliToolError && error.details !== undefined ? JSON.stringify(error.details, null, 2) + "\n" : "";
-      return { handled: true, stderr: "daex: " + (error instanceof Error ? error.message : String(error)) + "\n" + detail, exitCode: 1 };
+      return sentButFailed(error);
     }
-  } finally {
-    client.close();
+  });
+}
+
+/** The answer once a call with an effect was sent: final, so neither entrypoint runs the command again. */
+function sentButFailed(error: unknown, options: { details: boolean } = { details: true }): CliFastPathResult {
+  const detail = options.details && error instanceof CliToolError && error.details !== undefined ? JSON.stringify(error.details, null, 2) + "\n" : "";
+  return { handled: true, stderr: "daex: " + (error instanceof Error ? error.message : String(error)) + "\n" + detail, exitCode: 1 };
+}
+
+/**
+ * A report's own words with the output switches taken out, as `parseCliArgs`
+ * takes them. Null when the full CLI must read them: `--text <value>` is the
+ * note there, both switches at once depend on their order, and `--` fences text.
+ */
+function takeReportOutput(leading: LeadingFlags): { words: string[]; text: boolean } | null {
+  let { text, json } = leading;
+  const words: string[] = [];
+  const typed = leading.command.slice(2);
+  for (const [index, token] of typed.entries()) {
+    if (token === "--json") json = true;
+    else if (token === "--text") {
+      const next = typed[index + 1];
+      if (next !== undefined && !next.startsWith("-")) return null;
+      text = true;
+    } else if (token === "--" || /^--\S+\s/.test(token)) return null;
+    else words.push(token);
   }
+  return text && json ? null : { words, text };
+}
+
+/** `chat note` from a project chat on this machine. Personal and remote chats are the full CLI's. */
+async function runChatNote(argv: readonly string[]): Promise<CliFastPathResult> {
+  const env = process.env;
+  const leading = takeLeadingFlags(argv);
+  const report = takeReportOutput(leading);
+  if (!report || env.ADE_CHAT_SCOPE?.trim() === "personal" || env.ADE_CHAT_SESSION_ID?.trim().startsWith("remote:")
+    || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) return { handled: false };
+  let sessionId: string | null = null;
+  const once = new Set<string>();
+  const note: string[] = [];
+  for (let index = 0; index < report.words.length; index += 1) {
+    const token = report.words[index]!;
+    if (!token.startsWith("-")) {
+      note.push(token);
+      continue;
+    }
+    const [, flag, inline] = /^(--session|--session-id|--quiet-report|--alert-parent)(?:=(.*))?$/s.exec(token) ?? [];
+    const kind = flag === "--session-id" ? "--session" : flag;
+    if (!kind || once.has(kind)) return { handled: false };
+    once.add(kind);
+    if (kind !== "--session") {
+      if (inline !== undefined) return { handled: false };
+      continue;
+    }
+    sessionId = inline ?? report.words[index += 1] ?? "";
+    if (!sessionId.trim() || sessionId.startsWith("-") || sessionId.startsWith("remote:")) return { handled: false };
+  }
+  // `chat note help` and `chat note --help` print help.
+  if (note[0] === "help") return { handled: false };
+
+  // The shell's project must be known here, and be the one its folder is in:
+  // the full CLI warns about (or refuses) a shell that carries another project.
+  const adeDir = resolveMachineAdeDir(env);
+  const here = lookupRegisteredProject(process.cwd(), adeDir, true);
+  const envRoot = env.ADE_PROJECT_ROOT?.trim();
+  if (!here || (envRoot && (!path.isAbsolute(envRoot) || lookupRegisteredProject(envRoot, adeDir, false)?.projectId !== here.projectId))) {
+    return { handled: false };
+  }
+  const socket = fastPathEndpoint(env, leading.socket);
+  if (!socket) return { handled: false };
+  const args = {
+    note: note.join(" "),
+    ...(once.has("--quiet-report") ? { quietReport: true } : {}),
+    ...(once.has("--alert-parent") ? { alertParent: true } : {}),
+    ...(sessionId ? { sessionId } : {}),
+  };
+  return await onMatchingBrain(socket, async (client) => {
+    try {
+      const value = unwrapActionEnvelope(unwrapToolResult(await client.request("ade/actions/call", {
+        projectId: here.projectId,
+        name: "run_ade_action",
+        arguments: { domain: "session", action: "setSessionStatusNote", args },
+      }, { timeoutMs: 600_000 })));
+      return reportAnswer(value, report.text && isActionRecord(value)
+        ? renderKeyValues(`${BRAND.NAME} result`, Object.entries(value).slice(0, 24), ["link"])
+        : JSON.stringify(value, null, 2));
+    } catch (error) {
+      return sentButFailed(error, { details: !report.text });
+    }
+  });
+}
+
+function reportAnswer(value: unknown, output: string): CliFastPathResult {
+  return { handled: true, stdout: `${output}\n`, exitCode: isActionRecord(value) && value.ok === false ? 1 : 0 };
+}
+
+/** The full CLI's argv readers for `buildLedgerCliPlan`, for an argv whose first word is the verb. */
+const LEDGER_ARGV: Omit<LedgerPlanHelpers, "projectRoot"> = {
+  firstStandalonePositional: (args) => args.shift() ?? null,
+  readValue: (args, flags) => {
+    const index = args.findIndex((token) => flags.some((flag) => token === flag || token.startsWith(`${flag}=`)));
+    if (index < 0) return null;
+    const token = args[index]!;
+    if (token.includes("=")) {
+      args.splice(index, 1);
+      return token.slice(token.indexOf("=") + 1);
+    }
+    const value = args[index + 1];
+    if (value === undefined) throw new Error(`${token} requires a value.`);
+    args.splice(index, 2);
+    return value;
+  },
+  readFlag: (args, flags) => {
+    const index = args.findIndex((token) => flags.includes(token));
+    if (index >= 0) args.splice(index, 1);
+    return index >= 0;
+  },
+  usageError: (message) => new Error(message),
+};
+const LEDGER_FULL_CLI_FLAG = /^(?:--(?:machine|all-machines|role|timeout-ms|project-root|workspace-root|help|compact|pretty)(?:=|$)|-h$)/;
+
+/** `ledger record|log|add|update`: a machine-level call, so no project is looked up. */
+async function runLedgerRecord(argv: readonly string[]): Promise<CliFastPathResult> {
+  const env = process.env;
+  const leading = takeLeadingFlags(argv);
+  const report = takeReportOutput(leading);
+  const projectRoot = env.ADE_PROJECT_ROOT?.trim();
+  if (!report || !projectRoot || !path.isAbsolute(projectRoot) || report.words.some((token) => LEDGER_FULL_CLI_FLAG.test(token))
+    || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) return { handled: false };
+  let plan: ReturnType<typeof buildLedgerCliPlan>;
+  try {
+    plan = buildLedgerCliPlan([leading.command[1]!, ...report.words], { ...LEDGER_ARGV, projectRoot: path.resolve(projectRoot) });
+  } catch {
+    // The full CLI words the refusal.
+    return { handled: false };
+  }
+  if (plan.kind !== "execute" || plan.formatter !== "ledger-record") return { handled: false };
+  const socket = fastPathEndpoint(env, leading.socket);
+  if (!socket) return { handled: false };
+  const step = plan.steps[0]!;
+  return await onMatchingBrain(socket, async (client) => {
+    try {
+      const value = await client.request(step.method, step.params, { timeoutMs: 600_000 });
+      return reportAnswer(value, report.text ? formatLedgerCliOutput("ledger-record", value) : JSON.stringify(value, null, 2));
+    } catch (error) {
+      return sentButFailed(error);
+    }
+  });
 }
 
 export function runCliFastPath(argv: string[]): CliFastPathResult | Promise<CliFastPathResult> {
@@ -472,8 +664,11 @@ export function runCliFastPath(argv: string[]): CliFastPathResult | Promise<CliF
   if (argv[0] === "runtime" && argv[1] === "status" && (argv.length === 2 || (argv.length === 3 && (argv[2] === "--json" || argv[2] === "--text")))) {
     return readRuntimeStatus(argv[2] === "--text");
   }
+  if (isFastReportArgv(argv)) {
+    return takeLeadingFlags(argv).command[0] === "ledger" ? runLedgerRecord(argv) : runChatNote(argv);
+  }
   if (argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"))) {
     return readApplePlan(argv);
   }
-  return isFastPathCandidateArgv(argv) ? runLocalCua(argv) : { handled: false };
+  return isFastPathCuaArgv(argv) ? runLocalCua(argv) : { handled: false };
 }

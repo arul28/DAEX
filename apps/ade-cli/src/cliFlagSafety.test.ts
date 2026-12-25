@@ -2,11 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildCliPlan, CliUsageError, parseCliArgs } from "./cli";
+import { buildCliPlan, CliUsageError, parseCliArgs, runCli, startHeadlessRpcSocketServer } from "./cli";
 import { chatIdForLookup } from "./cliChatLocate";
+import { cloudAppleCall } from "./cliCloudIphone";
 import { secretsExecRawOutput } from "./cliPasswords";
 import { runBrainUpdateCommand } from "./commands/brainUpdate";
 import { requireChatProvider, requireLaunchProfile } from "./launchArgs";
+import { localCuaCall } from "./lib/cliCua";
 
 /**
  * A flag a command does not read must never change what a write does: install
@@ -134,6 +136,137 @@ describe("a group's name", () => {
     [["groups", "rename", "grp_a", "New", "-p", "project-1"], "-p"],
   ])("refuses the flag in %j", (argv, flag) => {
     expect(() => plan(...argv)).toThrow(`does not take ${flag}.`);
+  });
+});
+
+describe("apple tap", () => {
+  /** What each of the three readers of `apple tap` sends: the Mac CLI, its fast path, and the cloud iPhone. */
+  const readers = {
+    mac: (...argv: string[]) => {
+      const built = plan("apple", "tap", ...argv);
+      if (built.kind !== "execute") throw new Error(`expected a call, got ${built.kind}`);
+      return (built.steps[0]!.params as { arguments: { action: string; args: Record<string, unknown> } }).arguments;
+    },
+    fast: (...argv: string[]) => localCuaCall(["apple", "tap", ...argv], "lane-1", "chat-1")?.call,
+    cloud: (...argv: string[]) => cloudAppleCall("tap", argv, () => dir),
+  };
+
+  it("taps the named element, by label or any spelling of its id", () => {
+    for (const [argv, query] of [
+      [["--label", "Continue"], { label: "Continue" }],
+      [["--id", "go"], { identifier: "go" }],
+      [["--identifier", "go"], { identifier: "go" }],
+      [["--accessibility-id", "go"], { identifier: "go" }],
+    ] as const) {
+      for (const read of [readers.mac, readers.fast]) {
+        expect(read(...argv)).toMatchObject({ action: "tapElement", args: { query } });
+      }
+      expect(readers.cloud(...argv)).toEqual(cloudAppleCall("tap-element", [...argv], () => dir));
+    }
+    expect(readers.mac("--text", "Continue")).toMatchObject({ action: "tapElement", args: { query: { text: "Continue" } } });
+  });
+
+  it("still taps a point, whatever the output or hold flags", () => {
+    for (const argv of [["10", "20"], ["--x", "10", "--y", "20"], ["10", "20", "--text"], ["10", "20", "--hold-ms", "50"]]) {
+      expect(readers.mac(...argv)).toMatchObject({ action: "tap", args: { x: 10, y: 20 } });
+    }
+    expect(readers.cloud("--x", "10", "--y", "20")).toEqual(readers.cloud("10", "20"));
+  });
+
+  it("refuses a point and an element together instead of picking one", () => {
+    for (const argv of [["10", "20", "--label", "Continue"], ["--x", "10", "--y", "20", "--identifier", "go"]]) {
+      expect(() => readers.mac(...argv)).toThrow(CliUsageError);
+      expect(readers.fast(...argv)).toBeUndefined();
+      expect(() => readers.cloud(...argv)).toThrow(/not both|either/i);
+    }
+  });
+});
+
+describe("app-control", () => {
+  it.each(["eval", "evaluate", "exec", "js"])("%s never runs page code, and names the commands that work", (verb) => {
+    expect(() => plan("app-control", verb, "document.title")).toThrow(CliUsageError);
+    expect(() => plan("app-control", verb, "document.title")).toThrow(/observe/);
+  });
+
+  it("scroll sends the direction and target it was given, and no point of its own", () => {
+    const fast = (...argv: string[]) => localCuaCall(["app-control", ...argv], "lane-1", "chat-1")?.call.args;
+    for (const read of [firstCall.bind(null, "app-control"), fast]) {
+      const down = read("scroll", "--down", "600");
+      expect([down?.deltaY, down?.x, down?.y]).toEqual([600, undefined, undefined]);
+      expect(read("scroll", "--up", "300", "--selector", "#feed")).toMatchObject({ deltaY: -300, selector: "#feed" });
+      expect(read("scroll", "--right", "40", "--x", "5", "--y", "6")).toMatchObject({ deltaX: 40, x: 5, y: 6 });
+    }
+    expect(() => plan("app-control", "scroll", "--down", "600", "--x", "5")).toThrow(CliUsageError);
+  });
+});
+
+describe("a review thread", () => {
+  it("is resolved on the PR it is given, else only on the PR of the lane's own branch", async () => {
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\ade-lane-pr-${process.pid}-${Date.now()}`
+      : path.join(dir, "ade.sock");
+    const linked = { id: "pr-7", githubPrNumber: 7, headBranch: "daex/feature", githubUrl: "https://github.test/o/r/pull/7" };
+    let lanePr: typeof linked | null = linked;
+    const calls: Array<{ name: string; action?: string; args: unknown }> = [];
+    const stop = await startHeadlessRpcSocketServer({
+      socketPath,
+      createHandler: () => (async (request: any) => {
+        if (request.method === "ade/initialize") return { runtimeInfo: { defaultRole: "agent" } };
+        if (request.method === "projects.add") return { project: { projectId: "p-1" } };
+        if (request.method !== "ade/actions/call") return {};
+        const { name, arguments: call } = request.params;
+        if (name === "list_lanes") {
+          return { structuredContent: { lanes: [{ id: "lane-1", name: "Feature", branchRef: "refs/heads/daex/feature" }] } };
+        }
+        if (call.action === "getForLane") {
+          expect(call.argsList).toEqual(["lane-1"]);
+          return { structuredContent: { domain: "pr", action: "getForLane", result: lanePr } };
+        }
+        calls.push({ name, action: call.action, args: call.args ?? call });
+        return { structuredContent: { success: true, result: {} } };
+      }) as any,
+    });
+    const said = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.stubEnv("ADE_LANE_ID", "lane-1");
+    const prs = (...argv: string[]) => runCli(["--socket", socketPath, "prs", ...argv]);
+    const target = () => {
+      const call = calls.splice(0);
+      expect(call).toHaveLength(1);
+      return call[0]!.args;
+    };
+    try {
+      // The thread is never read as the PR, wherever it stands.
+      for (const argv of [["--thread", "PRRT_x", "123"], ["123", "--thread", "PRRT_x"], ["PRRT_x", "123"], ["PRRT_x", "--pr", "123"]]) {
+        await prs("resolve-thread", ...argv);
+        expect(target()).toMatchObject({ prId: "123", threadId: "PRRT_x" });
+      }
+      await prs("thread", "set-resolved", "--thread", "PRRT_x", "123");
+      expect(target()).toMatchObject({ prId: "123", threadId: "PRRT_x" });
+      expect(said).not.toHaveBeenCalledWith(expect.stringContaining("using PR"));
+
+      for (const argv of [["resolve-thread", "--thread", "PRRT_x"], ["resolve-thread", "PRRT_x", "--lane", "Feature"], ["thread", "set-resolved", "--thread", "PRRT_x"]]) {
+        await prs(...argv);
+        expect(target()).toMatchObject({ prId: "pr-7", threadId: "PRRT_x" });
+        expect(said).toHaveBeenLastCalledWith(expect.stringContaining("PR #7"));
+      }
+
+      // `getForLane` answers an older PR once the lane moved to another branch.
+      lanePr = { ...linked, headBranch: "daex/older" };
+      await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/daex\/older.*resolve-thread <pr>/s);
+      lanePr = null;
+      await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/no linked PR.*resolve-thread <pr>/s);
+      await expect(prs("resolve-thread", "--thread", "PRRT_x", "123", "--pr", "124")).rejects.toThrow("two PRs");
+      await expect(prs("resolve-thread", "--thread", "PRRT_x", "--pr", "123", "--lane", "lane-1")).rejects.toThrow("not both");
+      // What changes the PR itself always names it.
+      lanePr = linked;
+      for (const argv of [["close"], ["land", "--method", "squash"]]) await expect(prs(...argv)).rejects.toThrow();
+      expect(calls).toEqual([]);
+      await prs("comment", "--body", "Done");
+      expect((target() as { prId?: string | null }).prId ?? null).toBeNull();
+    } finally {
+      said.mockRestore();
+      stop?.();
+    }
   });
 });
 
