@@ -22,7 +22,7 @@ import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
-import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
+import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
@@ -454,14 +454,19 @@ export function onlyChatsLeftSentence(count: number): string {
   return count === 1 ? "Only its saved chat is left." : `Only its ${count} saved chats are left.`;
 }
 
+/** The lanes whose delete question is on its way: a second click asks nothing. */
+const askingAbout = new Set<string>();
+
 /**
  * Delete a lane whose computer is gone: the kept lane's record and every saved
  * chat, after one question. Account level (no pin). A failure shows a toast.
  */
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
+  if (askingAbout.has(row.laneId)) return;
+  askingAbout.add(row.laneId);
+  const runnerWarning = await readWarningForLaneWithoutComputer(row.laneId, row.sessions).finally(() => askingAbout.delete(row.laneId));
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
-  const runnerWarning = borrowedRunnersWarningForLanes([], "lane", row.sessions, [row.laneId]);
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
     message: borrowedLead(
@@ -510,5 +515,6 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
   } finally {
     // The list says what is left now, not after its 30 s wait.
     requestCloudSavedChatsRead();
+    readBorrowedComputersAgain();
   }
 }
