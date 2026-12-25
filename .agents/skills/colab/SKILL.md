@@ -134,24 +134,25 @@ ssh -S "$CTL" -O exit root@colab 2>/dev/null || true
 
 ### D. Syncing Files & Directories (macOS-Safe, Secret-Safe)
 
-`colab upload` and `colab download` handle **single files only** (prefer absolute `/content/...` remote paths). For directories/repos, **never upload `.env*`, `*.key`, `*.pem`, or `.ade/` local state**.
+`colab upload` and `colab download` handle **single files only** (prefer absolute `/content/...` remote paths). For directories/repos, **never upload `.env*`, `*.key`, `*.pem`, `*.p8`, or `.ade/` / `.daex/` local state** (matched case-insensitively for macOS APFS).
 
 When a `ControlMaster` socket (`$CTL`) is already open, route transfers through `-S "$CTL"` instead of opening a second `ProxyCommand` (which hits `HTTP 429`). For incremental non-git syncs with `rsync`, use `-rlz` (not `-az`, which stamps macOS `501:staff` ownership) with `-e "ssh -S $CTL"` and explicit secret excludes (avoid `--from0`, which stock macOS `openrsync` lacks).
 
 ```bash
 # 1. Sync current working tree (includes uncommitted edits, honors .gitignore AND !exceptions
-#    such as tracked lockfiles, rejects submodule/nested-repo dirs, filters out all .env*/keys
-#    before archiving, cleans stale remote files, and works on stock macOS bsdtar + Linux GNU tar):
+#    such as tracked lockfiles, rejects submodule/nested-repo dirs, filters out .env*/keys/.p8/
+#    .ade/.daex case-insensitively before archiving, and works on stock macOS bsdtar + GNU tar):
 (
   set -o pipefail
   git ls-files -z --cached --others --exclude-standard \
     | python3 -c '
-import fnmatch, os, sys
+import os, sys
+BLOCKED_DIRS = {".git", ".ade", ".daex"}
+BLOCKED_EXTS = (".key", ".pem", ".p8")
 def blocked(p):
-    parts = p.split("/")
+    parts = [part.lower() for part in p.split("/")]
     base = parts[-1]
-    return (".git" in parts or ".ade" in parts or base.startswith(".env")
-            or fnmatch.fnmatch(base, "*.key") or fnmatch.fnmatch(base, "*.pem"))
+    return any(part in BLOCKED_DIRS for part in parts) or base.startswith(".env") or base.endswith(BLOCKED_EXTS)
 for raw in sys.stdin.buffer.read().split(b"\0"):
     if not raw:
         continue
@@ -164,22 +165,49 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
 )
 
 # 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits;
-#    excludes .env*, *.key, *.pem, and .ade at any depth):
+#    excludes .env*, *.key, *.pem, *.p8, .ade, and .daex case-insensitively at any depth):
 (
   set -o pipefail
   git archive --format=tar HEAD -- . \
-      ':(glob,exclude)**/.env*' ':(glob,exclude)**/*.key' ':(glob,exclude)**/*.pem' \
-      ':(glob,exclude)**/.ade' ':(glob,exclude)**/.ade/**' \
+      ':(glob,icase,exclude)**/.env*' ':(glob,icase,exclude)**/*.key' \
+      ':(glob,icase,exclude)**/*.pem' ':(glob,icase,exclude)**/*.p8' \
+      ':(glob,icase,exclude)**/.ade' ':(glob,icase,exclude)**/.ade/**' \
+      ':(glob,icase,exclude)**/.daex' ':(glob,icase,exclude)**/.daex/**' \
     | ssh -S "$CTL" root@colab 'd=$(mktemp -d /content/work.XXXXXX); if tar -C "$d" -xf -; then rm -rf /content/work && mv "$d" /content/work; else rm -rf "$d"; exit 1; fi'
 )
 
-# 3. Non-git directory upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
+# 3. Non-git directory upload from macOS/Linux (case-insensitive secret filter + COPYFILE_DISABLE=1;
 #    use `ssh -S "$CTL" root@colab` if a ControlMaster is active, or `colab ssh` if idle):
 (
   set -o pipefail
-  COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
-    --exclude='.env*' --exclude='*.key' --exclude='*.pem' \
-    -C ./my-dir -cf - . \
+  python3 -c '
+import os, sys
+root = sys.argv[1]
+if not os.path.isdir(root):
+    sys.exit(f"missing directory: {root}")
+BLOCKED_DIRS = {".git", "node_modules", ".ade", ".daex"}
+BLOCKED_EXTS = (".key", ".pem", ".p8")
+def blocked_name(name):
+    low = name.lower()
+    return low in BLOCKED_DIRS or low.startswith(".env") or low.endswith(BLOCKED_EXTS)
+for cur, dirs, files in os.walk(root):
+    keep = []
+    for d in dirs:
+        if blocked_name(d):
+            continue
+        full = os.path.join(cur, d)
+        if os.path.islink(full):
+            sys.stdout.buffer.write(os.fsencode(os.path.relpath(full, root)) + b"\0")
+        else:
+            keep.append(d)
+    dirs[:] = keep
+    for name in files:
+        if blocked_name(name):
+            continue
+        rel = os.path.relpath(os.path.join(cur, name), root)
+        sys.stdout.buffer.write(os.fsencode(rel) + b"\0")
+' ./my-dir \
+    | COPYFILE_DISABLE=1 tar --no-recursion --null -C ./my-dir -T - -cf - \
     | ssh -S "$CTL" root@colab 'd=$(mktemp -d /content/work.XXXXXX); if tar -C "$d" -xf -; then rm -rf /content/work && mv "$d" /content/work; else rm -rf "$d"; exit 1; fi'
 )
 
