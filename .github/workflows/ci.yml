@@ -18,10 +18,14 @@ permissions:
 
 # A newer push to the same pull request makes the run already in flight
 # obsolete, so cancel it and free the macOS slot for the run that can still
-# change the answer. Pushes to main are never cancelled: each merge keeps its
-# own result.
+# change the answer. Pushes to main share one group: the run in flight always
+# finishes, and of the merges that wait only the newest runs, which holds the
+# others' code. One full run per merge used about a third of the account's
+# runners on a busy day, and held up every pull request and deploy. A beta
+# takes the newest green main commit, so a merge without its own run is fine.
+# A dispatch keeps a group of its own.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
