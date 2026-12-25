@@ -42,13 +42,19 @@ export async function sealEditText(keys: UserKeys, userId: string, sessionId: st
   return await sealJson(keys, editTextAad(userId, sessionId), text.workGroup === undefined ? text.title : text);
 }
 
+/** Two computers' edits put together (`handOverEditsSql`) are a line each, the newer first, until the next edit seals them as one. */
 export async function openEditText(keys: UserKeys, row: Pick<EditRow, "user_id" | "session_id" | "title_sealed">): Promise<EditText> {
-  const opened = row.title_sealed ? await openJson(keys, editTextAad(row.user_id, row.session_id), row.title_sealed) : undefined;
-  if (typeof opened === "string") return { title: opened };
-  if (!opened || typeof opened !== "object") return {};
-  const { title, workGroup: group } = opened as Record<string, unknown>;
-  const workGroup = cloudWorkGroupOf(group);
-  return { ...(typeof title === "string" ? { title } : {}), ...(workGroup !== undefined ? { workGroup } : {}) };
+  const text: EditText = {};
+  for (const sealed of (row.title_sealed ?? "").split("\n").reverse()) {
+    const opened = await openJson(keys, editTextAad(row.user_id, row.session_id), sealed);
+    if (typeof opened === "string") text.title = opened;
+    if (!opened || typeof opened !== "object") continue;
+    const { title, workGroup: group } = opened as Record<string, unknown>;
+    const workGroup = cloudWorkGroupOf(group);
+    if (typeof title === "string") text.title = title;
+    if (workGroup !== undefined) text.workGroup = workGroup;
+  }
+  return text;
 }
 
 const isoOrNull = (ms: number): string | null => (ms > 0 ? new Date(ms).toISOString() : null);
@@ -99,7 +105,7 @@ export async function pendingValuesAtSave(
   if (!row) return { values: {}, editedAt: null, groupEnded: false };
   const olderDaex = computer.ade_version_at != null && !namesFeature(computer.ade_features, SESSION_EDITS_FEATURE);
   if (olderDaex && row.deleted_at != null && (saved.lastActivityMs ?? 0) > row.deleted_at) {
-    await takeBackDelete(env, userId, machineKey, row.deleted_with ?? sessionId, now);
+    await takeBackDelete(env, userId, row.deleted_with ?? sessionId, now);
     logCloud("cloud.session_delete_outlived", { userId, machineKey, sessionId });
   }
   const values = await editValues(keys, row);
@@ -148,32 +154,39 @@ export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: stri
  * A saved session got a new computer (a move of its copy): what clients did to
  * it, and to subagents deleted with it, is that computer's to do now. Left
  * under the old key it would hide the session everywhere while the new
- * computer kept running it.
+ * computer kept running it. No `sessionId`: all that waits under the old key.
  */
 export function movePendingEditsStatements(
   env: Pick<CloudEnv, "DB">,
-  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId: string; onlyIf: { sql: string; binds: Array<string | number> } },
+  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId?: string; onlyIf?: { sql: string; binds: Array<string | number> } },
 ): D1PreparedStatement[] {
-  const which = `e.user_id = ? and e.machine_key = ? and (e.session_id = ? or e.deleted_with = ?) and ${args.onlyIf.sql}`;
-  const binds = [args.userId, args.fromMachineKey, args.sessionId, args.sessionId, ...args.onlyIf.binds];
+  const { sessionId, onlyIf } = args;
+  const which = `e.user_id = ? and e.machine_key = ?${sessionId ? " and (e.session_id = ? or e.deleted_with = ?)" : ""}${onlyIf ? ` and ${onlyIf.sql}` : ""}`;
+  const binds = [args.userId, args.fromMachineKey, ...(sessionId ? [sessionId, sessionId] : []), ...(onlyIf?.binds ?? [])];
   return [
     env.DB.prepare(handOverEditsSql("?", `cloud_session_edits e where ${which}`)).bind(args.toMachineKey, ...binds),
     env.DB.prepare(`delete from cloud_session_edits as e where ${which}`).bind(...binds),
   ];
 }
 
-/** Takes back a delete the computer has not read yet, the chat's subagents with it. False when there is none, or it is too late. */
-export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, root: string, now: number): Promise<boolean> {
+/**
+ * Takes back a delete no computer has read yet, the chat's subagents with it. False when there is none, or it is too
+ * late. Whichever computer it waits for: any one hides the chat (`notDeletedSql`), and a size change can have moved it.
+ */
+export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, root: string, now: number): Promise<boolean> {
   const [result] = await env.DB.batch([
-    env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and session_id = ? and deleted_at is not null and taken_at is null")
-      .bind(now, userId, machineKey, root),
     env.DB.prepare(`
       update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?)
-      where user_id = ? and machine_key = ? and deleted_with = ?
-        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.machine_key = ? and r.session_id = ? and r.deleted_at is not null)
-    `).bind(now, userId, machineKey, root, userId, machineKey, root),
-    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
-      .bind(userId, machineKey),
+      where user_id = ? and session_id = ? and deleted_at is not null
+        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null and r.taken_at is not null)
+    `).bind(now, userId, root, userId, root),
+    env.DB.prepare(`
+      update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?)
+      where user_id = ? and deleted_with = ?
+        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.session_id = ? and r.deleted_at is not null)
+    `).bind(now, userId, root, userId, root),
+    env.DB.prepare("delete from cloud_session_edits where user_id = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
+      .bind(userId),
   ]);
   return (result?.meta?.changes ?? 0) > 0;
 }

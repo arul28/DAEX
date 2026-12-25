@@ -3013,7 +3013,8 @@ async function buildInstancesPayload(
   const [personStopped, chatComputers] = await Promise.all([
     macsStoppedByPerson(env, [...rowById.values()]),
     borrowingChats.length
-      ? chatsOnLiveComputers(env, userId, borrowingChats).catch((error: unknown) => {
+      // Once more: a client that isn't told can't name what a delete takes along.
+      ? chatsOnLiveComputers(env, userId, borrowingChats).catch(() => chatsOnLiveComputers(env, userId, borrowingChats)).catch((error: unknown) => {
           reportCloudFailure("cloud.runner_chat_place_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
           return null;
         })

@@ -1609,38 +1609,45 @@ const replacedBySql = (holds: string): string => `(
     select m.target_instance_id, min(m.created_at, took.moved_at) from took
     join cloud_computer_moves m on m.source_instance_id = took.instance_id and m.user_id = ?1
   )
-  select t.instance_id, t.machine_key, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
+  select t.instance_id, t.machine_key, t.created_at, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
   where t.user_id = ?1 and (${holds})
 )`;
 const LIVE_REPLACEMENT_SQL = "t.deleted_at is null and t.mac_delete_after_save_at is null";
 
 /**
  * When a computer took this one's place in a size change, if any did: it has the chats at rest by then, and may have
- * saved none of them yet. A live one, or one whose lane was kept when it went: these chats are that lane's.
+ * saved none of them yet. A live one, or one whose lane was kept when it went, also once that lane has a computer
+ * again: these chats are that lane's.
  */
-export async function replacedAt(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id">): Promise<number | null> {
+export async function replacedAt(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id" | "lane_id">): Promise<number | null> {
   return (await env.DB.prepare(`
     select max(moved_at) as at from ${replacedBySql(`${LIVE_REPLACEMENT_SQL}
-      or exists (select 1 from cloud_lanes_without_computer w where w.user_id = ?1 and w.former_instance_id = t.instance_id)`)}
-  `).bind(computer.user_id, computer.instance_id).first<{ at: number | null }>())?.at ?? null;
+      or exists (select 1 from cloud_lanes_without_computer w where w.user_id = ?1 and w.former_instance_id = t.instance_id)
+      or exists (select 1 from cloud_computers l where l.user_id = ?1 and l.lane_id = ?3 and l.instance_id <> ?2 and l.deleted_at is null and l.mac_delete_after_save_at is null)`)}
+  `).bind(computer.user_id, computer.instance_id, computer.lane_id).first<{ at: number | null }>())?.at ?? null;
 }
 
-const EDIT_WORDS = ["title_sealed", "pinned", "snoozed_until", "settled_at"];
-const EDIT_DELETE = ["deleted_with", "other_project", "taken_at"];
+const EDIT_WORDS = ["pinned", "snoozed_until", "settled_at"];
+const EDIT_DELETED_WITH = ["deleted_with", "other_project"];
 
 /**
  * Puts the edits that `from` reads (`cloud_session_edits e …`) under the machine key `to`, together with what already
- * waits there for the same session: of each word the newer one stands, and a delete stands. The time moves on, so a
- * computer that read the row before does not end what came in since.
+ * waits there for the same session: of each word the newer one stands, and a delete stands (an undo leaves none
+ * waiting, `takeBackDelete`), as a delete of its own when either is. Sealed words can't be read here: both stay, the
+ * newer first (`openEditText`). The time moves on, so a computer that read the row before does not end what came in since.
  */
 export const handOverEditsSql = (to: string, from: string): string => {
-  const columns = [...EDIT_WORDS, ...EDIT_DELETE, "deleted_at", "updated_at"];
+  const columns = ["title_sealed", ...EDIT_WORDS, ...EDIT_DELETED_WITH, "taken_at", "deleted_at", "updated_at"];
+  const newer = "excluded.updated_at > updated_at";
   return `
     insert into cloud_session_edits (user_id, machine_key, session_id, ${columns.join(", ")})
     select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from}
     on conflict (user_id, machine_key, session_id) do update set
-      ${EDIT_WORDS.map((name) => `${name} = case when excluded.updated_at > updated_at then coalesce(excluded.${name}, ${name}) else coalesce(${name}, excluded.${name}) end`).join(",\n      ")},
-      ${EDIT_DELETE.map((name) => `${name} = case when deleted_at is null then excluded.${name} else ${name} end`).join(",\n      ")},
+      title_sealed = case when title_sealed is null or excluded.title_sealed is null then coalesce(title_sealed, excluded.title_sealed)
+        when ${newer} then excluded.title_sealed || char(10) || title_sealed else title_sealed || char(10) || excluded.title_sealed end,
+      ${EDIT_WORDS.map((name) => `${name} = case when ${newer} then coalesce(excluded.${name}, ${name}) else coalesce(${name}, excluded.${name}) end`).join(",\n      ")},
+      ${EDIT_DELETED_WITH.map((name) => `${name} = case when deleted_at is null or (excluded.deleted_at is not null and excluded.deleted_with is null) then excluded.${name} else ${name} end`).join(",\n      ")},
+      taken_at = case when deleted_at is null then excluded.taken_at else taken_at end,
       deleted_at = coalesce(deleted_at, excluded.deleted_at),
       updated_at = max(updated_at + 1, excluded.updated_at)`;
 };
@@ -1652,7 +1659,7 @@ export const handOverEditsSql = (to: string, from: string): string => {
  */
 function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key">): D1PreparedStatement[] {
   if (!computer.machine_key) return [];
-  const taker = `(select machine_key, moved_at from ${replacedBySql(LIVE_REPLACEMENT_SQL)} where machine_key is not null order by moved_at desc limit 1) m`;
+  const taker = `(select machine_key, moved_at from ${replacedBySql(LIVE_REPLACEMENT_SQL)} where machine_key is not null order by moved_at desc, created_at desc limit 1) m`;
   const laterWork = (table: string, id: string) => `exists (select 1 from ${table} k where k.user_id = ?1 and k.machine_key = ?3
     and k.${id} = coalesce(e.deleted_with, e.session_id) and k.last_activity_at > m.moved_at)`;
   // The same key on both: they are under it already.

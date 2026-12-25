@@ -531,8 +531,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   there is a normal delete: the chat and its subagents go to that computer's
   Recently deleted for 30 days. A subagent that can be in another project of that
   computer (another repository or lane) keeps a delete of its own, which that project
-  does when it next opens (`finishEdit`). An undo works until the computer has read the
-  delete (`taken_at`). Until the computer answers, the edit has the last word over the
+  does when it next opens (`finishEdit`). One on another cloud computer that is still
+  there goes on. An undo works until a computer has read the delete (`taken_at`),
+  whichever computer it waits for. Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
   once the chat is used there again. With the computer deleted, the saved copy itself
@@ -541,7 +542,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   whose computer is gone for a day. A chat that moves to a new computer takes
   its waiting edits along (`movePendingEditsStatements`), and so does a size change,
   also one that keeps its old computer. An edit that waits there already stays: of each
-  value the newer one counts, and a delete counts (`handOverEditsSql`). Fix this server forward
+  value the newer one counts, a title and a Workstream Group apart, and a delete counts
+  (`handOverEditsSql`). Fix this server forward
   rather than rolling it back past `0142`: an older one lists the chats that are
   waiting to be deleted again.
 

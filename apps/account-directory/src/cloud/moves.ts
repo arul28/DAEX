@@ -61,11 +61,10 @@ import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
 import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
-import { hasPendingEdits } from "./sessionEditRows";
+import { hasPendingEdits, movePendingEditsStatements } from "./sessionEditRows";
 import {
   deleteComputer,
   endFreeWindow,
-  handOverEditsSql,
   handOverQueuedMessagesStatements,
   logCloud,
   moveFreeStatement,
@@ -820,10 +819,10 @@ async function register(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<St
 
 /** The old computer is kept (its delete failed): its ADE starts again, and the move is done without it gone. */
 async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult> {
-  // What clients changed during the move: the old computer does it to its own files, and never tells the new one.
+  // What clients changed during the move: the lane's chats are the new computer's now. Left here too, a later delete of
+  // this computer would hand it over again, over newer changes.
   if (job.source_machine_key && job.target_machine_key && job.source_machine_key !== job.target_machine_key) {
-    await env.DB.prepare(handOverEditsSql("?", "cloud_session_edits e where e.user_id = ? and e.machine_key = ?"))
-      .bind(job.target_machine_key, job.user_id, job.source_machine_key).run();
+    await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key }));
   }
   // First, so the old computer's ADE, starting again, finds none of the lane's messages left to send.
   await handOverHeldMessages(env, job, ctx);
