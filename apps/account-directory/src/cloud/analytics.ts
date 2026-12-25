@@ -125,12 +125,21 @@ async function sendAccountEvent(
   });
 }
 
+/**
+ * The runtime's own `waitUntil`, from the Worker's entry (`index.ts`): a caller far from the request often has none,
+ * and an event nobody holds is cut off with the invocation. Unset in a benchmark, where nothing cuts it off.
+ */
+let runtimeWaitUntil: CloudWaitUntil;
+export function holdAnalyticsWith(waitUntil: NonNullable<CloudWaitUntil>): void {
+  runtimeWaitUntil = waitUntil;
+}
+
 function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
   // Analytics never fails a request or a tick.
   const quiet = work.catch((error: unknown) => {
     logCloud("cloud.analytics_capture_failed", { message: error instanceof Error ? error.name : "unknown" });
   });
-  if (waitUntil) waitUntil(quiet);
+  (waitUntil ?? runtimeWaitUntil)?.(quiet);
 }
 
 /**

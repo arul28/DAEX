@@ -1,4 +1,5 @@
 export { ProjectChanges } from "./accountProjects/changes";
+import { waitUntil as runtimeWaitUntil } from "cloudflare:workers";
 import { gitProxy, isGitProxyRequest } from "./artifacts/gitProxy";
 import { runHostedRepoCleanupCron } from "./artifacts/cleanup";
 import { pruneUnverifiedSpend } from "./cloud/unverifiedBackstop";
@@ -10,6 +11,7 @@ import { BlockLookupUnavailable } from "./cloud/blocks";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
+import { holdAnalyticsWith } from "./cloud/analytics";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
 import { lookForRules } from "./cloud/upstream";
@@ -97,6 +99,8 @@ type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDev
   & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
+
+holdAnalyticsWith(runtimeWaitUntil);
 
 const CLEANUP_MONITOR_SLUG = "account-directory-cleanup";
 const CLEANUP_MONITOR_CONFIG = {
@@ -465,7 +469,7 @@ export default Sentry.withSentry(sentryOptions, {
         // then freed, a few a tick. One indexed read when no pick waits.
         settle("cloud_plan_cleanups", async () => {
           const provider = createComputerProvider(env);
-          if (provider) await runPlanCleanupPicks(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
+          if (provider) await runPlanCleanupPicks(env, provider);
         }),
         // Idle cleanup: warnings and follow-up emails for unused computers,
         // then each one's work saved and the computer deleted, its lane kept,
