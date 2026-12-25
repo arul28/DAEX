@@ -295,6 +295,35 @@ export function linkedWorktreeParentRoot(worktreeRoot: string): string | null {
 }
 
 /**
+ * `linkedWorktreeParentRoot` without a synchronous read, for a caller on an
+ * event loop that must not wait on a slow disk. Null when the folder is not a
+ * linked worktree, its main checkout is gone, or the files can't be read.
+ */
+export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null> {
+  try {
+    const gitPath = path.join(worktreeRoot, ".git");
+    if (!(await fs.promises.stat(gitPath)).isFile()) return null;
+    const adminDir = parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), worktreeRoot);
+    if (!adminDir || !nameEquals(path.basename(path.dirname(adminDir)), "worktrees")) return null;
+    const back = (await fs.promises.readFile(path.join(adminDir, "gitdir"), "utf8")).trim();
+    if (!back) return null;
+    const [named, own] = await Promise.all([
+      fs.promises.realpath(path.resolve(adminDir, back)),
+      fs.promises.realpath(gitPath),
+    ]);
+    if (!pathsEqual(named, own)) return null;
+    // Older Git wrote no `commondir`: the admin directory sits in `<common>/worktrees/`.
+    const common = (await fs.promises.readFile(path.join(adminDir, "commondir"), "utf8").catch(() => "")).trim();
+    const commonGitDir = common ? path.resolve(adminDir, common) : path.dirname(path.dirname(adminDir));
+    if (!nameEquals(path.basename(commonGitDir), ".git")) return null;
+    const parent = await fs.promises.realpath(path.dirname(commonGitDir));
+    return (await fs.promises.stat(parent)).isDirectory() ? parent : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The checkout root at or above `startDir` and its Git data. Null for a main
  * checkout (`.git` is a directory) or a folder outside any repository.
  */

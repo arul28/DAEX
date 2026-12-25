@@ -278,7 +278,7 @@ struct PRsTabView: View, Equatable {
       target: nil,
       runningCount: focusedRunning
     )]
-    for machine in remotePrs.machines where machine.isLive {
+    for machine in remotePrs.otherMachines where machine.isLive {
       createMachines.append(PrLaneMachine(
         id: machine.machineKey,
         name: machine.name,
@@ -289,8 +289,9 @@ struct PRsTabView: View, Equatable {
     createMachines = machineChoicesLeastBusyFirst(createMachines, runningCount: \.runningCount)
     return PrMachineContext(
       focusedName: focusedMachineName,
+      focusedMachineKey: inputs.focusedMachineKey,
       remoteNames: Dictionary(
-        remotePrs.machines.map { ($0.machineKey, $0.name) },
+        remotePrs.otherMachines.map { ($0.machineKey, $0.name) },
         uniquingKeysWith: { first, _ in first }
       ),
       createMachines: createMachines,

@@ -60,7 +60,6 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { AmbiguousAccountMachineError, selectAccountMachine } from "../../desktop/src/shared/accountDirectory";
 import type { AdeAccountMachine } from "../../desktop/src/shared/types/account";
 import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefaultNames";
-import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
@@ -71,6 +70,7 @@ import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/a
 import { remoteMachineLongCallBudgetMs } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { withTimeout } from "../../desktop/src/main/services/ai/utils";
 import { androidStoreShotCaption } from "../../desktop/src/shared/androidDevicePresentation";
+import { executePlanOnAllMachines } from "./cliAllMachines";
 import {
   CLI_COMMAND_ALIASES,
   CliExecutionError,
@@ -87,7 +87,6 @@ import {
   firstStandalonePositional,
   formatChatLaunch,
   firstArray,
-  limitChatRows,
   callerAppFolderOutsideLane,
   findProjectRoots,
   getGitRemote,
@@ -2202,22 +2201,8 @@ function isAppControlCaptureProof(params: JsonObject | undefined): boolean {
     && toolArgs.action === "captureProof";
 }
 
-/** Rows from another machine carry where they came from, for the merged table. */
-export const MACHINE_ROW_KEY = "machine";
-const MACHINE_PROJECT_ROW_KEY = "machineProject";
-
-export type MachineListKind = "chats" | "inbox" | "projects" | "lanes" | "usageLimits";
-
-function rowsOfListValue(kind: MachineListKind, value: unknown): JsonObject[] {
-  if (kind === "chats") return firstArray(value, ["sessions", "chats", "items"]);
-  if (kind === "inbox") return firstArray(value, ["items"]);
-  if (kind === "usageLimits") return firstArray(value, ["accounts"]);
-  if (kind === "projects") return firstArray(value, ["projects", "items"]);
-  return firstArray(value, ["lanes", "items", "result"]);
-}
-
 /** What went wrong, in the words of whatever actually failed. */
-function failureCause(error: unknown): string {
+export function failureCause(error: unknown): string {
   if (error instanceof CliExecutionError && typeof error.details.cause === "string") return error.details.cause;
   return error instanceof Error ? error.message : String(error);
 }
@@ -2307,7 +2292,7 @@ async function readCloudComputerKeysChecked(client: SocketJsonRpcClient): Promis
 }
 
 /** `cloudComputerKeysOf` read from this machine's brain, inside a budget. Empty on any failure. */
-async function readCloudComputerKeys(client: SocketJsonRpcClient): Promise<ReadonlySet<string>> {
+export async function readCloudComputerKeys(client: SocketJsonRpcClient): Promise<ReadonlySet<string>> {
   const checked = await readCloudComputerKeysChecked(client);
   return checked.state === "ok" ? checked.keys : new Set();
 }
@@ -2632,7 +2617,7 @@ export async function ensureCloudRunnerTarget(
   }
 }
 
-async function withMachineBrain<T>(
+export async function withMachineBrain<T>(
   options: GlobalOptions,
   run: (client: SocketJsonRpcClient) => Promise<T>,
 ): Promise<T> {
@@ -2642,161 +2627,6 @@ async function withMachineBrain<T>(
   } finally {
     client.close();
   }
-}
-
-/**
- * `--all-machines`: run one list command on this machine and on every online
- * machine on the account, and merge the rows into one list with machine and
- * project columns. An offline or failing machine is one row saying so, never a
- * failed command: the point is a picture of everything, and one dark laptop
- * must not blank it.
- */
-async function executePlanOnAllMachines(
-  plan: CliPlan & { kind: "execute" },
-  options: GlobalOptions,
-): Promise<unknown> {
-  const kind = plan.machineList ?? null;
-  if (!kind) {
-    throw new CliUsageError(
-      "--all-machines works with `chat list`, `chat inbox`, `lanes list`, `projects list` and `usage limits`. Use --machine <name> for one machine.",
-    );
-  }
-  const single: GlobalOptions = { ...options, allMachines: false, machine: null };
-  const perProject = kind === "chats" || kind === "inbox" || kind === "lanes";
-  const [roster, localProjects, cloudKeys] = await withMachineBrain(options, async (client) => await Promise.all([
-    client.request("machines.list", { includeProjects: perProject }),
-    perProject ? client.request("projects.list", {}).catch(() => []) : Promise.resolve([]),
-    readCloudComputerKeys(client),
-  ]));
-  const machines = isRecord(roster) && Array.isArray(roster.machines) ? roster.machines.filter(isRecord) : [];
-  if (isRecord(roster) && roster.state !== "ok") {
-    process.stderr.write(`daex: ${String(roster.message ?? "Other machines are unavailable.")} Showing this machine only.\n`);
-  }
-  const roots = resolveRoots(options);
-  const localOrigin = getGitRemote(roots.projectRoot);
-  // A call there is routed by the origin as written (`peerGitRemoteIdentity`);
-  // this machine's canonical form (an ssh alias resolved) names it as well.
-  const localIdentities = new Set([gitRemoteIdentity(localOrigin), peerGitRemoteIdentity(localOrigin)]
-    .filter((identity): identity is string => identity !== null));
-  // The project a row came from, as that machine names it. A projects list is
-  // its own project column.
-  const projectNameOn = (machine: JsonObject | null): string | null => {
-    if (kind === "projects" || kind === "usageLimits") return null;
-    if (options.machineProject) return options.machineProject;
-    if (!machine) {
-      // This machine's row names its project the way every other row does:
-      // by the registry's display name.
-      const local = Array.isArray(localProjects)
-        ? localProjects.filter(isRecord).find((project) =>
-          typeof project.rootPath === "string" && samePathOnPlatform(project.rootPath, roots.projectRoot))
-        : undefined;
-      return asString(local?.displayName) ?? path.basename(roots.projectRoot);
-    }
-    const projects = Array.isArray(machine.projects) ? machine.projects.filter(isRecord) : [];
-    // The checkout the call itself is routed to (see `pickLiveCheckout`), not
-    // the first registry entry with this origin.
-    const match = pickLiveCheckout(projects
-      .filter((project) => localIdentities.has(asString(project.origin) ?? ""))
-      .map((project) => ({
-        name: asString(project.name),
-        lastOpenedAt: typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0,
-        catalogVisibility: project.catalogVisibility === "system" ? "system" as const : null,
-        ...(typeof project.exists === "boolean" ? { exists: project.exists } : {}),
-      })));
-    return match?.name ?? null;
-  };
-  // `machineSelector` is what `--machine` gets: the key, which two computers
-  // with one display name cannot share. The name stays the label.
-  const tag = (rows: JsonObject[], machineName: string, project: string | null, remote = false, machineSelector = machineName): JsonObject[] =>
-    rows.map((row) => ({
-      [MACHINE_ROW_KEY]: machineName,
-      [MACHINE_PROJECT_ROW_KEY]: project,
-      ...row,
-      // An inbox row's answer commands must reach the machine the chat is on.
-      ...(remote && kind === "inbox" && Array.isArray(row.respond)
-        ? { respond: row.respond.map((command) => `${String(command)} --machine ${JSON.stringify(machineSelector)}`) }
-        : {}),
-    }));
-  // A usage report's provider-wide notes and the asking chat's account ride
-  // beside its rows; keep them, naming the machine a note came from.
-  const notes: string[] = [];
-  let chat: unknown = null;
-  const keepReportExtras = (value: unknown, machineName: string, local: boolean): void => {
-    if (kind !== "usageLimits" || !isRecord(value)) return;
-    if (local && isRecord(value.chat)) chat = value.chat;
-    for (const note of Array.isArray(value.notes) ? value.notes : []) {
-      if (typeof note === "string" && note.trim()) notes.push(`${machineName}: ${note.trim()}`);
-    }
-  };
-  const localMachine = machines.find((machine) => machine.isThisMachine === true);
-  const localKey = asString(localMachine?.machineKey);
-  const localName = machineListLabel(asString(localMachine?.name) ?? THIS_MACHINE_NAME, localKey != null && cloudKeys.has(localKey));
-  const results = await Promise.all([
-    executePlan(plan, single).then(
-      (value) => {
-        keepReportExtras(value, localName, true);
-        return tag(rowsOfListValue(kind, value), localName, projectNameOn(null));
-      },
-      (error) => [{ [MACHINE_ROW_KEY]: localName, unavailable: failureCause(error) }],
-    ),
-    ...machines
-      .filter((machine) => machine.isThisMachine !== true)
-      .map(async (machine): Promise<JsonObject[]> => {
-        const key = asString(machine.machineKey);
-        const name = machineListLabel(asString(machine.name) ?? key ?? "machine", key != null && cloudKeys.has(key));
-        if (machine.online !== true) {
-          const lastSeen = asString(machine.lastSeenAt);
-          return [{
-            [MACHINE_ROW_KEY]: name,
-            unavailable: `offline${lastSeen ? ` (last seen ${new Date(lastSeen).toLocaleString()})` : ""}`,
-          }];
-        }
-        try {
-          const value = await executePlan(plan, { ...single, machine: asString(machine.machineKey) ?? name });
-          keepReportExtras(value, name, false);
-          return tag(rowsOfListValue(kind, value), name, projectNameOn(machine), true, asString(machine.machineKey) ?? name);
-        } catch (error) {
-          return [{ [MACHINE_ROW_KEY]: name, unavailable: failureCause(error) }];
-        }
-      }),
-  ]);
-  const rows = results.flat();
-  if (kind === "usageLimits") return { readAt: null, chat, accounts: rows, notes };
-  if (kind === "inbox") return { items: rows };
-  if (kind === "chats") {
-    if (plan.chatListLimit === undefined) return { sessions: rows };
-    // A machine that failed to answer is a diagnostic, never a chat slot.
-    const sessions = limitChatRows(rows.filter((row) => !row.unavailable), plan.chatListLimit);
-    return { sessions: [...sessions, ...rows.filter((row) => row.unavailable)] };
-  }
-  return kind === "projects" ? { projects: rows } : { lanes: rows };
-}
-
-/**
- * A merged list's machine (and, unless `projectColumn: false`, project)
- * columns, ahead of the command's own. A row that only says a machine is
- * offline fills the first content column.
- */
-export function withMachineColumns(
-  headers: string[],
-  records: JsonObject[],
-  cells: (record: JsonObject) => unknown[],
-  layout: { projectColumn?: boolean } = {},
-): { headers: string[]; rows: unknown[][] } {
-  const merged = records.some((record) => MACHINE_ROW_KEY in record);
-  if (!merged) return { headers, rows: records.map(cells) };
-  const projectColumn = layout.projectColumn !== false;
-  const lead = projectColumn ? ["machine", "project"] : ["machine"];
-  return {
-    headers: [...lead, ...headers],
-    rows: records.map((record) => {
-      const unavailable = asString(record.unavailable);
-      const machineCell = record[MACHINE_ROW_KEY];
-      const projectCells = projectColumn ? [unavailable ? "-" : record[MACHINE_PROJECT_ROW_KEY] ?? ""] : [];
-      if (unavailable) return [machineCell, ...projectCells, unavailable, ...headers.slice(1).map(() => "")];
-      return [machineCell, ...projectCells, ...cells(record)];
-    }),
-  };
 }
 
 type MachineFanOutResult = {

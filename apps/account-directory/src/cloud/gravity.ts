@@ -50,7 +50,7 @@ import {
   type SponsoredRequester,
 } from "./sponsoredConsent";
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
-import { noFillTurnStatement, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { noFillStatement, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
@@ -1262,6 +1262,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     }
   }
   const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, tags: gravityUserTags(account, surface, free != null), country: who.country, kind: "reply" };
+  /** A DAEX Free Models chat's card request answered with no ad is one more in a row (`no_fill_streak`); Gravity failing to answer is nobody's. */
+  const noFillOf = (answer: CloudSponsoredAdAnswer) => free && live && !answer.ad && answer.reason !== "unavailable"
+    ? (saved: { sql: string; binds: unknown[] }) => [noFillStatement(env, userId, now, saved)] : undefined;
   if (timed) {
     // The turn's own card request (the ask sent with its message: its mark, or its turn row), kept by this server
     // in the last `TIMED_TURN_MS`, and no reply's-end proof of it yet. A turn no ask was sent with (an older app,
@@ -1308,7 +1311,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // over for a request that never went. One that fails twice loses only the start over (the owner hears of it).
     if (free) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
     const answer = await askGravity(env, request, { ...ask, kind: "card" }, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
-    await saveTurn(env, userId, chatId, key, now, answer);
+    // Counted as a turn's own request is (below): a turn that runs for hours asks only here.
+    await saveTurn(env, userId, chatId, key, now, answer, { withIt: noFillOf(answer) });
     return json({ ...answer, key } satisfies CloudSponsoredAdAnswer);
   }
   // One request per turn: the ask at the reply's end after the one at the send, a reload or a
@@ -1656,11 +1660,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const prefetchTargets: PrefetchTargets | undefined = isPrefetch
     ? { instanceId: targets.instanceId, phoneId: targets.phoneId, free: free != null }
     : undefined;
-  // The turn's own card request, answered with no ad: one more in a row, saved with that answer. So a turn taken over
-  // counts once, and never after the real ad a later request of it got, which sets the streak back (`askGravity`).
-  // A second request adds none, and Gravity failing to answer (above) is nobody's streak.
-  const withIt = free && live && cardRequest && !answer.ad
-    ? (saved: { sql: string; binds: unknown[] }) => [noFillTurnStatement(env, userId, now, saved)] : undefined;
+  // The turn's own card request counts, saved with its answer: so a turn taken over counts once, and never after the
+  // real ad a later request of it got, which sets the streak back (`askGravity`). A second request adds none.
+  const withIt = cardRequest ? noFillOf(answer) : undefined;
   // Its claim was taken over meanwhile (`claimRetry`, a stale claim): the turn's kept answer, never a second card.
   if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, prefetchTargets, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
   return drawn(answer);

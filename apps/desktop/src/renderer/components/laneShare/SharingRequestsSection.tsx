@@ -16,8 +16,9 @@ import { useAccountProjectList, useThisMachineKey } from "../../state/accountPro
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { ModernRows, ModernSection } from "../settings/primitives";
+import { Banner } from "../ui/notice";
 import { logRendererDebugEvent } from "../../lib/debugLog";
-import { formatLaneShareAgo, laneShareProblem } from "./laneShareModel";
+import { formatLaneShareAgo, laneShareProblem, type LaneShareProblem } from "./laneShareModel";
 import { forgetLaneShareRequest, laneShareListKey } from "./laneShareStore";
 import { RolePicker } from "./LaneSharePanel";
 import { LaneSharePrimaryWarning } from "./laneShareUi";
@@ -218,6 +219,7 @@ export type RequestsSummary = {
   ready: boolean;
   count: number;
   failed: boolean;
+  signedOut: boolean;
 };
 
 /**
@@ -226,7 +228,7 @@ export type RequestsSummary = {
  * computer that holds its lane, wherever this window reaches it: an open
  * tab, a connected computer, or this computer's own copy of the project.
  */
-export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSummary) => void } = {}) {
+export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: RequestsSummary) => void; reloadNonce?: number } = {}) {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const activePin = active ? pin : null;
   const activeLanes = useAppStore((s) => s.lanes);
@@ -261,7 +263,7 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
   ].join("\n");
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
-  const [readFailed, setReadFailed] = React.useState(false);
+  const [readProblem, setReadProblem] = React.useState<LaneShareProblem | null>(null);
   const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
   const [primaryRequestIds, setPrimaryRequestIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [unresolvedLaneTypeIds, setUnresolvedLaneTypeIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -274,9 +276,11 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
     const seq = ++loadSeq.current;
     const current = topologyRef.current;
     let account: LaneShareGiverRequestView[] | null = null;
+    let accountProblem: LaneShareProblem | null = null;
     try {
       account = await window.ade.laneShareGuest.givenRequests();
     } catch (error) {
+      accountProblem = laneShareProblem(error);
       logRendererDebugEvent("lane_share.requests_account_list_failed", { error: errorText(error) });
     }
     if (seq !== loadSeq.current) return;
@@ -356,7 +360,7 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
     setPrimaryRequestIds(nextPrimaryIds);
     setUnresolvedLaneTypeIds(shouldLookupLanes ? new Set(unresolvedRequests.map((entry) => entry.id)) : new Set());
     setListened(fulfilledPins);
-    setReadFailed(account === null);
+    setReadProblem(account === null ? accountProblem : null);
     setRequests(sortedRequests);
     if (shouldLookupLanes) {
       const lookupPins = [...pinsToLookup.values()];
@@ -395,7 +399,7 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
   React.useEffect(() => {
     void load();
     return () => { loadSeq.current += 1; };
-  }, [load, topologyKey]);
+  }, [load, reloadNonce, topologyKey]);
 
   // New or answered requests on any computer asked: read again (once per burst).
   const listenKey = listened.map((entry) => entry.key).sort().join("|");
@@ -510,11 +514,14 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
 
   const requestsReady = requests !== null;
   const requestsCount = requests?.length ?? 0;
+  const readFailed = readProblem !== null;
+  const signedOut = readProblem?.code === "signed_out";
   React.useEffect(() => {
-    onSummary?.({ ready: requestsReady, count: requestsCount, failed: readFailed });
-  }, [onSummary, readFailed, requestsCount, requestsReady]);
+    onSummary?.({ ready: requestsReady, count: requestsCount, failed: readFailed, signedOut });
+  }, [onSummary, readFailed, requestsCount, requestsReady, signedOut]);
 
-  if (!requests || requests.length === 0) return null;
+  const showReadProblem = readProblem !== null && !signedOut;
+  if (!requests || (requests.length === 0 && !showReadProblem)) return null;
   return (
     <ModernSection
       group="Sharing"
@@ -523,24 +530,38 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
       hint="Approve or deny access requests."
     >
       <div className="ade-modern-stack" data-testid="sharing-requests">
+        {showReadProblem ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "sharing-requests-problem",
+              tone: readProblem.blocking ? "warning" : "error",
+              title: readProblem.message,
+              report: false,
+              actions: [{ label: "Try again", onClick: () => { void load(); } }],
+            }}
+          />
+        ) : null}
         {line ? <div className="ade-shr-line-note" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
-        <ModernRows>
-          {requests.map((request) => {
-            const answer = answerOf(request);
-            return (
-              <RequestItem
-                key={request.id}
-                request={request}
-                answer={answer}
-                isPrimary={isPrimaryFor(request, answer)}
-                laneTypePending={unresolvedLaneTypeIds.has(request.id)}
-                disabled={busy != null}
-                busy={busy === request.id}
-                onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
-              />
-            );
-          })}
-        </ModernRows>
+        {requests.length > 0 ? (
+          <ModernRows>
+            {requests.map((request) => {
+              const answer = answerOf(request);
+              return (
+                <RequestItem
+                  key={request.id}
+                  request={request}
+                  answer={answer}
+                  isPrimary={isPrimaryFor(request, answer)}
+                  laneTypePending={unresolvedLaneTypeIds.has(request.id)}
+                  disabled={busy != null}
+                  busy={busy === request.id}
+                  onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
+                />
+              );
+            })}
+          </ModernRows>
+        ) : null}
       </div>
     </ModernSection>
   );

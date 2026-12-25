@@ -5020,6 +5020,8 @@ export function registerIpc({
       return null;
     });
     if (!records) return null;
+    // No folder is read here: this is the main thread, and one on a dead drive
+    // would freeze the window. The brain says what each folder is.
     return records
       .filter((record) => record.catalogVisibility !== "system" && record.exists !== false)
       .map((record): RecentProjectSummary => ({
@@ -5031,6 +5033,8 @@ export function registerIpc({
         gitOriginUrl: record.gitOriginUrl ?? null,
         ...(record.isMain ? { isMain: true } : {}),
         ...(record.holdsCto ? { holdsCto: true } : {}),
+        // A worktree registered as a project is not a checkout of its own, as in the recents.
+        ...(record.worktreeOf ? { worktreeOf: record.worktreeOf } : {}),
       }));
   });
 

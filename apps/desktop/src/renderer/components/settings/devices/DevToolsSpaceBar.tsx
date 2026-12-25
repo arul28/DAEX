@@ -1,4 +1,5 @@
 import React from "react";
+import { CaretRight } from "@phosphor-icons/react";
 import type { DevToolsPartSize } from "./useDevToolsStorage";
 
 /**
@@ -69,7 +70,15 @@ export function DevToolsSpaceBar({
           return (
             <li key={segment.key}>
               {segment.onSelect ? (
-                <button type="button" className="ade-dev-space-key" onClick={segment.onSelect}>{body}</button>
+                <button
+                  type="button"
+                  className="ade-dev-space-key"
+                  style={{ boxShadow: "inset 0 0 0 1px var(--kit-rule)" }}
+                  onClick={segment.onSelect}
+                >
+                  {body}
+                  <CaretRight size={10} weight="bold" aria-hidden style={{ color: "var(--kit-text-3)", marginLeft: -2 }} />
+                </button>
               ) : (
                 <span className="ade-dev-space-key" data-static="true">{body}</span>
               )}

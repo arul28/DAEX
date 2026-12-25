@@ -464,7 +464,9 @@ function thisMachineOption(input: LaneMachineDerivationInput): LaneMachineOption
       candidate.kind !== "remote"
       && candidate.exists !== false
       && sameRepositoryNow(cachedGitRemoteIdentity(candidate.gitOriginUrl), repoIdentity));
-    const matched = matches.find((candidate) => candidate.isMain) ?? matches[0];
+    const matched = matches.find((candidate) => candidate.isMain)
+      ?? matches.find((candidate) => !candidate.worktreeOf)
+      ?? matches[0];
     if (matched) {
       project = {
         projectId: null,

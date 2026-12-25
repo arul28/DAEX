@@ -6150,7 +6150,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: message,
+          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
           bullets: [],
           metadata: [],
           technicalDetail: detail,
@@ -7109,6 +7109,9 @@ func workPiModelDisplayName(_ metadata: WorkPiModelMetadata) -> String {
 }
 
 private func prettyWorkChatBaseModelName(_ trimmed: String) -> String {
+  if let free = workAdeFreeModel(modelId: trimmed) {
+    return free.displayName
+  }
   if let known = workKnownModelDisplayName(trimmed) {
     return known
   }

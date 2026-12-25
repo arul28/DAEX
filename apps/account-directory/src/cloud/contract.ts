@@ -1072,6 +1072,8 @@ export type CloudIdleCleanupEntry = {
   usualDays?: number;
   /** A timer (a scheduled message, an automation, a routine) woke it or will, and on the account's plan that isn't use: the notice says so. */
   timersDontCount?: boolean;
+  /** A scout's own computer: it holds no lane, and its memory, skills and routines stay in the account. */
+  scout?: { name: string | null };
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -6375,7 +6377,7 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_unavailable`: Gravity refused or failed.
  * - `free_models_locked`: the GitHub rule holds them (`CloudFreeModelsLock`); a card unlocks them.
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
- * - `free_models_no_ads`: Gravity had no ad for this account's last ten turns, so the models only DAEX's own key
+ * - `free_models_no_ads`: Gravity had no ad for this account's last ten card requests, so the models only DAEX's own key
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
  * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
  *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.

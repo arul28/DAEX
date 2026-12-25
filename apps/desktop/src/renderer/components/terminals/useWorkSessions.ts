@@ -51,7 +51,6 @@ import {
   invalidateSessionListCache,
   listSessionsCached,
   patchSessionListCacheRow,
-  patchSessionListCacheWorkGroups,
   removeSessionListCacheRow,
   sameSessionWorkGroupValue,
   setSessionWorkGroups,
@@ -133,6 +132,7 @@ import {
   applyHeldWorkGroup,
   createWorkGroupWriter,
   holdWorkGroups,
+  keepWorkGroups,
   machineOutsideTab,
   workGroupWriteOrigin,
   type HeldWorkGroup,
@@ -2097,19 +2097,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   appStoreRef.current = appStore;
   const [workGroupWriter] = useState(() => createWorkGroupWriter({
     tab: () => workGroupWriteOrigin(appStoreRef.current.getState()),
-    keepTabRows: (changes, { projectStateKey: key, binding }) => {
-      patchSessionListCacheWorkGroups(binding, key, changes);
-      // The root store keeps the list of a tab that was dropped from memory.
-      for (const store of new Set([appStoreRef.current, rootAppStoreApi])) {
-        store.setState((prev) => {
-          const rows = key ? prev.sessionsCacheByProject[key] : undefined;
-          const next = rows && withSessionWorkGroups(rows, changes);
-          return !key || !next || next === rows
-            ? prev
-            : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
-        });
-      }
-    },
+    keepTabRows: (changes, owner) => keepWorkGroups(appStoreRef.current, changes, owner),
     showTabRows: (changes, state) => {
       holdWorkGroups(pendingWorkGroupsRef.current, changes, state, Date.now());
       setSessionWorkGroups(hydratedLocalSessionsRef.current, changes);
@@ -3234,6 +3222,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
   }, [appStore, projectStateKey]);
+
+  // After the reset above, which drops the last project's holds.
+  useEffect(() => workGroupWriter.attach(), [workGroupWriter, projectStateKey]);
 
   useLayoutEffect(() => {
     if (pendingProjectSwitchRef.current !== projectStateKey) return;

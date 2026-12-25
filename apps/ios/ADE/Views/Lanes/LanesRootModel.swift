@@ -127,11 +127,13 @@ final class LanesRootModel: ObservableObject {
   }
 
   /// A lane opened from another computer's rows names that computer. Once the
-  /// project is open on it, its lanes go by their own ids.
+  /// project is open on it, its lanes go by their own ids; those of its other
+  /// checkouts keep naming it.
   private func ownIds(_ kept: LanesTabRoute) -> LanesTabRoute {
     guard sync.activeProjectId != nil, let computer = sync.focusedMachineKey else { return kept }
     func own(_ laneId: String) -> String {
-      guard let remote = workParseRemoteLaneId(laneId), remote.machineKey == computer else { return laneId }
+      guard let remote = workParseRemoteLaneId(laneId), remote.machineKey == computer,
+            !sync.isLaneOfOtherCheckout(laneId) else { return laneId }
       return remote.laneId
     }
     var next = kept
@@ -339,6 +341,8 @@ final class LanesRootModel: ObservableObject {
   /// Whether the machine filter shows another machine's lanes. "ADE Cloud"
   /// is one machine: its chip keeps every cloud lane's computer.
   func machineFilterKeeps(_ machineKey: String) -> Bool {
+    // The open computer's other checkouts show with its own lanes.
+    if machineKey == sync.focusedMachineKey { return showsFocusedMachineLanes }
     switch machineFilter {
     case .all: return true
     case .focused: return false

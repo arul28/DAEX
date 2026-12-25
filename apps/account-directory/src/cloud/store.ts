@@ -263,6 +263,8 @@ export type ComputerRow = {
    * Kept in `cloud_bot_computers`, not on the row: set only on rows read through `withBotLinks`.
    */
   bot_id?: string | null;
+  /** That link came from a scout launch, not from a CTO home (a person's general computer, with a clone of its repository). Hydrated alongside `bot_id`. */
+  bot_launched?: boolean;
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
   /**
@@ -928,7 +930,7 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   rows: T[],
@@ -943,8 +945,8 @@ export async function withBotLinks<
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
+    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
       .catch((error: unknown) => {
@@ -975,6 +977,7 @@ export async function withBotLinks<
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
+    row.bot_launched = link?.launched === 1;
     row.bot_project_origin = link?.bot_project_origin ?? null;
     const runner = runnerById.get(row.instance_id);
     row.runner_chat_id = runner?.chat_id ?? null;
@@ -992,7 +995,7 @@ export async function withBotLinks<
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -3198,4 +3201,18 @@ export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" 
     .bind(userId, kind, source, micros, now, ...binds));
   return statements;
 }
+
+/**
+ * The hourly total of `spendStatements` for a charge that comes after its account was deleted, so the delete doesn't
+ * hide the money from the backstop. The total names no account. `user` reads the charge's account id, by then a hash
+ * (`accountDeletion.ts`). Of what `unverifiedSql` asks only the GitHub and card claims are left under it: a deleted
+ * account that had paid or was exempt with neither still counts, which can only trip the backstop sooner.
+ */
+export const deletedSpendStatement = (env: CloudDb, kind: "free_models", micros: number, now: number, user: { sql: string; binds: unknown[] }): D1PreparedStatement =>
+  env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,?,? from (${user.sql}) charged where ? > 0
+    and not exists (select 1 from cloud_accounts a where a.user_id = charged.user_id and a.deleted_at is null and not exists (select 1 from account_erasures e where e.user_id = a.user_id))
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = charged.user_id)
+    and not exists (select 1 from cloud_free_card_claims c where c.user_id = charged.user_id)
+    on conflict do update set micros = micros + excluded.micros, updated_at = excluded.updated_at`)
+    .bind(Math.floor(now / 3_600_000), kind, micros, now, ...user.binds, micros);
 

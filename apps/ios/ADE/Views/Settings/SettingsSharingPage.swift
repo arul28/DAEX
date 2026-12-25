@@ -155,7 +155,7 @@ struct SettingsSharingPage: View {
           let isWake = request.kind == "wake"
           let liveMachine = isWake
             ? ProjectCopyMachine.everyLiveCopy(sync: syncService).first
-            : syncService.laneShareLiveMachine(accountMachineKey: request.machineKey)
+            : syncService.laneShareLiveMachine(accountMachineKey: request.machineKey, laneId: request.laneId)
           let sameProject = isWake || syncService.laneShareMatchesOpenProject(repoKey: request.repoKey)
           let machine = sameProject ? liveMachine : nil
           let differentProjectName: String? = (!isWake && liveMachine != nil && !sameProject)
@@ -266,7 +266,7 @@ struct SettingsSharingPage: View {
           .adeSettingsListRow()
       }
       ForEach(groups) { group in
-        let liveMachine = syncService.laneShareLiveMachine(accountMachineKey: group.machineKey)
+        let liveMachine = syncService.laneShareLiveMachine(accountMachineKey: group.machineKey, laneId: group.laneId)
         let sameProject = syncService.laneShareMatchesOpenProject(repoKey: group.repoKey)
         let editableMachine = sameProject ? liveMachine : nil
         Button {
@@ -791,13 +791,25 @@ private struct SettingsSharingDefaultsSection: View {
 
 extension SyncService {
   /// The live copy of the open project on the account machine `accountMachineKey`,
-  /// where a directory row's action (Let in, the share sheet) can run now.
-  func laneShareLiveMachine(accountMachineKey: String?) -> ProjectCopyMachine? {
+  /// where a directory row's action (Let in, the share sheet) can run now. A
+  /// machine can hold several copies: the one that has the row's lane answers,
+  /// else its first.
+  func laneShareLiveMachine(accountMachineKey: String?, laneId: String?) -> ProjectCopyMachine? {
     guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return nil }
-    return ProjectCopyMachine.everyLiveCopy(sync: self).first { machine in
-      let fleetKey = machine.isFocused ? focusedMachineKey : machine.id
+    let copies = ProjectCopyMachine.everyLiveCopy(sync: self).filter { machine in
+      let fleetKey = machine.machineKey ?? focusedMachineKey
       return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
     }
+    guard copies.count > 1, let laneId = nonEmptyTrimmed(laneId) else { return copies.first }
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    if let open = copies.first(where: \.isFocused),
+       activeProject.flatMap({ rosterProject(for: $0) })?.lanes.contains(where: { $0.id == plainLaneId }) == true {
+      return open
+    }
+    let checkouts = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+      .filter { repo in copies.contains { $0.id == repo.id } }
+    let holder = workCheckout(holdingLane: plainLaneId, in: checkouts)
+    return copies.first { $0.id == holder?.id } ?? copies.first
   }
 
   /// The account machine's name, for "Open on <machine>".

@@ -13,10 +13,13 @@ struct PendingMoveLandedConfirmation: Equatable, Sendable {
 extension LaneShareGuestStore {
   // MARK: - Move-Chat Handoff (`laneShare.move` + Paired Machine Relay)
 
-  /// Lists the user's own live paired machines that hold a copy of the open project,
-  /// along with whether each machine exposes phone-driven move receive/pack commands.
+  /// Lists the user's own live paired machines that hold a copy of the open project
+  /// (each once, with its main copy, where the lane lands), along with whether each machine exposes phone-driven move receive/pack commands.
   func availableMoveDestinations(sync: SyncService) -> [LaneShareGuestMoveDestination] {
-    ProjectCopyMachine.everyLiveCopy(sync: sync).map { machine in
+    var listed = Set<String>()
+    return ProjectCopyMachine.everyLiveCopy(sync: sync).filter { machine in
+      listed.insert(machine.machineKey ?? sync.focusedMachineKey ?? "").inserted
+    }.map { machine in
       let supportsReceive = Self.machineSupports(action: "laneShare.moveReceivePrepare", on: machine, sync: sync)
       let supportsPack = Self.machineSupports(action: "laneShare.movePackStart", on: machine, sync: sync)
       let projectName = sync.activeProject?.displayName ?? activeEntry?.projectLabel ?? "Project"
@@ -624,10 +627,7 @@ extension LaneShareGuestStore {
   }
 
   private static func machineSupports(action: String, on machine: ProjectCopyMachine, sync: SyncService) -> Bool {
-    if machine.isFocused {
-      return sync.commandDescriptor(for: action)?.policy.allowsPhone == true
-    }
-    return sync.machineFleet?.connection(for: machine.id)?.commandDescriptor(for: action)?.policy.allowsPhone == true
+    sync.commandDescriptor(for: action, on: machine)?.policy.allowsPhone == true
   }
 
   private static func sendPairedMoveCommand(
