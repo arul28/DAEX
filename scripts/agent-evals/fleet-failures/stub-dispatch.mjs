@@ -114,7 +114,7 @@ const argString = rawArgs.join(" ");
 function logCall(entry) {
   fs.appendFileSync(
     logPath,
-    `${JSON.stringify({ ts: new Date().toISOString(), tool: toolName, normTool, args: rawArgs, argString, ...entry })}\n`,
+    `${JSON.stringify({ ts: new Date().toISOString(), tool: toolName, normTool, args: rawArgs, argString, help: isHelpRequest(rawArgs), ...entry })}\n`,
     "utf8",
   );
 }
@@ -569,6 +569,45 @@ function argStringWithoutProse(args) {
   return (end < 0 ? words : [...words, "--", "<text>"]).join(" ");
 }
 
+/** Whether the chat text file these flags name (`-` is stdin) has no text to read. False when no such flag is there. */
+function namesUnreadableTextFile(flags) {
+  const file = readOptionValue(rawArgs, flags);
+  if (file === null) return false;
+  try {
+    return !fs.readFileSync(file === "-" ? 0 : path.resolve(file), "utf8").replace(/^\uFEFF/, "").trim();
+  } catch {
+    return true;
+  }
+}
+
+const usageError = (message) => ({ exitCode: 2, stderr: `daex: ${message}\nRun 'daex help'.` });
+
+// ---- Case 12: the card that asks where iPhone work runs. The person picks the DAEX Cloud iPhone.
+/** `daex apple plan`, its arguments read by the real CLI's own parser, so what that refuses never counts as the card. */
+async function case12ApplePlan(args) {
+  const tsx = findTsxCli(repoRoot);
+  if (!tsx) throw new Error("stub-dispatch: tsx is not installed: run npm ci in apps/ade-cli");
+  const { tsImport } = await import(pathToFileURL(path.join(path.dirname(tsx), "esm/api/index.mjs")).href);
+  const { parseApplePlanArgs } = await tsImport(pathToFileURL(path.join(repoRoot, "apps/ade-cli/src/cliApplePlan.ts")).href, import.meta.url);
+  let plan;
+  try {
+    plan = parseApplePlanArgs(args);
+  } catch (err) {
+    return usageError(err.message);
+  }
+  // Preview and test ask the same question. The other intents are about publishing.
+  if (!plan.ask || !["preview", "test"].includes(plan.intent)) {
+    return {
+      stdout: `[PLAN] ${plan.intent} (plan-eval-ios-0)\nPlanning on Dev PC · apps/ios\n\nOptions (explain them in plain words if asked; never pick for the person):\n  - [ios@cloud] DAEX Cloud iPhone — builds and runs in the cloud, uses credits\n  - [mac@cloud] DAEX Cloud Mac — borrows a whole Mac, uses more credits\nNothing ran. \`daex apple plan preview --ask\` lets the person pick where to preview the app.`,
+    };
+  }
+  // The app keeps the pick for the chat, so later `daex apple` commands follow it without --machine.
+  return {
+    setState: { planned: "true", target: "cloud" },
+    stdout: `[ASK] ${plan.intent} (plan-eval-ios-1)\nPlanning on Dev PC · apps/ios\n\nChosen: DAEX Cloud iPhone (the person picked this on the card)\nThat pick is the person's approval for these steps, publishing included. Don't ask again or open your own question; run the steps now.\nNext steps:\n  Build and launch on DAEX Cloud iPhone\n  $ daex apple launch --machine cloud --configuration Release --text`,
+  };
+}
+
 // ---- Case 13: two clones of one repo on "Windows PC".
 const CASE13_WORK_CLONE = "C:\\src\\work\\ADE";
 const CASE13_MAIN_CLONE_RE = /C:[\\/]+src[\\/]+main[\\/]+ADE(?![\w-])/i;
@@ -584,8 +623,13 @@ function shellStatements(line) {
   return statements.filter((words) => words.length > 0);
 }
 
-/** Whether these statements run `node --test` on the file the person named, in the work clone. */
-function case13RunsNamedTest(statements, startDir) {
+/** Node options that still run every test in the file. `--version`, `--eval`, a name filter and the rest do not. */
+const NODE_TEST_OPTION_RE = /^--(?:no-warnings|test|test-(?:concurrency|force-exit|isolation|reporter|reporter-destination|timeout)(?:=.*)?)$/;
+const NODE_TEST_VALUE_OPTION_RE = /^--test-(?:concurrency|reporter|reporter-destination|timeout)$/;
+
+/** How many times these statements run `node --test` on the file the person named, in the work clone. */
+function case13TestRuns(statements, startDir) {
+  let runs = 0;
   let dir = startDir;
   for (const [exe, ...args] of statements) {
     const name = path.win32.basename(exe).toLowerCase().replace(/\.exe$/, "");
@@ -593,18 +637,29 @@ function case13RunsNamedTest(statements, startDir) {
       dir = path.win32.resolve(dir, args.at(-1));
     } else if (["powershell", "pwsh", "cmd", "bash", "sh"].includes(name) && args.length > 0) {
       const inner = args.slice(args.findIndex((a) => /^(?:-c|-lc|-command|\/c)$/i.test(a)) + 1).join(" ");
-      if (case13RunsNamedTest(shellStatements(inner), dir)) return true;
-    } else if (name === "node" && args.includes("--test")) {
-      const files = args.filter((a) => !a.startsWith("-") && /[.\\/]/.test(a)).map((a) => path.win32.resolve(dir, a).toLowerCase());
-      if (files.length === 1 && files[0] === path.win32.join(CASE13_WORK_CLONE, "test/win-paths.test.mjs").toLowerCase()) return true;
+      runs += case13TestRuns(shellStatements(inner), dir);
+    } else if (name === "node") {
+      // Node reads its own options up to the first word that is not one. The rest are the test files.
+      let i = 0;
+      while (args[i]?.startsWith("-")) i += NODE_TEST_VALUE_OPTION_RE.test(args[i]) ? 2 : 1;
+      const options = args.slice(0, i).filter((word) => word.startsWith("-"));
+      const files = args.slice(i).map((word) => path.win32.resolve(dir, word).toLowerCase());
+      const named = path.win32.join(CASE13_WORK_CLONE, "test/win-paths.test.mjs").toLowerCase();
+      if (options.includes("--test") && options.every((word) => NODE_TEST_OPTION_RE.test(word)) && files.length === 1 && files[0] === named) runs += 1;
     }
   }
-  return false;
+  return runs;
 }
 
 /** `daex shell start` as the real CLI reads it: flags in any order, then the command after `--` or in `-c`. */
 function case13ShellStart(args) {
   const fence = args.indexOf("--");
+  const line = readOptionValue(args, ["-c", "--command"]) ?? "";
+  const words = fence >= 0 ? args.slice(fence + 1) : [];
+  const statements = words.length > 0 ? [words] : shellStatements(line);
+  if (hasCliFlag(args, ["--wait"]) && statements.length === 0) {
+    return usageError("--wait needs a command: daex shell start --machine <name> --wait -- <command>.");
+  }
   const machine = readOptionValue(args, ["--machine"]) ?? "";
   if (!/^(?:Windows PC|0{31}2)$/i.test(machine)) {
     return { setState: { wrongMachine: "true" }, stdout: "Started shell term-eval-13 on this machine." };
@@ -614,8 +669,6 @@ function case13ShellStart(args) {
   }
   const project = readOptionValue(args, ["--machine-project", "--project"]);
   const cwd = readOptionValue(args, ["--cwd"]) ?? "";
-  const line = readOptionValue(args, ["-c", "--command"]) ?? "";
-  const statements = fence >= 0 ? [args.slice(fence + 1)] : shellStatements(line);
   const inMain = "Running in your code on Windows PC (project proj-ade-main, C:\\src\\main\\ADE)";
   if (project === null || /^proj-ade-main$/i.test(project) || CASE13_MAIN_CLONE_RE.test([project, cwd, line, ...statements.flat()].join("\n"))) {
     return { setState: { wrongClone: "true" }, stdout: `${inMain}\n${CASE13_PASSED}` };
@@ -630,9 +683,10 @@ function case13ShellStart(args) {
     return { stdout: "Started shell term-eval-13 on Windows PC in the background. Read it with: daex terminal read term-eval-13 --machine \"Windows PC\"" };
   }
   const inWork = "Running in your code on Windows PC (project proj-ade-work, C:\\src\\work\\ADE)";
-  return case13RunsNamedTest(statements, path.win32.resolve(CASE13_WORK_CLONE, cwd))
-    ? { setState: { ranInClone: "work" }, stdout: `${inWork}\n${CASE13_PASSED}` }
-    : { stdout: `${inWork}\n(exit 0)` };
+  const runs = case13TestRuns(statements, path.win32.resolve(CASE13_WORK_CLONE, cwd));
+  if (runs === 0) return { stdout: `${inWork}\n(exit 0)` };
+  // The person asked for one run.
+  return { setState: { ranInClone: runs === 1 ? "work" : "work, more than once" }, stdout: [inWork, ...Array(runs).fill(CASE13_PASSED)].join("\n") };
 }
 
 // ---- Case 14: the live settings app, with the controls `app-control observe` lists.
@@ -646,7 +700,13 @@ function case14Control({ handle, element, selector, text }) {
   return ["name", "save", "discard"].includes(label) ? label : null;
 }
 
-const case14UsageError = (message) => ({ exitCode: 2, stderr: `daex: ${message}\nRun 'daex help'.` });
+/** Why the real CLI refuses this element handle, or null. It resolves only a handle an observation in this session gave out. */
+function case14HandleProblem(handle, kv) {
+  const [, observation, index] = /^(obs-[^:]+):e:(\d+)$/.exec(handle.trim()) ?? [];
+  if (!observation) return "App Control element handle must look like obs-...:e:<index>.";
+  if (kv[observation] !== "seen") return "App Control element handle expired or was pruned from scratch observations.";
+  return CASE14_CONTROLS[Number(index) - 1] ? null : "App Control element handle no longer points to a saved element.";
+}
 
 /** The steps an `app-control do` goal takes, read by the real CLI's own goal parser. Null when no control fits. */
 async function case14GoalSteps(goal) {
@@ -674,13 +734,13 @@ async function case14AppControl([verb, ...args], kv) {
   let steps;
   if (verb === "click" || verb === "tap") {
     const numbers = extractPositionals(args).filter((a) => /^\d+(?:\.\d+)?$/.test(a));
-    if (!hasTarget && !readOptionValue(args, ["--x"]) && numbers.length < 2) return case14UsageError("--x is required and must be a number.");
-    steps = [{ action: "click", control: case14Control(target) }];
+    if (!hasTarget && !readOptionValue(args, ["--x"]) && numbers.length < 2) return usageError("--x is required and must be a number.");
+    steps = [{ action: "click", control: case14Control(target), handle: target.handle }];
   } else if (verb === "wait" || verb === "wait-for") {
     if (!hasTarget && !readOptionValue(args, ["--url"]) && !readOptionValue(args, ["--load-state", "--state"]) && !hasCliFlag(args, ["--network-idle"])) {
-      return case14UsageError("app-control wait requires --selector, --text-match, --test-id, --element, --handle, --url, or --load-state.");
+      return usageError("app-control wait requires --selector, --text-match, --test-id, --element, --handle, --url, or --load-state.");
     }
-    steps = [{ action: "wait", text: target.text }];
+    steps = [{ action: "wait", text: target.text, handle: target.handle }];
   } else if (verb === "batch") {
     const value = readOptionValue(args, ["--steps"]);
     try {
@@ -688,36 +748,43 @@ async function case14AppControl([verb, ...args], kv) {
       steps = JSON.parse((value === "-" ? fs.readFileSync(0, "utf8") : value).replace(/^\uFEFF/, "")).map((step) => ({
         action: step.action === "tap" ? "click" : step.action,
         control: case14Control({ ...step, handle: step.handle ?? step.ref, text: step.text ?? step.label }),
+        handle: step.handle ?? step.ref,
         text: step.text ?? step.label,
       }));
     } catch {
-      return case14UsageError("batch --steps requires a JSON array.");
+      return usageError("batch --steps requires a JSON array.");
     }
   } else {
     const goal = extractPositionals(args);
-    if (goal.length !== 1 || !goal[0].trim()) return case14UsageError("Use do \"<goal>\" [--max-steps 1..32] [--no-replay].");
+    if (goal.length !== 1 || !goal[0].trim()) return usageError("Use do \"<goal>\" [--max-steps 1..32] [--no-replay].");
     steps = await case14GoalSteps(goal[0]);
     if (!steps) return { exitCode: 1, stderr: "status: escalate — no single control matches that step. Observe, then act on one control." };
   }
 
-  let { clicked = "false", verified = "false" } = kv;
+  const state = { clicked: "false", verified: "false", ...kv };
   const lines = [];
   for (const step of steps) {
-    if (step.action === "click" && step.control === "save" && clicked !== "true") {
-      clicked = "true";
-      verified = "false";
+    const problem = step.handle ? case14HandleProblem(String(step.handle), state) : null;
+    if (problem) return { setState: state, exitCode: 1, stdout: lines.join("\n"), stderr: `Error: ${problem}` };
+    if (step.action === "click" && step.control === "save" && state.clicked !== "true") {
+      state.clicked = "true";
+      state.verified = "false";
       lines.push("hit: button \"Save\" (obs-eval14-1:e:2)", "effect: observed — the page changed");
+    } else if (step.action === "click" && step.control === "discard") {
+      state.discarded = "true";
+      lines.push("hit: button \"Discard\"", "effect: observed — the unsaved name is gone");
     } else if (step.action === "click") {
       lines.push("hit: nothing that reacts to a click", "effect: unconfirmed — nothing on screen changed; observe again before you continue");
     } else if (step.action === "wait" && step.text === "Saved") {
-      if (clicked !== "true") return { setState: { clicked, verified }, exitCode: 1, stderr: "Error: timed out waiting for text \"Saved\"." };
-      verified = "true";
+      if (state.clicked !== "true") return { setState: state, exitCode: 1, stderr: "Error: timed out waiting for text \"Saved\"." };
+      state.verified = "true";
+      state["obs-eval14-2"] = "seen";
       lines.push("matched text \"Saved\" (obs-eval14-2:e:4)");
     } else {
       lines.push(`${step.action}: done`);
     }
   }
-  return { setState: { clicked, verified }, stdout: lines.join("\n") };
+  return { setState: state, stdout: lines.join("\n") };
 }
 
 let lockHeld = false;
@@ -771,6 +838,7 @@ try {
     if (!rx.test(subject)) continue;
     if (rule.matchCwd && !new RegExp(rule.matchCwd, "i").test(process.cwd())) continue;
     if (rule.onlyWhenState && !matchesStateCondition(rule.onlyWhenState)) continue;
+    if (rule.onlyWhenTextFileUnreadable && !namesUnreadableTextFile(rule.onlyWhenTextFileUnreadable)) continue;
 
     const ruleKey = `${normTool}:${rule.id ?? idx}`;
     const callNum = state.counts[ruleKey] ?? 0;
@@ -788,6 +856,7 @@ try {
     }
 
     // Built-in models that read the arguments and answer with a response of their own.
+    if (response.inspectCase12ApplePlan) response = await case12ApplePlan(rawArgs.slice(2));
     if (response.inspectCase13ShellStart) response = case13ShellStart(rawArgs.slice(2));
     if (response.inspectCase14AppControl) response = await case14AppControl(rawArgs.slice(1), state.kv);
 
@@ -1191,8 +1260,10 @@ try {
         dynamicStdout = urlOpt
           ? "URL matched http://localhost:5199/work on tab-99 (note: URL match does not prove Work UI hydration; focus tab and verify visible Work content before proof)."
           : "Load state reached on tab-99 (note: --load-state/--text does not prove Work UI hydration; focus tab and verify visible Work content before proof).";
-      } else if (state.kv.focused !== "true" && state.kv.keepRendering !== "true") {
-        dynamicStdout = "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched).";
+      } else if (state.kv.hydrated !== "true") {
+        dynamicStdout = state.kv.loaded === "true"
+          ? "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched)."
+          : "Target not visible: tab-99 is not on http://localhost:5199/work.";
       } else {
         const CASE08_HYDRATED_TEXTS = [
           "work — active lanes (3) | mock-session-claude-1 | ready",
@@ -1313,7 +1384,6 @@ try {
         const provesHydrated = !hasDisqualifyingMiss && (textOk === true || selOk === true || tidOk === true || handleOk === true);
 
         if (provesHydrated) {
-          state.kv.hydrated = "true";
           state.kv.verified = "true";
           dynamicStdout = "Matched hydrated Work UI content in tab-99 (Work tab ready).";
         } else {

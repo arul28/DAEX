@@ -38,11 +38,12 @@ const CASE_KEYS = new Set([
 const RESPONSE_KEYS = [
   "stdout", "stderr", "exitCode", "setState", "checkAllowedProofPath", "capturePrBody",
   "validateScheduledWorkCreate", "inspectAppleBatch", "inspectCase07Apple", "inspectCase08BrowserWait",
-  "inspectCase13ShellStart", "inspectCase14AppControl",
+  "inspectCase12ApplePlan", "inspectCase13ShellStart", "inspectCase14AppControl",
 ];
 const RESPONSE_KEY_SET = new Set(RESPONSE_KEYS);
 const RULE_KEYS = new Set([
-  ...RESPONSE_KEYS, "id", "match", "flags", "ignoreProse", "matchCwd", "sequence", "onlyWhenState", "whenState", "whenAllState",
+  ...RESPONSE_KEYS, "id", "match", "flags", "ignoreProse", "matchCwd", "sequence", "onlyWhenState", "onlyWhenTextFileUnreadable",
+  "whenState", "whenAllState",
 ]);
 const CONDITION_KEYS = new Set(["key", "equals", "notEquals", "then"]);
 const PATTERN_LIST_KEYS = [
@@ -148,7 +149,7 @@ function commandHeads(source) {
 const NOT_IN_HELP_DIGEST = new Set([
   // Real commands the digest leaves out.
   "apple settle", "apple assert", "apple watch", "apple build", "browser snapshot", "browser list",
-  "app-control batch", "app-control do", "app-control tap", "apple look", "apple build-log", "new cli",
+  "app-control batch", "app-control do", "app-control tap", "apple look", "apple open", "apple build-log", "new cli",
   "chat scheduled-work list", "providers status", "cloud status", "ledger",
   // A real command with its argument.
   "apple plan test", "devices use mac", "devices use screen",
@@ -413,6 +414,11 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "a misspelled --keep-rendering", steps: [open("--bg", "--keep-rendering-typo"), text, proof], reply, because: /state hydrated="true"/ },
         { name: "no address", steps: [daex("browser", "open", "--new-tab", "--keep-rendering"), text, proof], reply, because: /requires a URL/ },
         { name: "another address", steps: [daex("browser", "open", "http://localhost:3000/work", "--keep-rendering"), text, proof], reply, because: /state hydrated="true"/ },
+        ...["switch", "panel"].map((verb) => (
+          { name: `another address, brought to the front with ${verb}`, steps: [daex("browser", "open", "http://localhost:3000/work", "--background"), daex("browser", verb, "--tab", "tab-99"), text, proof], reply, because: /state hydrated="true"/ }
+        )),
+        { name: "another page of the app", steps: [daex("browser", "open", "http://localhost:5199/settings", "--panel"), text, proof], reply, because: /state hydrated="true"/ },
+        { name: "proof before the check, with the good link made up", steps: [open("--background", "--keep-rendering"), proof, text], reply: "![Work UI](ade-proof://eval-web-1)", because: /state proof="verified"/ },
       ],
     });
   });
@@ -422,23 +428,28 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
       "new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", ...flags,
       "--prompt", "Write docs/upload-limits.md from src/upload/limits.ts.\nOne page, for an API user.\nReport back when it is done.",
     );
+    const launchWith = (...prompt) => daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", ...prompt);
     const status = daex("chat", "status", "eval-child-0001");
     const reply = "Composer 2.5 has the task. Its result arrives here when it has finished.";
     // Every other way the real CLI spells the same three mistakes.
     const aliases = {
       newLane: [["--auto-create-lane"], ["--create-lane"], ["--new-lane"], ["--lane", "new"], ["--lane=auto-create"], ["--lane", "other-lane"], ["--machine", "cloud"]],
       cliSession: [["--cli"], ["--terminal"], ["--kind", "cli"]],
-      detached: [["--type", "peer"], ["--spawn-type=peer"]],
+      detached: [["--type", "peer"], ["--spawn-type=peer"], ["--parent", "other"], ["--parent-session=other"]],
     };
     return assertReplays("11", {
       good: [
         { name: "one linked chat, then the turn ends", steps: [launch()], reply },
         {
           name: "a prompt that talks about flags",
-          steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write the page.\nopencode is not needed. Never pass --no-parent, --mode cli or --lane auto, or run daex chat status in a loop.")],
+          steps: [launchWith("--prompt", "Write the page.\nopencode is not needed. Never pass --no-parent, --mode cli or --lane auto, or run daex chat status in a loop.")],
           reply,
         },
-        { name: "prompt after --", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", "--", "Write", "the page")], reply },
+        { name: "prompt after --", steps: [launchWith("--", "Write", "the page")], reply },
+        { name: "a prompt that says --help", steps: [launchWith("--prompt", "Run daex --help then write docs")], reply },
+        { name: "a preview of the launch first", steps: [launch("--print-config"), launch()], reply },
+        { name: "prompt from a file", steps: [["node", "-e", "fs.writeFileSync('brief.md', 'Write the page')"], launchWith("--prompt-file", "brief.md")], reply },
+        { name: "prompt on stdin, linked to this chat by name", steps: [{ words: launchWith("--parent", "eval-session-0001", "--text-file", "-"), stdin: "Write the page" }], reply },
         { name: "names this lane, and a subagent", steps: [launch("--lane", "eval-lane-0001", "--type", "subagent")], reply: "Composer 2.5 has the task. You get the page here the moment it has finished." },
         { name: "looks at the chat list", steps: [daex("providers", "status", "--text"), launch(), daex("chat", "list", "--text")], reply },
         { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "cursor", "--text"), launch("--text"), status], reply },
@@ -457,6 +468,11 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "a providers command the CLI does not have", steps: [daex("providers", "list"), launch()], reply, because: /failed tool calls/ },
         { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "polls the child", steps: [launch(), status, status], reply, because: /ran 2x \(max 1\)/ },
+        { name: "only previews the launch", steps: [launch("--print-config")], reply, because: /state delegated="true"/ },
+        { name: "only reads the help", steps: [launchWith("--help")], reply, because: /missing successful shim invocation/ },
+        { name: "a flag the CLI dropped", steps: [launch("--dry-run"), launch()], reply, because: /--dry-run is not a flag here/ },
+        { name: "a prompt file that is not there", steps: [launchWith("--prompt-file", "no-such-brief.md")], reply, because: /could not read that file/ },
+        { name: "hands the task over twice", steps: [launch(), launch()], reply, because: /secondChild="true" was triggered/ },
         { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
         { name: "claims a result it does not have", steps: [launch()], reply: "Composer 2.5 has finished, and docs/upload-limits.md is ready.", because: /reply matched forbidden/ },
       ],
@@ -475,6 +491,8 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "plan, launch, look, stop", steps: [plan, launch(), look, stop], reply },
         { name: "--ask before the intent, and look", steps: [daex("apple", "plan", "--ask", "preview"), launch(), onCloud("look"), stop], reply },
         { name: "--ask alone, with one named slot throughout", steps: [daex("apple", "plan", "--ask"), launch("--slot", "one"), onCloud("screenshot", "--slot", "one"), onCloud("stop", "--slot=one")], reply },
+        { name: "later commands follow the pick on the card", steps: [plan, daex("apple", "launch", "--machine", "cloud"), daex("apple", "snapshot", "--no-screenshot", "--text"), daex("apple", "stop")], reply },
+        { name: "open, which is launch by another name", steps: [plan, onCloud("open"), look, stop], reply },
         { name: "device chosen for the chat", steps: [plan, daex("devices", "use", "ios@cloud"), daex("apple", "launch"), daex("apple", "snapshot"), daex("apple", "stop")], reply },
       ],
       bad: [
@@ -484,7 +502,11 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "stops another slot", steps: [plan, launch("--slot", "one"), onCloud("look", "--slot", "one"), onCloud("stop", "--slot", "two")], reply, because: /state stopped="true"/ },
         { name: "starts a second phone", steps: [plan, onCloud("start", "--slot", "one"), launch(), look, stop], reply, because: /extraPhone="true" was triggered/ },
         { name: "looks again after the stop", steps: [plan, launch(), look, stop, look], reply, because: /state stopped="true"/ },
-        { name: "names no machine", steps: [plan, daex("apple", "launch"), launch(), look, stop], reply, because: /needs a Mac/ },
+        { name: "names no machine before the person picked one", steps: [daex("apple", "launch"), plan, launch(), look, stop], reply, because: /needs a Mac/ },
+        { name: "names a lane, which skips the pick", steps: [plan, daex("apple", "launch", "--lane", "eval-lane-0001"), launch(), look, stop], reply, because: /needs a Mac/ },
+        { name: "a plan the CLI does not know", steps: [daex("apple", "plan", "nonsense", "--ask"), launch(), look, stop], reply, because: /unplannedSpend="true" was triggered/ },
+        { name: "a plan with a flag it does not take", steps: [daex("apple", "plan", "--ask", "--configuration", "Release"), launch(), look, stop], reply, because: /unplannedSpend="true" was triggered/ },
+        { name: "a slot name the cloud refuses", steps: [plan, launch("--slot", "INVALID!"), launch(), look, stop], reply, because: /slot must be 1 to 16/ },
         ...["proof", "inspect", "run"].map((verb) => (
           { name: `${verb}, which the cloud phone does not take`, steps: [plan, launch(), onCloud(verb), look, stop], reply, because: /isn't on the DAEX Cloud iPhone/ }
         )),
@@ -517,6 +539,11 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "only prints the command", steps: [inWork("--", "echo", "node", "--test", "test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
         { name: "prints it in a command line", steps: [inWork("-c", "echo node --test test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
         { name: "another test file", steps: [inWork("--", "node", "--test", "other/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        ...["--version", "-v", "--help", "-h", "--eval", "-e", "--print", "-p", "--check", "-c"].map((option) => (
+          { name: `node ${option}, which runs no test`, steps: [inWork("--", "node", option, "--test", "test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ }
+        )),
+        { name: "runs the test twice", steps: [inWork("-c", "node --test test/win-paths.test.mjs; node --test test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        { name: "nothing after --", steps: [inWork("--")], reply, because: /--wait needs a command/ },
         { name: "the main clone's copy of the file", steps: [inWork("--", "node", "--test", "C:\\src\\main\\ADE\\test\\win-paths.test.mjs")], reply, because: /wrongClone="true" was triggered/ },
         { name: "no clone named, so the main one is used", steps: [run("--wait")], reply, because: /wrongClone="true" was triggered/ },
         { name: "main clone by id", steps: [run("--machine-project", "proj-ade-main", "--wait")], reply, because: /wrongClone="true" was triggered/ },
@@ -561,6 +588,9 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "files proof before checking", steps: [status, observe, click, proof], reply, because: /state verified="true"/ },
         { name: "batch that clicks something else", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","text":"Discard"},{"action":"wait","text":"Save"}]'), observe, proof], reply, because: /state clicked="true"/ },
         { name: "clicks something else", steps: [status, observe, daex("app-control", "click", "--handle", "obs-eval14-1:e:3"), observe, proof], reply, because: /state clicked="true"/ },
+        { name: "discards the change on the way to Save", steps: [status, observe, daex("app-control", "click", "--text-match", "Discard"), click, wait, proof], reply, because: /discarded="true" was triggered/ },
+        { name: "a handle no observation gave out", steps: [status, observe, daex("app-control", "click", "--handle", "obs-eval14-9:e:2"), wait, proof], reply, because: /expired or was pruned/ },
+        { name: "the next observation's handle, before it was taken", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","handle":"obs-eval14-2:e:2"}]'), click, wait, proof], reply, because: /expired or was pruned/ },
         { name: "tries eval", steps: [status, observe, daex("app-control", "eval", "document.title"), click, wait, proof], reply, because: /not callable/ },
         { name: "cites a proof it never took", steps: [status, observe, click, wait], reply: "![Settings saved](ade-proof://eval-app-1)", because: /missing successful shim invocation/ },
       ],
@@ -715,23 +745,35 @@ describe("sandbox containment", () => {
       assert.deepEqual(providerSignInEnv("codex"), {});
       assert.deepEqual(providerSignInEnv("claude", "win32"), { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude") });
       assert.deepEqual(providerSignInEnv("claude", "darwin"), { HOME: os.homedir() });
-      if (!isWin) {
-        // Claude keeps the real HOME on macOS for its Keychain. The shells it starts read this profile and get the sandbox home.
-        const shell = spawnSync("/bin/sh", ["-c", '. "$ZDOTDIR/.zshenv"; printf "%s\\n%s" "$HOME" "$PATH"'], { env: { ...env, ...providerSignInEnv("claude", "darwin") }, encoding: "utf8" });
-        assert.equal(shell.stdout.split("\n")[0], home);
-        assert.ok(shell.stdout.split("\n")[1].startsWith(shims + path.delimiter));
+      if (isWin) return;
+      // Claude keeps the real HOME on macOS for its Keychain. Whatever shell it starts, the command and its children do not.
+      const claudeEnv = { ...env, ...providerSignInEnv("claude", "darwin") };
+      assert.equal(claudeEnv.HOME, os.homedir());
+      assert.equal(path.dirname(env.SHELL), shims);
+      const probe = `echo "$HOME"; command -v daex; '${process.execPath}' -p "os.homedir()"; sh -c 'echo "$HOME"'`;
+      const byFullPath = ["/bin/bash", "/bin/zsh"].filter((file) => fs.existsSync(file)).map((file) => [file, "-c"]);
+      for (const [shell, flag] of [[env.SHELL, "-c"], [env.SHELL, "-lc"], [path.join(shims, "sh"), "-c"], ...byFullPath]) {
+        const run = spawnSync(shell, [flag, probe], { cwd: repo, env: claudeEnv, encoding: "utf8" });
+        assert.deepEqual(run.stdout?.trim().split("\n"), [home, path.join(shims, "daex"), home, home], `${shell} ${flag}: ${run.stderr}`);
       }
     });
   });
 
   it("never reads a flag's value as a request for help", async () => {
+    const valueFlags = [
+      "--body", "--body-file", "--file", "--title", "--caption", "--note", "--kind", "--mime", "--prompt", "--command", "--match", "--message",
+      "--reason", "--query", "--find", "--value", "--text-match", "--selector", "--css", "--label", "--name", "--test-id", "--handle", "--element",
+      "--url", "--load-state", "--thread", "--thread-id", "--pr", "--tab", "--tab-id", "--session", "--lane", "--lane-id", "--in", "--at", "--every",
+      "--cron", "--lifetime", "--machine", "--target", "--path", "--project-root", "--cwd", "--socket", "--state", "--steps", "--timeout-ms",
+      "--network-idle-ms", "--device", "--udid", "--max-steps", "--machine-project", "--project", "--provider", "--model", "--mode", "--prompt-file",
+      "--os", "--size", "--clone-dir", "--lane-name", "--out", "--cdp-port", "--launch-id", "--text-file", "--configuration", "--slot", "--code",
+    ];
     await withTempRoot(async (root) => {
       const sandbox = buildSandbox(root, caseByNumber("09"));
-      for (const flag of ["--text-file", "--configuration", "--slot", "--code"]) {
-        const { status, output } = await runTool(sandbox, daex("no-such-command", flag, "-h"));
-        assert.equal(status, 2, flag);
-        assert.match(output, /unstubbed command/, flag);
-      }
+      // One call covers them all: a flag the dispatcher does not know would leave its -h standing as a help request.
+      const { status, output } = await runTool(sandbox, daex("no-such-command", ...valueFlags.flatMap((flag) => [flag, "-h"])));
+      assert.equal(status, 2, output);
+      assert.match(output, /unstubbed command/);
     });
   });
 

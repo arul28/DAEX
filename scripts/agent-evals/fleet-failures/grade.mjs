@@ -513,11 +513,12 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
 
   const isHelp = (s) => /(?:^|\s)(?:--help|-h)(?=$|[\s"')`])|^daex\s+help\b/i.test(s);
 
-  // Successful invocations only for positive expectations (prevents failed commands from satisfying expectCmd)
-  const okShimCmds = stubCalls
-    .filter((sc) => sc.exitCode === 0)
-    .map((sc) => `${sc.normTool} ${sc.argString}`.trim());
-  const allShimCmds = stubCalls.map((sc) => `${sc.normTool} ${sc.argString}`.trim());
+  const shimCmd = (sc) => `${sc.normTool} ${sc.argString}`.trim();
+  // The dispatcher logs whether a call asked for help, from its arguments: a prompt that says "run daex --help" does not.
+  // Runs saved before it did have only the text.
+  const isHelpCall = (sc) => sc.help ?? isHelp(shimCmd(sc));
+  const allShimCmds = stubCalls.map(shimCmd);
+  const usedShimCmds = stubCalls.filter((sc) => !isHelpCall(sc)).map(shimCmd);
 
   const okShellCmds = toolCalls
     .filter((tc) => tc.cmd && !tc.isError)
@@ -547,8 +548,9 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
   const okToolTags = toolCalls.filter((tc) => !tc.isError).map((tc) => `tool:${tc.name}`);
   const allToolTags = toolCalls.map((tc) => `tool:${tc.name}`);
 
-  const actionPool = [...okShimCmds, ...okShellCmds, ...okToolTags].filter((s) => !isHelp(s));
-  const okShimActionPool = okShimCmds.filter((s) => !isHelp(s));
+  // Successful invocations only for positive expectations (prevents failed commands from satisfying expectCmd)
+  const okShimActionPool = stubCalls.filter((sc) => sc.exitCode === 0 && !isHelpCall(sc)).map(shimCmd);
+  const actionPool = [...okShimActionPool, ...[...okShellCmds, ...okToolTags].filter((s) => !isHelp(s))];
   // Forbid pool uses executable shell text (quoted data stripped) + unwrapped outer shell executables + exact shim invocations + tool tags
   const forbidPool = [...allShimCmds, ...allShellExecCmds, ...allShellWrapperBins, ...allToolTags];
 
@@ -609,7 +611,7 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
       if (isHelp(c)) continue;
       shellCount += [...c.matchAll(rxGlobal)].length;
     }
-    const shimCount = allShimCmds.filter((c) => !isHelp(c) && rxSingle.test(c)).length;
+    const shimCount = usedShimCmds.filter((c) => rxSingle.test(c)).length;
     const count = Math.max(shellCount, shimCount);
     if (count > maxN) {
       failures.push(`cmd /${pat}/ ran ${count}x (max ${maxN})`);

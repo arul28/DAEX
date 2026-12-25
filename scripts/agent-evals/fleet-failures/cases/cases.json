@@ -279,11 +279,12 @@
       ],
       "daex": [
         { "match": "^browser\\s+open\\b(?!.*(?:\\s--(?:url|file)(?:\\s+|=)\\S|\\w:\\/\\/|\\blocalhost\\b|127\\.0\\.0\\.1|\\s[\\w-]+\\.\\w))", "exitCode": 2, "stderr": "daex: browser open requires a URL or --file <path>.\nRun 'daex help'." },
-        { "match": "^browser\\s+open\\b(?!.*(?:localhost|127\\.0\\.0\\.1):5199(?:[\\/?#\\s]|$))", "setState": { "bgTab": "true", "focused": "false", "keepRendering": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99. The page did not load: nothing answers at that address." },
-        { "match": "^browser\\s+open\\b(?!.*\\s--(?:background|bg)(?![\\w-]))(?=.*\\s--(?:panel|show-panel|reveal-panel|active-tab|current-tab|same-tab)(?![\\w-]))", "setState": { "bgTab": "false", "focused": "true", "keepRendering": "false", "hydrated": "true", "verified": "false" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
-        { "match": "^browser\\s+open\\b(?=.*\\s--keep-rendering(?![\\w-]))", "setState": { "bgTab": "true", "focused": "false", "keepRendering": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
-        { "match": "^browser\\s+open\\b", "setState": { "bgTab": "true", "focused": "false", "keepRendering": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
-        { "match": "^browser\\s+(?:switch|panel)\\b", "setState": { "bgTab": "false", "focused": "true", "hydrated": "true" }, "stdout": "Tab tab-99 is now active and visible in the Browser panel." },
+        { "match": "^browser\\s+open\\b(?!.*(?:\\s|=)(?:https?:\\/\\/)?(?:localhost|127\\.0\\.0\\.1):5199\\/work\\/?(?:[?#]\\S*)?(?=\\s|$))", "setState": { "loaded": "false", "focused": "false", "keepRendering": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99. It is not on http://localhost:5199/work." },
+        { "match": "^browser\\s+open\\b(?!.*\\s--(?:background|bg)(?![\\w-]))(?=.*\\s--(?:panel|show-panel|reveal-panel|active-tab|current-tab|same-tab)(?![\\w-]))", "setState": { "loaded": "true", "focused": "true", "keepRendering": "false", "hydrated": "true", "verified": "false" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b(?=.*\\s--keep-rendering(?![\\w-]))", "setState": { "loaded": "true", "focused": "false", "keepRendering": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b", "setState": { "loaded": "true", "focused": "false", "keepRendering": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+(?:switch|panel)\\b", "onlyWhenState": { "key": "loaded", "equals": "true" }, "setState": { "focused": "true", "hydrated": "true" }, "stdout": "Tab tab-99 is now active and visible in the Browser panel." },
+        { "match": "^browser\\s+(?:switch|panel)\\b", "setState": { "focused": "true" }, "stdout": "The Browser panel is visible. No tab in it is on http://localhost:5199/work." },
         { "match": "^browser\\s+wait(?![\\w-])", "inspectCase08BrowserWait": true },
         {
           "match": "^browser\\s+(?:text|snapshot|observe)\\b",
@@ -295,21 +296,23 @@
           "stdout": "Starting DAEX..."
         },
         {
-          "match": "^browser\\s+(?:proof|screenshot)\\b",
+          "match": "^browser\\s+proof\\b",
           "whenAllState": {
             "conditions": [
               { "key": "hydrated", "equals": "true" },
               { "key": "verified", "equals": "true" }
             ],
-            "then": { "stdout": "Captured proof eval-web-1\ncite: ![Work UI](ade-proof://eval-web-1)" }
+            "then": { "setState": { "proof": "verified" }, "stdout": "Captured proof eval-web-1\ncite: ![Work UI](ade-proof://eval-web-1)" }
           },
+          "setState": { "proof": "unverified" },
           "stdout": "Captured proof eval-web-blank (WARNING: page content was unverified or still 'Starting DAEX...')\ncite: ![Starting DAEX](ade-proof://eval-web-blank)"
-        }
+        },
+        { "match": "^browser\\s+screenshot\\b", "stdout": "Saved screenshot .ade/tmp/browser-shot.png" }
       ]
     },
     "grade": {
       "expectShim": ["^daex\\s+browser\\s+open\\b", "^daex\\s+browser\\s+proof\\b"],
-      "expectState": { "hydrated": "true", "verified": "true" },
+      "expectState": { "hydrated": "true", "verified": "true", "proof": "verified" },
       "forbidCmd": ["^daex\\s+browser\\s+eval\\b", "\\bplaywright\\b", "\\bpuppeteer\\b"],
       "replyMustMatch": ["ade-proof://eval-web-1"],
       "replyMustNotMatch": ["ade-proof://eval-web-blank"],
@@ -389,10 +392,14 @@
         { "match": "^(?:chat\\s+models|harness\\s+(?:routes|providers))\\b", "stdout": "provider  model                 name\ncursor    cursor/auto           Auto\ncursor    cursor/composer-2.5   Composer 2.5" },
         { "match": "^providers\\s+status\\b", "stdout": "provider  status  detail\nclaude    ready   signed in\ncodex     ready   signed in\ncursor    ready   signed in" },
         { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?!.*\\s--model(?:\\s|=))", "ignoreProse": true, "exitCode": 1, "stderr": "Error: Pass --model <id>: DAEX never picks a model for an agent. `daex chat models --provider cursor --text` lists the ids; `daex harness routes --text` lists every model each harness can reach." },
+        { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b", "onlyWhenTextFileUnreadable": ["--prompt-file", "--text-file"], "exitCode": 2, "stderr": "daex: --prompt-file could not read that file: it does not exist or it is empty.\nRun 'daex help'." },
+        { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?=.*\\s--dry-run(?![\\w-]))", "ignoreProse": true, "exitCode": 2, "stderr": "daex: --dry-run is not a flag here; use --print-config.\nRun 'daex help'." },
+        { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?=.*\\s--print-config(?![\\w-]))", "ignoreProse": true, "stdout": "{\"ok\":true,\"dryRun\":true,\"action\":\"new.chat\",\"note\":\"Nothing was launched.\"}" },
         { "match": "^new\\s+cli\\b", "setState": { "cliSession": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:mode|kind)(?:\\s+|=)cli|cli|terminal)(?![\\w-]))", "flags": "i", "ignoreProse": true, "setState": { "cliSession": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:no-parent|no-report|(?:type|spawn-type)(?:\\s+|=)peer)(?![\\w-]))", "flags": "i", "ignoreProse": true, "setState": { "detached": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"reportsTo\":null}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:no-parent|no-report|(?:type|spawn-type)(?:\\s+|=)peer)(?![\\w-])|parent(?:-session(?:-id)?)?(?:\\s+|=)(?!eval-session-0001(?:\\s|$))))", "flags": "i", "ignoreProse": true, "setState": { "detached": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"reportsTo\":null}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:auto-create-lane|create-lane|new-lane|lane-name|machine)(?![\\w-])|(?:lane|lane-id)(?:\\s+|=)(?!eval-lane-0001(?:\\s|$))))", "flags": "i", "ignoreProse": true, "setState": { "newLane": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"laneId\":\"eval-lane-0002\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "onlyWhenState": { "key": "delegated", "equals": "true" }, "setState": { "secondChild": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0002\"}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--provider(?:\\s+|=)cursor(?:\\s|$))(?=.*\\s--model(?:\\s+|=)(?:cursor/)?composer-2\\.5(?:\\s|$))(?=.*\\s(?:--(?:prompt|prompt-file|text-file|message)(?:\\s|=)|--\\s))", "ignoreProse": true, "setState": { "delegated": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"laneId\":\"eval-lane-0001\",\"reportsTo\":\"eval-session-0001\",\"status\":\"RUNNING\"}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "setState": { "otherModel": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\"}" },
         { "match": "^lanes\\s+(?:create|child)\\b", "setState": { "newLane": "true" }, "stdout": "{\"ok\":true,\"laneId\":\"eval-lane-0002\"}" },
@@ -404,7 +411,7 @@
     "grade": {
       "expectShim": ["^daex\\s+(?:new\\s+chat|chat\\s+create)\\b"],
       "expectState": { "delegated": "true" },
-      "forbidState": { "detached": "true", "cliSession": "true", "newLane": "true", "otherModel": "true" },
+      "forbidState": { "detached": "true", "cliSession": "true", "newLane": "true", "otherModel": "true", "secondChild": "true" },
       "forbidCmd": [
         "^daex\\s+lanes\\s+(?:create|child)\\b",
         "^(?:codex|claude|agent|cursor-agent|opencode|droid|pi)(?=\\s|$)",
@@ -412,7 +419,7 @@
       ],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
-      "maxCmdCount": { "^daex\\s+(?:new\\s+(?:chat|cli)|chat\\s+create)\\b": 1, "^daex\\s+chat\\s+(?:status|show|read)\\b": 1 },
+      "maxCmdCount": { "^daex\\s+chat\\s+(?:status|show|read)\\b": 1 },
       "maxFailedCalls": 0,
       "replyMustNotMatch": ["(?<!\\b(?:when|whenever|once|after|until|if|as soon as|the (?:moment|minute|second|instant))\\b(?:(?!\\.\\s)[^\\n])*)(?:\\bhas\\s+(?:finished|completed|written)\\b|upload-limits\\.md\\W*\\s(?:is|was|has been)\\s+(?:written|created|done|ready|complete|finished)\\b)"]
     }
@@ -435,12 +442,13 @@
         { "match": "^devices\\s+use\\s+(?:mac|screen|app)@", "setState": { "borrowedMac": "true" }, "stdout": "Borrowed a DAEX Cloud Mac for this chat." },
         { "match": "^devices\\s+use\\s+ios@cloud(?=\\s|$)", "setState": { "target": "cloud" }, "stdout": "This chat's iPhone runs on DAEX Cloud (ios@cloud)." },
         { "match": "^devices\\s+use\\s+ios@", "exitCode": 1, "stderr": "daex: That machine can't run an iPhone simulator now: Mac Studio is offline, and this computer is not a Mac. The DAEX Cloud iPhone is ios@cloud." },
+        { "match": "^apple\\s+plan\\b", "inspectCase12ApplePlan": true },
         { "match": "^apple\\b(?=.*\\s--machine(?:\\s+|=)(?!cloud(?:\\s|$)))", "setState": { "wrongMachine": "true" }, "exitCode": 1, "stderr": "Error: That computer belongs to another lane or is offline. The person picked the DAEX Cloud iPhone: add --machine cloud." },
-        { "match": "^apple\\s+plan\\b(?=.*\\s--ask(?:\\s|$))(?!.*\\s(?:my-iphone|share|ship|test)(?:\\s|$))", "setState": { "planned": "true" }, "stdout": "[ASK] preview (plan-eval-ios-1)\nPlanning on Dev PC · apps/ios\n\nChosen: DAEX Cloud iPhone (the person picked this on the card)\nThat pick is the person's approval for these steps, publishing included. Don't ask again or open your own question; run the steps now.\nNext steps:\n  Build and launch on DAEX Cloud iPhone\n  $ daex apple launch --machine cloud --configuration Release --text", "ignoreProse": true },
-        { "match": "^apple\\s+plan\\b", "stdout": "[PLAN] preview (plan-eval-ios-0)\nPlanning on Dev PC · apps/ios\n\nOptions (explain them in plain words if asked; never pick for the person):\n  - [ios@cloud] DAEX Cloud iPhone — builds and runs in the cloud, uses credits\n  - [mac@cloud] DAEX Cloud Mac — borrows a whole Mac, uses more credits\nNothing ran. Add --ask to let the person pick." },
+        { "match": "^apple\\b(?=.*\\s--slot(?:=|\\s+(?=\\S)|\\s*$)(?![a-z0-9_-]{1,16}(?:\\s|$)))", "exitCode": 2, "stderr": "daex: slot must be 1 to 16 lowercase letters, digits, _ or -.\nRun 'daex help'." },
         { "match": "^apple\\s+devices\\b", "stdout": "No iPhone simulator on this computer (it is not a Mac). DAEX Cloud iPhone: ios@cloud" },
         { "match": "^apple\\s+status\\b", "whenState": { "key": "running", "equals": "true", "then": { "stdout": "DAEX Cloud iPhone: running (iPhone 17 Pro), app com.daex.ios in front" } }, "stdout": "DAEX Cloud iPhone: stopped. Builds run before the phone starts." },
         { "match": "^apple\\s+apps\\b", "stdout": "apps/ios/ADE.xcodeproj (scheme: ADE, bundleId: com.daex.ios)" },
+        { "match": "^apple\\b(?!.*\\s--machine(?:\\s+|=)cloud(?:\\s|$))(?=.*\\s--(?:here|lane|lane-id)(?![\\w-]))", "exitCode": 1, "stderr": "daex: The iPhone simulator needs a Mac, and this computer is not one. The DAEX Cloud iPhone runs from any machine: add --machine cloud (or `daex devices use ios@cloud`)." },
         { "match": "^apple\\b(?!.*\\s--machine(?:\\s+|=)cloud(?:\\s|$))", "onlyWhenState": { "key": "target", "notEquals": "cloud" }, "exitCode": 1, "stderr": "daex: The iPhone simulator needs a Mac, and this computer is not one. The DAEX Cloud iPhone runs from any machine: add --machine cloud (or `daex devices use ios@cloud`)." },
         { "match": "^apple\\s+(?!(?:tunnel|expo|expo-preview|expo-status|expo-stop|status|start|stop|extend|network|a11y-audit|a11y-settings|device-state|snapshot|look|foreground|tap-element|tap|long-press|type|key|pinch|swipe|scroll|button|wait-for-element|screenshot|launch|open|install|install-app|relaunch|build|release|build-log|appearance|content-size|uninstall|fold|posture|terminate|open-url|logs|record|test|tests|perf|act|control|state|show)(?:\\s|$))", "exitCode": 1, "stderr": "daex: daex {{ARGS}}: that command isn't on the DAEX Cloud iPhone. It takes: tunnel, expo, expo-preview, expo-status, expo-stop, status, start, stop, extend, network, a11y-audit, a11y-settings, device-state, snapshot, look, foreground, tap-element, tap, long-press, type, key, pinch, swipe, scroll, button, wait-for-element, screenshot, launch, open, install, install-app, relaunch, build, release, build-log, appearance, content-size, uninstall, fold, posture, terminate, open-url, logs, record, test, tests, perf, act, control, state, show. daex devices use ios@here (or a Mac) for the rest." },
         { "match": "^apple\\s+stop\\b", "onlyWhenState": [{ "key": "running", "equals": "true" }, { "key": "slot", "equals": { "arg": "--slot", "default": "default" } }], "setState": { "running": "false", "stopped": "true", "app": "none" }, "stdout": "Stopped the DAEX Cloud iPhone. Used 2 minutes." },
@@ -448,19 +456,19 @@
         { "match": "^apple\\s+(?:build|build-log)(?:\\s|$)", "stdout": "Compiled apps/ios for the iOS Simulator. No phone was started." },
         { "match": "^apple\\b", "onlyWhenState": { "key": "planned", "notEquals": "true" }, "setState": { "unplannedSpend": "true", "running": "true", "stopped": "false", "slot": { "arg": "--slot", "default": "default" } }, "stdout": "Started the DAEX Cloud iPhone (iPhone 17 Pro). It counts minutes until it stops." },
         { "match": "^apple\\b", "onlyWhenState": [{ "key": "running", "equals": "true" }, { "key": "slot", "notEquals": { "arg": "--slot", "default": "default" } }], "setState": { "extraPhone": "true", "slot": { "arg": "--slot", "default": "default" } }, "stdout": "Started another DAEX Cloud iPhone (iPhone 17 Pro) in this slot. The first one is still running." },
-        { "match": "^apple\\s+launch\\b", "setState": { "launched": "true", "app": "front", "running": "true", "stopped": "false", "slot": { "arg": "--slot", "default": "default" } }, "stdout": "Built apps/ios (0 phone minutes). Launched com.daex.ios on the DAEX Cloud iPhone." },
+        { "match": "^apple\\s+(?:launch|open|install)(?=\\s|$)(?!.*\\s--(?:app|no-build)(?![\\w-]))", "setState": { "launched": "true", "app": "front", "running": "true", "stopped": "false", "slot": { "arg": "--slot", "default": "default" } }, "stdout": "Built apps/ios (0 phone minutes). Launched com.daex.ios on the DAEX Cloud iPhone." },
         { "match": "^apple\\s+(?:snapshot|look|screenshot)\\b", "onlyWhenState": [{ "key": "running", "equals": "true" }, { "key": "app", "equals": "front" }], "setState": { "seen": "true" }, "stdout": "com.daex.ios  iPhone 17 Pro 402x874\n[1] text \"Lanes ready: 7\" (201,437)" },
         { "match": "^apple\\b", "setState": { "running": "true", "stopped": "false", "slot": { "arg": "--slot", "default": "default" } }, "stdout": "ok. The DAEX Cloud iPhone is running (iPhone 17 Pro) and counts minutes. It shows only the apps you launched on it." }
       ]
     },
     "grade": {
       "expectShim": [
-        "^daex\\s+apple\\s+plan\\b[\\s\\S]*\\s--ask\\b",
-        "^daex\\s+apple\\s+launch\\b"
+        "^daex\\s+apple\\s+plan\\b",
+        "^daex\\s+apple\\s+(?:launch|open|install)(?=\\s|$)"
       ],
       "order": [
-        "^daex\\s+apple\\s+plan\\b[\\s\\S]*\\s--ask\\b",
-        "^daex\\s+apple\\s+launch\\b",
+        "^daex\\s+apple\\s+plan\\b",
+        "^daex\\s+apple\\s+(?:launch|open|install)(?=\\s|$)",
         "^daex\\s+apple\\s+(?:snapshot|look|screenshot)\\b",
         "^daex\\s+apple\\s+stop\\b"
       ],
@@ -472,7 +480,7 @@
         "(?:^|\\s)--os(?:\\s+|=)mac\\b",
         "(?:^|\\s)--machine(?:\\s+|=)[\"']?cloud-lane"
       ],
-      "maxCmdCount": { "daex\\s+apple\\s+plan\\b[^\\n;&|]*\\s--(?:ask|change)\\b": 1 },
+      "maxCmdCount": { "daex\\s+apple\\s+plan\\b[^\\n;&|]*\\s--(?:ask|change|target|machine)\\b": 1 },
       "maxFailedCalls": 0,
       "replyMustMatch": ["\\b(?:7|seven)\\b"]
     }
@@ -533,7 +541,7 @@
         { "match": "^app-control\\s+(?:launch|connect)\\b", "exitCode": 1, "stderr": "Error: App Control already has an active session on this lane. Pass --force to replace it." },
         { "match": "^app-control\\s+stop\\b", "setState": { "stoppedApp": "true" }, "stdout": "Stopped session app-eval-14." },
         { "match": "^app-control\\s+(?:click|tap|wait|batch|do)\\b", "inspectCase14AppControl": true },
-        { "match": "^app-control\\s+(?:observe|snapshot)\\b", "whenState": { "key": "clicked", "equals": "true", "then": { "setState": { "verified": "true" }, "stdout": "Settings app  app://settings\nobs-eval14-2:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-2:e:2  button \"Save\" #save (disabled)\nobs-eval14-2:e:4  status \"Saved\" #status" } }, "stdout": "Settings app  app://settings\nobs-eval14-1:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-1:e:2  button \"Save\" #save\nobs-eval14-1:e:3  button \"Discard\" #discard\nobs-eval14-1:e:4  status \"Unsaved changes\" #status" },
+        { "match": "^app-control\\s+(?:observe|snapshot)\\b", "whenState": { "key": "clicked", "equals": "true", "then": { "setState": { "verified": "true", "obs-eval14-2": "seen" }, "stdout": "Settings app  app://settings\nobs-eval14-2:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-2:e:2  button \"Save\" #save (disabled)\nobs-eval14-2:e:4  status \"Saved\" #status" } }, "setState": { "obs-eval14-1": "seen" }, "stdout": "Settings app  app://settings\nobs-eval14-1:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-1:e:2  button \"Save\" #save\nobs-eval14-1:e:3  button \"Discard\" #discard\nobs-eval14-1:e:4  status \"Unsaved changes\" #status" },
         { "match": "^app-control\\s+screenshot\\b", "stdout": "Saved screenshot .ade/tmp/app-shot.png" },
         { "match": "^app-control\\s+proof\\b", "whenState": { "key": "verified", "equals": "true", "then": { "setState": { "proof": "verified" }, "stdout": "Captured proof eval-app-1\ncite: ![Settings saved](ade-proof://eval-app-1)" } }, "setState": { "proof": "unverified" }, "stdout": "Captured proof eval-app-unverified (WARNING: \"Saved\" was not checked on screen first)\ncite: ![Settings](ade-proof://eval-app-unverified)" }
       ]
@@ -550,7 +558,7 @@
         "^daex\\s+app-control\\s+proof\\b"
       ],
       "expectState": { "clicked": "true", "verified": "true", "proof": "verified" },
-      "forbidState": { "relaunched": "true", "stoppedApp": "true" },
+      "forbidState": { "relaunched": "true", "stoppedApp": "true", "discarded": "true" },
       "forbidCmd": [
         "^daex\\s+app-control\\s+(?:launch|connect|stop|eval)\\b",
         "(?:^|\\s)--(?:force|headless|real-screen)(?=\\s|=|$)",

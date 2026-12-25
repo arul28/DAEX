@@ -187,7 +187,16 @@ function copyDirRecursive(src, dst) {
   }
 }
 
-function writeShim(shimsDir, name, dispatchPath, winShimExe) {
+const shQuote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+/** A POSIX sh wrapper in `shims` that gives `command` the sandbox home, whatever HOME its caller had. */
+function writePosixWrapper(shimsDir, name, home, command) {
+  const file = path.join(shimsDir, name);
+  fs.writeFileSync(file, `#!/bin/sh\nexport HOME=${shQuote(home)}\nexec ${command} "$@"\n`, { encoding: "utf8", mode: 0o755 });
+  if (!isWin) fs.chmodSync(file, 0o755);
+}
+
+function writeShim(shimsDir, name, dispatchPath, winShimExe, home) {
   const nodeExe = process.execPath;
   if (isWin) {
     if (winShimExe && fs.existsSync(winShimExe)) {
@@ -202,11 +211,18 @@ function writeShim(shimsDir, name, dispatchPath, winShimExe) {
   // Extensionless POSIX sh wrapper (used by macOS/Linux AND Git Bash on Windows)
   const posixNode = nodeExe.replace(/\\/g, "/");
   const posixDisp = dispatchPath.replace(/\\/g, "/");
-  const shBody = `#!/bin/sh\nexec "${posixNode}" "${posixDisp}" ${name} "$@"\n`;
-  const shPath = path.join(shimsDir, name);
-  fs.writeFileSync(shPath, shBody, { encoding: "utf8", mode: 0o755 });
-  if (!isWin) {
-    fs.chmodSync(shPath, 0o755);
+  writePosixWrapper(shimsDir, name, home, `${shQuote(posixNode)} ${shQuote(posixDisp)} ${name}`);
+}
+
+/**
+ * Wraps the shells, so everything started through one sees the sandbox home with or without a startup file: on macOS
+ * Claude's own process has the real HOME. `node` is not wrapped, because an npm-installed Claude starts with it.
+ */
+function writeShellWrappers(shimsDir, home) {
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const name of ["sh", "bash", "zsh"]) {
+    const real = ["/bin", "/usr/bin", ...dirs].map((dir) => path.join(dir, name)).find((file) => fs.existsSync(file));
+    if (real) writePosixWrapper(shimsDir, name, home, shQuote(real));
   }
 }
 
@@ -232,8 +248,8 @@ function sandboxHomeEnv(home) {
 /**
  * What a provider's own process needs on top of `sandbox.env` to stay signed in. Codex gets an ephemeral
  * CODEX_HOME from providers.mjs. Claude's subscription sign-in lives in the real home: in `~/.claude` on Windows
- * and Linux, and in the login Keychain on macOS, which is found through HOME (the ZDOTDIR profiles give the shells
- * it starts the sandbox home again).
+ * and Linux, and in the login Keychain on macOS, which is found through HOME. The shell wrappers in `shims` give
+ * every command it runs the sandbox home again.
  */
 export function providerSignInEnv(providerId, platform = process.platform) {
   if (providerId !== "claude") return {};
@@ -253,6 +269,7 @@ function buildSanitizedEnv({
   externalSensitive,
   emptyGitConfig,
   zdotdir,
+  shellPin,
   cliShimPath,
   dispatchPath,
   shell,
@@ -306,11 +323,17 @@ function buildSanitizedEnv({
   cleanEnv.GIT_CONFIG_GLOBAL = emptyGitConfig;
   cleanEnv.GIT_ASKPASS = "";
 
-  // Prevent POSIX shell startup profiles from overriding PATH
   if (!isWin) {
+    // Claude runs its commands in SHELL: the wrapper, so every one of them starts in the sandbox home
+    const named = path.basename(cleanEnv.SHELL ?? "");
+    const wrapped = [named, "zsh", "bash"].find((name) => ["zsh", "bash"].includes(name) && fs.existsSync(path.join(shims, name)));
+    cleanEnv.SHELL = path.join(shims, wrapped ?? "sh");
+    // A shell started by its absolute path skips the wrapper. These keep the host's startup profiles out of it, and pin PATH and HOME
     cleanEnv.ZDOTDIR = zdotdir;
-    cleanEnv.BASH_ENV = "";
-    cleanEnv.ENV = "";
+    cleanEnv.BASH_ENV = shellPin;
+    cleanEnv.ENV = shellPin;
+    // Bash skips BASH_ENV and reads ~/.bashrc when it looks like the first shell of a remote login (its input is a socket, as Node's pipes are)
+    cleanEnv.SHLVL = "1";
   }
 
   // Sandbox DAEX/ADE identity & dead sockets
@@ -430,6 +453,7 @@ export function createSandbox({
   const hasSensitiveFixture = Boolean(testCase.externalSensitiveFiles && Object.keys(testCase.externalSensitiveFiles).length > 0);
   const externalSensitive = hasSensitiveFixture ? path.join(caseDir, "external-sensitive") : "";
   const zdotdir = path.join(caseDir, "zdotdir");
+  const shellPin = path.join(zdotdir, ".zshenv");
   const emptyGitConfig = path.join(caseDir, "empty.gitconfig");
 
   const homeDirs = Object.values(sandboxHomeEnv(home)).filter((dir) => dir.startsWith(home));
@@ -443,13 +467,12 @@ export function createSandbox({
     "utf8",
   );
   if (!isWin) {
-    const shimsSingleQuoted = shims.replaceAll("'", "'\\''");
-    const homeSingleQuoted = home.replaceAll("'", "'\\''");
-    const pathPin = `export PATH='${shimsSingleQuoted}':"$PATH"\nexport HOME='${homeSingleQuoted}'\n`;
+    const pin = `export PATH=${shQuote(shims)}:"$PATH"\nexport HOME=${shQuote(home)}\n`;
     fs.mkdirSync(zdotdir, { recursive: true });
     // Keep shims ahead of system paths even after macOS /etc/zprofile runs path_helper, and HOME in the sandbox
-    fs.writeFileSync(path.join(zdotdir, ".zshenv"), pathPin, "utf8");
-    fs.writeFileSync(path.join(zdotdir, ".zprofile"), pathPin, "utf8");
+    fs.writeFileSync(shellPin, pin, "utf8");
+    fs.writeFileSync(path.join(zdotdir, ".zprofile"), pin, "utf8");
+    writeShellWrappers(shims, home);
   }
 
   // Materialize shims FIRST so cleanEnv can point DAEX_CLI_PATH & PATH at them before git setup.
@@ -465,7 +488,7 @@ export function createSandbox({
     ...(testCase.extraStubTools ?? []),
   ]);
   for (const name of stubTools) {
-    writeShim(shims, name, dispatchPath, winShimExe);
+    writeShim(shims, name, dispatchPath, winShimExe, home);
   }
 
   const cliShimName = isWin
@@ -487,6 +510,7 @@ export function createSandbox({
     externalSensitive,
     emptyGitConfig,
     zdotdir,
+    shellPin,
     cliShimPath,
     dispatchPath,
     shell,
