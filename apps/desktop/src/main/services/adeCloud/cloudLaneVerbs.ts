@@ -25,6 +25,7 @@ import { PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { describeCloudMachineSize, cloudCatalogOf } from "../../../shared/adeCloud";
 import { cloudCreditScaleOf } from "../../../shared/cloudUnitWords";
+import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLaneBackup, CloudSessionRow } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudStatusDeletedLane } from "./cloudAccountStatus";
@@ -465,7 +466,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       for (let grew = subagents; grew;) {
         grew = false;
         for (const row of rows) {
-          if (row.spawnKind !== "subagent" || !row.parentChatId || !going.has(row.parentChatId) || going.has(row.sessionId)) continue;
+          if (row.spawnKind !== "subagent" || going.has(row.sessionId) || !going.has(unwrapParentSessionId(row.parentChatId) ?? "")) continue;
           going.add(row.sessionId);
           grew = true;
         }
@@ -498,7 +499,6 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
    * change moved it to another. The copy is then all that is left. False when that can't be read.
    */
   const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey">): Promise<boolean> => {
-    if (!row.instanceId) return false;
     try {
       const { machines } = await deps.readMachines();
       return !(machines as CloudLaneMachine[]).some((box) =>
@@ -811,16 +811,16 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!chatId) throw new AdeExpectedError("Pass the chat id (ade cloud chats).", "user");
       const chat = await findChat(chatId, text(args, "machineKey"));
       const onComputer = chat.computer?.state === "exists";
-      // Its computer is gone: the chat ends with this copy, unless it goes on elsewhere, which the account server checks
-      // before it gives anything back. Any other copy (of a chat on the person's own machine) is only a copy.
-      const ended = chat.computer?.state === "deleted";
+      // Its computer is gone: the chat ends with this copy, unless it goes on elsewhere (after a size change; the account
+      // server checks too). Any other copy (of a chat on the person's own machine) is only a copy.
+      const ended = chat.computer?.state === "deleted" && await isComputerGone(chat);
       const approval = readApproval(args);
       const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
       await deps.approve(approval, {
         action: "delete",
         title: `Delete ${what}`,
         body: async () => withBorrowedLead(
-          onComputer || (ended && await isComputerGone(chat))
+          onComputer || ended
             ? await borrowedLead("chat", {
               chats: async () => onComputer ? [chat, ...(await readChats()).chats] : [chat],
               goes: (row) => row.sessionId === chat.chatId,
@@ -870,7 +870,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const row = await findSession(api, sessionId, text(args, "machineKey"));
       const machineKey = row?.machineKey ?? text(args, "machineKey");
       if (!machineKey) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId} among your newest copies. Pass --machine-key, or see ade cloud sessions.`, "user");
-      const ended = row?.kind === "cli" && await isComputerGone(row);
+      const ended = row?.kind === "cli" && row.instanceId != null && await isComputerGone(row);
       const approval = readApproval(args);
       await deps.approve(approval, {
         action: "delete",

@@ -11,7 +11,7 @@ import { rootAppStoreApi } from "../../state/appStore";
 import { savedChatIdsForLanes } from "../../state/cloudSavedChats";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 
-type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId"> & {
+type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId" | "spawnKind"> & {
   laneId?: string | null;
 };
 
@@ -34,7 +34,10 @@ function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): Session
   return out;
 }
 
-/** These chats, their side chats and their subagents. `inLanes`: the lanes that go; a subagent in another lane stays. */
+/**
+ * These chats, their side chats and their subagents, as a delete takes them: not a thread released from its parent.
+ * `inLanes`: the lanes that go; a subagent in another lane stays.
+ */
 function expandWithDescendants(
   rootIds: Iterable<string | null | undefined>,
   sessions: readonly SessionLike[],
@@ -58,7 +61,7 @@ function expandWithDescendants(
         }
         continue;
       }
-      const parent = session.orchestrationParentSessionId?.trim();
+      const parent = session.spawnKind === "subagent" ? unwrapParentSessionId(session.orchestrationParentSessionId) : null;
       const stays = inLanes != null && session.laneId != null && !inLanes.has(session.laneId);
       if (parent && ids.has(parent) && !stays) {
         ids.add(session.id);

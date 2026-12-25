@@ -438,7 +438,11 @@ export function ArchiveSection() {
       .map((row) => row.item.id);
     const extraSessions = rows
       .filter((row) => row.item.kind !== "lane")
-      .map(({ item }) => ({ id: item.id, laneId: item.laneId, orchestrationParentSessionId: item.parentChatId ?? undefined }));
+      .map(({ item }) => ({
+        id: item.id,
+        laneId: item.laneId,
+        ...(item.parentChatId ? { orchestrationParentSessionId: item.parentChatId, spawnKind: "subagent" as const } : {}),
+      }));
     const laneWarning = laneIds.length > 0
       ? borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", extraSessions)
       : null;

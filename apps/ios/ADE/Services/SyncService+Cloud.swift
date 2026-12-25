@@ -2889,7 +2889,8 @@ extension SyncService {
 
   /// The live DAEX Cloud computers that go when `chatIds` are deleted: a delete
   /// takes their side chats and subagents too, and what those borrowed.
-  /// `lanes`: the lanes that go; a subagent in another lane stays.
+  /// A thread released from its parent stays. `lanes`: the lanes that go; a
+  /// subagent in another lane stays.
   /// `keepsSubagents`: a Lead whose threads stay takes only its side chat.
   func cloudBorrowedInstances(
     deletingChats chatIds: Set<String>,
@@ -2909,17 +2910,17 @@ extension SyncService {
       guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
       children[parent, default: []].insert(child)
     }
-    func linkSubagent(_ parent: String?, _ child: String?, lane: String?) {
-      if keepsSubagents { return }
+    func linkSubagent(_ parent: String?, _ child: String?, lane: String?, isSubagent: Bool) {
+      if keepsSubagents || !isSubagent { return }
       if let lanes, let lane = nonEmptyTrimmed(lane), !lanes.contains(lane) { return }
-      link(parent, child)
+      link(workParentChatRowId(parent), child)
     }
     func linkRow(_ chat: RemoteRosterChat) {
-      linkSubagent(chat.orchestrationParentSessionId, chat.id, lane: chat.laneId)
+      linkSubagent(chat.orchestrationParentSessionId, chat.id, lane: chat.laneId, isSubagent: chat.spawnKind == .subagent)
       link(chat.id, chat.sideChatSessionId)
     }
     func linkSummary(_ chat: AgentChatSessionSummary) {
-      linkSubagent(chat.orchestrationParentSessionId, chat.sessionId, lane: chat.laneId)
+      linkSubagent(chat.orchestrationParentSessionId, chat.sessionId, lane: chat.laneId, isSubagent: chat.spawnKind == .subagent)
       link(chat.sideChatParentSessionId, chat.sessionId)
       link(chat.sessionId, chat.sideChatSessionId)
     }
@@ -2929,7 +2930,9 @@ extension SyncService {
     }
     chatSummaryCache.values.forEach(linkSummary)
     personalChatSessions.forEach(linkSummary)
-    for row in cloudSavedChats { linkSubagent(row.parentChatId, row.chatId, lane: row.laneId) }
+    for row in cloudSavedChats {
+      linkSubagent(row.parentChatId, row.chatId, lane: row.laneId, isSubagent: row.spawnKind == "subagent" || row.isNativeSubagentCopy)
+    }
 
     var family = chatIds
     var next = Array(chatIds)
