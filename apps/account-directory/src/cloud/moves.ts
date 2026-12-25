@@ -51,6 +51,7 @@ import {
   runJob,
   type CloudJobDeps,
   type JobContext,
+  type JobPatch,
   type JobRow,
   type StepResult,
   tryExecIfRunning,
@@ -242,6 +243,8 @@ type MoveFacts = {
   saveStartedAt?: number;
   saveEndedAt?: number;
   copyStartedAt?: number;
+  /** The pull was asked for more than once: its count of what arrived may be the last one's alone. */
+  pulledAgain?: boolean;
   transferMs?: number;
   /** The new disk is smaller than the old one, so the files are measured before anything stops (`fit`). */
   shrinks?: boolean;
@@ -744,11 +747,12 @@ async function receive(job: JobRow, ctx: JobContext): Promise<StepResult> {
   // The link is made here and handed straight to the new computer: never kept, never logged.
   const signed = await ctx.provider.signedUrl(job.source_instance_id!, { port: MOVE_SERVE_PORT, ttlSeconds: SERVE_LINK_TTL_S });
   const facts = factsOf(job);
-  const copyStartedAt = facts.copyStartedAt ?? ctx.now;
-  await ctx.save({ facts_json: withFacts(job, { copyStartedAt }) });
+  // Asked for again, it may be a second pull: the new computer restarted, which empties its /tmp, marker and count too.
+  const pull = { copyStartedAt: facts.copyStartedAt ?? ctx.now, ...(facts.copyStartedAt != null ? { pulledAgain: true } : {}) };
+  await ctx.save({ facts_json: withFacts(job, pull) });
   const started = await ctx.provider.exec(job.target_instance_id!, `${cloudHoldCommand("move", MOVE_HOLD_MS)}\n${receiveHomeOnceCommand(moveArchiveUrl(signed.url))}`, EXEC_MS);
   if (!/started/.test(started.stdout)) return { kind: "fail", error: "the new computer didn't start copying the files." };
-  return { kind: "next", step: "copy", delayMs: COPY_POLL_MS, patch: { facts_json: withFacts(job, { copyStartedAt }) } };
+  return { kind: "next", step: "copy", delayMs: COPY_POLL_MS, patch: { facts_json: withFacts(job, pull) } };
 }
 
 async function copy(job: JobRow, ctx: JobContext): Promise<StepResult> {
@@ -930,8 +934,7 @@ const STARTS_WITH_PRODUCT_NAME = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}\
  * Whether the old computer is really gone: off the account, or at the provider with its row still open.
  * Throws when the provider doesn't say: the undo asks again, and deletes nothing until it knows.
  */
-async function sourceGone(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
-  const source = await sourceOf(env, job);
+async function sourceGone(ctx: JobContext, source: ComputerRow | null): Promise<boolean> {
   if (!source) return true;
   try {
     const { status } = await ctx.provider.getInstance(source.instance_id);
@@ -942,9 +945,9 @@ async function sourceGone(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   }
 }
 
-/** The copy ended with no file unpacked. An unread count is not a no: the files may be there. */
+/** The copy ended with no file unpacked. An unread count is not a no: the files may be there. Neither is a pull asked for again: it counts only its own. */
 const nothingArrived = async (job: JobRow, ctx: JobContext): Promise<boolean> =>
-  (await tryExec(ctx, job.target_instance_id!, MOVE_RECEIVED_COMMAND, SHORT_EXEC_MS))?.stdout.trim() === "0";
+  !factsOf(job).pulledAgain && (await tryExec(ctx, job.target_instance_id!, MOVE_RECEIVED_COMMAND, SHORT_EXEC_MS))?.stdout.trim() === "0";
 
 /** The failure's end when the old computer isn't as it was: it was deleted beside the move. */
 async function saySourceGone(job: JobRow, ctx: JobContext, left: string, patch: Parameters<JobContext["save"]>[0] = {}): Promise<void> {
@@ -979,23 +982,27 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
 async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
   if (job.source_deleted === 1) return true;
   const facts = factsOf(job);
+  const source = await sourceOf(env, job);
+  if (source && (facts.pausedAt != null || facts.sourceHeld || facts.sourceMarked)) {
+    // Before anything that may have to wait and ask again: the old computer's DAEX never waits with it.
+    // The entrypoint clears a pause two hours old by itself, so one this misses comes back on its own.
+    // Held or marked but never paused (the save beside the making held it): only the hold and the mark go.
+    // A mark this misses (the computer was asleep) expires as the hold does; meanwhile a refused send goes
+    // to the queue, which no longer holds it, and the computer sends it from there.
+    const unpause = facts.pausedAt != null ? `${MOVE_UNPAUSE_COMMAND}\n` : "";
+    await tryExecIfRunning(ctx, source.instance_id, `${unpause}${releaseSourceCommand()}`, SHORT_EXEC_MS, "cloud.move_exec_failed", source.status);
+  }
+  // A delete of the old computer is on its way: only its end says whether the new one holds the only copy.
+  if ((source?.idle_deleting_at ?? 0) >= deleteClaimCutoff(ctx.now)) return false;
   // Before the copy the account's row says it: nothing on the new computer could be lost.
   const copied = facts.copyStartedAt != null;
-  if (copied ? await sourceGone(env, job, ctx) : !await sourceOf(env, job)) {
+  if (copied ? await sourceGone(ctx, source) : !source) {
     const target = await targetOf(env, job);
     if (copied && target && !await nothingArrived(job, ctx)) {
       await keepTarget(env, job, ctx, target);
       return true;
     }
     await saySourceGone(job, ctx, job.target_instance_id ? " and no files had arrived, so DAEX deleted the new computer too." : ".");
-  }
-  if (job.source_instance_id && (facts.pausedAt != null || facts.sourceHeld || facts.sourceMarked)) {
-    // The entrypoint clears a pause two hours old by itself, so one this misses comes back on its own.
-    // Held or marked but never paused (the save beside the making held it): only the hold and the mark go.
-    // A mark this misses (the computer was asleep) expires as the hold does; meanwhile a refused send goes
-    // to the queue, which no longer holds it, and the computer sends it from there.
-    const unpause = facts.pausedAt != null ? `${MOVE_UNPAUSE_COMMAND}\n` : "";
-    await tryExecIfRunning(ctx, job.source_instance_id, `${unpause}${releaseSourceCommand()}`, SHORT_EXEC_MS, "cloud.move_exec_failed");
   }
   let targetId = job.target_instance_id;
   if (job.target_launch_id) {
@@ -1026,6 +1033,24 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
   return true;
 }
 
+/**
+ * The undo never got through (the provider didn't say whether the old computer
+ * is there, for an hour): both computers stay, each a computer like any other.
+ * The lane is the old one's, with the messages the move held.
+ */
+async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<JobPatch> {
+  const [source, target] = await Promise.all([sourceOf(env, job), targetOf(env, job)]);
+  if (!target) return {};
+  await chargeTarget(env, job, ctx.now);
+  await moveEndedStatement(env, target.instance_id).run();
+  if (!source) return {};
+  await env.DB.batch(handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: target.instance_id, toInstanceId: source.instance_id, now: ctx.now }));
+  await sendHeldOnSource(env, job, ctx);
+  const both = `${sourceNameOf(job)} is as it was, but DAEX couldn't delete the new computer, so both are still there. Delete the new one from its card.`;
+  const message = job.state === "cancelled" ? `The move was cancelled. ${both}` : (job.error ?? "").replace(asWasSentence(job), both);
+  return { message, ...(job.state === "cancelled" ? {} : { error: message }) };
+}
+
 registerJobKind(MOVE_JOB_KIND, {
   run: runMoveStep,
   failed: (job, error) => {
@@ -1035,6 +1060,7 @@ registerJobKind(MOVE_JOB_KIND, {
     return { state: "failed", message: sentence, error: sentence, approval_url: null };
   },
   undo: (env, job, ctx) => undoMove(env, job, ctx),
+  undoGaveUp,
   cancellable: (step) => CANCELLABLE_STEPS.has(step),
   cancelled: (job) => ({ state: "cancelled", message: `The move was cancelled. ${sourceNameOf(job)} is as it was.`, approval_url: null }),
 });

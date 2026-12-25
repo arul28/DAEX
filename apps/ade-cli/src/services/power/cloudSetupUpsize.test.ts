@@ -20,7 +20,7 @@ describe("cloud setup upsize for a lane setup that ran out of memory", () => {
   beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-upsize-")); });
   afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
 
-  type Answer = "starts" | "kept" | "out_of_hours" | "lost";
+  type Answer = "starts" | "kept" | "out_of_hours" | "no_room" | "lost";
   /** This computer's brain, freshly started: its history is the file in `home`. */
   function brain(options: { from: { cpu: number; memory: number }; readsMb: number; type?: string; choice?: "default" | "picked" | "unreadable"; answer?: Answer }) {
     const resizes: unknown[] = [];
@@ -31,6 +31,7 @@ describe("cloud setup upsize for a lane setup that ran out of memory", () => {
         resizes.push(args);
         if (options.answer === "kept") throw new CloudProviderError("The size was picked for this launch.", "size_kept", 409, { reason: "picked" });
         if (options.answer === "out_of_hours") throw new CloudProviderError("You're out of hours.", "out_of_hours", 402);
+        if (options.answer === "no_room") throw new CloudProviderError("DAEX Cloud has no room for this size right now.", "no_capacity", 503);
         if (options.answer === "lost") throw new CloudProviderError("ADE Cloud did not answer in time. Try again.", "timeout", 0);
         return "updating";
       },
@@ -60,6 +61,7 @@ describe("cloud setup upsize for a lane setup that ran out of memory", () => {
       ["a size the server keeps (picked for the launch)", "unreadable", "kept", "refused", true],
       ["a size the launch's record says was picked: never asked", "picked", "starts", "refused", true],
       ["a move refused for hours", "default", "out_of_hours", "refused", true],
+      ["a move the provider has no room for", "default", "no_room", "refused", true],
     ])("%s", async (_label, choice, answer, state, asksAgain) => {
       const first = brain({ ...step, choice, answer });
 

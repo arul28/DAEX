@@ -33,7 +33,7 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
-import { COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, NOT_HELD_SQL, claimComputerDelete, computerJobBusy, computersInJobs, deleteClaimCutoff, notDeletingSql, notInJobSql, notMovingSql, serverJobHolds, unclaimComputerDelete } from "./jobs";
+import { COMPUTER_ALREADY_DELETING_MESSAGE, COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, NOT_HELD_SQL, claimComputerDelete, computerJobBusy, computersInJobs, deleteClaimCutoff, notDeletingSql, notInJobSql, notMovingSql, serverJobHolds, unclaimComputerDelete } from "./jobs";
 import { moveFitRefusal } from "./moveFit";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
@@ -2022,6 +2022,9 @@ async function resizeAwake(
   }
 }
 
+/** `cloud_power_log`: the provider refused a resize whose claim a later one had taken over. `created_at` is the claim (`disk_reserved_at`). */
+const RESIZE_REFUSED_POWER_ACTION = "resize_refused";
+
 async function handleResize(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now, waitUntil }: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -2114,23 +2117,34 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   if (nextDisk !== currentDisk) resize.disk = nextDisk;
   /**
    * SQL: the claim this one followed is still open. The resize that made it says it is done on the row: a grow by the
-   * disk it confirmed, a size change by its new shape. Nothing followed: never.
+   * disk it confirmed, a size change by its new shape. One that was refused meanwhile says so in the log
+   * (`releaseReservation`). Nothing followed: never.
    */
   const followedGrow = before.confirmedGb != null && before.confirmedGb !== before.diskGb;
+  const refusedSince = `exists (select 1 from cloud_power_log pl where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_REFUSED_POWER_ACTION}' and pl.created_at = ?)`;
   const followed = before.reservedAt == null ? { sql: "0", binds: [] }
-    : followedGrow ? { sql: "disk_confirmed_gb <> ?", binds: [before.diskGb] }
-    : { sql: "(cpu = ? and memory_gb = ?)", binds: [computer.cpu, computer.memory_gb] };
+    : followedGrow ? { sql: `(disk_confirmed_gb <> ? and not ${refusedSince})`, binds: [before.diskGb, before.reservedAt] }
+    : { sql: `(cpu = ? and memory_gb = ? and not ${refusedSince})`, binds: [computer.cpu, computer.memory_gb, before.reservedAt] };
+  /** SQL: the disk without this resize. A followed grow that was refused never made the one it reserved. */
+  const diskBefore = followedGrow ? { sql: `case when ${refusedSince} then ? else ? end`, binds: [before.reservedAt, before.confirmedGb, before.diskGb] }
+    : { sql: "?", binds: [before.diskGb] };
   /**
    * Nothing was resized: the row reads as before this claim, only while the claim is still this one. A claim it followed
    * comes back with the disk it reserved: that resize may still be on its way, and `cron.ts` settles one that isn't.
+   * A later resize that took this claim over can't see it end here, so the log says it did.
    */
   const releaseReservation = async (): Promise<void> => {
-    await env.DB.prepare(`update cloud_computers set disk_gb = ?, disk_reserved_at = case when ${followed.sql} then ? end, disk_confirmed_gb = case when ${followed.sql} then ? end
+    const ended = env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
+      select instance_id, user_id, ?, 'resize', ? from cloud_computers where instance_id = ? and disk_reserved_at <> ?`)
+      .bind(RESIZE_REFUSED_POWER_ACTION, now, computer.instance_id, now);
+    const release = env.DB.prepare(`update cloud_computers set disk_gb = ${diskBefore.sql}, disk_reserved_at = case when ${followed.sql} then ? end, disk_confirmed_gb = case when ${followed.sql} then ? end
       where instance_id = ? and disk_reserved_at = ?`)
-      .bind(before.diskGb, ...followed.binds, before.reservedAt, ...followed.binds, before.confirmedGb, computer.instance_id, now).run();
+      .bind(...diskBefore.binds, ...followed.binds, before.reservedAt, ...followed.binds, before.confirmedGb, computer.instance_id, now);
+    await env.DB.batch([ended, release]);
   };
   /** A size change that followed a grow still on its way gives that grow's claim back; any other done resize leaves none. */
   const after = nextDisk === currentDisk && followedGrow ? followed : { sql: "0", binds: [] };
+  const diskAfter = nextDisk === currentDisk ? diskBefore : { sql: "?", binds: [nextDisk] };
   // The provider call and every write after it run to the end even when the
   // caller goes away. A resize the computer asks for itself (a disk grow, a
   // setup's move up a size) restarts that computer within seconds, which drops
@@ -2170,13 +2184,13 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       // disk, and reads from the confirmed one that this grow is done.
       // Off any ad price (`ad_full_milli`): Pricing v3 puts the new size on its price right after.
       env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null,
-          disk_gb = case when disk_reserved_at = ? then ? when disk_reserved_at is null then max(disk_gb, ?) else disk_gb end,
+          disk_gb = case when disk_reserved_at = ? then ${diskAfter.sql} when disk_reserved_at is null then max(disk_gb, ?) else disk_gb end,
           disk_confirmed_gb = case when disk_reserved_at = ? then case when ${after.sql} then disk_confirmed_gb end
             when disk_reserved_at is not null and ? then max(disk_confirmed_gb, ?) else disk_confirmed_gb end,
           disk_reserved_at = case when disk_reserved_at = ? then case when ${after.sql} then ? end else disk_reserved_at end
         where instance_id = ?`)
         .bind(
-          size.cpu, size.memoryGb, rate, now, now, nextDisk, nextDisk,
+          size.cpu, size.memoryGb, rate, now, now, ...diskAfter.binds, nextDisk,
           now, ...after.binds, nextDisk === currentDisk ? 0 : 1, nextDisk,
           now, ...after.binds, before.reservedAt, computer.instance_id,
         ),
@@ -2654,8 +2668,6 @@ async function refuseUnlessRestsSaved(env: CloudEnv, provider: CloudProvider, co
   return instance ? null : "gone";
 }
 
-const COMPUTER_ALREADY_DELETING_MESSAGE = "DAEX Cloud is deleting this computer already. Nothing else was deleted.";
-
 /**
  * The delete claim of a move from the saved copy (`idle_deleting_at`, the
  * claim the idle cleanup holds for its own delete). One conditional write:
@@ -2700,7 +2712,13 @@ async function keptByFailedLaunch(env: CloudEnv, computer: ComputerRow): Promise
 async function handleDelete(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, context: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  return await deleteComputerAsAsked(env, computer, provider, body, context);
+  // Runs to its end when the caller goes away, as a resize does (`handleResize`): an app stops waiting before the
+  // provider's slowest delete answers, and one cut there left its claim on a computer nobody was deleting.
+  const finish = deleteComputerAsAsked(env, computer, provider, body, context);
+  context.waitUntil?.(finish.then(() => undefined, (error: unknown) => {
+    logCloud("cloud.delete_finish_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.message : String(error) });
+  }));
+  return await finish;
 }
 
 /**
@@ -2748,25 +2766,27 @@ export async function deleteComputerAsAsked(
     if (refused) return refused;
   } else {
     // Either end of a running move or copy: deleting one while the other holds half the files could lose both.
-    const busy = await claimComputerDelete(env, computer.instance_id, now);
-    if (busy) return fail("computer_busy", busy, 409);
+    const refused = await claimComputerDelete(env, computer.instance_id, now);
+    if (refused) return fail(refused.code, refused.message, 409);
   }
   /** Nothing was deleted: the claim goes, so the computer takes work again. */
   const giveBack = async () => {
     await unclaimComputerDelete(env, computer.instance_id, now);
   };
+  /** For each write before the provider is asked: one that throws gives the claim back too. */
+  const failed = async (error: unknown): Promise<never> => {
+    await giveBack();
+    throw error;
+  };
   if (keepLane) {
-    const refused = await markKeepLane(env, provider, computer, shortText(keepLane.branchRef, 300)).catch(async (error: unknown) => {
-      await giveBack();
-      throw error;
-    });
+    const refused = await markKeepLane(env, provider, computer, shortText(keepLane.branchRef, 300)).catch(failed);
     if (refused) {
       await giveBack();
       return refused;
     }
   } else if (computer.lane_keep_reason) {
     // A plain delete keeps no lane, even after an earlier freeing that didn't finish.
-    await unmarkKeepLaneStatement(env, computer.instance_id).run();
+    await unmarkKeepLaneStatement(env, computer.instance_id).run().catch(failed);
   }
   const reason = shortText(body.reason, 200) ?? (keepLane ? "freed" : "user");
   // Deleting a computer deletes its saved chats, CLI/shell copies and Git summaries
@@ -2793,7 +2813,7 @@ export async function deleteComputerAsAsked(
   // A borrowed computer goes with its chat, often when nobody looks any more: its delete is owed before the provider
   // is asked (no charge from here, gone for the person), so one the provider refuses is the sweep's to finish.
   if (computer.runner_chat_id && !keepLane && !onlyIfSaved) {
-    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now);
+    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now).catch(failed);
     if (owed) {
       if (await tryOwedDelete(env, provider, computer, owed, now)) await runAfterSteps(env, provider, computer, after, now, reason);
       else await dropSavedData();

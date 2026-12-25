@@ -70,6 +70,9 @@ function readMemTotalMb(): number | null {
   }
 }
 
+/** A 5xx that is a clear no: the server changed nothing and let its claim go (`providerMadeNothing` there, and its own `unavailable`). */
+const CLEAR_NO_CODES: ReadonlySet<string> = new Set(["unavailable", "no_capacity", "capacity_unavailable"]);
+
 const trimEnd = (text: string): string => text.replace(/[.\s]+$/, "");
 
 export function createCloudSetupUpsizer(deps: {
@@ -264,7 +267,7 @@ export function createCloudSetupUpsizer(deps: {
             // happened and its restart may be coming. Held as started; the history keeps it to one.
             const lost = !(caught instanceof CloudProviderError)
               || caught.status === 0
-              || (caught.status >= 500 && caught.code !== "unavailable");
+              || (caught.status >= 500 && !CLEAR_NO_CODES.has(caught.code));
             if (lost) {
               deps.logger?.warn("cloud.setup_upsize_answer_lost", { launchId, error: message });
               return { state: "growing", detail: cloudAutoSizeSentence("moving", step), ready: waitForMove(fromMb, signal) };

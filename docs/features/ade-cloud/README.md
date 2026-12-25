@@ -2909,7 +2909,8 @@ never a pin.
     (`disk_reserved_at`) in one write under the same rule (`notInJobSql`), and a
     move is recorded only while no such claim is there, so whichever comes first
     wins. A resize that is refused gives the computer back as it found it, still
-    held by another resize on its way unless that one is done by then. A claim
+    held by another resize on its way unless that one is done by then: landed, or
+    refused too (`resize_refused` in `cloud_power_log`). A claim
     whose answer was lost ends within 10 minutes (`cron.ts`). A move in turn
     doesn't start on a computer in a job, being updated, resized or held by a
     delete (`moveCollision`, and again in the write that starts it); a copy or
@@ -2919,11 +2920,15 @@ never a pin.
     during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
-    (`serverJobHolds`): the files may be half on each. A delete claims the
+    (`serverJobHolds`), also while a failed move's undo still runs: the files may
+    be half on each. A delete claims the
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
-    and a delete never run on one computer at once. The move is over once it
-    ends, also when its old computer stays: the new one can be resized, updated
+    and a delete never run on one computer at once, nor two deletes (409
+    `computer_deleting`). A delete runs to its end when its caller goes away; a
+    claim left by one that died counts for nothing after 20 minutes
+    (`deleteClaimCutoff`), and the computer reads as its own status again. The
+    move is over once it ends, also when its old computer stays: the new one can be resized, updated
     or moved again at once (`notMovingSql`).
   - A move to a size whose disk is smaller than the computer's goes by what it
     copies, not by the disk (`moveFit.ts`): the files its last usage report
@@ -2943,13 +2948,16 @@ never a pin.
     one is gone by then (deleted at the provider, say), a failed
     move keeps the new one with what arrived, and says so (`keepTarget`); one no
     file reached goes too. While the provider can't say whether the old one is
-    there, nothing is deleted and the undo asks again. A new one gone mid-copy
-    ends the move at once.
+    there, or a delete of it is still on its way, nothing is deleted and the undo
+    asks again; the old one's DAEX runs again meanwhile. An undo that never gets
+    an answer (about an hour) leaves both computers, free of the move, and says so
+    (`undoGaveUp`). A new one gone mid-copy ends the move at once.
   - Only the old computer uses credits while both run: the new one's time is free
     until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`). That
     holds for the first 3 computers an account's moves make in a UTC day
     (`FREE_MOVES_PER_DAY`; a move that still waits takes no place); a later one
-    runs the same and charges both.
+    runs the same and charges both. A move an app runs itself
+    (`moveFromInstanceId`) charges both from the start.
   - An undone move deletes its new computer. While the provider refuses that delete
     the computer is stopped, gone from every list and free, and the minute sweep
     tries again until it goes (`markDeleteOwed`, as for a cancelled start).

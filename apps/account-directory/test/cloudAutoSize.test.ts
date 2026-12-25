@@ -115,8 +115,27 @@ describe("a default-size launch whose setup runs out of memory at 8 GB", () => {
     expect([sizeId, shapeId, autoSize, autoSizeShape]).toEqual(["small", undefined, null, undefined]);
     expect(size()).toEqual({ type: "default", cpu: 2, memory: 4 });
     expect(harness.rows("select instance_id from cloud_computers")).toEqual([{ instance_id: MADE }]);
-    // Its setup still moves it up when it needs to.
+    // Its setup still moves it up when it needs to, and only partway leaves what the repository needed.
     expect(await moveUp(MEDIUM)).toEqual({ ok: true });
+    expect(remembered()).toEqual(["c-4x16"]);
+  });
+
+  // The app's Retry repeats the size its card shows: the one setup moved up to, which nobody asked for.
+  it.each<[string, Record<string, unknown>, boolean, { cpu: number; memory: number }]>([
+    ["starts at Small again with no hours left", { sizeId: "medium" }, true, { cpu: 2, memory: 4 }],
+    ["starts where its setup last ended", { sizeId: "medium" }, false, MEDIUM],
+    ["takes the Medium the person picks", { sizeId: "medium", sizeChoice: "picked" }, false, MEDIUM],
+  ])("a Retry of a default Small that setup moved to Medium %s", async (_label, choice, outOfHours, expected) => {
+    await start({ sizeId: "small" });
+    expect(await moveUp(MEDIUM)).toEqual({ ok: true });
+    harness.exec("update cloud_launches set state = 'failed', error = 'The clone failed.' where launch_id = ?", LAUNCH);
+    if (outOfHours) harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER);
+
+    await start({ ...choice, retry: true });
+
+    const made = harness.row("select cpu, memory_gb as memory from cloud_computers where deleted_at is null");
+    expect(made).toEqual(expected);
+    expect(JSON.parse(String(harness.row("select request_json from cloud_launches where launch_id = ?", LAUNCH).request_json)).sizeId).toBe(choice.sizeChoice === "picked" ? "medium" : "small");
   });
 
   it.each<[string, Record<string, unknown>, () => void, string]>([

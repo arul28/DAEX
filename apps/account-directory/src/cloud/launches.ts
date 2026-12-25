@@ -1006,6 +1006,9 @@ export async function launchAutoSizeCheck(
     return { ok: false, reason: "moved" };
   }
   const origin = row.project_origin ?? request?.project.origin ?? null;
+  // The most this repository's setup needed: a launch that started smaller than it remembers (no hours, no room)
+  // and moved up only partway keeps the bigger size, with its own date and launch, as `rememberLaunchSetupDisk` does.
+  const bigger = CLOUD_AUTO_SIZE_STEPS.slice(CLOUD_AUTO_SIZE_STEPS.indexOf(step) + 1).map((entry) => entry.to);
   return {
     ok: true,
     statements: [
@@ -1016,7 +1019,8 @@ export async function launchAutoSizeCheck(
         ? [env.DB.prepare(`
             insert into cloud_repo_sizes (user_id, project_origin, setup_key, size_id, launch_id, recorded_at) values (?, ?, ?, ?, ?, ?)
             on conflict (user_id, project_origin, setup_key) do update set size_id = excluded.size_id, launch_id = excluded.launch_id, recorded_at = excluded.recorded_at
-          `).bind(computer.user_id, origin, setupKeyOf(request), step.to, launchId, now)]
+            where cloud_repo_sizes.recorded_at <= ? or cloud_repo_sizes.size_id not in (select value from json_each(?))
+          `).bind(computer.user_id, origin, setupKeyOf(request), step.to, launchId, now, now - CLOUD_AUTO_SIZE_MEMORY_MS, JSON.stringify(bigger))]
         : []),
     ],
   };
@@ -1310,8 +1314,13 @@ export async function startServerLaunch(
   // The id finds a computer in the shared provider list, so it can only ever be one account's.
   if (existing && existing.user_id !== userId) return badRequest("That launch id can't be used.");
   if (existing && !parsed.shapeId) {
-    // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
     const before = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId, column: "request_json" });
+    // Nobody picked a size, and the app's Retry only repeats the one the launch moved up to: the size first asked for
+    // stays, so a Retry with no hours or no room for the bigger one still starts there (`startSizeOf`).
+    if (options.retry && !options.exactSize && before?.sizeChoice === "default" && parsed.sizeChoice === "default" && parsed.sizeId === recordSizeOf(sizeOfKey(existing.size_id)).sizeId) {
+      parsed = { ...parsed, sizeId: before.sizeId };
+    }
+    // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
     if (!options.exactSize && before?.shapeId && before.sizeId === parsed.sizeId) parsed = { ...parsed, shapeId: before.shapeId };
   }
   // The same launch again answers what it is now. A start whose create didn't

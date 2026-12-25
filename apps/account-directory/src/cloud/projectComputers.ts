@@ -156,7 +156,7 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
     // The save took minutes, so a move may have begun meanwhile.
     const now = Date.now();
     const held = await claimComputerDelete(env, computer.instance_id, now);
-    if (held) return settle(env, row, "kept", held);
+    if (held) return settle(env, row, "kept", held.message);
     try {
       await deleteComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, now);
     } catch (error) {
