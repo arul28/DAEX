@@ -44,13 +44,14 @@ function ensureExecutable(filePath) {
  * Replaces a file with new contents by renaming a finished copy over it. A
  * file in node_modules can be a hard link, and a write into it would reach
  * every other name it has. Windows refuses the rename while a virus scanner
- * holds the file, so those errors get a few more tries.
+ * holds the file, so those errors get a few more tries. Pass `mode` when the
+ * file itself may be gone.
  */
-function replaceFile(filePath, contents) {
+function replaceFile(filePath, contents, mode = fs.statSync(filePath).mode & 0o777) {
   const tempPath = `${filePath}.${process.pid}.tmp`;
   try {
     fs.writeFileSync(tempPath, contents);
-    fs.chmodSync(tempPath, fs.statSync(filePath).mode & 0o777);
+    fs.chmodSync(tempPath, mode);
     for (let attempt = 1; ; attempt += 1) {
       try {
         fs.renameSync(tempPath, filePath);
