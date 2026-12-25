@@ -49,7 +49,7 @@ import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { restsOnRecoveredHistory, withImportedTurnBoundaries, withRecoveredHistoryEnd } from "../../../shared/importedTurnBoundaries";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
-import { normalizeWorkflowRunId, normalizeWorkflowSha } from "../../../shared/routineEventFilter";
+import { normalizeGithubUrl, normalizeWorkflowRef, normalizeWorkflowRunId, normalizeWorkflowSha } from "../../../shared/routineEventFilter";
 import type { WorkflowRunQuery, WorkflowRunSnapshot } from "./chatEventWaitRegistry";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
@@ -96345,71 +96345,130 @@ export function createAgentChatService(args: {
       sha: normalizeWorkflowSha(run.head_sha),
       repo: typeof run.repository?.full_name === "string" && run.repository.full_name.trim() ? run.repository.full_name.trim() : fallbackRepo,
       headRepo: typeof run.head_repository?.full_name === "string" && run.head_repository.full_name.trim() ? run.head_repository.full_name.trim() : null,
-      htmlUrl: typeof run.html_url === "string" && /^https:\/\/github\.com\//i.test(run.html_url.trim()) ? run.html_url.trim() : undefined,
+      htmlUrl: normalizeGithubUrl(run.html_url),
       updatedAt: typeof run.updated_at === "string" ? run.updated_at : null,
     };
   };
 
+  const extractWorkflowFilename = (selector?: string): string | null => {
+    if (!selector) return null;
+    const normalized = normalizeWorkflowRef(selector);
+    if (!normalized || /\s/.test(normalized)) return null;
+    const segments = normalized.split("/").filter(Boolean);
+    const file = segments[segments.length - 1];
+    return file && /\.(?:ya?ml)$/i.test(file) ? file : null;
+  };
+
   const readEventWaitWorkflowRuns = async (fullName: string, query: WorkflowRunQuery): Promise<WorkflowRunSnapshot[]> => {
     const repo = await githubService?.detectRepo?.();
-    if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
+    const apiRequest = githubService?.apiRequest;
+    if (!repo || !apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
       throw new Error("Connect this chat's GitHub repository.");
     }
     const repoFull = `${repo.owner}/${repo.name}`;
-    const base = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions/runs`;
+    const repoBase = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions`;
     if (query.runId) {
-      const { data } = await githubService.apiRequest<RestWorkflowRunPayload>({
+      const { data } = await apiRequest<RestWorkflowRunPayload>({
         method: "GET",
-        path: `${base}/${encodeURIComponent(query.runId)}`,
+        path: `${repoBase}/runs/${encodeURIComponent(query.runId)}`,
         repo,
       });
       const mapped = mapRestWorkflowRun(data, repoFull);
       return mapped ? [mapped] : [];
     }
-    const { data } = await githubService.apiRequest<{ workflow_runs?: RestWorkflowRunPayload[] }>({
-      method: "GET",
-      path: base,
-      query: {
-        status: "completed",
-        per_page: 100,
-        ...(query.sha ? { head_sha: query.sha } : {}),
-        ...(query.branch ? { branch: query.branch } : {}),
-      },
-      repo,
-    });
-    const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
-    return runs.map(run => mapRestWorkflowRun(run, repoFull)).filter((run): run is WorkflowRunSnapshot => run !== null);
+    const fetchPages = async (runsPath: string): Promise<WorkflowRunSnapshot[]> => {
+      const collected: WorkflowRunSnapshot[] = [];
+      const maxPages = 10; // GitHub Actions REST caps filtered listings at 1,000 items (10 x 100).
+      for (let page = 1; page <= maxPages; page += 1) {
+        const { data } = await apiRequest<{ total_count?: number; workflow_runs?: RestWorkflowRunPayload[] }>({
+          method: "GET",
+          path: runsPath,
+          query: {
+            status: "completed",
+            per_page: 100,
+            page,
+            ...(query.sha ? { head_sha: query.sha } : {}),
+            ...(query.branch ? { branch: query.branch } : {}),
+            ...(query.createdAfter ? { created: `>=${query.createdAfter}` } : {}),
+          },
+          repo,
+        });
+        const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+        for (const run of runs) {
+          const mapped = mapRestWorkflowRun(run, repoFull);
+          if (mapped) collected.push(mapped);
+        }
+        const totalCount = typeof data?.total_count === "number" ? data.total_count : null;
+        if (runs.length < 100 || (totalCount !== null && page * 100 >= totalCount)) break;
+      }
+      return collected;
+    };
+    const workflowFile = extractWorkflowFilename(query.workflow);
+    if (workflowFile) {
+      try {
+        return await fetchPages(`${repoBase}/workflows/${encodeURIComponent(workflowFile)}/runs`);
+      } catch (error) {
+        const status = typeof error === "object" && error !== null && "status" in error
+          ? (error as { status?: unknown }).status
+          : undefined;
+        if (status !== 404) throw error;
+      }
+    }
+    return fetchPages(`${repoBase}/runs`);
   };
 
-  const resolveLocalCommitSha = (cwd: string, shortSha: string): Promise<string | null> => new Promise((resolve) => {
+  const resolveLocalCommitSha = (
+    cwd: string,
+    shortSha: string,
+  ): Promise<{ sha: string | null; ambiguous: boolean }> => new Promise((resolve) => {
     const child = spawn("git", ["rev-parse", "--verify", "--end-of-options", `${shortSha}^{commit}`], {
       cwd,
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
     let stdout = "";
+    let stderr = "";
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      resolve(null);
+      resolve({ sha: null, ambiguous: false });
     }, 3_000);
     child.stdout?.on("data", (chunk: Buffer | string) => {
       if (stdout.length < 128) stdout += chunk.toString();
     });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderr.length < 512) stderr += chunk.toString();
+    });
     child.on("error", () => {
       clearTimeout(timer);
-      resolve(null);
+      resolve({ sha: null, ambiguous: false });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve(code === 0 ? normalizeWorkflowSha(stdout.trim()) : null);
+      if (code !== 0) {
+        resolve({ sha: null, ambiguous: /ambiguous/i.test(stderr) });
+        return;
+      }
+      const resolved = normalizeWorkflowSha(stdout.trim());
+      const matchesPrefix = Boolean(resolved && resolved.startsWith(shortSha.trim().toLowerCase()));
+      resolve({ sha: matchesPrefix ? resolved : null, ambiguous: false });
     });
   });
 
-  const resolveEventWaitCommitSha = async (fullName: string, sha: string, cwd?: string): Promise<string> => {
+  const resolveEventWaitCommitSha = async (fullName: string, sha: string, resolveLaneCwd?: () => string | undefined): Promise<string> => {
     const direct = normalizeWorkflowSha(sha);
     if (direct) return direct;
-    const local = await resolveLocalCommitSha(cwd || projectRoot, sha);
-    if (local) return local;
+    const prefix = sha.trim().toLowerCase();
+    const laneCwd = resolveLaneCwd?.();
+    if (laneCwd) {
+      const localLane = await resolveLocalCommitSha(laneCwd, prefix);
+      if (localLane.ambiguous) throw new Error(`Commit SHA '${sha}' is ambiguous; pass a longer prefix.`);
+      if (localLane.sha) return localLane.sha;
+    }
+    if (laneCwd !== projectRoot) {
+      const localRoot = await resolveLocalCommitSha(projectRoot, prefix);
+      if (localRoot.ambiguous) throw new Error(`Commit SHA '${sha}' is ambiguous; pass a longer prefix.`);
+      if (localRoot.sha) return localRoot.sha;
+    }
     const repo = await githubService?.detectRepo?.();
     if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
       throw new Error(`Could not resolve commit SHA '${sha}' to a full 40-character SHA.`);
@@ -96417,11 +96476,11 @@ export function createAgentChatService(args: {
     try {
       const { data } = await githubService.apiRequest<{ sha?: unknown }>({
         method: "GET",
-        path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/commits/${encodeURIComponent(sha)}`,
+        path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/commits/${encodeURIComponent(prefix)}`,
         repo,
       });
       const resolved = normalizeWorkflowSha(data?.sha);
-      if (resolved) return resolved;
+      if (resolved && resolved.startsWith(prefix)) return resolved;
     } catch {
       // Throw a crisp user-facing message below.
     }
@@ -96449,13 +96508,20 @@ export function createAgentChatService(args: {
       if (github && delivery?.github.via !== "github-relay") throw new Error("Connect the GitHub relay for this project before waiting.");
       const repo = github ? await githubService?.detectRepo?.() : null;
       const repoFull = repo ? `${repo.owner}/${repo.name}` : undefined;
-      const laneWorktree = row.laneId ? laneService.getLaneWorktreePath?.(row.laneId) : undefined;
+      const resolveLaneWorktree = (): string | undefined => {
+        if (!row.laneId) return undefined;
+        try {
+          return laneService.getLaneWorktreePath?.(row.laneId)?.trim() || undefined;
+        } catch {
+          return undefined;
+        }
+      };
       return automation.eventWaits.arm(input, {
         assertActive,
         title: row.title ?? undefined,
         repo: repoFull,
         readPr: repoFull ? number => readEventWaitPr(repoFull, number) : undefined,
-        resolveCommitSha: repoFull ? sha => resolveEventWaitCommitSha(repoFull, sha, laneWorktree ?? undefined) : undefined,
+        resolveCommitSha: repoFull ? sha => resolveEventWaitCommitSha(repoFull, sha, resolveLaneWorktree) : undefined,
         readWorkflowRuns: repoFull ? query => readEventWaitWorkflowRuns(repoFull, query) : undefined,
       });
     },
@@ -96536,15 +96602,16 @@ export function createAgentChatService(args: {
       if (!current || current.archivedAt) return "cancelled";
       if (deferEventWait(sessionId)) return "deferred";
     }
+    const safeWorkflowUrl = wait.matchedRun ? normalizeGithubUrl(wait.matchedRun.htmlUrl) : undefined;
     const workflowFacts = wait.matchedRun
       ? [
           `run #${wait.matchedRun.runId}`,
-          wait.matchedRun.runAttempt > 1 ? `attempt ${wait.matchedRun.runAttempt}` : null,
+          `attempt ${wait.matchedRun.runAttempt}`,
           wait.matchedRun.workflowName ? `workflow=${formatWakeField(wait.matchedRun.workflowName)}` : null,
           wait.matchedRun.conclusion ? `conclusion=${formatWakeField(wait.matchedRun.conclusion, 40)}` : null,
           wait.matchedRun.branch ? `branch=${formatWakeField(wait.matchedRun.branch)}` : null,
           wait.matchedRun.sha ? `sha=${wait.matchedRun.sha.slice(0, 12)}` : null,
-          wait.matchedRun.htmlUrl && /^https:\/\/github\.com\//i.test(wait.matchedRun.htmlUrl) ? wait.matchedRun.htmlUrl : null,
+          safeWorkflowUrl ?? null,
         ]
       : [];
     const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), ...workflowFacts, wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");

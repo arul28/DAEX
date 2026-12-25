@@ -8500,6 +8500,10 @@ function parseCliArgs(argv: string[]): ParsedCli {
       options.pretty = true;
       continue;
     }
+    if (command[0] === "chat" && command[1] === "wait-event" && WAIT_VALUE_FLAGS.has(argv[index - 1] ?? "")) {
+      command.push(token);
+      continue;
+    }
     if (isCommandTextValue(argv, index, command)) {
       command.push(token);
       continue;
@@ -8572,6 +8576,7 @@ const CHAT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--prompt-file", "--text-file",
   "--question", "--objective", "--goal", "--set", "--title", "--reason", "--steer",
   "--answer", "--option", "--response",
+  "--workflow", "--branch", "--run-id", "--sha",
 ]);
 const LANES_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--name", "--description", "--desc", "--branch-name", "--linear-issue-json", "--reason",
@@ -15109,12 +15114,12 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) && firstTerminatorIndex(args) >= 0
     ? takeArgsAfterTerminator(args) ?? []
     : null;
+  if (sub === "wait-event") bindWaitOperands(args);
   if (readFlag(args, ["--personal"])) {
     return buildPersonalChatPlan(sub, args, literalWords);
   }
   if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
   if (sub === "wait-event" || sub === "event-waits") {
-    if (sub === "wait-event") bindWaitOperands(args);
     const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
     if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstStandalonePositional(args, WAIT_VALUE_FLAGS), "event"));
     const cancel = readValue(args, ["--cancel"]);

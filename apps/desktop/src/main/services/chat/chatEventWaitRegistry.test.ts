@@ -322,7 +322,98 @@ describe("one-shot chat event delivery", () => {
     await registry.arm({ sessionId: "chat", event: "github.workflow_run_completed", workflow: "release.yml", branch: "main" }, { repo });
     await registry.reconcile(repo);
     await vi.advanceTimersByTimeAsync(0);
-    expect(recoverWorkflowRuns).toHaveBeenCalledWith(repo, { branch: "main" });
+    expect(recoverWorkflowRuns).toHaveBeenCalledWith(repo, expect.objectContaining({ branch: "main", workflow: "release.yml" }));
     expect(deliver).toHaveBeenCalledTimes(4);
+
+    // Delayed attempt 1 cannot consume a wait armed while attempt 2 is in progress (even if chat never waited on attempt 1).
+    const activeRerun = await registry.arm(
+      { sessionId: "chat2", event: "github.workflow_run_completed", runId: "51820141700" },
+      {
+        repo,
+        readWorkflowRuns: async () => [{
+          runId: "51820141700", runAttempt: 2, status: "in_progress", conclusion: null,
+          workflowName: "CI", workflowPath: ".github/workflows/ci.yml", branch: "main", sha: fullSha,
+          repo, headRepo: repo, updatedAt: new Date().toISOString(),
+        }],
+      },
+    );
+    expect(activeRerun.minRunAttempt).toBe(2);
+    expect(registry.filters()).toEqual([expect.objectContaining({ type: "github.workflow_run_completed", runId: "51820141700", minRunAttempt: 2 })]);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: repo,
+      runId: "51820141700", runAttempt: 1, workflowName: "CI", conclusion: "failure",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: repo,
+      runId: "51820141700", runAttempt: 2, workflowName: "CI", conclusion: "success",
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(5);
+
+    // Contradictory explicit runId + branch fails fast; renamed repo REST snapshot matches cleanly; display name with '@' matches literally.
+    await expect(registry.arm(
+      { sessionId: "chat2", event: "github.workflow_run_completed", runId: "51820141701", branch: "main" },
+      {
+        repo,
+        readWorkflowRuns: async () => [{
+          runId: "51820141701", runAttempt: 1, status: "in_progress", conclusion: null,
+          workflowName: "CI", workflowPath: ".github/workflows/ci.yml", branch: "release", sha: fullSha,
+          repo, headRepo: repo, updatedAt: new Date().toISOString(),
+        }],
+      },
+    )).rejects.toThrow(/does not match/i);
+
+    const renamedWait = await registry.arm(
+      { sessionId: "chat2", event: "github.workflow_run_completed", workflow: "Publish @daex-dev/sdk", branch: "main", sha: fullSha },
+      {
+        repo: "org/old-name",
+        readWorkflowRuns: async () => [{
+          runId: "51820141702", runAttempt: 1, status: "completed", conclusion: "success",
+          workflowName: "Publish @daex-dev/sdk", workflowPath: ".github/workflows/publish.yml",
+          branch: "main", sha: fullSha, repo: "org/new-name", headRepo: "org/new-name",
+          updatedAt: new Date(Date.now() + 60_000).toISOString(),
+        }],
+      },
+    );
+    expect(renamedWait.status).toBe("ready");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(6);
+
+    // Two concurrent sibling waits in the same chat both fire on one completion; SHA-only fork is rejected;
+    // non-workflow stale event 4s before createdAt is still rejected.
+    await registry.arm({ sessionId: "chat3", event: "github.workflow_run_completed", sha: fullSha, prompt: "first" }, { repo });
+    await registry.arm({ sessionId: "chat3", event: "github.workflow_run_completed", sha: fullSha, prompt: "second" }, { repo });
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: "fork/project",
+      runId: "51820141703", runAttempt: 1, workflowName: "CI", sha: fullSha, conclusion: "success",
+    })).toBe(false);
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date().toISOString(), repo, headRepo: repo,
+      runId: "51820141704", runAttempt: 1, workflowName: "CI", sha: fullSha, conclusion: "success",
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(7);
+    // Second sibling wait is queued as ready and delivers when the chat finishes its turn.
+    registry.onTurnFinished("chat3");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(8);
+
+    const commentWait = await registry.arm({ sessionId: "chat3", event: "github.pr_commented", numbers: [1] }, { repo });
+    expect(registry.signal({
+      event: "github.pr_commented", repo, number: 1,
+      at: new Date(Date.parse(commentWait.createdAt) - 4_000).toISOString(),
+    })).toBe(false);
+
+    // Workflow reconcile holds cursor across transient errors and marks wait failed on 3rd consecutive failure.
+    registry.dispose();
+    const failingRecover = vi.fn(async () => { throw new Error("GitHub 503"); });
+    registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver, recoverWorkflowRuns: failingRecover });
+    registry.start(null);
+    await registry.arm({ sessionId: "chat4", event: "github.workflow_run_completed", workflow: "ci.yml", branch: "main" }, { repo });
+    await expect(registry.reconcile(repo, "cursor-1")).rejects.toThrow("GitHub 503");
+    await expect(registry.reconcile(repo, "cursor-1")).rejects.toThrow("GitHub 503");
+    await registry.reconcile(repo, "cursor-1");
+    expect(failingRecover).toHaveBeenCalledTimes(3);
+    expect(registry.list({ sessionId: "chat4", includeHistory: true })[0]?.status).toBe("failed");
   });
 });

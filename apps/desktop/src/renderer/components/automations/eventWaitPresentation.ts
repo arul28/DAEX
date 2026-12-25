@@ -81,8 +81,15 @@ export function eventWaitSentence(wait: WaitCondition): string {
   const clause = CLAUSES[wait.event];
   if (clause) return `When ${clause}`;
   if (wait.event === "github.workflow_run_completed") {
+    const subject = wait.runId && wait.workflow
+      ? `workflow ${wait.workflow} (run #${wait.runId})`
+      : wait.runId
+        ? `workflow run #${wait.runId}`
+        : wait.workflow
+          ? `workflow ${wait.workflow}`
+          : "a workflow run";
     const parts = [
-      wait.runId ? `workflow run #${wait.runId}` : wait.workflow ? `workflow ${wait.workflow}` : "a workflow run",
+      subject,
       wait.branch ? `on ${wait.branch}` : null,
       wait.sha ? `at ${wait.sha.slice(0, 7)}` : null,
     ].filter(Boolean);

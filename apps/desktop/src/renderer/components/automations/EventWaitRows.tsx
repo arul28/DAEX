@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ChatCircleText, CheckCircle, Circle, CircleNotch, ClockCountdown, MinusCircle, X, XCircle } from "@phosphor-icons/react";
 import type { ChatEventWait } from "../../../shared/chatEventWait";
+import { normalizeGithubUrl } from "../../../shared/routineEventFilter";
 import { useMinuteClock } from "../../hooks/useMinuteClock";
 import { formatDate } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
@@ -212,21 +213,24 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
         {wait.runId ? <Fact label="Run ID">#{wait.runId}</Fact> : null}
         {wait.branch ? <Fact label="Branch">{wait.branch}</Fact> : null}
         {wait.sha ? <Fact label="Commit">{wait.sha.slice(0, 12)}</Fact> : null}
-        {wait.matchedRun ? (
-          <Fact label="Matched run">
-            {wait.matchedRun.htmlUrl && /^https:\/\/github\.com\//i.test(wait.matchedRun.htmlUrl) ? (
-              <button
-                type="button"
-                onClick={() => openExternalUrl(wait.matchedRun!.htmlUrl!)}
-                className="underline decoration-fg/30 underline-offset-2 hover:decoration-fg"
-              >
-                #{wait.matchedRun.runId}{wait.matchedRun.conclusion ? ` (${wait.matchedRun.conclusion})` : ""}
-              </button>
-            ) : (
-              `#${wait.matchedRun.runId}${wait.matchedRun.conclusion ? ` (${wait.matchedRun.conclusion})` : ""}`
-            )}
-          </Fact>
-        ) : null}
+        {wait.matchedRun ? (() => {
+          const safeUrl = normalizeGithubUrl(wait.matchedRun.htmlUrl);
+          const attemptSuffix = wait.matchedRun.runAttempt > 1 ? ` · attempt ${wait.matchedRun.runAttempt}` : "";
+          const label = `#${wait.matchedRun.runId}${attemptSuffix}${wait.matchedRun.conclusion ? ` (${wait.matchedRun.conclusion})` : ""}`;
+          return (
+            <Fact label="Matched run">
+              {safeUrl ? (
+                <button
+                  type="button"
+                  onClick={() => openExternalUrl(safeUrl)}
+                  className="underline decoration-fg/30 underline-offset-2 hover:decoration-fg"
+                >
+                  {label}
+                </button>
+              ) : label}
+            </Fact>
+          );
+        })() : null}
         {wait.issue ? <Fact label="Linear issue">{wait.issue}</Fact> : null}
         {wait.state ? <Fact label="New status">{wait.state}</Fact> : null}
         <Fact label="Set up">{formatDate(wait.createdAt)}</Fact>

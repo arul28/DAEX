@@ -122,6 +122,8 @@ export type RoutineEventFilter = {
   numbers?: number[];
   /** GitHub `workflow_run_completed`: exact run id (decimal positive safe integer string). */
   runId?: string;
+  /** GitHub `workflow_run_completed`: minimum eligible `run_attempt` (rejects delayed older attempts). */
+  minRunAttempt?: number;
   /** GitHub `workflow_run_completed`: workflow name, path, or filename (case-insensitive). */
   workflow?: string;
   /** GitHub `workflow_run_completed`: exact 40-char lowercase commit SHA. */
@@ -195,6 +197,15 @@ const LIST_MAX = 20;
 const TEXT_MAX = 500;
 const WORKFLOW_RUN_ID_RE = /^[1-9]\d{0,15}$/;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const GITHUB_URL_RE = /^https:\/\/github\.com\/[^\s\x00-\x1f\x7f]+$/i;
+
+/** Valid bounded `https://github.com/...` URL with no whitespace or control characters, or undefined. */
+export function normalizeGithubUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > TEXT_MAX) return undefined;
+  return GITHUB_URL_RE.test(trimmed) ? trimmed : undefined;
+}
 
 /** Canonical decimal positive safe integer string (<= Number.MAX_SAFE_INTEGER), or null. */
 export function normalizeWorkflowRunId(raw: unknown): string | null {
@@ -215,7 +226,7 @@ export function normalizeWorkflowSha(raw: unknown): string | null {
   return FULL_SHA_RE.test(trimmed) ? trimmed : null;
 }
 
-/** Normalize workflow selector/path consistently across OSes (strip leading ./, backslash -> /, strip @ref). */
+/** Normalize workflow path consistently across OSes (strip leading ./, backslash -> /, strip @ref). */
 export function normalizeWorkflowRef(raw: string): string {
   return raw
     .trim()
@@ -229,22 +240,26 @@ export function normalizeWorkflowRef(raw: string): string {
 /**
  * Matches a workflow selector (display name, repo-relative path, or workflow filename)
  * against a GitHub workflow run's `name` and `path`, cross-OS without `node:path`.
+ * Display names are compared literally (preserving `@` in names like `Publish @daex-dev/sdk`);
+ * `@ref` stripping applies only to workflow paths.
  */
 export function workflowMatchesSelector(
   selector: string,
   workflowName?: string | null,
   workflowPath?: string | null,
 ): boolean {
-  const wanted = normalizeWorkflowRef(selector);
-  if (!wanted) return false;
-  if (typeof workflowName === "string" && workflowName.trim().toLowerCase() === wanted) return true;
+  const rawWanted = selector.trim().toLowerCase();
+  if (!rawWanted) return false;
+  if (typeof workflowName === "string" && workflowName.trim().toLowerCase() === rawWanted) return true;
+  const wantedPath = normalizeWorkflowRef(selector);
+  if (!wantedPath) return false;
   if (typeof workflowPath === "string" && workflowPath.trim()) {
     const normalizedPath = normalizeWorkflowRef(workflowPath);
-    if (normalizedPath === wanted) return true;
-    if (!wanted.includes("/")) {
+    if (normalizedPath === wantedPath) return true;
+    if (!wantedPath.includes("/")) {
       const segments = normalizedPath.split("/").filter(Boolean);
       const file = segments[segments.length - 1];
-      if (file && file === wanted) return true;
+      if (file && file === wantedPath) return true;
     }
   }
   return false;
@@ -261,8 +276,8 @@ export function workflowRunFilterHasSelector(
  * Used identically by DAEX Cloud pre-filtering (`routineEventMatches`) and the local wait registry.
  */
 export function workflowRunMatchesFilter(
-  filter: Pick<RoutineEventFilter, "runId" | "workflow" | "branch" | "sha" | "repo">,
-  facts: Pick<RoutineEventFacts, "repo" | "headRepo" | "runId" | "workflowName" | "workflowPath" | "branch" | "sha" | "conclusion">,
+  filter: Pick<RoutineEventFilter, "runId" | "minRunAttempt" | "workflow" | "branch" | "sha" | "repo">,
+  facts: Pick<RoutineEventFacts, "repo" | "headRepo" | "runId" | "runAttempt" | "workflowName" | "workflowPath" | "branch" | "sha" | "conclusion">,
 ): boolean {
   if (!workflowRunFilterHasSelector(filter)) return false;
   if (filter.runId) {
@@ -270,10 +285,14 @@ export function workflowRunMatchesFilter(
   } else {
     // Ignore skipped runs unless explicitly targeted by run ID.
     if (facts.conclusion?.trim().toLowerCase() === "skipped") return false;
-    // Forks can push a PR whose head_branch is "main"; require same-repo head for branch/workflow selectors.
-    if (filter.branch || filter.workflow) {
-      if (!facts.repo || !facts.headRepo || facts.headRepo.toLowerCase() !== facts.repo.toLowerCase()) return false;
-    }
+  }
+  if (filter.minRunAttempt !== undefined && (facts.runAttempt ?? 1) < filter.minRunAttempt) {
+    return false;
+  }
+  // Require same-repo head for all non-runId waits (including SHA-only) AND whenever branch/workflow
+  // is paired with runId, so untrusted fork workflow runs cannot spoof same-repo conditions.
+  if (!filter.runId || filter.branch || filter.workflow) {
+    if (!facts.repo || !facts.headRepo || facts.headRepo.toLowerCase() !== facts.repo.toLowerCase()) return false;
   }
   if (filter.workflow && !workflowMatchesSelector(filter.workflow, facts.workflowName, facts.workflowPath)) return false;
   if (filter.branch && facts.branch !== filter.branch) return false;
@@ -325,7 +344,7 @@ export function workflowRunWaitFact(payload: Record<string, unknown>): WorkflowR
   const branch = typeof runObj.head_branch === "string" && runObj.head_branch.trim().length > 0 ? runObj.head_branch.trim() : null;
   const sha = normalizeWorkflowSha(runObj.head_sha) ?? null;
   const conclusion = readStr(runObj, "conclusion")?.toLowerCase() ?? null;
-  const htmlUrl = readStr(runObj, "html_url");
+  const htmlUrl = normalizeGithubUrl(runObj.html_url);
   const actor = readStr(actorObj, "login");
   return {
     type: "github.workflow_run_completed",
@@ -537,6 +556,12 @@ export function normalizeRoutineEventFilter(raw: unknown): RoutineEventFilter | 
     const runId = normalizeWorkflowRunId(source.runId);
     if (!runId) return null;
     filter.runId = runId;
+  }
+  if (source.minRunAttempt !== undefined) {
+    if (typeof source.minRunAttempt !== "number" || !Number.isSafeInteger(source.minRunAttempt) || source.minRunAttempt <= 0) {
+      return null;
+    }
+    filter.minRunAttempt = source.minRunAttempt;
   }
   if (source.sha !== undefined) {
     const sha = normalizeWorkflowSha(source.sha);

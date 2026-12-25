@@ -2437,7 +2437,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "waitForEvent", () => core({
     description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
-      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. Returns immediately. "
+      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. "
+      + "For a GitHub Actions workflow run use event github.workflow_run_completed with at least one of runId, workflow, branch, or sha. Returns immediately. "
       + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
     inputSchema: createEventWaitSchema.omit({ sessionId: true }).extend({
       event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),

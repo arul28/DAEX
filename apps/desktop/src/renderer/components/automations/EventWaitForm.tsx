@@ -376,7 +376,9 @@ export function EventWaitForm({
                       />
                     </Field>
                   </div>
-                  {problem ? <p className="text-[11px] leading-snug text-[var(--color-warning)]">{problem}</p> : null}
+                  {problem && Boolean(draft.runId || draft.workflow || draft.branch || draft.sha) ? (
+                    <p className="text-[11px] leading-snug text-[var(--color-warning)]">{problem}</p>
+                  ) : null}
                 </div>
               ) : null}
 

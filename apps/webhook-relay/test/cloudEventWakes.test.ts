@@ -237,9 +237,19 @@ describe("githubEventFacts + routineEventFiltersMatch number/targetBranch precis
       waitUntil: "2099-01-01T00:00:00Z",
     };
     expect(completed.some((fact) => routineEventFiltersMatch([wait], clipRoutineEventFacts(fact)))).toBe(true);
-    // Fork PR cannot spoof branch: main.
+    // Fork PR cannot spoof branch: main, SHA-only, or runId+branch.
     const fork = githubEventFacts("workflow_run", workflowPayload({ head_repository: { full_name: "evil/Widgets" } }));
     expect(fork.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+    expect(fork.some((fact) => routineEventFiltersMatch([{ type: "github.workflow_run_completed", repo: "acme/widgets", sha: fullSha, waitUntil: wait.waitUntil }], fact))).toBe(false);
+    expect(fork.some((fact) => routineEventFiltersMatch([{ ...wait, runId: "51820141613" }], fact))).toBe(false);
+    // Display names containing '@' compare literally (never stripping '@...' from names).
+    const scopedName = githubEventFacts("workflow_run", workflowPayload({ name: "Publish @daex-dev/sdk", path: ".github/workflows/publish.yml" }));
+    expect(scopedName.some((fact) => routineEventFiltersMatch([{ type: "github.workflow_run_completed", workflow: "Publish @daex-dev/sdk", waitUntil: wait.waitUntil }], fact))).toBe(true);
+    const plainName = githubEventFacts("workflow_run", workflowPayload({ name: "Publish", path: ".github/workflows/other.yml" }));
+    expect(plainName.some((fact) => routineEventFiltersMatch([{ type: "github.workflow_run_completed", workflow: "Publish @daex-dev/sdk", waitUntil: wait.waitUntil }], fact))).toBe(false);
+    // minRunAttempt blocks delayed older attempts before waking Cloud.
+    expect(completed.some((fact) => routineEventFiltersMatch([{ ...wait, minRunAttempt: 3 }], fact))).toBe(false);
+    expect(completed.some((fact) => routineEventFiltersMatch([{ ...wait, minRunAttempt: 2 }], fact))).toBe(true);
     // Skipped runs are ignored unless explicitly targeted by runId.
     const skipped = githubEventFacts("workflow_run", workflowPayload({ conclusion: "skipped" }));
     expect(skipped.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);

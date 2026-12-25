@@ -928,7 +928,8 @@ Work chats
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
-    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--run-id <id>] [--workflow <name|file>]
+                                   [--branch <branch>] [--sha <sha>] [--issue ENG-1] [--state Done]
                                    [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
                                                     Wake once via relay. webhook returns a private, single-use URL.
     $ daex chat events-list                         Supported one-time events

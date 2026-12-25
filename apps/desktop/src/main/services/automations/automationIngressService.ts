@@ -1466,7 +1466,11 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         if (githubEvent === "workflow_run") {
           const fact = workflowRunWaitFact(rawPayload);
           if (!fact) return;
-          for (const name of waitRepoNames(fact.repo ?? readRepoName(rawPayload) ?? undefined)) {
+          // Evaluate same-repo head against the payload's own repository name BEFORE
+          // aliasing to an older local checkout name after a GitHub repo rename.
+          const payloadRepo = fact.repo ?? readRepoName(rawPayload) ?? undefined;
+          const sameHeadRepo = Boolean(payloadRepo && fact.headRepo && fact.headRepo.toLowerCase() === payloadRepo.toLowerCase());
+          for (const name of waitRepoNames(payloadRepo)) {
             waits.signal({
               event: fact.type,
               at,
@@ -1478,7 +1482,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
               branch: fact.branch ?? null,
               sha: fact.sha ?? undefined,
               conclusion: fact.conclusion ?? undefined,
-              headRepo: fact.headRepo ?? null,
+              headRepo: sameHeadRepo ? (name ?? null) : (fact.headRepo ?? null),
               htmlUrl: fact.htmlUrl,
             });
           }
