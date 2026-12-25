@@ -423,6 +423,20 @@ export function createChatEventWaitRegistry(deps: {
       [projectId, sessionId, Date.now() - 7 * day],
     ).map(row => ({ wait: JSON.parse(row.payload) as ChatEventWait, updatedAt: row.updated_at }));
 
+  const isWorkflowRunAttemptDeliveredOrDelivering = (
+    sessionId: string,
+    repo: string | undefined,
+    runId: string,
+    runAttempt: number,
+    excludeWaitId?: string,
+  ): boolean =>
+    deliveredWorkflowRowsForSession(sessionId).some(({ wait: prior }) =>
+      (!excludeWaitId || prior.id !== excludeWaitId)
+      && (!repo || same(prior.repo, repo))
+      && prior.matchedRun?.runId === runId
+      && (prior.matchedRun.runAttempt ?? 1) === runAttempt,
+    );
+
   /**
    * Only for waits saved before `suppressedRunAttempts`: true when an earlier delivered wait in this
    * chat already consumed `(runId, runAttempt)` BEFORE `beforeMs` (so two concurrent waits armed
@@ -531,9 +545,11 @@ export function createChatEventWaitRegistry(deps: {
     // Reject (runId, runAttempt) pairs that had already woken this chat when the wait was armed,
     // while allowing both concurrent sibling waits and reruns whose `run_attempt` increments.
     // The saved set says so by cause. Times cannot: a sibling armed in the same millisecond
-    // may have delivered since.
+    // may have delivered since. Also re-verify the prior row is still delivering/delivered so a
+    // delivery that later failed never permanently suppresses a new wait.
     if (Array.isArray(wait.suppressedRunAttempts)
       ? wait.suppressedRunAttempts.includes(`${runId}:${runAttempt}`)
+        && isWorkflowRunAttemptDeliveredOrDelivering(wait.sessionId, wait.repo, runId, runAttempt, wait.id)
       : wasWorkflowRunAttemptDeliveredBefore(wait.sessionId, wait.repo, runId, runAttempt, Date.parse(wait.createdAt), wait.id)) {
       return null;
     }
@@ -914,6 +930,15 @@ export function createChatEventWaitRegistry(deps: {
           const at = isCompletedRun(snapshot) ? initialRestSignalTime(snapshot, target) : null;
           return at ? snapshotToWorkflowSignal(snapshot, repo, at) : null;
         };
+        // Only stop page scanning early on a snapshot whose own `updatedAt` precedes `expiresAt`,
+        // so crossing the wait deadline before `tryMatchShaSnapshots` runs can never reject the
+        // matched run and drop earlier pre-deadline runs on later pages.
+        const deadlineSafeSignal = (snapshot: WorkflowRunSnapshot, target: ChatEventWait): WaitSignal | null => {
+          if (!isCompletedRun(snapshot)) return null;
+          const updatedMs = snapshot.updatedAt ? Date.parse(snapshot.updatedAt) : NaN;
+          if (!Number.isFinite(updatedMs) || updatedMs >= Date.parse(target.expiresAt)) return null;
+          return snapshotToWorkflowSignal(snapshot, repo, new Date(updatedMs).toISOString());
+        };
         const tryMatchShaSnapshots = (snapshots: WorkflowRunSnapshot[]): boolean => {
           const latest = read(wait.id);
           if (!latest || latest.status !== "waiting") return true;
@@ -923,7 +948,7 @@ export function createChatEventWaitRegistry(deps: {
           }
           return false;
         };
-        const query = { sha, branch, workflow, matchesSnapshot: scanUntilAllFound([wait], initialSignal) };
+        const query = { sha, branch, workflow, matchesSnapshot: scanUntilAllFound([wait], deadlineSafeSignal) };
         // The project can close during any of these reads. Its database is gone then.
         try {
           const firstResult = unpackWorkflowRunResult(await owner.readWorkflowRuns!(query));

@@ -96693,17 +96693,22 @@ export function createAgentChatService(args: {
 
   /** The repository's workflows, read at most once a minute however many waits name a file. */
   const REPO_WORKFLOWS_TTL_MS = 60_000;
-  let repoWorkflows: { repo: string; readAt: number; list: Promise<Array<{ name: string; file: string }>> } | null = null;
+  let repoWorkflows: {
+    repo: string;
+    readAt: number;
+    list: Promise<{ workflows: Array<{ name: string; file: string }>; complete: boolean }>;
+  } | null = null;
   const listRepoWorkflows = (
     repo: { owner: string; name: string },
     apiRequest: NonNullable<NonNullable<typeof githubService>["apiRequest"]>,
-  ): Promise<Array<{ name: string; file: string }>> => {
+  ): Promise<{ workflows: Array<{ name: string; file: string }>; complete: boolean }> => {
     const repoFull = `${repo.owner}/${repo.name}`.toLowerCase();
     if (repoWorkflows?.repo === repoFull && Date.now() - repoWorkflows.readAt < REPO_WORKFLOWS_TTL_MS) return repoWorkflows.list;
     const read = async () => {
       const found: Array<{ name: string; file: string }> = [];
+      let complete = false;
       for (let page = 1; page <= 5; page += 1) {
-        const { data } = await apiRequest<{ workflows?: Array<{ name?: unknown; path?: unknown }> }>({
+        const { data } = await apiRequest<{ total_count?: number; workflows?: Array<{ name?: unknown; path?: unknown }> }>({
           method: "GET",
           path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions/workflows`,
           query: { per_page: 100, page },
@@ -96714,9 +96719,13 @@ export function createAgentChatService(args: {
           if (typeof name !== "string" || typeof workflowPath !== "string") continue;
           found.push({ name: name.trim().toLowerCase(), file: workflowPath.split("/").pop()!.toLowerCase() });
         }
-        if (workflows.length < 100) break;
+        const totalCount = typeof data?.total_count === "number" ? data.total_count : null;
+        if (workflows.length < 100 || (totalCount !== null && page * 100 >= totalCount)) {
+          complete = true;
+          break;
+        }
       }
-      return found;
+      return { workflows: found, complete };
     };
     const entry = { repo: repoFull, readAt: Date.now(), list: read() };
     repoWorkflows = entry;
@@ -96790,13 +96799,14 @@ export function createAgentChatService(args: {
       if (narrowed) {
         const { found, ...read } = narrowed;
         if (found) return read;
-        // Another file's workflow may be *named* like this file. Only then are the repository's other runs worth reading.
+        // Another file's workflow may be *named* like this file. Only then (or if the list could not be fully read) are the repository's other runs worth reading.
         const wantedName = query.workflow!.trim().toLowerCase();
         const nameMatchesAnotherWorkflow = await listRepoWorkflows(repo, apiRequest).then(
-          (workflows) => workflows.some(({ name, file }) => name === wantedName && file !== workflowFile.toLowerCase()),
+          ({ workflows, complete }) =>
+            !complete || workflows.some(({ name, file }) => name === wantedName && file !== workflowFile.toLowerCase()),
           (error: unknown) => {
             logger.warn("agent_chat.event_wait_workflow_names_unread", { repo: repoFull, error: getErrorMessage(error) });
-            return false;
+            return true;
           },
         );
         return { ...read, nameMatchesAnotherWorkflow };

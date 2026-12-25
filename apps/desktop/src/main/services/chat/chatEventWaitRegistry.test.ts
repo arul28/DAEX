@@ -718,6 +718,17 @@ describe("one-shot chat event delivery", () => {
       const { suppressedRunAttempts: _saved, ...oldRow } = legacy;
       db.run("update chat_event_waits set payload=? where id=?", [JSON.stringify(oldRow), legacy.id]);
       expect(registry.signal(completed("712"))).toBe(false);
+
+      // If an in-flight delivery later fails, a wait armed while it was delivering stops suppressing that run attempt.
+      deliver.mockResolvedValueOnce("pending");
+      const firstFail = await registry.arm({ sessionId: "fail-deliver", event, branch: "main", prompt: "first" }, { repo });
+      expect(registry.signal(completed("713"))).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      const afterDelivering = await registry.arm({ sessionId: "fail-deliver", event, branch: "main", prompt: "second" }, { repo });
+      expect(registry.signal(completed("713"))).toBe(false);
+      registry.dispatchFailed(firstFail.id);
+      expect(registry.signal(completed("713"))).toBe(true);
+      expect(registry.list({ sessionId: "fail-deliver" }).find(w => w.id === afterDelivering.id)?.status).toBe("ready");
     });
 
     it("takes a rerun that finished during the first read over GitHub's older answer", async () => {
