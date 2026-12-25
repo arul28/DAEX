@@ -97,6 +97,15 @@ describe("DAEX Leads runtime contracts", () => {
     expect(sessionService.get(lead.id)?.workGroup ?? null).toBeNull();
     expect(sessionService.get(child.id)?.workGroup ?? null).toBeNull();
 
+    // A Lead that is in a group keeps its new children in it.
+    const setWorkGroup = vi.fn();
+    Object.assign(sessionService, { setWorkGroup });
+    sessionService.get(lead.id)!.workGroup = { id: "group-1", name: "Reliability" };
+    const grouped = await service.createSession({
+      laneId: "lane-2", provider: "claude", model: "sonnet", orchestrationParentSessionId: lead.id, spawnKind: "subagent",
+    });
+    expect(setWorkGroup.mock.calls).toEqual([[grouped.id, expect.objectContaining({ id: "group-1" })]]);
+
     // Demoting clears lead metadata cleanly.
     const demoted = await service.setSessionLead({ sessionId: lead.id, lead: null });
     expect(demoted?.lead).toBeNull();

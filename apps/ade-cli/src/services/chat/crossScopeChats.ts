@@ -1080,7 +1080,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     noteRemoteChildWorking(child.childSessionId, Boolean(wake.notice) || wake.spawnCompletion.quietProgress === true);
     bindFromReport(child, record?.fromMachineKey);
     // Its turn ended: a card whose resolution was lost on the way is not open any more.
-    if (!wake.notice) closeRemoteCards(child.parentChatSessionId, child.childSessionId);
+    if (!wake.notice) closeRemoteCards(child.parentChatSessionId, child.childSessionId, wake.spawnCompletion.childTurnId);
     return await deliverLocally(child.parentChatSessionId, {
       ...wake,
       wakeText: withReadHint(wake.wakeText, child.childSessionId, child.machineName),
@@ -1104,9 +1104,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
-  const closeRemoteCards = (parentSessionId: string, childSessionId: string): void => {
+  /** Closes the cards of the child's ended turn. A report is sent again while a Lead holds it, and the child may ask anew meanwhile. */
+  const closeRemoteCards = (parentSessionId: string, childSessionId: string, endedTurnId: string | undefined): void => {
     for (const [key, open] of activeMirroredCards) {
       if (!open.childMachineKey || open.parentSessionId !== parentSessionId || open.childSessionId !== childSessionId) continue;
+      if (endedTurnId && open.childTurnId && open.childTurnId !== endedTurnId) continue;
       activeMirroredCards.delete(key);
       void showMirroredCard({ kind: "resolved", parentSessionId, childSessionId, childItemId: open.childItemId, resolution: "cancelled" }, null);
     }

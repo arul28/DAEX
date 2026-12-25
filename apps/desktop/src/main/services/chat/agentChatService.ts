@@ -33539,8 +33539,29 @@ export function createAgentChatService(args: {
     }
   };
 
-  const getSessionLead = (sessionId: string): SessionLeadConfig | null =>
-    sessionService.get(sessionId)?.lead ?? null;
+  /** A chat's row, or null while its drive does not answer: an event being written never fails on it. */
+  const sessionRowIfAnswering = (sessionId: string) => {
+    try {
+      return sessionService.get(sessionId);
+    } catch (error) {
+      if (isStorageNotAnsweringFailure(error)) return null;
+      throw error;
+    }
+  };
+
+  const lastKnownLeads = new Map<string, SessionLeadConfig>();
+  /** While the drive does not answer, what the chat was when it last did. */
+  const getSessionLead = (sessionId: string): SessionLeadConfig | null => {
+    try {
+      const lead = sessionService.get(sessionId)?.lead ?? null;
+      if (lead) lastKnownLeads.set(sessionId, lead);
+      else lastKnownLeads.delete(sessionId);
+      return lead;
+    } catch (error) {
+      if (isStorageNotAnsweringFailure(error)) return lastKnownLeads.get(sessionId) ?? null;
+      throw error;
+    }
+  };
 
   const isCoordinatorMirrorParent = (parent: ManagedChatSession | null | undefined): parent is ManagedChatSession =>
     Boolean(parent && !parent.deleted && (parent.session.identityKey === "cto" || Boolean(getSessionLead(parent.session.id))));
@@ -33670,7 +33691,7 @@ export function createAgentChatService(args: {
         && decoratedEvent.status === "completed"
         && !hasLivePendingInput(managed)
         && !hasMirroredChildPendingInput(managed)
-        && !sessionService.get(managed.session.id)?.attentionRequestedAt,
+        && !sessionRowIfAnswering(managed.session.id)?.attentionRequestedAt,
       );
       managed.leadWakeTurn = null;
       managed.leadTurnPersonWrote = false;
@@ -33817,7 +33838,9 @@ export function createAgentChatService(args: {
           // The person wrote or acted in this turn, so it owes them an answer.
           managed.leadWakeTurn = null;
           managed.leadTurnPersonWrote = true;
-          if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) leadAvatars.personWrote(managed.session.id);
+          if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
+            storageOwed.run(() => leadAvatars.personWrote(managed.session.id));
+          }
         }
         if (!decoratedEvent.steerId) {
           // The message that opens the turn decides; a report or a wake that
@@ -33829,9 +33852,10 @@ export function createAgentChatService(args: {
             !isDroppedSteerDeliveryState(decoratedEvent.deliveryState)
             && isPersonAuthoredUserMessage(decoratedEvent.metadata)
             && getSessionLead(managed.session.id)
-            && sessionService.get(managed.session.id)?.statusNote
           ) {
-            storageOwed.run(() => sessionService.setStatusNote(managed.session.id, null));
+            storageOwed.run(() => {
+              if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null);
+            });
           }
         } else if (personTyped) {
           managed.turnPersonTyped = true;
@@ -34306,7 +34330,7 @@ export function createAgentChatService(args: {
       parentWakes.parentTurnEnded(settledSessionId, {
         stopped: event.status === "interrupted" && !managed.deleted && Boolean(getSessionLead(settledSessionId)),
       });
-      if (event.status === "completed") leadAvatars.maybeUpgrade(settledSessionId);
+      if (event.status === "completed") storageOwed.run(() => leadAvatars.maybeUpgrade(settledSessionId));
     });
     // Devices this chat drove on other machines are let go of when its turn
     // ends, as a local chat's are when it ends (those machines never see this
@@ -66302,7 +66326,7 @@ export function createAgentChatService(args: {
       if (!getSessionLead(parentSessionId)) return PARENT_WAKE_BATCH_HOLD_MS;
       if (completion.status !== "completed") return 0;
       const child = managedSessions.get(completion.childSessionId);
-      const childRow = sessionService.get(completion.childSessionId);
+      const childRow = sessionRowIfAnswering(completion.childSessionId);
       if (childRow?.attentionRequestedAt || (child && hasLivePendingInput(child))) return 0;
       if (completion.alertParent) return 0;
       return LEAD_WAKE_BATCH_HOLD_MS;
@@ -67520,6 +67544,7 @@ export function createAgentChatService(args: {
       childSessionId: child.session.id,
       childProjectRoot: projectRoot,
       childItemId,
+      ...(request.turnId ? { childTurnId: request.turnId } : {}),
       eventKind: event.kind,
       ...(event.requestKind ? { requestKind: event.requestKind } : {}),
       description: event.description,
@@ -69095,9 +69120,10 @@ export function createAgentChatService(args: {
       return null;
     }
     const parentRow = sessionService.get(parentId);
-    if (!parentRow || isLeadSession(parentRow)) return null;
+    if (!parentRow) return null;
     if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
-    if (!opts.allowCreateForCrossLane) return null;
+    // A Lead already gathers its children, so no group is made for them.
+    if (!opts.allowCreateForCrossLane || isLeadSession(parentRow)) return null;
     const isCrossLaneOrRemote = opts.childLaneId === null
       ? true
       : Boolean(parentRow.laneId && parentRow.laneId !== opts.childLaneId);

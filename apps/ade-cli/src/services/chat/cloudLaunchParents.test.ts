@@ -149,6 +149,7 @@ it("a question on the cloud computer opens in the parent, is answered there, and
     childSessionId: LAUNCH,
     childProjectRoot: "/projects/cloud",
     childItemId: "ask-1",
+    childTurnId: "turn-2",
     eventKind: "tool_call",
     description: "Which branch?",
     request: {
@@ -161,6 +162,12 @@ it("a question on the cloud computer opens in the parent, is answered there, and
   expect(here.chat.receiveExternalChildPendingInput.mock.calls[0]![0]).toMatchObject({ kind: "open", parentSessionId: PARENT, childItemId: "ask-1" });
   // No folder of the other computer comes along, and a restarted parent runtime can read the card again.
   expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([expect.objectContaining({ childItemId: "ask-1", childProjectRoot: "" })]);
+
+  // The report of its turn before, sent again while a Lead held it, leaves the new question open.
+  cloud.service.router.route(report());
+  await cloud.service.pump();
+  expect(here.chat.deliverExternalChildCompletion).toHaveBeenCalledTimes(1);
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1);
 
   const answer = { childProjectRoot: "", childSessionId: LAUNCH, childItemId: "ask-1", response: { sessionId: PARENT, itemId: "mirrored", answers: { q: "main" } } };
   await expect(here.service.router.respondToExternalChildPendingInput!({ ...answer, unattributed: true })).rejects.toThrow(/Only the person/);

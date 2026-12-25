@@ -853,6 +853,8 @@ export type ExternalChildPendingInputEvent =
       childSessionId: string;
       childProjectRoot: string;
       childItemId: string;
+      /** The child's turn that asks. `request.turnId` is null: the parent's turns never end this card. */
+      childTurnId?: string;
       eventKind: "command" | "tool_call" | "file_change";
       requestKind?: PendingInputKind;
       description: string;

@@ -102,6 +102,7 @@ export function readRemoteCard(value: unknown): RemoteCard | null {
     kind: "open",
     childSessionId,
     childItemId,
+    ...(text(value.childTurnId) ? { childTurnId: text(value.childTurnId) } : {}),
     eventKind: value.eventKind as OpenEvent["eventKind"],
     ...(CARD_KINDS.has(text(value.requestKind)) ? { requestKind: value.requestKind as PendingInputKind } : {}),
     description: typeof value.description === "string" ? value.description : "",
