@@ -9,6 +9,7 @@ import { createChatLaunchService } from "../../../../desktop/src/main/services/c
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../../desktop/src/shared/codedError";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
+import { createDefaultLeadConfig } from "../../../../desktop/src/shared/lead";
 import { childWakeToken, configureExternalChatStore, externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { ProjectRegistry } from "../projects/projectRegistry";
@@ -408,6 +409,82 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     // The parent as the grant names it, never one the launch's own args claim.
     expect(started[0]!.chat.create).toMatchObject({ orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent" });
     expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit", "on_milestone"]);
+  });
+
+  it("strips chat.create.lead in cloudBootLaunch unless request.madeBy.kind is person without a parentGrant", async () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "boot-lead-authz" });
+    const runWith = async (
+      madeBy: Record<string, unknown> | undefined,
+      withGrant = false,
+    ): Promise<Record<string, unknown>> => {
+      const subDir = fs.mkdtempSync(path.join(dir, "lead-authz-"));
+      const request = {
+        launchId: LAUNCH,
+        kind: "chat",
+        sizeId: "small",
+        project: { origin: "github.com/acme/app" },
+        lane: { id: "lane-cloud-1", name: "Fix it", autoName: true },
+        chat: { provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", prompt: "Fix it", messageId: "msg_0123456789abcdef01234567" },
+        ...(madeBy ? { madeBy } : {}),
+        launch: {
+          kind: "chat",
+          chat: { create: { provider: "claude", lead: leadConfig }, message: { text: "" } },
+          ...(withGrant
+            ? {
+                parentGrant: {
+                  parentSessionId: "remote:device-a:lead-1",
+                  machineKey: "key-a",
+                  machineName: "MacBook",
+                  permissionLevel: "auto-edit",
+                  wakeToken: "token-token-token-token-1234",
+                  spawnKind: "subagent",
+                },
+              }
+            : {}),
+        },
+      };
+      const started: Array<Record<string, any>> = [];
+      const api = {
+        launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        reportLaunchStages: async () => ({}),
+      } as unknown as CloudApiClient;
+      await runCloudBootLaunch({
+        launchId: LAUNCH,
+        joinCode: null,
+        instanceId: "chatlead12345",
+        stateFile: path.join(subDir, "cloud-launch.json"),
+        logger,
+        api: () => api,
+        account: {
+          isSignedIn: () => true,
+          startDeviceLogin: async () => { throw new Error("already signed in"); },
+          pollDeviceLogin: async () => { throw new Error("already signed in"); },
+        },
+        approveHeadless: null,
+        setUpProject: async () => ({ projectId: "project-1", rootPath: subDir }),
+        launches: async () => ({
+          start: async (args) => {
+            started.push(args as Record<string, any>);
+            return {} as never;
+          },
+          get: async () => null,
+          subscribe: () => () => {},
+        }),
+        sleep: async () => {},
+      } satisfies CloudBootLaunchDeps);
+      return started[0]!.chat.create as Record<string, unknown>;
+    };
+
+    configureExternalChatStore(path.join(dir, "external-chats-lead.json"));
+    try {
+      expect((await runWith({ kind: "person" })).lead).toMatchObject({ v: 1 });
+      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).lead).toBeUndefined();
+      expect((await runWith({ kind: "automation", ruleId: "rule-1" })).lead).toBeUndefined();
+      expect((await runWith(undefined)).lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, true)).lead).toBeUndefined();
+    } finally {
+      configureExternalChatStore(null);
+    }
   });
 
   it("saves launch attachments with clean basenames and preserves user_prompt intent (direct and via appArgs fallback)", async () => {

@@ -322,10 +322,14 @@ function withCallerAccess(
 }
 
 /**
- * Normalizes any explicit `workGroup` and strips CLI lineage control flags
- * (`noParent`) from a cloud launch's `chat.create` payload before storage.
+ * Normalizes any explicit `workGroup`, strips CLI lineage control flags
+ * (`noParent`), and strips `lead` for non-person callers from a cloud launch's
+ * `chat.create` payload before storage.
  */
-function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"]): {
+function readCloudLaunchCreateWorkGroup(
+  rawCreate: ChatLaunchChatArgs["create"],
+  options?: { allowLead?: boolean },
+): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
   explicitWorkGroup: SessionWorkGroup | null;
@@ -334,6 +338,7 @@ function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"])
   const {
     noParent: rawNoParent,
     workGroup: rawWorkGroup,
+    lead: rawLead,
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
   const explicitWorkGroup = normalizeSessionWorkGroup(rawWorkGroup);
@@ -343,6 +348,7 @@ function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"])
   return {
     create: {
       ...rest,
+      ...(options?.allowLead === true && rawLead !== undefined ? { lead: rawLead } : {}),
       ...(explicitWorkGroup ? { workGroup: explicitWorkGroup } : {}),
     },
     noParent: rawNoParent === true,
@@ -1227,6 +1233,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      * first start, since the server may give it a new computer.
      */
     async lane_launch(rawArgs?: unknown) {
+      const requestedAt = Date.now();
       const args = record(rawArgs);
       const asked = record(args.launch) as unknown as ChatLaunchArgs;
       // A CLI session needs a window to start its terminal in, which a brain
@@ -1250,7 +1257,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
-      const createWorkGroup = asked.chat?.create ? readCloudLaunchCreateWorkGroup(asked.chat.create) : null;
+      const createWorkGroup = asked.chat?.create
+        ? readCloudLaunchCreateWorkGroup(asked.chat.create, { allowLead: approval.by === "person" })
+        : null;
       const launch: ChatLaunchArgs = {
         ...asked,
         ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
@@ -1273,6 +1282,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         originUrl: text(args, "originUrl") ?? deps.projectOriginUrl?.() ?? null,
         madeByChat: madeByChat(approval),
         caller: { chatSessionId, permissionLevel: callerLevel },
+        requestedAt,
       };
       // The same id on a launch that failed before its computer's brain took
       // it is a retry, and the server may make it a new computer: it passes

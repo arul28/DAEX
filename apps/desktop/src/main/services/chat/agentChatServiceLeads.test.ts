@@ -1168,4 +1168,148 @@ describe("DAEX Leads runtime contracts", () => {
       fs.rmSync(projectRoot, { recursive: true, force: true });
     }
   });
+
+  it("handles same-project mirrored cards on a cold Lead: live open, direct answer with secret redaction, cold promote/demote, and stale close notifications", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const notifiedSessions: string[] = [];
+    mockClaudeReplies([]);
+    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    sessionService.notifyChanged = (id: string) => { notifiedSessions.push(id); };
+    Object.assign(sessionService, { setWorkGroup: vi.fn() });
+
+    const makeColdRow = (id: string, asLead: boolean) => {
+      sessionService.create({
+        sessionId: id,
+        laneId: "lane-1",
+        ptyId: null,
+        tracked: true,
+        title: `Cold ${id}`,
+        startedAt: "2026-12-24T00:00:00.000Z",
+        transcriptPath: "",
+        toolType: "claude-chat",
+      });
+      sessionService.get(id)!.status = "completed";
+      if (asLead) sessionService.setLead(id, createDefaultLeadConfig({ seed: id }));
+    };
+
+    const coldLeadId = "cold-local-lead";
+    makeColdRow(coldLeadId, true);
+    const child = await service.createSession({
+      laneId: "lane-2",
+      provider: "claude",
+      model: "sonnet",
+      title: "Same-project subagent",
+      orchestrationParentSessionId: coldLeadId,
+      spawnKind: "subagent",
+    });
+
+    // 1. Live open on a cold local Lead emits approval_request and notifies the Lead row.
+    const ask1Promise = service.requestChatInput({
+      chatSessionId: child.id,
+      title: "Deploy credentials",
+      body: "Provide deploy credentials",
+      questions: [
+        { id: "api_key", question: "API key?", isSecret: true },
+        { id: "env", question: "Environment?" },
+      ],
+    });
+    const openEnv = await waitForEvent(
+      events,
+      (e): e is AgentChatEventEnvelope => e.sessionId === coldLeadId && e.event.type === "approval_request",
+    );
+    const mirroredItem1 = (openEnv.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>).itemId;
+    expect(notifiedSessions).toContain(coldLeadId);
+
+    // 2. Answering directly in the cold Lead settles the child, closes the card with secret redacted, and notifies.
+    notifiedSessions.length = 0;
+    await service.respondToInput({
+      sessionId: coldLeadId,
+      itemId: mirroredItem1,
+      decision: "accept",
+      answers: { api_key: "sk-live-secret", env: "prod" },
+    });
+    const answer1 = await ask1Promise;
+    expect(answer1.decision).toBe("accept");
+    const closed1 = eventsOf(events, coldLeadId, "pending_input_resolved").find((e) => e.itemId === mirroredItem1);
+    expect(closed1).toMatchObject({ resolution: "accepted", answers: { env: "prod" } });
+    expect(closed1?.answers?.api_key).toBeUndefined();
+    expect(notifiedSessions).toContain(coldLeadId);
+
+    // 3. Cold promotion backfills an already-open same-project child card, and cold demotion closes it.
+    const coldPromoteId = "cold-promote-lead";
+    makeColdRow(coldPromoteId, false);
+    const child2 = await service.createSession({
+      laneId: "lane-2",
+      provider: "claude",
+      model: "sonnet",
+      title: "Pre-promote child",
+      orchestrationParentSessionId: coldPromoteId,
+      spawnKind: "subagent",
+    });
+    const ask2Abort = new AbortController();
+    const ask2Promise = service.requestChatInput({
+      chatSessionId: child2.id,
+      title: "Approve release",
+      body: "Ship now?",
+      signal: ask2Abort.signal,
+      questions: [{ id: "ship", question: "Ship now?" }],
+    });
+    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === child2.id && e.event.type === "approval_request");
+    expect(events.some((e) => e.sessionId === coldPromoteId && e.event.type === "approval_request")).toBe(false);
+
+    notifiedSessions.length = 0;
+    await service.setSessionLead({ sessionId: coldPromoteId, lead: createDefaultLeadConfig({ seed: coldPromoteId }) });
+    const backfilledOpen = events.find((e) => e.sessionId === coldPromoteId && e.event.type === "approval_request");
+    expect(backfilledOpen).toBeTruthy();
+    const mirroredItem2 = (backfilledOpen!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>).itemId;
+    expect(notifiedSessions).toContain(coldPromoteId);
+
+    notifiedSessions.length = 0;
+    await service.setSessionLead({ sessionId: coldPromoteId, lead: null });
+    expect(eventsOf(events, coldPromoteId, "pending_input_resolved").some((e) => e.itemId === mirroredItem2 && e.resolution === "cancelled")).toBe(true);
+    expect(notifiedSessions).toContain(coldPromoteId);
+    ask2Abort.abort();
+    await ask2Promise;
+
+    // 4. Stale same-project mirrored card answered on cold Lead closes card and notifies.
+    notifiedSessions.length = 0;
+    const staleItemId = mirroredChildCardItemId("missing-child", "stale-1");
+    await expect(service.respondToInput({
+      sessionId: coldLeadId,
+      itemId: staleItemId,
+      decision: "accept",
+    })).rejects.toThrow(/no longer waiting/i);
+    expect(eventsOf(events, coldLeadId, "pending_input_resolved").some((e) => e.itemId === staleItemId)).toBe(true);
+    expect(notifiedSessions).toContain(coldLeadId);
+  });
+
+  it("deleteBotChats cancels provisioning Cloud launches for deleted Scout sessions without cascading project subagents", async () => {
+    mockClaudeReplies([]);
+    const { service } = createService();
+    const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const scoutSessionId = "scout-graduated-1";
+    await service.restoreSavedCloudChat({
+      sessionId: scoutSessionId,
+      laneId: "lane-1",
+      modelId: "claude-opus-5-5",
+      title: "Graduated Scout",
+      envelopes: [],
+      capsule: null,
+      identity: { identityKey: "cto", botId },
+    });
+    const cancelProvisioning = vi.fn();
+    const deleteElsewhere = vi.fn();
+    const restoreRouter = setExternalParentRouter({
+      route: () => true,
+      cancelProvisioningForDeletedParents: cancelProvisioning,
+      deleteSubagentsElsewhere: deleteElsewhere,
+    });
+    try {
+      expect(await service.deleteBotChats(botId)).toBe(1);
+      expect(cancelProvisioning).toHaveBeenCalledWith([scoutSessionId]);
+      expect(deleteElsewhere).not.toHaveBeenCalled();
+    } finally {
+      restoreRouter();
+    }
+  });
 });

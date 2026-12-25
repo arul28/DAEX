@@ -463,7 +463,7 @@ export type MultiProjectRpcHandlerOptions = {
   crossScopeChats?: Pick<
     CrossScopeChats,
     "rememberLocalCaller" | "recordRemoteChild" | "acceptRemoteWake" | "locateChat"
-  > & Partial<Pick<CrossScopeChats, "findChat">> | null;
+  > & Partial<Pick<CrossScopeChats, "findChat" | "parentReboundSince">> | null;
   projectRegistry?: ProjectRegistry;
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
@@ -5607,6 +5607,7 @@ export function createMultiProjectRpcRequestHandler(
       }
       // The caller's chat is this connection's own claim, exactly the trust
       // every local `ade` call already carries; never a request field.
+      const requestedAt = Date.now();
       const requester = callerChatSessionId();
       let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
       // Deleting a copy by its id goes there as its owner's own release, so
@@ -5668,7 +5669,6 @@ export function createMultiProjectRpcRequestHandler(
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
       const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
-      const requestedAt = Date.now();
       // Propagate the parent's Workstream Group (or auto-plan one for a
       // cross-machine spawn) so parent and remote child share the exact same
       // group id instead of splitting into duplicate groups.
@@ -5821,10 +5821,23 @@ export function createMultiProjectRpcRequestHandler(
             requestedAt,
           });
           // Emit `subagent_started` into the parent immediately so desktop and
-          // iOS show the remote child card while it runs.
+          // iOS show the remote child card while it runs. If the caller Lead
+          // graduated to a Scout while `bridge.call` was in flight, emit onto
+          // the rebound Scout instead of the deleted Lead.
           try {
-            located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
-              parentSessionId: callerChat,
+            const rebound = options.crossScopeChats?.parentReboundSince?.(callerChat, requestedAt) ?? null;
+            let notifyParentId = callerChat;
+            let notifyRuntime = located?.runtime ?? null;
+            if (rebound) {
+              notifyParentId = rebound.to;
+              const target = await options.crossScopeChats?.locateChat(rebound.to, {
+                boot: false,
+                ...(rebound.toScope ? { hint: rebound.toScope } : {}),
+              }) ?? null;
+              notifyRuntime = target?.runtime ?? null;
+            }
+            notifyRuntime?.agentChatService?.notifyRemoteChildSpawned?.({
+              parentSessionId: notifyParentId,
               childSessionId,
               laneId: spawned.laneId,
               label: spawned.label,

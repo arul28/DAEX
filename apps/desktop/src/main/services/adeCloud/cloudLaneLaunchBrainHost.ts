@@ -30,11 +30,12 @@ import type {
   OpenProjectBinding,
   RemoteRuntimeProjectRecord,
 } from "../../../shared/types";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { getErrorMessage, isRecord } from "../shared/utils";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { cloudLaneLaunchOutcomes, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
-import { withCloudParentGrant, type CloudLaneLaunchParents } from "./cloudLaunchParentGrant";
+import { isCloudLaunchParentOrphaned, withCloudParentGrant, type CloudLaneLaunchParents } from "./cloudLaunchParentGrant";
 import { BRAND } from "../../../shared/brand";
 
 /** The creator's deps a brain fills in with no desktop window. */
@@ -162,6 +163,8 @@ export type CloudLaneLaunchBrainHost = {
     /** The kind of agent that asked (written on the computer); null for a person. */
     madeByAgent?: CloudAgentMaker | null;
     caller: CloudLaneLaunchCaller;
+    /** Timestamp captured before pre-start async awaits so a graduating Lead rebinds cleanly instead of orphaning. */
+    requestedAt?: number;
   }): Promise<{ status: CloudLaneLaunchStatus; created: boolean }>;
   /** `deleteComputer`: the person's choice to delete work someone did on the computer; without it such a computer is kept. */
   cancel(launchId: string, options?: { deleteComputer?: boolean; byParent?: boolean }): Promise<CloudLaneLaunchStatus | null>;
@@ -324,13 +327,24 @@ export function createCloudLaneLaunchBrainHost(deps: {
       if (!known || !callers.has(launchId)) callers.set(launchId, input.caller);
       // A chat's own child, exactly as `machines.call` decides it; any other parent named is dropped.
       const parentChat = input.caller.chatSessionId;
-      const link = !known && parents && parentChat && input.args.chat?.create.orchestrationParentSessionId === parentChat
-        ? await parents.link({ launchId, parentChatSessionId: parentChat, permissionLevel: input.caller.permissionLevel, args: input.args })
+      const linkResult = !known && parents && parentChat && input.args.chat?.create.orchestrationParentSessionId === parentChat
+        ? await parents.link({
+          launchId,
+          parentChatSessionId: parentChat,
+          permissionLevel: input.caller.permissionLevel,
+          args: input.args,
+          ...(typeof input.requestedAt === "number" ? { requestedAt: input.requestedAt } : {}),
+        })
           .catch((error: unknown) => {
             logger.warn("cloud_lane_launch.parent_link_failed", { launchId, error: getErrorMessage(error) });
             return null;
           })
         : null;
+      if (isCloudLaunchParentOrphaned(linkResult)) {
+        if (!known) callers.delete(launchId);
+        throw new AdeExpectedError("The parent chat was deleted before this Cloud launch started.", "user");
+      }
+      const link = linkResult;
       try {
         let launch = await service.start({ args: withCloudParentGrant(input.args, link), originUrl: input.originUrl, madeByChat: input.madeByChat, madeByAgent: input.madeByAgent ?? null });
         // The same command again retries a launch that failed.

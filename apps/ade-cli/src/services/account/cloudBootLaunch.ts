@@ -606,12 +606,13 @@ function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchA
   });
   // The chat's id is the launch's.
   rememberChildWakeToken(args.launchId, grant.wakeToken);
+  const { lead: _lead, ...createWithoutLead } = args.chat.create;
   return {
     ...args,
     chat: {
       ...args.chat,
       create: {
-        ...args.chat.create,
+        ...createWithoutLead,
         orchestrationParentSessionId: grant.parentSessionId,
         spawnKind: grant.spawnKind,
         ...cloudGrantReportMode(grant),
@@ -671,14 +672,18 @@ function launchPayloadOf(
       || (baseModelId !== null && baseModelId !== chat.modelId)
     ),
   );
+  // Only a person-created launch may create a DAEX Lead; strip `lead` for
+  // agent, automation, or unattributed launches even if present in `request.launch`.
+  const allowLead = request.madeBy?.kind === "person";
   // When the user switched models or providers during sign-in, drop the old
   // model's effort/fast options so the replacement model starts cleanly.
   const keptBaseCreate = baseCreate
-    ? (modelOrProviderChanged
-      ? Object.fromEntries(
-        Object.entries(baseCreate).filter(([key]) => key !== "reasoningEffort" && key !== "fastMode"),
-      )
-      : baseCreate)
+    ? Object.fromEntries(
+      Object.entries(baseCreate).filter(([key]) =>
+        (allowLead || key !== "lead")
+        && (!modelOrProviderChanged || (key !== "reasoningEffort" && key !== "fastMode")),
+      ),
+    )
     : {};
   // An older app built the server's word from `permissionMode` alone, so a
   // pick made in the provider's own fields (Claude's full access) arrived as

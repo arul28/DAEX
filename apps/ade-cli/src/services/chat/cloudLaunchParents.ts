@@ -8,7 +8,11 @@ import { randomBytes } from "node:crypto";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isPermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import { foreignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
-import type { CloudLaneLaunchParents, CloudLaunchParentLink } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import type {
+  CloudLaneLaunchParents,
+  CloudLaunchParentLink,
+  CloudLaunchParentOrphaned,
+} from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
 import { errorMessage } from "../account/machineBridge";
 import type { CrossScopeChats } from "./crossScopeChats";
 
@@ -18,7 +22,7 @@ export type CloudLaunchParentLinkHandle = CloudLaunchParentLink & {
 };
 
 export type CloudLaunchParentsHandle = Omit<CloudLaneLaunchParents, "link"> & {
-  link(input: Parameters<CloudLaneLaunchParents["link"]>[0]): Promise<CloudLaunchParentLinkHandle | null>;
+  link(input: Parameters<CloudLaneLaunchParents["link"]>[0]): Promise<CloudLaunchParentLinkHandle | CloudLaunchParentOrphaned | null>;
   /**
    * Discards uncommitted subagent pending links whose parent chat was deleted
    * mid-preflight, remembering them briefly so a launch that finishes preflight
@@ -139,23 +143,23 @@ export function createCloudLaunchParents(deps: {
   };
 
   return {
-    async link({ launchId, parentChatSessionId, permissionLevel, args }) {
-      const requestedAt = Date.now();
+    async link({ launchId, parentChatSessionId, permissionLevel, args, requestedAt: askedAt }) {
+      const requestedAt = typeof askedAt === "number" && Number.isFinite(askedAt) ? askedAt : Date.now();
       const create = args.chat?.create;
       const key = normalizeLaunchKey(launchId);
       const trimmedParentId = parentChatSessionId.trim();
       const spawnKind = create?.spawnKind === "peer" ? "peer" : "subagent";
-      const markOrphaned = (): null => {
+      const markOrphaned = (): CloudLaunchParentOrphaned => {
         if (create && key && trimmedParentId && spawnKind !== "peer") {
           const now = Date.now();
           orphanedPendingLaunches.delete(key);
           orphanedPendingLaunches.set(key, { createdAt: now, parentChatSessionId: trimmedParentId });
           pruneTracking(now);
         }
-        return null;
+        return { orphaned: true };
       };
       if (!create || !key || !trimmedParentId) return null;
-      if (spawnKind !== "peer" && isParentDeleted(trimmedParentId)) return markOrphaned();
+      if (spawnKind !== "peer" && isParentDeleted(currentParentId(trimmedParentId, requestedAt))) return markOrphaned();
       const machine = await deps.thisMachine();
       const parentSessionId = machine ? foreignCallerSessionId(machine.deviceId, trimmedParentId) : null;
       const { id: parentId, located } = await locateCurrentParent(trimmedParentId, requestedAt);
