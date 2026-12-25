@@ -1,3 +1,4 @@
+import { CLOUD_DISK_USAGE_NOT_MOVED } from "./contract";
 import { diskUsageOf } from "./diskUsage";
 import { isMeteredStatus, offeredSizesHolding, type CloudSize } from "./plans";
 import type { ComputerRow } from "./store";
@@ -36,6 +37,8 @@ export const MOVE_LEAVES_SENTENCE = "Docker images, containers and volumes, and 
 
 /** DAEX's own data as the computer names it in its report (`cloudDiskUsage.ts`): a move leaves it but for some agent history. */
 const OWN_DATA_LABEL = / data \(chats and lanes\)$/;
+/** The report's other parts a move leaves whole (`MOVE_LEFT_BEHIND`): the agent programs sit in DAEX's own folder. An older computer counts the browsers with its caches. */
+const LEFT_LABELS: ReadonlySet<string> = new Set(Object.values(CLOUD_DISK_USAGE_NOT_MOVED));
 
 /** The new disk of a move that lands on a smaller one than the computer has; null when the new disk is as big as the old one. */
 export function moveShrinksTo(source: Pick<ComputerRow, "type" | "disk_gb">, size: Pick<CloudSize, "type" | "diskMaxGb">): number | null {
@@ -45,7 +48,7 @@ export function moveShrinksTo(source: Pick<ComputerRow, "type" | "disk_gb">, siz
 /** "8", "12.4": GB as people read them, never rounded down. */
 const gbText = (gb: number): string => String(Math.ceil(gb * 10) / 10);
 
-/** GB of files a move copies, by the computer's last report; null with none, or one from long before it last ran. */
+/** GB of files a move copies, by the computer's last report, which measures the home disk alone; null with none, or one from long before it last ran. */
 function movedGbOf(source: ComputerRow, now: number): number | null {
   const usage = diskUsageOf(source);
   if (!usage) return null;
@@ -53,7 +56,7 @@ function movedGbOf(source: ComputerRow, now: number): number | null {
   const lastRan = isMeteredStatus(source.status) ? now : source.last_awake_at ?? now;
   if (lastRan - usage.measuredAt > USAGE_FRESH_MS) return null;
   const left = usage.items.reduce((total, item) => {
-    if (item.kind === "docker") return total + item.gb;
+    if (item.kind === "docker" || LEFT_LABELS.has(item.label)) return total + item.gb;
     return OWN_DATA_LABEL.test(item.label) ? total + Math.max(0, item.gb - MOVED_HISTORY_GB) : total;
   }, 0);
   return Math.max(0, usage.totalGb - left);

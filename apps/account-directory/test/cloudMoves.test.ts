@@ -27,13 +27,16 @@ let ran: Array<{ id: string; command: string }>;
 let shell: { copy: string; moved: string; room: string; served: string | null };
 const originalFetch = globalThis.fetch;
 
-/** A Large with a 48 GB disk, awake, and `files` GB of its own on it beside 20 GB of Docker's. */
+/** A Large with a 48 GB disk, awake, and `files` GB of its own on it beside 20 GB a move leaves behind. */
 function seedLarge(files: number | null, measuredAt = NOW - HOUR): void {
   seedComputer(harness, {
     name: "Widgets", machine_key: "mk_source", type: "vm", cpu: 4, memory_gb: 8, disk_gb: 48, multiplier_milli: 2500,
     ...(files == null ? {} : {
       disk_measured_at: measuredAt,
-      disk_usage_json: JSON.stringify({ totalGb: files + 20, items: [{ kind: "docker", label: "Docker images", gb: 20, clearable: false }, { kind: "repository", label: "Repository", gb: files, clearable: false }] }),
+      disk_usage_json: JSON.stringify({ totalGb: files + 20, items: [
+        { kind: "docker", label: "Docker images", gb: 12, clearable: false }, { kind: "other", label: "Playwright browsers", gb: 5, clearable: false }, { kind: "other", label: "Agent programs", gb: 3, clearable: false },
+        { kind: "repository", label: "Repository", gb: files, clearable: false },
+      ] }),
     }),
   });
   const instance = provide(harness, INSTANCE, "running", { ade_machine_key: "mk_source" });
@@ -101,7 +104,7 @@ const undone = () => {
 
 describe("a move onto a smaller disk", () => {
   it.each<[string, number | null, number, string[] | null]>([
-    ["10 GB of files and 20 GB of Docker's", 10, NOW - HOUR, null],
+    ["10 GB of files and 20 GB of Docker's, browsers and agent programs", 10, NOW - HOUR, null],
     ["18 GB of files", 18, NOW - HOUR, ["18 GB of files", "needs a 22 GB disk", "Medium computer holds 20 GB", "No Standard size holds that", "Clear caches", "Docker images, containers and volumes"]],
     ["no measure of its disk", null, NOW, ["48 GB", "hasn't measured lately", "Clear caches"]],
     ["a measure from two days of work ago", 10, NOW - 2 * DAY, ["hasn't measured lately"]],
@@ -186,6 +189,7 @@ describe("one thing at a time on a computer", () => {
     job_id: MOVE, kind, user_id: OWNER, state: "copying", step: "copy", params_json: "{}", facts_json: "{}", next_at: NOW + HOUR, created_at: NOW, updated_at: NOW, expires_at: NOW + DAY, ...ids,
   });
   const other = (row: Row) => seedComputer(harness, { instance_id: "other12345", ...row });
+  const claim = (): void => harness.exec("update cloud_computers set disk_reserved_at = ?, disk_confirmed_gb = disk_gb where instance_id = ?", NOW, INSTANCE);
   const GROW: Row = { cpu: 4, memory: 8, disk: 24, computerIdle: true, origin: "auto" };
 
   it.each<[string, () => void, Row, string?]>([
@@ -220,6 +224,57 @@ describe("one thing at a time on a computer", () => {
     expect([response.status, (await refusal(response)).code]).toEqual([409, "computer_busy"]);
     expect(providerCalls(harness, /POST .*\/resize$/)).toEqual([]);
     expect(computer(harness)).toMatchObject({ disk_gb: 20, disk_reserved_at: null });
+  });
+
+  it.each<[string, () => Response | null, number]>([
+    ["landed", () => null, 201],
+    ["was refused", () => harness.net.reply({ error: { code: "invalid_request" } }, 400), 201],
+    ["never answered, until the provider's list settles it", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409],
+  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after) => {
+    seedLarge(10);
+    const planned = answer();
+    if (planned) harness.net.once.push({ match: /POST .*\/resize$/, reply: planned });
+    let during: Response | null = null;
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { during = await start(); } });
+
+    await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { sizeId: "xlarge" });
+
+    expect([during!.status, (await refusal(during!)).code]).toEqual([409, "computer_busy"]);
+    expect((await start()).status).toBe(after);
+    if (after === 201) return;
+    clock += MINUTE;
+    await harness.tick();
+    expect((await start()).status).toBe(409);
+    clock += 10 * MINUTE;
+    await harness.tick();
+    expect((await start()).status).toBe(201);
+  });
+
+  it.each<[string, string, () => void, () => Promise<Response>]>([
+    ["a size change that read the computer before a move began", "update cloud_computers set disk_reserved_at", () => live("move", { source_instance_id: INSTANCE }),
+      () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { sizeId: "xlarge" })],
+    ["a server move that read the computer before a size change began", "insert into cloud_jobs", () => claim(), () => start()],
+    ["an app's own move that read the computer before a size change began", "insert into cloud_computers (", () => claim(),
+      () => harness.send(OWNER, "POST", "/cloud/instances", { type: "default", resources: { cpu: 4, memory: 8, disk: 48 }, requestId: "6f0e1d2c-3b4a-4c5d-8e7f-000000000001", moveFromInstanceId: INSTANCE })],
+  ])("refuses %s, at its own write", async (_label, write, other, send) => {
+    seedLarge(10);
+    harness.exec("update cloud_computers set disk_gb = 20");
+    harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 8, disk: 20 };
+    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
+    let raced = false;
+    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
+      if (!raced && sql.trim().startsWith(write)) {
+        raced = true;
+        other();
+      }
+      return prepare(sql);
+    });
+
+    const response = await send();
+
+    expect(raced).toBe(true);
+    expect([response.status, (await refusal(response)).code]).toEqual([409, "computer_busy"]);
+    expect(providerCalls(harness, /POST .*\/(resize|instances)$/)).toEqual([]);
   });
 
   it.each<[string, Row, string]>([

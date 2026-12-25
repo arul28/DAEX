@@ -36,6 +36,7 @@ import {
 import { CLOUD_LANE_METADATA, CLOUD_MOVE_CHAT_PIN_FIELDS, type CloudMoveChatPin, type CloudMoveKind, type CloudMoveList, type CloudMoveRecord, type CloudMoveState, type CloudTierId } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
 import {
+  COMPUTER_RESIZING_MESSAGE,
   FINAL_JOB_STATES,
   JOB_RECORD_TTL_MS,
   nudgeJob,
@@ -1044,14 +1045,20 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
   const firstStep = timing === "idle" ? "wait_idle" : "make";
   const message = timing === "idle" ? `Waiting for ${source.name ?? source.instance_id}'s agents to finish…` : `Making the new ${kindLabel(to)}…`;
   try {
-    await env.DB.prepare(`
+    // Held to the row as it is now, not as it was read: a resize or an update that began since then goes first.
+    const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ?)
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ?
+      where exists (select 1 from cloud_computers where instance_id = ? and deleted_at is null and disk_reserved_at is null and coalesce(update_state, '') <> 'updating')
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),
-      JSON.stringify(params), firstStep, message, now, now, now, now + JOB_RECORD_TTL_MS,
+      JSON.stringify(params), firstStep, message, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id,
     ).run();
+    if (started.meta.changes !== 1) {
+      const since = await ownedComputer(env, source.user_id, source.instance_id);
+      return (since && await deps.refusal(since, size)) ?? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
+    }
   } catch (error) {
     // Another ask for this computer got in first (one live job per computer), or the same id did.
     const winner = await readJob(env, moveId) ?? await liveMoveOf(env, source.instance_id);

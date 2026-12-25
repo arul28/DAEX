@@ -33,7 +33,7 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
-import { COMPUTER_IN_MOVE_MESSAGE, computerJobBusy, computersInJobs, notInJobSql } from "./jobs";
+import { COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, computerJobBusy, computersInJobs, notInJobSql } from "./jobs";
 import { moveFitRefusal } from "./moveFit";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
@@ -1046,6 +1046,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id <> ?)
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
+      and not exists (select 1 from cloud_computers where instance_id = ? and disk_reserved_at is not null)
       and not exists (${ENDED_LAUNCH_SQL})
       ${botGuard.sql}
       ${runnerGuard.sql}
@@ -1060,6 +1061,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
+    args.moveFromInstanceId,
     args.requestId, account.user_id,
     ...botGuard.binds,
     ...runnerGuard.binds,
@@ -1120,8 +1122,9 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (await accountComputerCount(env, account.user_id, args.now, args.moveFromInstanceId, hideMacs) >= computerLimitOf(account)) {
     return { ok: false, ...await computerLimitRefusal(env, account, args.now) };
   }
-  // What's left: the computer to move started another move meanwhile.
-  return { ok: false, response: fail("computer_busy", COMPUTER_IN_MOVE_MESSAGE, 409), refusal: null };
+  // What's left: the computer to move started a resize or another move meanwhile.
+  const resizing = await env.DB.prepare("select 1 as held from cloud_computers where instance_id = ? and disk_reserved_at is not null").bind(args.moveFromInstanceId).first();
+  return { ok: false, response: fail("computer_busy", resizing ? COMPUTER_RESIZING_MESSAGE : COMPUTER_IN_MOVE_MESSAGE, 409), refusal: null };
 }
 
 /** A first message counted already, or kept by a live computer's reservation to count (`ad_first_proof`, `[chat id, message id]`). */
@@ -2067,22 +2070,32 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       if (reserved.meta.changes !== 1) return await inJob() ?? diskChanged();
     } else if (nextDisk !== currentDisk) {
       // A retry: its room is held, so only the clock needs renewing.
-      await env.DB.prepare("update cloud_computers set disk_reserved_at = ? where instance_id = ?").bind(now, computer.instance_id).run();
+      const renewed = await env.DB.prepare(`update cloud_computers set disk_reserved_at = ? where instance_id = ? and ${notInJobSql("cloud_computers")}`).bind(now, computer.instance_id).run();
+      if (renewed.meta.changes !== 1) return await inJob() ?? diskChanged();
     }
-  } else if (shapeChanges) {
+  } else {
     // A disk never shrinks, so a smaller size must still hold it.
-    const tooBig = holdRefusal(computer, size, currentDisk);
+    const tooBig = shapeChanges ? holdRefusal(computer, size, currentDisk) : null;
     if (tooBig) return refuse(tooBig);
-    const startedSince = await inJob();
-    if (startedSince) return startedSince;
+    // Claimed in one write as a grow is, its disk as it was: a move that began since the read above refuses it, and
+    // one that begins from here on is refused by it. Takes over an older claim; a grow still on its way keeps its own.
+    const claimed = await env.DB.prepare(`
+      update cloud_computers set disk_reserved_at = case when disk_reserved_at is null or disk_confirmed_gb = disk_gb then ? else disk_reserved_at end,
+        disk_confirmed_gb = coalesce(disk_confirmed_gb, disk_gb)
+      where instance_id = ? and deleted_at is null and ${notInJobSql("cloud_computers")}
+    `).bind(now, computer.instance_id).run();
+    if (claimed.meta.changes !== 1) return await inJob() ?? notFound();
   }
 
   const resize: { cpu: number; memory: number; disk?: number } = { cpu: size.cpu, memory: size.memoryGb };
   if (nextDisk !== currentDisk) resize.disk = nextDisk;
-  /** Gives back the disk this resize reserved, unless something else has changed it since. */
-  const releaseDiskReservation = async (): Promise<void> => {
-    await env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ?")
-      .bind(currentDisk, computer.instance_id, nextDisk).run();
+  /** Ends a claim that reserved no disk, only its own. */
+  const endClaim = (): D1PreparedStatement =>
+    env.DB.prepare("update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_reserved_at = ?").bind(computer.instance_id, now);
+  /** Gives back the disk this resize reserved, unless something else has changed it since, or its claim. */
+  const releaseReservation = async (): Promise<void> => {
+    await (nextDisk === currentDisk ? endClaim() : env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ?")
+      .bind(currentDisk, computer.instance_id, nextDisk)).run();
   };
   // The provider call and every write after it run to the end even when the
   // caller goes away. A resize the computer asks for itself (a disk grow, a
@@ -2095,18 +2108,17 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     try {
       const awake = await resizeAwake(env, computer, provider, resize, now, size.multiplierMilli, origin !== "system");
       if ("blocked" in awake) {
-        if (nextDisk !== currentDisk) await releaseDiskReservation();
+        await releaseReservation();
         return refuse(awake.blocked);
       }
       if ("refused" in awake) {
-        if (nextDisk !== currentDisk) await releaseDiskReservation();
+        await releaseReservation();
         return awake.refused;
       }
       status = awake.status;
     } catch (error) {
-      if (nextDisk !== currentDisk && providerMadeNothing(error)) {
-        await releaseDiskReservation();
-      }
+      // An answer that was lost may still resize it: held until the provider's list settles it (`cron.ts`).
+      if (providerMadeNothing(error)) await releaseReservation();
       throw error;
     }
     const statements: D1PreparedStatement[] = [];
@@ -2124,6 +2136,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       // Off any ad price (`ad_full_milli`): Pricing v3 puts the new size on its price right after.
       env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
         .bind(size.cpu, size.memoryGb, nextDisk, rate, now, computer.instance_id),
+      ...(nextDisk === currentDisk ? [endClaim()] : []),
       ...statusChangeStatements(env, computer, status, now, origin === "system" ? "auto_resize" : "resize"),
       ...launchStatements,
       // Off a Free computer's timers' clock too (`timerIdle.ts`), unless the computer grew itself.
@@ -2957,7 +2970,7 @@ async function moveCollision(env: CloudEnv, source: ComputerRow, now: number): P
   const busy = await computerJobBusy(env, source.instance_id);
   if (busy) return fail("computer_busy", busy, 409);
   if (isUpdateOrRollbackInFlight(source)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
-  if (source.disk_reserved_at != null) return fail("computer_busy", "This computer's disk is growing. Try again in a few minutes.", 409);
+  if (source.disk_reserved_at != null) return fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
   return await idleMarkRefusal(env, source, now);
 }
 

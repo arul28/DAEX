@@ -249,8 +249,10 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     // from today's row. With no grow waiting, a row ahead of a resting computer comes back down.
     const disk = instance.resources?.disk;
     const pending = computer.disk_reserved_at != null;
+    // A size change claims the computer the same way with its disk as it was (`handleResize`): the disk says nothing about it.
+    const grows = computer.disk_confirmed_gb !== computer.disk_gb;
     const settles = pending
-      ? disk != null && disk > 0 && (disk >= computer.disk_gb || now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS)
+      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS)
       : disk != null && disk > 0 && disk !== computer.disk_gb && isRestingStatus(instance.status);
     if (settles && disk) {
       statements.push(env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ? and disk_reserved_at is ?")

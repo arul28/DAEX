@@ -369,6 +369,8 @@ export async function computersInJobs(env: CloudEnv): Promise<Set<string>> {
 /** The words of every refusal of a computer a job or a move works on. */
 export const COMPUTER_IN_JOB_MESSAGE = "This computer is being moved, copied or saved. Try again when that's done.";
 export const COMPUTER_IN_MOVE_MESSAGE = "This computer is in the middle of a move. Try again when the move is done.";
+/** The other way round: a move of a computer whose resize is still on its way (`disk_reserved_at`). */
+export const COMPUTER_RESIZING_MESSAGE = "This computer is changing its size or disk. Try again in a few minutes.";
 
 /**
  * SQL: the `cloud_computers` row `alias` is in no move (either end) and no

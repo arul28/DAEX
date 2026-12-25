@@ -2891,13 +2891,15 @@ never a pin.
   - One at a time. While a computer moves (either end) or is part of any server
     job, a resize, a disk grow and an update, the computer's own too, answer 409
     `computer_busy` (`computerJobBusy`): each would restart it in the middle of
-    the copy. The disk reservation is written under the same rule
-    (`notInJobSql`), so a job that starts beside it wins. A move in turn doesn't
-    start on a computer in a job, being updated, growing its disk or held by a
-    delete (`moveCollision`).
+    the copy. A grow and a size change both claim the computer
+    (`disk_reserved_at`) in one write under the same rule (`notInJobSql`), and a
+    move is recorded only while no such claim is there, so whichever comes first
+    wins. A claim whose answer was lost ends within 10 minutes (`cron.ts`). A move
+    in turn doesn't start on a computer in a job, being updated, resized or held
+    by a delete (`moveCollision`).
   - A move to a size whose disk is smaller than the computer's goes by what it
     copies, not by the disk (`moveFit.ts`): the files its last usage report
-    counted, less Docker's and DAEX's own, plus 4 GB, must fit the new size's
+    counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
     maximum. No report from its last time awake, or no room, refuses with the
     numbers, the sizes that fit and Clear caches. The report can be old, so after
     the wake, before any chat stops, the `fit` step measures the files that would

@@ -891,6 +891,8 @@ export type CloudDiskUsageReport = {
   ignored?: CloudIgnoredFiles | null;
 };
 export const CLOUD_DISK_USAGE_MAX_ITEMS = 12;
+/** Parts a computer names in its report that a move to the other kind doesn't copy; the server knows them by these names (`moveFit.ts`). */
+export const CLOUD_DISK_USAGE_NOT_MOVED = { agentPrograms: "Agent programs", browsers: "Playwright browsers" } as const;
 
 /**
  * The computer's brain on its own work (`POST .../activity`), sent when it
