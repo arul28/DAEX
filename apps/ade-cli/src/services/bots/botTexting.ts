@@ -112,6 +112,8 @@ type Handed = {
   textId: string;
   /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
   left?: true;
+  /** That turn failed and nothing was said yet: `owed` and `more` still count this text. */
+  counted?: true;
   /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
   waiting?: string;
 };
@@ -129,6 +131,8 @@ type State = {
   owed: boolean;
   /** How many more texts it read. Each can have an answer of its own before that last message. */
   more: number;
+  /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
+  answered: boolean;
   handed: Handed[];
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
@@ -172,7 +176,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, handed: [], asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -245,7 +249,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
   const runId = deps.runId ?? PROCESS_RUN;
-  let releasing = false;
+  let releasing: Promise<void> | null = null;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
   let sendFailed: string | null = null;
@@ -446,10 +450,11 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   const answerWith = async (host: BotTextingHost, request: PendingInputRequest, flags: Partial<PendingInputResponseFlags>): Promise<void> => {
     const { itemId, decision, answers, responseText } = resolvePendingInputResponse([request], true, { sessionId: host.sessionId, itemId: pendingInputItemId(request), ...flags });
-    const before = { asked: state.asked, owed: state.owed };
+    const before = { asked: state.asked, owed: state.owed, answered: state.answered };
     state.asked = null;
     // What the scout does with the answer is texted, whoever started the turn.
     state.owed = true;
+    state.answered = true;
     save();
     try {
       await host.chat.respondToInput({ sessionId: host.sessionId, itemId, decision, ...(answers ? { answers } : {}), ...(responseText ? { responseText } : {}) });
@@ -544,13 +549,24 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
+  /** The open question that keeps the chat from taking a message, else null. */
+  const blockingRequest = (host: BotTextingHost): PendingInputRequest | null => {
+    const request = openRequest(host);
+    return request && request.blocking !== false ? request : null;
+  };
+
+  /** The chat takes no message until `request` is answered: ask it (if it wasn't), and send this one after. */
+  const holdBehind = async (botId: BotId, event: TextEvent, request: PendingInputRequest): Promise<void> => {
+    state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
+    save();
+    if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
+  };
+
   /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
-  const releaseHeld = async (botId: BotId): Promise<void> => {
-    if (releasing || !state.held.length) return;
-    releasing = true;
+  const sendHeld = async (botId: BotId): Promise<void> => {
     try {
       const host = await deps.host(botId);
-      while (state.held.length && !openRequest(host)) {
+      while (state.botId === botId && state.held.length && !blockingRequest(host)) {
         const next = state.held[0]!;
         try {
           await deliver(host, next);
@@ -565,9 +581,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
     } catch (error) {
       logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
-    } finally {
-      releasing = false;
     }
+  };
+
+  /** One at a time. A caller waits for the one under way, then sends what that one had to leave. */
+  const releaseHeld = async (botId: BotId): Promise<void> => {
+    while (releasing) await releasing;
+    if (!state.held.length) return;
+    releasing = sendHeld(botId).finally(() => { releasing = null; });
+    await releasing;
   };
 
   const handle = async (botId: BotId, event: CloudScoutTextEvent): Promise<void> => {
@@ -599,14 +621,18 @@ export function createBotTexting(deps: BotTextingDeps) {
         }
         state.asked = null;
       } else if (request.blocking !== false) {
-        // The chat takes no message until this is answered: ask it (if it wasn't), and send this after.
-        state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
-        save();
-        if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
+        await holdBehind(botId, event, request);
         return;
       }
     }
     await releaseHeld(botId);
+    // An older text made the scout ask meanwhile: this one waits behind that question too.
+    // (A card a restart left open is still there, and this message closes it.)
+    const asked = blockingRequest(host);
+    if (asked && (!request || pendingInputItemId(asked) !== pendingInputItemId(request))) {
+      await holdBehind(botId, event, asked);
+      return;
+    }
     await deliver(host, event);
   };
 
@@ -674,6 +700,9 @@ export function createBotTexting(deps: BotTextingDeps) {
   /* ── The scout's chat, as it happens ── */
 
   const noteRead = (botId: BotId): void => {
+    // The scout is at work again after a failed turn.
+    if (snagTimer) clearTimeout(snagTimer);
+    snagTimer = null;
     if (state.owed) state.more += 1;
     state.owed = true;
     save();
@@ -713,13 +742,22 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
+  /** The scout will never read these: nothing it writes answers them. */
+  const neverRead = (gone: Handed[]): void => {
+    state.handed = state.handed.filter((entry) => !gone.includes(entry));
+    // Counted as read when they were handed over.
+    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - gone.filter(({ left, counted }) => !left || counted).length);
+    state.owed = open > 0;
+    state.more = Math.max(0, open - 1);
+    save();
+    if (!state.owed) stopTyping();
+  };
+
   /** Texts still in Claude's queue when this computer's last run ended went with it: the scout never saw them. */
   const askAgainForLost = (botId: BotId): void => {
     const lost = state.handed.filter(({ waiting }) => waiting && waiting !== runId);
     if (!lost.length) return;
-    state.handed = state.handed.filter((entry) => !lost.includes(entry));
-    // Counted as read when they were handed over.
-    state.more = Math.max(0, state.more - lost.length);
+    neverRead(lost);
     logger.info("bots.text_lost_in_restart", { botId, count: lost.length });
     void say(botId, lost.length > 1 ? `I missed your last ${lost.length} texts. Can you send them again?` : MISSED, `missed:${lost[0]!.textId}`);
   };
@@ -727,6 +765,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   const settled = (): void => {
     state.owed = false;
     state.more = 0;
+    state.answered = false;
+    for (const handed of state.handed) delete handed.counted;
     save();
   };
 
@@ -754,6 +794,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
     for (const handed of state.handed) {
+      // Until the turn is settled: below, or after a failure's wait.
+      if (!handed.left && state.owed) handed.counted = true;
       handed.left = true;
       // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
       if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;
@@ -783,6 +825,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!state.owed) return;
     snagTimer ??= setTimeout(() => {
       snagTimer = null;
+      // A turn that fails often takes Claude's queue with it, and nothing says so. This covers the texts in it.
+      for (const handed of state.handed) delete handed.waiting;
       settled();
       void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${key}:snag`);
     }, SNAG_DELAY_MS);
@@ -804,10 +848,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         if (event.status === "queued") handed.waiting = runId;
         else state.handed = state.handed.filter((entry) => entry !== handed);
         save();
-        if (event.status !== "started" || !handed.left) return;
-        if (snagTimer) clearTimeout(snagTimer);
-        snagTimer = null;
-        noteRead(botId);
+        if (event.status === "started" && handed.left) noteRead(botId);
         return;
       }
       case "text": {
@@ -849,11 +890,10 @@ export function createBotTexting(deps: BotTextingDeps) {
         noteWork(botId);
         return;
       case "system_notice": {
-        // "Queued message cancelled.": the person took it back in DAEX.
-        const handed = event.steerId ? state.handed.find(({ id }) => id === event.steerId) : undefined;
-        if (!handed?.waiting) return;
-        delete handed.waiting;
-        save();
+        // The person took it back in DAEX. ("Delivering your queued message..." names one too.)
+        if (!event.steerId || !/^Queued message cancelled\b/.test(event.message)) return;
+        const handed = state.handed.find(({ id, waiting }) => id === event.steerId && waiting);
+        if (handed) neverRead([handed]);
         return;
       }
       case "user_message_reaction":

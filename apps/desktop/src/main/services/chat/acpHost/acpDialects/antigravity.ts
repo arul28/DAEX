@@ -139,6 +139,7 @@ import {
   transportGatedMcpInjection,
 } from "./shared";
 import { allocateAcpScratchDir } from "../acpScratchDirs";
+import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "../../crossProviderReplayFork";
 import { watchAntigravityTurnOutcome } from "./antigravityTurnOutcome";
 import { normalizeAntigravitySessionUpdate } from "./antigravitySessionUpdates";
 import { createAntigravityBackgroundWork } from "./antigravityChildWork";
@@ -616,6 +617,7 @@ export const antigravityDialect = defineAcpDialect({
   modelSelection: capabilityAbsent,
   mcpInjection: capability(transportGatedMcpInjection),
   imagePrompts: capability(inlineImagePrompt),
+  promptTextMaxBytes: ANTIGRAVITY_PROMPT_MAX_BYTES,
   configOptionIds: ANTIGRAVITY_CONFIG_OPTION_IDS,
   // `thought_level` lists the model's levels (1.5.19: low, medium, high, xhigh); only a level the session
   // offers is sent, and ADE's `none` has no equivalent.
