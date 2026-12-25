@@ -100,7 +100,10 @@ macOS watchdog reports `idle_exited`.
 
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
-who wrote what, so a vanished project can be traced.
+who wrote what, so a vanished project can be traced. A project whose id
+changed is an `id_changed` line (`failure` is null when the old id still finds
+it). Only a change that left the old id or the database record behind is a
+Sentry issue.
 
 ## Error tracking (Sentry)
 
