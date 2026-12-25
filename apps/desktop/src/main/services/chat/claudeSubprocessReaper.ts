@@ -7,6 +7,7 @@ import type { SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sd
 import type { Logger } from "../logging/logger";
 import { killWindowsProcessTree, killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
 import { signalProcessGroup } from "../shared/utils";
+import { killOrphansOfDeadWindowsProcesses } from "../devServers/devServerStop";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { createPrivateKeyStreamFilter, scrubOutputTail } from "../../../shared/sentry/scrub";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
@@ -293,6 +294,8 @@ export function createClaudeSubprocessReaper(args: {
   platform?: NodeJS.Platform;
   /** POSIX identity/process-group probe; overridable for the same reason. */
   readProcessInfo?: (pid: number) => PosixProcessInfo | null;
+  /** The brain whose crash this one started after, or null after any orderly stop (see `reapWindowsOrphans`). */
+  crashedOwner?: () => { pid: number; lastAliveMs: number } | null;
 }) {
   const logger = args.logger;
   const platform = args.platform ?? process.platform;
@@ -495,6 +498,35 @@ export function createClaudeSubprocessReaper(args: {
     writeRegistry(records);
   };
 
+  /**
+   * Windows: stop what a crashed brain's Claude left running. Node puts each
+   * child in a job object that ends it with the brain, but the child's own
+   * children leave that job at once. So a crash ends Claude and leaves its MCP
+   * servers and background commands with no owner, and no live pid to walk
+   * the tree from. DAEX makes no job for the whole tree: an update, an
+   * installer or a brain started from a chat must outlive this process.
+   *
+   * Only after a crash, for the same reason: an update that stops the brain
+   * on purpose may run in one of these trees.
+   */
+  const reapWindowsOrphans = (leaders: readonly ClaudeSubprocessRecord[], reason: string): void => {
+    const owner = args.crashedOwner?.() ?? null;
+    const dead = owner
+      ? leaders
+        .filter((record) => record.ownerPid === owner.pid && Number.isFinite(Date.parse(record.createdAt)))
+        .map((record) => ({ pid: record.pid, aliveFromMs: Date.parse(record.createdAt), aliveUntilMs: owner.lastAliveMs }))
+      : [];
+    if (dead.length === 0) return;
+    void killOrphansOfDeadWindowsProcesses(dead, { logger }).then((pids) => {
+      logger.warn("agent_chat.claude_subprocess_orphans_reaped", { reason, leaders: dead.map(({ pid }) => pid), pids });
+    }, (error: unknown) => {
+      logger.warn("agent_chat.claude_subprocess_orphan_reap_failed", {
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+
   const terminatePid = (record: ClaudeSubprocessRecord, reason: string): void => {
     // `reapStaleRegistry` skips records whose OWNER is us, never records whose
     // subject pid is. After a crash-and-fast-restart the OS can hand our own
@@ -533,6 +565,7 @@ export function createClaudeSubprocessReaper(args: {
               reason,
             });
             removeMatchingRegistryRecord(record);
+            reapWindowsOrphans([record], reason);
             return;
           }
           logger.warn("agent_chat.claude_subprocess_terminate", {
@@ -618,6 +651,7 @@ export function createClaudeSubprocessReaper(args: {
     if (!registryPath) return;
     const records = readRegistry();
     const survivors: ClaudeSubprocessRecord[] = [];
+    const goneLeaders: ClaudeSubprocessRecord[] = [];
     for (const record of records) {
       if (record.ownerPid === process.pid) {
         survivors.push(record);
@@ -627,9 +661,11 @@ export function createClaudeSubprocessReaper(args: {
         survivors.push(record);
         continue;
       }
+      if (isWindows && !isPidAlive(record.pid)) goneLeaders.push(record);
       terminatePid(record, reason);
     }
     writeRegistry(survivors.filter((record) => !live.has(record.pid)));
+    reapWindowsOrphans(goneLeaders, reason);
   };
 
   reapStaleRegistry("startup");
@@ -713,8 +749,9 @@ export function createClaudeSubprocessReaper(args: {
         // reaper kills one pid and orphans several hundred MB of node processes
         // per session — the exact leak this reaper exists to prevent, one level
         // deeper. `detached` on Windows means "own console window", which is
-        // both wrong and unnecessary there: `taskkill /T /F` already walks the
-        // tree by parent link.
+        // both wrong and unnecessary there: `taskkill /T /F` walks the tree by
+        // parent link while Claude runs, and `reapWindowsOrphans` finds what a
+        // brain crash left below a dead one.
         detached: !isWindows,
       }) as ClaudeChildProcess;
     } catch (error) {

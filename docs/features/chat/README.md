@@ -809,6 +809,18 @@ chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and no
 retry timer, and the person's next message there lifts it
 (`noteHumanActivity`).
 
+### Schedules on a DAEX Free Model
+
+A DAEX Free Model runs only while the person has the chat open, so it takes no
+scheduled wake (`adeFreeModelBlockReason`, also for a wake that arrives while a
+turn runs). A chat that runs one takes no new schedule, and refuses Resume and
+Run now. A model switch onto one pauses the chat's schedules, with one notice
+and `agent_chat.free_model_scheduled_work_paused`. A wake that comes due there
+does the same and starts no turn. DAEX marks its own pause
+(`freeModelPausedWork`), and a switch to any other model lifts it. A pause that
+the person made stays. Restart and usage-limit continues are one-shots and keep
+their own path.
+
 ### Schedule teardown
 
 Deleting or archiving a chat cancels its schedules. Claude-owned jobs get an
@@ -1342,7 +1354,10 @@ maximum context; the running thread's reported limit is authoritative. See
 - Plugins use `pluginDelivery: "initialize"` for DAEX's binary (keeps Windows
   command lines short); `plugins_applied: false` logs
   `agent_chat.claude_plugins_ignored`. `claudeSubprocessReaper.ts` reaps
-  children at shutdown.
+  children at shutdown, and the next start reaps what a crashed brain left. On
+  Windows a brain crash ends Claude but not what Claude started, so that start
+  also stops the dead Claude's own children, found by parent pid and start time
+  (`killOrphansOfDeadWindowsProcesses`).
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.

@@ -884,7 +884,7 @@ export function isAwaitedCancelledWork(work: RestartCancelledWork): boolean {
  * provider puts ahead of this prompt.
  */
 export const BACKGROUND_WORK_LOST_RESUME_PROMPT =
-  `Background work you were waiting on was stopped before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
+  `Background work you were waiting on was cut off before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
 
 /** Starts a turn for a card the person answered after its agent moved on; the answer is the note before it. */
 export const CARD_ANSWER_WAKE_PROMPT =
@@ -1000,7 +1000,9 @@ const LOSS_NOTICE_NAMES = 3;
 const LOSS_NOTICE_NAME_CHARS = 60;
 
 /**
- * The chat notice for background work lost with the agent process.
+ * The chat notice for background work lost with the agent process. After a
+ * brain restart it says only that the work was cut off: no row names a process
+ * id, and a command can outlive the agent process that started it.
  * `restartCause`, when this brain knows why the previous one ended, names it
  * for a `brain_restart` loss ("DAEX restarted for an update to 1.2.3").
  */
@@ -1025,7 +1027,10 @@ export function formatBackgroundLossNotice(args: {
   const why = args.cause === "brain_restart" && args.restartCause
     ? restartCauseShort(args.restartCause)
     : BACKGROUND_LOSS_CAUSE_COPY[args.cause];
-  return `${count} ended with the agent process (${why}): ${names}${more}. ${BACKGROUND_LOSS_WAKE_COPY[args.wake]}`;
+  const what = args.cause === "brain_restart"
+    ? `${lost.length === 1 ? "was" : "were"} cut off`
+    : "ended with the agent process";
+  return `${count} ${what} (${why}): ${names}${more}. ${BACKGROUND_LOSS_WAKE_COPY[args.wake]}`;
 }
 
 /** Append a note to a pending one; a note already pending is not repeated. */
@@ -1086,14 +1091,14 @@ export function buildRestartNote(args: {
       : `${restarted} since your previous turn.`,
   ];
   if (args.cancelled.length > 0) {
-    lines.push("This background work was cancelled by the restart and is no longer running:");
+    lines.push("The restart cut off this background work, so it will not report back to you. A command from it can still be running on its own:");
     for (const work of args.cancelled.slice(0, RESTART_CANCELLED_WORK_LIMIT)) {
       lines.push(`- ${work.kind}: ${work.label}`);
     }
     if (args.cancelled.length > RESTART_CANCELLED_WORK_LIMIT) {
       lines.push(`- and ${args.cancelled.length - RESTART_CANCELLED_WORK_LIMIT} more`);
     }
-    lines.push("Start again whatever of it you still need.");
+    lines.push("Check what still runs, then start again whatever of it you still need.");
   }
   return lines.join("\n");
 }

@@ -743,10 +743,13 @@ import {
 import { spawnReportingTakenOver } from "../../../shared/sessionSpawnNesting";
 import type { FreeModelsRelay, FreeModelsRelayRegistration } from "../freeModels/freeModelsRelay";
 import {
+  ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE,
+  ADE_FREE_MODELS_SCHEDULED_WORK_PAUSED_NOTICE,
   ADE_FREE_MODELS_SIGN_IN_MESSAGE,
   ADE_FREE_MODELS_UNWATCHED_MESSAGE,
   adeFreeOpenCodeProviderBlock,
 } from "../freeModels/adeFreeModelsLaunch";
+import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
 import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, readCrossMachineRoute, readPresetLaunchTarget } from "./chatLaunchRoute";
 import {
   DAEX_APPS_MCP_SERVER_NAME,
@@ -2562,6 +2565,7 @@ import {
   brainRestartCause,
   brainRestartCauseRun,
   brainStoppingForUpdate,
+  brainUnplannedRestart,
   continueAfterRestartAllowed,
   noteRestartContinuation,
 } from "../runtime/brainUnplannedRestart";
@@ -3787,6 +3791,8 @@ type PersistedChatState = {
   pendingMissedTurnsRange?: PendingMissedTurnsRange;
   /** See ManagedChatSession.claudeFreshThreadPending. */
   claudeFreshThreadPending?: true;
+  /** See ManagedChatSession.freeModelPausedWork. */
+  freeModelPausedWork?: true;
   /** CTO only: see ManagedChatSession.ctoRefreshPending. */
   ctoRefreshPending?: CtoProviderThreadRefreshReason;
   /**
@@ -7834,6 +7840,12 @@ type ManagedChatSession = {
    * brain the old thread. Cleared once a message writes the new thread.
    */
   claudeFreshThreadPending?: boolean;
+  /**
+   * DAEX paused this chat's scheduled work because the chat runs an ADE Free
+   * Model (`pauseScheduledWorkOnFreeModel`). A move to another model lifts
+   * that pause; a pause the person made has no mark, and stays.
+   */
+  freeModelPausedWork?: boolean;
   /**
    * The launch routes a model switch left (see `updateSession`). A persist
    * with no live runtime restores `presetId` / `credentialId` from disk, which
@@ -16133,7 +16145,14 @@ export function createAgentChatService(args: {
   };
 
 
-  const claudeSubprocessReaper = injectedClaudeSubprocessReaper ?? createClaudeSubprocessReaper({ logger });
+  const claudeSubprocessReaper = injectedClaudeSubprocessReaper ?? createClaudeSubprocessReaper({
+    logger,
+    crashedOwner: () => {
+      const pid = brainUnplannedRestart()?.previousPid;
+      const lastAliveMs = brainRestartCause()?.endedAtMs;
+      return pid != null && lastAliveMs != null ? { pid, lastAliveMs } : null;
+    },
+  });
 
   // Materialize the session's attached Linear issues into a per-session context
   // file the spawned agent (ADE chat or CLI) can read without Linear creds.
@@ -16688,6 +16707,63 @@ export function createAgentChatService(args: {
     }
     return null;
   };
+
+  /** Whether the chat runs an ADE Free Model, loaded or not. */
+  const chatRunsAdeFreeModel = (sessionId: string): boolean =>
+    isAdeFreeModelId(managedSessions.get(sessionId)?.session.modelId ?? readPersistedState(sessionId)?.modelId);
+
+  /**
+   * Pause the scheduled work of a chat that runs an ADE Free Model, which
+   * takes no scheduled wake (`adeFreeModelBlockReason`). Refused one at a
+   * time, a recurring wake failed at every occurrence for good, and kept a
+   * cloud computer awake for the next one.
+   */
+  const pauseScheduledWorkOnFreeModel = async (
+    managed: ManagedChatSession,
+    trigger: "model_switch" | "wake" | "restore",
+  ): Promise<void> => {
+    const sessionId = managed.session.id;
+    if (scheduledWorkScheduler?.isSessionPaused(sessionId) !== false) return;
+    await setScheduledWorkPaused({ sessionId, paused: true });
+    managed.freeModelPausedWork = true;
+    persistChatState(managed);
+    logger.info("agent_chat.free_model_scheduled_work_paused", {
+      sessionId,
+      trigger,
+      modelId: managed.session.modelId ?? null,
+    });
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "info",
+      message: ADE_FREE_MODELS_SCHEDULED_WORK_PAUSED_NOTICE,
+    });
+  };
+
+  /**
+   * After a model change: pause the chat's scheduled work on an ADE Free
+   * Model, and lift that pause on any other. Never fails the change, which is
+   * saved already: a wake that comes due on a free model pauses the chat too.
+   */
+  const syncScheduledWorkWithModel = async (managed: ManagedChatSession): Promise<void> => {
+    const sessionId = managed.session.id;
+    try {
+      await scheduledWorkReady;
+      if (isAdeFreeModelId(managed.session.modelId)) {
+        const waits = scheduledWorkScheduler?.list(sessionId)
+          .some((schedule) => schedule.status === "scheduled" && !isHostContinueScheduledWork(schedule));
+        if (waits) await pauseScheduledWorkOnFreeModel(managed, "model_switch");
+      } else if (managed.freeModelPausedWork) {
+        await setScheduledWorkPaused({ sessionId, paused: false });
+        logger.info("agent_chat.free_model_scheduled_work_resumed", { sessionId, modelId: managed.session.modelId ?? null });
+      }
+    } catch (error) {
+      logger.warn("agent_chat.free_model_scheduled_work_sync_failed", { sessionId, error: getErrorMessage(error) });
+    }
+  };
+
+  /** DAEX's own continue after a restart or a usage limit: a one-shot, so a refusal ends it. */
+  const isHostContinueScheduledWork = (schedule: ChatScheduledWorkRecord): boolean =>
+    isUpdateResumeScheduledWork(schedule) || isAutoResumeScheduledWork(schedule);
 
   /**
    * A parent's message to its chat on an ADE Free Model, or null. A parent's
@@ -28553,6 +28629,7 @@ export function createAgentChatService(args: {
       ...(managed.backgroundLossWakePending ? { backgroundLossWakePending: true as const } : {}),
       ...(managed.reportedRestartLossIds?.length ? { reportedRestartLossIds: managed.reportedRestartLossIds } : {}),
       ...(managed.claudeFreshThreadPending ? { claudeFreshThreadPending: true as const } : {}),
+      ...(managed.freeModelPausedWork ? { freeModelPausedWork: true as const } : {}),
       ...(managed.ctoRefreshPending ? { ctoRefreshPending: managed.ctoRefreshPending } : {}),
       // Saved even when empty: a restart then restores what is still untold
       // instead of guessing it from the transcript.
@@ -29282,6 +29359,7 @@ export function createAgentChatService(args: {
             }
           : {}),
         ...(claudeFreshThreadPending ? { claudeFreshThreadPending: true as const } : {}),
+        ...(record.freeModelPausedWork === true ? { freeModelPausedWork: true as const } : {}),
         // The CTO's old backup place, account and pending refresh survive a
         // restart; the session hydrate checks each value before using it.
         ...(typeof record.ctoRefreshPending === "string" ? { ctoRefreshPending: record.ctoRefreshPending } : {}),
@@ -31303,7 +31381,7 @@ export function createAgentChatService(args: {
       resumeHold = hold;
       const willContinue = hold === null;
       const cancelledLine = cancelled.length
-        ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} stopped; the agent is told which.`
+        ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} cut off; the agent is told which.`
         : "";
       // A turn that waited on the person says nothing about the restart: its
       // card still takes the answer, and the answer goes on
@@ -31312,7 +31390,7 @@ export function createAgentChatService(args: {
       const notice = !waitedOnPerson
         ? restartInterruptedNotice({ announceThisTurn, hold, cancelledLine })
         : cancelled.length
-          ? `${BRAND.NAME} restarted and stopped ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
+          ? `${BRAND.NAME} restarted and cut off ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
           : null;
       if (notice) {
         emitChatEvent(managed, {
@@ -40993,6 +41071,7 @@ export function createAgentChatService(args: {
     if (persisted?.backgroundLossWakePending === true) managed.backgroundLossWakePending = true;
     if (persisted?.reportedRestartLossIds?.length) managed.reportedRestartLossIds = [...persisted.reportedRestartLossIds];
     if (persisted?.claudeFreshThreadPending === true) managed.claudeFreshThreadPending = true;
+    if (persisted?.freeModelPausedWork === true) managed.freeModelPausedWork = true;
     if (managed.session.identityKey === "cto") {
       // An older build's backup switch owed the thread a refresh too ("model_fallback").
       const storedRefresh: string | undefined = persisted?.ctoRefreshPending;
@@ -66167,6 +66246,31 @@ export function createAgentChatService(args: {
       ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
       ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
     };
+    // Shutting down, or the database closed under the delivery: a session read
+    // from here would throw outside it, and says nothing about the parent.
+    // Failed, not gone: the outbox keeps the report for the next start.
+    const stoppedByTeardown = (error: unknown): boolean => {
+      if (!serviceDisposed && !isDatabaseClosedError(error)) return false;
+      logger.info("agent_chat.spawn_completion_stopped_by_shutdown", { childSessionId, parentSessionId, childTurnId });
+      delivery.onDeliveryFailed(error);
+      return true;
+    };
+    // The database can also close inside a catch below: the caller still gets
+    // its answer, or the outbox waits for one that never comes.
+    const deliveryHandlerFailed = (error: unknown): void => {
+      let failure = error;
+      try {
+        if (stoppedByTeardown(error)) return;
+      } catch (answerError) {
+        failure = answerError;
+      }
+      logger.warn("agent_chat.spawn_completion_handler_failed", {
+        childSessionId,
+        parentSessionId,
+        childTurnId,
+        error: getErrorMessage(failure),
+      });
+    };
     // The parent's move is being sent, so nothing is written into this copy.
     // A caller with its own retry (`onHeldForMove`: the outbox) is told so.
     // Any other (a tracked CLI child's report keeps no retry) is handed to
@@ -66241,6 +66345,7 @@ export function createAgentChatService(args: {
           delivery.onDelivered?.();
         })
         .catch((error: unknown) => {
+          if (stoppedByTeardown(error)) return;
           // The CLI moved while the wake waited for its prompt.
           const movedLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
           if (movedLock) {
@@ -66260,6 +66365,7 @@ export function createAgentChatService(args: {
           if (isMissingParentError(error, parentSessionId)) delivery.onParentGone("parent_missing_during_delivery");
           else delivery.onDeliveryFailed(error);
         })
+        .catch(deliveryHandlerFailed)
         .finally(() => {
           spawnCompletionDeliveriesInFlight.delete(deliveryKey);
         });
@@ -66382,6 +66488,7 @@ export function createAgentChatService(args: {
       // and reused by a retry.
       let ctoProofLines: string | null | undefined;
       for (let attempt = 1; attempt <= 3; attempt += 1) {
+        if (stoppedByTeardown(lastError)) return;
         try {
           const parent = ensureManagedSession(parentSessionId);
           if (parent.deleted) throw new Error("Parent session was deleted.");
@@ -66616,6 +66723,7 @@ export function createAgentChatService(args: {
           delivery.onDelivered?.();
           return;
         } catch (error) {
+          if (stoppedByTeardown(error)) return;
           // The move committed while this delivery ran. Already back here
           // ("Work here instead") by now: tried again below, like any failure.
           const movedLock = isMovedAwayChatError(error)
@@ -66658,7 +66766,7 @@ export function createAgentChatService(args: {
         }
       }
       delivery.onDeliveryFailed(lastError);
-    })().finally(() => {
+    })().catch(deliveryHandlerFailed).finally(() => {
       spawnCompletionDeliveriesInFlight.delete(deliveryKey);
     });
   };
@@ -67469,11 +67577,11 @@ export function createAgentChatService(args: {
       spawnKind,
       ctoPrNumber,
       onParentGone: (reason) => {
-        if (child.deleted) return;
+        if (child.deleted || serviceDisposed) return;
         noteUnreachableParent(child, deliveryParentSessionId, reason);
       },
       onDeliveryFailed: (lastError) => {
-        if (child.deleted || childHasDeliveryFailureNotice(child, resolvedTurnId)) return;
+        if (child.deleted || serviceDisposed || childHasDeliveryFailureNotice(child, resolvedTurnId)) return;
         emitChatEvent(child, {
           type: "system_notice",
           noticeKind: "warning",
@@ -87132,6 +87240,10 @@ export function createAgentChatService(args: {
     // After the last await above: the turn the caller named is still the one.
     assertExpectedTurn(managed, expandedArgs.expectedTurnId);
     refuseAfterStop();
+    // A message into a running turn never reaches `sendMessage`'s own check: a
+    // scheduled wake must not run an ADE Free Model from the turn's queue.
+    const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
+    if (freeModelBlock) throw new AdeExpectedError(freeModelBlock, "user");
     // A steer into an idle chat starts a turn.
     refreshIntegrationsBeforeTurn(managed);
     // The CTO thread has a steer queue cap of zero. Everything reaching it —
@@ -95345,7 +95457,7 @@ export function createAgentChatService(args: {
         recurring: true,
         ...(routine.reason ? { reason: routine.reason } : {}),
         ...(routine.timeZone ? { timeZone: routine.timeZone } : {}),
-      }, { check: routine.check ?? null, baseline: false, paused: routine.paused === true, recoveryId });
+      }, { check: routine.check ?? null, baseline: false, paused: routine.paused === true, recoveryId, restore: true });
     }
     return true;
   };
@@ -95718,7 +95830,14 @@ export function createAgentChatService(args: {
 
   const createScheduledWork = async (
     args: AgentChatCreateScheduledWorkArgs,
-    internal: { check?: string | null; baseline?: boolean; paused?: boolean; recoveryId?: string } = {},
+    internal: {
+      check?: string | null;
+      baseline?: boolean;
+      paused?: boolean;
+      recoveryId?: string;
+      /** A routine the chat already had: kept on an ADE Free Model, paused, where a new one is refused. */
+      restore?: boolean;
+    } = {},
   ): Promise<AgentChatCreateScheduledWorkResult> => {
     await scheduledWorkReady;
     if (!scheduledWorkScheduler) {
@@ -95752,6 +95871,12 @@ export function createAgentChatService(args: {
       throw new Error(`Scheduled work timeZone must be an IANA time zone such as America/New_York (got ${String(args.timeZone)}).`);
     }
     const managedTarget = chatBacked ? ensureManagedSession(normalizedSessionId) : null;
+    const refuseOnFreeModel = (): void => {
+      if (internal.restore || !isAdeFreeModelId(managedTarget?.session.modelId)) return;
+      logger.info("agent_chat.free_model_scheduled_work_refused", { sessionId: normalizedSessionId });
+      throw new AdeExpectedError(ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE, "user");
+    };
+    refuseOnFreeModel();
     // A CTO routine keeps the person's hour, not the brain's: on a UTC cloud
     // computer "0 9 * * *" would otherwise run at 9am UTC.
     // A chat the CTO started is on the same clock as the CTO.
@@ -95776,6 +95901,8 @@ export function createAgentChatService(args: {
     // A restore skips it: the scheduler's first run is the baseline then, so a
     // routine that is off runs nothing and a failure still wakes once.
     const baseline = check && internal.baseline !== false ? await runRoutineCheck(check) : null;
+    // The check can run for a minute, and the chat can change model meanwhile.
+    refuseOnFreeModel();
 
     const reason = args.reason?.trim();
     const id = internal.recoveryId ?? `action:${normalizedSessionId}:${randomUUID()}`;
@@ -95807,6 +95934,9 @@ export function createAgentChatService(args: {
       } : {}),
     });
     if (managedTarget?.session.identityKey === "cto") markFeatureFound("cto");
+    if (managedTarget && schedule.status === "scheduled" && isAdeFreeModelId(managedTarget.session.modelId)) {
+      await pauseScheduledWorkOnFreeModel(managedTarget, "restore");
+    }
     return {
       item: toScheduledWorkItem(schedule),
       timeZone: timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -96844,6 +96974,15 @@ export function createAgentChatService(args: {
     await scheduledWorkReady;
     if (!scheduledWorkScheduler) {
       throw new Error("Scheduled work is unavailable for this project runtime.");
+    }
+    if (!paused && chatRunsAdeFreeModel(normalizedSessionId)) {
+      throw new AdeExpectedError(ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE, "user");
+    }
+    // Paused or resumed by someone: the free-model pause no longer describes it.
+    const pausedChat = managedSessions.get(normalizedSessionId);
+    if (pausedChat?.freeModelPausedWork) {
+      pausedChat.freeModelPausedWork = false;
+      persistChatState(pausedChat);
     }
     // Record the user's pause before awaiting the scheduler. A manual Resume
     // now may already have cancelled its row, so no row transition would
@@ -99342,6 +99481,9 @@ export function createAgentChatService(args: {
     paused,
   }: AgentChatSetScheduledWorkItemPausedArgs): Promise<AgentChatSetScheduledWorkItemPausedResult> => {
     const existing = await findScheduledRow(sessionId, scheduleId);
+    if (paused !== true && chatRunsAdeFreeModel(existing.sessionId)) {
+      throw new AdeExpectedError(ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE, "user");
+    }
     const updated = await scheduledWorkScheduler!.setSchedulePaused(existing.id, paused === true, { resumeHere: true }) ?? existing;
     return { schedule: toScheduledWorkItem(updated) };
   };
@@ -99357,6 +99499,7 @@ export function createAgentChatService(args: {
     requestedBy,
   }: AgentChatRunScheduledWorkNowArgs): Promise<AgentChatRunScheduledWorkNowResult> => {
     const existing = await findScheduledRow(sessionId, scheduleId);
+    if (chatRunsAdeFreeModel(existing.sessionId)) return { fired: false, reason: ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE };
     return scheduledWorkScheduler!.runNow(existing.id, { byPerson: requestedBy === "person" });
   };
 
@@ -105610,6 +105753,7 @@ export function createAgentChatService(args: {
           : null,
       });
     }
+    if (modelSwitched) await syncScheduledWorkWithModel(managed);
     return removedFallbackChain
       ? { ...managed.session, fallbackChainRemoved: removedFallbackChain }
       : managed.session;
@@ -110709,6 +110853,12 @@ export function createAgentChatService(args: {
           throw error;
         }
         return { complete: true };
+      }
+      // Sent to an ADE Free Model, this wake would only fail. The chat's
+      // scheduled work pauses instead, and the row waits with it.
+      if (!isHostContinueScheduledWork(schedule) && chatRunsAdeFreeModel(schedule.sessionId)) {
+        await pauseScheduledWorkOnFreeModel(ensureManagedSession(schedule.sessionId), "wake");
+        return { retry: true };
       }
       // A computer that just started may not have the account's sign-in yet:
       // get it first, as a queued message does, so the wake doesn't fail on it.
