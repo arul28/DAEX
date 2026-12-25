@@ -24,12 +24,11 @@ import {
 } from "../../desktop/src/shared/types/deviceSources";
 import {
   adeCloudComputerOs,
-  canBorrowCloudRunnerOs,
   cloudRunnerSameOsRefusal,
   isAdeCloudComputer,
   isAdeCloudMac,
 } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { CLOUD_MAC_NAME } from "../../desktop/src/shared/cloudMac";
+import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs } from "../../desktop/src/shared/cloudMac";
 import { DEVICE_PICK_KINDS, isDevicePickKind } from "../../desktop/src/shared/devicePicks";
 import {
   CLOUD_COMPUTER_LIST_BUDGET_MS,

@@ -60,7 +60,7 @@ import {
 } from "../../../shared/devicePicks";
 import type { DevicePickService, WherePlace } from "../devicePicks/devicePickService";
 import { borrowedCloudNeeds, borrowedCloudOff } from "../devicePicks/devicePlaces";
-import { adeCloudComputerOs, canBorrowCloudRunnerOs } from "../adeCloud/cloudComputerRules";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import {
   cardTimeoutMs,
   cardWasDeclined,
@@ -1428,11 +1428,8 @@ export function resolveMobilePlan(input: {
 
     // A Mac of this chat's own, made for it when picked. Another lane's cloud
     // Mac is that lane's: its files and its bill are not this chat's to use.
-    const hostCloudOs = facts.host.isCloudHost
-      ? (facts.host.platform === "darwin" ? "mac" : "linux")
-      : null;
     const cloudMac = facts.cloudMac;
-    if (cloudMac && canBorrowCloudRunnerOs("mac", hostCloudOs)) {
+    if (cloudMac) {
       const name = `${BRAND.CLOUD_NAME} Mac`;
       const off = borrowedCloudOff(cloudMac);
       options.push({
@@ -1440,7 +1437,7 @@ export function resolveMobilePlan(input: {
         label: name,
         subtitle: intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
         eta: cloudMac.ownRunning ? "About 1 min" : "5–10 min",
-        needs: borrowedCloudNeeds(hostCloudOs !== null),
+        needs: borrowedCloudNeeds(facts.host.isCloudHost),
         recommended: !off && lead(),
         cost: {
           kind: "credits",

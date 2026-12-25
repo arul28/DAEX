@@ -20,7 +20,7 @@ import os from "node:os";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 import { CLOUD_MAC_SHAPE, type CloudComputerOs } from "../../../../../account-directory/src/cloud/contract";
-import { isCloudMacInstanceId } from "../../../shared/cloudMac";
+import { canBorrowCloudRunnerOs, isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { cloudMemoryKillResizeHint } from "./cloudMemoryKillNotice";
 
 /** Whether a cloud computer's id is a DAEX Cloud Mac's. */
@@ -45,19 +45,6 @@ export function isAdeCloudMac(env: NodeJS.ProcessEnv = process.env): boolean {
 export function adeCloudComputerOs(env: NodeJS.ProcessEnv = process.env): CloudComputerOs | null {
   if (!isAdeCloudComputer(env)) return null;
   return isAdeCloudMac(env) ? "mac" : "linux";
-}
-
-/**
- * Whether a chat on this computer may borrow a DAEX Cloud runner of `targetOs`.
- * On the person's own machine (`hostCloudOs === null`), both Linux and Mac are
- * allowed. On a DAEX Cloud computer, only the other OS is allowed: borrowing
- * the same OS as the computer the chat already runs on stays refused.
- */
-export function canBorrowCloudRunnerOs(
-  targetOs: CloudComputerOs,
-  hostCloudOs: CloudComputerOs | null = adeCloudComputerOs(),
-): boolean {
-  return hostCloudOs === null || hostCloudOs !== targetOs;
 }
 
 /**

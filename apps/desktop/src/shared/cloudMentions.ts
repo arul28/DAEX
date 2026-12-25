@@ -17,6 +17,7 @@
 // parsing work uniformly without false-matching plain `@cloud` words in prose.
 
 import { BRAND } from "./brand";
+import { canBorrowCloudRunnerOs } from "./cloudMac";
 import { CLOUD_TIER_IDS, isCloudTierId, type CloudTierId } from "./cloudTiers";
 
 export const CLOUD_MENTION_OSES = ["linux", "mac"] as const;
@@ -204,7 +205,7 @@ export function buildCloudMentionDetail(
       ? `Ignored from the chip: size "${normalized.ignoredSize}" (${BRAND.CLOUD_NAME} Mac has one fixed spec).`
       : `Ignored from the chip: size "${normalized.ignoredSize}" (valid sizes: auto, ${CLOUD_TIER_IDS.join(", ")}); using Auto.`
     : null;
-  const sameCloudOs = hostCloudOs !== null && hostCloudOs === normalized.os;
+  const sameCloudOs = hostCloudOs !== null && !canBorrowCloudRunnerOs(normalized.os, hostCloudOs);
   const headerLine = `The user explicitly tagged ${BRAND.CLOUD_NAME} (${cloudMentionOsLabel(normalized.os)}${normalized.os === "linux" ? `, size: ${cloudMentionSizeLabel(normalized.size)}` : ""}).`;
   const separateLaneLine = `- Only if the user explicitly asks to start a whole separate lane/agent on ${BRAND.CLOUD_NAME}: \`${BRAND.CLI} chat create --machine cloud ${runnerFlags} --provider <p> --model <id> --prompt "<task>"\`.`;
 

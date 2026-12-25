@@ -7,7 +7,7 @@
 import { applePlanPriceKey, type ApplePlanCardOption, type MobilePlanFacts } from "../../../shared/applePlan";
 import { BRAND } from "../../../shared/brand";
 import { cloudRateText } from "../../../shared/cloudAdPriceWords";
-import type { CloudComputerOs } from "../../../shared/cloudMac";
+import { canBorrowCloudRunnerOs, type CloudComputerOs } from "../../../shared/cloudMac";
 import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
   CLOUD_PLACE_LABEL,
@@ -19,7 +19,6 @@ import {
   type DevicePlaceId,
 } from "../../../shared/devicePicks";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
-import { canBorrowCloudRunnerOs } from "../adeCloud/cloudComputerRules";
 import type { WherePlace } from "./devicePickService";
 
 /** One of the account's computers, as the account directory lists it. */

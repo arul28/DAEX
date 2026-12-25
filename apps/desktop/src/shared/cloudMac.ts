@@ -34,6 +34,15 @@ export { CLOUD_MAC_START_WORDS } from "../../../account-directory/src/cloud/cont
 
 export const CLOUD_MAC_NAME = `${BRAND.CLOUD_NAME} Mac`;
 
+/**
+ * Whether a chat may borrow a cloud computer of `targetOs`: either one from the
+ * person's own machine (`hostCloudOs` null), and only the other OS from a cloud
+ * computer. A second computer of the same OS stays refused.
+ */
+export function canBorrowCloudRunnerOs(targetOs: CloudComputerOs, hostCloudOs: CloudComputerOs | null): boolean {
+  return hostCloudOs !== targetOs;
+}
+
 /** The account's Mac offer, or null: no Mac shows while the catalog leaves it out. */
 export function cloudMacOfferOf(account: Pick<CloudAccountState, "catalog"> | null | undefined): CloudMacOffer | null {
   const offer = (account?.catalog as { mac?: CloudMacOffer } | undefined)?.mac;

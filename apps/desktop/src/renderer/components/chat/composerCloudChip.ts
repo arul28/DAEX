@@ -17,7 +17,7 @@ import { Cloud } from "@phosphor-icons/react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
-import { cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText } from "../../../shared/cloudMac";
+import { canBorrowCloudRunnerOs, cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText } from "../../../shared/cloudMac";
 import {
   cloudMentionOsLabel,
   cloudMentionSizeLabel,
@@ -104,7 +104,7 @@ export function composerCloudInfo(
 }
 
 function isSameHostCloudOs(os: CloudMentionOs, info: ComposerCloudInfo): boolean {
-  return info.hostCloudOs != null && info.hostCloudOs === os;
+  return !canBorrowCloudRunnerOs(os, info.hostCloudOs ?? null);
 }
 
 /** Segments editable on this chip, in Tab order. Mac has one fixed spec, so no Size segment. */
