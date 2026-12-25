@@ -57,12 +57,33 @@ final class MachineDesktopLifecycleTests: XCTestCase {
     }
     try await picture(1688, 1200)
     session.displayMode = "virtual"
+    session.beginDisplayChange(virtualFit: nil)
     session.confirmDisplayChange(.init(displayMode: "shared", ok: true, width: 1512, height: 982))
     let bounds = try XCTUnwrap(session.requestedFit)
     XCTAssertEqual(bounds, CGSize(width: 1512, height: 982))
     XCTAssertFalse(session.hasPictureForDisplay(bounds))
     try await picture(2560, 1662)
     XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    session.clearPendingDisplayChange()
+    // Same-aspect switch (16:10 virtual → 16:10 shared Retina) must still wait for a new picture.
+    try await picture(1280, 800)
+    session.displayMode = "virtual"
+    session.beginDisplayChange(virtualFit: nil)
+    session.confirmDisplayChange(.init(displayMode: "shared", ok: true, width: 1440, height: 900))
+    let sameAspectBounds = try XCTUnwrap(session.requestedFit)
+    XCTAssertFalse(session.hasPictureForDisplay(sameAspectBounds))
+    try await picture(2880, 1800)
+    XCTAssertTrue(session.hasPictureForDisplay(sameAspectBounds))
+    session.clearPendingDisplayChange()
+    // New picture arriving before the subscribe reply must satisfy the transition immediately.
+    try await picture(1280, 800)
+    session.displayMode = "virtual"
+    session.beginDisplayChange(virtualFit: nil)
+    try await picture(2880, 1800)
+    session.confirmDisplayChange(.init(displayMode: "shared", ok: true, width: 1440, height: 900))
+    XCTAssertTrue(session.hasPictureForDisplay(sameAspectBounds))
+    session.clearPendingDisplayChange()
+    session.beginDisplayChange(virtualFit: CGSize(width: 1512, height: 982))
     session.confirmDisplayChange(.init(displayMode: "virtual", ok: true, width: 1512, height: 982))
     XCTAssertFalse(session.hasPictureForDisplay(bounds))
     try await picture(1512, 982)

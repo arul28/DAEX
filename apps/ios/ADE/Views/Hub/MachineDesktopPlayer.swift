@@ -323,7 +323,7 @@ struct MachineDesktopPlayer: View {
     .onChange(of: lease.controlling) { _, controlling in
       guard !isPreview else { return }
       if !controlling {
-        controller.session.requestedFit = nil
+        controller.session.clearPendingDisplayChange()
         if fileSend.controlEnded() { lease.notice = nil }
         else { fileSend.dismissStatus() }
       }
@@ -799,14 +799,14 @@ struct MachineDesktopPlayer: View {
                 try await Task.sleep(for: .milliseconds(250))
                 continue
               }
-              current.requestedFit = nil
+              current.clearPendingDisplayChange()
               release()
               failure = "The display changed size. Take control again once the picture matches."
             }
           }
           if ((changed && !requested) || !controlAvailable) && (lease.controlling || lease.busy) { release() }
           if changed { display = size }
-          if requested { current.requestedFit = nil }
+          if requested { current.clearPendingDisplayChange() }
           current.remappingInput = false
           return
         }
@@ -911,8 +911,7 @@ private struct MachineDisplaySizing: View {
       "displayMode": next.virtual ? "virtual" : "shared"
     ]
     if next.virtual { args["fit"] = ["width": next.width, "height": next.height] }
-    session.requestedFit = next.virtual ? fit : nil
-    session.remappingInput = true
+    session.beginDisplayChange(virtualFit: next.virtual ? fit : nil)
     do {
       let raw = try await target.call("streamSubscribe", args, using: service)
       guard session.displaySubscription == next.subscription else { return }
@@ -924,7 +923,7 @@ private struct MachineDisplaySizing: View {
       }
     } catch {
       guard session.displaySubscription == next.subscription else { return }
-      session.requestedFit = nil
+      session.clearPendingDisplayChange()
       if request == next {
         session.wantsVirtualDisplay = session.displayMode == "virtual"
         notice("Couldn’t change the display. Check the connection and try again.")

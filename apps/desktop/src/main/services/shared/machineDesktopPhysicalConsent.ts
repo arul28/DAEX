@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { writeFileAtomic } from "../state/durableFile";
+import { releaseLockFile, tryClaimLockFile } from "./lockFile";
 
 export type MachineDesktopPhysicalConsent = {
   /** Desktop sign-in is scoped to verified pairings for that exact account. */
@@ -59,41 +60,101 @@ export function effectivePhysicalConsent(
 }
 
 // Both native Stop buttons delete the grant. Keep a separate, durable decision
-// so that a later sign-in cannot silently undo Stop, Off, an expiry or view-only.
-function markConfigured(file: string, exclusive = false): void {
+// so that a later sign-in or launch cannot silently undo Stop, Off, an expiry or view-only.
+const CONSENT_LOCK_WAIT_MS = 2_000;
+const CONSENT_LOCK_RETRY_MS = 15;
+const CONSENT_LOCK_BEING_DELETED_MS = 1_000;
+const syncSleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+function consentLockContention(): (error: unknown) => boolean {
+  let deniedSinceMs: number | null = null;
+  return (error) => {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const isWindows = process.platform === "win32";
+    if (isWindows && (code === "EPERM" || code === "EACCES")) {
+      deniedSinceMs ??= performance.now();
+      return performance.now() - deniedSinceMs < CONSENT_LOCK_BEING_DELETED_MS;
+    }
+    deniedSinceMs = null;
+    return code === "EEXIST" || (isWindows && code === "EBUSY");
+  };
+}
+
+/** Serializes automatic enrollment with explicit Turn Off / View Only / timed writes. */
+function withConsentLock<T>(file: string, task: () => T): T {
+  const lockPath = `${file}.lock`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = performance.now() + CONSENT_LOCK_WAIT_MS;
+  const isContention = consentLockContention();
+  let claim = tryClaimLockFile(lockPath, isContention, { heldBriefly: true });
+  while ("heldError" in claim) {
+    if (performance.now() >= deadline) {
+      throw Object.assign(new Error(`Timed out waiting for screen sharing consent lock at ${lockPath}.`), {
+        code: "ETIMEDOUT",
+        cause: claim.heldError,
+      });
+    }
+    Atomics.wait(syncSleepCell, 0, 0, CONSENT_LOCK_RETRY_MS);
+    claim = tryClaimLockFile(lockPath, isContention, { heldBriefly: true });
+  }
+  try {
+    return task();
+  } finally {
+    releaseLockFile(claim);
+  }
+}
+
+function markConfiguredUnlocked(file: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file + ".configured", "", { flag: exclusive ? "wx" : "a", mode: 0o600 });
+  fs.writeFileSync(file + ".configured", "", { flag: "a", mode: 0o600 });
+}
+
+function writeConsentFileUnlocked(file: string, consent: MachineDesktopPhysicalConsent, now: number = Date.now()): void {
+  writeFileAtomic(file, `${JSON.stringify({
+    version: 1,
+    allow: true,
+    accountOwnerUserId: consent.accountOwnerUserId,
+    control: consent.control,
+    systemAudio: consent.systemAudio === true,
+    expiresAtMs: consent.expiresAtMs,
+    grantedAt: new Date(now).toISOString(),
+  }, null, 2)}\n`, { mode: 0o600 });
 }
 
 /** Migrate legacy grants before a native Stop can remove the only record of the decision. */
 export function rememberPhysicalConsent(adeDir: string): boolean {
   const file = physicalConsentPath(adeDir);
   if (!fs.existsSync(file)) return false;
-  markConfigured(file);
-  return true;
+  return withConsentLock(file, () => {
+    if (!fs.existsSync(file)) return false;
+    markConfiguredUnlocked(file);
+    return true;
+  });
 }
 
 export function connectAccountScreens(adeDir: string, userId: string): boolean {
   const trimmed = userId.trim();
+  if (!trimmed) return false;
   const file = physicalConsentPath(adeDir);
-  if (!trimmed || rememberPhysicalConsent(adeDir)) return false;
-  try {
-    markConfigured(file, true);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  }
-  try {
-    writePhysicalConsent(adeDir, { accountOwnerUserId: trimmed, control: true, systemAudio: true, expiresAtMs: null });
-    return true;
-  } catch (error) {
-    try {
-      if (!fs.existsSync(file)) fs.rmSync(file + ".configured", { force: true });
-    } catch {
-      // Preserve the write failure so the caller logs it.
+  // `.configured` is never deleted, so already-decided machines return without locking.
+  if (fs.existsSync(file + ".configured")) return false;
+  return withConsentLock(file, () => {
+    if (fs.existsSync(file)) {
+      markConfiguredUnlocked(file);
+      return false;
     }
-    throw error;
-  }
+    if (fs.existsSync(file + ".configured")) return false;
+    // Write the grant before the durable marker so a failed write neither leaves
+    // an orphaned marker nor needs to delete `.configured`.
+    writeConsentFileUnlocked(file, {
+      accountOwnerUserId: trimmed,
+      control: true,
+      systemAudio: true,
+      expiresAtMs: null,
+    });
+    markConfiguredUnlocked(file);
+    return true;
+  });
 }
 
 /**
@@ -126,23 +187,19 @@ export function enrollSignedInAccountScreens(args: {
 
 export function writePhysicalConsent(adeDir: string, consent: MachineDesktopPhysicalConsent, now: number = Date.now()): void {
   const file = physicalConsentPath(adeDir);
-  markConfigured(file);
-  writeFileAtomic(file, `${JSON.stringify({
-    version: 1,
-    allow: true,
-    accountOwnerUserId: consent.accountOwnerUserId,
-    control: consent.control,
-    systemAudio: consent.systemAudio === true,
-    expiresAtMs: consent.expiresAtMs,
-    grantedAt: new Date(now).toISOString(),
-  }, null, 2)}\n`, { mode: 0o600 });
+  withConsentLock(file, () => {
+    markConfiguredUnlocked(file);
+    writeConsentFileUnlocked(file, consent, now);
+  });
 }
 
 /** True when there was a permission to remove. Throws when it could not be removed. */
 export function clearPhysicalConsent(adeDir: string): boolean {
   const file = physicalConsentPath(adeDir);
-  markConfigured(file);
-  const existed = fs.existsSync(file);
-  fs.rmSync(file, { force: true });
-  return existed;
+  return withConsentLock(file, () => {
+    markConfiguredUnlocked(file);
+    const existed = fs.existsSync(file);
+    fs.rmSync(file, { force: true });
+    return existed;
+  });
 }
