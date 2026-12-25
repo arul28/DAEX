@@ -2,13 +2,20 @@ import type { TerminalSessionSummary } from "../../../shared/types";
 import type { NotchEventKind } from "../../../shared/notch";
 import { buildWorkNesting, parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
 import { canonicalInputFromSummary, effectiveSessionFilingBuckets, sessionCanonicalUiState } from "../../lib/terminalAttention";
-import { summarizeLaneFocus, workFocusQueueBuckets } from "../terminals/workLaneFocus";
+import { resolveEffectiveLead } from "../leads/leadApi";
+import { collectOwnedOutsideLaneIds, summarizeLaneFocus, workFocusQueueBuckets } from "../terminals/workLaneFocus";
 
 /**
  * Focus's top area for one machine, by Focus's own rules (`workLaneFocus`),
  * over the same rows Work lists. `atRest` is the same area with no lane folded:
  * a chat that rests in a busy lane is not on the desk yet, but it has not
  * started anything new either.
+ *
+ * Lane folding is ownership-aware, exactly as the sidebar's
+ * `laneFocusByLaneId` is (`collectOwnedOutsideLaneIds`): active Leads and
+ * Workstream Group members live outside their ungrouped lane, so a running one
+ * must not fold that lane here while the sidebar leaves it unfolded — that
+ * mismatch swallowed the Done notification for a chat already on the desk.
  */
 export function focusDesk(args: {
   sessions: readonly TerminalSessionSummary[];
@@ -20,20 +27,34 @@ export function focusDesk(args: {
 }): { desk: ReadonlySet<string>; atRest: ReadonlySet<string> } {
   const { sessions, seenAtBySessionId, nowMs } = args;
   const filingBuckets = effectiveSessionFilingBuckets(sessions, nowMs);
-  const nestedSessionIds = buildWorkNesting(sessions, { nowMs }).excludedTopLevelIds;
+  const nesting = buildWorkNesting(sessions, { nowMs });
+  const nestedSessionIds = nesting.excludedTopLevelIds;
   const busySubagentParentIds = parentsWithBusySubagents(sessions, nowMs);
   const byLane = new Map<string, TerminalSessionSummary[]>();
+  const sessionById = new Map<string, TerminalSessionSummary>();
+  const activeLeadIds = new Set<string>();
   for (const session of sessions) {
     const lane = byLane.get(session.laneId);
     if (lane) lane.push(session);
     else byLane.set(session.laneId, [session]);
+    sessionById.set(session.id, session);
+    const bucket = filingBuckets.get(session.id);
+    if (session.archivedAt || bucket === "snoozed" || bucket === "settled") continue;
+    if (resolveEffectiveLead(session.id, session.lead)) activeLeadIds.add(session.id);
   }
+  const ownedOutsideLaneIds = new Set<string>();
+  collectOwnedOutsideLaneIds({ sessions, nesting, activeLeadIds, sessionById, into: ownedOutsideLaneIds });
   const shared = { filingBuckets, seenAtBySessionId, nestedSessionIds, busySubagentParentIds, nowMs };
   const foldedLaneIds = new Set<string>();
   for (const [laneId, lane] of byLane) {
     if (args.isPinned(laneId)) continue;
+    // Active Leads and Workstream Group members (plus what is filed under them)
+    // are drawn outside this ungrouped lane, so they do not decide its fold.
+    const focusRoster = ownedOutsideLaneIds.size > 0
+      ? lane.filter((session) => !ownedOutsideLaneIds.has(session.id))
+      : lane;
     // A lane's PR wait only tells Working from Waiting, and both fold alike.
-    if (summarizeLaneFocus({ ...shared, sessions: lane, laneWaiting: false, launching: args.launching.get(laneId) ?? 0 }).folds) {
+    if (summarizeLaneFocus({ ...shared, sessions: focusRoster, laneWaiting: false, launching: args.launching.get(laneId) ?? 0 }).folds) {
       foldedLaneIds.add(laneId);
     }
   }

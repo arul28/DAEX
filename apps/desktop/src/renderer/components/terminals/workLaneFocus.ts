@@ -42,7 +42,7 @@
  * testable without mounting a list.
  */
 import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../../shared/types";
-import { isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { attachedShellNestParentId, isChatToolType, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import { scheduledWakeState, sessionTurnStallMs } from "../../../shared/sessionStatusPresentation";
 import { canonicalInputFromSummary, sessionCanonicalUiState, type SessionFilingBucket } from "../../lib/terminalAttention";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
@@ -626,6 +626,58 @@ export function selectFocusQueueSlices(args: {
     ? sessions.filter((session) => activeLeadOwnedIds.has(session.id))
     : EMPTY_FOCUS_SESSIONS;
   return { ungrouped, unfoldedGroup, leads };
+}
+
+/**
+ * Add to `into` every session of one roster that Work draws OUTSIDE its
+ * ungrouped lane: an active Lead on the top Leads shelf, a top-level
+ * Workstream Group member, and every nested subagent or attached shell filed
+ * under either one.
+ *
+ * One rule, shared by the sidebar (`laneFocusByLaneId`) and the Notch desk
+ * (`focusDesk`), so a running grouped chat or Lead cannot fold an ungrouped
+ * lane on one surface while the other leaves it unfolded — which is how a Done
+ * notification went missing for a chat Focus was already showing. Call it once
+ * per roster (local, then each foreign machine's) with that roster's own
+ * nesting.
+ */
+export function collectOwnedOutsideLaneIds(args: {
+  sessions: readonly TerminalSessionSummary[];
+  /** This roster's nesting; omitted when a foreign row has none. */
+  nesting?: {
+    excludedTopLevelIds: ReadonlySet<string>;
+    nestedChildToRootParentId: ReadonlyMap<string, string>;
+  };
+  /** Leads that sit on the top Leads shelf (unarchived, unsnoozed, unsettled). */
+  activeLeadIds: ReadonlySet<string>;
+  /** Every session in scope, by id, for resolving a nested row's root parent. */
+  sessionById: ReadonlyMap<string, TerminalSessionSummary>;
+  into: Set<string>;
+}): void {
+  const excluded = args.nesting?.excludedTopLevelIds ?? EMPTY_FOCUS_ID_SET;
+  const nestedToRoot = args.nesting?.nestedChildToRootParentId;
+  for (const session of args.sessions) {
+    if (args.activeLeadIds.has(session.id)) {
+      args.into.add(session.id);
+      continue;
+    }
+    if (!excluded.has(session.id)) {
+      if (session.workGroup) args.into.add(session.id);
+      continue;
+    }
+    const rawRootParentId = nestedToRoot?.get(session.id)
+      ?? (nestedToRoot ? attachedShellNestParentId(session, nestedToRoot) : null);
+    const rootParentId = unwrapParentSessionId(rawRootParentId);
+    if (!rootParentId) continue;
+    if (args.activeLeadIds.has(rootParentId)) {
+      args.into.add(session.id);
+      continue;
+    }
+    const rootParent = args.sessionById.get(rootParentId);
+    if (rootParent?.workGroup && !excluded.has(rootParentId)) {
+      args.into.add(session.id);
+    }
+  }
 }
 
 export type AppendFocusQueueSlicesArgs = Omit<WorkFocusQueueArgs, "sessions" | "foldedLaneIds"> & {

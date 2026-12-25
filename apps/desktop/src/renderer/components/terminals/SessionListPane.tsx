@@ -82,6 +82,7 @@ import { LaneFocusStatusDot } from "./LaneFocusStatusDot";
 import {
   EMPTY_WORK_SEEN_AT,
   appendFocusQueueSlices,
+  collectOwnedOutsideLaneIds,
   countDoneAgentSessions,
   floatReturnedLanes,
   isWorkRowSeen,
@@ -2451,32 +2452,13 @@ export const SessionListPane = React.memo(function SessionListPane({
     const collectOwned = (
       sessions: readonly TerminalSessionSummary[],
       nesting: WorkNesting<TerminalSessionSummary> | undefined,
-    ) => {
-      const excluded = nesting?.excludedTopLevelIds ?? EMPTY_STRING_SET;
-      const nestedToRoot = nesting?.nestedChildToRootParentId;
-      for (const session of sessions) {
-        if (unfilteredActiveLeadIdSet.has(session.id)) {
-          owned.add(session.id);
-          continue;
-        }
-        if (!excluded.has(session.id)) {
-          if (session.workGroup) owned.add(session.id);
-          continue;
-        }
-        const rawRootParentId = nestedToRoot?.get(session.id)
-          ?? (nestedToRoot ? attachedShellNestParentId(session, nestedToRoot) : null);
-        const rootParentId = unwrapParentSessionId(rawRootParentId);
-        if (!rootParentId) continue;
-        if (unfilteredActiveLeadIdSet.has(rootParentId)) {
-          owned.add(session.id);
-          continue;
-        }
-        const rootParent = clockSessionById.get(rootParentId);
-        if (rootParent?.workGroup && !excluded.has(rootParentId)) {
-          owned.add(session.id);
-        }
-      }
-    };
+    ) => collectOwnedOutsideLaneIds({
+      sessions,
+      nesting,
+      activeLeadIds: unfilteredActiveLeadIdSet,
+      sessionById: clockSessionById,
+      into: owned,
+    });
     collectOwned(allSessionsUnfiltered, unfilteredNesting);
     for (const row of foreignRows) {
       collectOwned(row.sessions, unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`));
