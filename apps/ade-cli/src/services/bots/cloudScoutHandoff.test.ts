@@ -48,6 +48,8 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
   const rows = new Map<string, { scope: string; key: string; value: unknown; updatedAt: string }>();
   let revision = 0;
   const account = { online: true, confirms: true, takesWrites: true };
+  /** Whether the account still has the old computer; an error: it can't be asked. */
+  const old: { there: boolean | Error } = { there: false };
   /** Runs before each read of the account's settings answers. */
   const onSync = { run: () => {} };
   const put = (key: string, value: unknown) => {
@@ -126,12 +128,16 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
     arriving: () => cloudScoutsArriving(root),
     clearArriving: deps.clearArriving,
     leftAskFile: cloudScoutsToTakeFile(root),
+    computerThere: async (instanceId) => {
+      if (old.there instanceof Error) throw old.there;
+      return old.there && instanceId === OLD.instanceId;
+    },
     holdAwake: async (work) => await work(),
     logger,
     now: () => new Date(NOW),
   });
   return {
-    ...deps, account, arrive, chats, dbPath, handoff, log, memoryDir, noteFilesMoved, onSync, openProjects, put, root, setHome, setRunOn, stateDir,
+    ...deps, account, old, arrive, chats, dbPath, handoff, log, memoryDir, noteFilesMoved, onSync, openProjects, put, root, setHome, setRunOn, stateDir,
     home: (botId: BotId) => rows.get(botSettingKey("home", botId))!.value as BotHome,
     status: (botId: BotId) => rows.get(botSettingKey("status", botId))!.value as BotStatus,
   };
@@ -203,6 +209,9 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     c.account.confirms = false;
     expect(await c.handoff().adopt(ASK)).toMatchObject({ ok: false, retry: true });
     expect(c.setRunOn).not.toHaveBeenCalled();
+    // The move may still be undone: this computer isn't that Scout's own yet.
+    const own = () => ownCloudScoutId({ stateDir: c.stateDir, cloudInstanceId: "inst-new", logger, env: {} });
+    expect(own()).toBeNull();
 
     Object.assign(c.account, { online: true, confirms: true });
     c.arrive();
@@ -210,8 +219,11 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     // The brain restarted in between: only what is on the disk and on the account is left of the first run.
     expect(await c.handoff().adopt(ASK)).toEqual({ ok: true, scouts: [OWN], warnings: [] });
 
-    expect(c.log).toEqual(["wakes", "arrived", "wakes"]);
+    // Hosted by this run: the first one ended before that.
+    expect(c.log).toEqual(["wakes", "hosted", "arrived", "wakes"]);
+    expect(c.hostMovedScout.mock.calls).toEqual([[OWN, null]]);
     expect(c.home(OWN)).toMatchObject(HERE);
+    expect(own()).toBe(OWN);
     // Nothing on the account names the old computer any more, yet its automations are found.
     expect(c.setRunOn.mock.calls).toEqual([[{ id: "rule-old" }]]);
   });
@@ -262,6 +274,16 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     expect(c.log).not.toContain(`home:${OWN}`);
   });
 
+  it("a Scout that came to the old computer while the others were looked at isn't left behind", async () => {
+    const c = computer({ [OWN]: onOld, [GUEST]: onMac });
+    c.openProjects.mockImplementationOnce(async () => { c.setHome(GUEST, onOld); return []; });
+
+    expect(await c.handoff().adopt(ASK)).toMatchObject({ ok: false, retry: true });
+    expect([c.home(OWN), c.home(GUEST)]).toEqual([onOld, onOld]);
+
+    expect(await c.handoff().adopt(ASK)).toEqual({ ok: true, scouts: [OWN, GUEST], warnings: [] });
+  });
+
   it("a Scout whose account copy has more than what arrived goes on from that copy", async () => {
     const c = computer();
     c.noteFilesMoved.mockResolvedValueOnce(false);
@@ -293,7 +315,8 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
 
     expect(await c.handoff().adopt(ASK)).toEqual({ ok: true, scouts: [OWN, GUEST], warnings: [`from_copy:${OWN}`] });
 
-    expect(c.hostMovedScout.mock.calls).toEqual([[OWN, expect.objectContaining({ sessionId })], [GUEST, null]]);
+    // Its conversation is still on the Mac: the old computer never had it.
+    expect(c.hostMovedScout.mock.calls).toEqual([[OWN, { cloudInstanceId: null, deviceId: "dev-mac", machineKey: null, sessionId }], [GUEST, null]]);
   });
 
   it("with the old computer gone, takes a Scout whose files are broken from its account copy, and keeps the broken database aside", async () => {
@@ -337,6 +360,25 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
         await until(() => reads > before);
       }
       await until(() => vi.getTimerCount() === 1);
+    });
+
+    it("takes nothing from an old computer that is there after all, or while nobody can say, and stops asking after a day", async () => {
+      const c = computer();
+      leaveAsk(c);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const waits = async () => { await until(() => vi.getTimerCount() === 1); expect([c.home(OWN), c.log]).toEqual([onOld, []]); };
+      c.old.there = new Error("offline");
+      c.handoff().finishLeft();
+      await waits();
+      c.old.there = true;
+      vi.advanceTimersByTime(60_000);
+      await waits();
+
+      const yesterday = new Date(Date.parse(NOW) - 25 * 60 * 60_000);
+      fs.utimesSync(cloudScoutsToTakeFile(c.root), yesterday, yesterday);
+      vi.advanceTimersByTime(5 * 60_000);
+      await until(() => !cloudScoutsArriving(c.root));
+      expect([c.home(OWN), vi.getTimerCount()]).toEqual([onOld, 0]);
     });
 
     it.each([["once the account answers", false], ["after a restart", true]])("finishes by itself %s", async (_label, restarts) => {

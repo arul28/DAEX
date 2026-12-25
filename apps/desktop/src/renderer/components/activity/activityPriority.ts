@@ -175,10 +175,6 @@ function activityHeadlineFromCounts(counts: ActivitySectionCounts): string {
   return leading ? activityCountPhrase(leading, counts[leading]) : "All clear";
 }
 
-export function activityHeadline(input: ActivityItemsInput, now = Date.now()): string {
-  return summarizeActivityHeaderMeta(input, now).headline;
-}
-
 export type ActivityHeaderMeta = {
   counts: ActivitySectionCounts;
   needsYouCount: number;
@@ -246,35 +242,6 @@ export type ActivityOfflineMachine = {
   lastSeenAt: string | null;
   itemCount: number;
 };
-
-/**
- * Which machines the last-known-state note is actually about. Presence is
- * folded onto every item by the store, so the roster is derived from the rows
- * on screen rather than plumbed separately — a machine with nothing filed is
- * not something the note needs to explain.
- */
-export function activityOfflineMachines(
-  input: ActivityItemsInput,
-  now = Date.now(),
-): ActivityOfflineMachine[] {
-  const byKey = new Map<string, ActivityOfflineMachine>();
-  for (const item of activityLiveItems(input, now)) {
-    if (item.machine.online) continue;
-    const existing = byKey.get(item.machine.machineKey);
-    if (existing) {
-      existing.itemCount += 1;
-      continue;
-    }
-    byKey.set(item.machine.machineKey, {
-      machineKey: item.machine.machineKey,
-      accountMachineKey: item.machine.accountMachineKey ?? null,
-      name: item.machine.name,
-      lastSeenAt: item.machine.lastSeenAt,
-      itemCount: 1,
-    });
-  }
-  return [...byKey.values()].sort((left, right) => left.name.localeCompare(right.name));
-}
 
 export type ActivitySummary = {
   /** Every section, always, in board order. Agent items only. */

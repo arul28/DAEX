@@ -51,7 +51,7 @@ final class BackgroundInput {
         init(pid: pid_t, windowId: UInt32, frame: CGRect, panelPart: WindowHitCandidate? = nil) {
             self.pid = pid
             self.windowId = windowId
-            receiver = panelPart ?? WindowHitCandidate(pid: pid, frame: frame, minimized: false, windowId: windowId)
+            receiver = panelPart ?? WindowHitCandidate(pid: pid, frame: frame, windowId: windowId)
         }
 
         func isOwned(by pid: pid_t) -> Bool { pid == self.pid || pid == receiver.pid }

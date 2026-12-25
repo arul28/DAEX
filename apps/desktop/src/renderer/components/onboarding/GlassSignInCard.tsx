@@ -70,6 +70,7 @@ export function GlassSignInCard({
   onSignedIn,
   sessionState = "signed_out",
   subtitle,
+  callbackFailure,
   clerk,
   invite = false,
   promoCode,
@@ -79,6 +80,8 @@ export function GlassSignInCard({
   sessionState?: AdeAccountSessionState;
   /** Replaces the default line under the title (a notice still wins). */
   subtitle?: string;
+  /** Why the browser sign-in that just came back failed. Shown until the person tries again. */
+  callbackFailure?: string | null;
   clerk?: ClerkSignInSetup;
   /**
    * Offer the optional invite field (`SignInInviteField`) on the desktop gate
@@ -108,6 +111,11 @@ export function GlassSignInCard({
     sessionState,
   });
   const blocked = busy || !configured;
+  const [triedAgain, setTriedAgain] = useState(false);
+  const onAttempt = useCallback(() => setTriedAgain(true), []);
+  useEffect(() => {
+    if (busy) onAttempt();
+  }, [busy, onAttempt]);
   // The browser sign-in owns the primary button while it runs: one spinner,
   // with Cancel and the link right under it.
   const loginActive = phase === "starting" || phase === "awaiting";
@@ -148,8 +156,15 @@ export function GlassSignInCard({
         </div>
       ) : null}
 
+      {callbackFailure && configured && !triedAgain ? (
+        <div className="ade-glass-notice" role="alert" data-testid="sign-in-callback-failure">
+          <WarningCircle size={16} weight="fill" color={COLORS.warning} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>{callbackFailure}</span>
+        </div>
+      ) : null}
+
       {showClerk && clerkHere ? (
-        <ClerkSignInPanel setup={clerkHere} onUnavailable={onClerkUnavailable} />
+        <ClerkSignInPanel setup={clerkHere} onUnavailable={onClerkUnavailable} onAttempt={onAttempt} />
       ) : unreadable ? (
         <div style={{ marginTop: 26, display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
           {repair.available ? (

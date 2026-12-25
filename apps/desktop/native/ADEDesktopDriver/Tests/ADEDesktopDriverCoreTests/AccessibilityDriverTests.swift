@@ -337,6 +337,47 @@ final class AccessibilityDriverTests: XCTestCase {
         }
     }
 
+    /// The keys of an app go to its key window. A field of another window took the focus of
+    /// its own, and the text went to the window of the user.
+    func testANativeFieldGetsKeysOnlyInTheKeyWindow() throws {
+        let app = NSApplication.shared
+        // A field with no value to set, which the app names as focused, as Chromium does.
+        let keys = try WebKitWindow(isWebKit: false)
+        keys.field.takesValue = false
+        app.setAccessibilityApplicationFocusedUIElement(keys.field)
+        app.setAccessibilityFocusedWindow(WebKitWindow.Node())
+        var asked = 0
+        for wasAsked in [false, true] {
+            assertKeyboardRefused {
+                try keys.driver.type(keys.element, record: keys.record, text: "secret", clear: false, makeKeyWindow: {
+                    asked += 1
+                    return wasAsked
+                })
+            }
+        }
+        XCTAssertEqual([asked, keys.field.focusWrites], [2, 0])
+
+        // The value of a field needs no keyboard. AppKit tells the app about it only when the
+        // field has the focus of its window, and a key that follows must not replace it.
+        final class Listener: NSObject, NSTextFieldDelegate {
+            var heard: [String] = []
+            func controlTextDidChange(_ note: Notification) { heard.append((note.object as! NSTextField).stringValue) }
+        }
+        let field = NSTextField(string: "my "), listener = Listener()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 99, height: 40), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = field
+        field.delegate = listener
+        app.setAccessibilityApplicationFocusedUIElement(field.cell)
+        var value: CFTypeRef?
+        AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()), kAXFocusedUIElementAttribute as CFString, &value)
+        let element = try XCTUnwrap(value) as! AXUIElement
+        app.setAccessibilityApplicationFocusedUIElement(nil)
+        try keys.driver.type(element, record: keys.record, text: "secret", clear: false)
+        XCTAssertEqual(listener.heard, ["my secret"])
+        XCTAssertEqual(field.currentEditor()?.selectedRange, NSRange(location: 9, length: 0))
+    }
+
     /// The check before a pointer click made its own list of windows. So the
     /// click pressed a panel that another app had just opened, the window of
     /// another lane counted as a cover, and a popover covered its own field.
@@ -377,7 +418,7 @@ final class AccessibilityDriverTests: XCTestCase {
         func hidden(in panel: CGWindowID, onScreen: [CGWindowID]) -> CGWindowID? {
             let frame = CGRect(x: 0, y: 0, width: 9, height: 9)
             return native.driver.hiddenWindowId(
-                in: WindowHitCandidate(pid: getpid(), frame: frame, minimized: false, windowId: panel), at: .zero,
+                in: WindowHitCandidate(pid: getpid(), frame: frame, windowId: panel), at: .zero,
                 rows: onScreen.map { WindowHitTest.WindowServerRow(pid: getpid(), windowId: $0, layer: 0, frame: frame) }
             )
         }
@@ -581,6 +622,7 @@ private final class WebKitWindow {
         var showsFocus: () -> Bool = { true }
         var focusWrites = 0
         var takesFocus = true
+        var takesValue = true
         var presses = 0
         var confirms = 0
         /// Counts down on each read, then the element has the focus.
@@ -605,7 +647,11 @@ private final class WebKitWindow {
 
         // AppKit asks both whether the focus is settable.
         override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
-            selector == #selector(setAccessibilityFocused(_:)) ? takesFocus : selector != #selector(setAccessibilitySelectedText(_:))
+            switch selector {
+            case #selector(setAccessibilityFocused(_:)): return takesFocus
+            case #selector(setAccessibilityValue(_:)): return takesValue
+            default: return selector != #selector(setAccessibilitySelectedText(_:))
+            }
         }
 
         override func accessibilityPerformPress() -> Bool {
@@ -626,7 +672,11 @@ private final class WebKitWindow {
 
         @available(macOS, deprecated: 10.10)
         override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
-            attribute == .focused ? takesFocus : super.accessibilityIsAttributeSettable(attribute)
+            switch attribute {
+            case .focused: return takesFocus
+            case .value: return takesValue
+            default: return super.accessibilityIsAttributeSettable(attribute)
+            }
         }
     }
 

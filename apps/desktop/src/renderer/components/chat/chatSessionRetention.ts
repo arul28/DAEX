@@ -176,17 +176,6 @@ export function holdRetainedChatFlushes(): () => void {
 }
 
 /**
- * Flush a retained session's buffer immediately. Exported for the pane's
- * adoption path, which must read a complete view.
- */
-export function flushRetainedChatSession(sessionId: string | null | undefined): void {
-  if (!sessionId) return;
-  const entry = retainedChatSessions.get(sessionId);
-  if (!entry) return;
-  drainRetainedChatSession(sessionId, entry);
-}
-
-/**
  * Drop the module-held subscription for a session. Idempotent: the map entry is
  * removed BEFORE `unsubscribe()` runs, so a re-entrant call (TTL firing while
  * adoption is in flight) can never unsubscribe twice or re-enter the handler.
@@ -293,22 +282,6 @@ export function retainChatSession(
 export function adoptRetainedSession(sessionId: string | null | undefined): boolean {
   if (!sessionId) return false;
   return releaseRetainedChatSession(sessionId);
-}
-
-/** Test/diagnostic helper: is this session currently retained? */
-export function isChatSessionRetained(sessionId: string | null | undefined): boolean {
-  return Boolean(sessionId) && retainedChatSessions.has(sessionId as string);
-}
-
-/** Test/diagnostic helper: how many sessions are retained right now. */
-export function retainedChatSessionCount(): number {
-  return retainedChatSessions.size;
-}
-
-/** Test/diagnostic helper: envelopes buffered but not yet flushed. */
-export function pendingRetainedChatEventCount(sessionId: string | null | undefined): number {
-  if (!sessionId) return 0;
-  return retainedChatSessions.get(sessionId)?.pending.length ?? 0;
 }
 
 /** Release everything (used by tests and by a full renderer teardown). */

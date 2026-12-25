@@ -1,31 +1,10 @@
-import React from "react";
 import type { LaneShareRights } from "../../../shared/laneShareRights";
 import { Banner } from "../ui/notice";
 import "./laneShare.css";
 
-/**
- * The two small pieces every lane sharing surface uses instead of tags:
- * a one-line fact line that truncates (never wraps into a strip of pills),
- * and a state as a status dot and a word.
- */
+/** The small pieces every lane sharing surface uses instead of tags. */
 
 export type LaneShareTone = "ok" | "warn" | "crit" | null | undefined;
-
-/** Facts on one line, separated by a quiet dot. Empty parts are skipped. */
-export function LaneShareMeta({ parts, className, testId }: { parts: Array<React.ReactNode | null | false | undefined>; className?: string; testId?: string }) {
-  const shown = parts.filter((part): part is React.ReactNode => part != null && part !== false && part !== "");
-  if (shown.length === 0) return null;
-  return (
-    <span className={className ? `ade-ls-meta ${className}` : "ade-ls-meta"} data-testid={testId}>
-      {shown.map((part, index) => (
-        <React.Fragment key={index}>
-          {index > 0 ? <span className="ade-ls-meta-sep" aria-hidden>·</span> : null}
-          <span>{part}</span>
-        </React.Fragment>
-      ))}
-    </span>
-  );
-}
 
 /** A state as a dot and a word; a neutral state has the kit's muted dot. */
 export function LaneShareState({ label, tone, title }: { label: string; tone?: LaneShareTone; title?: string }) {
@@ -53,18 +32,8 @@ export const LANE_SHARE_MODE_TITLES: Record<string, string> = {
   "config-toml": "Provider config",
 };
 
-/** A permission mode in plain words. */
-export function laneShareModeTitle(mode: string): string {
-  return LANE_SHARE_MODE_TITLES[mode] ?? mode;
-}
-
 /** Reasoning levels in plain words, for every sharing surface. */
 export const LANE_SHARE_REASONING_TITLES: Record<string, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
-
-/** A reasoning level in plain words. */
-export function laneShareReasoningTitle(level: string): string {
-  return LANE_SHARE_REASONING_TITLES[level] ?? level.charAt(0).toUpperCase() + level.slice(1);
-}
 
 /** These rights let a guest start agent turns or drive a CLI here (the same test as iOS). */
 export function laneShareStartsAgentWork(rights: LaneShareRights): boolean {

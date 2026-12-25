@@ -137,6 +137,36 @@ describe("appStore", () => {
 
   describe("simple state setters", () => {
 
+    it("mergeCrossMachineLanes publishes accountMachineKey updates even when lanes, sessions, and prs are unchanged", () => {
+      const lanes = [{ id: "lane-1", name: "Lane 1" }] as any[];
+      const sessions = [{ id: "chat-1", laneId: "lane-1" }] as any[];
+      useAppStore.setState({ crossMachineLanesByMachineId: {} });
+      useAppStore.getState().mergeCrossMachineLanes({
+        machineId: "env-target-1",
+        machineName: "DAEX Cloud",
+        targetId: "env-target-1",
+        projectId: "proj-1",
+        online: false,
+        lanes,
+        sessions,
+        prs: [],
+      });
+      expect(useAppStore.getState().crossMachineLanesByMachineId["env-target-1"]?.accountMachineKey).toBeUndefined();
+
+      useAppStore.getState().mergeCrossMachineLanes({
+        machineId: "env-target-1",
+        machineName: "DAEX Cloud",
+        targetId: "env-target-1",
+        accountMachineKey: "mk-cloud-1",
+        projectId: "proj-1",
+        online: false,
+        lanes,
+        sessions,
+        prs: [],
+      });
+      expect(useAppStore.getState().crossMachineLanesByMachineId["env-target-1"]?.accountMachineKey).toBe("mk-cloud-1");
+    });
+
     it("refreshLanes drops a remote lane read that lands after another account signed in", async () => {
       // Another machine's lane list is account data: a read asked for account A
       // that answers once B is signed in is neither shown nor saved for B, and

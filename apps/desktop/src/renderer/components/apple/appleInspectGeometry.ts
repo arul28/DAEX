@@ -18,14 +18,6 @@ export type AppleInspectDescription = {
   source: string;
 };
 
-export type AppleInspectTreeNode = {
-  element: IosSimulatorSnapshotElement;
-  children: AppleInspectTreeNode[];
-  depth: number;
-};
-
-export const POS_IDENTITY_HINT = "This element carries no identity — add an accessibility identifier.";
-
 const REF_TIER_MEANING: Record<AppleInspectRefTier, string> = {
   "id:": "survives re-render",
   "component:": "survives re-render",
@@ -193,36 +185,6 @@ export function ancestorsOf(
     current = parent;
   }
   return chain;
-}
-
-export function inspectTree(elements: readonly IosSimulatorSnapshotElement[]): AppleInspectTreeNode[] {
-  const useParents = snapshotHasParentIds(elements);
-  const byId = new Map(elements.map((element) => [element.id, element]));
-  const children = new Map<string, IosSimulatorSnapshotElement[]>();
-  const roots: IosSimulatorSnapshotElement[] = [];
-  for (const element of elements) {
-    let parent: IosSimulatorSnapshotElement | null = null;
-    if (useParents) {
-      const parentId = declaredParentId(element);
-      parent = parentId ? byId.get(parentId) ?? null : null;
-    } else {
-      parent = containmentParentOf(elements, element);
-    }
-    if (!parent) {
-      roots.push(element);
-      continue;
-    }
-    const siblings = children.get(parent.id);
-    if (siblings) siblings.push(element);
-    else children.set(parent.id, [element]);
-  }
-
-  const walk = (element: IosSimulatorSnapshotElement, depth: number): AppleInspectTreeNode => ({
-    element,
-    depth,
-    children: (children.get(element.id) ?? []).map((child) => walk(child, depth + 1)),
-  });
-  return roots.map((element) => walk(element, 0));
 }
 
 export function refTierOf(element: IosSimulatorSnapshotElement): AppleInspectRefTier {

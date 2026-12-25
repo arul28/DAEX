@@ -677,15 +677,21 @@ func workModelCatalog(
 func workReadModelCatalog(
   on host: ProviderAccountsHost,
   mode: String,
-  refreshProvider: String? = nil
+  refreshProvider: String? = nil,
+  cursorSource: String? = nil
 ) async throws -> AgentChatModelCatalog? {
   if let sync = host as? SyncService {
-    return try await sync.getChatModelCatalog(mode: mode, refreshProvider: refreshProvider)
+    return try await sync.getChatModelCatalog(
+      mode: mode,
+      refreshProvider: refreshProvider,
+      cursorSource: cursorSource
+    )
   }
   let action = "personalChats.modelCatalog"
   guard host.providerAccountsConnected, host.supportsProviderAccountsAction(action) else { return nil }
   var args: [String: Any] = ["mode": mode]
   if let refreshProvider { args["refreshProvider"] = refreshProvider }
+  if let cursorSource { args["cursorSource"] = cursorSource }
   let raw = try await host.runProviderAccountsCommand(action, args: args)
   let data = try JSONSerialization.data(withJSONObject: raw)
   return try JSONDecoder().decode(AgentChatModelCatalog.self, from: data)

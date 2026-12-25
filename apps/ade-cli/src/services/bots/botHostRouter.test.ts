@@ -115,6 +115,25 @@ describe("where a scout's calls go", () => {
     expect(router.resolve(id)).toMatchObject(expected);
   });
 
+  // Opening a project makes its `cto` folder, so a memory that never came would look whole.
+  it("says a project CTO's memory didn't come with a move, also once its project is open", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moved-lead-"));
+    dirs.push(rootPath);
+    const memoryDir = path.join(resolveAdeLayout(rootPath).adeDir, "cto");
+    const { router, scopesGet } = setup([{ id: CTO, home: machineHome(THERE) }], null, {
+      projects: { list: () => [{ projectId: "project-app", rootPath, displayName: "app", gitOriginUrl: ORIGIN, lastOpenedAt: 1 }] },
+    });
+    scopesGet.mockImplementation((async () => {
+      fs.mkdirSync(memoryDir, { recursive: true });
+      return { runtime: { projectRoot: rootPath, agentChatService: {} } };
+    }) as never);
+
+    fs.mkdirSync(memoryDir, { recursive: true });
+    expect((await router.openMovedScout(CTO)).memoryDir).toBe(memoryDir);
+    fs.rmSync(memoryDir, { recursive: true });
+    expect((await router.openMovedScout(CTO)).memoryDir).toBeNull();
+  });
+
   it("refuses a deleted or unknown scout, even a project CTO whose checkout is here", () => {
     const { router } = setup([{ id: CTO, home: null, deleted: true }]);
     expect(router.resolve(CTO)).toMatchObject({ kind: "deleted" });
@@ -393,9 +412,10 @@ describe("asks kept for a resting cloud home", () => {
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moving-"));
     dirs.push(adeHome);
     vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcde12345");
+    vi.useFakeTimers();
     const mark = path.join(adeHome, "cloud", "moving.json");
     fs.mkdirSync(path.dirname(mark));
-    fs.writeFileSync(mark, JSON.stringify({ until: Date.now() + 60_000 }));
+    fs.writeFileSync(mark, JSON.stringify({ until: Date.now() + 60 * 60_000 }));
     const turn = vi.fn(async (input: { requestId?: string }) => ({ accepted: true, requestId: input?.requestId, delivery: "now" }));
     const chat = new Proxy({} as ChatFake, { get: (_target, name) => (name === "then" ? undefined : turn) });
     const { router, stateDir } = setup([{ id: SCOUT, home: machineHome(HERE), status: { sessionId: "chat-1", homeDeviceId: HERE } }], chat, { moveRefusal: () => cloudMoveSendRefusal(adeHome) });
@@ -407,10 +427,13 @@ describe("asks kept for a resting cloud home", () => {
     await expect(router.port.ask(cloudAsk("r1"))).resolves.toMatchObject({ accepted: true });
     await router.flushDeferred();
     const kept = () => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8")).map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
+    // A move takes longer than the fast tries go on.
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect([turn.mock.calls.length, kept()]).toEqual([0, ["r1"]]);
 
+    // Nothing else happens on this computer, and the ask goes all the same.
     fs.rmSync(mark);
-    await router.flushDeferred();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect([turn.mock.calls.map(([input]) => input.requestId), kept()]).toEqual([["r1"], []]);
   });
 

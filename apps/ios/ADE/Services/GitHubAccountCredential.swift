@@ -195,7 +195,17 @@ struct GitHubAccountClient {
 
   enum Failure: Error { case transport }
 
-  var session: URLSession = .adeAccount
+  private var customSession: URLSession?
+  /// Defer `.adeAccount` creation until the first GitHub App request so cold
+  /// launch never builds a `URLSession` synchronously on the main thread (`ADE-IOS-3D`).
+  var session: URLSession {
+    get { customSession ?? .adeAccount }
+    set { customSession = newValue }
+  }
+
+  init(session: URLSession? = nil) {
+    self.customSession = session
+  }
 
   func send(
     _ method: String,
@@ -502,9 +512,14 @@ final class GitHubAccountConnection: ObservableObject {
       state = .needsReauth(reason: status.stateReason)
     } else {
       // A connected grant clears an old "not connected" answer at once.
+      let newLogin = status.githubLogin ?? record?.githubLogin ?? "GitHub"
+      if let previousLogin = state.login ?? record?.githubLogin,
+         previousLogin.caseInsensitiveCompare(newLogin) != .orderedSame {
+        GitHubDirectClient.clearIfInitialized()
+      }
       negative = nil
       offersSignInInstead = false
-      state = .connected(login: status.githubLogin ?? record?.githubLogin ?? "GitHub")
+      state = .connected(login: newLogin)
     }
   }
 
@@ -596,6 +611,12 @@ final class GitHubAccountConnection: ObservableObject {
       return .failure(.accountChanged)
     }
     if answer.status == 200, let token = try? JSONDecoder().decode(GitHubAppTokenAnswer.self, from: answer.data) {
+      let previousLogin = record?.githubLogin ?? state.login
+      if let previousLogin, previousLogin.caseInsensitiveCompare(token.githubLogin) != .orderedSame {
+        // The person re-linked a different GitHub login on another device:
+        // bump the direct client's sign-in epoch and flush old caches/ETags.
+        GitHubDirectClient.clearIfInitialized()
+      }
       let next = GitHubAccountTokenRecord(
         accountUserId: requestedUserId,
         accessToken: token.accessToken,
@@ -636,6 +657,7 @@ final class GitHubAccountConnection: ObservableObject {
     tokenTaskRejectedSha256 = nil
     record = nil
     dropStoredToken()
+    GitHubDirectClient.clearIfInitialized()
   }
 
   static func sha256Hex(_ value: String) -> String {
@@ -804,7 +826,6 @@ final class GitHubAccountConnection: ObservableObject {
       problem = nil
       negative = nil
       dropToken()
-      GitHubDirectClient.clearIfInitialized()
       installationsRevision &+= 1
       githubAccountLog.info("github_account.connected")
       ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
@@ -845,7 +866,6 @@ final class GitHubAccountConnection: ObservableObject {
         return nil
       }
       dropToken()
-      GitHubDirectClient.clearIfInitialized()
       negative = (.notConnected, Date().addingTimeInterval(Self.personStateRetry))
       state = .notConnected
       githubAccountLog.info("github_account.disconnected")

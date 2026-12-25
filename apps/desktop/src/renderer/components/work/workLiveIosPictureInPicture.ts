@@ -28,31 +28,6 @@ export function isWorkLivePictureInPictureSupported(
   return typeof proto?.requestPictureInPicture === "function";
 }
 
-let pipRequestListeners = new Set<(udid: string | null) => void>();
-
-/** The Simulator-running pill asks the Work card to enter PiP for this device. */
-export function requestWorkLiveIosPictureInPicture(udid: string | null): void {
-  for (const listener of pipRequestListeners) listener(udid);
-}
-
-export function onWorkLiveIosPictureInPictureRequest(
-  listener: (udid: string | null) => void,
-): () => void {
-  pipRequestListeners.add(listener);
-  return () => {
-    pipRequestListeners.delete(listener);
-  };
-}
-
-/** Test seam: a request from one test must not reach the next. */
-export function resetWorkLiveIosPictureInPictureForTests(): void {
-  pipRequestListeners = new Set();
-  if (typeof document === "undefined") return;
-  for (const node of Array.from(document.querySelectorAll(`[${PIP_VIDEO_ATTR}]`))) {
-    node.remove();
-  }
-}
-
 /**
  * Strip the query string the helper never reads.
  *

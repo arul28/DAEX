@@ -29,7 +29,8 @@
  * that ask on this computer's disk too (`CLOUD_SCOUTS_TO_TAKE_FILE`): however
  * long the account can't be reached, and after a restart, this computer goes on
  * with it by itself (`finishLeft`). Nothing else would: the Scouts' homes name a
- * computer that is gone.
+ * computer that is gone. It asks the account first whether that is so: an old
+ * computer that is there after all keeps its Scouts.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -90,6 +91,8 @@ export type CloudScoutHandoffDeps = {
   clearArriving: () => void;
   /** The ask the server left here (`cloudScoutsToTakeFile`). */
   leftAskFile: string;
+  /** Whether this DAEX Cloud computer is there. Throws when nobody can say. */
+  computerThere: (instanceId: string) => Promise<boolean>;
   /** Keeps this computer awake while the work runs. */
   holdAwake: <T>(work: () => Promise<T>) => Promise<T>;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
@@ -103,16 +106,20 @@ class NotWhole extends Error {}
 
 /** Between two tries of an ask the server left here; the last goes on. Each try keeps the computer awake for a while, and an account that can't be reached may stay so for hours. */
 const LEFT_ASK_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
+/** An old computer that is still there this long after the ask was left never went: the ask is dropped. */
+const LEFT_ASK_KEPT_MS = 24 * 60 * 60_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** One Scout on its way: its row as read, its old home, and what is wrong with its files here (null: whole). */
-type Moving = { bot: BotSummary; home: BotHome; problem: string | null };
+/** One Scout on its way: its row as read, its old home, whether it ever ran there, and what is wrong with its files here (null: whole). */
+type Moving = { bot: BotSummary; home: BotHome; settled: boolean; problem: string | null };
+/** One whose home a run wrote: it still has to be hosted here. `fromHome`: from its account copy, as its files weren't whole. */
+type TakenScout = { botId: BotId; fromHome: CtoAdoptFromHomeHint | null };
 
 export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
   const { registry, router, logger } = deps;
   const now = deps.now ?? (() => new Date());
-  /** The old computer's device ids, kept until its projects' automations are here: once the homes changed, nothing else names them. */
+  /** What a run still has to do once the homes changed, kept until it is done: nothing else names the old computer's devices or the Scouts it took then. */
   const fromFile = path.join(deps.stateDir, "cloud-moved-from.json");
 
   /** The computer a home names; a `machine` one by its device, or by its account key (`homeIsHere` in the router). */
@@ -161,11 +168,12 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
 
   /** Reads what a Scout has here. Null when it is whole. */
   const problemOf = async (bot: BotSummary, files: MovedScoutFiles): Promise<string | null> => {
-    const notes = await fs.promises.readdir(files.memoryDir, { withFileTypes: true }).catch(() => null);
-    if (!notes) return "its memory didn't arrive";
+    const { memoryDir } = files;
+    const notes = memoryDir == null ? null : await fs.promises.readdir(memoryDir, { withFileTypes: true }).catch(() => null);
+    if (memoryDir == null || !notes) return "its memory didn't arrive";
     for (const note of notes) {
       if (!note.isFile()) continue;
-      const read = await fs.promises.readFile(path.join(files.memoryDir, note.name)).catch(() => null);
+      const read = await fs.promises.readFile(path.join(memoryDir, note.name)).catch(() => null);
       if (!read) return "part of its memory can't be read";
     }
     const sessionId = bot.status?.sessionId;
@@ -188,7 +196,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
       files = await router.openMovedScout(bot.id);
     } catch (error) {
       if (!sourceGone) throw new NotYet(`the ${BRAND.BOTS_NOUN} didn't open on the new computer: ${errorText(error)}`);
-      return { bot, home, problem: errorText(error) };
+      return { bot, home, settled, problem: errorText(error) };
     }
     try {
       let problem = await problemOf(bot, files);
@@ -199,18 +207,23 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
           .catch((error: unknown) => { throw new NotYet(errorText(error)); });
         if (!whole) problem = "its account copy has more than what arrived";
       }
-      return { bot, home, problem };
+      return { bot, home, settled, problem };
     } finally {
       await files.close().catch((error: unknown) => logger.warn("bots.cloud_handoff_close_failed", { botId: bot.id, error: errorText(error) }));
     }
   };
 
-  const readFromDevices = (instanceId: string): string[] => {
+  /** What an earlier run for this old computer noted before it wrote the homes: the old computer's devices, and each Scout it took. */
+  const readEarlierRun = (instanceId: string): { deviceIds: string[]; taken: TakenScout[] } => {
     try {
-      const saved = JSON.parse(fs.readFileSync(fromFile, "utf8")) as { instanceId?: unknown; deviceIds?: unknown };
-      return saved.instanceId === instanceId && Array.isArray(saved.deviceIds) ? saved.deviceIds.filter((id): id is string => typeof id === "string") : [];
+      const saved = JSON.parse(fs.readFileSync(fromFile, "utf8")) as { instanceId?: unknown; deviceIds?: unknown; taken?: unknown };
+      if (saved.instanceId !== instanceId) return { deviceIds: [], taken: [] };
+      return {
+        deviceIds: Array.isArray(saved.deviceIds) ? saved.deviceIds.filter((id): id is string => typeof id === "string") : [],
+        taken: Array.isArray(saved.taken) ? (saved.taken as Array<Partial<TakenScout> | null>).flatMap((entry) => (isBotId(entry?.botId) ? [{ botId: entry!.botId, fromHome: entry!.fromHome ?? null }] : [])) : [],
+      };
     } catch {
-      return [];
+      return { deviceIds: [], taken: [] };
     }
   };
 
@@ -240,7 +253,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
     const deviceId = deps.localDeviceId();
     const machineKey = deps.localMachineKey();
     if (!deviceId || !machineKey) throw new NotYet("the new computer isn't registered with the account yet.");
-    if (!await registry.synced()) throw new NotYet("the account's settings couldn't be read.");
+    if (!await readAccount()) throw new NotYet("the account's settings couldn't be read.");
 
     const chosenAt = now().toISOString();
     const found = movingFrom(ask.from);
@@ -272,21 +285,22 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
     // Before any home changes: from then on this computer, asleep, is the one an event has to wake.
     if ((await registerWakes()).failed && !ask.sourceGone) throw new NotYet("the events that wake the new computer couldn't be registered.");
 
-    if (ask.ownScoutId) writeCloudBotHomeMarker({ stateDir: deps.stateDir, botId: ask.ownScoutId, cloudInstanceId: deps.cloudInstanceId });
-    const fromDevices = new Set([...readFromDevices(ask.from.instanceId), ...[ask.from.deviceId, ...moving.map(({ home }) => home.deviceId)].filter((id): id is string => Boolean(id))]);
+    const earlier = readEarlierRun(ask.from.instanceId);
+    const fromDevices = new Set([...earlier.deviceIds, ...[ask.from.deviceId, ...moving.map(({ home }) => home.deviceId)].filter((id): id is string => Boolean(id))]);
     fromDevices.delete(deviceId);
-    if (moving.length) writeFileAtomic(fromFile, JSON.stringify({ instanceId: ask.from.instanceId, deviceIds: [...fromDevices] }), { mode: 0o600 });
 
     // The person's newest choice, read just before the write: one deleted or moved elsewhere meanwhile is left as they put it.
     if (!await readAccount()) throw new NotYet("the account's settings couldn't be read.");
     const still = new Map(movingFrom(ask.from).map((entry) => [entry.bot.id, entry]));
+    // One they put on the old computer since the check above: the next run checks its files too. Left out, its home would name a computer that goes.
+    if ([...still.keys()].some((botId) => !moving.some(({ bot }) => bot.id === botId))) throw new NotYet(`another ${BRAND.BOT_NOUN} moved onto the old computer just now.`);
     const taken = moving.flatMap((entry) => {
       const latest = still.get(entry.bot.id);
       return latest ? [{ ...entry, ...latest }] : [];
     });
     const fromHomes = new Map<BotId, CtoAdoptFromHomeHint>();
     const writes: BotRegistryChange[] = [];
-    for (const { bot, home: old, problem } of taken) {
+    for (const { bot, home: old, settled, problem } of taken) {
       const home: BotHome = {
         kind: "cloud",
         instanceId: deps.cloudInstanceId,
@@ -299,12 +313,11 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
       writes.push({ part: "home", botId: bot.id, value: home });
       if (problem) {
         const { instanceId, machineKey: oldKey } = old.kind === "cloud" ? old : ask.from;
-        const fromHome: CtoAdoptFromHomeHint = {
-          cloudInstanceId: instanceId,
-          deviceId: old.deviceId ?? bot.status?.homeDeviceId ?? null,
-          machineKey: oldKey,
-          sessionId: bot.status?.sessionId ?? null,
-        };
+        const sessionId = bot.status?.sessionId ?? null;
+        // One that never ran on the old computer has its conversation where it lived before, which its account copy knows.
+        const fromHome: CtoAdoptFromHomeHint = settled
+          ? { cloudInstanceId: instanceId, deviceId: old.deviceId ?? bot.status?.homeDeviceId ?? null, machineKey: oldKey, sessionId }
+          : { cloudInstanceId: null, deviceId: bot.status?.homeDeviceId ?? null, machineKey: null, sessionId };
         fromHomes.set(bot.id, fromHome);
         // The write starts a host step by itself, which must know where the copy comes from.
         deps.botsScope.expectMoveIn(bot.id, { home, fromHome });
@@ -313,6 +326,12 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
         writes.push({ part: "status", botId: bot.id, value: status });
       }
     }
+    // Noted before the homes change: a run that ends after that finds none of these on the old computer, and still has to host them.
+    const toHost: TakenScout[] = [
+      ...earlier.taken.filter(({ botId }) => !taken.some(({ bot }) => bot.id === botId)),
+      ...taken.map(({ bot }) => ({ botId: bot.id, fromHome: fromHomes.get(bot.id) ?? null })),
+    ];
+    if (toHost.length) writeFileAtomic(fromFile, JSON.stringify({ instanceId: ask.from.instanceId, deviceIds: [...fromDevices], taken: toHost }), { mode: 0o600 });
     if (writes.length) {
       await registry.write(writes).catch((error: unknown) => { throw new NotYet(errorText(error)); });
       logger.info("bots.cloud_handoff_homes_written", { botIds: taken.map(({ bot }) => bot.id), from: ask.from.instanceId });
@@ -321,12 +340,14 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
     if (!await readAccount()) throw new NotYet("the account didn't confirm the move yet.");
 
     // They live here now. Nothing below can lose anything: each is made good by itself later.
+    // Not before the account said so: were the move undone, this computer would keep a claim on a Scout that never came.
+    if (ask.ownScoutId) writeCloudBotHomeMarker({ stateDir: deps.stateDir, botId: ask.ownScoutId, cloudInstanceId: deps.cloudInstanceId });
     const here = registry.read().bots.filter((bot) => isHere(bot.home)).map((bot) => bot.id);
-    for (const { bot } of taken) {
-      if (!here.includes(bot.id)) continue;
-      await router.hostMovedScout(bot.id, fromHomes.get(bot.id) ?? null).catch((error: unknown) => {
-        logger.warn("bots.cloud_handoff_host_failed", { botId: bot.id, error: errorText(error) });
-        warnings.push(`not_hosted:${bot.id}`);
+    for (const { botId, fromHome } of toHost) {
+      if (!here.includes(botId)) continue;
+      await router.hostMovedScout(botId, fromHome).catch((error: unknown) => {
+        logger.warn("bots.cloud_handoff_host_failed", { botId, error: errorText(error) });
+        warnings.push(`not_hosted:${botId}`);
       });
     }
     if (fromDevices.size && takeAutomations(projects, fromDevices)) warnings.push("automations");
@@ -346,15 +367,38 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
   let nextTry: ReturnType<typeof setTimeout> | null = null;
   let tries = 0;
 
-  /** Goes on with an ask the server left here, until it is done. Nothing without one. */
+  const finishLeftLater = (): void => {
+    if (nextTry || !fs.existsSync(deps.leftAskFile)) return;
+    nextTry = setTimeout(() => { nextTry = null; finishLeft(); }, LEFT_ASK_RETRY_MS[Math.min(tries, LEFT_ASK_RETRY_MS.length - 1)]);
+    tries += 1;
+    nextTry.unref?.();
+  };
+
+  /**
+   * Goes on with an ask the server left here, until it is done. Nothing
+   * without one. The server takes the ask back when the old computer is there
+   * after all, but it can't on a computer that rests or doesn't answer then.
+   */
   const finishLeft = (): void => {
     let ask: CloudScoutHandoffAsk | null = null;
+    let leftAt = 0;
     try {
       ask = readCloudScoutHandoffAsk(JSON.parse(fs.readFileSync(deps.leftAskFile, "utf8")) as Record<string, unknown>);
+      leftAt = fs.statSync(deps.leftAskFile).mtimeMs;
     } catch {
       // None (the usual case).
     }
-    if (ask) void adopt(ask);
+    if (!ask) return;
+    const { from } = ask;
+    void deps.computerThere(from.instanceId).then((there) => {
+      if (!there) return void adopt(ask);
+      logger.info("bots.cloud_handoff_old_computer_there", { from: from.instanceId });
+      if (now().getTime() - leftAt > LEFT_ASK_KEPT_MS) deps.clearArriving();
+      else finishLeftLater();
+    }).catch((error: unknown) => {
+      logger.warn("bots.cloud_handoff_old_computer_unread", { from: from.instanceId, error: errorText(error) });
+      finishLeftLater();
+    });
   };
 
   /** Takes the old computer's Scouts over. One run at a time: a call meanwhile gets that run's answer. */
@@ -368,10 +412,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
       .finally(() => {
         running = null;
         // Still there: the run didn't get to its end (`clearArriving`).
-        if (nextTry || !fs.existsSync(deps.leftAskFile)) return;
-        nextTry = setTimeout(() => { nextTry = null; finishLeft(); }, LEFT_ASK_RETRY_MS[Math.min(tries, LEFT_ASK_RETRY_MS.length - 1)]);
-        tries += 1;
-        nextTry.unref?.();
+        finishLeftLater();
       });
     return running;
   };

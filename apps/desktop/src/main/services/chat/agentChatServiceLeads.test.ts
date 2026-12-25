@@ -1463,9 +1463,9 @@ describe("DAEX Leads runtime contracts", () => {
     }
   });
 
-  it("deleteBotChats and individual Scout deleteSession cancel provisioning Cloud launches without cascading project subagents", async () => {
+  it("deleteBotChats/Scout deleteSession cancel provisioning Cloud launches and listSubagentLinks stops settle cascades at nested Leads", async () => {
     mockClaudeReplies([]);
-    const { service } = createService();
+    const { service, sessionService } = createService();
     const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
     const scoutSessionId = "scout-graduated-1";
     const singleScoutId = "scout-single-delete-1";
@@ -1473,17 +1473,17 @@ describe("DAEX Leads runtime contracts", () => {
       await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Graduated Scout", envelopes: [], capsule: null, identity: { identityKey: "cto", botId } });
     }
     // A chat restored with its parent beside it goes on reporting there; one whose parent is elsewhere only stays under it.
-    for (const [id, parentChatId, spawnKind] of [["parent-here", null, null], ["child-here", "parent-here", "subagent"], ["child-alone", "chat-elsewhere", "peer"]] as const) {
+    for (const [id, parentChatId, spawnKind] of [["parent-here", null, null], ["child-here", "parent-here", "subagent"], ["grandchild-here", "child-here", "subagent"], ["child-alone", "chat-elsewhere", "peer"]] as const) {
       await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Child", envelopes: [], capsule: null, parentChatId, spawnKind: parentChatId ? "subagent" : null });
       if (parentChatId) expect(await service.getSessionSummary(id)).toMatchObject({ orchestrationParentSessionId: parentChatId, spawnKind });
     }
-    const cancelProvisioning = vi.fn();
-    const deleteElsewhere = vi.fn();
-    const restoreRouter = setExternalParentRouter({
-      route: () => true,
-      cancelProvisioningForDeletedParents: cancelProvisioning,
-      deleteSubagentsElsewhere: deleteElsewhere,
-    });
+    // Settle/unsettle cascade stops at nested Leads while settling a Lead directly still reaches its own subagents.
+    expect(await service.listSubagentLinks(["parent-here"])).toEqual([{ sessionId: "child-here", parentSessionId: "parent-here" }]);
+    sessionService.setLead("child-here", createDefaultLeadConfig({ seed: "child-here" }));
+    expect(await service.listSubagentLinks(["parent-here"])).toEqual([]);
+    expect(await service.listSubagentLinks(["child-here"])).toEqual([{ sessionId: "grandchild-here", parentSessionId: "child-here" }]);
+    const cancelProvisioning = vi.fn(), deleteElsewhere = vi.fn();
+    const restoreRouter = setExternalParentRouter({ route: () => true, cancelProvisioningForDeletedParents: cancelProvisioning, deleteSubagentsElsewhere: deleteElsewhere });
     try {
       await service.deleteSession({ sessionId: singleScoutId });
       expect(cancelProvisioning).toHaveBeenCalledWith([singleScoutId]);

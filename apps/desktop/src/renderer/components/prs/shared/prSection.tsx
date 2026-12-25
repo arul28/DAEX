@@ -159,31 +159,4 @@ export function prFlatButton(overrides?: CSSProperties & { tone?: string }): CSS
   };
 }
 
-/**
- * The one filled control on the surface. Solid, not a gradient: a single
- * accent-filled button reads as *the* action, which stops working the moment a
- * second gradient competes with it.
- */
-export function prSolidButton(overrides?: CSSProperties & { tone?: string }): CSSProperties {
-  const { tone, ...rest } = overrides ?? {};
-  const fill = tone ?? COLORS.accent;
-  return {
-    display: "inline-flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    height: 30,
-    padding: "0 12px",
-    borderRadius: 6,
-    fontFamily: SANS_FONT,
-    fontSize: 11,
-    fontWeight: 600,
-    color: "#fff",
-    background: fill,
-    border: `1px solid ${fill}`,
-    cursor: "pointer",
-    ...rest,
-  };
-}
-
 export default PrSection;

@@ -11,6 +11,7 @@ import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudMacRateText, cloudMacShapeText, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
 import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
 import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
+import { useCloudSizePreview } from "../cloudLane/useCloudSizePreview";
 import { ADE_CLOUD_NAME, CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
 import type { CreateLaneMode } from "./CreateLaneDialog";
@@ -46,6 +47,8 @@ export function ComposerPopover({
   children,
   fit,
   restoreFocus = false,
+  onEscapeKeyDown,
+  contentRef,
 }: ComposerPopoverState & {
   trigger: React.ReactNode;
   children: React.ReactNode;
@@ -53,6 +56,9 @@ export function ComposerPopover({
   fit?: "content";
   /** Return keyboard focus to the trigger after choosing or dismissing. */
   restoreFocus?: boolean;
+  /** Escape was pressed, before the close it causes: a popover that keeps its pick until it closes drops it. */
+  onEscapeKeyDown?: () => void;
+  contentRef?: React.Ref<HTMLDivElement>;
 }) {
   // Inside the dialog, portal into it: a modal dialog blocks pointer events
   // and focus everywhere outside its own content.
@@ -62,6 +68,7 @@ export function ComposerPopover({
       <Popover.Trigger asChild>{trigger}</Popover.Trigger>
       <Popover.Portal container={portalContainer ?? undefined}>
         <Popover.Content
+          ref={contentRef}
           side="bottom"
           align="start"
           sideOffset={6}
@@ -74,6 +81,7 @@ export function ComposerPopover({
           data-mode={mode}
           style={{ zIndex: Z_LAYERS.dialogPopover }}
           onCloseAutoFocus={(event) => { if (!restoreFocus) event.preventDefault(); }}
+          onEscapeKeyDown={onEscapeKeyDown}
           // React events bubble through the portal: keep a popover's Enter from
           // reaching the composer's ⌘/Ctrl+Enter create shortcut.
           onKeyDown={(event) => {
@@ -379,8 +387,9 @@ function cloudTierDetail(tier: CloudTier, words?: CloudUnitWords): string {
 /**
  * The size of a lane's new DAEX Cloud computer, in the dialog's own field
  * look: the cloud mark filled to the size, its name, and its shape and rate.
- * It opens the size picker (`CloudSizeStepper`). Outside batch work a pick is
- * also the saved size (`useAdeCloudDraft`).
+ * It opens the size picker (`CloudSizeStepper`): closing it picks the size it
+ * shows, and Escape keeps the one before. Outside batch work a pick is also
+ * the saved size (`useAdeCloudDraft`).
  */
 export function LaneCloudSizeChip({
   popover,
@@ -404,17 +413,28 @@ export function LaneCloudSizeChip({
   onChooseOs?: (os: CloudComputerOs) => void;
 }) {
   const [byKind] = React.useState<CloudSizesByKind>(() => new Map());
-  const current = tiers.find((tier) => tier.id === tierId) ?? null;
   const macShown = Boolean(macOffer && onChooseOs);
-  const mac = macShown && os === "mac" ? macOffer : null;
+  const onMac = macShown && os === "mac";
+  const preview = useCloudSizePreview({ sizeId: tierId, mac: onMac }, (pick) => {
+    if (pick.mac !== onMac) onChooseOs?.(pick.mac ? "mac" : "linux");
+    if (!pick.mac && pick.sizeId) onChoose(pick.sizeId);
+  }, popover.open);
+  const current = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
+  const mac = preview.shown.mac ? macOffer : null;
   const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words)}` : "";
   const linuxLabel = `${macShown ? "Linux · " : ""}${current ? cloudSizeShortLabel(current) : "Small"}`;
   return (
     <ComposerPopover
       {...popover}
+      onOpenChange={(open) => {
+        if (!open) preview.commit();
+        popover.onOpenChange(open);
+      }}
+      onEscapeKeyDown={preview.discard}
+      contentRef={preview.popoverRef}
       trigger={(
         <button type="button" className="cl-field" data-mac={mac ? "" : undefined} aria-label={mac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
-          <span className="cl-tile" data-tone="cloud">{mac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={tierId} size={16} />}</span>
+          <span className="cl-tile" data-tone="cloud">{mac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={current?.id ?? "small"} size={16} />}</span>
           <span className="cl-field-text">{mac ? "Mac" : linuxLabel}</span>
           {mac ? <span className="cl-field-meta">{macDetail}</span> : current ? <span className="cl-field-meta">{cloudTierDetail(current, words)}</span> : null}
           <CaretUpDown size={12} className="cl-field-caret" />
@@ -424,18 +444,15 @@ export function LaneCloudSizeChip({
       <div role="group" aria-label="Computer" className="cl-pop-size">
         <CloudSizeStepper
           tiers={tiers}
-          value={tierId}
+          value={preview.shown.sizeId}
           byKind={byKind}
-          onPick={(id) => {
-            if (mac) onChooseOs?.("linux");
-            if (id !== tierId) onChoose(id);
-          }}
+          onPick={(id) => preview.show({ sizeId: id, mac: false })}
           leftMilli={null}
           words={words}
           extraKind={macShown && macOffer ? cloudMacKind({
             offer: macOffer,
             on: mac != null,
-            onPick: () => onChooseOs?.("mac"),
+            onPick: () => preview.show({ ...preview.shown, mac: true }),
             leftMilli: null,
             words,
             view: null,

@@ -1,6 +1,6 @@
 import { importProviderLabel } from "../../../../shared/externalSessionPolicy";
 import { relativeTimeCompact, relativeWhen } from "../../../lib/format";
-import type { ExternalSessionMessage, ExternalSessionSummary } from "./contract";
+import type { ExternalSessionSummary } from "./contract";
 
 export function formatUpdatedAt(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "";
@@ -66,32 +66,4 @@ export function sessionHeading(summary: ExternalSessionSummary): string {
   const sampled = asHeadingText(firstUser ?? null);
   if (sampled) return sampled;
   return `Untitled ${importProviderLabel(summary.provider)} chat`;
-}
-
-/**
- * The two anchors a row shows: what the thread started as, and where it left
- * off. Either may be absent — an older host predates both fields, and a thread
- * whose only human text was a slash command has no recoverable prompt.
- *
- * `started` is suppressed when the heading is already showing it, so a row never
- * prints the same sentence twice.
- */
-export function sessionAnchors(summary: ExternalSessionSummary): {
-  started: string | null;
-  latest: ExternalSessionMessage | null;
-} {
-  const heading = sessionHeading(summary);
-  const started = asHeadingText(summary.preview);
-  const messages = summary.messages ?? [];
-  const latest = messages.length > 0 ? messages[messages.length - 1]! : null;
-  const latestText = latest ? asHeadingText(latest.text) : null;
-  const startedText = started && started !== heading ? started : null;
-  return {
-    started: startedText,
-    // `latest` is checked against both anchors. Against the heading because an
-    // untitled single-message thread has heading === preview === that message,
-    // and against `started` because a *titled* one has started === latest. Either
-    // collision prints the same sentence twice, which reads as a rendering bug.
-    latest: latest && latestText !== heading && latestText !== startedText ? latest : null,
-  };
 }

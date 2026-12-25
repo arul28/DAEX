@@ -1,5 +1,7 @@
 import type { AutomationCloudTarget } from "../../../../shared/types";
-import { cloudSizeFields, cloudSizeKinds, cloudSizeOfFields, cloudSizeShortLabel, cloudTierRateLabel } from "../../../../shared/cloudTiers";
+import { cloudCatalogOf } from "../../../../shared/adeCloud";
+import { automationCloudWithSize } from "../../../../shared/automationCloud";
+import { cloudOfferedSize, cloudSizeIdOf, cloudSizeKinds, cloudSizeNameOf, cloudSizeOfFields, cloudSizeShortLabel, cloudTierRateLabel } from "../../../../shared/cloudTiers";
 import { cn } from "../../ui/cn";
 import { SettingsToggle } from "../../settings/settingsSectionUi";
 import { CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
@@ -38,7 +40,10 @@ export function RuleCloudField({
   const cloud = useAdeCloudDraft({ enabled: cloudEnabled && on, originUrl: null });
   if (!cloudEnabled && !on) return null;
   const pickedSize = cloudSizeOfFields(value);
-  const defaultTier = cloud.tiers.find((tier) => tier.id === cloud.defaultTier) ?? null;
+  const catalog = cloudCatalogOf(cloud.account);
+  const defaultTier = cloudOfferedSize(catalog, cloud.defaultTier) ?? cloud.tiers[0] ?? null;
+  // The rule's own size, when the list doesn't offer it (or isn't read yet): it stays picked and named, never shown as the default.
+  const unlistedSize = pickedSize && !cloud.tiers.some((tier) => tier.id === pickedSize) ? pickedSize : null;
   const shownTier = pickedSize ?? defaultTier?.id ?? cloud.defaultTier;
   // Pricing v3: a run uses the full price; said while ads would make a chat cheaper.
   const adsView = cloudAdsViewOf(cloud.account);
@@ -81,12 +86,10 @@ export function RuleCloudField({
                 value={pickedSize ?? ""}
                 disabled={disabled}
                 aria-label={`Size of each run's ${BRAND.CLOUD_NAME} computer`}
-                onChange={(event) => {
-                  const next = cloud.tiers.find((tier) => tier.id === event.target.value)?.id ?? null;
-                  onChange(next ? cloudSizeFields(next) : {});
-                }}
+                onChange={(event) => onChange(automationCloudWithSize(value, cloudSizeIdOf(event.target.value)))}
               >
                 <option value="">Your default{defaultTier ? ` (${cloudSizeShortLabel(defaultTier)})` : ""}</option>
+                {unlistedSize ? <option value={unlistedSize}>{cloudSizeNameOf(catalog, unlistedSize)} (this rule's size)</option> : null}
                 {cloudSizeKinds(cloud.tiers).map((kind) => (
                   <optgroup key={kind.type} label={kind.label}>
                     {kind.sizes.map((tier) => (

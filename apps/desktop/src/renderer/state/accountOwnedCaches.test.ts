@@ -58,6 +58,157 @@ describe("caches of another machine's data", () => {
     for (const step of after) publishAccountStatus(step);
     expect(isReadStillOwned(copy, stamp)).toBe(owned);
   });
+
+  it("bumps saved-chat hydration generation and isolates activeSavedReadTicks on first sign-out after ADE Web fresh sign-in", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    const { accountScope } = await import("./accountScopedStorage");
+    accountScope();
+    // Simulate ADE Web fresh sign-in: User A signs in BEFORE `cloudSavedChatsSync` is lazily imported.
+    publishAccountStatus(status("user-a"));
+
+    const sync = await import("./cloudSavedChatsSync");
+    const { useAppStore } = await import("./appStore");
+    const { SAVED_CHATS_MACHINE_PREFIX } = await import("../../shared/cloudSavedChats");
+    useAppStore.setState({ projectBinding: null, crossMachineLanesByMachineId: {} });
+
+    const genA = sync.currentSavedChatsAccountGeneration();
+    const readA = sync.beginSavedChatRead();
+
+    // First sign-out / switch to Account B must bump `hydratedAccountGeneration` AND isolate `activeSavedReadTicks`.
+    publishAccountStatus(status("user-b"));
+    expect(sync.currentSavedChatsAccountGeneration()).toBeGreaterThan(genA);
+
+    // Account A's late hydration reply is rejected by the bumped accountGeneration.
+    const leaked = sync.hydrateSavedChatRowInUnion({
+      machineKey: "mk-account-a",
+      chatId: "chat-account-a",
+      instanceId: "inst-a",
+      lastSeq: 1,
+      updatedAt: Date.parse("2026-12-25T10:00:00Z"),
+      title: "Account A Secret",
+      laneId: "lane-a",
+      laneName: "Lane A",
+      status: "completed",
+      toolType: "claude-chat",
+      provider: "claude",
+      model: null,
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      projectRoot: "/repo",
+      lastActivityAt: "2026-12-25T10:00:00Z",
+      computer: { state: "exists" },
+    }, { accountGeneration: genA });
+    expect(leaked).toBeNull();
+    expect(useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}mk-account-a`]).toBeUndefined();
+
+    // Under Account B, start a read, delete a chat, then let Account A's abandoned `readA.end()` run.
+    // `readA.end()` MUST NOT release Account B's active read tick!
+    const readB = sync.beginSavedChatRead();
+    sync.noteCloudSavedChatsDeleted({ chatIds: ["chat-b-deleted"] });
+    readA.end();
+
+    const prevAde = window.ade;
+    window.ade = {
+      ...prevAde,
+      cloud: {
+        ...prevAde?.cloud,
+        savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+      },
+    } as unknown as Window["ade"];
+    try {
+      await sync.refreshCloudSavedChats({ projectKey: "github.com/acme/repo", isActive: () => true, connections: [] as never });
+      // Because `readB` is still pinned (untouched by `readA.end()`), `chat-b-deleted` cannot be revived.
+      const revived = sync.hydrateSavedChatRowInUnion({
+        machineKey: "mk-account-b",
+        chatId: "chat-b-deleted",
+        instanceId: "inst-b",
+        lastSeq: 1,
+        updatedAt: Date.parse("2026-12-25T10:00:00Z"),
+        title: "Deleted under B",
+        laneId: "lane-b",
+        laneName: "Lane B",
+        status: "completed",
+        toolType: "claude-chat",
+        provider: "claude",
+        model: null,
+        projectKey: "github.com/acme/repo",
+        projectId: "proj-1",
+        projectRoot: "/repo",
+        lastActivityAt: "2026-12-25T10:00:00Z",
+        computer: { state: "exists" },
+      }, { accountGeneration: sync.currentSavedChatsAccountGeneration(), startDeleteTick: readB.tick });
+      expect(revived).toBeNull();
+    } finally {
+      readB.end();
+      window.ade = prevAde;
+    }
+  });
+
+  it("drops in-flight connectOnlineUnconnectedMachinesForTarget replies on account switch before writing lane index or connecting", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    const { accountScope } = await import("./accountScopedStorage");
+    accountScope();
+    publishAccountStatus(status("user-a"));
+
+    const { connectOnlineUnconnectedMachinesForTarget } = await import("../lib/otherMachineNavigation");
+    const { adeCloudLaneComputersNow } = await import("./adeCloudLaneIndex");
+
+    let resolveCloudList!: (value: unknown) => void;
+    const cloudListPromise = new Promise((resolve) => {
+      resolveCloudList = resolve;
+    });
+    const connectMachine = vi.fn().mockResolvedValue(undefined);
+    const prevAde = window.ade;
+    window.ade = {
+      ...prevAde,
+      cloud: {
+        ...prevAde?.cloud,
+        listMachines: vi.fn().mockReturnValue(cloudListPromise),
+        savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+      },
+      account: {
+        ...prevAde?.account,
+        listMachines: vi.fn().mockResolvedValue({
+          machines: [{ machineKey: "mk-account-a-box", status: "online" }],
+        }),
+      },
+    } as unknown as Window["ade"];
+
+    try {
+      const pending = connectOnlineUnconnectedMachinesForTarget(
+        {
+          accountMachineKey: "mk-account-a-box",
+          sessionId: "chat-account-a-1",
+          laneId: "lane-account-a-1",
+          repoOrigin: "github.com/acme/repo",
+        },
+        {
+          getConnectionSnapshot: vi.fn().mockResolvedValue({ connections: [] } as never),
+          connectMachine,
+        },
+      );
+
+      // Account switches from A to B while Account A's `cloud.listMachines` is still in flight.
+      publishAccountStatus(status("user-b"));
+      resolveCloudList({
+        state: "ok",
+        machines: [{
+          instanceId: "inst-account-a",
+          machineKey: "mk-account-a-box",
+          state: "running",
+          lane: { laneId: "lane-account-a-1", laneName: "Account A Lane", projectOrigin: "github.com/acme/repo" },
+        }],
+      });
+
+      await expect(pending).resolves.toEqual({ kind: "none" });
+      expect(adeCloudLaneComputersNow()).toEqual([]);
+      expect(connectMachine).not.toHaveBeenCalled();
+    } finally {
+      window.ade = prevAde;
+    }
+  });
 });
 
 describe("persisted lane cache of another machine's copy", () => {

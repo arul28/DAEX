@@ -505,6 +505,19 @@ describe("ctoAccountCopyService across machines", () => {
     await mac.service.save("turn_ended");
     expect(account.copy()?.ownerDeviceId).toBe("device-mac");
     expect(await settle(arrive("device-late"), false)).toContain("Written on the Mac");
+
+    // Once it had taken that copy, its files are the scout: said again when the move's first try stopped before the home was written.
+    const macs = account.value(CTO_ACCOUNT_COPY_VAULT_KEY)!;
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, from);
+    await expect(old.service.homeGate("Atlas")).resolves.toEqual({ ok: true });
+    // No save of its own reached the account since.
+    const vault = account.vaultFor({ synced: "ready" });
+    vault.trySet(SCOPE, CTO_ACCOUNT_COPY_VAULT_KIND, CTO_ACCOUNT_COPY_VAULT_KEY, macs, { expectedRevision: vault.list(SCOPE).find((row) => row.key === CTO_ACCOUNT_COPY_VAULT_KEY)!.revision });
+    old.memory.writeNotes("project", "- Written on the Mac\n- Since then, only in the files");
+    const next = arrive("device-again");
+    const first = { fromDeviceId: from.deviceId, fromChosenAt: from.chosenAt, toChosenAt: "2026-12-01T00:00:00.000Z", mayBeCut: false };
+    await expect(next.service.noteFilesMoved(first)).resolves.toBe(true);
+    expect(await settle(next, true)).toContain("Since then, only in the files");
   });
 
   describe("files that moved here, but not all of them", () => {
