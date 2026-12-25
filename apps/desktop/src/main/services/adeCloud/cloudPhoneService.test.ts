@@ -854,35 +854,33 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-term-"));
     const file = path.join(dir, "app.tar.gz");
     fs.writeFileSync(file, "source");
-    let jobStatusCalls = 0;
+    let [jobStatusCalls, runs, busy] = [0, 0, false];
 
     const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      if (busy) return Response.json({ error: { code: "phone_busy" } }, { status: 429 });
       const url = String(input);
       if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://upload.example/put", archive: "arch" });
       if (url === "https://upload.example/put") return new Response("", { status: 200 });
       if (url.endsWith("/sync/fetch")) return Response.json({ root: "/workspace/demo" });
       if (url.endsWith("/tools/app_run")) {
+        // The second build ends within its call: the job that its log names, far above, is an old one.
+        if ((runs += 1) === 2) return Response.json({ state: "done", result: { status: "ok", content: [{ type: "text", text: `Next: job_status {job_id: "job-old"}${"\nCompiling".repeat(7)}\nBuild succeeded.` }] } });
         return Response.json({ // `done` is the call's own end: the build it hands over still runs.
           state: "done", result: { content: [{ type: "text", text: "Started build.\nNext: job_status {job_id: \"job-term-1\"}" }], isError: false },
         });
       }
       if (url.endsWith("/tools/job_status")) {
         jobStatusCalls += 1;
-        if (jobStatusCalls === 1) {
-          return Response.json({
-            result: { content: [{ type: "text", text: "Compiling…\nCall job_status again or job_cancel." }], isError: false },
-          });
-        }
+        if (jobStatusCalls === 1) return Response.json({ result: { content: [{ type: "text", text: "Compiling…\nCall job_status again or job_cancel." }], isError: false } });
         if (jobStatusCalls === 2) {
           return Response.json({
             state: "done", result: { content: [{ type: "text", text: "Test ADE is still building and running the tests of ADE on iPhone 17 Pro after 35 s: job job-term-1.\nNext: job_status {job_id: \"job-term-1\"}; it waits up to 40 s for the result." }], isError: false },
           });
         }
-        // Third call returns completed with build log mentioning "job_cancel" earlier in the log:
+        // Third call returns done with an output that names "job_cancel" and, in its last lines, another job:
         // must STILL be recognized as terminal and NEVER polled a fourth time!
         return Response.json({
-          state: "completed",
-          result: { content: [{ type: "text", text: "note: job_cancel helper\n\n\n\n\n\n\nBuild succeeded and launched." }], isError: false },
+          state: "done", result: { status: "ok", content: [{ type: "text", text: "note: job_cancel helper\n1\n2\n3\n4\n5\n6\ntest log: Next: job_status {job_id: \"job-other\"}\nBuild succeeded and launched." }], isError: false },
         });
       }
       throw new Error(`unexpected call ${init?.method ?? "GET"} ${url}`);
@@ -904,8 +902,10 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const answer = await driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" });
     expect(answer.failed).toBe(false);
     expect(answer.text).toContain("Build succeeded");
-    expect(jobStatusCalls).toBe(3);
-
+    expect((await driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" })).failed).toBe(false);
+    expect([runs, jobStatusCalls]).toEqual([2, 3]);
+    busy = true; // All its calls in use: it is on, which a status question and a keep-alive say at once.
+    expect([await driver.read(phone), await driver.keepAlive(phone)]).toEqual([{ state: "ready" }, "alive"]);
     // Structured terminal states and error answers are always terminal.
     expect(isNomacJobStillRunning(
       { status: 200, body: { state: "failed", result: { content: [{ type: "text", text: "Call job_status again" }] } } },

@@ -2677,6 +2677,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           if (cached.awake) anyAwake = true;
           continue;
         }
+        const askedAt = Date.now();
         const read = await driverOf(run.phone).read(run.phone).catch((error: unknown) => {
           deps.logger?.warn?.("cloud_phone.keep_awake_read_failed", { error: error instanceof Error ? error.message : String(error) });
           return null;
@@ -2697,7 +2698,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         const withinLimit = now - (run.readyAt ?? run.heldAt) < Math.max(CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_EXTENDED_MAX_MINUTES) * 60_000;
         const withinUnreadableGrace = unreadableAt != null && now - unreadableAt < 5 * 60_000;
         const awake = live || (unreadable && withinLimit && withinUnreadableGrace);
-        awakeReadByPhone.set(run.phoneId, { at: now, awake });
+        // From its answer: a slow one, counted from its question, is old at once and is asked again.
+        awakeReadByPhone.set(run.phoneId, { at: now + (Date.now() - askedAt), awake });
         if (awakeReadByPhone.size > RECENT_PHONES_LIMIT) awakeReadByPhone.delete(awakeReadByPhone.keys().next().value as string);
         if (awake) anyAwake = true;
       }
