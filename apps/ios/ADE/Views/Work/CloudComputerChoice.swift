@@ -1,7 +1,7 @@
 import SwiftUI
 
 // The computer a new DAEX Cloud lane starts: Linux and its size, or a Mac.
-// The sizes in the Run on sheet, and the page with every size.
+// The usual sizes in the Run on sheet, and the page with every size.
 // Every number is the server's catalog's; the phone only words it.
 
 /// What a send on DAEX Cloud starts, before it starts: Linux and its size, or
@@ -70,8 +70,8 @@ struct CloudComputerSpecLine: View {
 }
 
 /// The new computer's size inside DAEX Cloud's row: the three usual sizes
-/// (Small, Medium, Large), then an arrow to the full page. A bigger size or the Mac, once picked
-/// there, names the arrow's part.
+/// (Small, Medium, Large), then an arrow to the full page. Another size or the
+/// Mac, once picked there, names the arrow's part.
 struct CloudSizeChips: View {
   let choice: CloudComputerChoice
   let onShowAll: () -> Void

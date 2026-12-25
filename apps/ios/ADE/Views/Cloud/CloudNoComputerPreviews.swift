@@ -402,12 +402,16 @@ private struct CloudChatFixture: View {
   var pickedSize: String?
   @ObservedObject private var store = AccountCloudStore.shared
 
-  /// The four sizes, as a signed-in account's catalog lists them.
+  /// The eight sizes, as a signed-in account's catalog lists them.
   private static let tiers: [CloudPhoneTier] = [
-    CloudPhoneTier(id: "small", label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, diskMaxGb: 12),
-    CloudPhoneTier(id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, diskMaxGb: 20),
-    CloudPhoneTier(id: "large", label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, diskMaxGb: 50),
-    CloudPhoneTier(id: "xlarge", label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, diskMaxGb: 100),
+    CloudPhoneTier(id: "small", label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, diskMaxGb: 12, shapeId: "c-2x4"),
+    CloudPhoneTier(id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, diskMaxGb: 20, shapeId: "c-4x8"),
+    CloudPhoneTier(id: "c-4x16", label: "Standard 4 CPU, 16 GB", type: "default", cpu: 4, memoryGb: 16, multiplierMilli: 1650, diskMaxGb: 40, shapeId: "c-4x16"),
+    CloudPhoneTier(id: "c-4x32", label: "Standard 4 CPU, 32 GB", type: "default", cpu: 4, memoryGb: 32, multiplierMilli: 2900, diskMaxGb: 60, shapeId: "c-4x32"),
+    CloudPhoneTier(id: "vm-2x8", label: "Full 2 CPU, 8 GB", type: "vm", cpu: 2, memoryGb: 8, multiplierMilli: 2000, diskMaxGb: 40, shapeId: "vm-2x8"),
+    CloudPhoneTier(id: "large", label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, diskMaxGb: 48, shapeId: "vm-4x8"),
+    CloudPhoneTier(id: "xlarge", label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, diskMaxGb: 60, shapeId: "vm-4x16"),
+    CloudPhoneTier(id: "vm-8x32", label: "Full 8 CPU, 32 GB", type: "vm", cpu: 8, memoryGb: 32, multiplierMilli: 8000, diskMaxGb: 80, shapeId: "vm-8x32"),
   ]
 
   /// The deleted line's size menu, on the real store, as `CloudLaneStateLines` passes it.

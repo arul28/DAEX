@@ -665,10 +665,14 @@ enum CloudPreviews {
           "pro":{"includedMilli":600000,"diskGb":120,"priceUsd":20,"extraHourCents":2,"computerLimit":10,"outsideAgents":true},
           "max":{"includedMilli":1500000,"diskGb":240,"priceUsd":50,"extraHourCents":2,"computerLimit":20,"outsideAgents":true}},
         "sizes":[
-          {"type":"default","cpu":2,"memoryGb":4,"multiplierMilli":0,"tier":"small","label":"Small","diskMaxGb":12},
-          {"type":"default","cpu":4,"memoryGb":8,"multiplierMilli":1000,"tier":"medium","label":"Medium","diskMaxGb":20},
-          {"type":"vm","cpu":4,"memoryGb":8,"multiplierMilli":2500,"tier":"large","label":"Large","diskMaxGb":50},
-          {"type":"vm","cpu":4,"memoryGb":16,"multiplierMilli":4000,"tier":"xlarge","label":"X-Large","diskMaxGb":100}],
+          {"id":"c-2x4","type":"default","cpu":2,"memoryGb":4,"multiplierMilli":0,"tier":"small","label":"Small","diskMaxGb":12,"offered":true},
+          {"id":"c-4x8","type":"default","cpu":4,"memoryGb":8,"multiplierMilli":1000,"tier":"medium","label":"Medium","diskMaxGb":20,"offered":true},
+          {"id":"c-4x16","type":"default","cpu":4,"memoryGb":16,"multiplierMilli":1650,"tier":null,"label":"Standard 4 CPU, 16 GB","diskMaxGb":40,"offered":true},
+          {"id":"c-4x32","type":"default","cpu":4,"memoryGb":32,"multiplierMilli":2900,"tier":null,"label":"Standard 4 CPU, 32 GB","diskMaxGb":60,"offered":true},
+          {"id":"vm-2x8","type":"vm","cpu":2,"memoryGb":8,"multiplierMilli":2000,"tier":null,"label":"Full 2 CPU, 8 GB","diskMaxGb":40,"offered":true},
+          {"id":"vm-4x8","type":"vm","cpu":4,"memoryGb":8,"multiplierMilli":2500,"tier":"large","label":"Large","diskMaxGb":48,"offered":true},
+          {"id":"vm-4x16","type":"vm","cpu":4,"memoryGb":16,"multiplierMilli":4000,"tier":"xlarge","label":"X-Large","diskMaxGb":60,"offered":true},
+          {"id":"vm-8x32","type":"vm","cpu":8,"memoryGb":32,"multiplierMilli":8000,"tier":null,"label":"Full 8 CPU, 32 GB","diskMaxGb":80,"offered":true}],
         "diskStepGb":10,"paidPriceUsd":5,"extraHourCents":2}}}
     """
   }

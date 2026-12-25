@@ -47,6 +47,9 @@ struct BotCloudSizeRow: View {
   @State private var managing: String?
   @State private var error: String?
   @State private var saving = false
+  /// The size stepped to, until it is saved: a few steps in a row are one save.
+  @State private var picked: String?
+  @State private var pendingSave: Task<Void, Never>?
 
   private var computer: CloudServerInstance? { bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) }
 
@@ -58,7 +61,7 @@ struct BotCloudSizeRow: View {
         } else if !syncPublishes.service.cloudComputersKnown {
           BotCloudComputersUnread()
         } else if bot.home?.isUnmadeCloud == true {
-          BotCloudSizePick(sizeId: bot.home?.cloudSizeId ?? cloudDefaultStartSizeId) { sizeId in Task { await save(sizeId) } }
+          BotCloudSizePick(sizeId: picked ?? bot.home?.cloudSizeId ?? cloudDefaultStartSizeId, onPick: pick)
             .disabled(saving)
         } else {
           Text("Reading its size…")
@@ -96,6 +99,18 @@ struct BotCloudSizeRow: View {
     }
     .buttonStyle(ADEKitRowButtonStyle())
     .accessibilityHint("Opens the computer, where you can change its size")
+  }
+
+  /// Saves once the steps stop; leaving the page doesn't cancel it.
+  private func pick(_ sizeId: String) {
+    picked = sizeId
+    pendingSave?.cancel()
+    pendingSave = Task {
+      try? await Task.sleep(for: .milliseconds(700))
+      guard !Task.isCancelled else { return }
+      await save(sizeId)
+      if picked == sizeId { picked = nil }
+    }
   }
 
   @MainActor
