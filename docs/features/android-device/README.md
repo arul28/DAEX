@@ -333,8 +333,10 @@ One idle policy and one orphan policy (`androidEmulatorOwners.ts`,
 **Start-up cleanup** releases lanes that ended while no brain ran and stops
 DAEX's emulators no lane holds. **The cleanup pass** (`androidLaneMaintenance.ts`)
 runs 60 s after start and every 15 minutes: releases ended lanes, stops orphans,
-forgets rows whose AVD is gone, and lists unheld DAEX AVDs (never deletes them:
-the marker does not name the project). `daex android device-cleanup
+forgets rows whose AVD is gone, finishes deletes, and lists unheld DAEX AVDs
+(never deletes them: the marker does not name the project). A delete renames the
+AVD's folder and removes it in the background; when a held file keeps gigabytes
+on disk (Windows), the pass removes the rest (`sweepAndroidAvdTrash`). `daex android device-cleanup
 [--dry-run] [--power-off-idle]` runs it now; an agent's power-off reaches only
 its own lane.
 
@@ -524,6 +526,12 @@ scrcpy cannot change a running encoder's bitrate, so a new cap restarts the
 session (`recap`). The relay therefore changes an Android cap at most once every
 10 s. A keyframe request is not a restart: it is scrcpy's `TYPE_RESET_VIDEO`,
 and the picture stays up.
+
+**No touch before the new session's first config packet.** Until its capture
+runs, a new scrcpy server has no map from video to display. It reads a video
+position as display pixels, so a tap lands at 0.43 of the way (1024 / 2400).
+`androidStream.ts` holds a touch until that packet arrives (`touchReady`, 5 s),
+then `adb shell input` takes it. A live finger cannot wait and is refused.
 
 Android stays **H.264 only**. The emulator has software encoders, one encoder
 feeds every viewer and the recording, and web viewers play H.264, so HEVC would

@@ -415,7 +415,7 @@ export function createAndroidDeviceInventory<S extends AndroidInventoryLaneState
         if (madeFor !== null && deps.laneLiveness(madeFor) === "missing") {
           throw new AndroidEmulatorFailure("ANDROID_AVD_HELD_BY_OTHER_LANE", `${BRAND.NAME} made ${avdName} for another project. Delete it from that project.`);
         }
-        deleteAdeAndroidAvd(ready.avdHome, avdName, []);
+        deleteAdeAndroidAvd(ready.avdHome, avdName, [], logger);
         logger?.info("android.device_deleted", { avdName });
         emit({ type: "android.inventory.changed" });
         return { deleted: true };

@@ -16,7 +16,7 @@ import type {
 } from "../../../shared/types/androidEmulator";
 import { getErrorMessage, sleep } from "../shared/utils";
 import { cloudAndroidNeedsVmMessage, cloudShapeForResources } from "../../../shared/adeCloud";
-import { listAndroidAvds, loadAndroidAvd, readAdeAvdLaneId, readAndroidAvd, sameAvdName } from "./androidAvds";
+import { hasAndroidAvdTrash, listAndroidAvds, loadAndroidAvd, readAdeAvdLaneId, readAndroidAvd, sameAvdName, sweepAndroidAvdTrash } from "./androidAvds";
 import { createAndroidInspect } from "./androidInspect";
 import { createAndroidLaneMaintenance, readUseOnDevice } from "./androidLaneMaintenance";
 import { AndroidEmulatorFailure, requireLaneId } from "./androidEmulatorErrors";
@@ -690,6 +690,8 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     runningFor,
     avdHome: readableAvdHome,
     avdExists: (avdHome, avdName) => readAndroidAvd(avdHome, avdName) !== null,
+    hasAvdTrash: hasAndroidAvdTrash,
+    sweepAvdTrash: (avdHome) => sweepAndroidAvdTrash(avdHome, logger),
     adeAvds: async () => {
       const avdHome = readableAvdHome();
       if (!avdHome) return [];

@@ -804,6 +804,7 @@ export type AppleReleasePreflightCheck = {
     | "appRecord"
     | "version"
     | "developmentTeam"
+    | "signingKeychain"
     | "infoPlist"
     | "appIcon"
     | "exportCompliance";
@@ -3277,7 +3278,7 @@ export type AppleDeviceStopResult = {
 /**
  * How `deviceStart` came by the lane's device: `created` (a new simulator ADE
  * made, or a copy of one), `attached` (an installed simulator ADE did not
- * make, named with `udid` or borrowed for a chat on another machine), or
+ * make, named with `udid`), or
  * `reused` (the lane had its device already).
  */
 export type AppleDeviceStartDeviceAction = "created" | "attached" | "reused";

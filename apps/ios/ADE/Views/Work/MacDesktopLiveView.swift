@@ -224,18 +224,50 @@ final class MacDesktopLiveSession: ObservableObject {
   let displayChanges = MachineDesktopDisplayChanges()
   private var pendingPictureSize: CGSize?
   private var receivedPictureConfig = false
+  /// Incremented when a new config's picture reaches the display so a same-aspect
+  /// mode switch (e.g. 1280×800 virtual → 1440×900 shared) waits for the new frame.
+  private var pictureChangeCount: UInt64 = 0
+  private var pictureCountBeforeDisplayChange: UInt64?
   var requestedFit: CGSize?
   var fitDeadline: TimeInterval = 0
 
-  // The fitted Mac mirror uses one encoded pixel per desktop point.
-  func hasPictureSize(_ size: CGSize) -> Bool {
-    pictureWidth == Int(size.width) && pictureHeight == Int(size.height)
+  func beginDisplayChange(virtualFit: CGSize?) {
+    requestedFit = virtualFit
+    remappingInput = true
+    pictureCountBeforeDisplayChange = pictureChangeCount
   }
 
-  func pictureMatchesAspect(of size: CGSize) -> Bool {
+  func clearPendingDisplayChange() {
+    requestedFit = nil
+    pictureCountBeforeDisplayChange = nil
+  }
+
+  /// Both switching back and falling back to sharing are requested changes.
+  /// Keep input suspended until status confirms the host's actual point bounds.
+  func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
+    displayMode = reply.displayMode
+    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
+    if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+      requestedFit = CGSize(width: width, height: height)
+      if pictureCountBeforeDisplayChange == nil {
+        pictureCountBeforeDisplayChange = pictureChangeCount
+      }
+    } else if reply.displayMode != "virtual" {
+      clearPendingDisplayChange()
+    }
+  }
+
+  func hasPictureForDisplay(_ size: CGSize) -> Bool {
+    if let before = pictureCountBeforeDisplayChange, pictureChangeCount == before {
+      return false
+    }
     guard size.width > 0, size.height > 0, let width = pictureWidth, let height = pictureHeight,
           width > 0, height > 0 else { return false }
-    return abs(CGFloat(height) - CGFloat(width) * size.height / size.width) <= 2
+    // Virtual mode uses one encoded pixel per desktop point. A shared Retina or
+    // ultrawide screen can be encoded at a different scale; allow even-pixel rounding.
+    guard displayMode == "shared" else { return width == Int(size.width) && height == Int(size.height) }
+    let error = abs(CGFloat(height) * size.width - CGFloat(width) * size.height)
+    return error <= 2 * max(size.width, size.height)
   }
 
   @Published private(set) var displaySubscription: String?
@@ -568,7 +600,7 @@ final class MacDesktopLiveSession: ObservableObject {
     // A late subscribe reply cleans up its original id, never the resumed stream.
     displaySubscription = nil
     pendingPictureSize = nil
-    requestedFit = nil
+    clearPendingDisplayChange()
     remappingInput = false
     displayMode = nil
     cursorSubscription = nil
@@ -716,6 +748,7 @@ final class MacDesktopLiveSession: ObservableObject {
         pendingPictureSize = nil
         pictureWidth = config.width
         pictureHeight = config.height
+        pictureChangeCount &+= 1
       }
     }
     if !hasFrame, phase != .waitingForKeyframe {
@@ -753,6 +786,7 @@ final class MacDesktopLiveSession: ObservableObject {
         pendingPictureSize = nil
         pictureWidth = Int(size.width)
         pictureHeight = Int(size.height)
+        pictureChangeCount &+= 1
       }
       if record.receivedAt > 0 {
         if let sent = record.hostSentMs { inputFrames.fed(hostMs: sent, at: now) }

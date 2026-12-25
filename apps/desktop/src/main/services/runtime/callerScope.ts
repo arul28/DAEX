@@ -17,6 +17,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * or a paired machine's command. The GitHub layer reads it for every read it
  * sends (`callerSignal`), so abandoned reads stop at the next request.
  * Writes never read it: a write the person asked for runs to its real outcome.
+ * The one other reader is a long run that answers only its own caller and
+ * changes nothing they own (`xcodebuild test`): see `requestSignal`.
  *
  * `background`: the work is not something a person is waiting on (a timer in
  * the brain, a focus catch-up). A client's call is a person's. Background GitHub requests share a
@@ -29,6 +31,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
  */
 export type CallerScope = {
   signal: AbortSignal | null;
+  /** The client's own request, kept when `signal` is taken away for a write. */
+  request?: AbortSignal | null;
   /** Read at each request, so a person joining shared work lifts it out of the ceiling. */
   background: () => boolean;
   /**
@@ -66,6 +70,7 @@ export function runWithCaller<T>(
   const own = typeof background === "boolean" ? () => background : background;
   return scopes.run({
     signal: options.signal !== undefined ? options.signal : current?.signal ?? null,
+    request: current?.request ?? null,
     background: own ?? current?.background ?? (() => unscopedIsBackground),
     live: current?.live,
   }, run);
@@ -79,7 +84,7 @@ export function runWithCaller<T>(
 export async function runClientRequest<T>(signal: AbortSignal | null, run: () => T | Promise<T>): Promise<T> {
   let answered = false;
   try {
-    return await scopes.run({ signal, background: () => false, live: () => !answered }, run);
+    return await scopes.run({ signal, request: signal, background: () => false, live: () => !answered }, run);
   } finally {
     answered = true;
   }
@@ -98,6 +103,17 @@ export function currentCallerScope(): CallerScope | null {
 /** The signal of the caller waiting on the work in progress, or null. */
 export function callerSignal(): AbortSignal | null {
   return currentCallerScope()?.signal ?? null;
+}
+
+/**
+ * Aborts when the client that sent the request is gone or stopped waiting, also
+ * inside a write, where `callerSignal` is null. Only for work whose one use is
+ * its answer: stopping it must leave nothing half done. Null for a phone's or
+ * web tab's write: that client can lose its socket, come back and ask for the
+ * same command's outcome (`handleCommandEnvelope`), so it is never "gone".
+ */
+export function requestSignal(): AbortSignal | null {
+  return currentCallerScope()?.request ?? null;
 }
 
 /**

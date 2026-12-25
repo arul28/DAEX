@@ -6,7 +6,7 @@ const LABEL_MAX = 64;
 const TOKEN_MAX = 128;
 const TEXT_MAX_BYTES = 4 * 1024;
 const KEY_MAX = 64;
-const MODIFIERS = new Set(["cmd", "command", "ctrl", "control", "alt", "opt", "option", "shift", "win", "super", "fn"]);
+const MODIFIERS = new Set(["cmd", "command", "ctrl", "control", "alt", "opt", "option", "shift", "win", "super", "meta", "fn"]);
 const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right"]);
 /** The seat's held-press modifier names (`MacDesktopModifier`). */
 const HELD_MODIFIERS: Record<string, "cmd" | "shift" | "option" | "control"> = {

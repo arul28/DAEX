@@ -40,8 +40,8 @@ export const USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS =
 
 /**
  * How long a caller waits on a simulator launch. The build in it has no fixed
- * limit: it runs as long as it keeps printing and is stopped only after 10
- * minutes of silence (`XCODEBUILD_STALL_MS` in iosSimulatorService), so a
+ * limit: it runs as long as it prints or its compilers work and is stopped
+ * only after 15 minutes of neither (`XCODEBUILD_STALL_MS`), so a
  * cold Release build of a large app (10+ min) is never cut off. The caller
  * waits long enough for any healthy build.
  */

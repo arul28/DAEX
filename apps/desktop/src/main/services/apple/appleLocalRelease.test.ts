@@ -403,7 +403,7 @@ describe("apple release --dry-run preflight", () => {
     const byId = Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry.status]));
     expect(byId).toMatchObject({ xcode: "pass", appStoreConnect: "fail", project: "pass", scheme: "pass", bundleId: "warn", appRecord: "skip", version: "pass", developmentTeam: "fail" });
     expect(result.checks?.map((entry) => entry.id)).toEqual([
-      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "appRecord", "version", "developmentTeam", "infoPlist", "appIcon", "exportCompliance",
+      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "appRecord", "version", "developmentTeam", "signingKeychain", "infoPlist", "appIcon", "exportCompliance",
     ]);
     expect(calls.some((argv) => argv.includes("archive") || argv.includes("-exportArchive"))).toBe(false);
   });
@@ -430,6 +430,36 @@ describe("apple release --dry-run preflight", () => {
     expect([unasked.byId.appStoreConnect, unasked.byId.bundleId, unasked.byId.appRecord]).not.toContain("pass");
     const found = await statuses(async () => ({ state: "found", bundleIdRegistered: true, appName: "Demo", appId: "1" }));
     expect(found.byId).toMatchObject({ appStoreConnect: "pass", bundleId: "pass", appRecord: "pass" });
+  });
+
+  it("names a CI job's keychain that Xcode could sign from, before the release and when codesign fails on it", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"), { recursive: true });
+    const login = "/Users/me/Library/Keychains/login.keychain-db";
+    const [ci, plain] = ["ci-signing.keychain-db", "notes.keychain-db"].map((name) => path.join(root, name));
+    for (const file of [ci!, plain!]) fs.writeFileSync(file, "");
+    // On a drive that is not mounted now.
+    const away = path.join(root, "my $keys.keychain-db");
+    const run: AppleLocalReleaseDeps["run"] = async (command, args) => {
+      if (command === "security") {
+        if (args[0] === "list-keychains") return { stdout: [ci, away, login, plain].map((file) => `    "${file}"\n`).join(""), stderr: "" };
+        return { stdout: args.includes(ci!) ? `  1) ${"A".repeat(40)} "Apple Distribution: Demo (TEAM123456)"\n     1 valid identities found\n` : "     0 valid identities found\n", stderr: "" };
+      }
+      if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
+      if (args.includes("-showBuildSettings")) {
+        return { stdout: "Build settings for action build and target Demo:\n    WRAPPER_EXTENSION = app\n    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo\n    DEVELOPMENT_TEAM = TEAM123456\n", stderr: "" };
+      }
+      if (args.includes("archive")) throw Object.assign(new Error("Command failed: xcodebuild"), { stderr: "Demo.app: errSecInternalComponent\nCommand CodeSign failed with a nonzero exit code" });
+      return { stdout: "Xcode 27.0\n", stderr: "" };
+    };
+    // The list is replaced whole: the command keeps every keychain but the CI one.
+    const advice = `security list-keychains -d user -s "${root}/my \\$keys.keychain-db" "${login}" "${plain}"`;
+    const dry = await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { run }));
+    const line = dry.checks?.find((entry) => entry.id === "signingKeychain");
+    expect(line?.status).toBe("warn");
+    expect(line?.detail).toContain(ci);
+    expect(line?.detail).toContain(advice);
+    await expect(runAppleLocalRelease({}, makeBaseDeps(root, { run }))).rejects.toThrow(advice);
   });
 
   it("carries the project's bound App Store Connect team (and --team) into credential resolution", async () => {

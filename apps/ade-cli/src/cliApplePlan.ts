@@ -32,6 +32,9 @@ export type ApplePlanParsedArgs = {
   laneId: string | null;
   planId: string | null;
   timeoutMs: number | null;
+  /** `ship`: the Xcode scheme and build configuration to archive. */
+  scheme?: string;
+  configuration?: string;
   /** The person asked to change a remembered choice: show the card again. */
   change: boolean;
   /** What the agent wants the device for, shown on the card. */
@@ -53,10 +56,12 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "--machine-project",
   "--timeout-ms",
   "--why",
+  "--scheme",
+  "--configuration",
 ]);
 
 /** Every flag `apple plan` takes, for the did-you-mean on a typo. */
-const PLAN_FLAGS = ["--ask", "--change", "--why", "--here", "--target", "--machine", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+const PLAN_FLAGS = ["--ask", "--change", "--why", "--here", "--target", "--machine", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--scheme", "--configuration", "--help", "--json", "--text"];
 
 export function applePlanHelpText(): string {
   return [
@@ -73,6 +78,9 @@ export function applePlanHelpText(): string {
     '  --why "<text>"    What you need it for, in a few plain words. The person reads it on the card',
     "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
     "                    The person's pick wins over it. Without one, another computer or credits ask first.",
+    "  --scheme <name>, --configuration <name>",
+    "                    ship: what to archive, when it is not the default scheme with Release.",
+    "                    The card names it and the release command carries it",
     "  --here            Accepted: a plan always runs on this computer",
     "  --path <dir>      The app folder. With several apps in the repository, choose the one your task is about",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
@@ -164,6 +172,8 @@ export function parseApplePlanArgs(
   let timeoutMs: number | null = null;
   let change = false;
   let why: string | null = null;
+  let scheme: string | undefined;
+  let configuration: string | undefined;
   let help = false;
 
   const takeValue = (args: readonly string[], idx: number, flag: string): { value: string; nextIdx: number } => {
@@ -258,8 +268,12 @@ export function parseApplePlanArgs(
       i = taken.nextIdx;
       continue;
     }
-    if (/^--configuration(?:=|$)/.test(token)) {
-      throw new Error("Apple plans do not select a build configuration. Use daex apple launch --configuration <Debug|Release>.");
+    if (/^--(?:scheme|configuration)(?:=|$)/.test(token)) {
+      const taken = takeValue(rawArgs, i, token);
+      if (token.startsWith("--scheme")) scheme = taken.value.trim();
+      else configuration = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
     }
     if (token.startsWith("-")) {
       const name = token.split("=")[0]!;
@@ -291,10 +305,15 @@ export function parseApplePlanArgs(
   if (targetPreference && intent && intent !== "preview" && intent !== "test") {
     throw new Error("--target and --machine select a simulator for preview or test only.");
   }
+  if ((scheme || configuration) && intent !== "ship" && !help) {
+    throw new Error(`--scheme and --configuration choose what \`${BRAND.CLI} apple plan ship\` archives. For a simulator, pass them to ${BRAND.CLI} apple launch.`);
+  }
   return {
     intent: intent ?? "preview",
     ask: ask || Boolean(targetPreference),
     ...(targetPreference ? { targetPreference } : {}),
+    ...(scheme ? { scheme } : {}),
+    ...(configuration ? { configuration } : {}),
     path: appPath,
     ...(projectRoot ? { projectRoot } : {}),
     laneId,
@@ -452,6 +471,12 @@ export function applePlanExitCode(this: { steps: readonly { params?: unknown }[]
   if (requested && (!isActionRecord(inner) || inner.targetPreference !== requested)) {
     throw new CliToolError("The Apple planner did not confirm this target. Update the planning machine before using --target or --machine.", {});
   }
+  // The same older brain would print a release of the default scheme.
+  const args = isActionRecord(call) && isActionRecord(call.args) ? call.args : {};
+  const build = isActionRecord(inner) && isActionRecord(inner.build) ? inner.build : {};
+  if ((args.scheme && build.scheme !== args.scheme) || (args.configuration && build.configuration !== args.configuration)) {
+    throw new CliToolError("The Apple planner did not confirm this scheme or configuration. Update the planning machine before using --scheme or --configuration.", {});
+  }
   return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
 }
 
@@ -474,6 +499,8 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
     intent: parsedPlan.intent,
     ask: parsedPlan.ask,
     ...(parsedPlan.targetPreference ? { targetPreference: parsedPlan.targetPreference } : {}),
+    ...(parsedPlan.scheme ? { scheme: parsedPlan.scheme } : {}),
+    ...(parsedPlan.configuration ? { configuration: parsedPlan.configuration } : {}),
     ...(appPath ? { path: appPath } : {}),
     ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
     ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),

@@ -10,7 +10,7 @@ import type { MachineDesktopCapabilities, MachineDesktopSession } from "../../..
 import { runShareScreen } from "../../commands/shareScreen";
 import { createMachineDesktopHost } from "./machineDesktopHost";
 import { createMachineDesktopPhysical } from "./machineDesktopPhysical";
-import { clearPhysicalConsent, connectAccountScreens, physicalConsentPath, readPhysicalConsent, writePhysicalConsent } from "./machineDesktopPhysicalConsent";
+import { clearPhysicalConsent, connectAccountScreens, enrollSignedInAccountScreens, physicalConsentPath, readPhysicalConsent, writePhysicalConsent } from "./machineDesktopPhysicalConsent";
 import type { PhysicalDriver, PhysicalDriverEvent } from "./machineDesktopPhysicalDriver";
 import { runMachineDesktopRemoteCommand } from "./machineDesktopRemoteCommands";
 
@@ -36,12 +36,16 @@ function fakeDriver(hello: Record<string, unknown> = {}) {
   const exits: Array<() => void> = [];
   const videos: Array<(chunk: Buffer) => void> = [];
   const requests: Array<{ op: string; fields: Record<string, unknown> }> = [];
+  const snapshot = () => ({
+    protocol: 1, permissions: { screenRecording: "granted", accessibility: "granted" }, locked: false, ...hello,
+  });
   const driver: PhysicalDriver = {
+    initialHello: snapshot(),
     canSetCursor: hello.canSetCursor === true,
     liveDrag: hello.liveDrag === true,
     request: vi.fn(async (op: string, fields: Record<string, unknown> = {}) => {
       requests.push({ op, fields });
-      if (op === "physical.hello") return { protocol: 1, permissions: { screenRecording: "granted", accessibility: "granted" }, locked: false, ...hello };
+      if (op === "physical.hello") return snapshot();
       if (op === "physical.stream.audio") return { enabled: fields.enabled };
       if (op === "physical.stream.start" && !fields.fit) return { displayMode: "shared", width: 1512, height: 982, scale: 2, name: "Built-in", locked: false, systemAudioAvailable: true };
       if (op === "physical.stream.start" && fields.fit) return { width: 1688, height: 1200, scale: 1, name: "Built-in", locked: false };
@@ -137,6 +141,19 @@ describe("the permission", () => {
     expect(h.drivers[0]!.driver.close).toHaveBeenCalled();
   });
 
+  it("auto-enrolls personal Mac and Windows machines once, skips Linux/cloud/signed-out, and respects prior choices", () => {
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "linux", isCloud: false })).toBe(false);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin", isCloud: true })).toBe(false);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: null, platform: "win32", isCloud: false })).toBe(false);
+    expect(readPhysicalConsent(adeDir)).toBeNull();
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "win32", isCloud: false })).toBe(true);
+    expect(readPhysicalConsent(adeDir)).toMatchObject({ accountOwnerUserId: "owner", control: true, systemAudio: true, expiresAtMs: null });
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin", isCloud: false })).toBe(false);
+    clearPhysicalConsent(adeDir);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin", isCloud: false })).toBe(false);
+    expect(readPhysicalConsent(adeDir)).toBeNull();
+  });
+
   it("cannot undo a local restriction, expiry or native Stop on subsequent logins", () => {
     writePhysicalConsent(adeDir, { control: false, expiresAtMs: null });
     connectAccountScreens(adeDir, "owner");
@@ -176,10 +193,25 @@ describe("the permission", () => {
     const h = harness("darwin", { hello });
     expect((await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities")).physical)
       .toMatchObject({ enabled: true, control: false, missingPermissions: ["accessibility"] });
-    expect((await h.start()).viewOnly).toBe(true);
+    const { sessionId, viewOnly } = await h.start();
+    expect(viewOnly).toBe(true);
+    const driver = h.drivers.at(-1)!;
     hello.locked = true;
     await h.call("machineDesktop.setup", { kind: "physical", permission: "accessibility", allowPrompt: true });
     expect(h.drivers.flatMap(d => d.sent("physical.requestPermission"))).toEqual([]);
+    hello.locked = false;
+    expect((await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities")).physical)
+      .toMatchObject({ missingPermissions: ["accessibility"], targets: ["display", "window"] });
+    const access = (accessibilityGranted: boolean) => driver.emit({
+      event: "physical.changed", width: 1512, height: 982, locked: false, accessibilityGranted,
+    });
+    access(true);
+    await expect(h.call("machineDesktop.status", { sessionId })).resolves.toMatchObject({ viewOnly: false });
+    await h.call("machineDesktop.takeControl", { sessionId, controllerId: "tab" });
+    access(false);
+    await expect(h.call("machineDesktop.status", { sessionId })).resolves.toMatchObject({
+      viewOnly: true, controller: { held: false },
+    });
   });
 
   it("starts no helper and shows nothing while sharing is off, lapsed or damaged", async () => {
@@ -343,9 +375,9 @@ describe("a shared screen", () => {
     expect(h.drivers[0]!.requests.filter(({ op }) => /lease|input/.test(op))).toEqual([]);
   });
 
-  it("sends input only for the lease holder's socket, target-local and whitelisted, and stops when the Mac locks", async () => {
+  it.each(["darwin", "win32"] as const)("sends only the holder's platform shortcuts and stops on lock (%s)", async (platform) => {
     writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
-    const h = harness();
+    const h = harness(platform);
     const { sessionId } = await h.start();
     const driver = h.drivers[0]!;
     const press = (args: Record<string, unknown>, context = {}) =>
@@ -354,11 +386,13 @@ describe("a shared screen", () => {
     await expect(press({ key: "c" }, { connectionId: "conn-b" })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_LEASE_HELD" });
     await expect(h.call("machineDesktop.takeControl", { sessionId, controllerId: "tab" }, { connectionId: "conn-b" })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_LEASE_HELD" });
     await press({ key: "c", modifiers: ["opt", "cmd"], target: { type: "display", id: 2 }, laneId: "lane" });
+    for (const name of ["win", "super", "meta"]) await press({ key: "d", modifiers: [name] });
     // The helper has no `fn`: sent on, the key would mean something else.
     await expect(press({ key: "c", modifiers: ["fn"] })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_INVALID_ARGS" });
     await expect(h.call("machineDesktop.input", { sessionId, call: { kind: "click", args: { controllerId: "tab", x: 1513, y: 1 } } })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_POINT_OUTSIDE" });
     expect(driver.sent("physical.input").map(({ fields }) => fields)).toEqual([
       { kind: "press", key: "c", modifiers: ["alt", "cmd"], holderId: "machine:conn-a:tab" },
+      ...Array(3).fill({ kind: "press", key: "d", modifiers: [platform === "win32" ? "win" : "cmd"], holderId: "machine:conn-a:tab" }),
     ]);
     driver.emit({ event: "physical.changed", width: 1512, height: 982, scale: 2, name: "Built-in", locked: true });
     await expect(press({ key: "c" })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_LEASE_REQUIRED" });

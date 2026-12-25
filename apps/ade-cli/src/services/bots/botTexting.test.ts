@@ -29,8 +29,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, or failing sends while `failSend`. */
-  const line = { hangs: false, hung: 0, failSend: false };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -53,7 +53,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       pull: async () => { if (news) row = news; return true; },
       isHere: (botId) => botId === SCOUT,
       isDeleted: () => false,
-      host: async () => ({ chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir }),
+      host: async () => {
+        if (line.failHost) throw new Error("the project didn't open");
+        return { chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir };
+      },
       api: async () => ({
         scoutTexts: async () => account.texts,
         connectScoutTexts: async () => ({ hookId: HOOK }),
@@ -448,10 +451,12 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t5", text: "newer" });
     await scout.arrive({ id: "t6", text: "newest" });
     expect(taken().slice(3)).toEqual(["older", "older"]);
-    // Nor does a restart in that wait leave them behind the card.
+    // Nor does a restart in that wait leave them behind the card, or ask the card that the newest one closes.
+    const said = scout.words();
     scout.restart();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(taken().slice(5)).toEqual(["older", "newer", "newest"]);
+    expect(scout.words()).toEqual(said);
 
     // One the chat never takes doesn't hold the others for good: the person hears it, and they go on.
     scout.chat.sendMessage.mockImplementation(async ({ text: words }) => { if (words === "stuck") throw new Error("busy"); return {}; });
@@ -463,6 +468,32 @@ describe("texting a scout from its home computer", () => {
     await vi.advanceTimersByTimeAsync(45_000);
     expect(taken().slice(8)).toEqual(["stuck", "stuck", "stuck", "last"]);
     expect(scout.words().at(-1)).toMatch(/^Sorry, I couldn't get to that/);
+
+    // A chat that doesn't open for a while is no try of the text that waits: it goes once the chat opens.
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t9", text: "patient" });
+    const before = scout.words();
+    scout.open.splice(0);
+    scout.line.failHost = true;
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    // A cloud computer stays up, or wakes, for the next try.
+    expect(scout.texting().nextWakeAt()! - Date.now()).toBeGreaterThan(0);
+    scout.line.failHost = false;
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect([taken().slice(12), scout.words(), scout.texting().nextWakeAt()]).toEqual([["patient"], before, null]);
+
+    // One that stays closed ends the tries, also over a restart: the person hears it once, and nothing wakes the computer for it any more.
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t10", text: "too late" });
+    const asked = scout.words();
+    scout.open.splice(0);
+    scout.line.failHost = true;
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    scout.restart();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect([taken().slice(13), scout.words().slice(asked.length), scout.texting().nextWakeAt()]).toEqual([[], [expect.stringMatching(/^Sorry, I couldn't get to that/)], null]);
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

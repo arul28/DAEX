@@ -143,6 +143,8 @@ type State = {
   held: TextEvent[];
   /** The card a restart left open that the newest text closes: `held` doesn't wait for it. */
   closes: string | null;
+  /** How often in a row the scout's chat didn't open for `held`. On disk: a cloud Mac starts anew for each try. */
+  hostTries: number;
   outgoing: Outgoing[];
   /** Relay deliveries already handled, newest last. */
   seen: string[];
@@ -169,6 +171,8 @@ const CONNECT_RETRY_MS = [3_000, 30_000, 60_000, 5 * 60_000, 15 * 60_000] as con
 const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
 const HANDLE_TRIES = 3;
 const HANDLE_RETRY_MS = 15_000;
+/** The waits for a scout's chat that doesn't open, while texts wait for it. After the last one the person hears that they didn't go. */
+const HOST_RETRY_MS = [HANDLE_RETRY_MS, 60_000, 5 * 60_000, 15 * 60_000] as const;
 const QUESTION_CHARS = 1_200;
 /** How often an open setup card asks the account server whether the first text is in. */
 const SETUP_POLL_MS = 3_000;
@@ -181,7 +185,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -239,6 +243,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
   let retryHeldTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextHeldRetryAt: number | null = null;
   let quietTimer: ReturnType<typeof setTimeout> | null = null;
   let askTimer: ReturnType<typeof setTimeout> | null = null;
   let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -445,7 +450,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (disposed || !currentKey || !byText()) return;
     const host = await deps.host(botId);
     const request = openRequest(host);
-    if (!request) return;
+    // The newest text closes this one: nobody has to answer it.
+    if (!request || pendingInputItemId(request) === state.closes) return;
     const asked = state.asked;
     if (pendingInputItemId(request) !== asked?.itemId) await ask(botId, request, 0, []);
     // Cut off by a restart: the same step again, under the same key, so it can't arrive twice.
@@ -579,11 +585,33 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /**
    * Sends the scout what waited behind a question, once none is open but the one the newest text `closes`. A text the
-   * chat doesn't take is tried again, as often as one that never waited.
+   * chat doesn't take is tried again, as often as one that never waited. A chat that doesn't open is no try of a text.
    */
   const sendHeld = async (botId: BotId): Promise<void> => {
+    // Another scout is texted now: its texts and their timer are not this one's.
+    if (state.botId !== botId) return;
+    stopHeldTimer();
+    let host: BotTextingHost;
     try {
-      const host = await deps.host(botId);
+      host = await deps.host(botId);
+      if (state.botId !== botId) return;
+      state.sessionId = host.sessionId;
+      state.hostTries = 0;
+      save();
+    } catch (error) {
+      logger.warn("bots.text_not_taken", { botId, held: true, tried: 0, error: errorText(error) });
+      const [first, ...others] = state.botId === botId ? state.held : [];
+      if (!first) return;
+      const wait = HOST_RETRY_MS[state.hostTries];
+      state.hostTries += 1;
+      if (wait === undefined) Object.assign(state, { hostTries: 0, held: [] });
+      save();
+      if (wait !== undefined) return releaseHeldSoon(wait);
+      for (const { id } of others) markSeen(id);
+      await giveUpOn(botId, first.id);
+      return;
+    }
+    try {
       const blocked = (): boolean => {
         const request = blockingRequest(host);
         return request !== null && pendingInputItemId(request) !== state.closes;
@@ -618,13 +646,19 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
-  const releaseHeldSoon = (): void => {
-    if (disposed) return;
-    retryHeldTimer ??= setTimeout(() => {
-      retryHeldTimer = null;
+  const stopHeldTimer = (): void => {
+    if (retryHeldTimer) clearTimeout(retryHeldTimer);
+    retryHeldTimer = null;
+    nextHeldRetryAt = null;
+  };
+  const releaseHeldSoon = (after: number = HANDLE_RETRY_MS): void => {
+    if (disposed || retryHeldTimer) return;
+    nextHeldRetryAt = now() + after;
+    retryHeldTimer = setTimeout(() => {
+      stopHeldTimer();
       // Texting went off or moved meanwhile: they wait for the line (`connect`).
       if (currentKey && state.botId) void releaseHeld(state.botId);
-    }, HANDLE_RETRY_MS);
+    }, after);
     retryHeldTimer.unref?.();
   };
 
@@ -673,7 +707,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
     }
     // A try that waits for its time stays there: quick texts must not use up the tries of the one before them.
-    if (!retryHeldTimer) await releaseHeld(botId);
+    // One that waited for the chat to open goes now: it did.
+    if (!retryHeldTimer || state.hostTries) await releaseHeld(botId);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
@@ -698,6 +733,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** The chat didn't take this text in any of its tries. */
   const giveUpOn = async (botId: BotId, id: string): Promise<void> => {
     tries.delete(id);
+    // No text is left that closes a card, so the next question is asked again.
+    if (!state.held.length) state.closes = null;
     markSeen(id);
     stopTyping();
     await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${id}`);
@@ -1051,12 +1088,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       flushOutgoing(botId);
       askAgainForLost(botId);
       waitForQuiet(botId);
-      // The chat this scout has now: its turns may already owe an answer from before a restart.
-      if (owed() || state.asked || state.unread.length || state.held.length) state.sessionId = (await deps.host(botId)).sessionId;
       // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.
-      if (state.asked || state.held.length) {
-        askSoon(botId);
-        await releaseHeld(botId);
+      if (state.asked || state.held.length) askSoon(botId);
+      // Before the read below: when the chat doesn't open, these have tries of their own, and in the end the person hears it.
+      if (!retryHeldTimer || !state.hostTries) await releaseHeld(botId);
+      if (disposed || key !== currentKey) return;
+      // The chat this scout has now: its turns may already owe an answer from before a restart.
+      if (owed() || state.asked || state.unread.length || state.held.length) {
+        const { sessionId } = await deps.host(botId);
+        if (state.botId === botId) state.sessionId = sessionId;
       }
     } catch (error) {
       if (disposed || key !== currentKey) return;
@@ -1100,6 +1140,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       reaction = null;
       turnReports = false;
       startedWork.clear();
+      tries.clear();
+      stopHeldTimer();
       stopQuietWait();
     }
     void connect(key, here.botId);
@@ -1195,10 +1237,12 @@ export function createBotTexting(deps: BotTextingDeps) {
     setUp,
     /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
     hookId: (): string | null => hookId,
-    /** When a held text reply next retries (or soon while one is in flight), so a cloud computer doesn't sleep before it goes out. */
+    /** When a text that waits, in or out, is next tried (soon while a reply is in flight), so a cloud computer doesn't sleep before it goes. */
     nextWakeAt: (): number | null => {
-      if (disposed || !currentKey || !state.outgoing.length) return null;
-      return nextOutgoingRetryAt ?? now() + 1_000;
+      if (disposed || !currentKey) return null;
+      const held = state.held.length ? nextHeldRetryAt : null;
+      if (!state.outgoing.length) return held;
+      return Math.min(nextOutgoingRetryAt ?? now() + 1_000, held ?? Infinity);
     },
     /**
      * `daex scouts text` from the scout's own chat. Null when that chat isn't
