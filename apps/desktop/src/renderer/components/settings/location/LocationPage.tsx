@@ -59,7 +59,11 @@ export function LocationPage() {
   const leadFact = loading && !report
     ? "Checking this project…"
     : report
-      ? verdict.title
+      ? verdict.tone === "ok" && level === "crit"
+        ? "This drive is almost full"
+        : verdict.tone === "ok" && level === "warn"
+          ? "Drive space is low"
+          : verdict.title
       : "Project checks";
   const leadSub = report
     ? [
@@ -120,7 +124,7 @@ export function LocationPage() {
           ) : null}
         </SettingsLead>
 
-        {error && !report ? (
+        {error ? (
           <Banner
             layout="inline"
             model={{

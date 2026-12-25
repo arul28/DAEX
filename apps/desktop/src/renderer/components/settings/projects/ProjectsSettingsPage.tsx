@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { CaretDown, CircleNotch, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
+import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
+import { sameRepository } from "../../../../shared/repositoryAliases";
 import type { RepositoryCopy } from "../../../../shared/repositoryTab";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ipcErrorMessage } from "../../../lib/format";
@@ -223,7 +225,7 @@ export function ProjectsSettingsPage() {
   const webMode = isWebClientMode();
   const { state: listState, entries, sources } = useProjectEntries();
   const navigate = useNavigate();
-  const { name: openProject } = useCurrentProject();
+  const { binding: openBinding, rootPath: openRootPath, name: openProject } = useCurrentProject();
   const [query, setQuery] = useState("");
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -251,6 +253,21 @@ export function ProjectsSettingsPage() {
   const canOpenLocation = Boolean(openProject && isSettingAvailable(settingsEntryById("location.project-name")!));
   const hasListSection = entries != null && entries.length > 0;
 
+  const openProjectInList = useMemo(() => {
+    if (!entries || !openProject) return false;
+    const openRepoKey = accountRepoScopeKey(openBinding?.gitOriginUrl ?? null);
+    const projects = entries.map((entry) => entry.project);
+    return entries.some((entry) => {
+      if (openRepoKey && sameRepository(entry.project.repoKey, openRepoKey, projects)) return true;
+      return entry.copies.some((copy) => {
+        if (openBinding?.kind === "remote") {
+          return copy.address?.kind === "remote" && copy.address.key === openBinding.key;
+        }
+        return Boolean(openRootPath && copy.isThisMachine && copy.rootPath === openRootPath);
+      });
+    });
+  }, [entries, openBinding, openProject, openRootPath]);
+
   let leadFact: string;
   let leadSub: string | undefined;
   if (listState === "signed_out") {
@@ -265,13 +282,17 @@ export function ProjectsSettingsPage() {
   } else if (entries.length === 0) {
     leadFact = "No projects yet";
     leadSub = openProject
-      ? `Add a project from Home to start working in lanes. Open now: ${openProject}.`
+      ? `Open now: ${openProject} (not synced to your account). Add a project from Home to start working in lanes.`
       : "Add a project from Home to start working in lanes.";
   } else {
     leadFact = `${entries.length} ${entries.length === 1 ? "project" : "projects"}`;
     leadSub = [
       computerCount > 0 ? `Across ${computerCount} ${computerCount === 1 ? "computer" : "computers"}.` : null,
-      openProject ? `Open now: ${openProject}.` : null,
+      openProject
+        ? openProjectInList
+          ? `Open now: ${openProject}.`
+          : `Open now: ${openProject} (not synced to your account).`
+        : null,
     ].filter(Boolean).join(" ") || undefined;
   }
 

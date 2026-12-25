@@ -162,7 +162,7 @@ export function CaptureGestureSection({ web = isWebClientMode() }: { web?: boole
           ? `Capture the frontmost window from anywhere. Over ${BRAND.NAME}, its tab, lane, PR and open file come along.`
           : (
             <span className="ade-kbp-unavailable">
-              {blocker ?? `This ${BRAND.NAME} surface cannot run the native capture helper.`}
+              {blocker ?? "Screen capture isn't available here."}
             </span>
           )
       }

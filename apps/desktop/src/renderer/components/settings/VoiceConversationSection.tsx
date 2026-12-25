@@ -414,12 +414,13 @@ export function VoiceConversationSection({ dictation, moreLines }: { dictation: 
     return [...base.slice(0, 5), saved];
   }, [codexPickerOptions, preferences.voice, preferences.voiceExplicit]);
 
-  // Whether a call can start now. Nothing is said about setup before both
-  // sign-ins were read.
+  // Whether a call can start now. Nothing is said about setup before the
+  // relevant sign-ins were read.
+  const needsCodexCheck = !web && preferences.engine !== "daex";
   const callState = (() => {
     if (off) return "off" as const;
     if (resolveVoiceEngine(preferences.engine, { daexReady, codexReady: codexReady === true }).primary) return "ready" as const;
-    if (codexReady === null || (!daexStatus && daexStatusPending)) return "checking" as const;
+    if ((needsCodexCheck && codexReady === null) || (!daexStatus && daexStatusPending)) return "checking" as const;
     if (!daexStatus || daexStatus.unknown) return "unknown" as const;
     if (daexStatus.signedIn && daexStatus.eligible) {
       if (daexStatus.configured && daexStatus.capped) return "busy" as const;
@@ -441,7 +442,7 @@ export function VoiceConversationSection({ dictation, moreLines }: { dictation: 
   const statusDisplay = ((): { text: string; showUpgrade: boolean } => {
     const say = (text: string, showUpgrade = false) => ({ text, showUpgrade });
     if (callState === "off") return say("Turn them on to talk live with any chat.");
-    if (callState === "checking") return say(web ? "This takes a moment." : "Reading your plan and your ChatGPT sign-in.");
+    if (callState === "checking") return say(web || preferences.engine === "daex" ? "This takes a moment." : "Reading your plan and your ChatGPT sign-in.");
     if (!web && preferences.engine === "codex") {
       if (codexReady === false && daexReady) return say(`ChatGPT needs a Plus or Pro sign-in, so calls use ${ENGINE_LABELS.daex} for now.`);
       if (codexReady === false) return say("Sign in to ChatGPT Plus or Pro to start a call.");
