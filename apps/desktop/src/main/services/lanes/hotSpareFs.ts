@@ -196,28 +196,93 @@ function deleteLockFile(file: string): void {
   }
 }
 
+/** Close the file of a lock that its worker gives up. It is old from now on, so the next worker may remove it at once. */
+function closeAsOld(fd: number): void {
+  try {
+    fs.futimesSync(fd, 0, 0);
+  } catch {
+    // It is no longer renewed, so it gets old by itself.
+  }
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // Closed all the same.
+  }
+}
+
+/** The markers (see `removeLockFile`) that this process has now. */
+const markersInUse = new Set<string>();
+
+/**
+ * Whether nobody works with this marker, which says `content`, any more. Its age alone doesn't say so:
+ * a worker can be paused for hours, as with the computer asleep, and then go on.
+ */
+function isMarkerAbandoned(marker: string, content: string): boolean {
+  try {
+    if (Date.now() - fs.statSync(marker).mtimeMs <= STALE_CLAIM_LOCK_MS) return false;
+  } catch {
+    return false;
+  }
+  let owner: { pid?: unknown; token?: unknown } | null = null;
+  try {
+    owner = JSON.parse(content);
+  } catch {
+    // Not one that a worker finished.
+  }
+  if (typeof owner?.pid !== "number") return true;
+  return owner.pid === process.pid ? !markersInUse.has(String(owner.token)) : !isPidAlive(owner.pid);
+}
+
+/** Make the marker, or return false when there is one. Nobody sees it without its owner in it. */
+function makeMarker(marker: string, token: string): boolean {
+  const owner = JSON.stringify({ pid: process.pid, token });
+  const draft = `${marker}.${token}`;
+  try {
+    fs.writeFileSync(draft, owner, { flag: "wx" });
+    try {
+      fs.linkSync(draft, marker);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") return false;
+      // A disk without hard links, such as exFAT.
+      fs.writeFileSync(marker, owner, { flag: "wx" });
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    deleteLockFile(draft);
+  }
+}
+
 /**
  * Remove the lock file that says `content`, and never another one: between a
  * look at a lock and its removal by name, another worker could remove it too and
  * put its own there. So only the worker that makes the marker for `content` may
  * remove that lock. While it has the marker the lock stays where it is, and
- * nobody can put another in its place.
+ * nobody can put another in its place. A marker that a crash left is removed in
+ * the same way, and the lock itself at the next try.
  */
 function removeLockFile(lockPath: string, content: string, stillGoes: () => boolean = () => true): boolean {
   const marker = `${lockPath}.${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
+  const token = randomUUID();
+  markersInUse.add(token);
   try {
-    fs.closeSync(fs.openSync(marker, "wx"));
-  } catch {
-    // Another worker is at it, or crashed just then.
-    if (isLockFileStale(marker, STALE_CLAIM_LOCK_MS)) deleteLockFile(marker);
-    return false;
-  }
-  try {
-    if (readLockFile(lockPath) !== content || !stillGoes()) return false;
-    deleteLockFile(lockPath);
-    return !fs.existsSync(lockPath);
+    if (!makeMarker(marker, token)) {
+      const left = readLockFile(marker);
+      if (left === null) return false;
+      const isAbandoned = (): boolean => isMarkerAbandoned(marker, left);
+      if (isAbandoned()) removeLockFile(marker, left, isAbandoned);
+      return false;
+    }
+    try {
+      if (readLockFile(lockPath) !== content || !stillGoes()) return false;
+      deleteLockFile(lockPath);
+      return !fs.existsSync(lockPath);
+    } finally {
+      deleteLockFile(marker);
+    }
   } finally {
-    deleteLockFile(marker);
+    markersInUse.delete(token);
   }
 }
 
@@ -259,9 +324,8 @@ export function holdLockFile(
   try {
     fs.writeSync(fd, content);
   } catch (error) {
-    // A full disk, for example. An empty lock would keep everyone out until it is old.
-    fs.closeSync(fd);
-    deleteLockFile(lockPath);
+    // A full disk, for example.
+    closeAsOld(fd);
     throw error;
   }
 
@@ -296,17 +360,7 @@ export function holdLockFile(
       if (released) return;
       released = true;
       clearInterval(renewal);
-      try {
-        // Should it not go away now, then the next worker may remove it at once.
-        fs.futimesSync(fd, 0, 0);
-      } catch {
-        // It is no longer renewed, so it gets old by itself.
-      }
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Closed all the same.
-      }
+      closeAsOld(fd);
       removeLockFile(lockPath, content);
     },
   };
@@ -733,6 +787,27 @@ function declaresWorkspaces(dir: string): boolean {
 }
 
 /**
+ * Whether npm may take `dir` for one of the workspaces that the package.json in
+ * `root`, a folder above it, declares. npm then installs in `root` instead. Only
+ * plain paths that lead elsewhere show that it doesn't: what a pattern matches
+ * is not worked out here.
+ */
+function mayBeNpmWorkspaceOf(root: string, dir: string): boolean {
+  const file = path.join(root, "package.json");
+  if (!fs.existsSync(file)) return false;
+  const manifest = readJsonFileSafe<unknown>(file);
+  if (!isJsonObject(manifest)) return true;
+  if (manifest.workspaces === undefined) return false;
+  const patterns = isJsonObject(manifest.workspaces) ? manifest.workspaces.packages : manifest.workspaces;
+  return !Array.isArray(patterns) || patterns.some((pattern) => {
+    if (typeof pattern !== "string" || !/^[\w@.+/-]+$/.test(pattern) || pattern.split("/").includes("..")) return true;
+    // npm reads `/web` and `./web/` as `web`. By its real path, another spelling or a link is the same folder.
+    const workspace = safeRealpathSync(path.join(root, pattern));
+    return pathsEqual(workspace, dir) || isPathInside(dir, workspace);
+  });
+}
+
+/**
  * `dir` and the folders above it, up to `worktreePath`. By their real paths:
  * one of the two may come through a link, as below macOS's `/var`.
  */
@@ -905,7 +980,7 @@ export function npmSettingsChangeInstall(dir: string, worktreePath: string, env:
   // npm would look for it from the folder it runs in.
   if (!path.isAbsolute(home)) return true;
   const [folder, ...above] = foldersUpTo(dir, worktreePath);
-  if (above.some(declaresWorkspaces)) return true;
+  if (above.some((root) => mayBeNpmWorkspaceOf(root, folder!))) return true;
   return [path.join(home, ".npmrc"), ...npmGlobalConfigFiles(fromEnv), ...[folder!, ...above].map((at) => path.join(at, ".npmrc"))]
     .some(npmrcChangesNpmInstall);
 }

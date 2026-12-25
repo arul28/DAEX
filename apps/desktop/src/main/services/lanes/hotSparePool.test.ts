@@ -1175,19 +1175,47 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       const { status, reused } = await setUp(other.lane, config(other.web));
       expect({ n, status, reused }).toEqual({ n, status: n === 7 ? "completed" : "failed", reused: false });
       expect(fs.existsSync(path.join(other.web, "node_modules", "a", "index.js"))).toBe(false);
+      // npm itself failed, as it is offline here. On Windows it once didn't even start.
+      if (n !== 5 && n !== 7) expect(envService.getProgress((other.lane as { id: string }).id)!.steps[0]!.error).toContain("npm error code ENOTCACHED");
       expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: ["apps/web/node_modules"] });
     }
 
     // A program holds the packages: nothing runs on top of them, and no later install is skipped for them.
     const held = await claim(11);
     packagesInUse = true;
-    for (const config of [installWith(["npm", "install", "--foreground-scripts", "--offline"]), installWith(command), installsOnTop(held.web)]) {
+    for (const config of [installWith(["npm", "install", "--foreground-scripts", "--offline"]), installWith(command), installsOnTop(held.web),
+      // Nor does a command after the install that could not start.
+      { dependencies: [...installWith(command).dependencies, { command: ["node", "--version"] }], setupScript: { commands: ["node --version"] } },
+    ]) {
       expect(await setUp(held.lane, config)).toEqual({ status: "failed", reused: false });
       expect(envService.getProgress((held.lane as { id: string }).id)!.steps[0]!.error).toContain("Another program may have them open");
       expect(logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done")).toBe(false);
     }
     packagesInUse = false;
+    // Whether the folder is there can't be told: that is not the same as gone.
+    const native = fs.realpathSync.native;
+    const unreadable = vi.spyOn(fs.realpathSync, "native").mockImplementation(((target: string, ...rest: []) => {
+      if (path.basename(target) === "node_modules") throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      return native(target, ...rest);
+    }) as never);
+    expect(await setUp(held.lane, installsOnTop(held.web))).toEqual({ status: "failed", reused: false });
+    unreadable.mockRestore();
+    const unused = (lane: never) => pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls;
+    expect(unused(held.lane)).toEqual(["apps/web/node_modules"]);
     expect(await setUp(held.lane, installsOnTop(held.web))).toEqual({ status: "completed", reused: false });
+
+    // Someone installed by hand in the meantime: those packages are theirs, and stay.
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true });
+    const byHand = await claim(13);
+    packagesInUse = true;
+    expect(await setUp(byHand.lane, installsOnTop(byHand.web))).toEqual({ status: "failed", reused: false });
+    packagesInUse = false;
+    fs.rmSync(path.join(byHand.web, "node_modules"), { recursive: true });
+    fs.mkdirSync(path.join(byHand.web, "node_modules", "a"), { recursive: true });
+    fs.writeFileSync(path.join(byHand.web, "node_modules", "a", "index.js"), "1.0.0");
+    expect(await setUp(byHand.lane, { setupScript: { commands: ["node --version"] } })).toEqual({ status: "completed", reused: false });
+    expect(fs.readdirSync(path.join(byHand.web, "node_modules"))).toEqual(["a"]);
+    expect(unused(byHand.lane)).toEqual([]);
 
     // One that changed nothing leaves the packages good for the install.
     expect(await pool.warmSpare()).toMatchObject({ warmed: true });

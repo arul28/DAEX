@@ -97,6 +97,7 @@ import {
   signalChildProcessTree,
 } from "../shared/utils";
 import {
+  quoteWindowsCmdArg,
   resolveCliSpawnInvocation,
   resolveWindowsCmdLineInvocation,
   type SpawnInvocation,
@@ -713,7 +714,13 @@ export function createLaneEnvironmentService({
     if (options.laneId && processes.isCleanupRequested(options.laneId)) {
       return { exitCode: 1, stdout: "", stderr: CANCELLED_FOR_CLEANUP_MESSAGE, tail: CANCELLED_FOR_CLEANUP_MESSAGE };
     }
-    return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
+    // `npm.cmd` looks for npm beside itself. When cmd.exe finds it in PATH by a quoted
+    // name, it takes the current folder for its own, and npm doesn't start. So no quotes.
+    const isNameInPath = process.platform === "win32" && /^[\w-]+(\.cmd|\.bat)?$/i.test(cmd);
+    const invocation = isNameInPath
+      ? resolveWindowsCmdLineInvocation([cmd, ...args.map(quoteWindowsCmdArg)].join(" "), env)
+      : resolveCliSpawnInvocation(cmd, args, env);
+    return runSpawn(invocation, cwd, env, timeoutMs, options);
   }
 
   /** Returns the sources the project folder doesn't have: skipped, never a reason to stop the setup. */
@@ -864,7 +871,8 @@ export function createLaneEnvironmentService({
           const reason = error instanceof Error ? error.message : String(error);
           logger.warn("lane_env_init.dependency_not_started", { laneId, command: commandLabel(dep.command.join(" ")), error: reason });
           failures.push(`${commandLabel(dep.command.join(" "))}: not started. ${reason}`);
-          continue;
+          // Nor is any command after it: it would run with those packages.
+          break;
         }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>

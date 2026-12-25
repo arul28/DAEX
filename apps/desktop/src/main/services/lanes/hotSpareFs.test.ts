@@ -433,8 +433,13 @@ describe("an npm install a copy may stand in for", () => {
     ["web/.npmrc", "location=global", true], [".npmrc", "engine-strict=true", true], ["web/.npmrc/a-folder", "", true],
     // The settings of the whole computer, beside Node.js, and with `PREFIX`.
     [process.platform === "win32" ? "node/etc/npmrc" : "etc/npmrc", "omit=dev", true], ["prefix/etc/npmrc", "omit=dev", true],
-    // npm would install all the workspaces, in the folder above.
-    ["package.json", '{"workspaces":["web"]}', true], ["package.json", '{"name":"app"}', false],
+    // npm would install all the workspaces, in the folder above, when `web` is one of them or may be.
+    ...["web", "/web", "./web//", ".", "w*", "{web,api}", "!web", "api/../web", "api\\web", "", 1]
+      .map((pattern): [string, string, boolean] => ["package.json", JSON.stringify({ workspaces: ["api", pattern] }), true]),
+    ["package.json", '{"workspaces":{"packages":["web"]}}', true], ["package.json", '{"workspaces":"web"}', true], ["package.json", '{"workspaces":{}}', true], ["package.json", "{", true],
+    // This repository: its root lists other folders, so npm in `apps/web` stays there. npm never reads pnpm's file.
+    ["package.json", '{"workspaces":["apps/push-relay","./webhook","web-api"]}', false], ["package.json", '{"workspaces":{"packages":["api"]}}', false],
+    ["package.json", '{"name":"app"}', false], ["pnpm-workspace.yaml", "packages: [web]", false],
   ])("the install always runs, or not, with %s saying '%s': %s", (rel, content, expected) => {
     const lane = tempDir();
     write(lane, "web/package.json", {});
@@ -456,6 +461,11 @@ describe("an npm install a copy may stand in for", () => {
     const env = { HOME: path.join(outside, "home") };
     expect(npmSettingsChangeInstall(path.join(link, "web"), lane, env)).toBe(false);
     expect(npmSettingsChangeInstall(path.join(lane, "web"), link, env)).toBe(false);
+    // A workspace that is a link to the folder.
+    createTestDirectoryLink(path.join(lane, "web"), path.join(lane, "linked"));
+    write(lane, "package.json", { workspaces: ["linked"] });
+    expect(npmSettingsChangeInstall(path.join(lane, "linked"), lane, env)).toBe(true);
+    fs.rmSync(path.join(lane, "package.json"));
     // npm would look for this one from the folder it runs in.
     expect(npmSettingsChangeInstall(path.join(lane, "web"), lane, { HOME: "home" })).toBe(true);
     write(lane, ".npmrc", "omit=dev");
@@ -492,7 +502,7 @@ describe("a lock that another worker takes over", () => {
   /** Two workers can meet between any two file calls, so each is tried: `act` runs before call number `at` of `run`. */
   const meetAt = (at: number, run: () => void, act: () => void): boolean => {
     let calls = 0;
-    const spies = (["openSync", "closeSync", "readFileSync", "statSync", "futimesSync", "existsSync", "rmSync"] as const).map((name) => {
+    const spies = (["openSync", "closeSync", "writeFileSync", "linkSync", "readFileSync", "statSync", "futimesSync", "existsSync", "rmSync"] as const).map((name) => {
       const real = fs[name] as (...args: unknown[]) => unknown;
       return vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
         if (calls++ === at) act();
@@ -520,7 +530,9 @@ describe("a lock that another worker takes over", () => {
       const lockPath = path.join(tempDir(), "warm.lock");
       const others: Array<ReturnType<typeof holdLockFile>> = [];
       isWithin = meetAt(at, start(lockPath), () => {
-        removeStaleLockFile(lockPath);
+        // The first worker can have been paused here for hours, and what it made looks left behind.
+        for (const name of fs.readdirSync(path.dirname(lockPath))) fs.utimesSync(path.join(path.dirname(lockPath), name), OLD, OLD);
+        for (let i = 0; i < 3; i += 1) removeStaleLockFile(lockPath);
         others.push(holdLockFile(lockPath, {}));
       });
       for (const other of others) {
@@ -558,7 +570,13 @@ describe("a lock that another worker takes over", () => {
     expect(closed).toHaveBeenCalledWith(fd);
   });
 
-  it("can be taken over at once when its worker could not remove it, or crashed while it did", () => {
+  it.each<[string, unknown, boolean]>([
+    ["crashed", { pid: 99_999_999, token: "t" }, true],
+    ["left no name", "", true],
+    ["is this process, and no longer at it", { pid: process.pid, token: "t" }, true],
+    // Both always run, and belong to the system.
+    ["still runs, however long it is paused", { pid: process.platform === "win32" ? 4 : 1, token: "t" }, false],
+  ])("can be taken over at once when its worker could not remove it, but not while one that %s removes it", (_what, owner, isTakenOver) => {
     const lockPath = path.join(tempDir(), "warm.lock");
     const lock = holdLockFile(lockPath, {})!;
     const rmSync = fs.rmSync;
@@ -569,12 +587,22 @@ describe("a lock that another worker takes over", () => {
     lock.release();
     refused.mockRestore();
     expect(holdLockFile(lockPath, {})).toBeNull();
-    // A crash left the marker too.
-    const marker = vi.spyOn(fs, "openSync").mockImplementationOnce((file, ...rest) => { write(path.dirname(lockPath), path.basename(String(file)), ""); fs.utimesSync(file, OLD, OLD); return fs.openSync(file, ...rest); });
+    // The marker of the one that removes it is there first.
+    const linkSync = fs.linkSync;
+    vi.spyOn(fs, "linkSync").mockImplementationOnce((from, marker) => {
+      fs.utimesSync(write(path.dirname(lockPath), path.basename(String(marker)), owner), OLD, OLD);
+      linkSync(from, marker);
+    });
     expect(removeStaleLockFile(lockPath)).toBe(false);
-    marker.mockRestore();
+    expect(removeStaleLockFile(lockPath)).toBe(isTakenOver);
+    expect(fs.readdirSync(path.dirname(lockPath))).toHaveLength(isTakenOver ? 0 : 2);
+  });
+
+  it("a lock that could not be written doesn't keep the next worker out", () => {
+    const lockPath = path.join(tempDir(), "warm.lock");
+    vi.spyOn(fs, "writeSync").mockImplementationOnce(() => { throw Object.assign(new Error("full"), { code: "ENOSPC" }); });
+    expect(() => holdLockFile(lockPath, {})).toThrow("full");
     expect(removeStaleLockFile(lockPath)).toBe(true);
-    expect(fs.readdirSync(path.dirname(lockPath))).toEqual([]);
   });
 });
 

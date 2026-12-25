@@ -395,10 +395,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    */
   const moveDepRootAside = async (worktreePath: string, depRoot: string, label: string): Promise<boolean> => {
     const folder = path.join(worktreePath, ...depRoot.split("/"));
-    if (!fs.lstatSync(folder, { throwIfNoEntry: false })) return true;
-    if (!isAtOwnPlace(safeRealpathSync(projectRoot), folder)) return false;
     const trash = path.join(quarantineDir, `${label}-${randomBytes(4).toString("hex")}`);
     try {
+      if (!fs.lstatSync(folder, { throwIfNoEntry: false })) return true;
+      if (!isAtOwnPlace(safeRealpathSync(projectRoot), folder)) return false;
       fs.mkdirSync(quarantineDir, { recursive: true });
       await renameWithWindowsRetry(folder, trash, { platform, renameSyncFn, sleepFn });
     } catch (error) {
@@ -1221,18 +1221,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const saveLaneProvenance = (provenance: LaneSpareProvenance): void =>
     writeFileAtomic(laneMetaPath(provenance.laneId), JSON.stringify(provenance, null, 2));
 
-  /** Whether the saved manifest of the lane shows `norm` as it was copied. */
-  const matchesSavedManifest = async (
+  /**
+   * Whether `norm` in the lane is still as the saved manifest says. "unreadable"
+   * when that can't be told, as when a program holds the folder or is changing it.
+   */
+  const compareWithSavedManifest = async (
     worktreePath: string,
     provenance: LaneSpareProvenance,
     norm: string,
     lockfileHashes: Record<string, string>,
-  ): Promise<boolean> => {
-    if (!provenance.depManifestFile) return false;
+  ): Promise<"same" | "changed" | "unreadable"> => {
+    if (!provenance.depManifestFile) return "changed";
     const savedManifest = readJsonFileSafe<DepTreeManifest>(
       path.join(laneManifestsDir, provenance.depManifestFile),
     );
-    if (!savedManifest || !savedManifest.roots.includes(norm)) return false;
+    if (!savedManifest || !savedManifest.roots.includes(norm)) return "changed";
     const prefix = `${norm}/`;
     const singleRootManifest: DepTreeManifest = {
       version: 1,
@@ -1241,7 +1244,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       entries: savedManifest.entries.filter((entry) => entry[1] === norm || entry[1].startsWith(prefix)),
     };
     const verified = await verifyDepTreeManifest(worktreePath, singleRootManifest);
-    return verified.ok;
+    if (verified.ok) return "same";
+    return verified.reason === "root-missing" || verified.reason === "walk-error" ? "unreadable" : "changed";
   };
 
   /**
@@ -1308,7 +1312,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       return markUsed();
     }
 
-    return (await matchesSavedManifest(worktreePath, provenance, norm, relevantExpected)) && markUsed();
+    return (await compareWithSavedManifest(worktreePath, provenance, norm, relevantExpected)) === "same" && markUsed();
   };
 
   /**
@@ -1319,19 +1323,43 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     freshClaimDepHandoffs.delete(laneId);
   };
 
-  const takeUnusedCopiesAway = async (
-    laneId: string,
-    worktreePath: string,
-    goes: (depRoot: string, provenance: LaneSpareProvenance) => boolean | Promise<boolean>,
-  ): Promise<void> => {
-    const provenance = getLaneProvenance(laneId);
-    // Another folder can be at the lane's path now.
-    if (!provenance || !pathsEqual(safeRealpathSync(worktreePath), provenance.worktreePath)) return;
-    const going: string[] = [];
-    for (const root of provenance.unusedInstalls ?? []) {
-      if (await goes(root, provenance)) going.push(root);
+  /**
+   * Move an unused copy out of the way, if the folder at `root` still is that
+   * copy. One that someone replaced, or changed since, is theirs and stays.
+   * "stuck" when it is still there, or when that can't be told.
+   */
+  const clearUnusedCopy = async (
+    provenance: LaneSpareProvenance,
+    root: string,
+    isFresh: boolean,
+  ): Promise<"cleared" | "not-the-copy" | "stuck"> => {
+    const { worktreePath } = provenance;
+    const folder = path.join(worktreePath, ...root.split("/"));
+    try {
+      // The lane's path is a real one: with another real path, a link leads somewhere else.
+      if (!pathsEqual(fs.realpathSync.native(folder), folder)) return "not-the-copy";
+    } catch (error) {
+      const code = errnoCodeOf(error);
+      return code === "ENOENT" || code === "ENOTDIR" ? "not-the-copy" : "stuck";
     }
-    if (going.length === 0) return;
+    if (!isFresh) {
+      const state = await compareWithSavedManifest(worktreePath, provenance, root, await computeLockfileHashes(worktreePath, [root]));
+      if (state !== "same") return state === "changed" ? "not-the-copy" : "stuck";
+    }
+    return (await moveDepRootAside(worktreePath, root, "declined-dep")) ? "cleared" : "stuck";
+  };
+
+  const takeUnusedCopiesAway = async (laneId: string, worktreePath: string, goes: (depRoot: string) => boolean): Promise<void> => {
+    const provenance = getLaneProvenance(laneId);
+    const going = provenance?.unusedInstalls?.filter(goes) ?? [];
+    if (!provenance || going.length === 0) return;
+    // Another folder can be at the lane's path now. When that can't be told, this throws.
+    if (!pathsEqual(fs.realpathSync.native(worktreePath), provenance.worktreePath)) return;
+
+    // Right after the claim nobody has worked in the lane. Not so at a second try, or once a command has run.
+    const handoff = freshClaimDepHandoffs.get(laneId);
+    const isNewLane = handoff !== undefined && Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS;
+    const fresh = new Set(going.filter((root) => isNewLane && handoff.depRoots.has(root)));
 
     // First, so whatever happens to the folder, no step is skipped for it.
     const isStaying = (root: string): boolean => !going.includes(root);
@@ -1340,16 +1368,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       depRoots: provenance.depRoots.filter(isStaying),
       verifiedInstalls: provenance.verifiedInstalls?.filter((entry) => isStaying(entry.path)),
     });
-    for (const root of going) freshClaimDepHandoffs.get(laneId)?.depRoots.delete(root);
+    for (const root of going) handoff?.depRoots.delete(root);
 
-    const stuck: string[] = [];
-    for (const root of going) {
-      const isTheCopy = isAtOwnPlace(safeRealpathSync(projectRoot), path.join(provenance.worktreePath, ...root.split("/")));
-      if (isTheCopy && !(await moveDepRootAside(provenance.worktreePath, root, "declined-dep"))) stuck.push(root);
-    }
+    const outcomes: Record<string, "cleared" | "not-the-copy" | "stuck"> = {};
+    for (const root of going) outcomes[root] = await clearUnusedCopy(provenance, root, fresh.has(root));
+    const stuck = going.filter((root) => outcomes[root] === "stuck");
     const now = getLaneProvenance(laneId);
     if (now) saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls?.filter((root) => isStaying(root) || stuck.includes(root)) });
-    logger.info("lane.hot_spare.dep_copy_declined", { laneId, depRoots: going, stuck });
+    logger.info("lane.hot_spare.dep_copy_declined", { laneId, outcomes });
     if (stuck.length > 0) {
       throw new Error(`The packages in ${stuck.join(", ")} could not be cleared for a fresh install. Another program may have them open: close it, then run the lane's setup again.`);
     }
@@ -1368,8 +1394,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    * one in `depRoot`, or all of them when the install may fill any folder. So it
    * starts from no packages, as in a lane without a spare. `npm install` would
    * build on them instead, and run no install script of a package that is already
-   * there. Only copies made for an install, and not yet used in this lane, go.
-   * Throws when one can't be moved: the install must not run on top of it.
+   * there. Only copies made for an install, not yet used in this lane and not
+   * changed by anyone, go. Throws when one can't be moved: the install must not run on top of it.
    */
   const dropUnusedInstallCopies = (laneId: string, worktreePath: string, depRoot?: string): Promise<void> =>
     takeAwayInTurn(laneId, worktreePath, (root) => depRoot === undefined || root === depRoot);
@@ -1382,13 +1408,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    */
   const keepOnlyAskedInstallCopies = (laneId: string, worktreePath: string, asked: readonly SpareDepRoot[]): Promise<void> => {
     const keep = new Set(asked.map((root) => (typeof root === "string" ? root : root.path)));
-    return takeAwayInTurn(laneId, worktreePath, async (root, provenance) => {
-      if (keep.has(root)) return false;
-      const claimedAtMs = freshClaimDepHandoffs.get(laneId)?.claimedAtMs ?? 0;
-      if (Date.now() - claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS || !provenance.depRoots.includes(root)) return true;
-      // Setup runs again, later: packages that someone changed by hand since then are theirs.
-      return matchesSavedManifest(worktreePath, provenance, root, await computeLockfileHashes(worktreePath, [root]));
-    });
+    return takeAwayInTurn(laneId, worktreePath, (root) => !keep.has(root));
   };
 
   const recordLaneDepManifest = async (
