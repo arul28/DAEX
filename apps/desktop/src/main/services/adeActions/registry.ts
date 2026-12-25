@@ -5604,7 +5604,7 @@ const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
 ]);
 /** Waiting on a provider (its phone limit, the account's one build at a time, a slow call): a warning, not an error. */
 const CLOUD_PHONE_WARNING_CODES: ReadonlySet<string> = new Set([
-  "phone_busy", "build_running", "phone_unavailable", "phone_queue_timeout", "fetch_timeout", "tool_timeout", "fetch_failed",
+  "phone_busy", "phone_gone", "build_running", "phone_unavailable", "phone_queue_timeout", "fetch_timeout", "tool_timeout", "fetch_failed",
 ]);
 
 /**
