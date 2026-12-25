@@ -184,9 +184,12 @@ Small unless the person picks another, kept as `sizeId` on the cloud home and
 sent with the start. Afterwards Settings › Computer shows its size and changes
 it. A scout that moved off DAEX Cloud while its computer is still there goes
 back to that one (`CloudInstance.botId`), so the Move sheet shows its size
-instead of asking. A Standard computer of a
-scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
-resize within its kind works. A turn that fails on its sign-in names the scout's own
+instead of asking. A size of the other kind (Standard or Full) moves the scout
+to a new computer with its whole chat, memory, routines, texts and sign-ins; the
+account server runs that move
+([A move takes its scouts along](../ade-cloud/README.md#a-move-takes-its-scouts-along)),
+and an older app that copies the files itself still gets 409
+`bot_move_unsupported`. A turn that fails on its sign-in names the scout's own
 computer, and the strip above the composer opens the settings page that signs in
 there (`ChatPaneScope.openProviderSignIn`). Work already running on the old
 computer stays there.
@@ -671,6 +674,15 @@ once those are taken.
   that the scout's home drains (`bots.texting`, the account settings row, names
   the scout). A DAEX Cloud home at rest wakes for it. A home that doesn't pick
   it up in 3 minutes gets the person one "My computer looks off right now".
+- **An open page says a text is waking its scout.** The server wakes the computer
+  and tells no window, so the shown page of a resting scout reads when it was last
+  texted, every 3 seconds (once a minute while texting is not on for that scout).
+  A new text joins the computer at once and draws the chat's own working line: "Got
+  your text, waking up…", then "Reading your text…", until the turn starts
+  (`useScoutTextWake`; `watchScoutTextWake` on the iPhone). A wake that never comes
+  ends the line after 90 seconds, without a word. `lastTextAt` is null until they
+  text this scout: the text that turned texting on, and one to the scout before a
+  switch, wake nothing.
 - **When a text can't be handed on.** Photon delivers in order and turns a
   destination off after 20 failures, so a 503 (send it again) is only for a
   failure that passes, for 5 minutes at most. Otherwise the text is dropped and

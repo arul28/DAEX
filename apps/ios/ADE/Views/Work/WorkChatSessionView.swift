@@ -466,6 +466,10 @@ private struct CloudLaneAutoConnect: View {
     syncPublishes.service.cloudServerInstance(fleetKey: fleetKey)?.status ?? ""
   }
 
+  /// A text to its scout wakes the computer: up by the server's word, its
+  /// DAEX can still be starting, so the connect is tried until it answers.
+  private var textWakes: Bool { fleetKey != nil && syncPublishes.service.scoutTextWake?.fleetKey == fleetKey }
+
   var body: some View {
     Color.clear
       .onChange(of: scenePhase) { _, next in
@@ -474,7 +478,7 @@ private struct CloudLaneAutoConnect: View {
         // (never wakes) so a computer that finished waking connects right away.
         sync.refreshCloudServerIfStale(force: false)
       }
-      .task(id: "\(fleetKey ?? "")#\(serverStatus)#\(scenePhase == .active)") {
+      .task(id: "\(fleetKey ?? "")#\(serverStatus)#\(scenePhase == .active)#\(textWakes)") {
         guard scenePhase == .active,
               let fleetKey,
               let sync = SyncService.shared,
@@ -489,9 +493,15 @@ private struct CloudLaneAutoConnect: View {
             await onAwake?()
           }
         } else if let fleet = sync.machineFleet, !fleet.hasLink(fleetKey) {
-          if await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false), !Task.isCancelled {
-            await onAwake?()
+          var connected = await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false)
+          while !connected, !Task.isCancelled, sync.scoutTextWake?.fleetKey == fleetKey {
+            // It can be back at a new address.
+            await AccountService.shared.loadMachines()
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            connected = await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false)
           }
+          if connected, !Task.isCancelled { await onAwake?() }
         }
       }
   }
@@ -1528,6 +1538,8 @@ struct WorkChatSessionView: View, Equatable {
   var sponsoredChatTitle: String? = nil
   /// This chat's DAEX Cloud lane state, when it lives on a cloud computer.
   var cloudLaneState: CloudLaneState? = nil
+  /// A scout's chat: when the text came that wakes its computer now. Nil once its turn runs.
+  var scoutTextedAt: Date? = nil
   /// Nothing from the chat's DAEX Cloud computer updates its cards now: it is
   /// asleep, waking, deleted, refused or signed out.
   var cloudComputerAtRest: Bool { cloudLaneState.map { $0 != .awake } ?? false }
@@ -1969,6 +1981,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
           lhs.sponsoredChatTitle == rhs.sponsoredChatTitle,
           lhs.cloudLaneState == rhs.cloudLaneState,
+          lhs.scoutTextedAt == rhs.scoutTextedAt,
           lhs.cloudComputerWords == rhs.cloudComputerWords,
           lhs.isStartingReplacementCloudComputer == rhs.isStartingReplacementCloudComputer,
           lhs.cloudServerOffline == rhs.cloudServerOffline,
@@ -3100,6 +3113,10 @@ struct WorkChatSessionView: View, Equatable {
         hasher.combine(heldProgress.label)
         hasher.combine(heldProgress.detail)
       }
+      if showsScoutTextWake {
+        hasher.combine(scoutTextedAt)
+        hasher.combine(isLive)
+      }
       rows.append(
         WorkChatTranscriptRow(
           id: "chat-streaming-status",
@@ -3437,9 +3454,15 @@ struct WorkChatSessionView: View, Equatable {
     )
   }
 
-  /// The working line shows: a turn runs, or a held message is on its way.
+  /// The working line shows: a turn runs, or a held message or a text is on its way.
   var showsStreamingStatus: Bool {
-    isStreamingTurn || cloudHeld?.isWorking == true
+    isStreamingTurn || cloudHeld?.isWorking == true || showsScoutTextWake
+  }
+
+  /// A text from the person's phone wakes the scout's computer: the working
+  /// line says so. A message sent from DAEX has its own words there.
+  var showsScoutTextWake: Bool {
+    ctoLive != nil && scoutTextedAt != nil && !isStreamingTurn && cloudHeld?.isWorking != true
   }
 
   /// The working line's own row. A Lead's turn shows above the composer; its
@@ -3524,6 +3547,16 @@ struct WorkChatSessionView: View, Equatable {
         onOpenSteps: turnToolActivity.active.map { _ in
           { toolActivitySheet = .active }
         }
+      )
+      .id("chat-streaming-status")
+      .frame(maxWidth: .infinity, alignment: .leading)
+    } else if showsScoutTextWake, let ctoLive {
+      CtoWorkingLine(
+        look: ctoLive.look,
+        members: [],
+        streamingText: false,
+        words: isLive ? "Reading your text…" : "Got your text, waking up…",
+        startedAt: scoutTextedAt
       )
       .id("chat-streaming-status")
       .frame(maxWidth: .infinity, alignment: .leading)

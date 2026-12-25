@@ -307,6 +307,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var cloudReplacementInstance: CloudServerInstance?
   var cloudWakeFailure: String?
   var cloudMachineIsWaking: Bool
+  /// When the text came that wakes this scout's computer now.
+  var scoutTextedAt: Date?
   var cloudFleetMachineIsLive: Bool
   var cloudMovedMachineKey: String?
   var cloudDeletedMachineKey: String?
@@ -530,6 +532,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       cloudReplacementInstance: isProjectCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
       cloudWakeFailure: isProjectCloudFleetKey ? syncService.cloudWakeFailure(fleetKey: sessionCloudMachineKey) : nil,
       cloudMachineIsWaking: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.wakingCloudMachineKeys.contains($0) } ?? false),
+      scoutTextedAt: syncService.scoutTextWake.flatMap { $0.botId == syncService.botChatId(for: sessionId) ? $0.textedAt : nil },
       cloudFleetMachineIsLive: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.machineFleet?.isLive($0) == true } ?? false),
       cloudMovedMachineKey: syncService.cloudMovedChatContext(sessionId: sessionId, from: chatContext)?.machineKey,
       cloudDeletedMachineKey: syncService.cloudDeletedChatContext(
@@ -4844,6 +4847,7 @@ struct WorkSessionDestinationContent: View {
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
     chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
     chatView.cloudLaneState = sessionCloudLaneState
+    chatView.scoutTextedAt = syncInputs.scoutTextedAt
     chatView.cloudComputerWords = sessionCloudComputerWords
     chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil
     chatView.cloudServerOffline = sessionCloudLaneState != nil && syncService.cloudServerLastReadFailed

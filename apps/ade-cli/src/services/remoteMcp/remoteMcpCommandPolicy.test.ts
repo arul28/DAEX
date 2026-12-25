@@ -107,6 +107,7 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "pushing a computer's lanes", ["cloud", "push-work"]],
     ["write", "saving a computer for rest", ["cloud", "save-for-rest", "--capsules"]],
     ["write", "draining a computer's queued messages", ["cloud", "messages", "drain"]],
+    ["write", "taking over another computer's Scouts", ["cloud", "adopt-scouts", "--from", "i-1"]],
     ["write", "a stdin-reading command without stdin", ["files", "write", "--workspace", "l", "a.txt", "--stdin"]],
     ["write", "a body read from stdin without stdin", ["prs", "create", "--body-file", "-"]],
     // Scouts: a connected app reads and asks; the rest is the person's.

@@ -127,6 +127,22 @@ describe("a computer's bots scope", () => {
     expect(createRuntime).toHaveBeenCalledTimes(1);
   });
 
+  // Another computer's Scout until the account says it lives here: looking at what a move brought must not make it one of this computer's.
+  it("opens what a move brought of a scout without hosting it, and makes nothing for one that brought nothing", async () => {
+    machineHome([]);
+    const runtime = { projectRoot: homes[0]!, agentChatService: { onBotStatusChange: () => () => {} }, dispose: async () => {} };
+    const link = { attachChatService: vi.fn(() => () => {}), attachBrain: vi.fn() };
+    const bots = scope({ listed: [MOVED], hostsHere: () => false, createRuntime: async () => runtime, link });
+
+    const files = await bots.openMoved(MOVED);
+
+    expect(files).toMatchObject({ runtime, accountCopy: null });
+    expect(fs.existsSync(files.memoryDir)).toBe(false);
+    await files.close();
+    expect(bots.hostsScoutNow(MOVED)).toBe(false);
+    await bots.dispose();
+  });
+
   it("purges a deleted scout's cto_copy and archive chunks from the vault without touching other scouts", async () => {
     const items = [
       { scope: "all", kind: "cto_copy", key: `bot.${DELETED}`, revision: "1", deleted: false },

@@ -275,11 +275,13 @@ export type CloudStatusPricing = {
   iphone: { price: string; creditsPerMinute?: number; reason: string | null; adUntil: string | null } | null;
 };
 
-function pricingStatusOf(account: CloudAccountState | null, tiers: readonly CloudTier[], words: CloudUnitWords, macIds: ReadonlySet<string> = new Set()): CloudStatusPricing | null {
+function pricingStatusOf(account: CloudAccountState | null, tiers: readonly CloudTier[], words: CloudUnitWords, machines: readonly CloudLaneMachine[]): CloudStatusPricing | null {
   const pricing = cloudPricingOf(account);
   const view = cloudAdsViewOf(account);
   if (!pricing || !view) return null;
   const until = (ms: number | null) => (ms != null ? new Date(ms).toISOString() : null);
+  const macIds = new Set(machines.flatMap((box) => (box.os === "mac" ? [box.instanceId] : [])));
+  const cloudChatRunners = new Set(machines.flatMap((box) => (box.runnerChatInstanceIds?.length ? [box.instanceId] : [])));
   return {
     creditScale: words.scale,
     ads: {
@@ -296,7 +298,7 @@ function pricingStatusOf(account: CloudAccountState | null, tiers: readonly Clou
       // A Mac's rate comes an hour; it reads a minute.
       ...(macIds.has(price.instanceId) ? { creditsPerMinute: cloudMacPricePerMinute(price).rateMilli * words.scale / 1000 } : {}),
       price: macIds.has(price.instanceId) ? cloudPriceNowText(cloudMacPricePerMinute(price), view, words, "minute") : cloudPriceNowText(price, view, words),
-      reason: cloudFullPriceReasonLine(price, view),
+      reason: cloudFullPriceReasonLine(price, view, { cloudChatRunner: cloudChatRunners.has(price.instanceId) }),
       adUntil: until(price.adUntil),
     })),
     iphone: pricing.phone
@@ -497,6 +499,6 @@ export function buildCloudAccountStatus(input: {
     })),
     defaultSize,
     message: result.state !== "ok" ? canStartLane.reason : !account ? CLOUD_ACCOUNT_UNKNOWN_MESSAGE : null,
-    pricing: pricingStatusOf(account, tiers, words, new Set(lanes.flatMap((lane) => (lane.mac ? [lane.instanceId] : [])))),
+    pricing: pricingStatusOf(account, tiers, words, result.machines as CloudLaneMachine[]),
   };
 }

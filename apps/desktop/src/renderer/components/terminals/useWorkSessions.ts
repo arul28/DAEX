@@ -1627,17 +1627,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   );
   const filingNowMs = useMemo(() => {
     // The epoch is a deadline tick; reading it makes this clock refresh when a
-    // snooze expires even if the roster array retains its identity. Reading the
-    // route also refreshes it when Work is re-entered after a deadline elapsed
-    // while the page was parked on another tab (the timer is intentionally
-    // disabled off-route). Reading the roster refreshes it when a row arrives
-    // after its wake turned overdue, because the timer never fires for a
-    // deadline that has already passed.
+    // snooze expires even if the roster array retains its identity. Reading
+    // `listShown` also refreshes it when Work or the held sidebar becomes
+    // visible after a deadline elapsed while parked off-route (the timer is
+    // intentionally disabled while hidden). Reading the roster refreshes it
+    // when a row arrives after its wake turned overdue, because the timer never
+    // fires for a deadline that has already passed.
     void snoozeEpoch;
-    void isWorkRoute;
+    void listShown;
     void allKnownSessions;
     return Date.now();
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, listShown, snoozeEpoch]);
   const effectiveFilingBuckets = useMemo(
     () => effectiveSessionFilingBuckets(allKnownSessions, filingNowMs),
     [allKnownSessions, filingNowMs],
@@ -3982,7 +3982,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // foreign-machine slice must still schedule its own wake so its filing
   // bucket and Board Waiting column stay fresh when visible.
   useEffect(() => {
-    if (!isWorkRoute) return undefined;
+    if (!listShown) return undefined;
     const deadlines = [
       nextSnoozeDeadlineMs(allKnownSessions, filingNowMs),
       nextScheduledWakeDeadlineMs(allKnownSessions, filingNowMs),
@@ -3994,7 +3994,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const delay = Math.min(Math.max(deadlineMs - Date.now() + 50, 250), SNOOZE_TICK_MAX_DELAY_MS);
     const timer = window.setTimeout(() => setSnoozeEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [allKnownSessions, filingNowMs, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, filingNowMs, listShown, snoozeEpoch]);
 
   const sessionsGroupedByLane = useMemo(() => {
     if (sessionListOrganization !== "by-lane") return null;

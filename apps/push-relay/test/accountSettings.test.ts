@@ -248,7 +248,7 @@ describe("account settings store", () => {
 
   // The account server frees a scout's DAEX Cloud computer on these facts (its `botComputerRelease.ts`):
   // a scout is deleted only by its tombstone, and a home counts unless its scout is deleted by row or record.
-  it("answers the directory's scout release check: tombstones, and only live scouts' cloud homes", async () => {
+  it("answers the directory's scout release check: tombstones, and only live scouts' homes, on DAEX Cloud and by device", async () => {
     const id = (letter: string) => `bot_${letter.repeat(26)}`;
     const home = (instanceId: string) => ({ kind: "cloud", instanceId, deviceId: null, machineKey: `key-${instanceId}`, chosenAt: "2026-12-03T00:00:00.000Z" });
     const tombstone = { v: 1, deletedAt: "2026-12-03T00:00:00.000Z" };
@@ -280,6 +280,7 @@ describe("account settings store", () => {
       userId: USER,
       deleted: [id("a")],
       cloudHomes: [{ botId: id("c"), instanceId: "i-c", machineKey: "key-i-c" }],
+      machineHomes: [{ botId: id("d"), deviceId: "dev-1" }],
     }] });
     expect((await ask({ accounts: [{ userId: USER, botIds: [id("a")] }] }, "wrong"))!.status).toBe(403);
     expect((await ask({ accounts: [{ userId: USER, botIds: ["bot_not-an-id"] }] }))!.status).toBe(400);

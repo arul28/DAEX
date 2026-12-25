@@ -17,10 +17,12 @@ import ADEDesktopDriverCore
 extension WindowControl {
     /// Watches a pid for new windows. `launched` is whether the lane started
     /// this instance: every window of a launched app is the lane's, while
-    /// only the windows a claimed (user) app opens later are parked.
+    /// only the windows a claimed (user) app opens later are parked, also when
+    /// another lane watched it before: the user's other windows all went to the
+    /// second lane that claimed one.
     func startWatching(pid: pid_t, laneId: String, launched: Bool) {
-        let alreadyWatching = newWindows.isWatching(pid: pid)
-        let existing = alreadyWatching || launched ? [] : listWindows(pid: pid).map(\.id)
+        let watcher = newWindows.laneId(forPid: pid), alreadyWatching = watcher != nil
+        let existing = watcher == laneId || launched ? [] : listWindows(pid: pid).map(\.id)
         guard newWindows.watch(pid: pid, laneId: laneId, launched: launched, existing: existing) else {
             // Another lane launched this app and keeps watching it.
             log("pid \(pid) stays watched by lane \(newWindows.laneId(forPid: pid) ?? "?"), which launched it; lane \(laneId) does not take the watch over")
@@ -46,6 +48,20 @@ extension WindowControl {
                 .defaultMode
             )
         }
+    }
+
+    /// Ends a lane's watch of an app that it holds no window of any more. A watch
+    /// names one lane only: another lane that still holds a window of the app gets it.
+    func stopWatching(pid: pid_t, forLane laneId: String) {
+        lock.lock()
+        offLaneWindows = offLaneWindows.filter { $0.value.pid != pid || $0.value.laneId != laneId }
+        lock.unlock()
+        guard newWindows.laneId(forPid: pid) == laneId else { return }
+        // An app that the lane launched ends with the lane.
+        guard !newWindows.isLaunched(pid: pid), let next = lastHolder(ofApp: pid, besides: laneId) else {
+            return stopWatching(pid: pid)
+        }
+        startWatching(pid: pid, laneId: next, launched: false)
     }
 
     private func installObserver(pid: pid_t) {

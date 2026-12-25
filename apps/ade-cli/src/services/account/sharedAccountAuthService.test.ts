@@ -277,10 +277,13 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
   ])("keeps the newest sign-in of two processes when $name", async ({ run, secondToken = "refresh-1" }) => {
     const processes = twoProcesses();
     const profile = await run(processes);
-    await vi.waitFor(() => expect(processes.stored()).toMatchObject({ refreshToken: "refresh-2", ...profile }));
+    // The spare copies go right after the save, not with it.
+    await vi.waitFor(() => {
+      expect(processes.stored()).toMatchObject({ refreshToken: "refresh-2", ...profile });
+      expect(processes.unsaved()).toBeNull();
+      expect(processes.stored(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY)).toBeNull();
+    });
     expect(processes.sent).toEqual(["refresh-old", secondToken]);
-    expect(processes.unsaved()).toBeNull();
-    expect(processes.stored(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY)).toBeNull();
   });
 
   it("refuses half a pair from the environment", async () => {

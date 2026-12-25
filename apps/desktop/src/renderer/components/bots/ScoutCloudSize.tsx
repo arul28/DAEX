@@ -12,7 +12,7 @@ import {
   cloudTierRatePair,
 } from "../../../shared/cloudAdPriceWords";
 import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
-import { cloudTierOfMachine, cloudTierRank, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudTierOfMachine, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import type { BotHome, BotSummary } from "../../../shared/types/bots";
@@ -92,13 +92,6 @@ function useSizeFacts(account: CloudAccountState | null) {
   return { tiers, words, priced, price, priceOf };
 }
 
-/** A scout's computer keeps its kind for life (`bot_move_unsupported`), so the size it can change to later is said up front. */
-function laterLine(tier: CloudTier, tiers: readonly CloudTier[]): string | null {
-  const other = tiers.find((entry) => entry.type === tier.type && entry.id !== tier.id);
-  if (!other) return null;
-  return `Can ${cloudTierRank(other.id) > cloudTierRank(tier.id) ? "grow" : "shrink"} to ${other.label} later`;
-}
-
 /** The size of a scout's computer that isn't made yet: what it is, what it costs, and the lanes' size menu. */
 export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false, testId }: {
   account: CloudAccountState | null;
@@ -119,7 +112,7 @@ export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false
         <div className="text-[11px] text-[var(--kit-text-3)]">
           {block
             ? <span className="text-[var(--kit-warn)]">{block}</span>
-            : [price(tier), laterLine(tier, tiers)].filter(Boolean).join(". ")}
+            : [price(tier), tiers.length > 1 ? "You can change it later" : null].filter(Boolean).join(". ")}
         </div>
       </div>
       <span className="ade-scout-size-button">
@@ -234,7 +227,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
         />
       </ModernRows>
       {changing && machine ? (
-        <CloudTierChangeDialog instanceId={machine.instanceId} laneName={bot.name} sameKindOnly onClose={() => setChanging(false)} />
+        <CloudTierChangeDialog instanceId={machine.instanceId} laneName={bot.name} onClose={() => setChanging(false)} />
       ) : null}
     </>
   );
