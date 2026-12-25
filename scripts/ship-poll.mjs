@@ -153,16 +153,16 @@ export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
   if (!markerMatch) return [];
   const afterMarker = raw.slice(markerMatch.index + markerMatch[0].length);
   const sectionStart = afterMarker.replace(/^\s*(?:<h3>\s*Comments Outside Diff\s*<\/h3>\s*)?/i, "");
-  // Strip fenced code blocks (including indented blocks inside bullets) BEFORE
-  // finding the next top-level heading so `# comment` or `<h3>` inside code
-  // examples never truncates later findings.
-  const withoutFences = sectionStart
-    .replace(/^[ \t]*`{3,}[^\n]*\n[\s\S]*?^[ \t]*`{3,}[ \t]*$/gm, "")
-    .replace(/^[ \t]*~{3,}[^\n]*\n[\s\S]*?^[ \t]*~{3,}[ \t]*$/gm, "");
+  // Strip fenced code blocks (matching opening fence length via backreference so
+  // nested 5-backtick / 3-backtick blocks don't close early) BEFORE finding the
+  // next top-level heading.
+  const withoutFences = sectionStart.replace(
+    /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm,
+    "",
+  );
   const nextHeading = withoutFences.search(/\n(?:#{1,3}\s+|<h[1-3]\b[^>]*>)/i);
   const body = nextHeading === -1 ? withoutFences : withoutFences.slice(0, nextHeading);
-  const findings = [];
-  const seenBaseKeys = new Map();
+  const parsedBullets = [];
   const bullets = [...body.matchAll(/^- ([^\n]+(?:\n(?!- ).*)*)/gm)];
   for (const match of bullets) {
     const block = match[1] ?? "";
@@ -182,28 +182,43 @@ export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
     const title = rawTitle.replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1").trim()
       || cleanReviewHtmlText(firstLine).slice(0, 160);
     if (!title) continue;
-    // Hash path + title + normalized description body (no line number) so
-    // shifting lines preserve addressed state while distinct same-title
-    // findings in one file never collapse into one key.
     const bodyFingerprint = cleanReviewHtmlText(block.split("\n").slice(1).join(" ")).toLowerCase().slice(0, 240);
     const baseKey = `${filePath ?? ""}|${title.toLowerCase()}|${bodyFingerprint}`;
-    const occurrence = (seenBaseKeys.get(baseKey) ?? 0) + 1;
-    seenBaseKeys.set(baseKey, occurrence);
+    parsedBullets.push({ severity, title, filePath, line, baseKey });
+  }
+  const baseKeyCounts = new Map();
+  for (const item of parsedBullets) {
+    baseKeyCounts.set(item.baseKey, (baseKeyCounts.get(item.baseKey) ?? 0) + 1);
+  }
+  const findings = [];
+  const seenOccurrence = new Map();
+  for (const item of parsedBullets) {
+    const duplicate = (baseKeyCounts.get(item.baseKey) ?? 0) > 1;
+    // Unique findings stay line-shift-stable (no line in hash); repeated
+    // identical findings in one file include location (`L<line>`) so removing
+    // the first never shifts its addressed key onto the remaining finding.
+    let keyInput = item.baseKey;
+    if (duplicate) {
+      const disambig = item.line != null
+        ? `L${item.line}`
+        : `#${(seenOccurrence.get(item.baseKey) ?? 0) + 1}`;
+      seenOccurrence.set(item.baseKey, (seenOccurrence.get(item.baseKey) ?? 0) + 1);
+      keyInput = `${item.baseKey}|${disambig}`;
+    }
     const digest = createHash("sha256")
-      .update(occurrence > 1 ? `${baseKey}|#${occurrence}` : baseKey)
+      .update(keyInput)
       .digest("hex")
       .slice(0, 12);
     findings.push({
       key: `greptile-out:${digest}`,
       commentId: sourceId,
       kind: "outside-diff",
-      ...(severity ? { severity } : {}),
-      title,
-      path: filePath,
-      line,
+      ...(item.severity ? { severity: item.severity } : {}),
+      title: item.title,
+      path: item.filePath,
+      line: item.line,
     });
   }
-  if (findings.length === 0) return [];
   return findings;
 }
 
@@ -256,7 +271,7 @@ export function summarizePoll({
   // an older attempt.
   const latestRuns = [...new Map([...workflowRuns]
     .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))
-    .map((run) => [run.name, run])).values()];
+    .map((run) => [run.workflowId != null ? `id:${run.workflowId}` : `name:${run.name}`, run])).values()];
   const ciRunning = [
     ...ciChecks.filter(pending).map((check) => check.name),
     ...latestRuns.filter((run) => run.status !== "completed").map((run) => `${run.name} (${run.status})`),
@@ -399,7 +414,7 @@ export function summarizePoll({
   }
   const noticeByBot = new Map();
   for (const [login, { kind, at, item }] of newestByBot) {
-    if (!BOT_NOTICE.test(item.body ?? "")) continue;
+    if (!BOT_NOTICE.test(item.body ?? "") && !hasStickyRateLimitMarker(item.body ?? "")) continue;
     const cleanedLines = String(item.body)
       .replace(/<!--[\s\S]*?-->/g, "")
       .split("\n")
@@ -683,8 +698,8 @@ function extractCheckRunDescription(checkRun) {
       summaryNotice = summaryNoticeLine;
     }
   }
-  if (title && summaryNotice && !title.toLowerCase().includes(summaryNotice.toLowerCase())) {
-    return `${title} — ${summaryNotice}`.slice(0, 300);
+  if (summaryNotice && title && !summaryNotice.toLowerCase().includes(title.toLowerCase())) {
+    return `${summaryNotice} — ${title}`.slice(0, 300);
   }
   return (summaryNotice ?? title).slice(0, 300) || null;
 }
@@ -692,14 +707,17 @@ function extractCheckRunDescription(checkRun) {
 /**
  * Pure normalizer for REST check runs + commit statuses so independent checks
  * sharing a name across apps/suites never overwrite each other, newer workflow
- * runs supersede older suites of the same workflow, and queued reruns
- * (`started_at: null`) beat older completed runs via monotonic `id`.
+ * runs supersede older suites of the same workflow (keyed by `workflowId`), and
+ * queued reruns (`started_at: null`) beat older completed runs via monotonic `id`.
  */
 export function normalizeRestChecks(runs = [], statuses = [], workflowRuns = []) {
   const workflowBySuite = new Map(
     workflowRuns
-      .filter((runItem) => runItem?.suiteId != null && runItem?.name)
-      .map((runItem) => [String(runItem.suiteId), `workflow:${runItem.name}`]),
+      .filter((runItem) => runItem?.suiteId != null && (runItem?.workflowId != null || runItem?.name))
+      .map((runItem) => [
+        String(runItem.suiteId),
+        runItem.workflowId != null ? `workflowId:${runItem.workflowId}` : `workflow:${runItem.name}`,
+      ]),
   );
   const newestRun = new Map();
   for (const checkRun of runs) {
@@ -915,7 +933,7 @@ function main() {
   try {
     workflowRuns = JSON.parse(run("gh", [
       "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
-      "-q", "[.workflow_runs[] | {id, name, suiteId: .check_suite_id, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
+      "-q", "[.workflow_runs[] | {id, workflowId: .workflow_id, name, suiteId: .check_suite_id, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
     ]) || "[]");
     const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
     issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);

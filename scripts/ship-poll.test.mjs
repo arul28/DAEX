@@ -553,18 +553,19 @@ test("surfaces degraded review-bot check notices cleanly while avoiding false po
   assert.equal(withWalkthroughEdit.currentHeadBotNotices.length, 1);
   assert.match(withWalkthroughEdit.currentHeadBotNotices[0].notice, /0 remain/);
 
-  // CodeRabbit's sticky comment carrying BOTH summarize and rate-limited markers stays visible.
+  // CodeRabbit's sticky comment carrying BOTH summarize and rate-limited/skip markers stays visible
+  // even when skip-review prose does not match BOT_NOTICE keywords.
   const combinedRateLimited = poll({
     issueComments: [{
       id: 404,
       user: { login: "coderabbitai[bot]" },
       created_at: "2026-10-05T17:31:00Z",
       updated_at: "2026-10-05T17:46:00Z",
-      body: "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> ## Review limit reached",
+      body: "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n> Skipped by configuration.",
     }],
   });
   assert.equal(combinedRateLimited.currentHeadBotNotices.length, 1);
-  assert.equal(combinedRateLimited.currentHeadBotNotices[0].notice, "Review limit reached");
+  assert.match(combinedRateLimited.currentHeadBotNotices[0].notice, /Skipped by configuration/);
 
   // A later skip notice is NOT suppressed by an earlier clean review on the same head.
   const laterNoticeAfterClean = poll({
@@ -641,24 +642,37 @@ test("normalizeRestChecks preserves independent same-named checks and queued rer
   assert.equal(staleChecks.find((c) => c.name === "test-desktop (2)")?.bucket, "pending");
   assert.equal(poll({ checks: staleChecks }).next, "wait");
 
-  // Replaced workflow suite supersedes older failed suite of the same workflow,
-  // while an independent running review-bot suite stays visible (never suppressed).
+  // Replaced workflow suite supersedes older failed suite of the SAME workflow_id,
+  // while two distinct workflows sharing display name "CI" keep independent failures
+  // and an independent running review-bot suite stays visible.
   const suiteChecks = normalizeRestChecks(
     [
       { id: 40, name: "ci-pass", status: "completed", conclusion: "failure", app: { id: 9 }, check_suite: { id: 401 } },
       { id: 41, name: "ci-pass", status: "completed", conclusion: "success", app: { id: 9 }, check_suite: { id: 402 } },
+      { id: 44, name: "ci-pass", status: "completed", conclusion: "failure", app: { id: 9 }, check_suite: { id: 403 } },
       { id: 42, name: "Greptile Review", status: "in_progress", conclusion: null, app: { id: 77 }, check_suite: { id: 501 } },
       { id: 43, name: "Greptile Review", status: "completed", conclusion: "success", app: { id: 77 }, check_suite: { id: 502 } },
+      {
+        id: 45,
+        name: "CodeRabbit",
+        status: "completed",
+        conclusion: "success",
+        app: { id: 88 },
+        check_suite: { id: 601 },
+        output: { title: "A".repeat(310), summary: "Review rate limited on this head" },
+      },
     ],
     [],
     [
-      { id: 1, name: "CI", suiteId: 401, status: "completed", conclusion: "failure", createdAt: "2026-10-05T17:30:00Z" },
-      { id: 2, name: "CI", suiteId: 402, status: "completed", conclusion: "success", createdAt: "2026-10-05T17:40:00Z" },
+      { id: 1, workflowId: 10, name: "CI", suiteId: 401, status: "completed", conclusion: "failure", createdAt: "2026-10-05T17:30:00Z" },
+      { id: 2, workflowId: 10, name: "CI", suiteId: 402, status: "completed", conclusion: "success", createdAt: "2026-10-05T17:40:00Z" },
+      { id: 3, workflowId: 20, name: "CI", suiteId: 403, status: "completed", conclusion: "failure", createdAt: "2026-10-05T17:35:00Z" },
     ],
   );
   const suitePoll = poll({ checks: suiteChecks });
-  assert.equal(suitePoll.ciFailed.length, 0);
+  assert.equal(suitePoll.ciFailed.length, 1);
   assert.deepEqual(suitePoll.pendingReviewBots, ["Greptile Review"]);
+  assert.equal(suitePoll.currentHeadBotNotices.some((n) => n.bot === "CodeRabbit" && /Review rate limited/.test(n.notice)), true);
   assert.equal(suitePoll.next, "wait");
 
   // Merged PRs do not print "(mergeability computing)".
