@@ -686,8 +686,12 @@ export class BrowserAccountClient {
       await this.setSession(token, config);
       this.writeSignedOutByUser(false);
       return await this.loadStartupMachines();
-    } catch {
-      await this.expireSession(`${BRAND.NAME} account sign-in expired or was rejected. Try again.`);
+    } catch (error) {
+      await this.expireSession(
+        error instanceof TokenExchangeError && error.invalidatesSession
+          ? `${BRAND.NAME} account sign-in expired or was rejected. Try again.`
+          : `${BRAND.NAME} account sign-in couldn't finish. Check your connection and try again.`,
+      );
       return this.getSnapshot();
     }
   }
@@ -781,6 +785,11 @@ export class BrowserAccountClient {
     authorizeUrl.searchParams.set("scope", "openid profile email offline_access");
     if (!options.clerkSessionReady && this.signedOutByUser()) authorizeUrl.searchParams.set("prompt", "login");
     const url = options.decorateAuthorizeUrl?.(authorizeUrl.toString()) ?? authorizeUrl.toString();
+    // The last attempt's failure is over: a card that polls this one while the
+    // browser leaves must not show it again.
+    if (this.snapshot.state === "auth_expired") {
+      this.snapshot = { ...this.snapshot, state: "signed_out", message: null };
+    }
     this.location.assign(url);
     return url;
   }

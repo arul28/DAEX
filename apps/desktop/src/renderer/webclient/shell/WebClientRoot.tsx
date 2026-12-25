@@ -24,6 +24,7 @@ import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager"
 import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from "../workspace/webWorkspaceModel";
 import { machineCatalogKey } from "../workspace/machineIdentity";
 import { isAppRoute, WELCOME_PATH } from "./appRoutes";
+import { isActivityRoute } from "../../lib/legacyRoutes";
 import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
 import { hasGithubCloudConnectIntent, peekGithubReturn } from "../../lib/githubCloudReturn";
@@ -836,12 +837,14 @@ export function WebClientRoot({
         const settingsVisit = !restoredTarget && path === "/settings";
         // So are Scouts: the list and a resting cloud scout read from the account.
         const scoutsVisit = !restoredTarget && (path === "/bots" || path.startsWith("/bots/"));
-        // And DAEX Upstream: its projects and tasks come from the account. After a
-        // sign-in, the page the person first asked for waits in storage; a page in
-        // the address goes first.
-        const accountPage = restoredTarget || settingsVisit || scoutsVisit
+        // And DAEX Upstream and Activity: both read from the account.
+        // After a sign-in, the page the person first asked for waits in storage.
+        // It opens only from the plain start address: any other address is where
+        // this tab was, and goes first.
+        const plainStart = (path === "/" || path === WELCOME_PATH) && !window.location.search;
+        const accountPage = restoredTarget
           ? null
-          : isUpstreamRoute(path) ? path : readPendingPage();
+          : isUpstreamRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
         const machineFreeTarget = restoredTarget?.kind === "lane-share"
           || restoredTarget?.kind === "lane-share-link"
           || restoredTarget?.kind === "bot"

@@ -24,7 +24,9 @@ describe("the page kept across a sign-in", () => {
     vi.stubGlobal("localStorage", storage);
     vi.stubGlobal("sessionStorage", storage);
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
   it.each([
     [`${APP}/settings`, "/settings"],
@@ -33,7 +35,7 @@ describe("the page kept across a sign-in", () => {
     [`${APP}/activity`, "/activity"],
     [`${APP}/attention`, "/activity"],
     [`${APP}/upstream/owner/repo/12`, "/upstream/owner/repo/12"],
-  ])("opens %s after the sign-in", (address, page) => {
+  ])("keeps the page of %s until the time limit", (address, page) => {
     stashPendingPage(address, SAVED_AT);
     expect(readPendingPage(SAVED_AT + PENDING_TARGET_TTL_MS)).toBe(page);
     expect(readPendingPage(SAVED_AT + PENDING_TARGET_TTL_MS + 1)).toBeNull();
@@ -41,6 +43,8 @@ describe("the page kept across a sign-in", () => {
 
   it.each([
     [`${APP}/settings?code=SECRET&state=SECRET&tab=general&invite=SECRET#access_token=SECRET`, "/settings?tab=general"],
+    [`${APP}/settings?tab=sk-live-51habc123def456#ghp-abc123def4567890`, "/settings"],
+    [`${APP}/upstream/anything/tok_SECRET`, "/upstream"],
     [`${APP}/settings?tab=eyJSECRET.eyJSECRET.SECRET`, "/settings"],
     [`${APP}/settings?tab=//evil.example/SECRET`, "/settings"],
     [`${APP}/bots?token=SECRET&new=1`, "/bots"],

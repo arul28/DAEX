@@ -1,5 +1,12 @@
 import type { DeeplinkTarget } from "../../../shared/deeplinks";
-import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
+import {
+  isUpstreamRoute,
+  UPSTREAM_ADD_ROUTE,
+  UPSTREAM_ROUTE,
+  UPSTREAM_TASKS_ROUTE,
+  upstreamChatOfRoute,
+  upstreamIssueOfRoute,
+} from "../../../shared/upstreamRoutes";
 import { createLinkStash } from "./linkStash";
 
 // The link a visitor arrived with, held across sign-in and the welcome page.
@@ -60,8 +67,12 @@ const stash = createLinkStash<DeeplinkTarget>({
     : null),
 });
 
-/** The shape of a Settings tab id and of a card's anchor (`settingsManifest.ts`). */
-const SETTINGS_SLUG = /^[a-z]+(?:-[a-z0-9]+)*$/;
+/**
+ * The shape of a Settings tab id and of a card's anchor (`settingsManifest.ts`,
+ * too large for the signed-out page): short lowercase words. No digits, so a
+ * key or a token does not fit.
+ */
+const SETTINGS_SLUG = /^[a-z]{1,20}(?:-[a-z]{1,20})*$/;
 const SETTINGS_SLUG_MAX = 48;
 
 function settingsSlug(value: string | null): string | null {
@@ -73,9 +84,9 @@ function settingsSlug(value: string | null): string | null {
  * and has no deeplink target: Upstream, Settings, the Scouts list or Activity.
  * Null for any other address.
  *
- * The answer is built from known parts, never copied from the address. So it
- * is always a path of this app, and no other query or hash value (an OAuth
- * code, a token, an invite) can reach storage.
+ * Only known routes pass, with the Settings tab and card as the one query and
+ * hash value. So the answer is always a path of this app, and an OAuth code, a
+ * token or an invite in the address does not reach storage.
  */
 export function pendingPageOf(address: string): string | null {
   let url: URL;
@@ -84,8 +95,13 @@ export function pendingPageOf(address: string): string | null {
   } catch {
     return null;
   }
-  if (isUpstreamRoute(url.pathname)) return url.pathname;
-  switch (url.pathname.replace(/\/+$/, "")) {
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (isUpstreamRoute(pathname)) {
+    const known = pathname === UPSTREAM_TASKS_ROUTE || pathname === UPSTREAM_ADD_ROUTE
+      || upstreamIssueOfRoute(pathname) || upstreamChatOfRoute(pathname);
+    return known ? pathname : UPSTREAM_ROUTE;
+  }
+  switch (pathname) {
     case "/settings": {
       const tab = settingsSlug(url.searchParams.get("tab"));
       const anchor = settingsSlug(url.hash.slice(1));
