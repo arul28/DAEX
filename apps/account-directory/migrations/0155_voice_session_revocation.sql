@@ -13,3 +13,10 @@ alter table voice_sessions add column initial_hold_micros integer not null defau
 alter table voice_sessions add column settled_cost_micros integer not null default 0;
 alter table voice_sessions add column revoked_at integer;
 alter table voice_sessions add column auth_token_hash text;
+
+-- Backfill unsettled in-flight sessions so a post-deploy usage→revoke sequence
+-- still prorates against the original admission hold (already-settled legacy
+-- rows keep initial_hold_micros = 0 and are treated as pre-migration rows).
+update voice_sessions
+set initial_hold_micros = max(reserved_cost_micros, provisional_cost_micros)
+where settled_at is null and initial_hold_micros = 0;

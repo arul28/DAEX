@@ -43,7 +43,7 @@ function makeEnv(overrides: Partial<DaexVoiceEnv> = {}): TestEnv {
 async function callVoice(
   env: DaexVoiceEnv,
   path: string,
-  args: { method?: string; body?: unknown; sub?: string; signedIn?: boolean; nowMs?: number } = {},
+  args: { method?: string; body?: unknown; sub?: string; signedIn?: boolean; nowMs?: number | (() => number) } = {},
 ): Promise<Response> {
   const method = args.method ?? (path === "/voice/status" ? "GET" : "POST");
   const headers: Record<string, string> = {};
@@ -520,5 +520,67 @@ describe("DAEX Voice account-directory routes", () => {
     expect(await delayed.json()).toEqual({ ok: true, estimatedCostMicros: 60_000 });
     expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 560_000 });
     expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 560_000 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    // 4. Slow-body / delayed /voice/revoke uses confirmation time (after upstream DELETE), not request start.
+    const tok6 = `auth_tokens/${"6".repeat(64)}`;
+    let clockMs = NOW;
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith("https://generativelanguage.googleapis.com/")) return realFetch(input, init);
+      if (url.endsWith("/v1beta/interactions")) {
+        return new Response(JSON.stringify({ id: "int_slow_revoke" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("/auth_tokens") && init?.method === "POST") {
+        return new Response(JSON.stringify({ auth_token: tok6, expires_at: "2026-12-16T20:11:30.000Z" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      // Simulate request body / upstream DELETE completing 10 minutes after request start.
+      clockMs = NOW + 600_000;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    expect((await callVoice(env, "/voice/session", { nowMs: () => clockMs, body: {} })).status).toBe(200);
+    clockMs = NOW + 1_000;
+    expect((await callVoice(env, "/voice/revoke", { nowMs: () => clockMs, body: { interactionId: "int_slow_revoke", authToken: tok6 } })).status).toBe(200);
+    const slowUsage = await callVoice(env, "/voice/usage", { nowMs: () => clockMs, body: { interactionId: "int_slow_revoke", durationSeconds: 0 } });
+    expect(slowUsage.status).toBe(200);
+    expect(await slowUsage.json()).toEqual({ ok: true, estimatedCostMicros: 250_000 });
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 810_000 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    // 5. Failed D1 write after confirmed Google DELETE returns 503 so clients can retry.
+    const tok7 = `auth_tokens/${"7".repeat(64)}`;
+    mockGemini({ interactionId: "int_revoke_db_fail", authToken: tok7 });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    const batchSpy = vi.spyOn(env.DB, "batch").mockRejectedValueOnce(new Error("d1 write failed"));
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_revoke_db_fail", authToken: tok7 } })).status).toBe(503);
+    batchSpy.mockRestore();
+    // Retrying succeeds and releases the hold cleanly.
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_revoke_db_fail", authToken: tok7 } })).status).toBe(200);
+    expect((await callVoice(env, "/voice/usage", { body: { interactionId: "int_revoke_db_fail", durationSeconds: 0 } })).status).toBe(200);
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 810_000 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    // 6. Legacy pre-0155 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging.
+    const legacyEnv = makeEnv();
+    await legacyEnv.setPaidPlan("user_legacy", "pro");
+    await legacyEnv.DB.batch([
+      legacyEnv.DB.prepare(
+        "insert into voice_usage_days (day, user_id, calls, estimated_cost_micros, reserved_cost_micros, updated_at) values (?, ?, 1, 100000, 150000, ?)",
+      ).bind(DAY, "user_legacy", NOW),
+      legacyEnv.DB.prepare(
+        "insert into voice_usage_days (day, user_id, calls, estimated_cost_micros, reserved_cost_micros, updated_at) values (?, ?, 1, 100000, 150000, ?)",
+      ).bind(DAY, VOICE_FLEET_ROW, NOW),
+      legacyEnv.DB.prepare(
+        "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_legacy_settled', 'user_legacy', ?, 150000, 0, 0, 0, ?, ?, null, null)",
+      ).bind(DAY, NOW, NOW + 60_000),
+    ]);
+    await cleanupVoiceUsageDays(legacyEnv, NOW + 17 * 60_000);
+    for (const row of ["user_legacy", VOICE_FLEET_ROW]) {
+      expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 100_000 });
+    }
   });
 });

@@ -253,7 +253,8 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
         )),
         estimated_cost_micros = estimated_cost_micros + (
           select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s
-          where s.user_id = ? and s.day = voice_usage_days.day and (s.settled_at is null or s.revoked_at is null)
+          where s.user_id = ? and s.day = voice_usage_days.day
+            and (s.settled_at is null or (s.initial_hold_micros > 0 and s.revoked_at is null))
         )
       where user_id = ? and day in (select day from voice_sessions where user_id = ?)
     `).bind(userId, userId, VOICE_FLEET_ROW, userId),

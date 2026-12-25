@@ -574,9 +574,11 @@ export function voiceResponse(request: Request, env: WebClientOriginEnv, respons
 export async function handleDaexVoiceRequest(
   request: Request,
   env: DaexVoiceEnv,
-  nowMs: number = Date.now(),
+  nowMs: number | (() => number) = Date.now,
   waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
+  const readNow = typeof nowMs === "function" ? nowMs : () => nowMs;
+  const requestStartMs = readNow();
   const origin = request.headers.get("origin");
   if (origin !== null && !matchTrustedWebClientOrigin(origin, env)) {
     return voiceResponse(request, env, json({ error: "forbidden_origin" }, 403));
@@ -619,7 +621,7 @@ export async function handleDaexVoiceRequest(
         estimatedCostMicros: usageForLog.estimatedCostMicros,
         latencyMs: durationMs,
         seedKey: analyticsSeedKey,
-      }, nowMs);
+      }, readNow());
     }
     return voiceResponse(request, env, response);
   };
@@ -641,7 +643,7 @@ export async function handleDaexVoiceRequest(
   const configuredBase = apiBaseOf(env);
   const browserRoute = request.headers.has("origin") || pathname === WEBRTC_PATH;
   const apiBase = browserRoute && configuredBase !== DEFAULT_GEMINI_API_BASE ? null : configuredBase;
-  const day = utcDayKey(nowMs);
+  const day = utcDayKey(requestStartMs);
   const caps = capsOf(env);
 
   if (pathname === STATUS_PATH) {
@@ -706,12 +708,13 @@ export async function handleDaexVoiceRequest(
       return finish(json({ error: DAEX_VOICE_ERRORS.badRequest }, 400), "bad_request");
     }
     try {
+      const signalNowMs = readNow();
       const owned = await env.DB.prepare(
         "select day from voice_sessions where interaction_id = ? and user_id = ? and settled_at is null and revoked_at is null and created_at > ?",
-      ).bind(interactionId, caller, nowMs - DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000).first<{ day: string }>();
+      ).bind(interactionId, caller, signalNowMs - DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000).first<{ day: string }>();
       if (!owned) return finish(json({ error: DAEX_VOICE_ERRORS.notFound }, 404), "not_found");
       // Atomic across isolates. The mint day keeps midnight from resetting the reconnect limit.
-      if (!await claimCallSlot(env, owned.day, `__webrtc__:${interactionId}`, 6, 1, 0, nowMs)) {
+      if (!await claimCallSlot(env, owned.day, `__webrtc__:${interactionId}`, 6, 1, 0, signalNowMs)) {
         return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429), "user_call_cap");
       }
     } catch {
@@ -778,8 +781,16 @@ export async function handleDaexVoiceRequest(
       || (upstreamStatus === 404 && owned.auth_token_hash === tokenHash)
     );
     if (confirmedRevoked) {
+      // Sample the clock AFTER Google confirms deletion so a caller cannot hold
+      // an open request body to freeze an early `revoked_at` timestamp.
+      const revokedAtMs = readNow();
       const revokedFloor = sqlRevokedFloor("?");
-      const extraCharge = `min(reserved_cost_micros, max(0, (${revokedFloor}) - settled_cost_micros))`;
+      // Legacy rows already settled before migration 0155 have `initial_hold_micros = 0`
+      // and no recorded `settled_cost_micros`; release their residual hold without double-charging.
+      const extraCharge = `case
+        when initial_hold_micros > 0 then min(reserved_cost_micros, max(0, (${revokedFloor}) - settled_cost_micros))
+        else 0
+      end`;
       try {
         await env.DB.batch([
           // If `/voice/usage` already settled while the token was still unrevoked,
@@ -801,7 +812,7 @@ export async function handleDaexVoiceRequest(
             ),
             updated_at = ?
             where day = ? and user_id in (?, ?)
-          `).bind(interactionId, caller, nowMs, interactionId, caller, nowMs, owned.day, caller, VOICE_FLEET_ROW),
+          `).bind(interactionId, caller, revokedAtMs, interactionId, caller, revokedAtMs, owned.day, caller, VOICE_FLEET_ROW),
           env.DB.prepare(`
             update voice_sessions
             set revoked_at = ?,
@@ -811,10 +822,12 @@ export async function handleDaexVoiceRequest(
               end,
               reserved_cost_micros = case when settled_at is not null then 0 else reserved_cost_micros end
             where interaction_id = ? and user_id = ? and revoked_at is null
-          `).bind(nowMs, nowMs, interactionId, caller),
+          `).bind(revokedAtMs, revokedAtMs, interactionId, caller),
         ]);
       } catch {
-        return finish(json({ ok: true }, 200), "budget_unavailable");
+        // Return 503 so clients know revocation wasn't persisted and can retry
+        // instead of leaving a dead token to be billed at the full hold.
+        return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
       }
     }
     // Still `ok`, so no client retries at hangup; the reason makes the failure
@@ -851,7 +864,8 @@ export async function handleDaexVoiceRequest(
       return finish(json({ ok: true, duplicate: true }, 200));
     }
 
-    const elapsedSeconds = Math.max(0, Math.ceil((nowMs - Number(sessionRow.created_at || nowMs)) / 1000));
+    const settledAtMs = readNow();
+    const elapsedSeconds = Math.max(0, Math.ceil((settledAtMs - Number(sessionRow.created_at || settledAtMs)) / 1000));
     const maxAllowedDuration = Math.min(MAX_DURATION_SECONDS, elapsedSeconds + 30);
     const usage: DaexVoiceUsagePayload = {
       durationSeconds: Math.min(maxAllowedDuration, clampInt(body.durationSeconds, MAX_DURATION_SECONDS)),
@@ -874,7 +888,7 @@ export async function handleDaexVoiceRequest(
       : perSessionCeiling;
     const reportedCostMicros = Math.min(rawEstimatedCostMicros, boundedCeiling);
     const settlementDay = sessionRow.day || day;
-    const tokenExpiryCutoffMs = nowMs - DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000;
+    const tokenExpiryCutoffMs = settledAtMs - DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000;
     analyticsSeedKey = `usage:${interactionId}`;
 
     // Commit both aggregate updates and the settled marker inside one atomic D1
@@ -894,7 +908,7 @@ export async function handleDaexVoiceRequest(
           usage,
           reportedCostMicros,
           tokenExpiryCutoffMs,
-          nowMs,
+          settledAtMs,
         ),
         prepareConditionalUsageStmt(
           env,
@@ -905,7 +919,7 @@ export async function handleDaexVoiceRequest(
           usage,
           reportedCostMicros,
           tokenExpiryCutoffMs,
-          nowMs,
+          settledAtMs,
         ),
         env.DB.prepare(`
           update voice_sessions
@@ -915,7 +929,7 @@ export async function handleDaexVoiceRequest(
             reserved_cost_micros = max(0, reserved_cost_micros - (${SQL_USAGE_RESERVED_RELEASE}))
           where interaction_id = ? and user_id = ? and settled_at is null
         `).bind(
-          nowMs,
+          settledAtMs,
           reportedCostMicros,
           tokenExpiryCutoffMs,
           reportedCostMicros,
@@ -941,7 +955,7 @@ export async function handleDaexVoiceRequest(
       return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
     }
     usageForLog = { durationSeconds: usage.durationSeconds, elapsedSeconds, estimatedCostMicros };
-    skipAnalytics = body.skipAnalytics === true && usage.durationSeconds === 0 && estimatedCostMicros === 0;
+    skipAnalytics = body.skipAnalytics === true && usage.durationSeconds === 0 && reportedCostMicros === 0;
     return finish(json({ ok: true, estimatedCostMicros }, 200));
   }
 
@@ -961,10 +975,10 @@ export async function handleDaexVoiceRequest(
     // Reuse a modest daily sample limit keyed separately so previewing voices never eats call slots.
     const sampleRow = voiceSampleRowKey(caller);
     try {
-      const ok = await claimCallSlot(env, day, sampleRow, DEFAULT_SAMPLE_DAILY_CAP, 1_000_000, 0, nowMs);
+      const ok = await claimCallSlot(env, day, sampleRow, DEFAULT_SAMPLE_DAILY_CAP, 1_000_000, 0, requestStartMs);
       if (!ok) {
         return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, {
-          "retry-after": String(secondsUntilNextUtcDay(nowMs)),
+          "retry-after": String(secondsUntilNextUtcDay(requestStartMs)),
         }), "user_call_cap");
       }
     } catch {
@@ -973,7 +987,7 @@ export async function handleDaexVoiceRequest(
     const result = await synthesizeSample(env, apiKey, voice);
     upstreamStatus = result.upstreamStatus;
     if (!result.ok) {
-      await refundCallSlot(env, day, sampleRow, 0, nowMs);
+      await refundCallSlot(env, day, sampleRow, 0, requestStartMs);
       const mapped = result.upstreamStatus
         ? mapUpstreamStatus(result.upstreamStatus)
         : { status: 502, code: DAEX_VOICE_ERRORS.upstreamFailed, reason: result.reason };
@@ -1006,7 +1020,7 @@ export async function handleDaexVoiceRequest(
   );
   const claimedRows: string[] = [];
   const rollbackSlots = async () => {
-    for (const row of claimedRows) await refundCallSlot(env, day, row, reservedMicros, nowMs);
+    for (const row of claimedRows) await refundCallSlot(env, day, row, reservedMicros, requestStartMs);
   };
   try {
     const [userUsage, fleetUsage] = await Promise.all([
@@ -1014,24 +1028,24 @@ export async function handleDaexVoiceRequest(
       readDayUsage(env, day, VOICE_FLEET_ROW),
     ]);
     if (caps.userSpendCapMicros <= 0 || userUsage.estimated_cost_micros + userUsage.reserved_cost_micros + reservedMicros > caps.userSpendCapMicros) {
-      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), "user_spend_cap");
+      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(requestStartMs)) }), "user_spend_cap");
     }
     if (caps.fleetSpendCapMicros <= 0 || fleetUsage.estimated_cost_micros + fleetUsage.reserved_cost_micros + reservedMicros > caps.fleetSpendCapMicros) {
-      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), "fleet_spend_cap");
+      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(requestStartMs)) }), "fleet_spend_cap");
     }
-    const userOk = await claimCallSlot(env, day, caller, caps.userCallCap, caps.userSpendCapMicros, reservedMicros, nowMs);
+    const userOk = await claimCallSlot(env, day, caller, caps.userCallCap, caps.userSpendCapMicros, reservedMicros, requestStartMs);
     if (!userOk) {
       const latest = await readDayUsage(env, day, caller).catch(() => userUsage);
       const capReason: VoiceReason = latest.estimated_cost_micros + latest.reserved_cost_micros + reservedMicros > caps.userSpendCapMicros ? "user_spend_cap" : "user_call_cap";
-      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), capReason);
+      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(requestStartMs)) }), capReason);
     }
     claimedRows.push(caller);
-    const fleetOk = await claimCallSlot(env, day, VOICE_FLEET_ROW, caps.fleetCallCap, caps.fleetSpendCapMicros, reservedMicros, nowMs);
+    const fleetOk = await claimCallSlot(env, day, VOICE_FLEET_ROW, caps.fleetCallCap, caps.fleetSpendCapMicros, reservedMicros, requestStartMs);
     if (!fleetOk) {
       await rollbackSlots();
       const latest = await readDayUsage(env, day, VOICE_FLEET_ROW).catch(() => fleetUsage);
       const capReason: VoiceReason = latest.estimated_cost_micros + latest.reserved_cost_micros + reservedMicros > caps.fleetSpendCapMicros ? "fleet_spend_cap" : "fleet_call_cap";
-      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) }), capReason);
+      return finish(json({ error: DAEX_VOICE_ERRORS.safetyCap }, 429, { "retry-after": String(secondsUntilNextUtcDay(requestStartMs)) }), capReason);
     }
     claimedRows.push(VOICE_FLEET_ROW);
   } catch {
@@ -1068,7 +1082,7 @@ export async function handleDaexVoiceRequest(
   }
 
   // Step 2: Mint short-lived interaction-scoped ephemeral token (`auth_tokens/...`).
-  const expireTime = new Date(nowMs + DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000).toISOString();
+  const expireTime = new Date(requestStartMs + DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1000).toISOString();
   let tokenResponse: Response;
   try {
     tokenResponse = await fetch(`${base}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens`, {
@@ -1104,7 +1118,7 @@ export async function handleDaexVoiceRequest(
         interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros,
         provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash
       ) values (?, ?, ?, ?, ?, 0, 0, ?, null, null, ?)
-    `).bind(interactionId, caller, day, reservedMicros, reservedMicros, nowMs, authTokenHash).run();
+    `).bind(interactionId, caller, day, reservedMicros, reservedMicros, requestStartMs, authTokenHash).run();
   } catch (error) {
     Sentry.captureException(error, {
       level: "error",
@@ -1172,7 +1186,9 @@ export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: numb
     "select interaction_id, user_id, day, reserved_cost_micros from voice_sessions where reserved_cost_micros > 0 and created_at < ? limit 100",
   ).bind(holdCutoffMs).all<{ interaction_id: string; user_id: string; day: string; reserved_cost_micros: number }>();
   const expiredCharge = `case
-    when settled_at is null or revoked_at is null then reserved_cost_micros
+    when settled_at is null then reserved_cost_micros
+    when initial_hold_micros = 0 then 0
+    when revoked_at is null then reserved_cost_micros
     else min(reserved_cost_micros, max(0, (${sqlRevokedFloor("revoked_at")}) - settled_cost_micros))
   end`;
   for (const row of expired.results ?? []) {
