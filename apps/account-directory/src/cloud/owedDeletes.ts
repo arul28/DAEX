@@ -70,9 +70,10 @@ export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, comp
   const tries = owed.tries + 1;
   const facts = { launchId: owed.launchId, runnerChatId: owed.runnerChatId ?? null, instanceId: computer.instance_id, tries };
   try {
-    // A tick that read the row before its mark can open the meter after it: that stretch is free too.
+    // The meter still runs: a tick that read the row before its mark opened it after, or the write that frees the time
+    // from the mark on failed. What ran before the mark stays charged.
     if (computer.awake_since != null && computer.awake_since <= now) {
-      await env.DB.batch(deleteOwedMeterStatements(env, computer, computer.awake_since));
+      await env.DB.batch(deleteOwedMeterStatements(env, computer, Math.max(computer.awake_since, computer.mac_delete_after_save_at ?? now)));
     }
     await deleteComputer(env, provider, computer, why, now);
     logCloud("cloud.delete_owed_done", facts);
