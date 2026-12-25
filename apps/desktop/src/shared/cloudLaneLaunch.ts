@@ -450,6 +450,8 @@ export type CloudLaneMachine = CloudMachine & {
    * `ade_copied_from`): while that one is still listed, the lane stays on it.
    */
   replacesInstanceId?: string | null;
+  /** The machine keys of the computers a size change replaced with this one: copies saved under them are this lane's. */
+  formerMachineKeys?: string[];
 };
 
 /** A GitHub origin's identity (`github.com/owner/repo`, lowercased), owner and repository, or null for any other origin. */

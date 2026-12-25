@@ -193,15 +193,18 @@ restarts of the same phone; DAEX asks again only when the price goes up.
   (`references/cloud-iphone.md`). Stop the phone you started with
   `daex apple stop --machine cloud`. Repeat its `--slot` if used.
 
-## 6b. Borrowed DAEX Cloud compute (keep the agent local)
+## 6b. Borrowed DAEX Cloud compute (the agent stays where it is)
 
-When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a private DAEX Cloud runner owned by this chat:
+When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a private DAEX Cloud runner owned by this chat.
+
+A chat that already runs on a DAEX Cloud computer borrows only the other system: on Linux, a Mac (`--os mac`, for Xcode, the iOS Simulator or a macOS app); on a Mac, Linux. The same system is refused: run it here. The borrowed computer is a second one: it takes one more of the plan's computers and runs at full price, because the chat's ads cover the chat's own computer.
 
 ```bash
 daex devices use app@cloud --size medium          # or screen@cloud, android@cloud, ios@cloud --os mac
 daex app-control launch --command "npm run dev"   # now runs on this chat's DAEX Cloud runner
 daex shell start --machine cloud --wait -- npm test  # reuses this chat's Linux runner (or pass --size large in a chat with no Linux runner yet)
 daex app-control launch --machine cloud --os mac --command "npm run dev"
+daex shell start --machine cloud --os mac --wait -- xcodebuild -version  # from a chat on cloud Linux too
 daex cloud runner status --text                   # inspect this chat's runner
 daex cloud runner stop --text                     # put it to sleep when done
 daex cloud runner delete --text                   # remove it when no longer needed
@@ -210,6 +213,7 @@ daex cloud runner delete --text                   # remove it when no longer nee
 - **Never start paid cloud compute automatically.** Start a borrowed runner only when the person asks directly or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`). If the local machine is under heavy load, **offer in the chat thread** (naming the size/OS and credit rate from `daex cloud status`) instead of auto-starting or popping unsolicited approval cards.
 - **OS & size:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Linux runners reuse warm per-repo snapshots when present.
 - **Isolation & limits:** Each borrowing chat gets its own private runner (counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
+- **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep. Push or copy back anything you need from it first.
 - **Visibility & ads:** The runner streams live into this chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
 
 ## 7. Recommendations (DAEX Cloud Free)

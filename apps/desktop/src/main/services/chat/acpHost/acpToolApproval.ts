@@ -11,8 +11,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
 import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
-import { isWithinDir } from "../../shared/utils";
-import { namesAdeData, shellInvocationIsReadOnly } from "../readOnlyShellCommand";
+import { shellInvocationIsReadOnly } from "../readOnlyShellCommand";
 import { WINDOWS_URL_PATH } from "./acpDialects/antigravitySessionUpdates";
 import type { AcpPendingPermission } from "./acpPermissionBridge";
 
@@ -86,6 +85,8 @@ type ShellCall = {
   command: string;
   /** Absolute. */
   cwd: string;
+  /** False when the call names no folder, or one that depends on where the agent's shell is. */
+  namesFolder: boolean;
   otherInput: [string, unknown][];
 };
 
@@ -102,31 +103,39 @@ function shellCallOf(toolCall: ToolCall, sessionCwd: string): ShellCall | null {
   }
   const command = agreedText(input, COMMAND_KEYS);
   const cwd = agreedText(input, CWD_KEYS);
-  if (!command?.trim() || cwd === undefined || goesUp(cwd ?? "")) return null;
+  // An agent may read `~/x` as a folder of the person's home.
+  if (!command?.trim() || cwd === undefined || goesUp(cwd ?? "") || cwd?.startsWith("~")) return null;
   // Devin names the command here too, and the card shows that one first.
   const edited = record(toolCall._meta)?.["cognition.ai/editableCommand"];
   if (!isEmpty(edited) && edited !== command) return null;
-  return { command, cwd: path.resolve(sessionCwd, cwd ?? ""), otherInput };
+  return { command, cwd: path.resolve(sessionCwd, cwd ?? ""), namesFolder: path.isAbsolute(cwd ?? ""), otherInput };
 }
 
 /**
- * Whether an `execute` call is one command that only reads, in a folder outside
- * DAEX's own data, with no field that DAEX does not know. A personal chat or a
- * scout works in a folder DAEX made for it below `~/.daex`, so a folder in the
- * session's own is judged by its path from there.
+ * Whether the agent runs a call that names no folder in the session's own,
+ * whatever an earlier `cd` did. These agents tell their model that each command
+ * gets a new shell (Kimi 2.5.3, Qwen 0.22.3, agy 1.6.4, and Grok 1.0.116 for its
+ * `Bash` tool, measured too). Grok also has a shell that stays open, and Devin
+ * does not say.
  */
-export function acpToolCallOnlyReads(toolCall: ToolCall, sessionCwd: string): boolean {
+function startsInSessionFolder(provider: string, call: ShellCall): boolean {
+  if (provider === "grok") return call.otherInput.some(([key, value]) => key === "variant" && value === "Bash");
+  return provider === "antigravity" || provider === "kimi" || provider === "qwen";
+}
+
+/**
+ * Whether an `execute` call is one command that only reads, in a folder that is
+ * known and outside DAEX's own data, with no field that DAEX does not know.
+ */
+export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessionCwd: string): boolean {
   const call = shellCallOf(toolCall, sessionCwd);
-  if (!call) return false;
+  if (!call || !(call.namesFolder || startsInSessionFolder(provider, call))) return false;
   const known = call.otherInput.every(([key, value]) => {
     const folded = foldedKey(key);
     // Grok names its shell tool in the input.
     return DISPLAY_KEYS.has(folded) || RUN_ON_KEYS.has(folded) || (folded === "variant" && value === "Bash");
   });
-  const folder = isWithinDir(sessionCwd, call.cwd) ? path.relative(sessionCwd, call.cwd) : call.cwd;
-  return known
-    && !namesAdeData(folder)
-    && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd });
+  return known && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd });
 }
 
 /** Every file an `edit` call changes, absolute and sorted, or null when the call may change one it does not name. */

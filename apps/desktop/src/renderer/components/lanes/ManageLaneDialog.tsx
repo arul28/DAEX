@@ -51,6 +51,8 @@ import { sentenceCase } from "../../lib/format";
 import { formatBytes } from "../../../shared/formatting";
 import { CloudLaneComputerPanel } from "../cloudLane/CloudLaneComputerPanel";
 import { KeepChatsCheckbox } from "../cloudLane/deleteCloudLane";
+import { borrowedRunnersWarningForLanes, useReadBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import type { CloudLaneDeleteOptions } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
@@ -436,6 +438,21 @@ function ManageLaneTabBar({
  */
 export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">>(lanes: T[], force: boolean): T[] {
   return lanes.filter((lane) => lane.laneType !== "primary" && (force || lanes.length === 1 || !lane.status.dirty));
+}
+
+/** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. */
+function BorrowedRunnersNote({ laneIds, binding }: { laneIds: string[]; binding: OpenProjectBinding | null | undefined }) {
+  const { runners } = useAdeCloudLaneComputers();
+  useReadBorrowers([binding]);
+  const warning = borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", null, runners);
+  if (!warning) return null;
+  return (
+    <Banner
+      model={{ id: "lane-delete-borrowed-runners", tone: "warning", title: warning, report: false }}
+      layout="inline"
+      style={{ marginBottom: 10 }}
+    />
+  );
 }
 
 export function ManageLaneDialog({
@@ -961,6 +978,13 @@ export function ManageLaneDialog({
 
           {activeTab === "delete" ? (
             <ManageLaneTabPanel tone="delete">
+              <BorrowedRunnersNote
+                binding={runtimePin}
+                laneIds={[
+                  ...localLanes.filter((lane) => lane.laneType !== "primary").map((lane) => lane.id),
+                  ...(keepCloudChats ? [] : cloudLanes.map((lane) => lane.id)),
+                ]}
+              />
               {onlyCloud ? (
                 <>
                   <CloudLaneDeleteNote count={cloudLanes.length} />

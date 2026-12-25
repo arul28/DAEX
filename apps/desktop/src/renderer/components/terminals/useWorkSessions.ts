@@ -142,6 +142,8 @@ import {
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
 import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
+import { machineOnline } from "../../state/cloudSavedChatsSync";
+import { isSavedTerminalSession, savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
@@ -379,7 +381,7 @@ export type WorkBoardBuckets = Record<WorkBoardColumn, TerminalSessionSummary[]>
 import type { WorkBoardWaitingReason } from "../../../shared/types/chat";
 import { lanePrWaitingReason } from "../../../shared/sessionCanonicalState";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { accountReadStamp } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { isReadStillOwned, useAccountOwnedReadEpoch, useOnAccountOwnedDrop } from "../../state/accountOwnedCaches";
 import { useRemoteTargetPhase } from "../../state/projectMachines";
 import { noChatMachineError } from "../chat/chatMachinePin";
@@ -3208,6 +3210,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -3287,6 +3290,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -4028,10 +4032,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const timer = window.setTimeout(() => setUnseenOpenRowGraceOver(true), UNSEEN_OPEN_ROW_GRACE_MS);
     return () => window.clearTimeout(timer);
   }, [projectStateKey]);
+  const wakeCarryPendingRef = useRef(false);
   const canPruneSessionIndex = useCallback(
-    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current,
+    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current && !wakeCarryPendingRef.current,
     [],
   );
+
+  const boundRestingRowsRef = useRef<{
+    projectStateKey: string;
+    targetId: string;
+    accountStamp: ReturnType<typeof accountReadStamp>;
+    rows: Map<string, TerminalSessionSummary>;
+  } | null>(null);
+  const boundRemoteTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
 
   useEffect(() => {
     if (!projectStateKey) return;
@@ -4039,12 +4052,133 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // this project. On remount or warm cache hydration, `sessions` can briefly
     // reflect the previous project — pruning then drops the destination tabs.
     if (pendingProjectSwitchRef.current != null) return;
+    // When the active remote cloud tab wakes up, `crossMachineLanes.ts` drops
+    // its resting saved-copy slice so live RPCs take over immediately. Carry any
+    // open/active/grid saved chat from that dropped slice into local hydrated rows
+    // (and remap open/grid saved terminal tabs to their live session ID) and
+    // revalidate against the woken computer so older settled rows outside
+    // page 1 are never closed on wake.
+    wakeCarryPendingRef.current = false;
+    const wakeProtectedIds = new Set<string>();
+    const wakeSwaps = new Map<string, string>();
+    const boundRestingSlice = boundRemoteTargetId
+      ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
+      : null;
+    if (boundRemoteTargetId && boundRestingSlice && boundRestingSlice.computerGone !== true) {
+      boundRestingRowsRef.current = {
+        projectStateKey,
+        targetId: boundRemoteTargetId,
+        accountStamp: accountReadStamp(),
+        rows: new Map(boundRestingSlice.sessions.map((row) => [row.id, row])),
+      };
+    } else if (
+      boundRemoteTargetId
+      && !boundRestingSlice
+      && boundRestingRowsRef.current?.projectStateKey === projectStateKey
+      && boundRestingRowsRef.current.targetId === boundRemoteTargetId
+      && isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      && machineOnline(boundRemoteTargetId)
+    ) {
+      const droppedRows = boundRestingRowsRef.current.rows;
+      boundRestingRowsRef.current = null;
+      const openState = appStore.getState().workViewByProject[projectStateKey];
+      if (openState && droppedRows.size > 0) {
+        // Add selected/active tabs last so LRU eviction keeps them protected.
+        const seenCandidateIds = new Set<string>();
+        const orderedOpenIds: string[] = [];
+        const addCandidate = (id: string | null | undefined) => {
+          if (!id || seenCandidateIds.has(id)) return;
+          seenCandidateIds.add(id);
+          orderedOpenIds.push(id);
+        };
+        for (const id of openState.openItemIds) {
+          if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+        }
+        for (const set of openState.gridSets ?? []) {
+          for (const id of set.sessionIds) {
+            if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+          }
+        }
+        if (openState.selectedItemId && openState.selectedItemId !== openState.activeItemId) {
+          addCandidate(openState.selectedItemId);
+        }
+        addCandidate(openState.activeItemId);
+        const carriedRows: TerminalSessionSummary[] = [];
+        for (const id of orderedOpenIds) {
+          if (sessionsById.has(id)) continue;
+          const dropped = droppedRows.get(id);
+          if (!dropped || dropped.archivedAt) continue;
+          const savedTerminal = isSavedTerminalSession(dropped) ? savedTerminalAddress(id) : null;
+          const targetId = savedTerminal?.sessionId ?? id;
+          if (savedTerminal) wakeSwaps.set(id, targetId);
+          wakeProtectedIds.add(targetId);
+          if (sessionsById.has(targetId)) continue;
+          const { cloudSavedCopy: _saved, ...carriedBase } = dropped;
+          const carried = targetId === id ? carriedBase : { ...carriedBase, id: targetId };
+          touchLruMapEntry(hydratedLocalSessionsRef.current, targetId, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          pendingHydratedRevalidationIdsRef.current.add(targetId);
+          carriedRows.push(carried);
+        }
+        if (carriedRows.length > 0) {
+          // Hold downstream grid pruning in this same commit until the carried
+          // rows land in `sessionsById` on the next render (which re-runs this
+          // effect and clears the hold).
+          wakeCarryPendingRef.current = true;
+          setHostSessions((prev) => carriedRows.reduce((acc, row) => upsertSessionByStartedAt(acc, row), prev));
+          scheduleBackgroundRefresh(20);
+        }
+      }
+    } else if (
+      !boundRemoteTargetId
+      || boundRestingSlice?.computerGone === true
+      || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
+      || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
+      || !isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      || !boundRestingSlice
+    ) {
+      boundRestingRowsRef.current = null;
+    }
     // Record every session already observed for this project before gating on
     // the local authoritative fetch, so a foreign session that arrived first
     // and later leaves is not misclassified as an unseen row in its grace window.
     const seen = seenSessionIdsRef.current;
     for (const sessionId of sessionsById.keys()) seen.add(sessionId);
-    if (!hasAuthoritativeSessionsRef.current) return;
+    const remapGridSets = (gridSets: typeof projectViewState.gridSets) => {
+      if (!gridSets?.length || wakeSwaps.size === 0) return gridSets;
+      let changed = false;
+      const next = gridSets.map((set) => {
+        if (!set.sessionIds.some((id) => wakeSwaps.has(id))) return set;
+        changed = true;
+        return { ...set, sessionIds: Array.from(new Set(set.sessionIds.map((id) => wakeSwaps.get(id) ?? id))) };
+      });
+      return changed ? next : gridSets;
+    };
+    if (!hasAuthoritativeSessionsRef.current) {
+      if (wakeSwaps.size > 0) {
+        setProjectViewState((prev) => {
+          const nextOpen = Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)));
+          const nextActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+          const nextSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+          const nextGridSets = remapGridSets(prev.gridSets);
+          if (
+            arraysEqual(prev.openItemIds, nextOpen)
+            && prev.activeItemId === nextActive
+            && prev.selectedItemId === nextSelected
+            && nextGridSets === prev.gridSets
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            openItemIds: nextOpen,
+            activeItemId: nextActive,
+            selectedItemId: nextSelected,
+            ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
+          };
+        });
+      }
+      return;
+    }
     // Open Work tabs are the cross-machine union, not just the active
     // project's refresh result. A foreign chat can stay open while the local
     // session list refreshes, so prune against the same combined index used to
@@ -4054,6 +4188,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // with a stale sessionsById in between. Dropping those ids makes the new
     // terminal exist in the roster but never appear as a tab.
     const validIds = new Set(sessionsById.keys());
+    for (const sessionId of wakeProtectedIds) {
+      validIds.add(sessionId);
+    }
     for (const sessionId of pendingOptimisticSessionsRef.current.keys()) {
       validIds.add(sessionId);
     }
@@ -4070,29 +4207,36 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
 
     setProjectViewState((prev) => {
+      const mappedOpen = wakeSwaps.size > 0
+        ? Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)))
+        : prev.openItemIds;
+      const mappedActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+      const mappedSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+      const nextGridSets = remapGridSets(prev.gridSets);
       if (!unseenOpenRowGraceOver) {
-        for (const id of prev.openItemIds) if (!seen.has(id)) validIds.add(id);
-        if (prev.selectedItemId && !seen.has(prev.selectedItemId)) validIds.add(prev.selectedItemId);
+        for (const id of mappedOpen) if (!seen.has(id)) validIds.add(id);
+        if (mappedSelected && !seen.has(mappedSelected)) validIds.add(mappedSelected);
       }
-      const nextOpen = prev.openItemIds.filter((id) => validIds.has(id));
-      const userIsViewingDraft = prev.activeItemId == null && prev.selectedItemId == null;
+      const nextOpen = mappedOpen.filter((id) => validIds.has(id));
+      const userIsViewingDraft = mappedActive == null && mappedSelected == null;
       const nextActive =
         userIsViewingDraft
           ? null
-          : prev.activeItemId && validIds.has(prev.activeItemId) && nextOpen.includes(prev.activeItemId)
-            ? prev.activeItemId
+          : mappedActive && validIds.has(mappedActive) && nextOpen.includes(mappedActive)
+            ? mappedActive
             : nextOpen[0] ?? null;
       const nextSelected =
         userIsViewingDraft
           ? null
-          : prev.selectedItemId && validIds.has(prev.selectedItemId)
-            ? prev.selectedItemId
+          : mappedSelected && validIds.has(mappedSelected)
+            ? mappedSelected
             : nextActive;
 
       if (
         arraysEqual(prev.openItemIds, nextOpen) &&
         prev.activeItemId === nextActive &&
-        prev.selectedItemId === nextSelected
+        prev.selectedItemId === nextSelected &&
+        nextGridSets === prev.gridSets
       ) {
         return prev;
       }
@@ -4102,9 +4246,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         openItemIds: nextOpen,
         activeItemId: nextActive,
         selectedItemId: nextSelected,
+        ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [hydratingSessionIds, knownLaunchSessionIds, projectStateKey, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;

@@ -264,7 +264,7 @@ export function WorkSurfaceHeader(props: WorkSurfaceHeaderProps) {
   const { tileDragging, titleDragProps, generatingTitle, gitToolbar, toolButtons } = useWorkSurfaceHeaderParts(props);
   const namingLane = useLaneNamePending(laneId);
   return (
-    <div className={cn(WORK_SURFACE_HEADER_CLASS, className)} data-testid={testId} onContextMenu={onContextMenu}>
+    <div className={cn(WORK_SURFACE_HEADER_CLASS, className)} data-pill-pane data-testid={testId} onContextMenu={onContextMenu}>
       <div className="flex w-full items-center gap-2">
         <div
           className={cn("flex min-w-0 shrink items-center gap-2", tileDragging && "cursor-grab active:cursor-grabbing")}
@@ -363,7 +363,7 @@ function CenteredWorkSurfaceHeaderView(props: CenteredWorkSurfaceHeaderProps) {
     ? { paddingLeft: widths.leading + 12, paddingRight: widths.cluster + 12, justifyContent: "flex-start" as const }
     : { paddingInline: centredInset };
   return (
-    <div className={cn(WORK_SURFACE_HEADER_CLASS, "relative", className)} data-testid={testId} onContextMenu={onContextMenu}>
+    <div className={cn(WORK_SURFACE_HEADER_CLASS, "relative", className)} data-pill-pane data-testid={testId} onContextMenu={onContextMenu}>
       <div ref={rowRef} className="relative z-10 flex w-full items-center">
         <div
           className="pointer-events-none absolute inset-0 flex items-center justify-center"

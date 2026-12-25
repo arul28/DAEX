@@ -243,6 +243,8 @@ export const CLOUD_PATHS = {
   firstAgentRun: "/cloud/first-agent-run",
   /** The server launcher (`launches.ts`): a lane on a new computer for a caller with no computer. */
   launches: "/cloud/launches",
+  /** `POST CloudRunnerChatMoveRequest`: what a chat borrowed follows it to its new chat id (`runnerComputers.ts`). Rows only; wakes nothing. */
+  runnerChat: "/cloud/runner-chat",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -403,6 +405,9 @@ export const CLOUD_PATHS = {
  * Without it the list has no free rows, as for an app released before them.
  */
 export const CLOUD_MODELS_FREE_QUERY = "freeModels";
+
+/** `DELETE /cloud/chats/:m/:chat` and `…/lanes/:lane` with `=1`: the chats end here, so the computers they borrowed go too. A move leaves it out. */
+export const CLOUD_CHATS_ENDED_QUERY = "ended";
 
 /**
  * The query field an app or a computer names the DAEX Free Models it knows in
@@ -4422,6 +4427,18 @@ export type CloudRunnerLaunchFacts = {
   projectOrigin: string | null;
   name: string;
 };
+
+/**
+ * `POST /cloud/runner-chat`: a chat moved to another machine, or became a
+ * scout, and has a new id. The computers it borrowed, and those still being
+ * started for it, are the new chat's from now. One stays with the old chat
+ * when the new one already borrows a live computer of that system. Safe to
+ * repeat; nothing is ever deleted. Both ids are 1 to 160 letters, digits,
+ * `.`, `_`, `:` or `-`, and differ (else 400 `bad_request`).
+ */
+export type CloudRunnerChatMoveRequest = { fromChatId: string; toChatId: string };
+/** `moved`: how many borrowed computers (one still being started counts) changed chats; 0 on a repeat. */
+export type CloudRunnerChatMoveResponse = { ok: true; moved: number };
 
 /** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
 export const CLOUD_RUNNER_METADATA = {

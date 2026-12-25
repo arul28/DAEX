@@ -146,6 +146,8 @@ import { writeClientLayout } from "../ui/clientLayoutStore";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
 import { PENDING_SELECTION_TTL_MS, takePendingWorkSessionSelection } from "../../lib/workSessionRequests";
 import { BRAND } from "../../../shared/brand";
+import { borrowedRunnersWarningForChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { noteTipMoment } from "../../onboarding/tipMoments";
 
@@ -1068,11 +1070,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
       // What the question says is what is agreed to: read once, for both.
       const permanent = cloudComputerGone(pin);
+      if (!(await readBorrowersOnce(pin))) return;
+      const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
       const confirmed = await confirmDialog({
         title: "Delete chat?",
         // The chat's own title on one truncated line; the hint stays one line too.
         message: (
           <>
+            {runnerWarning ? <span className="block font-medium text-fg">{runnerWarning}</span> : null}
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
             <span className="block whitespace-nowrap">
               {permanent ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
@@ -1112,11 +1117,16 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const agentCli = isTrackedAgentCliSession(session);
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
       const recoverable = agentCli && !cloudComputerGone(pin);
+      if (!(await readBorrowersOnce(pin))) return;
+      const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
-        message: recoverable
-          ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
-          : `This permanently removes the saved terminal session from ${BRAND.NAME}.`,
+        message: withBorrowedLead(
+          runnerWarning,
+          recoverable
+            ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
+            : `This permanently removes the saved terminal session from ${BRAND.NAME}.`,
+        ),
         confirmLabel: "Delete",
         destructive: true,
       });
@@ -1166,11 +1176,17 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       void (async () => {
         const label = (session.goal ?? session.title).trim() || "this session";
         const agentCli = isTrackedAgentCliSession(session);
+        if (!(await readBorrowersOnce(runtimePin ?? resolveSessionRuntimePin(session)))) return;
+        const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
         const confirmed = await confirmDialog({
           title: "Stop and delete session",
-          message: agentCli
-            ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
-            : `Stop the runtime for "${label}" and permanently delete it?\n\nThis terminates the running process and removes the saved session from ${BRAND.NAME}.`,
+          message: withBorrowedLead(
+            runnerWarning,
+            agentCli
+              ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
+              : `Stop the runtime for "${label}" and permanently delete it?\n\nThis terminates the running process and removes the saved session from ${BRAND.NAME}.`,
+            "\n\n",
+          ),
           confirmLabel: "Stop & delete",
           destructive: true,
         });
@@ -1308,11 +1324,20 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     }
     const lostIds = new Set(deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).map((session) => session.id));
     const lost = lostIds.size;
+    if (!(await readBorrowersOnce(...deletable.map(resolveSessionRuntimePin)))) return;
+    const runnerWarning = borrowedRunnersWarningForChats(
+      deletable.map((session) => session.id),
+      deletable.length === 1 ? "chat" : "chats",
+      deletable,
+    );
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: lost
-        ? `${lost === deletable.length ? "This can't be undone" : `${lost} of them can't come back`}: ${lost === 1 ? "its" : "their"} computer was deleted. Any subagents are deleted too.`
-        : "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
+      message: withBorrowedLead(
+        runnerWarning,
+        lost
+          ? `${lost === deletable.length ? "This can't be undone" : `${lost} of them can't come back`}: ${lost === 1 ? "its" : "their"} computer was deleted. Any subagents are deleted too.`
+          : "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
+      ),
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -1387,9 +1412,19 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const targets = selectedSessions;
       if (!targets.length) return;
       const runningCount = targets.filter(canBulkStopSession).length;
+      if (!(await readBorrowersOnce(...targets.map(resolveSessionRuntimePin)))) return;
+      const runnerWarning = borrowedRunnersWarningForChats(
+        targets.map((session) => session.id),
+        targets.length === 1 ? "chat" : "chats",
+        targets,
+      );
       const confirmed = await confirmDialog({
         title: "Stop and delete sessions",
-        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Any subagents are deleted too.`,
+        message: withBorrowedLead(
+          runnerWarning,
+          `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Any subagents are deleted too.`,
+          "\n\n",
+        ),
         confirmLabel: "Stop & delete",
         destructive: true,
       });

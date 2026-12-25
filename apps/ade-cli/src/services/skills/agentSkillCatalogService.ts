@@ -10,6 +10,7 @@ import {
   resolveLayerRuntime,
   type VerifiedLayerReader,
 } from "../../../../desktop/src/main/services/shared/layers";
+import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
 
 import {
@@ -125,6 +126,28 @@ function isInside(root: string, target: string): boolean {
   const normTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
   const relative = path.relative(normRoot, normTarget);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** DAEX's data folder, except its skills and the checkouts of lanes. */
+const ADE_DATA = new RegExp(String.raw`(^|[\\/])${ADE_DIR_NAME_PATTERN}(-[a-z]+)?[\\/](?!(layers[\\/])?skills[\\/]|worktrees[\\/][^\\/]+[\\/])`, "i");
+
+/**
+ * Whether a repo can use this file of a skill to show a file that is no skill: a
+ * link of the repo leads to a file that is no Markdown, or into DAEX's data. A
+ * file in the checkout that holds the skills is judged by its path from there.
+ * Only the person's own folders are never judged: the `bundled` ones can be in a
+ * checkout too.
+ */
+function isPlantedLink(skillFile: string, skillsRoot: string, source: AgentSkillRootSource): boolean {
+  const real = source === "user" ? null : realpathOrNull(skillFile);
+  if (!real) return false;
+  if (!/\.md$/i.test(real)) return true;
+  // DAEX keeps bundled skills in its data too (`~/.daex/agent-skills`): no link leads out of that folder.
+  const above = source === "bundled" ? realpathOrNull(path.dirname(skillsRoot)) : null;
+  if (above && isInside(path.join(above, path.basename(skillsRoot)), real)) return false;
+  // With its own name, because `.daex/.claude/skills` makes the data folder the "checkout".
+  const checkout = realpathOrNull(path.dirname(path.dirname(skillsRoot)));
+  return ADE_DATA.test(checkout && isInside(checkout, real) ? path.join(path.basename(checkout), path.relative(checkout, real)) : real);
 }
 
 function isPackagedSkillsCatalogRuntime(): boolean {
@@ -303,6 +326,7 @@ function buildCatalog(
       if (!skillDirectoryExists(candidate.root, dirent)) continue;
       if (isPersonal(path.join(candidate.root, dirent.name))) continue;
       const skillPath = path.join(candidate.root, dirent.name, "SKILL.md");
+      if (isPlantedLink(skillPath, candidate.root, candidate.source)) continue;
       let content: string;
       try {
         content = fs.readFileSync(skillPath, "utf8");
@@ -417,6 +441,10 @@ export function readAgentSkillFile(
       const relInLayer = `${path.basename(skillDir)}/${lexical.split(path.sep).join("/")}`;
       const content = managedLayer.reader.readFile(relInLayer).toString("utf8");
       return { relative: lexical, path: path.join(skillDir, lexical), content };
+    }
+    // The folder of a skill can be a link to the whole checkout.
+    if (isPlantedLink(path.join(skillDir, lexical), layerRootCandidate, entry.source)) {
+      throw new AgentSkillFileError(`${file} is not a Markdown file inside the ${entry.name} skill.`);
     }
     const content = readFileWithinRootSecure(skillDir, lexical).toString("utf8");
     return { relative: lexical, path: path.join(skillDir, lexical), content };

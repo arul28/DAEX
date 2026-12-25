@@ -698,7 +698,7 @@ import {
 } from "./draftAttachmentTransfer";
 import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } from "./chatNotice";
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
-import { isCloudMacInstanceId } from "../../../shared/cloudMac";
+import { isCloudMacInstanceId, type CloudComputerOs } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
@@ -747,7 +747,8 @@ import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { adeCloudOsForInstanceId, isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { borrowedRunnersWarningForChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import {
   LAUNCH_PROFILE_TITLE,
@@ -7529,7 +7530,8 @@ function AgentChatPaneContent({
   // transcript ended on. The pane shows the saved state, as the row does: no
   // "Thinking", no Stop, no steer.
   const chatMachineEntry = useMachineEntryForBinding(chatRuntimePin);
-  const { computers: chatCloudLaneComputers } = useAdeCloudLaneComputers();
+  const cloudLaneIndex = useAdeCloudLaneComputers();
+  const chatCloudLaneComputers = cloudLaneIndex.computers;
   // A scout's resting DAEX Cloud home says so through its scope (it has no pin).
   const scopeComputerResting = chatScope?.resting === true;
   const scopeComputerRestingRef = useRef(scopeComputerResting);
@@ -9224,7 +9226,7 @@ function AgentChatPaneContent({
   const chatCloudRunner = useActiveCloudRunnerForChat(sponsoredSlotHidden || ownCloudInstanceId ? null : renderedSessionId);
   const chatCloudInstanceId = ownCloudInstanceId ?? chatCloudRunner?.instanceId ?? null;
   const isBorrowedRunnerChat = ownCloudInstanceId == null && chatCloudRunner != null;
-  // Refresh the cached cloud computer list only when a local chat's remote work
+  // Refresh the cached cloud computer list only when a chat's remote work
   // touches DAEX Cloud (avoiding unnecessary account reads for personal Macs).
   const cloudRemoteWorkKeys = selectedSession?.remoteWork
     ?.filter((use) => (
@@ -9235,8 +9237,8 @@ function AgentChatPaneContent({
     .map((use) => use.machineKey)
     .join(",") ?? "";
   useEffect(() => {
-    if (!ownCloudInstanceId && cloudRemoteWorkKeys) refreshCloudMachines();
-  }, [ownCloudInstanceId, cloudRemoteWorkKeys]);
+    if (cloudRemoteWorkKeys) refreshCloudMachines();
+  }, [cloudRemoteWorkKeys]);
   // Pricing v3: the account's cloud iPhone when this chat holds it (the brain
   // that drives it names the chat that started it or made its latest call).
   // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a
@@ -20565,11 +20567,21 @@ function AgentChatPaneContent({
   const handleDeleteSelectedChat = useCallback(async () => {
     if (!selectedSessionId || !selectedSession) return;
     const label = chatSessionTitle(selectedSession).trim() || "this chat";
+    if (!(await readBorrowersOnce(chatRuntimePinRef.current))) return;
+    const runnerWarning = borrowedRunnersWarningForChats(
+      [selectedSessionId, selectedSession.sideChatSessionId],
+      "chat",
+      // Only for a pane whose chats are in no list (a personal chat): a loaded row says better whether a thread stays.
+      selectedSubagentSnapshots.flatMap((snapshot) => snapshot.childSessionId
+        ? [{ id: snapshot.childSessionId, orchestrationParentSessionId: selectedSessionId, spawnKind: snapshot.spawnKind ?? "subagent" }]
+        : []),
+    );
     const confirmed = await confirmDialog({
       title: "Delete chat?",
       // The chat's own title on one truncated line; the hint stays one line too.
       message: (
         <>
+          {runnerWarning ? <span className="block font-medium text-fg">{runnerWarning}</span> : null}
           <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
           <span className="block whitespace-nowrap">Its saved history is removed for good.</span>
           <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
@@ -20608,7 +20620,7 @@ function AgentChatPaneContent({
       .finally(() => {
         setDeletingChatSessionId((current) => (current === selectedSessionId ? null : current));
       });
-  }, [invalidateCurrentChatSessionList, refreshSessions, selectedSession, selectedSessionId]);
+  }, [invalidateCurrentChatSessionList, refreshSessions, selectedSession, selectedSessionId, selectedSubagentSnapshots]);
 
   const handleArchiveChat = useCallback((sessionId: string) => {
     setError(null);
@@ -28975,8 +28987,15 @@ function AgentChatPaneContent({
       : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
   );
 
+  const composerHostCloudOs: CloudComputerOs | null = chatCloudComputer
+    ? (chatCloudComputer.os === "mac" ? "mac" : "linux")
+    : ownCloudInstanceId
+      ? adeCloudOsForInstanceId(ownCloudInstanceId, cloudLaneIndex)
+      : null;
+
   const composerElement = (
       <LiveDraftComposer
+            hostCloudOs={composerHostCloudOs}
             dictationDraftKey={composerDraftStorageKeyValue}
             saveDictationDraft={saveDictationDraft}
             draftStore={draftStore}

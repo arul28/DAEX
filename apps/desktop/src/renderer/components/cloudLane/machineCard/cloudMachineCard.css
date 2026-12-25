@@ -330,6 +330,13 @@
 .adecm-muted { margin: 0; font-size: 11px; color: var(--kit-text-3); }
 
 /* ── Header trigger pill ──────────────────────────────────────────────── */
+.adecm-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
 .adecm-pill {
   position: relative;
   display: inline-flex;
@@ -368,6 +375,10 @@
 .adecm-pill-os { flex: none; display: inline-flex; }
 .adecm-pill-label { min-width: 0; overflow: hidden; text-overflow: clip; }
 .adecm-pill-label > span { opacity: 0.55; margin: 0 3px; }
+.adecm-pill-tag { font-style: normal; opacity: 0.78; font-weight: 500; }
+.adecm-pill[data-borrowed] { box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.32); }
+.adecm-pill[data-borrowed][data-compact] { outline: 1px dashed rgba(167, 139, 250, 0.45); outline-offset: -1px; }
+[data-theme="light"] .adecm-pill[data-borrowed][data-compact] { outline-color: rgba(109, 63, 214, 0.45); }
 .adecm-pill-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; box-sizing: border-box; }
 .adecm-pill[data-power="awake"] .adecm-pill-dot { background: var(--adec-lamp); }
 .adecm-pill[data-power="asleep"] .adecm-pill-dot { border: 1.5px solid currentColor; opacity: 0.7; }
@@ -391,3 +402,5 @@ html[data-motion="reduced"] .adecm-pill { transition: none; }
 /* A quiet sentence with its mark (an expected stop coming): no box. */
 .adecm-note { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 11px; line-height: 1.4; color: var(--kit-text-2); }
 .adecm-note > svg { flex: none; margin-top: 2px; color: var(--adecm-warn); }
+/* Why a borrowed computer is here: wraps cleanly so the whole sentence stays readable. */
+.adecm-why { margin: 0; font-size: 11px; line-height: 1.4; color: var(--kit-text-2); }

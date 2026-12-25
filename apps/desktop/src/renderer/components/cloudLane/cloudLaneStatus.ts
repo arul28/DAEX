@@ -28,7 +28,7 @@ import {
   cloudMacPhaseOf,
   cloudMacIdlePriceText,
   cloudMacPricePerMinute,
-  cloudMacRateText,
+  cloudMacRatePair,
   cloudMacSentence,
   isCloudMacMachine,
   type CloudMacPhase,
@@ -202,6 +202,8 @@ export function cloudLaneStatusModel(input: {
   timeText: (ms: number) => string;
   /** The menu sits in a chat (not a CLI session): a next message there can bring the price with ads. */
   inChat?: boolean;
+  /** True when this computer is a borrowed runner owned by a chat on another DAEX Cloud computer. */
+  cloudChatRunner?: boolean;
 }): CloudLaneStatusModel {
   const { power, box, status, account, now } = input;
   const mac = isCloudMacMachine(box) ? box : null;
@@ -264,11 +266,16 @@ export function cloudLaneStatusModel(input: {
 
   // What it costs when on, from the catalog's prices (both under Pricing v3), for a computer that isn't on now:
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
-  const rateWhenOn = isMac
-    ? (macOffer ? cloudMacRateText(macOffer, words, priced ? view : null) : null)
-    : tier
-    ? cloudRateText(cloudTierRatePair(tier), priced ? view : null, words)
-    : box?.hoursRate != null ? cloudRateText({ fullMilli: Math.round(box.hoursRate * 1000), adMilli: null }, null, words) : null;
+  const pricedView = priced ? view : null;
+  const leadAd = input.cloudChatRunner ? false : pricedView?.on === true;
+  let rateWhenOn: string | null = null;
+  if (isMac) {
+    if (macOffer) rateWhenOn = cloudRateText(cloudMacRatePair(macOffer), pricedView, words, "minute", leadAd);
+  } else if (tier) {
+    rateWhenOn = cloudRateText(cloudTierRatePair(tier), pricedView, words, "hour", leadAd);
+  } else if (box?.hoursRate != null) {
+    rateWhenOn = cloudRateText({ fullMilli: Math.round(box.hoursRate * 1000), adMilli: null }, null, words);
+  }
 
   // Stopped or asleep with nothing wrong: four short lines at most.
   const resting = power === "asleep" && !box?.unavailable;
@@ -309,7 +316,7 @@ export function cloudLaneStatusModel(input: {
         other: two
           ? `${now.otherRateMilli <= 0 ? "Free" : now.rateMilli <= 0 ? cloudPriceNowRate({ rateMilli: now.otherRateMilli }, words, unit) : cloudRateNumber(now.otherRateMilli, words)} ${now.now === "ad" ? "with no ads" : "with ads"}`
           : null,
-        why: cloudPriceWhyLine(now, view, input.timeText, input.inChat ? { words, unit } : null),
+        why: cloudPriceWhyLine(now, view, input.timeText, input.inChat ? { words, unit } : null, input.cloudChatRunner ? { cloudChatRunner: true } : undefined),
         reduced: two ? now.now === "ad" : null,
       };
     } else if (!priced && rateWhenOn) {

@@ -8564,8 +8564,10 @@ export type AgentChatDisposeArgs = {
 
 export type AgentChatDeleteArgs = {
   sessionId: string;
-  /** Leave the chat's subagents alone: the chat goes on as another one (it became a scout's chat). */
+  /** Leave the chat's subagents alone: a Lead whose threads stay, or a chat that goes on as a scout's. */
   keepSubagents?: boolean;
+  /** Leave the DAEX Cloud computers it borrowed alone: the chat goes on as another one (it became a scout's chat). */
+  keepCloudRunners?: boolean;
   /**
    * Delete only while the chat is this parent's subagent: sent by the machine
    * that deleted the parent, and checked where the chat lives.

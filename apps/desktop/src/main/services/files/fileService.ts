@@ -63,7 +63,7 @@ import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 import { LEGACY_ADE_DIR_NAME, isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
-import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
+import { isVolatileAdeRuntimePath, linkLeadsToAdeState } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { MAX_INLINE_PICTURE_BYTES, sniffWebPictureType } from "../../../shared/imageSniff";
 import { pathIsWithinRoot } from "../../../shared/pathContainment";
@@ -571,6 +571,11 @@ function ensureSafePath(
       );
     }
     throw error;
+  }
+  // A link of the project can lead there too (`docs/x -> ../.ade/secrets/key`).
+  const realRoot = resolvePathWithinRoot(rootPath, ".");
+  if (linkLeadsToAdeState(path.relative(path.normalize(rootPath), joinedPath), path.relative(realRoot, absPath))) {
+    throw markExpected(new Error(`Refusing to access ${BRAND.NAME} runtime paths`), "user");
   }
   if (containsDotGit(absPath)) {
     throw new Error("Refusing to access .git internals");

@@ -279,7 +279,10 @@ extension WorkRootListScreen {
     rememberList(next)
     pruneSelection(toVisible: next.mergedSessions)
     prefetchChatThreads(for: next.displaySessions)
-    pruneStaleQuietOpenMarkers(sessions: next.mergedSessions)
+    pruneStaleQuietOpenMarkers(
+      sessions: next.mergedSessions,
+      workStreamGroups: next.workStreamGroups
+    )
     // Re-arm unconditionally, even when the presentation was unchanged: the
     // deadline this rebuild just crossed is gone, and the next one has to be
     // scheduled off the rows that are actually on screen.
@@ -1494,13 +1497,31 @@ extension WorkRootListScreen {
     guard !Task.isCancelled else { return }
     guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
 
-    // Every row of the lane may sit on the Snoozed or Settled shelf, which
-    // leaves no `lane:` section to scroll to. Open the shelves and land on the
-    // first one holding the lane's rows instead.
+    // Every row of the lane may sit inside a Workstream Group (active, Working,
+    // Snoozed, or Settled) or on the Snoozed/Settled shelf, leaving no `lane:`
+    // section to scroll to. Prefer an awake/working Workstream Group first,
+    // then ungrouped quiet shelves, then a quiet Workstream Group.
     let laneSection = sessionPresentation.sessionGroups.first { $0.id == sectionId || $0.listId == sectionId }
     var scrollTarget = laneSection?.listId ?? sectionId
+    func openWorkStreamGroup(_ bucket: WorkStreamGroupBucket) async -> String? {
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
+        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
+      )
+      try? await Task.sleep(for: .milliseconds(100))
+      guard !Task.isCancelled, syncService.requestedWorkLaneNavigation?.id == request.id else {
+        return nil
+      }
+      return "work-group-section:\(bucket.canonicalKey)"
+    }
     if laneSection == nil,
-       let shelf = workQuietShelfHoldingLane(sessionPresentation.sessionGroups, laneId: request.laneId)
+       let bucket = sessionPresentation.workStreamGroups.first(where: { bucket in
+         !bucket.isQuiet && bucket.members.contains { $0.laneId == request.laneId }
+       })
+    {
+      guard let target = await openWorkStreamGroup(bucket) else { return }
+      scrollTarget = target
+    } else if laneSection == nil,
+              let shelf = workQuietShelfHoldingLane(sessionPresentation.sessionGroups, laneId: request.laneId)
     {
       collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
         workCollapsedSectionIdsOpeningQuietShelves(collapsedSectionIds)
@@ -1515,15 +1536,10 @@ extension WorkRootListScreen {
                 bucket.members.contains { $0.laneId == request.laneId }
               })
     {
-      // Every row of the lane moved into a Workstream Group: open that group
-      // (and its quiet tails, which may hold the lane's rows) and land on it.
-      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
-        workCollapsedSectionIdsOpeningGroup(collapsedSectionIds, bucket: bucket)
-      )
-      scrollTarget = "work-group-section:\(bucket.canonicalKey)"
-      try? await Task.sleep(for: .milliseconds(100))
-      guard !Task.isCancelled else { return }
-      guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
+      // Every row of the lane moved into a quiet Workstream Group: open its
+      // parent shelf, the group itself, and its quiet tails, then land on it.
+      guard let target = await openWorkStreamGroup(bucket) else { return }
+      scrollTarget = target
     }
 
     withAnimation(.snappy) {
@@ -1536,10 +1552,13 @@ extension WorkRootListScreen {
     deleteChatSession(session, confirmed: false)
   }
 
-  /// With its computer deleted, a session is only its saved copy: that delete
-  /// has no Recently deleted to come back from, so it asks first.
-  private func asksBeforeDeletingSavedCopy(_ session: TerminalSessionSummary, confirmed: Bool) -> Bool {
-    guard !confirmed, syncService.cloudSessionRest(session.id) == .deleted else { return false }
+  /// Asks first when the session's computer was deleted (no Recently deleted)
+  /// or when this chat borrowed a DAEX Cloud computer that deleting it also deletes.
+  private func asksBeforeDeleting(_ session: TerminalSessionSummary, confirmed: Bool) -> Bool {
+    guard !confirmed else { return false }
+    let deletedCopy = syncService.cloudSessionRest(session.id) == .deleted
+    let hasBorrowed = !syncService.cloudBorrowedInstances(deletingChats: [session.id]).isEmpty
+    guard deletedCopy || hasBorrowed else { return false }
     savedCopyDeleteTarget = session
     return true
   }
@@ -1572,15 +1591,16 @@ extension WorkRootListScreen {
       }
       return
     }
-    // A Lead's delete is also about its threads: ask what happens to them.
+    // A Lead's delete is also about its threads: ask what happens to them (the question names what they borrowed too).
     if !confirmed, let plan = leadDeletePlan(for: session) {
       leadDeletePlan = plan
       return
     }
-    if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
+    if asksBeforeDeleting(session, confirmed: confirmed) { return }
+    let isDeletedCopy = syncService.cloudSessionRest(session.id) == .deleted
     Task {
       do {
-        try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed)
+        try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed && isDeletedCopy)
         forgetArchivedSession(session.id)
         await reload(refreshRemote: true)
       } catch {
@@ -1618,10 +1638,11 @@ extension WorkRootListScreen {
 
   private func deleteWorkSession(_ session: TerminalSessionSummary, confirmed: Bool) {
     if discardPhoneRunLaunch(session) { return }
-    if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
+    if asksBeforeDeleting(session, confirmed: confirmed) { return }
+    let isDeletedCopy = syncService.cloudSessionRest(session.id) == .deleted
     Task {
       do {
-        try await syncService.deleteWorkSession(sessionId: session.id, permanent: confirmed)
+        try await syncService.deleteWorkSession(sessionId: session.id, permanent: confirmed && isDeletedCopy)
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()

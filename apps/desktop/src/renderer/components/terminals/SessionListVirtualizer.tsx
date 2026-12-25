@@ -30,6 +30,29 @@ const OVERSCAN_PX = 420;
 /** Average compact SessionCard height + 4px row gap (used only before first measurement). */
 const DEFAULT_ROW_HEIGHT_PX = 54;
 
+type MeasuredChunkHeight = {
+  height: number;
+  count: number;
+};
+
+/**
+ * Estimates an off-screen chunk's placeholder height while preserving its real
+ * measured per-row average across row-count changes instead of dropping to a
+ * stale fixed height or resetting to the unmeasured default.
+ */
+function estimateVirtualizedChunkHeight(
+  sessionCount: number,
+  measured: MeasuredChunkHeight | null,
+  estimatedRowHeightPx: number = DEFAULT_ROW_HEIGHT_PX,
+): number {
+  if (sessionCount <= 0) return 0;
+  if (measured && measured.height > 0 && measured.count > 0) {
+    if (sessionCount === measured.count) return measured.height;
+    return Math.max(1, Math.round((measured.height / measured.count) * sessionCount));
+  }
+  return sessionCount * estimatedRowHeightPx;
+}
+
 /** Maps each virtualized chunk container element to a synchronous reveal trigger. */
 const placeholderRevealers = new WeakMap<Element, () => void>();
 
@@ -178,9 +201,30 @@ export function VirtualizedSessionChunk({
   const viewport = useContext(SessionListViewportContext);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(defaultMounted);
-  const measuredHeightRef = useRef<number | null>(null);
+  const measuredRef = useRef<MeasuredChunkHeight | null>(null);
+  const committedStateRef = useRef<{ rendered: boolean; count: number }>({
+    rendered: false,
+    count: 0,
+  });
 
   const shouldRender = !viewport.active || forceMounted || visible;
+
+  useLayoutEffect(() => {
+    committedStateRef.current = {
+      rendered: shouldRender,
+      count: sessionIds.length,
+    };
+  }, [shouldRender, sessionIds.length]);
+
+  useEffect(() => {
+    if (!viewport.active || !shouldRender) return;
+    const el = containerRef.current;
+    if (!el || isHiddenOrParked(el)) return;
+    const h = el.offsetHeight;
+    if (h > 0 && sessionIds.length > 0) {
+      measuredRef.current = { height: h, count: sessionIds.length };
+    }
+  }, [viewport.active, shouldRender, sessionIds.length]);
 
   useEffect(() => {
     if (!viewport.active) return;
@@ -190,9 +234,12 @@ export function VirtualizedSessionChunk({
       flushSync(() => setVisible(true));
     });
     const unobserve = viewport.observe(el, (nextVisible) => {
-      if (!nextVisible && !isHiddenOrParked(el)) {
+      if (!nextVisible && committedStateRef.current.rendered && !isHiddenOrParked(el)) {
         const h = el.offsetHeight;
-        if (h > 0) measuredHeightRef.current = h;
+        const count = committedStateRef.current.count;
+        if (h > 0 && count > 0) {
+          measuredRef.current = { height: h, count };
+        }
       }
       setVisible((prev) => (prev === nextVisible ? prev : nextVisible));
     });
@@ -206,7 +253,11 @@ export function VirtualizedSessionChunk({
     return <>{render()}</>;
   }
 
-  const estimatedHeight = measuredHeightRef.current ?? Math.max(estimatedRowHeightPx, sessionIds.length * estimatedRowHeightPx);
+  const estimatedHeight = estimateVirtualizedChunkHeight(
+    sessionIds.length,
+    measuredRef.current,
+    estimatedRowHeightPx,
+  );
 
   return (
     <div

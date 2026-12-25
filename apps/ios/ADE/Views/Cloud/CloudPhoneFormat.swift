@@ -355,6 +355,7 @@ func cloudMachineMark(_ machine: CloudPhoneMachine, idle: CloudPhoneAccount.Idle
     let when = cloudIdleCleanupWhen(idle.deletesAt, now: now.timeIntervalSince1970 * 1000)
     return (when.prefix(1).uppercased() + when.dropFirst(), .warn)
   }
+  if machine.isBorrowed { return ("Borrowed", .accent) }
   if machine.noLane { return ("No lane", .neutral) }
   if cloudMachineOld(machine, now: now) { return ("Unused", .warn) }
   if machine.laneWork?.prState == "merged", machine.laneWork?.unpushed == false { return ("Safe to delete", .ok) }
@@ -768,6 +769,64 @@ struct CloudBalanceWords: Equatable {
 /// "3 cloud computers" (`cloudComputersPhrase`).
 func cloudComputersPhrase(_ count: Int) -> String {
   "\(count) cloud \(count == 1 ? "computer" : "computers")"
+}
+
+/// Whose borrowed DAEX Cloud computers a delete question warns about.
+enum CloudBorrowedDeleteSubject: Equatable {
+  case chat
+  case chats
+  case lane
+  case lanes
+  case scout
+}
+
+/// First sentence of a chat or lane delete confirmation when the target(s)
+/// own one or more live borrowed DAEX Cloud computers. Nil when `borrowed` is empty.
+func cloudBorrowedDeleteSentence(
+  _ borrowed: [CloudServerInstance],
+  subject: CloudBorrowedDeleteSubject
+) -> String? {
+  guard !borrowed.isEmpty else { return nil }
+  let owner: String
+  switch subject {
+  case .chat: owner = "this chat borrowed"
+  case .chats: owner = "these chats borrowed"
+  case .lane: owner = "this lane's chats borrowed"
+  case .lanes: owner = "these lanes' chats borrowed"
+  case .scout: owner = "this scout borrowed"
+  }
+  return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). Anything saved only on \(borrowed.count == 1 ? "it" : "them") is gone."
+}
+
+/// "the DAEX Cloud Mac", "the DAEX Cloud computer and DAEX Cloud Mac".
+private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
+  let macCount = borrowed.filter(\.isMac).count
+  if borrowed.count == 1 { return macCount == 1 ? "the \(CloudMacWords.name)" : "the \(Brand.cloudName) computer" }
+  if macCount == borrowed.count { return "the \(macCount) \(CloudMacWords.name)s" }
+  if macCount == 1, borrowed.count == 2 { return "the \(Brand.cloudName) computer and \(CloudMacWords.name)" }
+  return "the \(borrowed.count) \(Brand.cloudName) computers"
+}
+
+/// What a Lead's delete question says of borrowed computers: its own go either
+/// way, its threads' only with the threads.
+func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
+  let sentences = [
+    cloudBorrowedDeleteSentence(lead, subject: .chat),
+    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed.",
+  ].compactMap { $0 }
+  return sentences.isEmpty ? nil : sentences.joined(separator: " ")
+}
+
+/// Prepends `cloudBorrowedDeleteSentence` before `base` when `borrowed` is non-empty,
+/// so the borrowed computer is always named first in delete questions.
+func cloudPrependingBorrowedDelete(
+  _ borrowed: [CloudServerInstance],
+  subject: CloudBorrowedDeleteSubject,
+  to base: String
+) -> String {
+  guard let lead = cloudBorrowedDeleteSentence(borrowed, subject: subject) else { return base }
+  let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.isEmpty ? lead : "\(lead) \(trimmed)"
 }
 
 /// "4", "7.5": a GB figure without a trailing ".0".

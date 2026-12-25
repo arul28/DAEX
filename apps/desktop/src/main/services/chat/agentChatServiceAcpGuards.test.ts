@@ -1,18 +1,25 @@
 import {
   AgentChatEventEnvelope,
   MockAcpAgent,
+  claudeSdkCreateSessionCompat,
+  claudeSdkSession,
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
+  loadExternalSessionEvents,
+  mockState,
+  path,
   readPersistedChatState,
+  tmpRoot,
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
 import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
-// What DAEX answers, sends or refuses for the person on an ACP chat.
+// What DAEX answers, sends or refuses for the person on an ACP chat, and on an
+// OpenCode or Claude chat in plan mode.
 // Antigravity is the provider under test: it names a shell command
 // `CommandLine`, offers only a one-time allow, drops the end of a long prompt,
 // and runs an unknown model on its own default.
@@ -29,10 +36,10 @@ describe("acpToolCallOnlyReads", () => {
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
     ["a revision range", { CommandLine: "git log main..HEAD" }],
-    ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main -- ${LANE}/src/a.ts` }],
+    ["a diff of one file", { CommandLine: `git diff main..HEAD -- ${LANE}/src/a.ts` }],
     ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
-    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
+    expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(true);
   });
 
   it.each<[string, unknown, Record<string, unknown>?]>([
@@ -59,6 +66,7 @@ describe("acpToolCallOnlyReads", () => {
     ["a Linux process's files by folder", { CommandLine: "cat fd/17", Cwd: "/proc/1234" }],
     ["a Linux process's files from a link to them", { CommandLine: "cat ../../1234/cwd/k", Cwd: "/dev/fd" }],
     ["a folder behind a link", { CommandLine: "cat notes.md", Cwd: `${LANE}/link/../src` }],
+    ["a folder that can be the person's home", { CommandLine: "cat notes.md", Cwd: "~" }],
     ["two folders compared outside the lane", { CommandLine: "git diff empty repo", Cwd: "/" }],
     ["two folders compared after a cd", { CommandLine: "cd / && git diff empty repo" }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
@@ -66,12 +74,25 @@ describe("acpToolCallOnlyReads", () => {
     ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
     ["another kind of call", { command: "git log" }, { kind: "delete" }],
   ])("shows the card for %s", (_name, rawInput, extra) => {
-    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(false);
+    expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(false);
+  });
+
+  // A shell that stays open can be in the folder of an earlier `cd`.
+  it.each([
+    ["kimi", { command: "git status" }, true],
+    ["qwen", { command: "git status" }, true],
+    ["grok", { variant: "Bash", command: "git status" }, true],
+    ["grok", { command: "git status" }, false],
+    ["devin", { command: "git status" }, false],
+    ["devin", { command: "git status", cwd: "src" }, false],
+    ["devin", { command: "git status", cwd: LANE }, true],
+  ])("answers for %s and %j only when it knows the folder: %s", (provider, rawInput, reads) => {
+    expect(acpToolCallOnlyReads(provider, execute(rawInput), LANE)).toBe(reads);
   });
 
   it("lets a personal chat read in the folder DAEX made for it, and nowhere else in DAEX's data", () => {
     const folder = "/home/a/.daex/personal-chats/workspaces/chat-1";
-    const reads = (rawInput: unknown) => acpToolCallOnlyReads(execute(rawInput), folder);
+    const reads = (rawInput: unknown) => acpToolCallOnlyReads("antigravity", execute(rawInput), folder);
     expect(reads({ CommandLine: "cat notes.md" })).toBe(true);
     expect(reads({ CommandLine: "cat notes.md", Cwd: `${folder}/docs` })).toBe(true);
     expect(reads({ CommandLine: "cat ../../../secrets/key" })).toBe(false);
@@ -230,6 +251,29 @@ describe("Antigravity chats", () => {
     expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
   });
 
+  it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
+    const answers: unknown[] = [];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: `read-${answers.length}`, title: "run_command", kind: "execute", rawInput: { CommandLine: "git log" } },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      }));
+    });
+    const plan = { laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "plan" } as const;
+    const plain = await service.createSession(plan);
+    await service.sendMessage({ sessionId: plain.id, text: "read" });
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    expect(ofType("approval_request")).toHaveLength(0);
+
+    const asks = await service.createSession({ ...plan, surface: "personal", permissionPolicy: { fallback: "ask" } });
+    const send = service.sendMessage({ sessionId: asks.id, text: "read" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    await service.respondToInput({ sessionId: asks.id, itemId: ofType("approval_request")[0]!.itemId, decision: "decline" });
+    await send;
+    await vi.waitFor(() => expect(answers.map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId)).toEqual(["allow", "deny"]));
+  });
+
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
     const { service, ofType, prompts, turn } = open();
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
@@ -282,7 +326,7 @@ describe("Antigravity chats", () => {
     replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
     const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockResolvedValue(true);
     teardown.push(() => readList.mockRestore());
-    const { service, prompts, turn } = open();
+    const { service, ofType, prompts, turn } = open();
     const create = (model: string, modelId?: string) =>
       service.createSession({ laneId: "lane-1", provider: "antigravity", model, ...(modelId ? { modelId } : {}) });
 
@@ -292,6 +336,33 @@ describe("Antigravity chats", () => {
     const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
     expect(onKey.provider).toBe("qwen");
     expect((await create("gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+    expect((await create("gemini-4-argon", "antigravity/gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+    // The registry builds a row for any name after a provider's prefix, and has offline rows the account can lack.
+    const offline = getDefaultModelDescriptor("grok")!;
+    replaceDynamicAcpModelDescriptors("grok", [createDynamicAcpModelDescriptor("grok", "grok-only-this")]);
+    teardown.push(() => replaceDynamicAcpModelDescriptors("grok", []));
+    for (const id of ["antigravity/gemini-9-unknown", "xai/grok-99", "qwen/fake", "moonshot/fake", offline.id]) {
+      await expect(create(id, id)).rejects.toThrow(id);
+    }
+    await expect(service.createSession({ laneId: "lane-1", provider: "grok", model: offline.providerModelId })).rejects.toThrow("has no model");
+    // A bare name also moves a chat to its provider when the caller asked for one that is not ACP.
+    await expect(service.createSession({ laneId: "lane-1", provider: "claude", model: "", modelId: offline.providerModelId })).rejects.toThrow("has no model");
+    // A session from such a model goes on with the account's default, and the chat says so.
+    vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
+      events: [{ sessionId: "import-preview", timestamp: "2026-09-23T10:00:00.000Z", event: { type: "user_message", text: "Map the flow." } }],
+      hasOlder: false, olderCursor: null, truncated: false,
+    });
+    const imported = await service.importExternalChatSession({
+      provider: "grok", externalSessionId: "grok-1", laneId: "lane-1", cwd: tmpRoot, fork: true, sourceModel: offline.providerModelId,
+    });
+    expect(imported.chatSummary.modelId).toBe("xai/grok-only-this");
+    expect(ofType("system_notice").at(-1)?.message).toContain(offline.providerModelId);
+    // A full id moves the chat to the provider that owns it, but a saved key brings its model and moves nothing.
+    expect((await create("openai/gpt-5.5")).provider).toBe("codex");
+    for (const name of [{ model: "openai/gpt-5.5" }, { model: "", modelId: "openai/gpt-5.5" }]) {
+      const onKeyByFullId = await service.createSession({ laneId: "lane-1", provider: "qwen", ...name, credentialId: "key-1" });
+      expect([onKeyByFullId.provider, onKeyByFullId.model]).toEqual(["qwen", "openai/gpt-5.5"]);
+    }
 
     // The list could not be read now: the agent's own list decides before the first turn.
     readList.mockResolvedValue(false);
@@ -304,5 +375,78 @@ describe("Antigravity chats", () => {
 
     const onDefault = await create("default");
     expect((await turn(onDefault.id, "hi")).status).toBe("completed");
+  });
+});
+
+describe("OpenCode chats in plan mode", () => {
+  // OpenCode's ask leaves out every `cd` and the folder of the call.
+  it("runs a read without a card only when the whole tool call reads", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4", opencodePermissionMode: "plan",
+    });
+    await service.sendMessage({ sessionId, text: "hello" }, { awaitDispatch: true });
+    await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done")).toBe(true));
+    const { client, publish } = mockState.openCodeServer!;
+    const sessionID = (await client.session.create.mock.results[0]!.value).id as string;
+    publish({ type: "session.execution.started", data: { sessionID } });
+    const calls: Array<[string, string, Record<string, unknown> | null]> = [
+      ["read", "git log", { command: "git log", workdir: "src" }],
+      ["left-out-cd", "cat local.secret.yaml", { command: "cd .ade && cat local.secret.yaml" }],
+      ["workdir", "cat local.secret.yaml", { command: "cat local.secret.yaml", workdir: ".ade" }],
+      ["unseen", "git log", null],
+    ];
+    for (const [id, resource, input] of calls) {
+      if (input) {
+        publish({ type: "session.tool.input.started", data: { sessionID, assistantMessageID: "m", id, name: "shell" } });
+        publish({ type: "session.tool.called", data: { sessionID, assistantMessageID: "m", id, input, executed: false } });
+      }
+      publish({ type: "permission.asked", data: { id: `ask-${id}`, sessionID, action: "shell", resources: [resource], source: { type: "tool", messageID: "m", id } } });
+    }
+    await vi.waitFor(() => {
+      expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual(["left-out-cd", "workdir", "unseen"]);
+    });
+    expect(client.permission.reply.mock.calls).toEqual([[expect.objectContaining({ requestID: "ask-read", decision: "once" })]]);
+  });
+});
+
+describe("Claude chats in plan mode", () => {
+  // `canUseTool` is not told where the shell is; the `PreToolUse` hook before it is.
+  it.each<[string, Record<string, unknown>]>([
+    ["a lane chat", {}],
+    ["an SDK chat with a host policy", { surface: "personal", sessionProfile: "light", permissionPolicy: { allowedTools: ["Bash"], fallback: "ask" } }],
+  ])("lets a command of %s read only in the folder where Claude's shell is", async (_name, settings) => {
+    const answers: Record<string, string> = {};
+    let streams = 0;
+    const stream = async function* () {
+      streams += 1;
+      if (streams === 1) {
+        yield { type: "system", subtype: "init", session_id: "sdk-plan-folder", slash_commands: [] };
+        return;
+      }
+      const { cwd, canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+        cwd: string;
+        canUseTool: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
+        hooks: { PreToolUse: Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }> };
+      };
+      const signal = new AbortController().signal;
+      await canUseTool("EnterPlanMode", {}, { signal, toolUseID: "enter" });
+      const input = { command: "cat notes.md" };
+      for (const [id, folder] of [["chat", cwd], ["data", path.join(cwd, ".ade", "secrets")], ["unknown", null]] as const) {
+        for (const hook of folder ? hooks.PreToolUse.flatMap((matcher) => matcher.hooks) : []) {
+          await hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: id, tool_input: input, cwd: folder });
+        }
+        answers[id] = (await canUseTool("Bash", input, { signal, toolUseID: id })).behavior;
+      }
+      yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      ...claudeSdkSession("sdk-plan-folder"), send: vi.fn().mockResolvedValue(undefined), stream, setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service } = createService({});
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
+    await service.runSessionTurn({ sessionId: session.id, text: "Read the notes." });
+    expect(answers).toEqual({ chat: "allow", data: "deny", unknown: "deny" });
   });
 });

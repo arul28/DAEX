@@ -10,7 +10,7 @@ import { useReadRetryOnReconnect, useRemoteConnectionSnapshot } from "../../stat
 import { useAppStore } from "../../state/appStore";
 import { adeCloudLaneComputerForMachine, isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
-import { CLOUD_MAC_NAME, cloudMacOfferOf } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
 import { isCloudPhoneMissingAnswer, type CloudDeviceRunnerSize } from "../../../shared/types/deviceSources";
 import { BRAND } from "../../../shared/brand";
 import { cloudMachineRunsAndroid } from "../../../shared/adeCloud";
@@ -294,20 +294,25 @@ export function useToolMachines(runtimePin: OpenProjectBinding | null, active: b
     // A chat on a DAEX Cloud Mac runs its own simulators at no extra cost: the cloud iPhone would charge on top.
     const onCloudMac = Boolean(chatMachine?.adeCloud && chatMachine.platform === "darwin");
     if (cloudIphone === "on" && !onCloudMac) out.push(ADE_CLOUD_TOOL_MACHINE);
-    // Local chats can pick DAEX Cloud as a borrowed runner right from the device picker.
-    if (!chatOnCloud && (cloudEnabled || cloudAccount != null)) {
-      out.push({
-        key: "ade-cloud-runner:linux",
-        name: ADE_CLOUD_NAME,
-        platform: "linux",
-        online: true,
-        isChat: false,
-        isViewer: false,
-        adeCloud: true,
-        isCloudRunner: true,
-        cloudRunnerOs: "linux",
-      });
-      if (cloudMacOfferOf(cloudAccount)) {
+    // Chats can pick DAEX Cloud as a borrowed runner right from the device picker;
+    // a chat on a cloud computer can only borrow the other OS.
+    if (cloudEnabled || cloudAccount != null) {
+      let hostCloudOs: CloudComputerOs | null = null;
+      if (chatOnCloud) hostCloudOs = onCloudMac ? "mac" : "linux";
+      if (canBorrowCloudRunnerOs("linux", hostCloudOs)) {
+        out.push({
+          key: "ade-cloud-runner:linux",
+          name: ADE_CLOUD_NAME,
+          platform: "linux",
+          online: true,
+          isChat: false,
+          isViewer: false,
+          adeCloud: true,
+          isCloudRunner: true,
+          cloudRunnerOs: "linux",
+        });
+      }
+      if (canBorrowCloudRunnerOs("mac", hostCloudOs) && cloudMacOfferOf(cloudAccount)) {
         out.push({
           key: "ade-cloud-runner:mac",
           name: CLOUD_MAC_NAME,

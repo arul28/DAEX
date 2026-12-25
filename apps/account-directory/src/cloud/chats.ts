@@ -29,7 +29,9 @@ import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { payPromoQuietly } from "./promoCodes";
+import type { CloudProvider } from "./provider";
 import { rewardAfterCloudChat } from "./referrals";
+import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, type CloudEnv } from "./store";
 import { digestFor, openBytes, openText, sealBytes, sealText, userKeys, type UserKeys } from "./seal";
@@ -1332,7 +1334,7 @@ async function handleSettleChats(
 }
 
 /** The saved-chat routes under `/cloud/chats`. The caller already passed the access gate. */
-export async function routeSavedChats(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+export async function routeSavedChats(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil, provider?: CloudProvider | null): Promise<Response> {
   const segments = path.slice(CLOUD_PATHS.chats.length).split("/").filter(Boolean).map((segment) => {
     try {
       return decodeURIComponent(segment);
@@ -1352,7 +1354,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     if (request.method === "GET") return handleGetChat(url, env, userId, machineKey, second, now);
     if (request.method === "DELETE") {
       if (!bucketFor(env)) return unavailable();
-      return json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
+      return await releaseComputersOfEndedCopies(url, env, userId, { chatId: second }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
     }
     return notFound();
   }
@@ -1361,7 +1363,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
   }
   if (segments.length === 3 && second === "lanes" && third && ROW_ID.test(third) && request.method === "DELETE") {
     if (!bucketFor(env)) return unavailable();
-    return json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
+    return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
     return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);

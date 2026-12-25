@@ -31,7 +31,7 @@ import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
 import { useBotCloudLaunch } from "./useBotCloudLaunch";
-import { ScoutCloudHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
+import { CloudLaneHeaderButton, ScoutCloudHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
@@ -635,7 +635,7 @@ function BotPageBody({
     );
   })();
 
-  // The scout's DAEX Cloud computer: the pill and card of any cloud chat.
+  // The scout's DAEX Cloud computer (plus any borrowed computer its chat started).
   const cloudPill = home.kind === "cloud" ? (
     <ScoutCloudHeaderButton
       name={bot.name}
@@ -643,8 +643,15 @@ function BotPageBody({
       machineKey={home.machineKey}
       live={home.live}
       turnRunning={working}
+      runnerChatId={sessionId}
     />
-  ) : null;
+  ) : (
+    <CloudLaneHeaderButton
+      laneId={null}
+      runnerChatId={sessionId}
+      turnRunning={working}
+    />
+  );
 
   // Texting is set up in the chat: the panel's note and Settings both ask there.
   const openChat = useCallback(() => navigate(botPath(botId)), [botId, navigate]);
@@ -828,7 +835,7 @@ function BotHeaderPill({
   onOpenSettings: () => void;
 }) {
   return (
-    <div className="ade-cto-header" data-testid="bot-header">
+    <div className="ade-cto-header" data-pill-pane data-testid="bot-header">
       <div className="ade-cto-pill" aria-live="polite" title={statusPhrase ? `${bot.name}, ${statusPhrase.toLowerCase()}` : bot.name}>
         <BotAvatar
           look={bot.look}

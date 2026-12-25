@@ -114,6 +114,10 @@ struct CloudServerInstance: Decodable, Equatable {
   let signedOut: Bool
   /// The scout this computer was made for (`botId`); nil for any other.
   let botId: String?
+  /// The chat borrowing this computer as a runner (`runnerChatId`); nil for any other.
+  let runnerChatId: String?
+  /// The project origin the runner was started for (`runnerProjectOrigin`); nil otherwise.
+  let runnerProjectOrigin: String?
 
   struct StatusReason: Decodable, Equatable {
     let code: String?
@@ -149,10 +153,21 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin
   }
 
-  init(id: String, name: String?, status: String, pastDue: Bool, idleSaving: Bool = false, metadata: [String: String], laneWork: CloudPhoneMachine.LaneWork? = nil) {
+  init(
+    id: String,
+    name: String?,
+    status: String,
+    pastDue: Bool,
+    idleSaving: Bool = false,
+    metadata: [String: String],
+    laneWork: CloudPhoneMachine.LaneWork? = nil,
+    os: String? = nil,
+    runnerChatId: String? = nil,
+    runnerProjectOrigin: String? = nil
+  ) {
     self.id = id
     self.name = name
     self.status = status
@@ -169,7 +184,7 @@ struct CloudServerInstance: Decodable, Equatable {
     targetTemplate = nil
     updateState = nil
     ignoredFiles = nil
-    os = nil
+    self.os = os
     mac = nil
     unsupported = []
     statusReason = nil
@@ -177,6 +192,8 @@ struct CloudServerInstance: Decodable, Equatable {
     usedMilli = nil
     signedOut = false
     botId = nil
+    self.runnerChatId = runnerChatId
+    self.runnerProjectOrigin = runnerProjectOrigin
   }
 
   init(from decoder: Decoder) throws {
@@ -205,9 +222,13 @@ struct CloudServerInstance: Decodable, Equatable {
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
     botId = c.lenient(String.self, forKey: .botId)
+    runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
+    runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
   }
 
   var isMac: Bool { os == "mac" }
+  /// True when a chat borrowed this computer as a runner (`runnerChatId`).
+  var isBorrowed: Bool { runnerChatId != nil }
   /// A Mac saving its drive: the server reads it stopped, but it can't start until that ends.
   var macStopping: Bool { isMac && mac?.state == CloudMacPhase.stopping.rawValue }
   /// A Mac whose drive is gone: it can never start again (its saved work is in Lanes without a computer).
