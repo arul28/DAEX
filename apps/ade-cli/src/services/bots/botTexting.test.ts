@@ -272,15 +272,21 @@ describe("texting a scout from its home computer", () => {
     scout.emit(...joins("t4", "s4"), queue("s4", "cancelled"), text("App answer.", "m3"), done("turn-4"));
     await vi.waitFor(() => expect(scout.words().slice(2)).toEqual([earlier]));
 
+    // Stopping the turn that went on doesn't hide what was lost before it.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t7", text: "and now?" });
+    scout.emit(...joins("t7", "s7"), done("turn-9", "failed"), inApp, done("turn-10", "interrupted"));
+    await vi.waitFor(() => expect(scout.words().slice(3)).toEqual([earlier]));
+
     // Claude outlived the failed turn and starts on the text after all: its answer goes out, and nothing was missed.
     scout.emit(inApp);
     await scout.arrive({ id: "t5", text: "how many?" });
     scout.emit(...joins("t5", "s5"), done("turn-5", "failed"), inApp, queue("s5", "started"), text("Three.", "m4"), done("turn-6"));
-    await vi.waitFor(() => expect(scout.words().slice(3)).toEqual(["Three."]));
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Three."]));
     scout.emit(inApp, text("Another app answer.", "m5"), done("turn-7"));
     await scout.arrive({ id: "t6", text: "thanks" });
     scout.emit(read("t6"), text("Sure.", "m6"), done("turn-8"));
-    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Sure."]));
+    await vi.waitFor(() => expect(scout.words().slice(5)).toEqual(["Sure."]));
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {

@@ -797,8 +797,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       // Until the turn is settled: below, or after a failure's wait.
       if (!handed.left && state.owed) handed.counted = true;
       handed.left = true;
-      // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
-      if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;
+      // Stopped in DAEX by the person: they know. One from before a restart, or lost with an earlier turn, is still theirs to hear about.
+      if (event.status === "interrupted" && handed.waiting === runId && !handed.passed) delete handed.waiting;
     }
     if (state.handed.length) save();
     const words = message.text.trim();
