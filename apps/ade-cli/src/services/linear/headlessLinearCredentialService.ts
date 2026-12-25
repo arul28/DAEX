@@ -12,6 +12,7 @@ import type { createLinearCredentialService } from "../../../../desktop/src/main
 import { createCredentialProvenanceStore } from "../../../../desktop/src/shared/credentialProvenanceStore";
 import { deviceCredentialProvenance, type CredentialProvenance } from "../../../../desktop/src/shared/types/credentialProvenance";
 import { createLinearTokenRefresher } from "../../../../desktop/src/main/services/cto/linearTokenRefresher";
+import { createLinearUnsavedDisconnect } from "../../../../desktop/src/main/services/cto/linearHomeFile";
 import { createLinearUnsavedChange } from "../../../../desktop/src/main/services/cto/linearUnsavedChange";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 
@@ -150,7 +151,22 @@ export function createHeadlessLinearCredentialService(args: {
     };
   };
 
-  const unsavedChange = createLinearUnsavedChange({ readStored: readStoredCredential, storeIsUnreadable });
+  /** All of the connection leaves the store. */
+  const writeDisconnect = (): void => {
+    writeCredentials({ [tokenKey]: null, [authModeKey]: null, [refreshTokenKey]: null, [tokenClientIdKey]: null, [tokenExpiresAtKey]: null });
+    for (const key of [tokenKey, refreshTokenKey, LINEAR_SHARED_WITH_KEY]) deleteCredentialProvenance(key);
+  };
+
+  const unsavedChange = createLinearUnsavedChange({
+    readStored: readStoredCredential,
+    storeIsUnreadable,
+    disconnect: createLinearUnsavedDisconnect({
+      projectRoot: path.dirname(args.adeDir),
+      store: "brain",
+      onFailure: (operation, error) => args.logger?.warn("linear_sync.unsaved_disconnect_failed", { operation, error: error instanceof Error ? error.message : String(error) }),
+    }),
+    writeDisconnect,
+  });
 
   /** Changes the connection in memory, then in the store. If the store refuses, the one in memory stays in use. */
   const replaceCredential = (credential: LinearAccountCredential | null, write: () => void): void => {
@@ -175,15 +191,12 @@ export function createHeadlessLinearCredentialService(args: {
 
   const clearStoredCredential = (): void => {
     accountSync.connectionReplaced();
-    replaceCredential(null, () => {
-      writeCredentials({ [tokenKey]: null, [authModeKey]: null, [refreshTokenKey]: null, [tokenClientIdKey]: null, [tokenExpiresAtKey]: null });
-      deleteCredentialProvenance(tokenKey);
-      deleteCredentialProvenance(refreshTokenKey);
-    });
+    replaceCredential(null, writeDisconnect);
   };
 
   const accountSync = createLinearAccountSync({
     projectRoot: path.dirname(args.adeDir),
+    store: "brain",
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
     getAbsentAccountUserId: args.getAbsentAccountUserId,
@@ -285,6 +298,7 @@ export function createHeadlessLinearCredentialService(args: {
     replaceCredential(null, () => {
       writeCredentials({ [tokenKey]: null, [authModeKey]: null, [tokenExpiresAtKey]: null });
       purgeRefreshToken();
+      deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY);
       // Last: a purge that stopped halfway starts again from here.
       deleteCredentialProvenance(tokenKey);
     });
