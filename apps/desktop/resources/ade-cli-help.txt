@@ -970,7 +970,8 @@ Work chats
                                                     Start a tracked provider CLI session
 
   Message text: chat send, chat message, chat steer and chat side take one of
-    --text <text>           The text. Without a flag, the words after the session.
+    --text <text>           The text (also --message, --prompt), in quotes. Without a
+                            flag, the words after the session.
     --text-file <path|->    The text from a file, or stdin with -. --prompt-file is
                             the same flag. On Windows, daex.cmd cuts an argument at
                             its first line break: send multi-line text this way.

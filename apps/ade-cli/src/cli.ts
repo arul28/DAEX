@@ -3068,7 +3068,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --prompt <text>        First chat message or CLI initial input.
     --prompt-file <path|->  The same, from a file or stdin (-). Alias --text-file.
                            Use it for long or multi-line text: on Windows,
-                           ade.cmd cuts an argument at its first line break.
+                           daex.cmd cuts an argument at its first line break.
                            Not with --prompt.
 
   Spawn lineage:
@@ -3842,7 +3842,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Start a tracked provider CLI session
 
   Message text: chat send, chat message, chat steer and chat side take one of
-    --text <text>           The text. Without a flag, the words after the session.
+    --text <text>           The text (also --message, --prompt), in quotes. Without a
+                            flag, the words after the session.
     --text-file <path|->    The text from a file, or stdin with -. --prompt-file is
                             the same flag. On Windows, daex.cmd cuts an argument at
                             its first line break: send multi-line text this way.
@@ -6708,7 +6709,7 @@ function readDroidPermissionMode(args: string[]): AgentChatDroidPermissionMode |
  * can name the spelling the caller typed, and rather than the raw token so no
  * caller has to re-derive the name with `.split("=")[0]`.
  */
-export function findFlagName(args: string[], names: readonly string[]): string | null {
+export function findFlagName(args: readonly string[], names: readonly string[]): string | null {
   for (const token of args) {
     if (!token) continue;
     const matched = names.find(
@@ -8004,8 +8005,9 @@ function isCommandTextValue(
   const token = argv[index];
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
-  if (outputOnlyTextCommand(command)) return false;
   const next = argv[index + 1];
+  // `chat --text group New`: the verb is the word after the flag.
+  if (outputOnlyTextCommand(next ? [...command, next] : command)) return false;
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
 
@@ -14380,6 +14382,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   const provider = requireChatProvider(selected.provider) ?? "codex";
   const launchId = launchIdFlag == null ? randomUUID() : requireCliUuid(launchIdFlag, "--launch-id");
   const laneId = laneIdFlag == null ? randomUUID() : requireCliUuid(laneIdFlag, "--lane-id");
+  refuseWordsBesideChatText(promptTail ? [...args, "--", ...promptTail] : args);
   const explicitPrompt = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt", "--text", "--message"])
     ?? readValue(args, ["--prompt", "--text", "--message"]);
   // Read before the prompt falls back to the leftover words. The launch keeps
@@ -15100,6 +15103,8 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // `fallback show|set|clear [session]`: the verb comes first, then the session.
   const fallbackSub = sub === "fallback" || sub === "fallback-chain";
   const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
+  // `chat group -- --clear` names a group "--clear": taken off before any flag is read.
+  const literalGroupName = sub === "group" ? takeArgsAfterTerminator(args) : null;
   const explicitSessionId = readValue(args, ["--session", "--session-id"]);
   const sessionId =
     explicitSessionId ??
@@ -15162,13 +15167,13 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const explicitName = readValue(args, ["--name"]);
-    const words = readWorkGroupNameWords(args, "chat group");
+    const words = readWorkGroupNameWords(args, literalGroupName, "chat group");
     const nameArg = explicitName ?? words;
     const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
     if (!targetSessionId) {
       throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
     }
-    if (clear || nameArg === "clear" || nameArg === "none" || nameArg === "remove") {
+    if (clear || (!literalGroupName && ["clear", "none", "remove"].includes(nameArg))) {
       return {
         kind: "execute",
         label: "chat group clear",
@@ -17473,19 +17478,19 @@ function collectWorkGroupTargets(args: string[]): {
 }
 
 /**
- * The group name in the words left after a command's own flags. A flag still
- * there is refused, never joined to the name: `groups rename g1 New --tag p1`
- * once named the group "New --tag p1". Words after `--` are the name as typed.
+ * The group name in the words left after a command's own flags, then the words
+ * after `--` as typed (`literal`: the caller takes them off before it reads any
+ * flag). A flag still there is refused, never joined to the name: `groups
+ * rename g1 New --tag p1` once named the group "New --tag p1".
  */
-function readWorkGroupNameWords(args: string[], command: string): string {
-  const literal = takeArgsAfterTerminator(args) ?? [];
-  const flag = args.find((word) => /^--[a-z]/i.test(word))?.split("=")[0];
+function readWorkGroupNameWords(args: readonly string[], literal: readonly string[] | null, command: string): string {
+  const flag = args.find((word) => /^--?[a-z]/i.test(word))?.split("=")[0];
   if (flag) {
     throw new CliUsageError(
       `${BRAND.CLI} ${command} does not take ${flag}. Run '${BRAND.CLI} help groups' for its flags, or put a name that starts with dashes after --.`,
     );
   }
-  return [...args, ...literal].join(" ").trim();
+  return [...args, ...(literal ?? [])].join(" ").trim();
 }
 
 function buildGroupsPlan(args: string[]): CliPlan {
@@ -17578,11 +17583,12 @@ function buildGroupsPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "rename" || sub === "update") {
+    const literalName = takeArgsAfterTerminator(args);
     const groupId = firstStandalonePositional(args);
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const explicitName = readValue(args, ["--name"]);
-    const words = readWorkGroupNameWords(args, `groups ${sub}`);
+    const words = readWorkGroupNameWords(args, literalName, `groups ${sub}`);
     const name = explicitName ?? (sub === "rename" ? words : undefined);
     if (!groupId || (!name && icon === null && color === null)) {
       throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
@@ -17888,8 +17894,8 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     };
   }
   if (sub === "send") {
-    const text = readChatMessageText(args, "message text");
     const imageUrl = readValue(args, ["--image-url"]);
+    const text = readChatMessageText(args, "message text");
     return {
       ...base,
       label: "personal chat send",
@@ -17907,8 +17913,8 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     const dispatchMode = normalizeChatSteerDispatchMode(
       readValue(args, ["--dispatch", "--dispatch-mode"]),
     );
-    const text = readChatMessageText(args, "message text");
     const imageUrl = readValue(args, ["--image-url"]);
+    const text = readChatMessageText(args, "message text");
     return {
       ...base,
       label: "personal chat steer",
@@ -18252,12 +18258,27 @@ const CHAT_TEXT_FILE_FLAGS = ["--prompt-file", "--text-file"] as const;
 const CHAT_TEXT_FLAGS = ["--text", "--message", "--prompt"] as const;
 
 /**
+ * Words beside a text flag are refused; they were dropped before. `chat send
+ * <id> Use the --prompt flag` is that too: unquoted, only "flag" would arrive.
+ */
+function refuseWordsBesideChatText(args: readonly string[]): void {
+  const flag = findFlagName(args, [...CHAT_TEXT_FILE_FLAGS, ...CHAT_TEXT_FLAGS]);
+  if (flag === null) return;
+  const rest = [...args];
+  const carriers: ValueCarrierFlags = new Set([...VALUE_CARRIER_FLAGS, ...CHAT_TEXT_FLAGS]);
+  const literal = takeArgsAfterTerminator(rest, carriers) ?? [];
+  const word = [...standalonePositionals(rest, carriers), ...literal][0];
+  if (word !== undefined) throw new CliUsageError(`Use ${flag} or words in the command, not both (got "${word}"). Put a message with spaces in quotes.`);
+}
+
+/**
  * What `chat send|message|steer|side` says: a file's text, a text flag's, or
  * the words left over. Read it after the command's own flags: whatever is
  * left becomes the text, so a file flag missing here is sent as words
  * (`chat message <id> --prompt-file brief.md` once sent just that).
  */
 function readChatMessageText(args: string[], label: string): string {
+  refuseWordsBesideChatText(args);
   return requireValue(
     readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, CHAT_TEXT_FLAGS)
       ?? readValue(args, CHAT_TEXT_FLAGS) ?? args.join(" "),
@@ -28854,35 +28875,39 @@ const UPDATE_FLAGS: StrictFlagSpec = {
   booleans: { "--status": "status", "--check": "check" },
 };
 
+/**
+ * `daex update` with no verb installs and restarts, so every word must be
+ * known: `daex update --status` once installed the update. `--machine` never
+ * reaches here: `update` is not machine-targetable (`cliMachineTargeting.ts`);
+ * updating another machine stays with the person.
+ */
 function buildUpdatePlan(args: string[]): CliPlan {
-  // The verb, with the value of `--version v1.2.140` not read as one.
-  const typed = firstPositional(args.filter((arg, index) =>
-    arg !== "--version" && arg !== "--to" && args[index - 1] !== "--version" && args[index - 1] !== "--to"));
-  // `--machine` never reaches here: `update` is not machine-targetable
-  // (`cliMachineTargeting.ts`); updating another machine stays with the person.
-  // This machine's update state (and its open app's updater), with or without a brain.
-  if (typed === "status" || typed === "show") return { kind: "brain", rest: ["update", "status"] };
-  // The brain command refuses the flags these two do not take.
-  if (typed === "check" || typed === "track") return { kind: "brain", rest: ["update", ...args] };
-  if (typed != null && typed !== "now" && typed !== "install" && typed !== "apply") {
-    throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check, daex update track [stable|beta].`);
-  }
-  // From here the command installs and restarts, so every word must be known:
-  // `daex update --status` had no verb and once installed the update.
+  // The one verb with a word of its own; the brain command reads and checks it.
+  if (args[0] === "track") return { kind: "brain", rest: ["update", ...args] };
+  const verbs: string[] = [];
   const { values, flags } = parseStrictFlags("update", args, UPDATE_FLAGS, {
     createUsageError: (message) => new CliUsageError(message),
     onPositional: (word) => {
-      if (word !== typed) throw new CliUsageError(`daex update does not take "${word}". Run 'daex help update'.`);
+      if (verbs.length) throw new CliUsageError(`daex update ${verbs[0]} does not take "${word}". Run 'daex help update'.`);
+      verbs.push(word);
     },
   });
-  if (flags.status || flags.check) {
-    if (typed != null || (flags.status && flags.check)) {
-      throw new CliUsageError("Use one of daex update, daex update status or daex update check.");
-    }
-    if (flags.status) return { kind: "brain", rest: ["update", "status"] };
-    return { kind: "brain", rest: ["update", "check", ...(values.version ? ["--version", values.version] : [])] };
+  verbs.push(...Object.keys(flags));
+  if (verbs.length > 1) throw new CliUsageError("Use one of daex update, daex update status or daex update check.");
+  switch (verbs[0] ?? "now") {
+    case "now":
+    case "install":
+    case "apply":
+      return buildMachineUpdatePlan(values.version ?? null);
+    // This machine's update state (and its open app's updater), with or without a brain.
+    case "status":
+    case "show":
+      return { kind: "brain", rest: ["update", "status"] };
+    case "check":
+      return { kind: "brain", rest: ["update", "check", ...(values.version ? ["--version", values.version] : [])] };
+    default:
+      throw new CliUsageError(`Unknown update command '${verbs[0]}'. Supported: daex update, daex update status, daex update check, daex update track [stable|beta].`);
   }
-  return buildMachineUpdatePlan(values.version ?? null);
 }
 
 /**

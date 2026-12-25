@@ -834,5 +834,5 @@ export function formatSkippedVersionRefusal(
     : match.entry.reason === "health_check_failed"
       ? "it failed post-update health verification on this machine"
       : `it is on this machine's skip list (${match.entry.reason})`;
-  return `Refusing to install ${BRAND.NAME} ${version} because ${reasonLabel}. Wait for a newer release, or pass --force to install it anyway.`;
+  return `Refusing to install ${BRAND.NAME} ${version} because ${reasonLabel}. Wait for a newer release, or run \`${BRAND.CLI} brain update --version ${version} --force\` to install it anyway.`;
 }

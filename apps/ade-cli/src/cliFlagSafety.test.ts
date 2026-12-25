@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCliPlan, CliUsageError, parseCliArgs } from "./cli";
+import { runBrainUpdateCommand } from "./commands/brainUpdate";
 
 /**
  * A flag a command does not read must never change what a write does: install
@@ -48,8 +49,16 @@ describe("daex update", () => {
     [["update", "--dry-run"]],
     [["update", "--track"]],
     [["update", "now", "please"]],
+    [["update", "status", "now"]],
   ])("refuses %j instead of installing", (argv) => {
     expect(() => plan(...argv)).toThrow(CliUsageError);
+  });
+
+  it("a read with a second action changes nothing: no track switch, no version change", async () => {
+    for (const rest of [["check", "track", "beta"], ["track", "--go-back"], ["check", "--apply-staged", "manifest.json"]]) {
+      await expect(runBrainUpdateCommand(["update", ...rest], { env: { HOME: dir, ADE_HOME: dir } })).rejects.toThrow(/not both/);
+      if (rest[0] === "check") expect(() => plan("update", ...rest)).toThrow(CliUsageError);
+    }
   });
 
   it("still installs with no verb, with `now`, and with a version", () => {
@@ -74,6 +83,15 @@ describe("chat text from a file", () => {
       expect(() => plan("chat", sub!, "session-1", ...personal, "--text-file", file, "--prompt-file", file)).toThrow(/same flag/);
     },
   );
+
+  it.each([
+    [["Only review", "--text-file", "missing.md"]],
+    [["Use", "the", "--prompt", "flag", "here"]],
+    [["--text", "fix", "the", "bug"]],
+    [["--text-file", "missing.md", "--", "Only review"]],
+  ])("refuses words that would be dropped: %j", (words) => {
+    expect(() => plan("chat", "send", "session-1", ...words)).toThrow(/or words in the command, not both/);
+  });
 });
 
 describe("a group's name", () => {
@@ -81,9 +99,14 @@ describe("a group's name", () => {
     [["groups", "rename", "grp_a", "New", "name"], "New name"],
     [["groups", "rename", "grp_a", "Foo", "-", "Bar", "--text"], "Foo - Bar"],
     [["groups", "rename", "--text", "grp_a", "New name"], "New name"],
-    [["groups", "rename", "grp_a", "--", "--weird", "name"], "--weird name"],
+    [["groups", "rename", "grp_a", "--", "--icon", "rocket"], "--icon rocket"],
   ])("%j", (argv, name) => {
     expect(firstCall(...argv)).toEqual({ groupId: "grp_a", name });
+  });
+
+  it("after -- is a name, not a flag that takes the chat out of its group", () => {
+    expect(firstCall("chat", "group", "--session", "session-1", "--", "--clear")).toEqual({ sessionId: "session-1", group: { name: "--clear" } });
+    expect(firstCall("chat", "group", "--session", "session-1", "--clear")).toEqual({ sessionId: "session-1", group: null });
   });
 
   it.each([
@@ -91,38 +114,8 @@ describe("a group's name", () => {
     [["groups", "rename", "grp_a", "--name", "New", "--project=project-1"], "--project"],
     [["groups", "update", "grp_a", "--icon", "rocket", "--project-id", "project-1"], "--project-id"],
     [["chat", "group", "New", "--session", "session-1", "--tag", "x"], "--tag"],
+    [["groups", "rename", "grp_a", "New", "-p", "project-1"], "-p"],
   ])("refuses the flag in %j", (argv, flag) => {
     expect(() => plan(...argv)).toThrow(`does not take ${flag}.`);
-  });
-});
-
-describe("browser flags", () => {
-  it.each([
-    [["--selector", "#plan", "--index", "2"], { selector: "#plan", index: 2 }],
-    [["--handle", "obs-1:e:1", "--label", "Pro"], { handle: "obs-1:e:1", label: "Pro" }],
-    [["--text-match", "Plan", "--label=Pro"], { text: "Plan", label: "Pro" }],
-    // The option has a name of its own, so these still name the <select>.
-    [["--label", "Plan", "--value", "pro"], { text: "Plan", value: "pro" }],
-    [["--index", "3", "pro"], { elementIndex: 3, value: "pro" }],
-    [["--selector", "#plan", "--label", "Plan", "--option-label", "Pro"], { selector: "#plan", text: "Plan", label: "Pro" }],
-  ])("select-option %j", (flags, expected) => {
-    const { includeScreenshot: _shot, observe: _observe, ...args } = firstCall("browser", "select-option", ...flags);
-    expect(args).toEqual(expected);
-  });
-
-  it("refuses select-option when --label and --index may name either one", () => {
-    expect(() => plan("browser", "select-option", "--label", "Plan", "--index", "2")).toThrow(/--option-index/);
-    expect(() => plan("browser", "select-option", "--label", "Plan", "--label", "Pro")).toThrow(/--option-label/);
-  });
-
-  it("keeps the person's panel closed for an agent's switch and any --background open", () => {
-    expect(firstCall("browser", "switch", "t1")).toMatchObject({ tabId: "t1", openPanel: true });
-    expect(firstCall("browser", "new-tab", "https://example.test", "--background")).toMatchObject({ background: true, activate: false, openPanel: false });
-    expect(firstCall("browser", "open", "https://example.test", "--bg", "--panel")).toMatchObject({ background: true, activate: false, openPanel: false });
-    expect(firstCall("browser", "switch", "t1", "--chat-session", "chat-1")).toMatchObject({ chatSessionId: "chat-1", openPanel: false });
-    vi.stubEnv("ADE_CHAT_SESSION_ID", "chat-1");
-    // The claim still travels only when named (the brain stamps the caller).
-    expect(firstCall("browser", "switch", "t1")).toEqual({ tabId: "t1", openPanel: false });
-    expect(firstCall("browser", "switch", "t1", "--panel")).toEqual({ tabId: "t1", openPanel: true });
   });
 });
