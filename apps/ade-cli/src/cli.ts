@@ -14990,7 +14990,10 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   const sub = firstPositional(args) ?? "list";
   // Words after `--` are text, never flags, so they come off before any flag is read:
   // `chat group -- --clear` names a group "--clear"; `chat side s1 -- Why --end?` asks.
-  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) ? takeArgsAfterTerminator(args) : null;
+  // [] is a `--` with nothing after it, which a message keeps: `Run git diff --`.
+  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) && firstTerminatorIndex(args) >= 0
+    ? takeArgsAfterTerminator(args) ?? []
+    : null;
   if (readFlag(args, ["--personal"])) {
     return buildPersonalChatPlan(sub, args, literalWords);
   }
@@ -15177,7 +15180,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     if (!targetSessionId) {
       throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
     }
-    if (clear || (!literalWords && ["clear", "none", "remove"].includes(nameArg))) {
+    if (clear || (!literalWords?.length && ["clear", "none", "remove"].includes(nameArg))) {
       return {
         kind: "execute",
         label: "chat group clear",

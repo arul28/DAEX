@@ -97,6 +97,7 @@ describe("chat text from a file", () => {
   it.each([
     [["--", "Fix", "the", "--prompt", "flag"], "Fix the --prompt flag"],
     [["run", "git", "checkout", "--", "a.txt"], "run git checkout -- a.txt"],
+    [["Run", "git", "diff", "--"], "Run git diff --"],
     [["--", "Use", "--personal", "--session", "session-2"], "Use --personal --session session-2"],
   ])("sends words after -- as typed: %j", (words, text) => {
     for (const personal of [[], ["--personal"]]) {
