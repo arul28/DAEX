@@ -1,7 +1,7 @@
 import { evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements } from "./unverifiedBackstop";
 import { ALL, type GravityEnv } from "./gravity";
 import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
-import type { CloudFreeModelsUsage } from "./contract";
+import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudFreeModelsUsage } from "./contract";
 import { meterOwnKeyStatement } from "./freeModelsMeter";
 import { utcDay } from "./plans";
 import type { CloudSettings } from "./settings";
@@ -44,6 +44,8 @@ const UNVERIFIED_OWN_KEY_MICROS = 500_000;
 const BAR_STEPS = [50, 80, 100] as const;
 
 export type FreeModelsBar = { day: string; usedMicros: number; limitMicros: number };
+/** What a call may cost, in micros: `usual`, a usual answer; `most`, its longest answer; `ceiling`, what no bill for it can pass. */
+export type HoldCost = { usual: number; most: number; ceiling: number };
 export type AllowanceHold = { id: string; day: string; userId: string };
 /** A hold whose call ended without its cost, with the upstream's id of that answer. */
 export type ParkedHold = AllowanceHold & { micros: number; alias: string; generationId: string; stoppedAt: number };
@@ -103,10 +105,10 @@ const DAY_MONEY_CTE = `
  * account or of many, never both read the same room. The bar lets the call
  * that crosses it go; the two limits on DAEX's own money don't. The day
  * without GitHub needs room for what the call usually costs (its own prompt
- * counted). The day of every account together counts each hold at the most
- * its call can cost, so no answer, however long, takes it past the cap.
+ * counted). The day of every account together counts each hold at its
+ * `ceiling`, so no answer, however long, takes it past the cap.
  */
-export async function holdAllowance(env: GravityEnv, userId: string, cost: { usual: number; most: number }, settings: CloudSettings, now: number): Promise<AllowanceHold | HoldRefusal> {
+export async function holdAllowance(env: GravityEnv, userId: string, cost: HoldCost, settings: CloudSettings, now: number): Promise<AllowanceHold | HoldRefusal> {
   const day = utcDay(now);
   const { unverified, tight } = await freeAccountLimits(env, userId, now);
   const barMicros = barMicrosOf(tight, settings);
@@ -117,9 +119,9 @@ export async function holdAllowance(env: GravityEnv, userId: string, cost: { usu
   const result = await env.DB.prepare(`
     with ${DAY_MONEY_CTE}
     insert into cloud_free_model_holds (id, day, user_id, micros, most_micros, created_at)
-    select ?5, ?1, ?2, case when held.running > 0 then ?7 else ?6 end, ?7, ?8 from mine, held, fleet
-    where mine.bar + held.micros < ?9 and (?10 is null or mine.own + held.micros + ?6 <= ?10) and fleet.spent + fleet.held + ?7 <= ?11
-  `).bind(day, userId, staleBefore, ALL, id, cost.usual, cost.most, now, barMicros, ownKeyMicros, fleetMicros).run();
+    select ?5, ?1, ?2, case when held.running > 0 then ?7 else ?6 end, ?12, ?8 from mine, held, fleet
+    where mine.bar + held.micros < ?9 and (?10 is null or mine.own + held.micros + ?6 <= ?10) and fleet.spent + fleet.held + ?12 <= ?11
+  `).bind(day, userId, staleBefore, ALL, id, cost.usual, cost.most, now, barMicros, ownKeyMicros, fleetMicros, cost.ceiling).run();
   if ((result.meta?.changes ?? 0) > 0) return { id, day, userId };
   // Which limit, read after the write that refused. A limit another call settled under meanwhile reads as held: the call waits a little.
   const read = await env.DB.prepare(`
@@ -130,7 +132,7 @@ export async function holdAllowance(env: GravityEnv, userId: string, cost: { usu
   if (bar + stale >= barMicros) return { limit: "bar", spent: true };
   // No room left for even this call alone: waiting would hold the turn until midnight.
   if (ownKeyMicros != null && own + stale + cost.usual > ownKeyMicros) return { limit: "unverified", spent: true };
-  if (fleet + cost.most > fleetMicros) return { limit: "fleet", spent: true };
+  if (fleet + cost.ceiling > fleetMicros) return { limit: "fleet", spent: true };
   if (bar + held >= barMicros) return { limit: "bar", spent: false };
   return { limit: ownKeyMicros != null && own + held + cost.usual > ownKeyMicros ? "unverified" : "fleet", spent: false };
 }
@@ -156,21 +158,24 @@ export async function parkedHolds(env: GravityEnv, limit: number): Promise<Parke
   `).bind(limit).all<ParkedHold>()).results ?? [];
 }
 
+/** SQL: the account a charge goes to (?2, or for every account `ALL`). With a hold, whose it is now: an account deleted while its call ran left it under its hash. */
+const chargedSql = (hold: string): string => `case when ?2 = '${ALL}' then ?2 else coalesce((select user_id from cloud_free_model_holds where id = ${hold}), ?2) end`;
+
 /** With `holdId`, a charge is written only while that hold is there: of two settles of one call, the second adds nothing. */
 const spendStatement = (env: GravityEnv, day: string, userId: string, micros: number, gravityMicros: number, calls: number, holdId: string | null = null) => env.DB.prepare(`
-  insert into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) select ?1, ?2, ?3, ?4, ?5 where ?6 is null or exists (select 1 from cloud_free_model_holds where id = ?6)
+  insert into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) select ?1, ${chargedSql("?6")}, ?3, ?4, ?5 where ?6 is null or exists (select 1 from cloud_free_model_holds where id = ?6)
   on conflict (day, user_id) do update set micros = micros + excluded.micros, calls = calls + excluded.calls, gravity_micros = gravity_micros + excluded.gravity_micros
-  returning micros, gravity_micros
+  returning user_id, micros, gravity_micros
 `).bind(day, userId, micros, calls, gravityMicros, holdId);
 
 /** Under `cloud_sponsored_days`: micros one model took off bars in a day, for the account and for every account. */
 const MODEL_KIND = "fm_cost:";
 const modelStatement = (env: GravityEnv, day: string, userId: string, alias: string, micros: number, holdId: string | null = null) => env.DB.prepare(`
-  insert into cloud_sponsored_days (day, user_id, kind, count) select ?1, ?2, ?3, ?4 where ?5 is null or exists (select 1 from cloud_free_model_holds where id = ?5)
+  insert into cloud_sponsored_days (day, user_id, kind, count) select ?1, ${chargedSql("?5")}, ?3, ?4 where ?5 is null or exists (select 1 from cloud_free_model_holds where id = ?5)
   on conflict (day, user_id, kind) do update set count = count + excluded.count
 `).bind(day, userId, `${MODEL_KIND}${alias}`, micros, holdId);
 
-type SpendRow = { micros: number; gravity_micros: number };
+type SpendRow = { user_id: string; micros: number; gravity_micros: number };
 
 /**
  * A call on DAEX's key ended: its hold becomes `realMicros` of spent money,
@@ -225,7 +230,7 @@ export async function chargeGravityCall(env: GravityEnv, userId: string, alias: 
 
 /** The account's day after a charge crossed 50%, 80% or 100% of the bar: counted once a day each, with one analytics event, also when the limit changes that day. */
 function noteBarSteps(env: GravityEnv, userId: string, day: string, after: SpendRow | undefined, micros: number, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): void {
-  if (!after) return;
+  if (!after || after.user_id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) return;
   const used = after.micros + after.gravity_micros;
   const crossedOf = (limit: number) => BAR_STEPS.filter((step) => used * 100 >= limit * step && (used - micros) * 100 < limit * step);
   // Nearly every charge crosses nothing on either bar, and then which one the account has isn't read.

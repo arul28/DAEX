@@ -10,7 +10,6 @@ import { deleteAccountRepoSnapshots } from "./repoSnapshots";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { deleteScoutTexts } from "./scoutTexts";
-import { ALL } from "./gravity";
 import {
   deleteComputer,
   isPendingId,
@@ -178,19 +177,13 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from cloud_free_model_viewers where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_free_model_chats where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_free_model_meters where user_id = ?").bind(userId),
-    // What DAEX's own key spent on it stays for the cost report, under the hash. Its running calls count as they are
-    // held, there and in every account's total: one that ends after this finds no hold and would count nowhere
-    // (`freeModelsBar.ts` `settleHold`).
+    // What DAEX's own key spent on it stays for the cost report, under the hash. So do its running calls' holds, whole:
+    // they keep their room in the day of every account, and each settles there to its real cost (`freeModelsBar.ts` `settleHold`).
     env.DB.prepare(`insert into cloud_free_model_spend (day, user_id, micros, calls)
-      select day, ?1, sum(micros), sum(calls) from (
-        select day, micros, calls from cloud_free_model_spend where user_id = ?2
-        union all select day, micros, 1 from cloud_free_model_holds where user_id = ?2) group by day
+      select day, ?1, micros, calls from cloud_free_model_spend where user_id = ?2
       on conflict (day, user_id) do update set micros = micros + excluded.micros, calls = calls + excluded.calls`).bind(gone, userId),
-    env.DB.prepare(`insert into cloud_free_model_spend (day, user_id, micros, calls)
-      select day, '${ALL}', sum(micros), count(*) from cloud_free_model_holds where user_id = ? group by day
-      on conflict (day, user_id) do update set micros = micros + excluded.micros, calls = calls + excluded.calls`).bind(userId),
     env.DB.prepare("delete from cloud_free_model_spend where user_id = ?").bind(userId),
-    env.DB.prepare("delete from cloud_free_model_holds where user_id = ?").bind(userId),
+    env.DB.prepare("update cloud_free_model_holds set user_id = ? where user_id = ?").bind(gone, userId),
     // Pricing v3 (`adPrice.ts`): the proofs and what decides each computer's and phone's price.
     env.DB.prepare("delete from cloud_ad_proofs where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_ad_targets where user_id = ?").bind(userId),

@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION } from "../src/cloud/contract";
+import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { refreshCostEstimate } from "../src/cloud/costReport";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
@@ -135,6 +136,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
   let ads: "fill" | "none" | "down";
   /** The calls DAEX's own key paid for, and OpenRouter's answer. */
   let ownKeyCalls: number;
+  let ownKeyBody: Row;
   let ownKeyAnswer: () => Response | Promise<Response>;
   const setting = (key: string, value: string) => harness.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
   const spent = (micros: number) => harness.exec("insert or replace into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) values (?, ?, ?, 1, 0)", day, OWNER, micros);
@@ -161,6 +163,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
       if (url.startsWith("https://inference.trygravity.ai/")) return answer()();
       if (url.startsWith("https://openrouter.ai/")) {
         ownKeyCalls += 1;
+        ownKeyBody = JSON.parse(String(init?.body)) as Row;
         return ownKeyAnswer();
       }
       if (/trygravity\./.test(url)) {
@@ -206,10 +209,15 @@ describe("DAEX Free Models on DAEX's own key", () => {
     harness.insert("cloud_free_model_holds", { id: "stopped", day, user_id: "other", micros: 2_000, most_micros: 320_000, created_at: NOW - 16 * 60_000, stopped_at: NOW });
     expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([429, 0]);
     harness.exec("delete from cloud_free_model_holds");
+    // Text of rare characters can take three times the tokens of English: its call is counted at that, never at the guess.
+    expect([(await chat({ ...SOL, messages: [{ role: "user", content: "~".repeat(120_000) }] })).status, ownKeyCalls]).toEqual([403, 0]);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     ownKeyAnswer = async () => { await held; return answer(0.25)(); };
-    const calls = [chat(SOL), chat(SOL), chat(SOL)];
+    // OpenRouter would run its own tools (a search, a stronger model) at DAEX's cost, past any count: only the client's go.
+    const own = { type: "function", function: { name: "read", parameters: {} } };
+    const asked = { ...SOL, tools: [own, { type: "openrouter:web_search" }, { type: "openrouter:fusion" }] };
+    const calls = [chat(asked), chat(asked), chat(asked)];
     const loser = await Promise.race(calls);
     // The rest is held, not spent: worth another try in a minute.
     expect([loser.status, await code(loser)]).toEqual([429, "free_models_limit"]);
@@ -217,6 +225,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
     const answers = await Promise.all(calls);
     await Promise.all(answers.filter((response) => response.ok).map((response) => response.text()));
     expect([answers.map((response) => response.status).sort(), ownKeyCalls]).toEqual([[200, 429, 429], 1]);
+    expect(ownKeyBody.tools).toEqual([own]);
     expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBe(19_750_000);
     for (const _ of [1, 2]) {
       const stopped = await chat(SOL);
@@ -318,5 +327,22 @@ describe("DAEX Free Models on DAEX's own key", () => {
     const after = await month();
     // $4 of the $9 is a paid account's; the other $5 has no account left.
     expect(after.map((micros, index) => micros - before[index]!)).toEqual([9_000_000, 5_000_000]);
+
+    // Deleted while a call runs: the call keeps its whole room in everyone's day, and its real cost lands under the hash, nothing under the account.
+    harness.exec("delete from cloud_free_model_spend");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ownKeyAnswer = async () => { await held; return answer(0.25)(); };
+    const running = chat(SOL);
+    await vi.waitFor(() => expect(ownKeyCalls).toBe(1));
+    const [hold] = harness.rows("select most_micros from cloud_free_model_holds");
+    expect(hold!.most_micros).toBeGreaterThan(320_000);
+    await deleteCloudAccount({ ...harness.env, PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "directory-secret", ACTIVITY_RELAY: { fetch: async () => Response.json({ ok: true }) } } as never, OWNER);
+    const gone = expect.stringMatching(/^deleted:/);
+    expect(harness.rows("select user_id, most_micros from cloud_free_model_holds")).toEqual([{ user_id: gone, ...hold }]);
+    release();
+    await (await running).text();
+    await vi.waitFor(() => expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]));
+    expect(harness.rows("select user_id, micros from cloud_free_model_spend order by user_id")).toEqual([{ user_id: "*", micros: 250_000 }, { user_id: gone, micros: 250_000 }]);
   });
 });

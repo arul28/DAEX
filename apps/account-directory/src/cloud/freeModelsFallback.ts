@@ -1,7 +1,7 @@
 import type { AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
-import { barReportLine, holdAllowance, isHold, parkHold, parkedHolds, releaseHold, settleHold, usdMicros, type AllowanceHold, type HoldRefusal } from "./freeModelsBar";
+import { barReportLine, holdAllowance, isHold, parkHold, parkedHolds, releaseHold, settleHold, usdMicros, type AllowanceHold, type HoldCost, type HoldRefusal } from "./freeModelsBar";
 import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
 import { fallbackMode } from "./sponsoredSwitch";
@@ -9,7 +9,7 @@ export { fallbackMode };
 import { CLOUD_SETTINGS, readCloudSettings, type CloudSettings } from "./settings";
 import { countInSettings, logCloud, readTimeSetting, reportCloudFailure, reportOutage, writeSetting } from "./store";
 import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
+import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, maxInputTokens, textOnly, withAttachmentNotes } from "./freeModelsContent";
 
 /**
  * DAEX Free Models on DAEX's own key: OpenRouter's OpenAI-compatible API
@@ -57,13 +57,20 @@ import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttach
  * by list price, $0.0015 to $0.0020 on these; 1214 $0.0062 and $0.0018. GLM's
  * lowest list price was also its cheapest turn.
  */
-type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[] };
+type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[]; extra?: typeof OPENAI_EXTRA };
+/**
+ * What OpenAI's models can cost over their list price, as OpenRouter lists it (2026-12-25): input written to the
+ * cache, and a call with more input than `longOver` tokens, all of it. `max_price` isn't documented to count either.
+ */
+const OPENAI_EXTRA = { cacheWrite: 1.25, longOver: 272_000, longPrompt: 2, longCompletion: 1.5 };
+/** The longest input any of these models takes: the upstream refuses more. */
+const MAX_CONTEXT_TOKENS = 1_050_000;
 const FALLBACK_MODELS: Record<string, FallbackPrices> = {
   "deepseek-v4.1-flash-1214": { model: "deepseek/deepseek-v4.1-flash-1214", prompt: 0.15, completion: 0.6, hosts: ["pearl-research/fp4", "wafer/us", "inferact-vllm"] },
   "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6, hosts: ["cohere/fp8", "modelrun/fp4", "tenstorrent/fp8", "sail-research/fp4", "pearl-research/fp4"] },
   "glm-5.3-flash": { model: "z-ai/glm-5.3-flash", prompt: 0.15, completion: 0.5 },
-  "gpt-6.1-terra": { model: "openai/gpt-6.1-terra", prompt: 1, completion: 5 },
-  "gpt-6.2-sol": { model: "openai/gpt-6.2-sol", prompt: 2, completion: 10 },
+  "gpt-6.1-terra": { model: "openai/gpt-6.1-terra", prompt: 1, completion: 5, extra: OPENAI_EXTRA },
+  "gpt-6.2-sol": { model: "openai/gpt-6.2-sol", prompt: 2, completion: 10, extra: OPENAI_EXTRA },
 };
 
 /** Whether DAEX's own key has a host for the model. */
@@ -167,11 +174,20 @@ export function fallbackCeilingLabel(env: GravityEnv): string {
  * and a usual answer, or the longest it may write. The longest is many times
  * a usual one: holding it for a call alone would refuse people with a third
  * of their day left, so it is held only beside other running calls
- * (`holdAllowance`). The settle corrects it either way.
+ * (`holdAllowance`). The settle corrects it either way. `ceiling` is what no
+ * bill for the call can pass, for the day of every account together: every
+ * byte a token, every image the largest, at the highest price its size can get.
  */
-function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxTokens: number }): { usual: number; most: number } {
+function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxInputTokens: number; maxTokens: number }): HoldCost {
   const withAnswer = (tokens: number) => Math.ceil(sent.inputTokens * prices.prompt + tokens * prices.completion);
-  return { usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)), most: withAnswer(sent.maxTokens) };
+  const input = Math.min(sent.maxInputTokens, MAX_CONTEXT_TOKENS);
+  const { cacheWrite, longOver, longPrompt, longCompletion } = prices.extra ?? { cacheWrite: 1, longOver: Infinity, longPrompt: 1, longCompletion: 1 };
+  const long = input > longOver;
+  return {
+    usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)),
+    most: withAnswer(sent.maxTokens),
+    ceiling: Math.ceil(input * prices.prompt * cacheWrite * (long ? longPrompt : 1) + sent.maxTokens * prices.completion * (long ? longCompletion : 1)),
+  };
 }
 
 /** The call ended: its hold becomes `realMicros`. The owner hears once a day when every account together passed the amount set. */
@@ -248,7 +264,7 @@ async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: numbe
     kind: "free_models_fallback_hard_cap",
     userId: null,
     subject: `DAEX Free Models: DAEX's own key reached its ${dollars(cap)} limit for today`,
-    reason: "Every account together reached `free_models_fallback_hard_daily_usd`. No call goes on DAEX's own key until midnight UTC: GPT-6.2 Sol and GPT-6.1 Terra (and every model for a viewer in the UK or Australia) are refused with a sentence, and Gravity's models go on at Gravity.",
+    reason: "What is left of `free_models_fallback_hard_daily_usd` today can't cover the most the next call could cost. Until midnight UTC a call goes on DAEX's own key only if it is short enough to fit: GPT-6.2 Sol and GPT-6.1 Terra (and every model for a viewer in the UK or Australia) are refused with a sentence, and Gravity's models go on at Gravity.",
     counts: {
       Day: day,
       Limit: dollars(cap),
@@ -280,7 +296,9 @@ async function noteFallbackRefused(env: GravityEnv, status: number, code: string
  * The call as DAEX's own key sends it, or null when it can't go (an alias it
  * doesn't serve, content the model doesn't read here unless
  * `attachmentsAsNotes`, a request past the size limit). Only the listed
- * fields pass; the output limit is held to the alias's and always sent; hosts
+ * fields pass, and of the tools only the client's own: OpenRouter would run its
+ * server tools (a web search, an image, another model) at DAEX's cost, past any
+ * estimate. The output limit is held to the alias's and always sent; hosts
  * that keep or train on prompts are refused, and no host above the price
  * ceiling is used. Nothing of the account or the person goes: `sessionId` is
  * the chat's scrambled id, which keeps the chat on one host so its earlier
@@ -291,13 +309,14 @@ function fallbackRequest(
   model: AdeFreeModel,
   prices: FallbackPrices,
   how: { only: boolean; attachmentsAsNotes: boolean; images: boolean; sessionId: string },
-): { json: string; inputTokens: number; stream: boolean; maxTokens: number } | null {
+): { json: string; inputTokens: number; maxInputTokens: number; stream: boolean; maxTokens: number } | null {
   const readable = textOnly(body.messages) || (how.images && imagesOnly(body.messages));
   const messages = readable ? body.messages : how.attachmentsAsNotes ? withAttachmentNotes(body.messages, how.images) : null;
   if (!messages) return null;
   const out: Record<string, unknown> = {};
   for (const field of PASSED_FIELDS) if (body[field] !== undefined) out[field] = body[field];
   out.messages = messages;
+  if (Array.isArray(out.tools)) out.tools = out.tools.filter((tool) => (tool as { type?: unknown } | null)?.type === "function");
   const reasoning = body.reasoning && typeof body.reasoning === "object" ? (body.reasoning as Record<string, unknown>).effort : undefined;
   if (typeof reasoning === "string") out.reasoning = { effort: reasoning };
   // A model only this key runs starts at its own level, not at its maker's: that one can cost several times as much.
@@ -314,7 +333,7 @@ function fallbackRequest(
   const json = JSON.stringify(out);
   const bytes = new TextEncoder().encode(json).byteLength;
   if (bytes > (how.images ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return null;
-  return { json, inputTokens: estimatedInputTokens(bytes, messages), stream, maxTokens };
+  return { json, inputTokens: estimatedInputTokens(bytes, messages), maxInputTokens: maxInputTokens(bytes, messages), stream, maxTokens };
 }
 
 /** The fallback's chat completions endpoint and headers. */

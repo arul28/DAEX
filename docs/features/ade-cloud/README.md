@@ -1711,8 +1711,9 @@ the only caller of `inference.trygravity.ai`.
   have cost at `GRAVITY_PRICES` (an answer stopped before its usage, by its
   request's size). At 0% every model stops until midnight UTC (a
   403, "You've used today's DAEX Free Models"), and the chat's card says when
-  they reset and offers an OpenCode Zen free model or a provider's sign-in. The account state carries `usage` (`leftPercent`, `resetsAt`); money
-  never leaves the server. Shown on the picker's Free page and as a second bar
+  they reset and offers an OpenCode Zen free model or a provider's sign-in. The
+  account state carries `usage` (`leftPercent`, `resetsAt`); money never leaves
+  the server. Shown on the picker's Free page and as a second bar
   in the DAEX Cloud card (Usage panel, Settings, iPhone), never in a chat;
   `daex cloud hours` prints it.
   A call on DAEX's key first holds an estimate in `cloud_free_model_holds` (its
@@ -1720,8 +1721,15 @@ the only caller of `inference.trygravity.ai`.
   answer, at the price ceiling; beside another running call of the account,
   its full output limit), in one statement that fails while spent and
   held money fill the day: calls at once can pass the limit by about one call.
+  For the day of every account together (`free_models_fallback_hard_daily_usd`)
+  the hold also keeps what no bill for the call can pass (`most_micros`): every
+  byte of text a token, 36,000 tokens an image, the full output limit, and
+  OpenAI's price for a cache write and for more than 272K tokens of input. Of
+  the tools only `function` ones go, never OpenRouter's own, which would cost
+  more than any estimate.
   The settle replaces the hold with the real cost, so a running call never
-  moves the bar. A hold older than 15 minutes counts as spent.
+  moves the bar. A deleted account's running call keeps its hold, and settles
+  under the account's hash. A hold older than 15 minutes counts as spent.
   `ade_free_models_bar` (PostHog) and `fm_bar:<step>` count accounts past 50%,
   80% and 100%; `fm_cost:<alias>` keeps each model's micros. The owner's daily
   report has both.

@@ -1362,8 +1362,8 @@ sends every call it serves there first). Its spend is bounded by each
 account's bar, kept in `cloud_free_model_spend` with running calls held in
 `cloud_free_model_holds`, and for every account together by the instant
 `free_models_fallback_hard_daily_usd` setting (default $40 a UTC day, one
-owner email when it stops a call; a call counts at the most it can
-cost until its real cost is in). Past `free_models_fallback_daily_usd`
+owner email when it stops a call; until its real cost is in, a call counts at
+what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
 (default $20) the owner gets one email and nothing stops. It is part of the
 month's cost estimate, and the daily report has its own line. An account with
 neither GitHub nor a card may use $0.50 a day of it, and ten turns in a row
