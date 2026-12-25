@@ -3145,6 +3145,11 @@ extension SyncService {
     return cloudBorrowedInstances(deletingChats: chats, inLanes: [plainLaneId], on: fleetKey)
   }
 
+  /// Those that go with a lane that has no computer now (`chats`: its saved ones). A chat that lives on a cloud computer keeps its own.
+  func cloudBorrowedInstances(ofKeptLane laneId: String, chats: [CloudSavedChatRow]) -> [CloudServerInstance] {
+    cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [laneId]).filter { !$0.borrowedByCloudChat }
+  }
+
   /// Those that go with a whole cloud computer, with a lane on it (`laneId`) or not: what the chats that live on it
   /// and on no other borrowed. The server says that, and this phone's lists add a chat the server doesn't know yet.
   func cloudBorrowedInstances(onComputer instanceId: String, laneId: String? = nil) -> [CloudServerInstance] {
