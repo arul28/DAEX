@@ -458,7 +458,7 @@ describe("ade rpc --stdio daemon bridge", () => {
       relay.closeOutput();
       // This CLI's own build, but older: the one mismatch a relay repairs by itself.
       const cliEntryPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "cli.ts");
-      handshake.answer({ runtimeInfo: { defaultRole: "cto", buildHash: "0".repeat(64), cliEntryPath, pid: 1 } });
+      handshake.answer({ runtimeInfo: { defaultRole: "cto", buildHash: "0".repeat(64), cliEntryPath } });
       // A relay that goes on to replace the brain asks it to `shutdown` here.
       await expect(brain.nextRequest(relay)).rejects.toThrow("The relay exited (0)");
     } finally {
@@ -490,9 +490,11 @@ describe("ade rpc --stdio daemon bridge", () => {
       const forwarded = await brain.nextRequest(relay);
       expect(forwarded.method).toBe("projects.list");
       expect(forwarded.params?.padding === padding).toBe(true);
-      forwarded.answer(["project-1"]);
+      // More than a pipe holds, and the last thing the relay writes before it exits.
+      const projects = "x".repeat(4 * 1024 * 1024);
+      forwarded.answer(projects);
       await expect(initialized).resolves.toEqual({ runtimeInfo });
-      await expect(answered).resolves.toEqual(["project-1"]);
+      expect(await answered === projects).toBe(true);
       await expect(relay.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
     } finally {
       relay.kill();

@@ -45,7 +45,8 @@ describe("reaching a brain for a caller that leaves", () => {
     const connecting = connectForRelay(caller.signal, reportMissing);
     caller.leave();
 
-    await expect(connecting).rejects.toThrow(reportMissing ? "test endpoint had not answered yet" : caller.left.message);
+    const failure = expect(connecting).rejects;
+    await (reportMissing ? failure.toThrow("test endpoint had not answered yet") : failure.toBe(caller.left));
     expect(stalled.destroyed).toBe(true);
     expect(caller.listeners()).toBe(0);
   });
@@ -63,12 +64,15 @@ describe("reaching a brain for a caller that leaves", () => {
       return socket.destroy(missing);
     });
 
-    await expect(connectForRelay(caller.signal, reportMissing)).rejects.toBe(reportMissing ? missing : caller.left);
+    const outcome = reportMissing ? missing : caller.left;
+    await expect(connectForRelay(caller.signal, reportMissing)).rejects.toBe(outcome);
     expect(dials).toHaveBeenCalledTimes(1);
     expect(caller.listeners()).toBe(0);
 
-    await expect(connectForRelay(caller.signal)).rejects.toBe(caller.left);
-    expect(dials).toHaveBeenCalledTimes(1);
+    // Once it has left, only the first contact still looks, once.
+    await expect(connectForRelay(caller.signal, reportMissing)).rejects.toBe(outcome);
+    expect(dials).toHaveBeenCalledTimes(reportMissing ? 2 : 1);
+    expect(caller.listeners()).toBe(0);
   });
 
   it("ends the wait for a service that is starting, without one more dial", async () => {
