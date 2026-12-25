@@ -10887,8 +10887,16 @@ describe("a command another machine runs here once (remoteRunOnceShellLaunch)", 
       expect(run([process.execPath, "-e", "process.exit(3)"], shell).status, shell ?? "powershell").toBe(3);
     }
     // A cmdlet reads a quoted parameter name as a value, and keeps what a program's own parser would remove.
-    for (const cmdlet of process.platform === "win32" ? [["Write-Output", "-InputObject"], ["echo"]] : []) {
-      expect(run([...cmdlet, "x=\"c d\""], null).stdout.trim(), cmdlet[0]).toBe("x=\"c d\"");
+    // An output command prints its words. `Join-Path` fails on a missing path when `-Resolve` is on.
+    const own: Array<[string[], string[]]> = [
+      [["Write-Output", "-InputObject", "x=\"c d\""], ["x=\"c d\""]],
+      [["ECHO", "-v", "-Level:3", "x=\"c d\""], ["-v", "-Level:3", "x=\"c d\""]],
+      [["Write-Output", "-v"], ["-v"]],
+      [["Join-Path", "a", "b", "-Resolve:$false"], ["a\\b"]],
+    ];
+    for (const [argv, lines] of process.platform === "win32" ? own : []) {
+      const printed = run(argv, null);
+      expect(printed.stdout.trim().split(/\r?\n/u), `${argv.join(" ")}: ${printed.stderr}`).toEqual(lines);
     }
   });
 });

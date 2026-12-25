@@ -127,13 +127,118 @@ describe("headless Linear credential service", () => {
       expect(reader.getRefreshToken()).toBe("refresh-2");
 
       sibling.clearToken();
-      await reader.ensureFreshToken();
-      expect(reader.getToken()).toBeNull();
-      expect(reader.getStatus().tokenStored).toBe(false);
+      for (const other of [reader, signedIn]) {
+        await other.ensureFreshToken();
+        expect(other.getToken()).toBeNull();
+        expect(other.getStatus()).toMatchObject({ tokenStored: false, authMode: null });
+      }
     } finally {
       vi.unstubAllGlobals();
       fs.rmSync(path.dirname(adeDir), { recursive: true, force: true });
     }
+  });
+
+  describe("when the store refuses a change", () => {
+    const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+    /** A repository, the account's vault that every service of it shares, and Linear, which spends a refresh token once. */
+    const setUp = () => {
+      const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-headless-linear-refused-"));
+      fs.mkdirSync(path.join(projectRoot, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(projectRoot, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/app.git\n');
+      let saved: { value: string; refreshOwner: string | null } | null = null;
+      const done = { ok: true as const, value: null };
+      const vault = {
+        list: vi.fn(async (scope: string) => ({
+          ok: true as const,
+          value: saved && scope !== "all"
+            ? [{ scope, kind: "integration", key: "linear", value: null, updatedAt: at(-60), refreshOwner: saved.refreshOwner }]
+            : [],
+        })),
+        get: vi.fn(async () => ({ ok: true as const, value: saved?.value ?? null })),
+        set: vi.fn(async (_scope: string, _kind: string, _key: string, value: string, options?: { refreshOwner?: string | null }) => {
+          saved = { value, refreshOwner: options?.refreshOwner ?? null };
+          return done;
+        }),
+        remove: vi.fn(async () => {
+          saved = null;
+          return done;
+        }),
+        sync: vi.fn(async () => done),
+      };
+      const spent = new Set<string>();
+      const linear = vi.fn(async (_url: string, init?: RequestInit) => {
+        const sent = new URLSearchParams(String(init?.body)).get("refresh_token") ?? "";
+        if (spent.has(sent)) return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+        spent.add(sent);
+        const turn = spent.size + 1;
+        return new Response(JSON.stringify({ access_token: `access-${turn}`, refresh_token: `refresh-${turn}`, expires_in: 86_399 }));
+      });
+      vi.stubGlobal("fetch", linear);
+      return {
+        vault,
+        linear,
+        start: () => createHeadlessLinearCredentialService({
+          adeDir: path.join(projectRoot, ".ade"),
+          getAccountVault: () => vault as never,
+          getAccountUserId: () => "user_ada",
+          getDeviceId: () => "this-device",
+        }),
+        cleanUp: () => {
+          vi.restoreAllMocks();
+          vi.unstubAllGlobals();
+          fs.rmSync(projectRoot, { recursive: true, force: true });
+        },
+      };
+    };
+    const refuse = () => {
+      throw new Error("ENOSPC: no space left on device");
+    };
+
+    it("keeps a renewed connection in use, and never ends it on the account's other computers", async () => {
+      const { vault, linear, start, cleanUp } = setUp();
+      try {
+        const service = start();
+        service.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: at(1) });
+        const write = vi.spyOn(EncryptedFileCredentialStore.prototype, "updateSync").mockImplementation(refuse);
+        await expect(service.ensureFreshToken()).rejects.toThrow("ENOSPC");
+        await service.ensureFreshToken();
+        write.mockRestore();
+        await service.ensureFreshToken();
+
+        expect(linear).toHaveBeenCalledTimes(1);
+        expect([service.getToken(), service.getRefreshToken()]).toEqual(["access-2", "refresh-2"]);
+
+        // The project's store still holds the spent token, so a new process sends it.
+        const restarted = start();
+        await restarted.ensureFreshToken();
+        await restarted.hydrateFromVault();
+        expect(restarted.getToken()).toBe("access-2");
+        expect(vault.remove).not.toHaveBeenCalled();
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each(["clearToken", "purgeAccountCredentials"] as const)("does not sign in again after %s", async (signOut) => {
+      const { vault, linear, start, cleanUp } = setUp();
+      try {
+        await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) }), { refreshOwner: "this-device" });
+        const service = start();
+        await service.hydrateFromVault();
+        expect(service.getToken()).toBe("access-1");
+        const write = vi.spyOn(EncryptedFileCredentialStore.prototype, "deleteSync").mockImplementation(refuse);
+        expect(() => service[signOut]()).toThrow("ENOSPC");
+        write.mockRestore();
+        await service.ensureFreshToken();
+
+        expect(linear).not.toHaveBeenCalled();
+        expect([service.getToken(), service.getRefreshToken()]).toEqual([null, null]);
+        expect(service.getStatus()).toMatchObject({ tokenStored: false, authMode: null, refreshTokenStored: false });
+      } finally {
+        cleanUp();
+      }
+    });
   });
 
   it("A1: does not hydrate or change an environment Linear token", async () => {

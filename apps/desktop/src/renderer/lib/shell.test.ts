@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandArrayToLine, parseCommandLine, quoteShellArg } from "./shell";
+import { commandArrayToLine, commandArrayToWindowsShellLine, parseCommandLine, quoteShellArg } from "./shell";
 
 describe("shell helpers", () => {
   it("quotes args with spaces when formatting a command line", () => {
@@ -75,6 +75,21 @@ describe("shell helpers", () => {
       "C:\\repo path\\",
       "d",
     ]);
+  });
+
+  it.each([
+    ["echo prints its words", ["echo", "-n", "--flag", "-Level:3"], 'echo "-n" "--flag" "-Level:3"'],
+    ["an output command has no case", ["Write", "-v", "$(calc)"], 'Write "-v" "`$(calc)"'],
+    ["Write-Output prints a word that starts a parameter name", ["Write-Output", "-v", "-NoEnumerate"], 'Write-Output "-v" -NoEnumerate'],
+    ["a cmdlet gets its switches", ["Remove-Item", "-Force", "-Confirm:$false", "-WhatIf:$True", "-Level:3"], "Remove-Item -Force -Confirm:$false -WhatIf:$True -Level:3"],
+    ["a script gets its switches", ["C:\\my tools\\x.ps1", "-Dry_Run", "-Confirm:$false"], '& "C:\\my tools\\x.ps1" -Dry_Run -Confirm:$false'],
+    ["an alias of a cmdlet keeps its switches", ["rm", "-Recurse", "-Force", "dist"], 'rm -Recurse -Force "dist"'],
+    ["a program gets the value as typed", ["tool.exe", "-Confirm:$false"], 'tool.exe "-Confirm:`$false"'],
+    ["a switch value runs nothing", ["Remove-Item", "-Confirm:$(calc)", "-Confirm:$false;calc", "-Confirm:$env:X", "-Force\ncalc"], 'Remove-Item "-Confirm:`$(calc)" "-Confirm:`$false;calc" "-Confirm:`$env:X" "-Force`ncalc"'],
+  ])("renders a PowerShell line: %s", (_case, argv, line) => {
+    for (const shellPath of ["powershell.exe", "pwsh.exe"]) {
+      expect(commandArrayToWindowsShellLine(argv, { kind: "powershell", shellPath }), shellPath).toBe(line);
+    }
   });
 
   it("uses ANSI-C $'...' quoting for posix args with embedded newlines", () => {

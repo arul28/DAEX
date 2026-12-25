@@ -157,20 +157,38 @@ function needsPowerShellCallOperator(command: string): boolean {
   return !/^[A-Za-z0-9_.:@+=,\\/-]+$/u.test(command);
 }
 
-/**
- * `-Force`, `--save-dev`, `-ErrorAction:Stop`: a program gets it the same with
- * or without quotes, but a cmdlet or a script reads a quoted `"-Force"` as a
- * value and never sets the switch.
- */
-const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_]+)?$/u;
+/** `echo` and `write` are `Write-Output`, and PowerShell reads all three without case. */
+const POWERSHELL_OUTPUT_COMMAND = /^(?:echo|write|write-output)$/iu;
 
 /**
  * PowerShell runs a script, a cmdlet or a function itself. It builds no native
  * command line, so text escaped for one arrives changed. `Verb-Noun` counts only
- * with its capitals: `docker-compose` is a program. `echo` is `Write-Output`.
+ * with its capitals: `docker-compose` is a program.
  */
 function isPowerShellOwnCommand(command: string): boolean {
-  return /\.ps1$/iu.test(command) || /^(?:[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*|echo|write)$/u.test(command);
+  return /\.ps1$/iu.test(command)
+    || POWERSHELL_OUTPUT_COMMAND.test(command)
+    || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
+}
+
+/**
+ * Whether an argument is a parameter that PowerShell must read, so it stays
+ * without quotes: a cmdlet or a script reads a quoted `"-Force"` as a value and
+ * never sets the switch.
+ * - `-Force`: for each command, because `rm` can be the alias of a cmdlet. A
+ *   program gets the same text with or without the quotes.
+ * - `-Confirm:$false`, `-Level:3`: only for PowerShell's own command. A program
+ *   would get `-Confirm:False`.
+ * - The words of an output command are text. Without quotes, `-v` is the start
+ *   of `-Verbose` and the command fails. Only the full name of one of the two
+ *   parameters of `Write-Output` is a parameter there.
+ */
+function isPowerShellParameter(command: string, arg: string): boolean {
+  if (POWERSHELL_OUTPUT_COMMAND.test(command)) {
+    return /^write-output$/iu.test(command) && /^-(?:InputObject|NoEnumerate)$/iu.test(arg);
+  }
+  return /^-[A-Za-z][A-Za-z0-9_-]*$/u.test(arg)
+    || (isPowerShellOwnCommand(command) && /^-[A-Za-z][A-Za-z0-9_-]*:(?:\$(?:true|false)|[A-Za-z0-9_]+)$/i.test(arg));
 }
 
 /**
@@ -197,7 +215,7 @@ function commandArrayToPowerShellLine(command: readonly string[], shellPath: str
     const nativeArgs = rest.map(quoteCrtCommandLineArg).join(" ");
     return `$env:${POWERSHELL_FIVE_NATIVE_ARGS_ENV} = ${quotePowerShellArg(nativeArgs, "standard")}; ${head} --% %${POWERSHELL_FIVE_NATIVE_ARGS_ENV}%`;
   }
-  return [head, ...rest.map((arg) => POWERSHELL_PARAMETER_NAME.test(arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
+  return [head, ...rest.map((arg) => isPowerShellParameter(executable, arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
 }
 
 /**

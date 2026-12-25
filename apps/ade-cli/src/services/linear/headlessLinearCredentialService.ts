@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { AccountVaultBridge } from "../../../../desktop/src/main/services/account/accountVaultBridge";
@@ -76,11 +77,16 @@ export function createHeadlessLinearCredentialService(args: {
   const tokenClientIdKey = "linear.tokenClientId.v1";
   let tokenOverride: string | null = null;
   /**
-   * The stored token that the one in memory replaces, when the store refused
-   * the change. `undefined`: the store could not be read then, so it is the
-   * first token that the store shows again.
+   * The whole connection that the store refused to save, or null when it
+   * refused a sign-out. It stays in use, because the stored one can hold a
+   * refresh token that Linear has spent. `undefined`: the store took the last change.
    */
-  let unreplacedToken: string | null | undefined = null;
+  let overrideCredential: LinearAccountCredential | null | undefined;
+  /**
+   * The stored token that `overrideCredential` replaces. `undefined`: the store
+   * could not be read then, so it is the first token that the store shows again.
+   */
+  let unreplacedToken: string | null | undefined;
   let tokenDecryptionFailed = false;
 
   const readCredential = (key: string): string | null => {
@@ -106,17 +112,21 @@ export function createHeadlessLinearCredentialService(args: {
     tokenDecryptionFailed = false;
   };
 
-  /** Changes the token in memory, then in the store. If the store refuses, the one in memory stays in use. */
-  const replaceToken = (
-    token: string,
-    write: () => void = () => writeCredential(tokenKey, token),
-  ): void => {
-    tokenOverride = token;
-    const stored = readCredential(tokenKey);
-    const unreadable = tokenDecryptionFailed || credentialStore.getLastReadState() === "unreadable";
-    unreplacedToken = unreadable ? undefined : stored;
+  /** After a read that found nothing: true when the store can still hold it (it did not open, or its drive is away). */
+  const storeIsUnreadable = (): boolean =>
+    tokenDecryptionFailed || credentialStore.getLastReadState() === "unreadable" || !fs.existsSync(secretsDir);
+
+  /** Changes the connection in memory, then in the store. If the store refuses, the one in memory stays in use. */
+  const replaceCredential = (credential: LinearAccountCredential | null, write: () => void): void => {
+    tokenOverride = credential?.token ?? "";
+    overrideCredential = credential;
+    unreplacedToken = readCredential(tokenKey) ?? (storeIsUnreadable() ? undefined : null);
     write();
-    unreplacedToken = null;
+    overrideCredential = undefined;
+  };
+
+  const deleteCredentials = (...keys: string[]): void => {
+    for (const key of keys) writeCredential(key, null);
   };
 
   const provenanceStore = createCredentialProvenanceStore({
@@ -157,7 +167,7 @@ export function createHeadlessLinearCredentialService(args: {
       [tokenExpiresAtKey]: oauth?.expiresAt,
       [tokenClientIdKey]: oauth?.clientId,
     };
-    replaceToken(record.token, () => {
+    replaceCredential(record, () => {
       credentialStore.updateSync((values) => {
         for (const [key, value] of Object.entries(next)) {
           if (value?.trim()) values[key] = value.trim();
@@ -170,10 +180,7 @@ export function createHeadlessLinearCredentialService(args: {
 
   const clearStoredCredential = (): void => {
     // The access token goes first: after a stop halfway, no connection is left.
-    replaceToken("");
-    for (const key of [authModeKey, refreshTokenKey, tokenClientIdKey, tokenExpiresAtKey]) {
-      writeCredential(key, null);
-    }
+    replaceCredential(null, () => deleteCredentials(tokenKey, authModeKey, refreshTokenKey, tokenClientIdKey, tokenExpiresAtKey));
     deleteCredentialProvenance(tokenKey);
     deleteCredentialProvenance(refreshTokenKey);
   };
@@ -254,14 +261,52 @@ export function createHeadlessLinearCredentialService(args: {
   };
 
   /**
-   * The connection in the store now. A sibling process can have renewed it, so
-   * a token in memory follows it. With none in memory, every read opens the store.
+   * The connection in use now. A sibling process can have renewed or removed
+   * the stored one, so the token in memory follows the store. A change that the
+   * store refused stays in use until a sibling changes the store.
    */
   const syncStoredCredential = (): LinearAccountCredential | null => {
     const stored = readStoredCredential();
-    if (stored && unreplacedToken === undefined) unreplacedToken = stored.token;
-    if (stored && tokenOverride !== null && stored.token !== unreplacedToken) tokenOverride = stored.token;
+    if (!stored && storeIsUnreadable()) return overrideCredential ?? null;
+    const storedToken = stored?.token ?? null;
+    if (overrideCredential !== undefined) {
+      if (unreplacedToken === undefined) unreplacedToken = storedToken;
+      if (storedToken === unreplacedToken) return overrideCredential;
+      overrideCredential = undefined;
+    }
+    if (tokenOverride !== null) tokenOverride = storedToken;
     return stored;
+  };
+
+  /** What `getStatus` and `getRefreshToken` say about the connection in use. */
+  const readConnectionDetails = () =>
+    overrideCredential !== undefined
+      ? {
+          authMode: overrideCredential?.authMode ?? null,
+          refreshToken: overrideCredential?.refreshToken ?? null,
+          expiresAt: overrideCredential?.expiresAt ?? null,
+        }
+      : {
+          authMode: readCredential(authModeKey),
+          refreshToken: readCredential(refreshTokenKey),
+          expiresAt: readCredential(tokenExpiresAtKey),
+        };
+
+  const disconnect = (): void => {
+    tokenRefresher.forgetOtherOwner();
+    clearStoredCredential();
+    accountSync.publish(null);
+  };
+
+  /** Saves a sign-in made here, which makes this machine the one that renews the grant. */
+  const saveDeviceCredential = (record: LinearAccountCredential): void => {
+    if (!record.token) return disconnect();
+    tokenRefresher.forgetOtherOwner();
+    writeStoredCredential(record);
+    setCredentialProvenance(tokenKey, deviceCredentialProvenance());
+    if (record.refreshToken) setCredentialProvenance(refreshTokenKey, deviceCredentialProvenance());
+    else deleteCredentialProvenance(refreshTokenKey);
+    accountSync.publish(record);
   };
 
   const tokenRefresher = createLinearTokenRefresher({
@@ -293,15 +338,16 @@ export function createHeadlessLinearCredentialService(args: {
     },
     getRefreshToken() {
       if (readToken().source === "env") return null;
-      return readCredential(authModeKey) === "oauth" ? readCredential(refreshTokenKey) : null;
+      const { authMode, refreshToken } = readConnectionDetails();
+      return authMode === "oauth" ? refreshToken : null;
     },
     getRefreshTokenProvenance() {
       return getCredentialProvenance(refreshTokenKey);
     },
     getStatus() {
       const { token, source } = readToken();
-      const storedAuthMode = readCredential(authModeKey);
-      const refreshTokenStored = Boolean(readCredential(refreshTokenKey));
+      const { authMode: storedAuthMode, refreshToken, expiresAt } = readConnectionDetails();
+      const refreshTokenStored = Boolean(refreshToken);
       const authMode = resolveAuthMode({ source, storedAuthMode, refreshTokenStored, hasToken: token.trim().length > 0 });
       return {
         tokenStored: token.trim().length > 0,
@@ -312,7 +358,7 @@ export function createHeadlessLinearCredentialService(args: {
         scopes: [],
         checkedAt: token.trim().length > 0 ? new Date().toISOString() : null,
         authMode,
-        tokenExpiresAt: readCredential(tokenExpiresAtKey),
+        tokenExpiresAt: expiresAt,
         refreshTokenStored,
         // The bundled ADE app client makes OAuth always available; a custom
         // client (if configured) takes precedence over it.
@@ -330,16 +376,7 @@ export function createHeadlessLinearCredentialService(args: {
       return token.trim();
     },
     setToken(nextToken: string) {
-      tokenRefresher.forgetOtherOwner();
-      const token = nextToken.trim();
-      replaceToken(token);
-      writeCredential(authModeKey, "manual");
-      writeCredential(refreshTokenKey, null);
-      writeCredential(tokenClientIdKey, null);
-      writeCredential(tokenExpiresAtKey, null);
-      setCredentialProvenance(tokenKey, deviceCredentialProvenance());
-      deleteCredentialProvenance(refreshTokenKey);
-      accountSync.publish(token ? { token, authMode: "manual", refreshToken: null, expiresAt: null } : null);
+      saveDeviceCredential({ token: nextToken.trim(), authMode: "manual", refreshToken: null, expiresAt: null });
     },
     setOAuthToken(args: {
       accessToken: string;
@@ -348,33 +385,15 @@ export function createHeadlessLinearCredentialService(args: {
       /** The client the code exchange went through with (proven). */
       clientId?: string | null;
     }) {
-      tokenRefresher.forgetOtherOwner();
-      const token = args.accessToken.trim();
-      replaceToken(token);
-      writeCredential(authModeKey, "oauth");
-      writeCredential(refreshTokenKey, args.refreshToken);
-      writeCredential(tokenExpiresAtKey, args.expiresAt);
-      writeCredential(tokenClientIdKey, args.clientId?.trim() || null);
-      setCredentialProvenance(tokenKey, deviceCredentialProvenance());
-      if (args.refreshToken?.trim()) {
-        setCredentialProvenance(refreshTokenKey, deviceCredentialProvenance());
-      } else {
-        deleteCredentialProvenance(refreshTokenKey);
-      }
-      // A sign-in here makes this machine the one that renews the grant.
-      accountSync.publish(token ? {
-        token,
+      saveDeviceCredential({
+        token: args.accessToken.trim(),
         authMode: "oauth",
         refreshToken: args.refreshToken?.trim() || null,
         expiresAt: args.expiresAt?.trim() || null,
         clientId: args.clientId?.trim() || null,
-      } : null);
+      });
     },
-    clearToken() {
-      tokenRefresher.forgetOtherOwner();
-      clearStoredCredential();
-      accountSync.publish(null);
-    },
+    clearToken: disconnect,
     hydrateFromVault,
     setOAuthClientCredentials(args: {
       clientId: string;
@@ -399,14 +418,11 @@ export function createHeadlessLinearCredentialService(args: {
       const tokenSource = getCredentialProvenance(tokenKey);
       const refreshSource = getCredentialProvenance(refreshTokenKey);
       if (tokenSource.source === "account") {
-        replaceToken("");
-        writeCredential(authModeKey, null);
-        writeCredential(tokenExpiresAtKey, null);
+        replaceCredential(null, () => deleteCredentials(tokenKey, authModeKey, tokenExpiresAtKey));
         deleteCredentialProvenance(tokenKey);
       }
       if (refreshSource.source === "account") {
-        writeCredential(refreshTokenKey, null);
-        writeCredential(tokenClientIdKey, null);
+        deleteCredentials(refreshTokenKey, tokenClientIdKey);
         deleteCredentialProvenance(refreshTokenKey);
       }
     },
