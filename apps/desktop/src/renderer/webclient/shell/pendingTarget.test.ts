@@ -31,6 +31,7 @@ describe("the page kept across a sign-in", () => {
   it.each([
     [`${APP}/settings`, "/settings"],
     [`${APP}/settings/?tab=integrations#github-connection`, "/settings?tab=integrations#github-connection"],
+    [`${APP}/settings?tab=integrations#add-mcp-context7`, "/settings?tab=integrations#add-mcp-context7"],
     [`${APP}/bots`, "/bots"],
     [`${APP}/activity`, "/activity"],
     [`${APP}/attention`, "/activity"],

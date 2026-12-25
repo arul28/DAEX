@@ -675,6 +675,7 @@ export class BrowserAccountClient {
       return this.getSnapshot();
     }
 
+    let exchanged = false;
     try {
       const token = await this.postToken(config, {
         grant_type: "authorization_code",
@@ -683,15 +684,19 @@ export class BrowserAccountClient {
         code_verifier: pending.verifier,
         redirect_uri: `${this.location.origin}/account/callback`,
       }, null);
+      exchanged = true;
       await this.setSession(token, config);
       this.writeSignedOutByUser(false);
       return await this.loadStartupMachines();
     } catch (error) {
-      await this.expireSession(
-        error instanceof TokenExchangeError && error.invalidatesSession
-          ? `${BRAND.NAME} account sign-in expired or was rejected. Try again.`
-          : `${BRAND.NAME} account sign-in couldn't finish. Check your connection and try again.`,
-      );
+      let reason = `${BRAND.NAME} account sign-in couldn't finish. Check your connection and try again.`;
+      if (exchanged) {
+        // The account said yes; this browser refused to store the session.
+        reason = `This browser couldn't save your ${BRAND.NAME} account sign-in. Allow site data for this page, or use another browser.`;
+      } else if (error instanceof TokenExchangeError && error.invalidatesSession) {
+        reason = `${BRAND.NAME} account sign-in expired or was rejected. Try again.`;
+      }
+      await this.expireSession(reason);
       return this.getSnapshot();
     }
   }

@@ -69,10 +69,10 @@ const stash = createLinkStash<DeeplinkTarget>({
 
 /**
  * The shape of a Settings tab id and of a card's anchor (`settingsManifest.ts`,
- * too large for the signed-out page): short lowercase words. No digits, so a
- * key or a token does not fit.
+ * too large for the signed-out page): short lowercase words, each with at most
+ * one digit at its end (`add-mcp-context7`). A key or a token does not fit.
  */
-const SETTINGS_SLUG = /^[a-z]{1,20}(?:-[a-z]{1,20})*$/;
+const SETTINGS_SLUG = /^[a-z]{1,20}\d?(?:-[a-z]{1,20}\d?)*$/;
 const SETTINGS_SLUG_MAX = 48;
 
 function settingsSlug(value: string | null): string | null {
