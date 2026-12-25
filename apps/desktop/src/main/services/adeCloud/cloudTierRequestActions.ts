@@ -86,7 +86,7 @@ const isOpen = ({ card }: AskedTierRequest): boolean => !cloudTierRequestAnswerO
  * it is told between turns.
  */
 function standingAnswer(asked: readonly AskedTierRequest[], sizeId: string): { request: CloudTierRequest; answer: CloudTierRequestAnswer } | null {
-  const last = asked.findLast((entry) => entry.request.toSizeId === sizeId && !isOpen(entry));
+  const last = asked.filter((entry) => entry.request.toSizeId === sizeId && !isOpen(entry)).at(-1);
   const answered = last ? cloudTierRequestAnswerOfCard(last.card) : null;
   if (!last || !answered || answered.outcome || last.personWroteSince || !isCloudTierRequestCurrent(last.card.updatedAt)) return null;
   return { request: last.request, answer: answered.answer };
@@ -146,9 +146,12 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         const cards = await deps.approvals?.readCards?.(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT) ?? [];
         const asked = requestsForComputer(cards, chatSessionId, box.instanceId);
         const open = asked.filter(isOpen);
-        const same = open.findLast(({ card, request }) => request.toSizeId === to.id && isCloudTierRequestCurrent(card.createdAt)) ?? null;
+        // An older DAEX could leave a card open behind a later one the person answered: that answer covers it.
+        const waiting = asked.slice(asked.map(isOpen).lastIndexOf(false) + 1);
+        const same = waiting.filter(({ card, request }) => request.toSizeId === to.id && isCloudTierRequestCurrent(card.createdAt)).at(-1) ?? null;
         const standing = same ? null : standingAnswer(asked, to.id);
         if (standing) {
+          await closeRequests(chatSessionId, open.filter((entry) => !waiting.includes(entry)));
           logger.info?.("cloud.tier_request_already_answered", { instanceId: box.instanceId, toSizeId: to.id, answer: standing.answer });
           return {
             requested: false,
@@ -180,7 +183,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
      * (`cloudTierRequestAgentMessage`): a wake when the person keeps the size
      * and when the change ends, a note for its next turn at the yes. The card
      * keeps what the agent was told, so a second report of it tells nothing.
-     * The first answer closes the chat's other open cards about the computer.
+     * The answer to an open card closes the chat's other open cards about the
+     * computer; one that comes late, for a closed card, leaves the current one.
      */
     async tier_request_answer(rawArgs?: unknown) {
       const args = record(rawArgs);
@@ -207,7 +211,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           const card = cards.find((entry) => entry.card.cardId === cloudTierRequestCardId(requestId))?.card ?? null;
           const request = card ? cloudTierRequestOfCard(card, chatSessionId) : null;
           if (!card || !request) throw new Error(`This chat has no such ${BRAND.CLOUD_NAME} size request.`);
-          const answeredBefore = isCloudTierRequestClosed(card) ? null : cloudTierRequestAnswerOfCard(card);
+          const answeredBefore = cloudTierRequestAnswerOfCard(card);
           // The yes that arrives after its change already ended changes nothing.
           if (!outcome && answer !== "dismiss" && answeredBefore?.outcome) return null;
           const told = cloudTierRequestToldKey(answer, outcome);

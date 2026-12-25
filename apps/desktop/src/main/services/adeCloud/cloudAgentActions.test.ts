@@ -1332,21 +1332,29 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(transcript.size).toBe(1);
     expect(JSON.stringify([...transcript.values()])).toContain("The tests need more");
 
-    // Another size replaces it.
+    // Another size replaces it, and a late report about the old one leaves the new one open.
     const bigger = await ask("xlarge");
     expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: first.requestId, answer: "now", outcome: "failed" });
+    expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
+    told.length = 0;
 
-    // A card an older DAEX left open too: one no closes both, and the agent hears it once.
-    await postCard("chat_1", buildCloudTierRequestCard(
+    // One no closes every open card, and the agent hears it once.
+    const leftOpen = buildCloudTierRequestCard(
       { requestId: "req_older", instanceId: "inst_1", computerName: "Fix login", fromSizeId: null, toSizeId: "xlarge", toLabel: "X-Large", reason: "Older", chatSessionId: "chat_1" },
       { from: null, rate: null },
-    ));
+    );
+    const answered = [...transcript];
+    transcript.clear();
+    await postCard("chat_1", leftOpen);
+    for (const [cardId, read] of answered) transcript.set(cardId, read);
     await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "dismiss" });
     expect(open()).toEqual([]);
     await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_older", answer: "dismiss" });
     expect(told).toHaveLength(1);
 
-    // The no stands for a repeat until the person writes in the chat again.
+    // The no stands for a repeat until the person writes in the chat again, also over a card an older DAEX left open behind it.
+    await postCard("chat_1", leftOpen);
     await expect(ask("xlarge")).resolves.toMatchObject({ requested: false, requestId: bigger.requestId, message: told[0] });
     expect(open()).toEqual([]);
     for (const read of transcript.values()) read.personWroteSince = true;
