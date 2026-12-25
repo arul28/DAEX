@@ -246,6 +246,59 @@ describe("unattended scheduled-work runaway cap", () => {
     second.dispose();
   });
 
+  it("keeps what the other of two brains paused, resumed, cancelled or added when it saves its own copy", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([wakeup()]);
+    const brain = async () => {
+      const fire = createFireMock();
+      const scheduler = createChatScheduledWorkScheduler({
+        loadState: () => cloneState(state),
+        saveState: (next) => { state = structuredClone(next); },
+        isGlobalPaused: () => false,
+        sessionState: () => "active",
+        claimFire: () => true,
+        fire,
+      });
+      await scheduler.start();
+      return { fire, scheduler };
+    };
+    const first = await brain();
+    const second = await brain();
+    const stored = (id: string) => requireState(state).schedules.find((row) => row.id === id);
+    let saves = 0;
+    // The second brain saves something of another chat.
+    const saveInSecond = async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await second.scheduler.upsert(wakeup({ id: `other-${saves += 1}`, sessionId: "session-2", fireAt: START + 60 * 60_000 }));
+    };
+
+    await first.scheduler.setSessionPaused("session-1", true);
+    await first.scheduler.upsert(wakeup({ id: "wake-new", fireAt: START + 60 * 60_000 }));
+    await saveInSecond();
+    expect(requireState(state).pausedSessionIds).toEqual(["session-1"]);
+    expect(stored("wake-new")).toMatchObject({ status: "paused" });
+    expect(second.scheduler.isSessionPaused("session-1")).toBe(true);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(second.fire).not.toHaveBeenCalled();
+
+    await first.scheduler.cancel("wake-1");
+    await first.scheduler.setSessionPaused("session-1", false);
+    await saveInSecond();
+    expect(requireState(state).pausedSessionIds).toEqual([]);
+    expect(stored("wake-1")).toMatchObject({ status: "cancelled" });
+    expect(stored("wake-new")).toMatchObject({ status: "scheduled" });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(second.fire).not.toHaveBeenCalled();
+
+    // Set again under the same id after the cancel: the first brain's old cancel does not end it.
+    await second.scheduler.upsert(wakeup({ fireAt: START + 30 * 60_000 }));
+    await first.scheduler.cancel("wake-new");
+    expect(stored("wake-1")).toMatchObject({ status: "scheduled", fireAt: START + 30 * 60_000 });
+    first.scheduler.dispose();
+    second.scheduler.dispose();
+  });
+
   it("auto-pauses a native Claude cron at the unattended runaway cap and requests native provider cancellation", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(START);

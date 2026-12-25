@@ -486,6 +486,8 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   };
 
   let directoryCache: { at: number; machines: AdeAccountMachine[] } | null = null;
+  /** Cloud computers seen in the list, with what it last said about them. */
+  const cloudMachines = new Map<string, NonNullable<AdeAccountMachine["cloud"]>>();
   const listAccountMachines = async (fresh = false): Promise<AdeAccountMachine[]> => {
     if (!fresh && directoryCache && Date.now() - directoryCache.at < DIRECTORY_CACHE_MS) {
       return directoryCache.machines;
@@ -503,8 +505,14 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
         `${BRAND.NAME} couldn't read your account's machines${listed.message ? `: ${listed.message}` : "."}`,
       );
     }
-    directoryCache = { at: Date.now(), machines: listed.machines };
-    return listed.machines;
+    // A list whose read of the cloud part failed leaves `cloud` out. A cloud computer stays one.
+    const machines = listed.machines.map((machine) => {
+      if (machine.cloud) cloudMachines.set(machine.machineKey, machine.cloud);
+      const known = cloudMachines.get(machine.machineKey);
+      return machine.cloud || !known ? machine : { ...machine, cloud: known };
+    });
+    directoryCache = { at: Date.now(), machines };
+    return machines;
   };
 
   const relayProof = async (): Promise<AccountRelayProof | null> => {

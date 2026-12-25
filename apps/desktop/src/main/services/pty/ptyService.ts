@@ -5292,6 +5292,8 @@ export function createPtyService({
         const filePath = path.join(claudeProjectDir, name);
         const stat = fs.statSync(filePath);
         if (hasStartedAt) {
+          // Last written before this window opened, so it started before it too: no need to open the file.
+          if (stat.mtimeMs < windowStartMs) continue;
           const firstLine = readJsonlFirstLine(filePath);
           if (!firstLine) continue;
           let firstRecord: Record<string, unknown>;
