@@ -678,21 +678,25 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   const emulationChains = new WeakMap<BrowserTabState, Promise<void>>();
   const emulationChangedAtMs = new WeakMap<BrowserTabState, number>();
 
-  const enqueueEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> => {
-    const previous = emulationChains.get(tab) ?? Promise.resolve();
-    const run = previous.then(task);
-    const settled = run.then(
-      () => {
-        emulationChangedAtMs.set(tab, Date.now());
-      },
-      () => undefined,
-    );
+  /** One at a time per tab. `idle` runs when nothing else waits behind this task. */
+  const inEmulationTurn = <T>(tab: BrowserTabState, task: () => Promise<T>, idle?: () => void): Promise<T> => {
+    const run = (emulationChains.get(tab) ?? Promise.resolve()).then(task);
+    const settled = run.then(() => undefined, () => undefined);
     emulationChains.set(tab, settled);
     void settled.finally(() => {
-      if (emulationChains.get(tab) === settled) emulationChains.delete(tab);
+      if (emulationChains.get(tab) !== settled) return;
+      emulationChains.delete(tab);
+      idle?.();
     });
     return run;
   };
+
+  const enqueueEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> =>
+    inEmulationTurn(tab, async () => {
+      const result = await task();
+      emulationChangedAtMs.set(tab, Date.now());
+      return result;
+    });
 
   const settleEmulation = async (tab: BrowserTabState): Promise<void> => {
     await (emulationChains.get(tab) ?? Promise.resolve());
@@ -719,17 +723,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
    * device metrics, renders, and puts them back, so an override that lands in
    * between is lost, and the page stays at the old size.
    */
-  const withSteadyEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> => {
-    const run = (emulationChains.get(tab) ?? Promise.resolve()).then(task);
-    const settled = run.then(() => undefined, () => undefined);
-    emulationChains.set(tab, settled);
-    void settled.finally(() => {
-      if (emulationChains.get(tab) !== settled) return;
-      emulationChains.delete(tab);
-      syncEmulationScale(tab);
-    });
-    return run;
-  };
+  const withSteadyEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> =>
+    inEmulationTurn(tab, task, () => syncEmulationScale(tab));
 
   /**
    * Re-applies the tab's override after a navigation or fit-scale resize.

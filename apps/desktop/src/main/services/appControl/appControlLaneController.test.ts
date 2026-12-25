@@ -7,14 +7,17 @@ function fakePtyService() {
   const live = new Set<string>();
   const signals: string[] = [];
   let next = 1;
+  const opening = { hold: Promise.resolve() };
   return {
     signals,
+    opening,
     exit: (sessionId: string) => {
       live.delete(sessionId);
       for (const listener of [...exitListeners]) listener({ sessionId, exitCode: 0 });
     },
     service: {
       create: async () => {
+        await opening.hold;
         const sessionId = `terminal-${next++}`;
         live.add(sessionId);
         return { sessionId, ptyId: `pty-${sessionId}`, pid: null };
@@ -89,6 +92,19 @@ describe("an App Control app that is being stopped", () => {
     expect(controller.getSession()).toMatchObject({ id: next.id, status: "running" });
     expect(pty.signals.filter((signal) => signal.startsWith("terminal-2"))).toEqual([]);
     await settle(controller.stop({ force: true }));
+  });
+
+  it("ends an app whose terminal opened after the lane closed", async () => {
+    const { pty, controller } = setup();
+    let open!: () => void;
+    pty.opening.hold = new Promise((resolve) => { open = resolve; });
+    const launch = controller.launch(app);
+    launch.catch(() => {});
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    controller.dispose();
+    open();
+    await expect(settle(launch)).rejects.toThrow();
+    expect(pty.signals).toEqual(["terminal-1 SIGKILL"]);
   });
 
   it("does not end the app that took its place when its own slower stop finishes", async () => {

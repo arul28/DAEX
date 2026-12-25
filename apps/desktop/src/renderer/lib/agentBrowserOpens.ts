@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import type { BuiltInBrowserProjectScopeArgs } from "../../shared/types/builtInBrowser";
-import { browserOpenRequestMatchesOwner } from "./pendingRemoteBrowserOpens";
+import { normalizePathForComparison } from "./pathUtils";
 import { useLatestCallback } from "./stableIdentity";
 import { WORK_TOOL_SHOW_HOLD_TTL_MS } from "./workToolShowRequests";
 
@@ -23,6 +23,21 @@ type AgentOpen = {
 };
 type Owner = { sessionId: string | null; laneId: string | null };
 
+/**
+ * Whether this desktop's own browser was asked for by an agent the owner shows.
+ * A chat is matched by its id alone; a caller with no chat (an agent in a plain
+ * terminal) by its lane, exactly, so a chat with no lane never answers for one.
+ */
+export function browserOpenRequestMatchesOwner(
+  request: { chatSessionId: string | null; laneId: string | null },
+  owner: { sessionId: string | null; laneId: string | null },
+): boolean {
+  if (request.chatSessionId) return request.chatSessionId === owner.sessionId;
+  return request.laneId != null && request.laneId === owner.laneId;
+}
+
+const rootKey = (root: string | null | undefined): string | null => (root?.trim() ? normalizePathForComparison(root) : null);
+
 const HOLD_CAP = 16;
 let holds: AgentOpen[] = [];
 /** The panes that can show the browser now; each takes what is held for it. */
@@ -33,14 +48,16 @@ export function holdAgentBrowserOpens(): () => void {
   const stop = window.ade?.builtInBrowser?.onEvent?.((event) => {
     if (event.type !== "open-request" || (!event.chatSessionId && !event.laneId)) return;
     const next: AgentOpen = {
-      projectRoot: event.status.collectionProjectRoot ?? null,
+      projectRoot: rootKey(event.status.collectionProjectRoot),
       tabId: event.tabId,
       laneId: event.laneId,
       chatSessionId: event.chatSessionId,
       askedAtMs: Date.now(),
     };
-    const asker = (open: AgentOpen): string => JSON.stringify([open.projectRoot, open.chatSessionId ?? { lane: open.laneId }]);
-    holds = [...holds.filter((held) => asker(held) !== asker(next)), next].slice(-HOLD_CAP);
+    // One per chat, or per lane for an agent with no chat: the newest.
+    const fromSameAgent = (held: AgentOpen): boolean => held.projectRoot === next.projectRoot
+      && held.chatSessionId === next.chatSessionId && (next.chatSessionId != null || held.laneId === next.laneId);
+    holds = [...holds.filter((held) => !fromSameAgent(held)), next].slice(-HOLD_CAP);
     for (const take of [...panes]) take();
   });
   return () => stop?.();
@@ -66,7 +83,7 @@ export function useAgentBrowserOpens({ enabled, sessionId, laneId, scope, onOpen
   useEffect(() => {
     if (!enabled) return undefined;
     const take = (): void => {
-      const asked = takeAgentBrowserOpen(scope.projectRoot ?? null, { sessionId, laneId });
+      const asked = takeAgentBrowserOpen(rootKey(scope.projectRoot), { sessionId, laneId });
       if (!asked) return;
       open();
       if (!asked.tabId) return;

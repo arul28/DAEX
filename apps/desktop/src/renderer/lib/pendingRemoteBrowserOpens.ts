@@ -101,19 +101,6 @@ export function remoteBrowserOpenMatchesOwner(
   return true;
 }
 
-/**
- * Whether this desktop's own browser was asked for by an agent the owner shows.
- * A chat is matched by its id alone; a caller with no chat (an agent in a plain
- * terminal) by its lane, exactly, so a chat with no lane never answers for one.
- */
-export function browserOpenRequestMatchesOwner(
-  request: { chatSessionId: string | null; laneId: string | null },
-  owner: { sessionId: string | null; laneId: string | null },
-): boolean {
-  if (request.chatSessionId) return request.chatSessionId === owner.sessionId;
-  return request.laneId != null && request.laneId === owner.laneId;
-}
-
 export function holdRemoteBrowserOpen(
   pin: { key: string } | null | undefined,
   request: BuiltInBrowserRemoteRequest,

@@ -1028,7 +1028,7 @@ function(inputArg) {
       href: tagName === "a" ? node.href : null,
       disabled: disabledFor(node) || node.getAttribute("aria-disabled") === "true",
       ...(covered ? { covered: true, coveredBy: reach.blocker } : {}),
-      ...(wholePage ? { offscreen: !rectInView(rect) } : {}),
+      ...(wholePage ? { offscreen: !isInShownFrame(ctx) || !rectInView(rect) } : {}),
       ...(fadingOut ? { fadingOut: true } : {}),
       mixed: Boolean(mixed),
       checked: mixed ? null : ["true", "false"].includes(ariaChecked)
@@ -1202,24 +1202,27 @@ function(inputArg) {
     ? ("dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]"
       + (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("selector(:popover-open)") ? ",:popover-open" : ""))
     : "";
-  const collectContexts = (root, doc, win, offsetX, offsetY, framePath, shadowPath, depth) => {
+  // host: the frame the root is in, null for the page itself. A frame out of
+  // view clips what it holds, wherever its content would be drawn.
+  const isInShownFrame = (ctx) => !ctx.host || ctx.host.inView;
+  const collectContexts = (root, doc, win, offsetX, offsetY, framePath, shadowPath, depth, host) => {
     if (!root || typeof root.querySelectorAll !== "function" || depth > 8) return;
-    const ctx = { root, doc, win, offsetX, offsetY, framePath, shadowPath };
+    const ctx = { root, doc, win, offsetX, offsetY, framePath, shadowPath, host };
     contexts.push(ctx);
     const isTopDocumentRoot = depth === 0 && root === document;
-    for (const host of Array.from(root.querySelectorAll("*"))) {
-      if (host.shadowRoot) {
+    for (const element of Array.from(root.querySelectorAll("*"))) {
+      if (element.shadowRoot) {
         if (includePageGuard && isTopDocumentRoot) {
-          pageGuardShadowRoots.push(host.shadowRoot);
+          pageGuardShadowRoots.push(element.shadowRoot);
         }
-        collectContexts(host.shadowRoot, host.ownerDocument || doc, win, offsetX, offsetY, framePath, shadowPath.concat(selectorFor(host)), depth + 1);
+        collectContexts(element.shadowRoot, element.ownerDocument || doc, win, offsetX, offsetY, framePath, shadowPath.concat(selectorFor(element)), depth + 1, host);
       }
-      if (includePageGuard && isTopDocumentRoot && !pageGuardOverflow && host.matches(dialogSelector)) {
-        if (host.getClientRects().length && (getComputedStyle(host).visibility !== "hidden")) {
+      if (includePageGuard && isTopDocumentRoot && !pageGuardOverflow && element.matches(dialogSelector)) {
+        if (element.getClientRects().length && (getComputedStyle(element).visibility !== "hidden")) {
           pageGuardDialogs.push([
-            host.getAttribute("role") || host.tagName,
-            String(host.id || "").slice(0, 80),
-            (host.getAttribute("aria-label") || host.innerText || "").trim().slice(0, 160),
+            element.getAttribute("role") || element.tagName,
+            String(element.id || "").slice(0, 80),
+            (element.getAttribute("aria-label") || element.innerText || "").trim().slice(0, 160),
           ]);
           if (pageGuardDialogs.length > 16) pageGuardOverflow = true;
         }
@@ -1245,11 +1248,12 @@ function(inputArg) {
         frameRect.y,
         framePath.concat(index),
         shadowPath,
-        depth + 1
+        depth + 1,
+        { node: frameElement, ctx, inView: isInShownFrame(ctx) && rectInView(frameRect) }
       );
     });
   };
-  collectContexts(document, document, window, 0, 0, [], [], 0);
+  collectContexts(document, document, window, 0, 0, [], [], 0, null);
   if (includePageGuard && !pageGuardOverflow && pageGuardShadowRoots.length > 0) {
     // Match standalone PAGE_GUARD breadth-first shadow-root order and unbounded shadow depth.
     for (const shadowRoot of pageGuardShadowRoots) {
@@ -1289,7 +1293,12 @@ function(inputArg) {
     } catch {}
     return false;
   };
+  // How full a list may be before bare clickable tiles are left out. Fixed per
+  // list, not taken from the caller: a click numbers the same list again.
+  const TILE_LIMIT_IN_VIEW = 120;
+  const TILE_LIMIT_WHOLE_PAGE = 200;
   const stableElements = (whole) => {
+    const tileLimit = whole ? TILE_LIMIT_WHOLE_PAGE : TILE_LIMIT_IN_VIEW;
     const seen = new Set();
     const elements = [];
     const pushIfVisible = (node, ctx) => {
@@ -1302,6 +1311,7 @@ function(inputArg) {
       return true;
     };
     for (const ctx of contexts) {
+      if (!whole && !isInShownFrame(ctx)) continue;
       for (const raw of Array.from(ctx.root.querySelectorAll(interactiveSelector))) {
         const node = actionableElement(raw);
         pushIfVisible(node, ctx);
@@ -1327,7 +1337,7 @@ function(inputArg) {
           || (parent && computedStyleFor(parent, ctx)?.cursor === "pointer");
         if (clickable && pushIfVisible(svg, ctx)) extras += 1;
       }
-      if (elements.length < maxElements) {
+      if (elements.length < tileLimit) {
         for (const el of Array.from(ctx.root.querySelectorAll("div,span,p,li"))) {
           if (extras >= 40) break;
           if (seen.has(el) || el.closest(interactiveSelector)) continue;
@@ -1752,6 +1762,13 @@ function(inputArg) {
     target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     scrolledIntoView = true;
     clearLayoutCaches();
+    // The scroll can move the frames too. An outer one is always listed first.
+    for (const ctx of contexts) {
+      const frameRect = ctx.host ? rectFor(ctx.host.node, ctx.host.ctx) : null;
+      if (!frameRect) continue;
+      ctx.offsetX = frameRect.x;
+      ctx.offsetY = frameRect.y;
+    }
   }
   let postScrollHiddenReason = null;
   if (target && !isLocateMatchVisible(target, targetContext)) {

@@ -365,14 +365,16 @@ async function main() {
     terminateChild(electron, "SIGTERM");
   };
 
-  let lastReadyMarkerMtimeMs = initialReadyMarkerStat.mtimeMs;
-  fs.watchFile(mainReadyMarker, { interval: 250 }, (curr) => {
-    if (shuttingDown) return;
-    if (!curr || curr.nlink === 0) return;
-    if (curr.mtimeMs <= lastReadyMarkerMtimeMs) return;
-    lastReadyMarkerMtimeMs = curr.mtimeMs;
-    requestElectronRestart("main build completed");
-  });
+  if (watchMain) {
+    let lastReadyMarkerMtimeMs = initialReadyMarkerStat.mtimeMs;
+    fs.watchFile(mainReadyMarker, { interval: 250 }, (curr) => {
+      if (shuttingDown) return;
+      if (!curr || curr.nlink === 0) return;
+      if (curr.mtimeMs <= lastReadyMarkerMtimeMs) return;
+      lastReadyMarkerMtimeMs = curr.mtimeMs;
+      requestElectronRestart("main build completed");
+    });
+  }
 
   launchElectron();
 }

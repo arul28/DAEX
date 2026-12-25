@@ -73,7 +73,7 @@ import { showToast } from "../app/toast/toastStore";
 import { fgTint } from "../lanes/laneDesignTokens";
 import { cssZoomOf } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { browserOpenRequestMatchesOwner } from "../../lib/pendingRemoteBrowserOpens";
+import { browserOpenRequestMatchesOwner } from "../../lib/agentBrowserOpens";
 import { useTicker } from "../../lib/ticker";
 import { useAndroidLaneDeviceCard } from "../android/useAndroidLaneDeviceCard";
 import { useAndroidRecording } from "../android/useAndroidRecording";

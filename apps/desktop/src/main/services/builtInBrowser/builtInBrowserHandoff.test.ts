@@ -347,6 +347,48 @@ describe("built-in browser — agents beside the person", () => {
     }
   });
 
+  it("loads an outside AI app's pages in a tab of its own, until the person uses that tab", async () => {
+    const { service } = attachedService();
+    try {
+      const user = await service.createTab({ url: "https://draft.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const app = { agentCaller: true };
+      const first = await service.navigate({ ...app, url: "https://app.test/1" });
+      await service.switchTab({ tabId: user.targetTabId! });
+      expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
+      await service.navigate({ tabId: first.targetTabId, url: "https://mine.test" });
+      const next = await service.navigate({ ...app, url: "https://app.test/3" });
+      expect(next.targetTabId).not.toBe(first.targetTabId);
+      expect(service.getStatus().tabs.map((tab) => tab.url))
+        .toEqual(["https://draft.test/", "https://mine.test/", "https://app.test/3"]);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("sends an agent's commands to the tab it moved on to behind the page in front", async () => {
+    const { service } = attachedService();
+    try {
+      await service.createTab({ url: "https://start.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+      const works = async () => (await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true, activate: false })).targetTabId;
+      const a = await service.navigate({ ...agent, url: "https://a.test", newTab: true, activate: false });
+      const b = await service.navigate({ ...agent, url: "https://b.test", newTab: true, activate: false });
+      // The person reads the agent's second page: it stays in front when the agent goes back to the first.
+      await service.switchTab({ tabId: b.targetTabId! });
+      await service.switchTab({ ...agent, tabId: a.targetTabId! });
+      expect(service.getStatus().activeTabId).toBe(b.targetTabId);
+      expect(await works()).toBe(a.targetTabId);
+      // Opened again by the person, the page in front is the agent's current one once more.
+      await service.switchTab({ tabId: a.targetTabId! });
+      await service.switchTab({ tabId: b.targetTabId! });
+      expect(await works()).toBe(b.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("keeps an agent's popups, panel requests and keyboard focus away from the person's page", async () => {
     const { service, win, collector } = attachedService();
     const popupFrom = (wc: (typeof fakes.webContentsInstances)[number] | undefined, url: string) => {

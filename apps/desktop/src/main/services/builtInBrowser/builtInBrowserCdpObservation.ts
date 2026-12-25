@@ -11,6 +11,7 @@ import {
   frameTransformFromBox,
   type CdpBoxModelResponse,
 } from "../shared/cdpFrameTransform";
+import { normalizeDimension } from "./builtInBrowserConstants";
 import {
   attachAllCrossSiteIframeTargets,
   attachCrossSiteIframeTarget,
@@ -87,6 +88,43 @@ export function isAllowedSupplementalIframe(
   } catch {
     return false;
   }
+}
+
+/**
+ * Where the center of a sandboxed frame's control is now. Its place was read
+ * against the frame's, which moves when the page scrolls, so this scrolls the
+ * control into the window and moves the point by as much as the frame moved.
+ */
+export async function cdpFrameTargetCenter(
+  send: SendDebuggerCommand,
+  wc: WebContents,
+  element: BuiltInBrowserElementSnapshot,
+): Promise<{ x: number; y: number }> {
+  const listedAt = element.cdpFrameOrigin ?? null;
+  await send(wc, "DOM.enable").catch(() => {});
+  const owner = await send<{ backendNodeId?: number }>(wc, "DOM.getFrameOwner", {
+    frameId: element.cdpFrameId!,
+  }).catch(() => null);
+  const backendNodeId = owner?.backendNodeId;
+  let box: CdpQuadBounds | null = null;
+  if (typeof backendNodeId === "number") {
+    if (listedAt) {
+      await send(wc, "DOM.scrollIntoViewIfNeeded", {
+        backendNodeId,
+        rect: { ...element.frame, x: element.frame.x - listedAt.x, y: element.frame.y - listedAt.y },
+      }).catch(() => {});
+    }
+    const measured = await send<{ model?: { content?: number[] } }>(wc, "DOM.getBoxModel", { backendNodeId }).catch(() => null);
+    box = cdpQuadBounds(measured?.model?.content);
+  }
+  if (box && (box.width <= 0 || box.height <= 0)) {
+    throw new Error("Observed iframe element is no longer visible. Observe again before acting.");
+  }
+  const moved = box && listedAt ? { x: box.x - listedAt.x, y: box.y - listedAt.y } : { x: 0, y: 0 };
+  return {
+    x: normalizeDimension(element.center.x + moved.x),
+    y: normalizeDimension(element.center.y + moved.y),
+  };
 }
 
 export type CollectCdpSupplementalDeps = {

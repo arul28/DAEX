@@ -286,6 +286,7 @@ describe("action effect", () => {
     extraNodes: FakeNode[] = [],
     controls: FakeNode[] = [activeNode],
     scrollY = 0,
+    frames: FakeNode[] = [],
   ) => {
     const body = { innerText: "Sign in", nodeType: 1, tagName: "BODY" };
     const documentElement = { nodeType: 1, tagName: "HTML" };
@@ -295,13 +296,13 @@ describe("action effect", () => {
       body,
       documentElement,
       activeElement: activeNode,
-      querySelectorAll: (sel: string) => (sel === "*" ? extraNodes : sel.includes("input") ? controls : []),
+      querySelectorAll: (sel: string) => (sel === "*" ? extraNodes : sel.startsWith("iframe") ? frames : sel.includes("input") ? controls : []),
       querySelector: () => activeNode,
       getElementById: () => null,
       elementFromPoint: () => activeNode,
     };
     activeNode.ownerDocument = fakeDoc;
-    for (const n of [...extraNodes, ...controls]) n.ownerDocument = fakeDoc;
+    for (const n of [...extraNodes, ...controls, ...frames]) n.ownerDocument = fakeDoc;
     const fakeWin = {
       innerWidth: 1280,
       innerHeight: 800,
@@ -357,10 +358,18 @@ describe("action effect", () => {
       getBoundingClientRect: () => ({ x: 0, y, left: 0, top: y, right: 100, bottom: y + 20, width: 100, height: 20 }),
     }), { contains: () => true });
     const controls = [at("above", -500), at("first", 40), at("second", 80), at("below", 2_000)];
+    // Drawn where the window is, but its frame has scrolled away.
+    const framed = at("framed", 660);
+    const frameDocument = {
+      documentElement: {}, elementFromPoint: () => framed,
+      querySelectorAll: (sel: string) => (sel.includes("input") ? [framed] : []),
+    };
+    framed.ownerDocument = frameDocument;
+    const scrolledAway = Object.assign(at("frame", -600), { contentDocument: frameDocument });
     const labels = (payload: Record<string, unknown>) =>
-      normalizeAgentDomSnapshot(runCollector(controls[1]!, payload, [], controls, 500).snapshot)!.elements.map((element) => element.label);
+      normalizeAgentDomSnapshot(runCollector(controls[1]!, payload, [], controls, 500, [scrolledAway]).snapshot)!.elements.map((element) => element.label);
     expect(labels({ maxElements: 10 })).toEqual(["first", "second"]);
-    expect(labels({ maxElements: 10, wholePage: true })).toEqual(["first", "second", "above", "below"]);
+    expect(labels({ maxElements: 10, wholePage: true })).toEqual(["first", "second", "above", "framed", "below"]);
     // A long page never cuts off what is on screen.
     expect(labels({ maxElements: 2, wholePage: true })).toEqual(["first", "second"]);
   });

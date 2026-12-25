@@ -2067,7 +2067,9 @@ export function createAppControlLaneController(context: AppControlLaneController
         args.logger.debug("app_control.stop_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     }
-    if (launchedAppPid && !replaced()) {
+    // Also when a new app has taken over: this is the old one's own process, and
+    // one that hangs while quitting has left the tree the new stop looks in.
+    if (launchedAppPid) {
       await killProcessTreeIfAlive(launchedAppPid, {
         force: stopArgs.force === true,
         graceMs: stopArgs.force ? 250 : 1_000,
@@ -2104,6 +2106,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     while (!disposed && leaving && activeSession?.id === leaving && activeSession.status === "stopping" && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
+    throwIfDisposed();
     return !activeSession || ["exited", "failed", "stopped"].includes(activeSession.status)
       || (activeSession.id === leaving && activeSession.status === "stopping");
   };
@@ -2186,7 +2189,6 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (!launchArgs.force && !(await sessionIsReplaceable())) {
       throw new AdeExpectedError("App Control already has an active session on this lane. Pass --force to replace it.", "user");
     }
-    throwIfDisposed();
     if (!args.ptyService) {
       throw new Error(`App Control terminal launch requires the ${BRAND.NAME} terminal service.`);
     }
@@ -2383,6 +2385,11 @@ export function createAppControlLaneController(context: AppControlLaneController
         // launch still runs, in a new row under the same id.
         ...(reuseShellId ? { sessionId: reuseShellId, allowNewSessionId: true, freshRun: true } : {}),
       });
+      if (disposed) {
+        // The lane closed while the terminal opened: nothing else would end the app.
+        ptyService.signalTerminal({ terminalId: terminal.sessionId, signal: "SIGKILL" });
+        throwIfDisposed();
+      }
       const updated = updateSession({
         pid: terminal.pid ?? null,
         terminalSessionId: terminal.sessionId,

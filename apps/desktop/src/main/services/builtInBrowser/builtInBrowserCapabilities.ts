@@ -17,7 +17,7 @@ import type {
   BuiltInBrowserRecordingFps,
 } from "../../../shared/types";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
-import { isPathInside, pathKey } from "../shared/pathCompare";
+import { isPathInside, pathKey, pathsEqual } from "../shared/pathCompare";
 
 /**
  * Pure helpers behind the browser capability surface (zoom, the opt-in full
@@ -550,9 +550,8 @@ function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readon
 
 /** Where a file can be put so that an upload may read it. */
 function uploadFolderHint(roots: readonly string[]): string {
-  const adeDirs: readonly string[] = ADE_DIR_NAMES;
-  const temporary = roots.filter((root) =>
-    root === path.resolve(tmpdir()) || (path.basename(root) === "tmp" && adeDirs.includes(path.basename(path.dirname(root)))));
+  const temporary = roots.filter((root) => pathsEqual(root, path.resolve(tmpdir()))
+    || ADE_DIR_NAMES.some((dir) => pathsEqual(root, path.join(path.dirname(path.dirname(root)), dir, "tmp"))));
   return temporary.join(" or ") || roots[0] || "the project";
 }
 

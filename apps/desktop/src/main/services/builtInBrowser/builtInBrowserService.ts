@@ -235,7 +235,14 @@ import {
   narrowPageHint,
   tabUsesRecordingViewport,
 } from "./builtInBrowserRecordingViewport";
-import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "./builtInBrowserSettle";
+import {
+  ENTRANCE_ANIMATION_BUDGET_MS,
+  entranceAnimationsEnd,
+  pageGuard,
+  settleDomPage,
+  settlePage,
+  validatePageGuardValue,
+} from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
 import { createBuiltInBrowserLiveView, type BuiltInBrowserLiveTab } from "./builtInBrowserLiveView";
 import { startBrowserLocalPreview } from "./builtInBrowserLocalPreview";
@@ -253,7 +260,7 @@ import {
   createBrowserHitTester,
   INSPECT_FRAME_BINDING_NAME,
 } from "./builtInBrowserHitTest";
-import { cdpQuadBounds, collectCdpSupplementalElements } from "./builtInBrowserCdpObservation";
+import { cdpFrameTargetCenter, cdpQuadBounds, collectCdpSupplementalElements } from "./builtInBrowserCdpObservation";
 import { parseDemoStepFocus, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
 import type {
   ComputerUseArtifactIngestionRequest,
@@ -441,9 +448,6 @@ const HIDDEN_TAB_RETRY_DELAYS_MS = [100, 200, 300, 400] as const;
  * gives it a few frames of the current page first.
  */
 const HIDDEN_TAB_REPARK_SETTLE_MS = 50;
-/** The longest an off-screen capture waits for the page's own animations to end, and for scripted ones. */
-const ENTRANCE_ANIMATION_BUDGET_MS = 800;
-const SCRIPTED_ENTRANCE_BUDGET_MS = 400;
 /** Width the blank check downsizes a capture to (a full 2x bitmap is ~16 MB). */
 const BLANK_CHECK_WIDTH = 64;
 const EPHEMERAL_IMAGE_MAX_WIDTH = 1_024;
@@ -846,6 +850,12 @@ export type BrowserTabState = {
    * goes to the owner's newest.
    */
   agentCurrentAtMs: number;
+  /**
+   * The tab that stayed in front when its agent moved on to this one. While
+   * that tab is in front, this is the one the agent's commands go to, even
+   * when the front one is attached to its chat too.
+   */
+  agentChosenOverTabId: string | null;
 };
 
 /**
@@ -3150,9 +3160,13 @@ function createBuiltInBrowserWindowService(args: {
   let lastBrowserInput = -Infinity;
   type BrowserCaller = Pick<BuiltInBrowserClaimArgs, "laneId" | "chatSessionId" | "agentCaller">;
   /** An agent with a chat or a lane, which can own tabs. */
-  const isAgentCall = (input: BrowserCaller): boolean => Boolean(input.chatSessionId || input.laneId);
-  /** Not an agent of this app, and not an outside AI app (which carries no chat or lane). */
-  const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && input.agentCaller !== true;
+  const isAgentCall = (input: BrowserCaller): boolean =>
+    Boolean(stringOrNull(input.chatSessionId) || stringOrNull(input.laneId));
+  /** An AI app outside this one: an agent with no chat or lane to own a tab. */
+  const isOutsideAppCall = (input: BrowserCaller): boolean => !isAgentCall(input) && input.agentCaller === true;
+  const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && !isOutsideAppCall(input);
+  /** What outside apps opened, until the person uses it. Their commands go here, not to the person's page. */
+  const outsideAppTabs = new WeakSet<BrowserTabState>();
   const noteHumanChromeAction = (input?: BrowserCaller | null): void => {
     if (visible && isPersonCall(input ?? {})) lastBrowserInput = Date.now();
   };
@@ -3173,7 +3187,10 @@ function createBuiltInBrowserWindowService(args: {
     return isAgentWorkTab(front) && tabMatchesOwnerInput(front, input)
       && !inspecting && !(visible && Date.now() - lastBrowserInput <= 5_000);
   };
-  const followNewTab = (input: BuiltInBrowserCreateTabArgs) => {
+  /** Whether the tab this call opens or loads becomes the one in front. */
+  const mayComeToFront = (
+    input: BrowserCaller & Pick<BuiltInBrowserCreateTabArgs, "background" | "openPanel" | "activate">,
+  ): boolean => {
     if (!activeTabId) return true;
     if (input.background === true) return false;
     if (isAgentCall(input) && (visible || input.openPanel === true || input.activate === false)) {
@@ -3713,8 +3730,9 @@ function createBuiltInBrowserWindowService(args: {
    */
   const stampOpenedBy = (
     tab: BrowserTabState,
-    input: { laneId?: string | null; chatSessionId?: string | null },
+    input: BrowserCaller,
   ): void => {
+    if (isOutsideAppCall(input)) outsideAppTabs.add(tab);
     const chatSessionId = stringOrNull(input.chatSessionId);
     const laneId = stringOrNull(input.laneId);
     tab.openedBy = chatSessionId || laneId ? "chat" : "human";
@@ -3729,6 +3747,7 @@ function createBuiltInBrowserWindowService(args: {
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
     to.keptByPerson = from.keptByPerson;
+    if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
   };
 
   /**
@@ -3783,6 +3802,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
+    outsideAppTabs.delete(tab);
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
     tab.ownerLaneId = null;
@@ -4067,16 +4087,29 @@ function createBuiltInBrowserWindowService(args: {
     accept: (tab: BrowserTabState) => boolean = () => true,
   ): BrowserTabState | null => {
     pruneDestroyedTabs();
-    const matches = (entry: BrowserTabState): boolean => tabMatchesOwnerInput(entry, input) && accept(entry);
-    // Prefer the tab the user most recently activated for this lane; otherwise
-    // fall back to the caller's current tab: the newest, or the one it switched
-    // to since, so a lane with several owned tabs doesn't keep driving the oldest.
+    const matches = (entry: BrowserTabState): boolean => accept(entry)
+      && (isOutsideAppCall(input) ? outsideAppTabs.has(entry) : tabMatchesOwnerInput(entry, input));
+    // The tab the agent moved on to behind the one in front. Otherwise prefer
+    // the tab the user most recently activated for this lane, then the
+    // caller's current one, so a lane with several owned tabs doesn't keep
+    // driving the oldest.
+    const chosen = tabs.find((entry) => entry.agentChosenOverTabId != null && entry.agentChosenOverTabId === activeTabId && matches(entry));
+    if (chosen) return chosen;
     const current = activeTab();
     if (current && matches(current)) return current;
     return tabs.filter(matches).reduce<BrowserTabState | null>(
       (best, tab) => (best && best.agentCurrentAtMs > tab.agentCurrentAtMs ? best : tab),
       null,
     );
+  };
+
+  /** The agent works in this tab from now on; `frontTabId` is the tab left in front of it, if any. */
+  const setAgentCurrentTab = (tab: BrowserTabState, input: BuiltInBrowserClaimArgs, frontTabId: string | null): void => {
+    for (const entry of tabs) {
+      if (tabMatchesOwnerInput(entry, input)) entry.agentChosenOverTabId = null;
+    }
+    tab.agentChosenOverTabId = frontTabId;
+    tab.agentCurrentAtMs = Date.now();
   };
 
   const clearSelectionInternal = (): void => {
@@ -5131,7 +5164,7 @@ function createBuiltInBrowserWindowService(args: {
           const nextView = popupWebContents
             ? new WebContentsView({ webContents: popupWebContents })
             : new WebContentsView({ webPreferences: browserWebPreferences(opener?.isolation?.partition) });
-          const tab = createPopupTabStateFromView(popupUrl, opener, nextView, { activate });
+          const tab = createPopupTabStateFromView(opener, nextView, { activate });
           if (!popupWebContents) {
             void loadUrlSafely(tab.webContents, popupUrl).catch((error) => {
               emitError(new Error(`Could not load deferred browser popup: ${errorMessage(error)}`));
@@ -5314,8 +5347,9 @@ function createBuiltInBrowserWindowService(args: {
       if (tab.agentActionsInFlight > 0) return;
       if (tab.lastAgentInputAtMs != null && Date.now() - tab.lastAgentInputAtMs < AGENT_INPUT_QUIET_MS) return;
       lastBrowserInput = Date.now();
-      if (tab.keptByPerson || tab.openedBy !== "chat" || !win || win.isDestroyed() || !win.isFocused()) return;
-      keepTabForPerson(tab, "input");
+      if (!win || win.isDestroyed() || !win.isFocused()) return;
+      outsideAppTabs.delete(tab);
+      if (tab.openedBy === "chat") keepTabForPerson(tab, "input");
     };
     wc.on("before-input-event", (_event, input) => {
       if (input.type === "keyDown") noteHumanInput();
@@ -5614,6 +5648,7 @@ function createBuiltInBrowserWindowService(args: {
       findWaiters: new Set(),
       lastPanelRect: null,
       agentCurrentAtMs: Date.now(),
+      agentChosenOverTabId: null,
     };
     tabsByWebContentsId.set(wc.id, tab);
     return tab;
@@ -5644,7 +5679,6 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const createPopupTabStateFromView = (
-    popupUrl: string,
     opener: BrowserTabState | null,
     nextView: WebContentsView,
     options: { activate: boolean },
@@ -8254,7 +8288,8 @@ function createBuiltInBrowserWindowService(args: {
     const targetUrl = normalizeBrowserUrl(input.url);
     const isolation = isolatedSessions.forInput(input);
     const explicitNewTab = Boolean(input.newTab);
-    const reuseOwnedTab = Boolean(input.reuseOwnedTab) && !explicitNewTab && !input.tabId;
+    // An outside app has no chat to name its tab by, so it always asks for it.
+    const reuseOwnedTab = (Boolean(input.reuseOwnedTab) || isOutsideAppCall(input)) && !explicitNewTab && !input.tabId;
     // A chat never drifts between identities by reusing a tab: only a tab in
     // the sign-in this call asked for (the shared one when it asked for none).
     const inRequestedSignIn = (tab: BrowserTabState): boolean => (
@@ -8263,7 +8298,8 @@ function createBuiltInBrowserWindowService(args: {
     const isBackground = input.background === true;
     // A background open never lands in a tab the person opened or took over,
     // even one attached to this chat: they may be reading or typing in it.
-    const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab) && (!isBackground || isAgentWorkTab(tab));
+    const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab)
+      && (!isBackground || isAgentWorkTab(tab) || outsideAppTabs.has(tab));
     const reusableOwnedTab = reuseOwnedTab ? reusableOwnedTabForInput(input, mayReuse) : null;
     // With no tab named, the page in front is loaded over. That is right for
     // the person's address bar. An agent may only do it to a tab of its own,
@@ -8319,15 +8355,7 @@ function createBuiltInBrowserWindowService(args: {
     // it now would lose whatever it signs in to when the wipe lands.
     if (createNewTab && isolation) await isolatedSessions.whenReady(isolation);
     noteHumanChromeAction(input);
-    const shouldActivate = (() => {
-      if (!activeTabId) return true;
-      if (isBackground) return false;
-      if (createNewTab) return followNewTab(input);
-      if (isAgentCall(input) && (visible || input.openPanel === true || input.activate === false)) {
-        return agentMayTakeFront(input);
-      }
-      return input.openPanel === true || input.activate !== false;
-    })();
+    const shouldActivate = mayComeToFront(input);
     const targetTabBeforeNavigate = createNewTab ? null : existingTab ?? activeTab();
     const targetIsInspectTab = Boolean(inspecting && targetTabBeforeNavigate && targetTabBeforeNavigate.id === activeTabId);
     const nextActiveTabId = shouldActivate ? existingTab?.id ?? null : activeTabId;
@@ -8353,6 +8381,7 @@ function createBuiltInBrowserWindowService(args: {
     claimTabOwnerFromInput(tab, input);
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
+    if (createNewTab && !shouldActivate && !isBackground && isAgentCall(input)) setAgentCurrentTab(tab, input, activeTabId);
     const wc = tab.webContents;
     // Clear sleep state BEFORE attaching the view so `attachViewsToCurrentWindow`
     // never fires a racing `wakeTab(oldUrl)` right ahead of `loadUrlSafely(targetUrl)`.
@@ -8404,7 +8433,7 @@ function createBuiltInBrowserWindowService(args: {
       { waitBudgetMs: BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS },
     );
     noteHumanChromeAction(input);
-    const willActivate = followNewTab(input);
+    const willActivate = mayComeToFront(input);
     if (willActivate) {
       await stopInspectQuietly("built_in_browser.create_tab_stop_inspect_failed");
       clearSelectionInternal();
@@ -8420,7 +8449,8 @@ function createBuiltInBrowserWindowService(args: {
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
     tabs = [...tabs, tab];
-    if (willActivate && followNewTab(input)) activeTabId = tab.id;
+    if (willActivate && mayComeToFront(input)) activeTabId = tab.id;
+    else if (input.background !== true && isAgentCall(input)) setAgentCurrentTab(tab, input, activeTabId);
     attachViewsToCurrentWindow();
     if (normalizedUrl) {
       focusPageForPerson(tab, input);
@@ -8473,18 +8503,21 @@ function createBuiltInBrowserWindowService(args: {
     const wasDifferentTab = tab.id !== activeTabId;
     if (wasDifferentTab && isAgentCall(input) && !agentMayTakeFront(input)) {
       // The agent's own current tab moves; the person's page stays in front.
-      tab.agentCurrentAtMs = Date.now();
+      setAgentCurrentTab(tab, input, activeTabId);
       if (input.openPanel) {
         requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
       }
       emitStatus();
       return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
     }
+    if (isAgentCall(input)) setAgentCurrentTab(tab, input, null);
     if (!wasDifferentTab && !input.openPanel && !tab.sleeping) {
       return scopeStatusForInput(getStatus(), input);
     }
     if (wasDifferentTab) {
       await stopInspectQuietly("built_in_browser.switch_tab_stop_inspect_failed");
+      // Opening a tab afresh makes it its agent's current one again.
+      for (const entry of tabs) if (entry.agentChosenOverTabId === tab.id) entry.agentChosenOverTabId = null;
     }
     activeTabId = tab.id;
     if (wasDifferentTab) {
@@ -8959,30 +8992,7 @@ function createBuiltInBrowserWindowService(args: {
   async function waitForEntranceAnimations(tab: BrowserTabState, justWoken: boolean): Promise<void> {
     if (tab.webContents.isDestroyed() || typeof tab.webContents.executeJavaScriptInIsolatedWorld !== "function") return;
     await withTimeout(tab.webContents.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
-      code: `new Promise((done) => {
-        const until = performance.now() + ${ENTRANCE_ANIMATION_BUDGET_MS};
-        const scriptUntil = performance.now() + ${justWoken ? SCRIPTED_ENTRANCE_BUDGET_MS : 0};
-        let wrote = false;
-        let still = 0;
-        const styles = new MutationObserver(() => { wrote = true; });
-        styles.observe(document, { subtree: true, attributes: true, attributeFilter: ["style"] });
-        const finish = () => { styles.disconnect(); clearTimeout(stop); done(true); };
-        const stop = setTimeout(finish, ${ENTRANCE_ANIMATION_BUDGET_MS});
-        const ending = () => document.getAnimations().some((animation) => {
-          if (animation.playState !== "running" || animation.timeline !== document.timeline) return false;
-          const end = Number(animation.effect && animation.effect.getComputedTiming().endTime);
-          const left = (end - Number(animation.currentTime)) / Math.abs(animation.playbackRate || 1);
-          return Number.isFinite(left) && left <= until - performance.now();
-        });
-        const step = () => {
-          const moving = ending() || (wrote && performance.now() < scriptUntil);
-          wrote = false;
-          still = moving ? 0 : still + 1;
-          if (still >= 2 || performance.now() >= until) finish();
-          else requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-      })`,
+      code: entranceAnimationsEnd(justWoken),
     }]), ENTRANCE_ANIMATION_BUDGET_MS + 200, "Entrance animations timed out").catch((error) => {
       logger()?.debug("built_in_browser.entrance_animation_wait_failed", { tabId: tab.id, err: String(error) });
     });
@@ -9788,6 +9798,8 @@ function createBuiltInBrowserWindowService(args: {
     warmDebuggerTimers.clear();
     tabCapabilities.stopRemoteWatches();
     clearInterval(staleSweepTimer);
+    if (strayFocusCheck) clearImmediate(strayFocusCheck);
+    strayFocusCheck = null;
     if (recentlyAttendedTimer) clearTimeout(recentlyAttendedTimer);
     recentlyAttendedTimer = null;
     recentlyAttendedUntil.clear();
@@ -10588,43 +10600,8 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
-  /**
-   * Where the center of a sandboxed frame's control is now. Its place was read
-   * against the frame's, which moves when the page scrolls, so this scrolls the
-   * control into the window and moves the point by as much as the frame moved.
-   */
-  const frameTargetCenter = async (
-    tab: BrowserTabState,
-    element: BuiltInBrowserElementSnapshot,
-  ): Promise<{ x: number; y: number }> => {
-    const wc = tab.webContents;
-    const listedAt = element.cdpFrameOrigin ?? null;
-    const box = await withTemporaryDebugger(wc, async () => {
-      await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
-      const owner = await sendDebuggerCommand<{ backendNodeId?: number }>(wc, "DOM.getFrameOwner", {
-        frameId: element.cdpFrameId!,
-      }).catch(() => null);
-      const backendNodeId = owner?.backendNodeId;
-      if (typeof backendNodeId !== "number") return null;
-      if (listedAt) {
-        await sendDebuggerCommand(wc, "DOM.scrollIntoViewIfNeeded", {
-          backendNodeId,
-          rect: { ...element.frame, x: element.frame.x - listedAt.x, y: element.frame.y - listedAt.y },
-        }).catch(() => {});
-      }
-      const measured = await sendDebuggerCommand<{ model?: { content?: number[] } }>(wc, "DOM.getBoxModel", { backendNodeId })
-        .catch(() => null);
-      return cdpQuadBounds(measured?.model?.content);
-    });
-    if (box && (box.width <= 0 || box.height <= 0)) {
-      throw new Error("Observed iframe element is no longer visible. Observe again before acting.");
-    }
-    const moved = box && listedAt ? { x: box.x - listedAt.x, y: box.y - listedAt.y } : { x: 0, y: 0 };
-    return {
-      x: normalizeDimension(element.center.x + moved.x),
-      y: normalizeDimension(element.center.y + moved.y),
-    };
-  };
+  const frameTargetCenter = (tab: BrowserTabState, element: BuiltInBrowserElementSnapshot): Promise<{ x: number; y: number }> =>
+    withTemporaryDebugger(tab.webContents, () => cdpFrameTargetCenter(sendDebuggerCommand, tab.webContents, element));
 
   const resolveClickTarget = async (
     tab: BrowserTabState,

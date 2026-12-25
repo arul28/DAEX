@@ -845,9 +845,10 @@ export function createRemoteBrowserForwarder(args: {
       }
       let notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
       // A quiet open has only asked the user's own desktop. Another one that is
-      // open beats no tab at all.
+      // open beats no tab at all. The request cannot say "background", so it
+      // asks for a new tab: reusing one could load over a tab the person took.
       if (forwarded && record.background === true && !showToUser && !noDesktopConnected()) {
-        notTaken = await forward(requestInput, null);
+        notTaken = await forward(isRecord(requestInput) ? { ...requestInput, newTab: true } : requestInput, null);
       }
       if (notTaken.acknowledged) return notTaken;
       // Asked to stay out of sight: a window on the lane's screen is not that,

@@ -230,7 +230,8 @@ export function PersonalChatsPage({
     return "opened";
   });
   useAgentBrowserOpens({
-    enabled: holdChatId != null,
+    // A scout's page in place of the chat shows no browser: the request waits.
+    enabled: holdChatId != null && !hasContent,
     sessionId: holdChatId,
     laneId: null,
     scope: PERSONAL_BROWSER_SCOPE,
