@@ -245,6 +245,62 @@ function flattenToRootParentId(
   return parentId;
 }
 
+/**
+ * Walk `orchestrationParentSessionId` starting from `startId` inside a
+ * cross-machine `sessionById` map using the same rules as
+ * `indexNestedSubagents` (Lead cross-lane/cross-machine nesting, ordinary
+ * same-lane chat nesting, cycle protection, and multi-level quiet-parent
+ * pull-up when `nowMs` is supplied). Used only as a fallback by single-roster
+ * callers that lack precomputed cross-roster nesting maps.
+ */
+export function flattenFallbackNestedParentId<T extends SpawnNestingSession>(
+  startId: string,
+  sessionById: ReadonlyMap<string, T>,
+  options?: {
+    isLead?: (session: T) => boolean;
+    nowMs?: number;
+  },
+): string | null {
+  const isLead = options?.isLead ?? isLeadSession;
+  const nowMs = options?.nowMs;
+  const chain: T[] = [];
+  const seen = new Set<string>();
+  let curId = startId;
+  while (curId) {
+    if (seen.has(curId)) return null;
+    seen.add(curId);
+    const node = sessionById.get(curId);
+    if (!node) break;
+    chain.push(node);
+    if (node.spawnKind !== "subagent") break;
+    const rawParentId = node.orchestrationParentSessionId?.trim() ?? "";
+    if (!rawParentId) break;
+    const foreignCaller = parseForeignCallerSessionId(rawParentId);
+    const rawParent = sessionById.get(rawParentId);
+    const parentId = rawParent ? rawParentId : (foreignCaller?.chatSessionId ?? "");
+    if (!parentId || parentId === curId) break;
+    const parent = rawParent ?? sessionById.get(parentId);
+    if (!parent || !isChatToolType(parent.toolType)) break;
+    if (!isLead(parent) && (foreignCaller !== null || parent.laneId !== node.laneId)) break;
+    if (nowMs !== undefined && isQuietParent(parent, nowMs) && isNotDone(node, nowMs)) break;
+    curId = parent.id;
+  }
+  if (chain.length <= 1) return curId;
+  // Multi-level quiet-parent pull-up (matching `indexNestedSubagents`): walk
+  // top-down from the root and sever at the shallowest non-done descendant
+  // under a quiet ancestor.
+  if (nowMs !== undefined) {
+    for (let i = chain.length - 1; i > 0; i -= 1) {
+      const ancestor = chain[i]!;
+      if (!isQuietParent(ancestor, nowMs)) continue;
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (isNotDone(chain[j]!, nowMs)) return chain[j]!.id;
+      }
+    }
+  }
+  return chain[chain.length - 1]!.id;
+}
+
 export function indexNestedSubagents<T extends SpawnNestingSession>(
   sessions: readonly T[],
   options?: {
