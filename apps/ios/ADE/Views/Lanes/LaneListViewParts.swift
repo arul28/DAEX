@@ -350,7 +350,7 @@ extension LanesTabView {
           )
       } else {
         laneDetail(
-          snapshot, siblings: machine.snapshots, machineName: snapshot.placeName(machine.name), showsBackButton: showsBackButton
+          snapshot, siblings: machine.snapshots, machineName: snapshot.placeName(machine.name) ?? machine.name, showsBackButton: showsBackButton
         ) {
           // A read that was already running may have been asked before the change.
           await remoteLanes.refresh(sync: syncService, fleet: machineFleet, asksAgain: true)

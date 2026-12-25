@@ -6554,6 +6554,11 @@ func workFleetRemoteRosterLeadSnapshot(
   return .unlisted
 }
 
+@MainActor
+private final class WorkLastValueBox<Value: Equatable> {
+  var value: Value?
+}
+
 /// Applies a remote roster Lead snapshot over an open chat's known Lead config.
 func workResolvedRemoteRosterLead(
   knownLead: SessionLeadConfig?,
