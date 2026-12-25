@@ -378,6 +378,26 @@ describe("Linear webhook relay", () => {
     expect(env.DB.events).toHaveLength(3);
   });
 
+  it("reads from the start for a client whose cursor is past the newest row", async () => {
+    const env = makeEnv();
+    stubLinearViewer({ "Bearer lin_oauth_reset": "org-1" });
+    await registerOrganization(env, { token: "Bearer lin_oauth_reset" });
+    const read = async (after: string) => {
+      const response = await handleRequest(new Request(`https://relay.test/linear/orgs/org-1/events?after=${after}`, { headers: { authorization: "Bearer lin_oauth_reset" } }), env);
+      const page = await response.json() as { events: Array<{ eventId: string }>; nextCursor: string };
+      return { events: page.events.map((event) => event.eventId), nextCursor: page.nextCursor };
+    };
+
+    // The purge of a deleted account emptied the table, so the next event is number 1.
+    const healed = await read("seq:500");
+    expect(healed.events).toEqual([]);
+    await handleRequest(await linearWebhookRequest(linearPayload(), { delivery: "delivery-1" }), env);
+
+    expect(await read("seq:500")).toEqual({ events: ["delivery-1"], nextCursor: "seq:1" });
+    env.DB.insert("linear_events", { rowid: 501, org_id: "org-2", event_id: "other-org", event_type: "Issue", action: "update", received_at: new Date().toISOString(), body: "{}" });
+    expect(await read(healed.nextCursor)).toEqual({ events: ["delivery-1"], nextCursor: "seq:1" });
+  });
+
   it("drains a backlog larger than one page without skipping events", async () => {
     const env = makeEnv();
     stubLinearViewer({ "Bearer lin_oauth_drain": "org-1" });

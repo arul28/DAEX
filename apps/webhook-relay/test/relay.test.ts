@@ -345,6 +345,13 @@ describe("webhook relay", () => {
     expect(payload.events.map((event) => event.eventId)).toEqual(["delivery-2"]);
     expect(payload).toMatchObject({ retentionDays: 1, cursorExpired: false });
     expect(payload.nextCursor).toBe("seq:3");
+
+    // Past the newest row: from before the table lost its newest rows, so read from the start.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.example.com/github/repos/owner/repo/events?order=asc&after=seq:900", { headers: githubAuthHeaders() }),
+      env,
+    );
+    expect(await pastNewest.json()).toMatchObject({ events: [{ eventId: "delivery-1" }, { eventId: "delivery-2" }], nextCursor: "seq:3" });
   });
 
   it("drains a 150-event repo burst in ascending cursor pages without gaps", async () => {

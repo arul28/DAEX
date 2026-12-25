@@ -275,6 +275,26 @@ export function parseSequenceCursor(after: string): number | null {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+/**
+ * The row number to read `table` after, for a client at `sequence`: `sequence`
+ * itself, or 0 when it is past the newest row.
+ *
+ * SQLite numbers a new row after the table's highest one. A table that lost its
+ * newest rows (a deleted account's purge, or retention before December 2026)
+ * gives their numbers out again, so a cursor past the newest row is from before
+ * that, and every stored row can be new to its client. ADE skips a delivery it
+ * already has. Answer the result as the client's next cursor when it has no
+ * rows: with its old one it would miss each event stored until the numbers pass it.
+ */
+export async function currentSequence(
+  db: D1Database,
+  table: "github_events" | "linear_events" | "cursor_events",
+  sequence: number,
+): Promise<number> {
+  const newest = await db.prepare(`select max(rowid) as seq from ${table}`).first<{ seq: number | null }>();
+  return sequence > (newest?.seq ?? 0) ? 0 : sequence;
+}
+
 // GitHub-style `sha256=<hex>` HMAC webhook signatures (GitHub and Cursor).
 export function hasValidGitHubSignatureShape(signature: string): boolean {
   return /^sha256=[0-9a-f]{64}$/i.test(signature);

@@ -10,7 +10,7 @@
 //   * A GitHub insert that finds the database full makes room and tries again.
 
 import * as Sentry from "@sentry/cloudflare";
-import { claimPeriodicRun, type RelayEnv } from "./shared";
+import { claimPeriodicRun, encoder, type RelayEnv } from "./shared";
 
 type EventTable = "github_events" | "linear_events" | "cursor_events" | "custom_hook_events";
 
@@ -37,6 +37,8 @@ const PRUNE_BATCHES_PER_DELIVERY = 2;
 const PRUNE_AFTER_DELIVERY_INTERVAL_MS = 10 * 60 * 1000;
 /** Room for hundreds of new events, at most once per interval in each isolate, so a burst drops little history. */
 const FULL_DATABASE_PRUNE_ROWS = 500;
+/** A larger event deletes one more row for each of these bytes, up to one batch. A stored event averages 2,300 bytes, and a trimmed check event is under 1,000. */
+const FULL_DATABASE_BYTES_PER_ROW = 512;
 const FULL_DATABASE_PRUNE_INTERVAL_MS = 1_000;
 /** Tries of one insert, with waits of 300, 600 and 900 ms: far inside GitHub's 10 s. */
 const FULL_DATABASE_ATTEMPTS = 4;
@@ -54,16 +56,21 @@ export function retentionCutoff(env: RelayEnv, table: EventTable): string {
 }
 
 /**
- * Days of GitHub events the relay holds, for the repository events answer. ADE
- * repairs what it missed after a longer absence, so when a full database made
- * live events go early, this is the age of the oldest one left. ADE reads less
- * than a day as one day.
+ * How much GitHub history the relay holds, for the repository events answer.
+ * ADE repairs what it missed after a longer absence, so when a full database
+ * made live events go early, this is the age of the oldest one left, often
+ * under a day. Read it after the events: a delete between the two reads then
+ * makes the history shorter, never longer than what the answer covers.
+ *
+ * `retentionDays` is for ADE from before `retentionMs`, which reads any value
+ * under one day as one day.
  */
-export async function heldGitHubEventDays(env: RelayEnv): Promise<number> {
-  const configured = retentionDays(env, "github_events");
+export async function heldGitHubHistory(env: RelayEnv): Promise<{ retentionMs: number; retentionDays: number }> {
+  const configured = retentionDays(env, "github_events") * DAY_MS;
   const oldest = await env.DB.prepare("select min(received_at) as at from github_events").first<{ at: string | null }>();
-  const age = oldest?.at ? (Date.now() - Date.parse(oldest.at)) / DAY_MS : configured;
-  return Math.max(1, Math.min(configured, age));
+  const age = oldest?.at ? Date.now() - Date.parse(oldest.at) : configured;
+  const retentionMs = Math.max(0, Math.min(configured, age));
+  return { retentionMs, retentionDays: Math.max(1, retentionMs / DAY_MS) };
 }
 
 /** One bounded delete of the oldest rows received before `cutoff`; answers how many went. */
@@ -140,22 +147,27 @@ function isDatabaseFull(error: unknown): boolean {
  * events (expired ones first, then live ones) and tries again, so ingest
  * recovers without the cron. Deliveries come in bursts that all find it full:
  * one of them per isolate deletes, and the others wait for the room it makes.
+ * One insert deletes at most once, also when its delete outlasts the interval.
  *
  * Only GitHub inserts do this. Anyone can post to a custom webhook URL, and one
  * tenant's requests must not delete another's events. Those inserts fail until
  * the next GitHub delivery makes room, seconds later.
  */
-export async function insertGitHubEvent(env: RelayEnv, insert: D1PreparedStatement): Promise<D1Result> {
+export async function insertGitHubEvent(env: RelayEnv, insert: D1PreparedStatement, payloadJson: string): Promise<D1Result> {
+  let pruned = false;
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await insert.run();
     } catch (error) {
       if (!isDatabaseFull(error) || attempt >= FULL_DATABASE_ATTEMPTS) throw error;
-      if (claimPeriodicRun(env.DB, "make-room", FULL_DATABASE_PRUNE_INTERVAL_MS)) {
+      if (!pruned && claimPeriodicRun(env.DB, "make-room", FULL_DATABASE_PRUNE_INTERVAL_MS)) {
+        pruned = true;
         // Reported first: the delete can fail too.
         console.warn(JSON.stringify({ kind: "relay_database_full" }));
         Sentry.captureMessage("relay_database_full", { level: "error" });
-        await deleteOldestRows(env.DB, "github_events", new Date().toISOString(), FULL_DATABASE_PRUNE_ROWS);
+        const rowsForPayload = Math.ceil(encoder.encode(payloadJson).byteLength / FULL_DATABASE_BYTES_PER_ROW);
+        const rows = Math.min(PRUNE_BATCH_ROWS, Math.max(FULL_DATABASE_PRUNE_ROWS, rowsForPayload));
+        await deleteOldestRows(env.DB, "github_events", new Date().toISOString(), rows);
       } else {
         await new Promise((resolve) => setTimeout(resolve, FULL_DATABASE_WAIT_MS * attempt));
       }

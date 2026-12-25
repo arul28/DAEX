@@ -5,10 +5,11 @@ import {
   base64ToBytes,
   base64UrlEncode,
   contentLengthExceedsLimit,
-  hasValidGitHubSignatureShape,
+  currentSequence,
   type CursorRow,
   encoder,
   evictExpiredCacheEntries,
+  hasValidGitHubSignatureShape,
   isRecord,
   json,
   parseLimit,
@@ -46,7 +47,7 @@ import {
 } from "./linearEvents";
 import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { heldGitHubEventDays, insertGitHubEvent, pruneEventsAfterDelivery } from "./eventRetention";
+import { heldGitHubHistory, insertGitHubEvent, pruneEventsAfterDelivery } from "./eventRetention";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
@@ -1581,7 +1582,7 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
       payloadJson,
       receivedAt,
       appRepo?.account_id ?? null,
-    ));
+    ), payloadJson);
   if ((insertResult.meta?.changes ?? 1) === 0) {
     return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   }
@@ -1808,7 +1809,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
   const ascending = url.searchParams.get("order")?.trim().toLowerCase() === "asc";
   const order = ascending ? "asc" : "desc";
   const queryLimit = ascending ? limit + 1 : limit;
-  const after = url.searchParams.get("after")?.trim() || "";
+  let after = url.searchParams.get("after")?.trim() || "";
   const repoFullName = `${repo.owner}/${repo.name}`.toLowerCase();
   const accountPredicate = accountId ? " and account_id = ?" : "";
   const accountBinding = accountId ? [accountId] : [];
@@ -1818,7 +1819,8 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      afterSequence = sequenceCursor;
+      afterSequence = await currentSequence(env.DB, "github_events", sequenceCursor);
+      after = `seq:${afterSequence}`;
     } else {
       const cursor = await env.DB
         .prepare(`select rowid as event_seq, event_id from github_events where repository_full_name = ? collate nocase${accountPredicate} and event_id = ? limit 1`)
@@ -1857,7 +1859,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     events: rows.map(rowToEvent),
     nextCursor: nextCursorForRows(rows, after),
     cursorExpired,
-    ...(ascending ? { hasMore, retentionDays: await heldGitHubEventDays(env) } : {}),
+    ...(ascending ? { hasMore, ...await heldGitHubHistory(env) } : {}),
   });
 }
 

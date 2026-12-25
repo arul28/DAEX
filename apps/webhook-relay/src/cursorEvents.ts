@@ -5,6 +5,7 @@ import {
   awaitAllBackgroundTasks,
   claimPeriodicRun,
   contentLengthExceedsLimit,
+  currentSequence,
   type CursorRow,
   hasValidGitHubSignatureShape,
   isRecord,
@@ -522,7 +523,7 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
-  const after = url.searchParams.get("after")?.trim() || "";
+  let after = url.searchParams.get("after")?.trim() || "";
   const accountPredicate = auth.accountId ? " and account_id = ?" : auth.secretId ? " and secret_id = ?" : "";
   const accountBinding = auth.accountId ? [auth.accountId] : auth.secretId ? [auth.secretId] : [];
   let rows: CursorCloudEventRow[];
@@ -531,19 +532,17 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      // Until December 2026 retention could empty this table, and an emptied
-      // table numbers its rows from 1 again. A cursor past the newest row is from
-      // before that, so every stored row is newer: read from the start.
+      const sequence = await currentSequence(env.DB, "cursor_events", sequenceCursor);
+      after = `seq:${sequence}`;
       rows = (await env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, status, agent_id, received_at, body
             from cursor_events
-           where 1 = 1${accountPredicate}
-             and rowid > (case when ? > (select max(rowid) from cursor_events) then 0 else ? end)
+           where 1 = 1${accountPredicate} and rowid > ?
            order by rowid asc
            limit ?
         `)
-        .bind(...accountBinding, sequenceCursor, sequenceCursor, limit)
+        .bind(...accountBinding, sequence, limit)
         .all<CursorCloudEventRow>()).results ?? [];
     } else {
       const cursor = await env.DB

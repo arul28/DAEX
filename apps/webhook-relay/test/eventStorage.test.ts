@@ -125,13 +125,19 @@ describe("a full database", () => {
     return refused;
   };
   const freed = (data: Data) => data.writes.filter(({ sql }) => /delete from github_events/.test(sql)).map(({ changes }) => changes).filter((changes) => changes > 0);
-  // Six days of events and nothing expired: waiting for retention would leave ingest dead.
-  const seedLive = (data: Data) => seedGitHub(data, 600, (index) => hoursAgo(6 * 24 - index * 0.2), "live");
-  const env = (data: Data) => ({ ...relayEnv(data), EVENT_RETENTION_DAYS: "7", CURSOR_WEBHOOK_SECRET: "cursor-cloud-webhook-secret-32chars" });
+  // A day of events and nothing expired: waiting for retention would leave ingest dead.
+  const seedLive = (data: Data, count = 600) => seedGitHub(data, count, (index) => hoursAgo(24 * (1 - index / count)), "live");
+  const env = (data: Data) => ({ ...relayEnv(data), CURSOR_WEBHOOK_SECRET: "cursor-cloud-webhook-secret-32chars" });
+  let warn: ReturnType<typeof vi.spyOn>;
+  /** Time the test's waits and slow deletes took. */
+  let elapsedMs = 0;
 
   beforeEach(() => {
-    vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void) => { setImmediate(run); return 0; }) as never);
+    warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    elapsedMs = 0;
+    const realNow = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsedMs);
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0) => { elapsedMs += ms; setImmediate(run); return 0; }) as never);
   });
 
   it("stores a burst of GitHub events after one small delete, and says how much history is left", async () => {
@@ -148,21 +154,41 @@ describe("a full database", () => {
     expect(kept[0]).toBe("live-500");
     expect(kept.slice(-3).sort()).toEqual(["d-1", "d-2", "d-3"]);
 
-    // ADE repairs what it missed only after an absence longer than this.
+    // ADE repairs what it missed only after an absence longer than this. Four
+    // hours are left; `retentionDays` stays a whole day for ADE without `retentionMs`.
     const page = await handleRequest(new Request("https://relay.test/github/repos/owner/repo/events?order=asc&after=seq:1", { headers: { authorization: "Bearer ghp_token" } }), env(data));
-    const { retentionDays } = await page.json() as { retentionDays: number };
-    expect(retentionDays).toBeCloseTo((6 * 24 - 500 * 0.2) / 24, 2);
+    const { retentionDays, retentionMs } = await page.json() as { retentionDays: number; retentionMs: number };
+    expect(retentionMs / HOUR_MS).toBeCloseTo(4, 1);
+    expect(retentionDays).toBe(1);
   });
 
-  it("gives up on an insert that finds no room, without deleting more and more history", async () => {
+  it("makes more room for a large event, in the same one delete", async () => {
+    const data = sqliteD1();
+    seedLive(data, 1_200);
+    fill(data, "github_events", () => freed(data).reduce((sum, rows) => sum + rows, 0) >= 1_000);
+
+    const large = { ...pullOpened, pull_request: { ...pullOpened.pull_request, body: "b".repeat(1_500_000) } };
+    expect((await deliver(env(data), "d-1", "pull_request", large)).status).toBe(202);
+
+    expect(freed(data)).toEqual([1_000]);
+  });
+
+  it("gives up on an insert that finds no room, after one delete and one report, however slow the delete is", async () => {
     const data = sqliteD1();
     seedLive(data);
-    const refused = fill(data, "github_events", () => false);
+    const refused = { count: 0 };
+    data.injectFault((sql) => {
+      if (/delete from github_events/.test(sql)) elapsedMs += 5_000;
+      if (!/into github_events\b/.test(sql)) return false;
+      refused.count += 1;
+      throw new Error("D1_ERROR: Exceeded maximum DB size");
+    });
 
     await expect(deliver(env(data), "d-1")).rejects.toThrow(/Exceeded maximum DB size/);
 
     expect(refused.count).toBe(4);
     expect(freed(data)).toEqual([500]);
+    expect(warn.mock.calls.filter(([line]) => /relay_database_full/.test(String(line)))).toHaveLength(1);
   });
 
   it("never deletes GitHub events for another sender's insert", async () => {

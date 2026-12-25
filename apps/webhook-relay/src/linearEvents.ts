@@ -5,6 +5,7 @@ import {
   type AccountMappingRow,
   awaitAllBackgroundTasks,
   contentLengthExceedsLimit,
+  currentSequence,
   type CursorRow,
   encoder,
   isRecord,
@@ -482,7 +483,7 @@ export async function handleListLinearEvents(
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
-  const after = url.searchParams.get("after")?.trim() || "";
+  let after = url.searchParams.get("after")?.trim() || "";
   const accountPredicate = accountId
     ? (routedOnly ? " and routed_account_id = ?" : " and account_id = ?")
     : "";
@@ -493,6 +494,8 @@ export async function handleListLinearEvents(
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
+      const sequence = await currentSequence(env.DB, "linear_events", sequenceCursor);
+      after = `seq:${sequence}`;
       // Cursored reads page OLDEST-first: with desc ordering a page larger
       // than `limit` would advance the cursor past rows it never returned,
       // silently dropping them. Ascending pages + max-seq cursor drain the
@@ -505,7 +508,7 @@ export async function handleListLinearEvents(
            order by rowid asc
            limit ?
         `)
-        .bind(organizationId, ...accountBinding, sequenceCursor, limit)
+        .bind(organizationId, ...accountBinding, sequence, limit)
         .all<LinearEventRow>()).results ?? [];
     } else {
       const cursor = await env.DB

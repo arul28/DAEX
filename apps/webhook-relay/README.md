@@ -357,14 +357,19 @@ GET /cloud/internal/deleted-accounts   header x-ade-event-wake-secret
   minutes per isolate. Never put a large backlog in one `delete`: past D1's 30 s
   limit it is rolled back and frees nothing. A failed cron sweep goes to Sentry.
 - If a GitHub insert finds the database full, the relay reports
-  `relay_database_full` to Sentry, deletes the 500 oldest GitHub events, expired
-  or not, and tries again. The events answer then gives the age of the oldest
-  event left as `retentionDays`. Other inserts never delete anything: one
-  tenant's requests must not remove another's events.
+  `relay_database_full` to Sentry, deletes the 500 oldest GitHub events (up to
+  1,000 for a large event), expired or not, and tries again. The events answer
+  then gives the age of the oldest event left as `retentionMs`, and as
+  `retentionDays`, never under 1, for older ADE versions. Other inserts never
+  delete anything: one tenant's requests must not remove another's events.
 - A sweep keeps the newest row of `github_events`, `linear_events` and
   `cursor_events`, even when it has expired. Those tables have no
   AUTOINCREMENT: an emptied one starts again at rowid 1, behind every client's
   `seq:<n>` cursor.
+- The purge of a deleted account does remove newest rows. So a read with a
+  `seq:<n>` past the newest row starts from the first row, and the answer
+  replaces that cursor even when it has no events. ADE skips a delivery it
+  already has.
 
 ## Beta timer
 
