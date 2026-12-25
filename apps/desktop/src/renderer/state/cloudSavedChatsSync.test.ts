@@ -6,10 +6,10 @@ import { WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../shared/wokenMachine";
 import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark } from "./cloudSavedChatsSync";
-import { PartialSavedChatsSettleError, settleSavedCloudChats } from "./cloudSavedSessionEdits";
+import { PartialSavedChatsSettleError, editRestingWorkGroup, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
 import { replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
-import { savedTerminalSession } from "./cloudSavedTerminals";
+import { SAVED_TERMINAL_PREFIX, savedTerminalSession } from "./cloudSavedTerminals";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
 import { useCloudMachines, watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
@@ -478,6 +478,15 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(sessionOf("chat-asleep")?.settledAt).toBeNull();
     expect(sessionOf("chat-asleep")?.settleOverride ?? null).toBeNull();
 
+    // Ungrouping goes to the account by row, also once the row already shows no group; a connected computer does its own.
+    const edit = vi.fn(async ({ sessionIds }: { sessionIds: string[] }) => ({ ok: true, sessionIds }));
+    window.ade = { cloud: { savedChats: { settle, edit } } } as unknown as typeof window.ade;
+    expect(sessionOf("chat-asleep")?.workGroup ?? null).toBeNull();
+    expect(await editRestingWorkGroup(ASLEEP, ["chat-asleep"], null)).toBe(true);
+    expect(edit).toHaveBeenCalledWith({ machineKey: "key-asleep", sessionIds: ["chat-asleep"], edit: { workGroup: null } });
+    expect(await editRestingWorkGroup(CONNECTED, ["chat-asleep"], null)).toBeNull();
+    expect(edit).toHaveBeenCalledTimes(1);
+
     // A chat whose lane moved is listed under the new computer but its copy
     // stays at the old key until the move saves: the settle must name that copy.
     replaceSavedChatLocations([{
@@ -494,6 +503,26 @@ describe("settling a saved cloud chat with no live computer", () => {
     settle.mockClear();
     await settleSavedCloudChats("key-asleep", ["chat-moved"], true, ASLEEP);
     expect(settle).toHaveBeenCalledWith({ machineKey: "key-old", chatIds: ["chat-moved"], settled: true });
+
+    // A deleted computer whose connection this window still has: its copies are still the account's to change.
+    const gone = { ...ASLEEP, key: "remote:target-gone", targetId: "target-gone" } as typeof ASLEEP;
+    expect(cloudMachineKeyAtRest(gone)).toBeNull();
+    replaceSavedChatLocations([{
+      pinKey: gone.key,
+      location: { machineKey: "key-gone", readMachineKey: "key-gone", chatId: "chat-gone", machineId: "target-gone", computerGone: true, row: {} as never },
+    }]);
+    expect(cloudMachineKeyAtRest(gone)).toBe("key-gone");
+    // Only a CLI or shell copy is left of it.
+    replaceSavedChatLocations([]);
+    useAppStore.getState().mergeCrossMachineLanes({
+      ...asleepSlice!,
+      machineId: "target-gone",
+      targetId: "target-gone",
+      binding: gone,
+      computerGone: true,
+      sessions: [{ ...asleepSlice!.sessions[0]!, id: `${SAVED_TERMINAL_PREFIX}key-gone:cli-1`, toolType: "codex" }],
+    });
+    expect(cloudMachineKeyAtRest(gone)).toBe("key-gone");
   });
 
   it("keeps the ids the account already changed when a later batch fails", async () => {

@@ -343,7 +343,7 @@ func cloudSponsoredLastFinishedTurn(
   )
 }
 
-/// The turn ending at `doneIndex` failed with the account server's no-ads refusal (`free_models_no_cards`).
+/// The turn ending at `doneIndex` failed with a refusal an ad can end (`free_models_no_cards`, `free_models_no_ads`).
 private func cloudSponsoredTurnRefusedForAds(_ events: [WorkChatEnvelope], doneIndex: Int, turnId: String) -> Bool {
   var index = doneIndex - 1
   while index >= 0 {
@@ -354,7 +354,7 @@ private func cloudSponsoredTurnRefusedForAds(_ events: [WorkChatEnvelope], doneI
       let own = errorTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if own.isEmpty || turnId.isEmpty || own == turnId {
         let text = [message, detail ?? ""].joined(separator: " ")
-        if text.contains("free_models_no_cards") || text.range(of: "Free Models are paid for by the", options: .caseInsensitive) != nil {
+        if text.contains("free_models_no_cards") || text.contains("free_models_no_ads") || text.range(of: "Free Models are paid for by the", options: .caseInsensitive) != nil {
           return true
         }
       }

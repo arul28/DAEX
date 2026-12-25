@@ -113,7 +113,7 @@ export function VoicePlayGlyph({
   state: "idle" | "loading" | "playing";
 }) {
   if (active && state === "loading") {
-    return <SpinnerGap size={11} className="animate-spin" />;
+    return <SpinnerGap size={11} className="animate-spin motion-reduce:animate-none" />;
   }
   if (active && state === "playing") {
     return (
@@ -128,11 +128,12 @@ export function VoicePlayGlyph({
 }
 
 /**
- * Portaled, viewport-clamped searchable voice picker used by BOTH DAEX Voice
- * (all 31 Gemini Live voices) and Codex (all 25+ Codex realtime voices).
+ * Portaled, viewport-clamped searchable voice picker used by both the DAEX voice
+ * (Gemini Live voices) and Codex (its realtime voices).
  */
 export function AllVoicesPopover({
   open,
+  disabled = false,
   onOpenChange,
   engine,
   options,
@@ -144,6 +145,7 @@ export function AllVoicesPopover({
   onPreview,
 }: {
   open: boolean;
+  disabled?: boolean;
   onOpenChange: (open: boolean) => void;
   engine: VoiceEngine;
   options: readonly VoiceCatalogOption[];
@@ -178,8 +180,8 @@ export function AllVoicesPopover({
       }}
     >
       <Popover.Trigger asChild>
-        <button type="button" className="ade-modern-btn" data-size="sm">
-          All {countLabel} voices
+        <button type="button" className="ade-modern-btn" data-size="sm" disabled={disabled}>
+          All voices
           <CaretDown size={10} weight="bold" className="ade-voice-caret" />
         </button>
       </Popover.Trigger>

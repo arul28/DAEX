@@ -1,7 +1,7 @@
 import React, { useMemo } from "react";
 import { DEFAULT_TERMINAL_FONT_FAMILY, selectEffectiveThemeId, useAppStore } from "../../state/appStore";
 import { resolveTheme, resolveThemeById, type AdeTerminalPalette } from "../../../shared/theme";
-import { SettingsSelect } from "./primitives";
+import { SettingsSelect, SettingsTextField } from "./primitives";
 import {
   TERMINAL_FONT_FAMILY_OPTIONS,
   TERMINAL_FONT_SIZE_OPTIONS,
@@ -25,7 +25,7 @@ export function TerminalSettings() {
       />
       <div className="ade-ap-terminal-controls">
         <label className="ade-ap-field">
-          <span className="kit-eyebrow">Font</span>
+          <span className="ade-ap-field-label">Font</span>
           <SettingsSelect
             ariaLabel="Terminal font family"
             value={usingCustomTerminalFont ? "__custom__" : terminalPreferences.fontFamily}
@@ -40,7 +40,7 @@ export function TerminalSettings() {
           />
         </label>
         <label className="ade-ap-field">
-          <span className="kit-eyebrow">Size</span>
+          <span className="ade-ap-field-label">Size</span>
           <SettingsSelect
             ariaLabel="Terminal font size"
             value={String(terminalPreferences.fontSize)}
@@ -52,7 +52,7 @@ export function TerminalSettings() {
           />
         </label>
         <label className="ade-ap-field">
-          <span className="kit-eyebrow">Line height</span>
+          <span className="ade-ap-field-label">Line height</span>
           <SettingsSelect
             ariaLabel="Terminal line height"
             value={String(terminalPreferences.lineHeight)}
@@ -64,7 +64,7 @@ export function TerminalSettings() {
           />
         </label>
         <label className="ade-ap-field">
-          <span className="kit-eyebrow">Scrollback</span>
+          <span className="ade-ap-field-label">Scrollback</span>
           <SettingsSelect
             ariaLabel="Terminal scrollback"
             value={String(terminalPreferences.scrollback)}
@@ -77,13 +77,13 @@ export function TerminalSettings() {
         </label>
       </div>
       {usingCustomTerminalFont ? (
-        <input
+        <SettingsTextField
           id="terminal-custom-font"
-          aria-label="Custom font stack"
-          className="ade-ap-input"
+          ariaLabel="Custom font stack"
           value={terminalPreferences.fontFamily}
-          onChange={(event) => setTerminalPreferences({ fontFamily: event.target.value })}
+          onChange={(fontFamily) => setTerminalPreferences({ fontFamily })}
           placeholder={DEFAULT_TERMINAL_FONT_FAMILY}
+          mono
         />
       ) : null}
     </div>

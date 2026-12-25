@@ -141,7 +141,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -4828,6 +4828,8 @@ export function refreshCrossMachineSessionsForBinding(
   binding: OpenProjectBinding,
   sessionIds?: readonly string[],
 ): void {
+  // A DAEX Cloud computer at rest has nothing to read: the account took the change, and its rows show it already.
+  if (cloudMachineKeyAtRest(binding)) return;
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
   if (!existing) return;

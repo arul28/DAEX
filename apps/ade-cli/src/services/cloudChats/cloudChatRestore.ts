@@ -21,6 +21,7 @@
 
 import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
+import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
@@ -51,6 +52,8 @@ export type CloudChatRestoreDeps = {
     laneId: string;
     modelId: string;
     title: string | null;
+    /** The group its saved copy has; null: none. Undefined: the copy doesn't say, so the capsule's. */
+    workGroup?: SessionWorkGroup | null;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
@@ -67,6 +70,7 @@ export type CloudChatRestoreDeps = {
     laneId: string;
     toolType: string;
     title: string | null;
+    workGroup?: SessionWorkGroup | null;
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     prompt: string;
     clientMessageId: string;
@@ -255,8 +259,14 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
   if (!deps.restoreCli) return null;
   const keys = args.fromMachineKey === machineKey ? [machineKey] : [args.fromMachineKey, machineKey];
   for (const key of keys) {
+    let copyUnread = false;
+    const readCopy = () => api.savedSession(key, args.chatId);
     const [copy, foundCapsule] = await Promise.all([
-      api.savedSession(key, args.chatId).catch(() => null),
+      readCopy().catch(readCopy).catch((error: unknown) => {
+        copyUnread = true;
+        logger.warn("cloud.restore_copy_unreadable", { chatId: args.chatId, kind: "cli", error: errorText(error) });
+        return null;
+      }),
       readCapsule(api, key, args.chatId, logger, "cli"),
     ]);
     const capsule = foundCapsule?.capsule ?? null;
@@ -267,6 +277,8 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       laneId: args.laneId,
       toolType,
       title: copy?.session.title ?? capsule?.source.title ?? null,
+      // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
+      workGroup: copyUnread ? null : copy?.session.workGroup,
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,
@@ -393,6 +405,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       laneId: args.laneId,
       modelId,
       title: saved.chat.title ?? null,
+      workGroup: saved.chat.workGroup,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,

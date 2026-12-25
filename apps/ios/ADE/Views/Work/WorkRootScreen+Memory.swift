@@ -340,7 +340,7 @@ struct WorkRowCapabilities {
     generateNames = live && sync.canInvokeChatRemoteAction("chat.regenerateSessionMetadata", sessionId: sessionId)
     tag = live && sync.canInvokeChatRemoteAction("chat.updateSession", sessionId: sessionId)
     autoHandoff = live && sync.autoHandoffRulesAvailable(sessionId: sessionId)
-    workGroups = live && sync.supportsChatRemoteAction("session.setWorkGroup", sessionId: sessionId)
+    workGroups = !live || sync.supportsChatRemoteAction("session.setWorkGroup", sessionId: sessionId)
     crossMachineHandoff = sync.crossMachineHandoffAvailable(sessionId: sessionId)
     crossMachineCancel = sync.crossMachineHandoffActionAvailable("chat.cancelCrossMachineHandoff", sessionId: sessionId)
     crossMachineRetry = sync.crossMachineHandoffActionAvailable("chat.retryCrossMachineHandoff", sessionId: sessionId)

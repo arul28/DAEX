@@ -28,6 +28,7 @@ jobs:
   # ── Stage 1: Install & cache ──────────────────────────────────────────
   install:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Deletes main's cache entries that its save replaces
     # (scripts/ci/prune-cache-entries.sh).
     permissions:
@@ -147,6 +148,7 @@ jobs:
   # ── Secret scanning (no deps needed) ───────────────────────────────────
   secret-scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -313,6 +315,7 @@ jobs:
 
   lint-desktop:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -604,6 +607,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -633,6 +637,10 @@ jobs:
       # separate build.
       - name: Check the ADE CLI help digest is current
         run: cd apps/desktop && npm run regen-cli-help -- --check
+      # Also uses the built CLI. It is the one check here that lets the brain
+      # run for some seconds, where a stop of the whole process shows.
+      - name: Check the brain still answers after its start
+        run: node scripts/check-brain-start.mjs
       - run: cd apps/web && npm run build
 
   # The hosted web client's own build, with its startup size limit, run in
@@ -642,6 +650,7 @@ jobs:
   # requests that each pass are unlikely to add up to a blocked deploy.
   build-webclient:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -683,6 +692,7 @@ jobs:
   # workflow, `runtime-binaries.yml`, and `scripts/ci/runtime-binaries-matrix.sh`.
   runtime-binaries-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.gate.outputs.matrix }}
     steps:
@@ -717,6 +727,7 @@ jobs:
   # the release's background build restores warm.
   linux-desktop-driver:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -794,6 +805,7 @@ jobs:
   # "skipped" as failure).
   native-helpers-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.gate.outputs.matrix }}
     steps:
@@ -915,6 +927,7 @@ jobs:
       - native-helpers
       - windows-foundation
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check all jobs passed
         env:

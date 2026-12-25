@@ -204,6 +204,11 @@ export function normalizeSessionWorkGroup(raw: unknown): SessionWorkGroup | null
   };
 }
 
+/** The group as it leaves this machine for the account: its name without secrets, like a chat's title. */
+export function redactedWorkGroup(group: SessionWorkGroup | null | undefined, redact: (text: string) => string): SessionWorkGroup | null {
+  return group ? normalizeSessionWorkGroup({ ...group, name: redact(group.name) }) : null;
+}
+
 export function parseSessionWorkGroupJson(raw: string | null | undefined): SessionWorkGroup | null {
   if (!raw || typeof raw !== "string") return null;
   const trimmed = raw.trim();

@@ -25,6 +25,7 @@ import { connectionScopesOf } from "./repositoryAddresses";
 import { isMeteredStatus } from "./plans";
 import { CloudProviderError } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure, takeRequest, type CloudEnv, type ComputerRow } from "./store";
+import { noteUsed, timerWokenIds } from "./timerIdle";
 import { constantTimeEqual } from "../../../worker-common/src/crypto";
 
 /**
@@ -416,6 +417,10 @@ export function webhookListenerWantsHook(filterJson: string | null | undefined, 
   return wantsDelivery(filters, [{ type: "webhook", webhook: { hookId: hookId.toLowerCase() } }]);
 }
 
+/** Whether the computer's listener wants the delivery: it declared no filter, or its filters parse, facts came with it, and one matches. */
+const listenerWants = (computer: ListenerRow, filters: RoutineEventFilter[] | null | undefined, facts: RoutineEventFacts[] | null): boolean =>
+  !computer.wake_filter_json || Boolean(facts && filters && wantsDelivery(filters, facts));
+
 /** Whether a chat's one-time wait (not a saved rule) wants the delivery. */
 const waitWantsDelivery = (filters: RoutineEventFilter[] | null | undefined, facts: RoutineEventFacts[] | null): boolean => {
   const waits = filters?.filter((filter) => filter.waitUntil);
@@ -532,6 +537,24 @@ async function retryFailedWakes(
 }
 
 /**
+ * An event is use of a computer that listens for it (`timerIdle.ts`). A resting
+ * one gets that from its wake; this is for one already awake because a timer
+ * woke it.
+ */
+async function noteAwakeListenersUsed(env: EventWakeEnv, rows: ListenerRow[], facts: RoutineEventFacts[] | null): Promise<void> {
+  try {
+    const awake = rows.filter((computer) => isMeteredStatus(computer.status));
+    // Read first: few computers have a row, and only their filters are then checked, outside the day's `event_filter_checks`.
+    const timerWoken = await timerWokenIds(env, awake.map((computer) => computer.instance_id));
+    for (const computer of awake) {
+      if (timerWoken.has(computer.instance_id) && listenerWants(computer, storedFiltersOf(computer.wake_filter_json), facts)) await noteUsed(env, computer.instance_id);
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.event_wake_use_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
  * `POST /cloud/internal/event-wake {topic, facts?}` from the webhook relay.
  * No account token: the shared secret is the proof, and the topic names whose
  * computers. Unset secret: refused, never open. `subscribed` is true while any
@@ -567,6 +590,7 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     order by l.listener_rank, l.listened_at desc
     limit ?
   `).bind(topic, facts ? MAX_LISTENERS_PER_DELIVERY : MAX_WAKES_PER_TOPIC).all<ListenerRow>()).results ?? [];
+  await noteAwakeListenersUsed(env, rows, facts);
   const resting = rows.filter((computer) => !isMeteredStatus(computer.status) && !isIdleClaimed(computer, now));
   // Count checks per account in one upsert each. Past the daily bound,
   // filtered listeners stay asleep. A listener with no filter of any of these
@@ -590,15 +614,11 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
   let passedBy = 0;
   for (const computer of resting) {
     if (tried >= MAX_WAKES_PER_TOPIC) break;
-    const hasStoredFilter = computer.wake_filter_json != null && computer.wake_filter_json !== "";
     const filters = filtersOf.get(computer.instance_id);
-    if (hasStoredFilter) {
-      // A listener that declared filters wakes only when facts exist, filters parse cleanly,
-      // the account is within its filter-check budget, and at least one filter matches.
-      if (!facts || !filters || unfilteredAccounts.has(computer.user_id) || !wantsDelivery(filters, facts)) {
-        passedBy += 1;
-        continue;
-      }
+    // A listener that declared filters also needs its account to be within its filter-check budget.
+    if ((computer.wake_filter_json && unfilteredAccounts.has(computer.user_id)) || !listenerWants(computer, filters, facts)) {
+      passedBy += 1;
+      continue;
     }
     tried += 1;
     // One wake per computer per cooldown, even when two deliveries race: the

@@ -5137,7 +5137,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (!bucket) {
         bucket = {
           canonicalKey: key,
-          group: allWorkGroups.find((candidate) => sameWorkGroup(candidate, g)) ?? g,
+          group: allWorkGroups.find((candidate) => workGroupKey(candidate) === key)
+            ?? allWorkGroups.find((candidate) => sameWorkGroup(candidate, g))
+            ?? g,
           groupIdSet: new Set<string>(),
           members: [],
           snoozedMembers: [],
@@ -5244,6 +5246,30 @@ export const SessionListPane = React.memo(function SessionListPane({
     collectLocalLanes(workingShelfLanes);
     collectLocalLanes(snoozedShelfLanes);
     collectLocalLanes(settledShelfLanes);
+    for (const [laneId, list] of launchingLaneGroups) {
+      const laneName = (list[0] ? sessionLaneDisplayName(list[0]).trim() : "") || laneId;
+      for (const session of list) {
+        if (!session.workGroup) continue;
+        const status = classifyHeaderStatus(session, sessionStatusBucket(session));
+        const startedAtMs = parseFiniteMs(session.startedAt);
+        const lastActivityMs = parseFiniteMs(session.lastActivityAt) ?? startedAtMs;
+        addMember({
+          session,
+          laneKey: `launching:${laneId}`,
+          laneName,
+          laneAccent: null,
+          lanePinned: workPinnedLaneIdSet.has(laneId),
+          startedAtMs,
+          lastActivityMs,
+          lanePr: null,
+          lanePrs: [],
+          machineMarker: null,
+          nesting: workNesting,
+          markNesting: unfilteredNesting,
+          ...status,
+        }, "active");
+      }
+    }
     collectForeignRows(mainForeignRows);
     collectForeignRows(workingShelfForeignRows);
     collectForeignRows(snoozedShelfForeignRows);
@@ -5369,6 +5395,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   }, [
     allWorkGroups,
     foldBusyLanesActive,
+    launchingLaneGroups,
     mainForeignRows,
     mainLanes,
     markersByLaneId,
@@ -5507,7 +5534,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
       for (const [laneId, list] of missingLaneSessionGroups) {
         if (workCollapsedLaneIds.includes(laneId)) continue;
-        pushIds(laneVisibleIds(laneId, list));
+        const ungrouped = list.filter((session) => !workGroupBuckets.groupedSessionIds.has(session.id));
+        if (ungrouped.length === 0) continue;
+        pushIds(laneVisibleIds(laneId, ungrouped));
       }
       for (const shelf of ["working", "snoozed", "settled"] as const) {
         const collapsed = isQuietShelfCollapsed(workCollapsedSectionIds, `lane-shelf:${shelf}`);
@@ -6146,20 +6175,24 @@ export const SessionListPane = React.memo(function SessionListPane({
           the lane but the lane list does not have it yet, so the group is
           named from the launch; it is a lane in the making, not an orphan.
           Sits where a brand-new lane lands once real (newest first). */}
-      {launchingLaneGroups.map(([laneId, list]) => (
-        <StickyGroupHeader
-          key={laneId}
-          sectionId={laneId}
-          icon={<LaneIcon size={12} weight="regular" className="h-3.5 w-3.5 shrink-0 text-muted-fg/55" />}
-          label={(list[0] ? sessionLaneDisplayName(list[0]).trim() : "") || laneId}
-          variant="lane"
-          count={list.length}
-          collapsed={workCollapsedLaneIds.includes(laneId)}
-          onToggleCollapsed={() => toggleWorkLaneCollapsed(laneId)}
-        >
-          {workCollapsedLaneIds.includes(laneId) ? null : renderLaneSessionLists(laneId, list)}
-        </StickyGroupHeader>
-      ))}
+      {launchingLaneGroups.map(([laneId, list]) => {
+        const ungrouped = list.filter((session) => !workGroupBuckets.groupedSessionIds.has(session.id));
+        if (ungrouped.length === 0) return null;
+        return (
+          <StickyGroupHeader
+            key={laneId}
+            sectionId={laneId}
+            icon={<LaneIcon size={12} weight="regular" className="h-3.5 w-3.5 shrink-0 text-muted-fg/55" />}
+            label={(ungrouped[0] ? sessionLaneDisplayName(ungrouped[0]).trim() : "") || laneId}
+            variant="lane"
+            count={ungrouped.length}
+            collapsed={workCollapsedLaneIds.includes(laneId)}
+            onToggleCollapsed={() => toggleWorkLaneCollapsed(laneId)}
+          >
+            {workCollapsedLaneIds.includes(laneId) ? null : renderLaneSessionLists(laneId, ungrouped)}
+          </StickyGroupHeader>
+        );
+      })}
       <div
         className={cn(
           GROUP_STACK_CLASS,

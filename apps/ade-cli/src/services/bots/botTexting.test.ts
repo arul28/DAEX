@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBotTexting, type BotTextingDeps } from "./botTexting";
+import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudScoutTextEvent, CloudScoutTexts, CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
 import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEvent, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
@@ -17,6 +18,9 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
 /** The relay (held until acknowledged), the account server's sends and the scout's chat, around the real service. */
+/** When the nth setup was made. */
+const madeAt = (nth: number): string => new Date(Date.UTC(2026, 0, 1, 0, nth)).toISOString();
+
 function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-"))) {
   const held = new Map<string, CloudScoutTextEvent>();
   const sent: CloudScoutTextSend[] = [];
@@ -31,8 +35,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     isCtoThreadBusy: vi.fn(async () => false),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening`, `account` and `sending`: what a chat, the account or a send waits for. `failPull`: the account's scouts can't be read. */
-  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, account: null as Promise<void> | null, sending: null as Promise<void> | null, failPull: false, receivedAt: "" };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening`, `account` and `sending`: what a chat, the account or a send waits for. `failPull`: the account's scouts can't be read; `stalePull`: they are read as they were before the newest setup. `at`: when texting was set up, as the server knows it; "" for one that doesn't. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, account: null as Promise<void> | null, sending: null as Promise<void> | null, failPull: false, stalePull: false, receivedAt: "", at: madeAt(1) };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -44,7 +48,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     });
   }) as typeof fetch;
   type Row = { botId: BotId; at: string } | null;
-  let row: Row = { botId: SCOUT, at: "1" };
+  let row: Row = { botId: SCOUT, at: madeAt(1) };
   /** What the account says, before this computer has heard it. */
   let news: Row = null;
   let run = 1;
@@ -56,12 +60,13 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       texting: () => row,
       pull: async () => {
         if (line.failPull) return false;
-        if (news) row = news;
+        if (news && !line.stalePull) row = news;
         return true;
       },
       isHere: (botId) => homes.has(botId),
       isDeleted: () => false,
-      host: async () => {
+      host: async (botId) => {
+        if (!homes.has(botId)) throw new Error("this scout doesn't live here");
         line.opened += 1;
         if (line.opening) await line.opening;
         if (line.failHost) throw new Error("the project didn't open");
@@ -69,7 +74,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       },
       api: async () => (await line.account, {
         scoutTexts: async () => account.texts,
-        connectScoutTexts: async () => ({ hookId: HOOK }),
+        connectScoutTexts: async () => ({ hookId: HOOK, at: line.at || undefined }),
         sendScoutText: async (body: CloudScoutTextSend) => {
           if (line.sending) await line.sending;
           if (line.hangs && body.kind === "choices") {
@@ -77,8 +82,9 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
             return await new Promise(() => {});
           }
           if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
-          // The server sends a key once, however often it is asked.
-          if (body.kind !== "typing" && !sent.some((other) => "key" in other && "key" in body && other.key === body.key)) sent.push(body);
+          if (line.at && body.at && body.at !== line.at) throw new CloudApiError("This scout isn't being texted.", "not_texting", 409);
+          // The server sends a key once per setup, however often it is asked.
+          if (body.kind !== "typing" && !sent.some((other) => "key" in other && other.key === body.key && other.at === body.at)) sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
       }) as never,
@@ -103,9 +109,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
     /** A text or tap arrives; the row goes and comes back, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
-      held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
       const botId = (event.botId ?? SCOUT) as BotId;
-      const next = row?.botId === botId ? row : { botId, at: String(row ? at += 1 : at) };
+      const next = row?.botId === botId ? row : { botId, at: madeAt(row ? at += 1 : at) };
+      if (line.at && next !== row) line.at = next.at;
+      held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], at: line.at || undefined, ...event } as CloudScoutTextEvent);
       row = null;
       texting.refresh();
       row = next;
@@ -114,9 +121,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     },
     /** Texting moved to `botId`, and its first text beat the news to this computer. */
     async moved(botId: BotId, event: { id: string; text: string }) {
-      news = { botId, at: "moved" };
-      held.set(`d-${event.id}`, { v: 1, type: "text", botId, files: [], ...event });
-      row = { botId: SCOUT, at: String(at += 1) };
+      row = { botId: SCOUT, at: madeAt(at += 1) };
+      news = { botId, at: madeAt(at += 1) };
+      line.at = news.at;
+      held.set(`d-${event.id}`, { v: 1, type: "text", botId, files: [], at: line.at, ...event });
       texting.refresh();
       await vi.waitFor(() => expect(row).toBe(news));
       await new Promise((resolve) => setImmediate(resolve));
@@ -128,17 +136,42 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       row = null;
       texting.refresh();
     },
+    hears() {
+      row = news;
+      texting.refresh();
+    },
+    reconnect() {
+      const same = row;
+      row = null;
+      texting.refresh();
+      row = same;
+      texting.refresh();
+    },
     /** Signed in again: the same setup. */
     back() {
-      row = { botId: SCOUT, at: String(at) };
+      row = { botId: SCOUT, at: madeAt(at) };
       texting.refresh();
     },
+    /** Maybe with another phone. */
     setUpAgain() {
-      row = { botId: SCOUT, at: String(at += 1) };
+      news = null;
+      row = { botId: SCOUT, at: madeAt(at += 1) };
+      line.at = row.at;
       texting.refresh();
     },
-    setUpUnheard() {
-      news = { botId: SCOUT, at: String(at += 1) };
+    /** `known`: what the server says of when. */
+    setUpUnheard(botId: BotId = SCOUT, known?: string) {
+      news = { botId, at: madeAt(at += 1) };
+      line.at = known ?? news.at;
+    },
+    /** The scout moves to another computer, and comes back. */
+    leaves() {
+      homes.delete(SCOUT);
+      texting.refresh();
+    },
+    returns() {
+      homes.add(SCOUT);
+      texting.refresh();
     },
     /** `within`: only the service starts again, in the same run of DAEX. */
     restart({ within = false } = {}) {
@@ -447,13 +480,8 @@ describe("texting a scout from its home computer", () => {
     scout.emit(text("Two fixes.", "m1"), done("turn-1"));
     await quiet();
     expect(scout.words()).toEqual([]);
-    // It goes once the account can be read: another phone may be set up by then.
-    scout.line.failPull = true;
     scout.back();
     await quiet();
-    expect(scout.words()).toEqual([]);
-    scout.line.failPull = false;
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
     scout.emit(inApp, text("App answer.", "m2"), done("turn-2"));
     await quiet();
     expect(scout.words()).toEqual(["Two fixes."]);
@@ -481,8 +509,9 @@ describe("texting a scout from its home computer", () => {
     // Nor does the scout get a text the relay still had from before.
     const taken = scout.chat.sendMessage.mock.calls.length;
     scout.line.receivedAt = "2000-01-01T00:00:00.000Z";
-    await scout.arrive({ id: "t5", text: "from before" });
+    await scout.arrive({ id: "t5", text: "from before", at: undefined });
     scout.line.receivedAt = "";
+    await scout.arrive({ id: "t11", text: "also from before", at: madeAt(1) });
     expect(scout.chat.sendMessage).toHaveBeenCalledTimes(taken);
 
     // The new one starts in the middle of a turn: a text that waits for its end is not lost.
@@ -516,7 +545,7 @@ describe("texting a scout from its home computer", () => {
     await quiet();
     expect(scout.words().slice(2)).toEqual(["Hello."]);
 
-    // Nor does an answer that was on its way to the last phone count as sent to the new one.
+    // Nor does an answer on its way to the last phone, which the server refuses, count or end the new line.
     await scout.arrive({ id: "t9", text: "bye" });
     let goOut = (): void => {};
     scout.emit(read("t9"));
@@ -525,12 +554,14 @@ describe("texting a scout from its home computer", () => {
     scout.emit(text("Bye.", "m10"), done("turn-11"));
     await vi.advanceTimersByTimeAsync(1_000);
     scout.setUpAgain();
+    await vi.advanceTimersByTimeAsync(1_000);
     goOut();
-    await vi.waitFor(() => expect(scout.words().at(-1)).toBe("Bye."));
-    expect((await check()).lastTextToPersonAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(scout.words().at(-1)).toBe("Hello.");
+    expect(await check()).toMatchObject({ lastTextToPersonAt: null, pickingUpTexts: true, next: expect.stringContaining("It works") });
     scout.line.sending = null;
 
-    // One that still waited for the account doesn't go at all.
+    // Off while a send waits for the account: it goes once texting is back on, not before.
     await scout.arrive({ id: "t10", text: "still there?" });
     scout.emit(read("t10"));
     await vi.advanceTimersByTimeAsync(100);
@@ -538,10 +569,179 @@ describe("texting a scout from its home computer", () => {
     scout.line.account = new Promise((resolve) => { openUp = resolve; });
     scout.emit(text("Still here.", "m11"), done("turn-12"));
     await vi.advanceTimersByTimeAsync(1_000);
-    scout.setUpAgain();
+    scout.off();
     openUp();
     await quiet();
-    expect(scout.words().at(-1)).toBe("Bye.");
+    expect(scout.words().at(-1)).toBe("Hello.");
+    scout.back();
+    await quiet();
+    expect(scout.words().slice(3)).toEqual(["Still here."]);
+  });
+
+  it("keeps what one phone was owed, and what it wrote, from the next, however late this computer hears of that one", async () => {
+    const scout = setup();
+    const { joins, quiet } = claude(scout);
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    await scout.arrive({ id: "t1", text: "long job" });
+    await scout.arrive({ id: "t2", text: "and this" });
+    scout.emit(read("t1"), ...joins("t2", "s2"));
+    scout.open.push(question("q1"));
+    await scout.arrive({ id: "t3", text: "held" });
+    await quiet();
+    const said = scout.words();
+    // This computer restarts, which ends Claude's queue, and can't read the account at first.
+    scout.open.splice(0);
+    scout.setUpUnheard();
+    scout.line.failPull = true;
+    scout.restart();
+    await quiet();
+    scout.line.failPull = false;
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect([scout.words(), taken()]).toEqual([said, ["long job", "and this"]]);
+    await scout.arrive({ id: "t4", text: "hi from the new one" });
+    scout.emit(read("t4"), text("Hi.", "m1"), done("turn-1"));
+    await quiet();
+    expect(scout.words().slice(said.length)).toEqual(["Hi."]);
+
+    // Set up again while the chat has an older text and a newer one waits for it: whatever becomes of the older one, the newer goes nowhere.
+    for (const [nth, settle] of [[1, "refuse"], [2, "take"]] as const) {
+      const before = taken().length;
+      scout.open.push(question(`q-${nth}`));
+      await scout.arrive({ id: `older-${nth}`, text: "older" });
+      let settled = (): void => {};
+      scout.chat.sendMessage.mockImplementationOnce(() => new Promise<object>((resolve, reject) => { settled = () => (settle === "take" ? resolve({}) : reject(new Error("busy"))); }));
+      scout.open.splice(0);
+      scout.emit({ type: "pending_input_resolved", itemId: `q-${nth}` });
+      await vi.waitFor(() => expect(taken().at(-1)).toBe("older"));
+      const newer = scout.arrive({ id: `newer-${nth}`, text: "newer" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      scout.setUpAgain();
+      settled();
+      await newer;
+      await quiet();
+      expect(taken().slice(before)).toEqual(["older"]);
+    }
+
+    // The next phone's text beats the news of its setup, on a line that is up (it is read again for a text the chat refused),
+    // and the account is read a moment too early: the text says it itself.
+    scout.chat.sendMessage.mockRejectedValueOnce(new Error("busy"));
+    const tried = scout.arrive({ id: "t7", text: "again" });
+    await vi.waitFor(() => expect(taken().at(-1)).toBe("again"));
+    scout.held.delete("d-t7");
+    await tried;
+    scout.setUpUnheard();
+    scout.line.stalePull = true;
+    scout.held.set("d-t8", { v: 1, type: "text", id: "t8", botId: SCOUT, text: "newest", files: [], at: scout.line.at });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(taken().at(-1)).toBe("newest");
+    scout.emit(read("t8"));
+    scout.line.stalePull = false;
+    await scout.texting().report(SCOUT);
+    scout.hears();
+    scout.emit(text("Newest.", "m2"), done("turn-2"));
+    await quiet();
+    expect(scout.words().at(-1)).toBe("Newest.");
+
+    // The same when texting moves to another scout: its text waits on the relay for the news.
+    scout.homes.add(OTHER);
+    scout.setUpUnheard(OTHER);
+    scout.line.stalePull = true;
+    scout.held.set("d-t9", { v: 1, type: "text", id: "t9", botId: OTHER, text: "hi, other scout", files: [], at: scout.line.at });
+    scout.reconnect();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect([taken().at(-1), scout.held.size]).toEqual(["newest", 1]);
+    scout.line.stalePull = false;
+    await quiet();
+    expect(taken().at(-1)).toBe("hi, other scout");
+  });
+
+  it("asks the next phone a question the last one was still being sent", async () => {
+    const scout = setup();
+    const { quiet } = claude(scout);
+    await scout.arrive({ id: "t1", text: "ship it" });
+    scout.emit(read("t1"));
+    let goOut = (): void => {};
+    scout.line.sending = new Promise((resolve) => { goOut = resolve; });
+    // No choices to tap: it goes out in words, which are kept until they are sent.
+    scout.open.push({ ...question("q1"), questions: [{ id: "q", question: "Which port?" }] } as unknown as PendingInputRequest);
+    scout.emit({ type: "structured_question", itemId: "q1" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.setUpAgain();
+    const arrives = scout.arrive({ id: "t2", text: "hi" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.line.sending = null;
+    goOut();
+    await arrives;
+    await quiet();
+    expect(scout.words()).toEqual(["Which port?"]);
+  });
+
+  it("sends what an older DAEX kept only when it is this setup's", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-"));
+    const scout = setup(stateDir);
+    const { quiet } = claude(scout);
+    const file = path.join(stateDir, "texting.json");
+    // It kept no time of setup, so the last text tells.
+    const update = (kept: Record<string, unknown> = {}) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), at: undefined, ...kept }));
+    const answerKept = async (id: string, words: string) => {
+      await scout.arrive({ id, text: "question" });
+      scout.line.failSend = true;
+      scout.emit(read(id), text(words, `m-${id}`), done(`turn-${id}`));
+      await quiet();
+      scout.line.failSend = false;
+    };
+    await answerKept("t1", "One.");
+    update();
+    scout.restart();
+    // The account comes and goes meanwhile: the second connect finds what the first one is still sending.
+    scout.off();
+    scout.back();
+    await quiet();
+    expect(scout.words()).toEqual(["One."]);
+    await answerKept("t2", "Two.");
+    update({ lastTextAt: 0 });
+    scout.restart();
+    await quiet();
+    expect(scout.words()).toEqual(["One."]);
+
+    // A setup from before the server kept its time: the account is read first, and says whether it is still this one.
+    scout.line.at = "";
+    for (const again of [false, true]) {
+      await answerKept(again ? "t4" : "t3", again ? "Four." : "Three.");
+      if (again) scout.setUpUnheard(SCOUT, "");
+      scout.line.failPull = true;
+      scout.restart();
+      await quiet();
+      expect(scout.words()).toEqual(again ? ["One.", "Three."] : ["One."]);
+      scout.line.failPull = false;
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(scout.words()).toEqual(["One.", "Three."]);
+    }
+  });
+
+  it("forgets a scout that moved to another computer, but not at once", async () => {
+    const scout = setup();
+    const { joins, quiet } = claude(scout);
+    await scout.arrive({ id: "t1", text: "first" });
+    await scout.arrive({ id: "t2", text: "second" });
+    scout.emit(read("t1"), ...joins("t2", "s2"), text("One.", "m1"), done("turn-1"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    // As DAEX starts, its home can look like another computer for a moment. Claude still has the second text.
+    scout.leaves();
+    await quiet();
+    scout.returns();
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.emit({ type: "command_lifecycle", commandUuid: "u-s2", steerId: "s2", status: "started" }, starts, text("Two.", "m2"), done("turn-2"));
+    await quiet();
+    expect(scout.words()).toEqual(["One.", "Two."]);
+
+    await scout.arrive({ id: "t3", text: "third" });
+    scout.emit(...joins("t3", "s3"));
+    scout.leaves();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    scout.returns();
+    await quiet();
+    expect(scout.words()).toEqual(["One.", "Two."]);
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {

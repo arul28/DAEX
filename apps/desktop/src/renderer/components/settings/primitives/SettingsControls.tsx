@@ -1,5 +1,6 @@
 import React, { useId, useState } from "react";
 import { COLORS, MONO_FONT, SANS_FONT } from "../../lanes/laneDesignTokens";
+import { roveButtons } from "./roveButtons";
 
 /**
  * The settings control vocabulary. Before this file, ADE shipped four separate
@@ -183,14 +184,16 @@ export function SettingsSegmented<T extends string>({
   ariaLabel?: string;
 }) {
   const hasHints = options.some((option) => !!option.hint);
+  const hasActive = options.some((option) => option.value === value);
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
       className="ade-settings-segmented"
       style={{ opacity: disabled ? 0.5 : 1 }}
+      onKeyDown={(event) => roveButtons(event, "radio")}
     >
-      {options.map((option) => {
+      {options.map((option, index) => {
         const active = option.value === value;
         return (
           <button
@@ -198,6 +201,7 @@ export function SettingsSegmented<T extends string>({
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active || (!hasActive && index === 0) ? 0 : -1}
             disabled={disabled}
             onClick={() => { if (!active) onChange(option.value); }}
             className="ade-settings-segmented-option"

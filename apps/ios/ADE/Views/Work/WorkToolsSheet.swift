@@ -686,6 +686,7 @@ struct WorkToolsSheet: View {
       .padding(.horizontal, 16)
       .padding(.vertical, 12)
     }
+    .scrollIndicators(.hidden)
     .refreshable { await refresh(.fresh) }
   }
 
@@ -703,6 +704,7 @@ struct WorkToolsSheet: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
       }
+      .scrollIndicators(.hidden)
       .refreshable { await refresh(.fresh) }
       .adeScreenBackground()
       .navigationTitle("Tabs")
@@ -820,6 +822,7 @@ struct WorkToolsSheet: View {
       .padding(.horizontal, 16)
       .padding(.vertical, 16)
     }
+    .scrollIndicators(.hidden)
     .onGeometryChange(for: CGFloat.self) { proxy in
       proxy.size.height
     } action: { height in

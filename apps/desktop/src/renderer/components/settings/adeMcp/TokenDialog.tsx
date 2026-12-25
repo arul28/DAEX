@@ -68,7 +68,7 @@ export function TokenDialog({
     try {
       const ok = await confirmDialog({
         title: "Close without copying the token?",
-        message: `${BRAND.NAME} shows a token only once. If you close now, revoke it under Connections and make a new one.`,
+        message: `${BRAND.NAME} shows a token only once. If you close now, revoke it under Connected AI apps and tokens, then make a new one.`,
         confirmLabel: "Close",
         cancelLabel: "Keep it open",
         tone: "warning",

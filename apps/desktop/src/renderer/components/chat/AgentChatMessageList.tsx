@@ -171,6 +171,7 @@ import { getToolMeta } from "./chatToolAppearance";
 import { deriveChatSources, type ChatSource, type ChatSources } from "../../../shared/chatSources";
 import { ChatSourceIcon } from "./ChatSourcesPanel";
 import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { AGENT_CARD_LABELS, agentCardForRequest, readAgentCard } from "../../../shared/agentCard";
@@ -284,11 +285,13 @@ import { liveTranscriptTurnId, parentChatEvents } from "./chatHistoryWindow";
 import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
-import { TurnFailureLine } from "./TurnFailureLine";
+import { TurnFailureCard, type TurnFailureAction } from "./TurnFailureCard";
 import { FreeModelFailureRecovery } from "./FreeModelFailureRecovery";
 import { isFreeModelFailureEvent } from "./freeModelFailure";
+import { freeModelFailureMark } from "./freeModelFailureMark";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { classifyProviderFailure, foldTurnFailureRows } from "./turnFailureRows";
 import {
   isUsageLimitTurn,
@@ -3263,7 +3266,7 @@ function renderEvent(
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
     onChooseProviderFailureModel?: () => void;
-    onSwitchFreeModel?: () => void;
+    onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
     onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
     onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
     onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -5151,8 +5154,13 @@ function renderEvent(
         />
       );
     }
-    const switchFreeModel = options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel;
+    // The account's day is over for every DAEX Free Model, so the next one is from OpenCode Zen.
+    const daexDayUsed = freeModelsRefusal === "used_up";
+    const switchFreeModel = options?.onSwitchFreeModel
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      : options?.onChooseProviderFailureModel;
     const turnModelId = options?.turnModel?.modelId ?? options?.turnModel?.model ?? null;
+    const failureMark = freeModelFailureMark(freeModelsRefusal, turnModelId);
     if (isFreeModelFailureEvent(event, turnModelId, freeModelsRefusal)) {
       return (
         <div className="flex flex-col gap-2">
@@ -5160,6 +5168,8 @@ function renderEvent(
             event={event}
             presentation={presentation}
             modelLabel={options?.turnModel?.label ?? null}
+            mark={failureMark}
+            daexDayUsed={daexDayUsed}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
             onTryAnotherFreeModel={switchFreeModel}
@@ -5171,19 +5181,32 @@ function renderEvent(
         </div>
       );
     }
+    const switchModel: TurnFailureAction[] = options?.onChooseProviderFailureModel
+      ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
+      : [];
+    const failureActions = ((): TurnFailureAction[] => {
+      if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
+      if (freeModelsRefusal === "connect_github") {
+        return [
+          { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
+          ...switchModel,
+        ];
+      }
+      if (freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads") return switchModel;
+      // A send the spend cap refused (`agentChatService` refusedBySpendCap).
+      if (errorCategory === "budget") return [{ label: "Change spend cap", to: settingsRouteFor("agents.budget") }];
+      return [];
+    })();
     return (
       <div className="flex flex-col gap-2">
-        <TurnFailureLine
+        <TurnFailureCard
           presentation={presentation}
           title={recovery?.kind === "capacity" ? "Model at capacity" : undefined}
+          body={freeModelsRefusal ? presentation.body : undefined}
+          mark={failureMark}
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
-          {...(freeModelsRefusal === "locked"
-            ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
-            : errorCategory === "budget"
-              // A send the spend cap refused (`agentChatService` refusedBySpendCap).
-              ? { action: { label: "Change spend cap", to: settingsRouteFor("agents.budget") } }
-              : {})}
+          actions={failureActions}
           onRetry={options?.onRetryProviderFailure
             ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
@@ -6088,7 +6111,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: () => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -7200,7 +7223,7 @@ function AgentChatMessageListMain({
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: () => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -11702,7 +11725,7 @@ function AgentChatMessageListMain({
     </motion.div>
   ) : scoutStartFailure ? (
     <div className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2">
-      <TurnFailureLine
+      <TurnFailureCard
         presentation={{ title: "The computer didn't start", body: scoutStartFailure.reason }}
         disabled={false}
         onRetry={scoutStartFailure.retry}

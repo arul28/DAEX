@@ -335,6 +335,27 @@ export function adeFreeModelsConsentPresentation(serverMessage: string): ChatErr
       };
 }
 
+/** The refusals that hold one model back while others run: the way on is another model, or GitHub for the second. */
+export const ADE_FREE_MODELS_NO_ADS_CODE = "free_models_no_ads";
+export const ADE_FREE_MODELS_CONNECT_GITHUB_CODE = "free_models_connect_github";
+/** `free_models_no_ads`: ten turns in a row asked for an ad and none could be served, and only ads pay for this model. */
+export const ADE_FREE_MODELS_NO_ADS_REFUSAL =
+  "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have.";
+/** `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day of the models on DAEX's own key. */
+export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
+  "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider.";
+
+/**
+ * The card the host sends for a refusal of one model, for the clients that
+ * draw a title and the server's sentence under it (desktop, web and the
+ * iPhone, older ones too). Null for the others.
+ */
+export function adeFreeModelsHeldPresentation(refusal: AdeFreeModelsServerRefusal): ChatErrorPresentation | null {
+  if (refusal.code === ADE_FREE_MODELS_NO_ADS_CODE) return { title: "This model needs ads", body: refusal.message };
+  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) return { title: "Connect GitHub to keep going", body: refusal.message };
+  return null;
+}
+
 /** A refusal from the account server for an ADE Free Model: its `CloudFreeModelsErrorCode` and its own sentence. */
 export type AdeFreeModelsServerRefusal = { code: string; message: string };
 
@@ -367,6 +388,8 @@ function errorTexts(value: unknown, seen = new Set<unknown>()): string[] {
 export function adeFreeModelsRefusalOfError(error: unknown): AdeFreeModelsServerRefusal | null {
   let code: string | null = null;
   let message: string | null = null;
+  // The error's own message, for a body that is cut off or missing.
+  let plain: string | null = null;
   for (const text of errorTexts(error)) {
     if (text.startsWith("{")) {
       try {
@@ -382,9 +405,10 @@ export function adeFreeModelsRefusalOfError(error: unknown): AdeFreeModelsServer
     }
     const found = ADE_FREE_MODELS_REFUSAL_CODE.exec(text)?.[0];
     if (found) code ??= found;
-    else if (!text.startsWith("{") && /Free Models/.test(text)) message ??= text;
+    else if (!text.startsWith("{")) plain ??= text;
   }
-  return code && message ? { code, message } : null;
+  const sentence = message ?? plain;
+  return code && sentence ? { code, message: sentence } : null;
 }
 
 /**

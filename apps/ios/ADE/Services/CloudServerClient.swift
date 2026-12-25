@@ -345,11 +345,15 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// Pinned, and the ISO time a snooze ends. Older computers and servers leave them out.
   var pinned: Bool
   var snoozedUntil: String?
+  /// The Workstream Group the chat is in. Nil for none, and when the row says
+  /// nothing of one (`saysWorkGroup`): an older computer or server.
+  var workGroup: SessionWorkGroup?
+  var saysWorkGroup: Bool
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil
+    case pinned, snoozedUntil, workGroup
   }
 
   init(from decoder: Decoder) throws {
@@ -379,6 +383,8 @@ struct CloudSavedChatRow: Decodable, Equatable {
     settledAt = c.lenient(String.self, forKey: .settledAt)
     pinned = c.lenient(Bool.self, forKey: .pinned) ?? false
     snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
+    workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
+    saysWorkGroup = c.contains(.workGroup)
   }
 }
 
@@ -390,10 +396,12 @@ enum CloudSessionEdit: Encodable, Equatable {
   /// Nil wakes a snoozed one.
   case snoozedUntil(String?)
   case settled(Bool)
+  /// Nil takes it out of its Workstream Group.
+  case workGroup(SessionWorkGroup?)
   /// `permanent`: its computer is deleted and the person was told this can't be undone.
   case deleted(permanent: Bool)
 
-  private enum CodingKeys: String, CodingKey { case title, pinned, snoozedUntil, settled, deleted, permanent }
+  private enum CodingKeys: String, CodingKey { case title, pinned, snoozedUntil, settled, workGroup, deleted, permanent }
 
   var isDelete: Bool {
     if case .deleted = self { return true }
@@ -407,6 +415,7 @@ enum CloudSessionEdit: Encodable, Equatable {
     case .pinned(let pinned): try c.encode(pinned, forKey: .pinned)
     case .snoozedUntil(let until): try c.encode(until, forKey: .snoozedUntil)
     case .settled(let settled): try c.encode(settled, forKey: .settled)
+    case .workGroup(let group): try c.encode(group, forKey: .workGroup)
     case .deleted(let permanent):
       try c.encode(true, forKey: .deleted)
       if permanent { try c.encode(true, forKey: .permanent) }
@@ -429,6 +438,9 @@ struct CloudSavedChatChange {
     case .pinned(let pinned): row.pinned = pinned
     case .snoozedUntil(let until): row.snoozedUntil = until
     case .settled: row.settledAt = settledAt
+    case .workGroup(let group):
+      row.workGroup = group
+      row.saysWorkGroup = true
     case .deleted: break
     }
   }

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, WarningCircle } from "@phosphor-icons/react";
 import type { AdeCleanupResult, AdeHealthIssue, AdeProjectSnapshot } from "../../../shared/types";
-import { ModernSection } from "./primitives";
+import { SettingsMoreRow } from "./primitives";
 import "./machineSettings.css";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { Banner } from "../ui/notice";
@@ -65,7 +65,7 @@ function IssueCard({ issue }: { issue: AdeHealthIssue }) {
 }
 
 export function ProjectSection() {
-  // The copy of the repo the Settings page shows (Settings › Project always
+  // The copy of the repo the Settings page shows (Settings › This project always
   // hands one).
   const { pin } = useSettingsMachineScope();
   const pinKey = pin?.key ?? null;
@@ -75,21 +75,26 @@ export function ProjectSection() {
   const [busy, setBusy] = useState<"repair" | "integrity" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const [folderOpen, setFolderOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
 
   const refresh = useCallback(async () => {
-    const next = await window.ade.project.getSnapshot(requirePin(pinRef.current));
-    setSnapshot(next);
+    const activePin = requirePin(pinRef.current);
+    const requestedKey = activePin.key;
+    const next = await window.ade.project.getSnapshot(activePin);
+    if (pinRef.current?.key === requestedKey) setSnapshot(next);
     return next;
-  }, [pinKey]);
+  }, []);
 
   useEffect(() => {
     const activePin = pinRef.current;
+    setSnapshot(null);
+    setNotice(null);
+    setError(null);
     if (!pinKey || !activePin) return undefined;
+    let cancelled = false;
     void refresh().catch((err) => {
-      setError(plainErrorText(err, `${BRAND.NAME} couldn't read the project settings.`));
+      if (!cancelled) setError(plainErrorText(err, `${BRAND.NAME} couldn't read the project settings.`));
     });
     // The change feed of the copy this card shows, on its own machine.
     const unsubscribe = window.ade.project.onStateEvent((event) => {
@@ -97,7 +102,10 @@ export function ProjectSection() {
       setNotice("Project config reloaded.");
       setError(null);
     }, activePin);
-    return unsubscribe;
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [pinKey, refresh]);
 
   const runAction = useCallback(async (
@@ -131,160 +139,129 @@ export function ProjectSection() {
   // Unknown until the snapshot arrives; the loading hint names no folder then.
   const knownFolderName = snapshot ? basename(snapshot.adeDir) : "";
   const folderName = knownFolderName || ".daex";
-  const healthy = snapshot ? actionableIssues === 0 : false;
+  const warnings = snapshot ? snapshot.health.filter((issue) => issue.severity !== "info") : [];
+
+  const summaryValue = !snapshot
+    ? error ? "Couldn't be read" : "Reading…"
+    : actionableIssues > 0
+      ? actionableIssues === 1 ? "1 needs attention" : `${actionableIssues} need attention`
+      : `In good shape · ${folderName}/`;
 
   const hint = knownFolderName ? (
     <>
       Chats, lanes and other project data live in a <code className="ade-modern-code">{knownFolderName}/</code> folder inside this repo.
     </>
   ) : (
-    <>Chats, lanes and other project data live in {BRAND.NAME}'s data folder inside this repo.</>
+    <>Chats, lanes and other project data live in {BRAND.NAME}&apos;s data folder inside this repo.</>
   );
 
-  if (!snapshot) {
-    return (
-      <ModernSection group="Project files" anchor="project" title="Project files" hint={hint}>
-        <p className="ade-modern-muted">Loading project files...</p>
-        {error ? (
-          <Banner layout="inline" model={{ id: "project-section-error", tone: "error", title: error }} />
-        ) : null}
-      </ModernSection>
-    );
-  }
-
-  const warnings = snapshot.health.filter((issue) => issue.severity !== "info");
-  const folderLabel = grouped.missing.length > 0
-    ? `${grouped.missing.length} missing path${grouped.missing.length === 1 ? "" : "s"}`
-    : snapshot.cleanup.changed
-      ? `${snapshot.cleanup.actions.length} auto-fix${snapshot.cleanup.actions.length === 1 ? "" : "es"} at startup`
-      : "Looks good";
-  const folderWarn = grouped.missing.length > 0 || snapshot.cleanup.changed;
+  const layoutSubtitle = grouped.missing.length > 0
+    ? `${grouped.missing.length} missing · ${grouped.tracked.length} in git · ${grouped.ignored.length} local only`
+    : `${grouped.tracked.length} in git · ${grouped.ignored.length} local only`;
 
   return (
-    <ModernSection
-      group="Project files"
-      anchor="project"
+    <SettingsMoreRow
       title="Project files"
-      hint={hint}
-      actions={(
-        <>
-          <button
-            type="button"
-            className="ade-modern-btn"
-            data-variant="ghost"
-            disabled={busy != null}
-            onClick={() => void runAction("integrity", async () => window.ade.project.runIntegrityCheck(requirePin(pin)))}
-          >
-            {busy === "integrity" ? "Repairing..." : "Repair session logs"}
-          </button>
-          <button
-            type="button"
-            className="ade-modern-btn"
-            data-tone={actionableIssues > 0 ? "primary" : undefined}
-            disabled={busy != null}
-            onClick={() => void runAction("repair", async () => window.ade.project.initializeOrRepair(requirePin(pin)))}
-          >
-            {busy === "repair" ? "Repairing..." : `Fix ${folderName} folder`}
-          </button>
-        </>
-      )}
+      value={summaryValue}
+      anchor="project"
+      entryIds={["storage.project-files"]}
+      startOpen={actionableIssues > 0}
     >
-      <div className="ade-modern-stats">
-        <div className="ade-modern-stat">
-          <span className="kit-eyebrow">{folderName} folder</span>
-          <span className="ade-modern-stat-value">
-            <span className="kit-dot" data-state={healthy ? "ok" : "warn"} aria-hidden />
-            <span className="kit-stat">{healthy ? "In good shape" : "Needs attention"}</span>
-          </span>
-          <span className="ade-modern-stat-sub">
-            {healthy
-              ? "Folder, config files and warnings are all in good shape."
-              : "Review the items below or use a repair action."}
-          </span>
+      {!snapshot ? (
+        <div className="ade-modern-stack">
+          <p className="ade-modern-muted">{error ? hint : "Reading project files…"}</p>
+          {error ? (
+            <Banner layout="inline" model={{ id: "project-section-error", tone: "error", title: error }} />
+          ) : null}
         </div>
-        <div className="ade-modern-stat">
-          <span className="kit-eyebrow">Missing paths</span>
-          <span className="ade-modern-stat-value">
-            <span className="kit-stat kit-num" style={grouped.missing.length > 0 ? { color: "var(--kit-warn)" } : undefined}>{grouped.missing.length}</span>
-            {folderWarn ? <span className="kit-tag" data-tone="warn">{folderLabel}</span> : null}
-          </span>
-          <span className="ade-modern-stat-sub">
-            {grouped.tracked.length} in git · {grouped.ignored.length} local only
-          </span>
-        </div>
-        <div className="ade-modern-stat">
-          <span className="kit-eyebrow">Warnings</span>
-          <span className="ade-modern-stat-value">
-            <span className="kit-stat kit-num" style={warnings.length > 0 ? { color: "var(--kit-warn)" } : undefined}>{warnings.length}</span>
-          </span>
-        </div>
-      </div>
+      ) : (
+        <div className="ade-modern-stack">
+          <div className="ade-pj-top">
+            <p className="ade-modern-muted">{hint}</p>
+            <div className="ade-pj-actions">
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={busy != null}
+                onClick={() => void runAction("integrity", async () => window.ade.project.runIntegrityCheck(requirePin(pinRef.current)))}
+              >
+                {busy === "integrity" ? "Repairing…" : "Repair session logs"}
+              </button>
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-size="sm"
+                data-tone={actionableIssues > 0 ? "primary" : undefined}
+                disabled={busy != null}
+                onClick={() => void runAction("repair", async () => window.ade.project.initializeOrRepair(requirePin(pinRef.current)))}
+              >
+                {busy === "repair" ? "Repairing…" : `Fix ${folderName} folder`}
+              </button>
+            </div>
+          </div>
 
-      {warnings.length > 0 ? (
-        <div className="ade-modern-stack" style={{ gap: 8 }}>
-          {warnings.map((issue, index) => (
-            <IssueCard key={`${issue.code}:${index}`} issue={issue} />
-          ))}
-        </div>
-      ) : null}
-
-      {notice ? (
-        <Banner layout="inline" model={{ id: "project-section-notice", tone: "success", title: notice }} />
-      ) : null}
-      {error ? (
-        <Banner layout="inline" model={{ id: "project-section-error", tone: "error", title: error }} />
-      ) : null}
-
-      <div className="ade-modern-rows">
-        <CollapsiblePanel
-          title="Folder details"
-          subtitle={`${grouped.tracked.length} in git · ${grouped.ignored.length} local only`}
-          expanded={detailsOpen}
-          onToggle={() => setDetailsOpen((open) => !open)}
-        >
-          <CollapsiblePanel
-            title="Folder layout"
-            subtitle={`What ${BRAND.NAME} expects under ${folderName}/`}
-            expanded={folderOpen}
-            onToggle={() => setFolderOpen((open) => !open)}
-          >
-            <div className="ade-pj-entries">
-              {snapshot.entries.map((entry) => (
-                <div key={entry.relativePath} className="ade-pj-entry">
-                  <span className="ade-modern-path" style={{ color: "var(--color-fg)" }}>{folderName}/{entry.relativePath}</span>
-                  <span style={{ display: "flex", gap: 6, flex: "none" }}>
-                    <span className="kit-tag">{entry.kind === "tracked" ? "In git" : "Local only"}</span>
-                    <span className="kit-tag" data-tone={entry.exists ? "ok" : "warn"}>{entry.exists ? "Present" : "Missing"}</span>
-                  </span>
-                </div>
+          {warnings.length > 0 ? (
+            <div className="ade-modern-stack" style={{ gap: 8 }}>
+              {warnings.map((issue, index) => (
+                <IssueCard key={`${issue.code}:${index}`} issue={issue} />
               ))}
             </div>
-            {snapshot.cleanup.actions.length > 0 ? (
-              <div className="ade-modern-path" style={{ marginTop: 10, display: "grid", gap: 4 }}>
-                {snapshot.cleanup.actions.slice(0, 8).map((action, index) => (
-                  <div key={`${action.relativePath}:${index}`}>
-                    {action.kind} {action.relativePath}{action.detail ? ` - ${action.detail}` : ""}
+          ) : null}
+
+          {notice ? (
+            <Banner layout="inline" model={{ id: "project-section-notice", tone: "success", title: notice }} />
+          ) : null}
+          {error ? (
+            <Banner layout="inline" model={{ id: "project-section-error", tone: "error", title: error }} />
+          ) : null}
+
+          <div className="ade-modern-rows">
+            <CollapsiblePanel
+              title="Folder layout"
+              subtitle={layoutSubtitle}
+              expanded={folderOpen}
+              onToggle={() => setFolderOpen((open) => !open)}
+            >
+              <div className="ade-pj-entries">
+                {snapshot.entries.map((entry) => (
+                  <div key={entry.relativePath} className="ade-pj-entry">
+                    <span className="ade-modern-path" style={{ color: "var(--color-fg)" }}>{folderName}/{entry.relativePath}</span>
+                    <span style={{ display: "flex", gap: 6, flex: "none" }}>
+                      <span className="kit-tag">{entry.kind === "tracked" ? "In git" : "Local only"}</span>
+                      <span className="kit-tag" data-tone={entry.exists ? "ok" : "warn"}>{entry.exists ? "Present" : "Missing"}</span>
+                    </span>
                   </div>
                 ))}
               </div>
-            ) : null}
-          </CollapsiblePanel>
+              {snapshot.cleanup.actions.length > 0 ? (
+                <div className="ade-modern-path" style={{ marginTop: 10, display: "grid", gap: 4 }}>
+                  {snapshot.cleanup.actions.slice(0, 8).map((action, index) => (
+                    <div key={`${action.relativePath}:${index}`}>
+                      {action.kind} {action.relativePath}{action.detail ? ` - ${action.detail}` : ""}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </CollapsiblePanel>
 
-          <CollapsiblePanel
-            title="Config files"
-            subtitle="This project's settings on this computer"
-            expanded={configOpen}
-            onToggle={() => setConfigOpen((open) => !open)}
-          >
-            <dl className="ade-modern-facts">
-              <dt>Settings</dt>
-              <dd className="ade-modern-path">{snapshot.config.localPath}</dd>
-              <dt>Secrets</dt>
-              <dd className="ade-modern-path">{snapshot.config.secretPath}</dd>
-            </dl>
-          </CollapsiblePanel>
-        </CollapsiblePanel>
-      </div>
-    </ModernSection>
+            <CollapsiblePanel
+              title="Config files"
+              subtitle="This project's settings on this computer"
+              expanded={configOpen}
+              onToggle={() => setConfigOpen((open) => !open)}
+            >
+              <dl className="ade-modern-facts">
+                <dt>Settings</dt>
+                <dd className="ade-modern-path">{snapshot.config.localPath}</dd>
+                <dt>Secrets</dt>
+                <dd className="ade-modern-path">{snapshot.config.secretPath}</dd>
+              </dl>
+            </CollapsiblePanel>
+          </div>
+        </div>
+      )}
+    </SettingsMoreRow>
   );
 }

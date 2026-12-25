@@ -76,8 +76,12 @@ function world(seats = "25") {
     if (path === "/attachments") { photon.uploads.push(new TextDecoder().decode(init!.body as Uint8Array)); return Response.json({ id: "pho_att_card00001" }); }
     if (path.endsWith("/content")) return new Response("photo-bytes", { headers: { "content-type": "image/jpeg" } });
     if (path === "/messages") {
+      // Photon sends a key once, and answers a repeat with the first one's id.
+      const key = new Headers(init!.headers).get("idempotency-key");
+      const repeated = photon.sent.find((entry) => key && entry.key === key);
+      if (repeated) return Response.json({ id: repeated.id });
       const id = `pho_msg_out${photon.nextId++}`;
-      photon.sent.push({ id, ...JSON.parse(String(init!.body)) });
+      photon.sent.push({ id, key, ...JSON.parse(String(init!.body)) });
       return Response.json({ id });
     }
     throw new Error(`unexpected ${method} ${path}`);
@@ -121,9 +125,9 @@ function world(seats = "25") {
     content: options.files ? { type: "group", parts: [{ type: "text", format: "plain", text: words }, ...options.files.map((attachmentId) => ({ type: "attachment", attachmentId }))] } : { type: "text", format: "plain", text: words },
   }, options.now, options.secret, options.happened);
   const setUp = (user = "user_a", body: Record<string, unknown> = {}, now = NOW) => call(user, "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: BOT, name: "Rex", phone: "415 555 0101", ...body }, now);
-  const turnOn = async (user = "user_a", from = PHONE, body: Record<string, unknown> = {}) => {
-    const pending = (await setUp(user, body)).body as Extract<CloudScoutTexts, { state: "pending" }>;
-    await text(firstText(pending.link), { from });
+  const turnOn = async (user = "user_a", from = PHONE, body: Record<string, unknown> = {}, now = NOW) => {
+    const pending = (await setUp(user, body, now)).body as Extract<CloudScoutTexts, { state: "pending" }>;
+    await text(firstText(pending.link), { from, now });
   };
   const said = () => photon.sent.filter((entry) => entry.content.type === "text").map((entry) => entry.content.text as string);
   return { env, db, photon, relay, settings, emails, call, event, text, setUp, turnOn, said, status: (user = "user_a", now = NOW) => call(user, "GET", CLOUD_EDGE_PATHS.scoutTexts, undefined, now), cron: (now: number) => runScoutTextsCron(env, now) };
@@ -280,6 +284,59 @@ describe("texting a scout", () => {
     expect(w.photon.seats.size).toBe(1);
   });
 
+  it("refuses what was written for an earlier setup, with another phone or the same one", async () => {
+    const w = world();
+    await w.turnOn();
+    const connect = async () => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body as { hookId: string | null; at?: string; phone?: string };
+    const send = async (key: string, at?: string, phone?: string) => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: key, key: `turn-${key}`, at, phone })).status;
+    const first = await connect();
+    // The scout's home compares it with the account's setting.
+    expect(first.at).toBe(w.settings.at(-1).value.at);
+    expect(await send("answer-one", first.at)).toBe(200);
+    await w.text("hello");
+    expect(w.relay.delivered.at(-1)!.body.at).toBe(first.at);
+
+    let last = first;
+    for (const [nth, digits] of [[1, "2"], [2, "2"], [3, "1"]] as const) {
+      await w.call("user_a", "DELETE", cloudScoutTextsOffPath(BOT));
+      await w.turnOn("user_a", `+1415555010${digits}`, { phone: `415 555 010${digits}` }, NOW + nth * MINUTE);
+      const next = await connect();
+      expect(next).toEqual({ hookId: first.hookId, at: w.settings.at(-1).value.at, phone: expect.any(String) });
+      expect(await send(`late-${nth}-answer`, last.at)).toBe(409);
+      // A question still open is asked again under its old key, and once.
+      for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", next.at)).toBe(200);
+      expect(w.said().filter((line) => line === "answer-one")).toHaveLength(1 + nth);
+      // A DAEX that knows only the phone can't tell the second setup, with the same one, from the first.
+      expect(await send(`by-phone-${nth}`, undefined, last.phone)).toBe(nth === 2 ? 200 : 409);
+      last = next;
+    }
+    // An older DAEX names no setup, and one from before its time was kept has none to name.
+    expect(await send("answer-four")).toBe(200);
+    w.db.exec("update scout_texts set set_up_at = null");
+    expect((await connect()).at).toBeUndefined();
+    expect(await send("answer-five", last.at)).toBe(200);
+    expect(w.said().join(" ")).not.toContain("late-");
+
+    // Moving to another scout is a setup too.
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: OTHER_BOT, name: "Ada" }, NOW + 4 * MINUTE);
+    expect((await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: OTHER_BOT })).body).toMatchObject({ at: w.settings.at(-1).value.at });
+    // And so is moving back: what this one still asks goes out again.
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: BOT, name: "Rex" }, NOW + 5 * MINUTE);
+    const back = await connect();
+    for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", back.at)).toBe(200);
+    expect(w.said().filter((line) => line === "answer-one")).toHaveLength(5);
+
+    // A setup cut off once the account was told leaves the last code working, under the new time.
+    const cut = world();
+    const pending = (await cut.setUp()).body as Extract<CloudScoutTexts, { state: "pending" }>;
+    cut.db.exec("create trigger cut before update of code on scout_texts when new.code <> old.code begin select raise(abort, 'cut off'); end");
+    await cut.setUp("user_a", {}, NOW + MINUTE).catch(() => null);
+    cut.db.exec("drop trigger cut");
+    await cut.text(firstText(pending.link), { from: PHONE, now: NOW + 2 * MINUTE });
+    expect(cut.settings).toHaveLength(2);
+    expect((await cut.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body).toMatchObject({ at: cut.settings.at(-1).value.at });
+  });
+
   it("moves to another scout on the same number with a new contact card", async () => {
     const w = world();
     await w.turnOn();
@@ -312,6 +369,11 @@ describe("texting a scout", () => {
     await w.cron(NOW + 2 * MINUTE);
     await w.cron(NOW + 5 * MINUTE);
     await w.cron(NOW + 6 * MINUTE);
+    expect(w.said().filter((line) => line.includes("computer looks off"))).toHaveLength(1);
+    // An answer shows that it is on, also when its typing mark never came through.
+    await w.text("still?", { now: NOW + 400 * MINUTE });
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: "Yes.", key: "turn-1-answer" }, NOW + 401 * MINUTE);
+    for (const minute of [405, 410]) await w.cron(NOW + minute * MINUTE);
     expect(w.said().filter((line) => line.includes("computer looks off"))).toHaveLength(1);
 
     w.db.exec("insert or replace into cloud_request_windows (user_id, bucket, window_start, count) values ('user_a', 'scout_texts_in', ?, ?)", Math.floor(NOW / DAY) * DAY, CLOUD_SCOUT_TEXTS_PER_DAY);
