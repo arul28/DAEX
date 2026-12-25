@@ -133,11 +133,13 @@ func workSessionMachineName(laneId: String, options: [WorkMachineFilterOption]) 
 func workRemoteChatRow(
   _ chat: RemoteRosterChat,
   in repo: WorkRemoteMachineRepo,
-  laneById: [String: RemoteRosterLane]? = nil
+  laneById: [String: RemoteRosterLane]? = nil,
+  copyLaneIds: SyncCopyLaneIds? = nil
 ) -> TerminalSessionSummary {
   let laneName = (laneById?[chat.laneId] ?? repo.lanes.first { $0.id == chat.laneId })?.name ?? "Lane"
   var session = chat.asTerminalSessionSummary(laneName: laneName)
-  session.laneId = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
+  let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
+  session.laneId = copyLaneIds?.laneId(tagged, in: repo) ?? tagged
   return session
 }
 
@@ -388,15 +390,45 @@ struct WorkRemoteMachineMerge {
 /// it is not live (its reconnect window), the copy stays as the fallback.
 /// `focused` is nil while the focused roster has not loaded: then no copy is
 /// dropped, and only an id that a live remote roster lists is replaced.
+/// Lane ids shared by more than one checkout on the same machine across
+/// `remote` (and `focused` when `focusedMachineKey` matches), using the same
+/// `SyncCopyLaneIds` (`\u{1}<projectId>`) disambiguation as Lanes/Files/PRs.
+private func workMergeCopyLaneIds(
+  remote: [WorkRemoteMachineRepo],
+  focused: RemoteRosterProject?,
+  focusedMachineKey: String?
+) -> SyncCopyLaneIds {
+  var shared: [String: Set<String>] = [:]
+  for (machineKey, copies) in Dictionary(grouping: remote, by: \.machineKey) {
+    let open = machineKey == focusedMachineKey ? focused : nil
+    guard copies.count > 1 || open != nil else { continue }
+    var seen = Set(open?.lanes.map(\.id) ?? [])
+    seen.formUnion(open?.chats.map(\.laneId) ?? [])
+    for copy in copies {
+      var laneIds = Set(copy.lanes.map(\.id))
+      laneIds.formUnion(copy.chats.map(\.laneId))
+      shared[machineKey, default: []].formUnion(seen.intersection(laneIds))
+      seen.formUnion(laneIds)
+    }
+  }
+  return SyncCopyLaneIds(shared: shared)
+}
+
 func workMergeRemoteMachineRows(
   sessions: [TerminalSessionSummary],
   lanes: [LaneSummary],
   remote: [WorkRemoteMachineRepo],
-  focused: RemoteRosterProject? = nil
+  focused: RemoteRosterProject? = nil,
+  focusedMachineKey: String? = nil
 ) -> WorkRemoteMachineMerge {
   guard !remote.isEmpty else {
     return WorkRemoteMachineMerge(sessions: sessions, lanes: lanes, remoteChats: [:])
   }
+  let copyLaneIds = workMergeCopyLaneIds(
+    remote: remote,
+    focused: focused,
+    focusedMachineKey: focusedMachineKey
+  )
   let focusedSessionIds = Set(focused?.chats.map(\.id) ?? [])
   let focusedLaneIds = Set(focused?.lanes.map(\.id) ?? [])
   func ownedByFocused(_ session: TerminalSessionSummary) -> Bool {
@@ -430,7 +462,7 @@ func workMergeRemoteMachineRows(
     var usedLaneIdSet = Set<String>()
     for chat in repo.chats {
       guard seenSessionIds.insert(chat.id).inserted else { continue }
-      mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById))
+      mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById, copyLaneIds: copyLaneIds))
       if usedLaneIdSet.insert(chat.laneId).inserted { usedLaneIds.append(chat.laneId) }
       remoteChats[chat.id] = SyncRemoteMachineChat(
         machineKey: repo.machineKey,
@@ -439,7 +471,8 @@ func workMergeRemoteMachineRows(
       )
     }
     for laneId in usedLaneIds {
-      let namespaced = workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
+      let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
+      let namespaced = copyLaneIds.laneId(tagged, in: repo)
       guard seenLaneIds.insert(namespaced).inserted else { continue }
       var summary = (laneById[laneId] ?? RemoteRosterLane(id: laneId, name: "Lane", color: nil, icon: nil, laneType: nil, branchRef: nil)).asLaneSummary()
       summary.id = namespaced

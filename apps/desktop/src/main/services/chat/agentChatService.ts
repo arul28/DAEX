@@ -95196,6 +95196,31 @@ export function createAgentChatService(args: {
   ): "active" | "idle" | "ended" =>
     liveSession?.status ?? (row.status === "running" ? "idle" : "ended");
 
+  /**
+   * Live turn/coordinator summary fields shared by `summarizeSessionRow` and
+   * `listRosterLiveSessions` so focused summaries and roster projections stay
+   * aligned on turn start, open work count (zero included), and Jev verdicts.
+   */
+  const projectLiveTurnSummaryFields = (
+    sessionId: string,
+    liveSession: Pick<AgentChatSession, "status" | "currentTurnStartedAt"> | null | undefined,
+    liveManaged: Pick<ManagedChatSession, "turnOpenWork"> | null | undefined,
+  ): {
+    currentTurnStartedAt: string | null;
+    awaitingOwnWorkAt?: string;
+    turnOpenWorkCount?: number;
+  } => ({
+    currentTurnStartedAt: liveSession?.status === "active"
+      ? liveSession.currentTurnStartedAt ?? null
+      : null,
+    ...awaitingOwnWork.summaryFields(sessionId),
+    // Present (zero included) whenever a foreground turn is live: a reader
+    // treats a missing count as unknown (an older host) and never calls that stalled.
+    ...(liveSession?.status === "active"
+      ? { turnOpenWorkCount: liveManaged?.turnOpenWork?.size ?? 0 }
+      : {}),
+  });
+
   const resolveSummaryModel = (
     provider: AgentChatProvider,
     liveSession: Pick<AgentChatSessionSummary, "model" | "modelId"> | null | undefined,
@@ -95687,9 +95712,7 @@ export function createAgentChatService(args: {
         : {}),
       status: projectedStatus,
       ...(liveManaged && liveSession?.status === "active" ? { currentTurnId: recoveryTurnId(liveManaged) } : {}),
-      currentTurnStartedAt: liveSession?.status === "active"
-        ? liveSession.currentTurnStartedAt ?? null
-        : null,
+      ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),
       ...(liveSession?.status === "idle" && liveManaged?.turnAcceptedAt
         ? { turnAcceptedAt: liveManaged.turnAcceptedAt }
         : {}),
@@ -95711,7 +95734,6 @@ export function createAgentChatService(args: {
       summary: row.summary ?? null,
       ...(provider === "claude" ? { claudeTag } : {}),
       nextWakeAt,
-      ...awaitingOwnWork.summaryFields(row.id),
       ...(usageLimitParkedUntil ? { usageLimitParkedUntil } : {}),
       usageLimitResume,
       autoContinueAtUsageLimit: sessionAutoContinueAtUsageLimit(liveSession ?? persisted),
@@ -95721,11 +95743,6 @@ export function createAgentChatService(args: {
         : {}),
       activeBackgroundTaskCount,
       ...(activePrWatch ? { activePrWatch } : {}),
-      // Present (zero included) whenever a turn is live: a reader treats a
-      // missing count as unknown (an older host) and never calls that stalled.
-      ...(liveSession?.status === "active"
-        ? { turnOpenWorkCount: liveManaged?.turnOpenWork?.size ?? 0 }
-        : {}),
       ...(liveManaged?.ctoTurn?.silentWake ? { silentTurn: true as const } : {}),
       // Omitted when nothing is live, like every other optional field here: a
       // zero record carries no information and would ride along on every
@@ -96075,14 +96092,18 @@ export function createAgentChatService(args: {
       provider?: string | null;
       model?: string | null;
       lastActivityAt?: string | null;
+      startedAt?: string | null;
       activeBackgroundTaskCount?: number | null;
       nextWakeAt?: string | null;
+      awaitingOwnWorkAt?: string | null;
       toolUse?: SessionToolUse[] | null;
       currentTurnStartedAt?: string | null;
+      turnOpenWorkCount?: number | null;
       activePrWatch?: SessionActivePrWatch | null;
       identityKey?: string | null;
       spawnKind?: AgentChatSpawnKind | null;
       orchestrationParentSessionId?: string | null;
+      launchedBySessionId?: string | null;
       chatLogState?: AgentChatLogState | null;
       sidecarResolved: true;
     }> = [];
@@ -96172,14 +96193,16 @@ export function createAgentChatService(args: {
         provider,
         model,
         lastActivityAt: liveSession?.lastActivityAt ?? persisted?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
+        ...(row.startedAt ? { startedAt: row.startedAt } : {}),
         activeBackgroundTaskCount,
         nextWakeAt,
         toolUse,
-        currentTurnStartedAt: status === "active" ? liveSession?.currentTurnStartedAt ?? null : null,
+        ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),
         ...(activePrWatch ? { activePrWatch } : {}),
         ...(identityKey ? { identityKey } : {}),
         ...(lineage.spawnKind ? { spawnKind: lineage.spawnKind } : {}),
         ...(lineage.orchestrationParentSessionId ? { orchestrationParentSessionId: lineage.orchestrationParentSessionId } : {}),
+        ...(lineage.launchedBySessionId ? { launchedBySessionId: lineage.launchedBySessionId } : {}),
         chatLogState,
         sidecarResolved: true,
       });

@@ -51,7 +51,8 @@ function createUnbootedProject(name: string): { rootPath: string; dbPath: string
         pinned integer,
         exit_code integer,
         started_at text,
-        archived_at text
+        archived_at text,
+        resume_metadata_json text
       );
       insert into lanes (id, name, lane_type, worktree_path, status, created_at)
       values ('lane-1', 'Alpha', 'primary', '${rootPath.replaceAll("'", "''")}', 'active', '2026-01-01T00:00:00.000Z');
@@ -158,5 +159,98 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     });
     expect(snapshot).toHaveLength(1);
     expect(snapshot[0]?.lanes).toEqual([]);
+  });
+
+  it("emits startedAt, launchedBySessionId, awaitingOwnWorkAt, and turnOpenWorkCount (including 0) on SyncRosterChat", async () => {
+    const project = createUnbootedProject("w51-wire");
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(project.dbPath);
+    try {
+      db.exec(`
+        insert into terminal_sessions (id, lane_id, tool_type, title, status, started_at, last_output_at)
+        values
+          ('chat-running', 'lane-1', 'claude-chat', 'Running', 'running', '2026-12-09T09:00:00.000Z', '2026-12-09T11:55:00.000Z'),
+          ('chat-coord', 'lane-1', 'claude-chat', 'Coordinator', 'running', '2026-12-09T09:05:00.000Z', '2026-12-09T11:56:00.000Z'),
+          ('chat-awaiting', 'lane-1', 'claude-chat', 'Awaiting', 'running', '2026-12-09T09:10:00.000Z', '2026-12-09T11:57:00.000Z'),
+          ('chat-sidecar', 'lane-1', 'codex-chat', 'Sidecar Child', 'running', '2026-12-09T09:15:00.000Z', '2026-12-09T11:58:00.000Z'),
+          ('cli-child', 'lane-1', 'claude', 'CLI Child', 'running', '2026-12-09T09:20:00.000Z', '2026-12-09T11:59:00.000Z');
+        update terminal_sessions
+        set resume_metadata_json = '{"launchedBySessionId":"chat-coord"}'
+        where id = 'cli-child';
+      `);
+    } finally {
+      db.close();
+    }
+    const chatSessionsDir = resolveAdeLayout(project.rootPath).chatSessionsDir;
+    fs.mkdirSync(chatSessionsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(chatSessionsDir, "chat-sidecar.json"),
+      JSON.stringify({ provider: "codex", launchedBySessionId: "chat-coord" }),
+      "utf8",
+    );
+
+    const bootedScopeRegistry: RosterScopeRegistry = {
+      isOpenBlocked: () => false,
+      getIfBooted: (projectId) => projectId !== project.record.projectId ? null : Promise.resolve({
+        runtime: {
+          agentChatService: {
+            listSessions: async () => [],
+            listRosterLiveSessions: async () => [
+              {
+                sessionId: "chat-running",
+                status: "active",
+                startedAt: "2026-12-09T09:00:00.000Z",
+                currentTurnStartedAt: "2026-12-09T11:54:00.000Z",
+                turnOpenWorkCount: 0,
+                awaitingOwnWorkAt: "2026-12-09T11:50:00.000Z", // suppressed while running
+                launchedBySessionId: "chat-coord",
+                sidecarResolved: true,
+              },
+              {
+                sessionId: "chat-coord",
+                status: "idle",
+                startedAt: "2026-12-09T09:05:00.000Z",
+                awaitingOwnWorkAt: "2026-12-09T11:56:30.000Z",
+                turnOpenWorkCount: 0, // suppressed while idle
+                sidecarResolved: true,
+              },
+              {
+                sessionId: "chat-awaiting",
+                status: "active",
+                awaitingInput: true,
+                currentTurnStartedAt: "2026-12-09T11:57:00.000Z",
+                turnOpenWorkCount: 0, // suppressed while awaiting input
+                sidecarResolved: true,
+              },
+            ],
+          },
+        },
+      }),
+    };
+
+    const snapshot = await buildRosterSnapshot({
+      projectRegistry: { list: () => [project.record] },
+      scopeRegistry: bootedScopeRegistry,
+      hostProjectId: project.record.projectId,
+    });
+    const byId = new Map(snapshot[0]?.chats.map((chat) => [chat.id, chat]) ?? []);
+
+    expect(byId.get("chat-running")?.startedAt).toBe("2026-12-09T09:00:00.000Z");
+    expect(byId.get("chat-running")?.launchedBySessionId).toBe("chat-coord");
+    expect(byId.get("chat-running")?.turnOpenWorkCount).toBe(0);
+    expect(byId.get("chat-running")?.awaitingOwnWorkAt).toBeUndefined();
+
+    expect(byId.get("chat-coord")?.startedAt).toBe("2026-12-09T09:05:00.000Z");
+    expect(byId.get("chat-coord")?.awaitingOwnWorkAt).toBe("2026-12-09T11:56:30.000Z");
+    expect(byId.get("chat-coord")?.turnOpenWorkCount).toBeUndefined();
+
+    expect(byId.get("chat-awaiting")?.status).toBe("awaiting");
+    expect(byId.get("chat-awaiting")?.turnOpenWorkCount).toBeUndefined();
+
+    expect(byId.get("chat-sidecar")?.startedAt).toBe("2026-12-09T09:15:00.000Z");
+    expect(byId.get("chat-sidecar")?.launchedBySessionId).toBe("chat-coord");
+
+    expect(byId.get("cli-child")?.startedAt).toBe("2026-12-09T09:20:00.000Z");
+    expect(byId.get("cli-child")?.launchedBySessionId).toBe("chat-coord");
   });
 });
