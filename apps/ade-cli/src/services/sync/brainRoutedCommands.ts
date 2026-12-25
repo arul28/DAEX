@@ -275,7 +275,9 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         descriptor = await router.getDescriptor(projectId, action);
       } catch (error) {
         if (!isCurrent()) return true;
-        reject(error instanceof Error ? error.message : String(error), "command_failed");
+        // Opening the project can fail here (its drive is gone): keep that code.
+        const failure = commandErrorResult(commandId, error).error;
+        reject(failure?.message ?? String(error), failure?.code ?? "command_failed");
         return true;
       }
       if (!isCurrent()) return true;

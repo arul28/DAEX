@@ -1,7 +1,7 @@
 import { captureProblem } from "../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
 import { BRAND } from "../../shared/brand";
-import { parseCodedErrorMessage, UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../shared/codedError";
+import { parseCodedErrorMessage, STORAGE_FAULT_ERRNO_CODES, UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../shared/codedError";
 import { isLocalRuntimeNotReady } from "../../shared/localRuntimeRootRefusal";
 import type { LocalRuntimeStatus, RemoteRuntimeConnectionStatus } from "../../shared/types";
 
@@ -68,10 +68,26 @@ function captureFirstLoadOutcome(outcome: "completed" | "failed"): void {
   }).catch(() => undefined);
 }
 
-/** A code ADE authored. `macbook: refused` also parses as one, so it must be snake_case. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+function directErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "";
+}
+
+/**
+ * A code DAEX authored. `macbook: refused` also parses as one, so it must be
+ * snake_case. One in the message wins when it says more than the error's own:
+ * the web client puts `command_failed` on every failure an older brain sends.
+ */
 function firstLoadErrorCode(error: unknown): string | null {
-  const code = parseCodedErrorMessage(error).code ?? "";
-  return /^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(code) ? code : null;
+  const codes = [directErrorCode(error), parseCodedErrorMessage(errorText(error)).code ?? ""]
+    .filter((code) => /^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(code));
+  return codes.find((code) => code in FIRST_LOAD_CLASS_BY_CODE)
+    ?? codes.find((code) => code !== "command_failed")
+    ?? null;
 }
 
 /** The brain's own verdicts (`KvDbOpenErrorCode`, `project_data_missing`): each is decided where the error's result code still exists. */
@@ -80,13 +96,35 @@ const FIRST_LOAD_CLASS_BY_CODE: Readonly<Record<string, FirstLoadErrorClass>> = 
   storage_io_failed: "storage_unreadable",
   project_data_missing: "storage_unreadable",
   db_busy: "database_locked",
+  db_integrity: "database_io",
+  disk_full: "database_io",
 };
 
 /** SQLite I/O codes that mean damaged data or no memory, not a drive that stopped answering (`isSqliteIoError`). */
 const SQLITE_IO_NOT_DRIVE_FAULT = /\bsqlite_ioerr_(?:short_read|nomem|data)\b/i;
 const SQLITE_UNREADABLE = /\bsqlite_(?:ioerr|cantopen)(?:_[a-z]+)*\b|\bdisk i\/o error\b|\bunable to open database file\b/i;
-/** A file read the drive refused, as Node words it on every platform: `EIO: i/o error, read`. */
-const DRIVE_ERRNO = /\b(?:EIO|ENXIO|ENODEV|ESTALE|EDEADLK): /;
+const DRIVE_ERRNOS = [...STORAGE_FAULT_ERRNO_CODES].join("|");
+/**
+ * A file read the drive refused: as Node words it on every platform (`EIO: i/o
+ * error, read`), or as the brain sends an internal error, with only its shape
+ * (`internalErrorShape` in the brain's `jsonrpc.ts`). A socket fails with some
+ * of the same errnos, and its syscall tells the two apart.
+ */
+const DRIVE_ERRNO = new RegExp(
+  String.raw`\b(?:${DRIVE_ERRNOS}): |"errorCode":"(?:${DRIVE_ERRNOS})","syscall":"(?!connect|bind|listen|accept|getaddrinfo|send|recv|shutdown)`,
+);
+/** How Node words a socket's failure: `connect EHOSTDOWN 10.0.0.2:22`. */
+const SOCKET_FAILURE = /^[a-z]+ E[A-Z]+\b/;
+/** `StorageNotAnsweringError` and `projectDataMissingMessage`, from a brain whose code did not cross. */
+const STORAGE_SENTENCE = /\bcan't read .+ right now: it is not answering\.|\bThe project folder .+ isn't there\. Plug its drive in\b|\bdata for this project is missing from\b/;
+
+function isDriveFailure(error: unknown, message: string): boolean {
+  return SQLITE_UNREADABLE.test(message)
+    || DRIVE_ERRNO.test(message)
+    || UNKNOWN_SYSTEM_ERRNO_PATTERN.test(message)
+    // The web client keeps the errno only as the error's code.
+    || (STORAGE_FAULT_ERRNO_CODES.has(directErrorCode(error)) && !SOCKET_FAILURE.test(message));
+}
 
 /**
  * What kind of failure it was, from the brain's code, then ADE's own wordings.
@@ -94,10 +132,12 @@ const DRIVE_ERRNO = /\b(?:EIO|ENXIO|ENODEV|ESTALE|EDEADLK): /;
  * dialed, and a SQLite error names SQL fragments or paths.
  */
 export function classifyFirstLoadError(error: unknown): FirstLoadErrorClass {
-  const byCode = FIRST_LOAD_CLASS_BY_CODE[firstLoadErrorCode(error) ?? ""];
+  const code = firstLoadErrorCode(error) ?? "";
+  const byCode = FIRST_LOAD_CLASS_BY_CODE[code];
   if (byCode) return byCode;
   // Without the statement a failed query carries: its own words (`timeout_ms`) name no failure.
-  const message = (error instanceof Error ? error.message : String(error ?? "")).replace(/\s*\[sql=[\s\S]*$/, "");
+  const message = errorText(error).replace(/\s*\[sql=[\s\S]*$/, "");
+  if (STORAGE_SENTENCE.test(message)) return "storage_unreadable";
   if (/applying an update/i.test(message)) return "update_in_progress";
   if (/project is switching/i.test(message)) return "project_switching";
   if (isLocalRuntimeNotReady(message)) return "project_not_ready";
@@ -111,14 +151,14 @@ export function classifyFirstLoadError(error: unknown): FirstLoadErrorClass {
   if (/\b(?:no such table|no such column|sqlite_schema)\b/i.test(message)) return "database_schema";
   if (
     SQLITE_IO_NOT_DRIVE_FAULT.test(message)
+    // An older brain opens a project with this bare name only for damaged data:
+    // its drive failures say `storage_io_failed`.
+    || (code === "db_open_failed" && /\bsqlite_ioerr\b/.test(message))
     || /\b(?:sqlite_full|sqlite_corrupt|database disk image is malformed|no space left)\b/i.test(message)
   ) {
     return "database_io";
   }
-  if (SQLITE_UNREADABLE.test(message) || DRIVE_ERRNO.test(message) || UNKNOWN_SYSTEM_ERRNO_PATTERN.test(message)) {
-    return "storage_unreadable";
-  }
-  return "other";
+  return isDriveFailure(error, message) ? "storage_unreadable" : "other";
 }
 
 const TRANSIENT_FIRST_LOAD_CLASSES: ReadonlySet<FirstLoadErrorClass> = new Set([
@@ -293,6 +333,8 @@ export function runFirstLoadWithRetry(args: {
 
   const reportStillFailing = async () => {
     const { connection, localRepairActive, fields } = await details();
+    // It loaded, or its window went away, while the details were read.
+    if (cancelled || loaded) return;
     if (!waitingReported) captureFirstLoadOutcome("failed");
     // A machine that is really offline, a brain mid-update, a drive that does
     // not answer, or a local brain actively inside its bounded repair window
