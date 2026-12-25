@@ -294,11 +294,14 @@ it("reads the clone that is here, and every other machine, while the main folder
   expect(await list("--project-root", goneId)).toEqual([...here, unpluggedRow(), box, ["Nas", goneId, "box-main"]]);
   expect(await list("--project-root", main)).toEqual([...here, box, ["Nas", null, "box-main"]]);
   expect((await list("--project-root", "example/repo")).slice(0, 3)).toEqual([...here, box]);
-  // Its path, a lane in it, and a shell that stands there name the same folder. None is looked at.
+  // Its path, a lane in it, a link to it and a shell that stands there name the same folder. None is looked at.
   const gone = path.join(dir, "gone");
   const byPath = [...here, unpluggedRow(), box, ["Nas", null, "box-main"]];
   expect(await list("--project-root", gone)).toEqual(byPath);
   expect(await list("--project-root", path.join(gone, ".ade", "worktrees", "lane"))).toEqual(byPath);
+  const link = path.join(dir, "link-to-gone");
+  fs.symlinkSync(gone, link, "junction");
+  expect(await list("--project-root", link)).toEqual(byPath);
   vi.stubEnv("ADE_PROJECT_ROOT", gone);
   try {
     expect(await list()).toEqual(byPath);

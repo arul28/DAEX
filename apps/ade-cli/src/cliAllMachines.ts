@@ -3,6 +3,7 @@
  * on this machine and on every online machine of the account, as one table.
  * See docs/features/sync-and-multi-device/cross-machine-agents.md.
  */
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
@@ -157,18 +158,44 @@ function registeredFolder(projects: readonly JsonObject[], folder: string): Json
   return at(path.resolve(folder)) ?? at(realpathIfExists(folder)) ?? findSameFolder(projects.filter((project) => project.folderState !== "unknown"), (project) => asString(project.rootPath), folder);
 }
 
+/** `folder` with the first symbolic link or junction on its way put in, or null when it has none. */
+function throughFirstLink(folder: string): string | null {
+  const { root } = path.parse(folder);
+  const parts = folder.slice(root.length).split(path.sep).filter(Boolean);
+  for (let index = 0; index < parts.length; index += 1) {
+    const at = path.join(root, ...parts.slice(0, index + 1));
+    try {
+      return path.resolve(path.dirname(at), fs.readlinkSync(at), ...parts.slice(index + 1));
+    } catch {
+      // Not a link, or not there: the next part.
+    }
+  }
+  return null;
+}
+
+/** Links to follow before a loop of them is given up. */
+const MAX_LINKS = 40;
+
 /**
  * The registered project that holds `folder`, when its disk can't be read now.
- * By the paths as written: a look at the folder itself would hold this command
- * open. The deepest one holds it, so a lane or a subfolder answers as its project.
+ * By the paths as written, since a look at the folder itself would hold this
+ * command open: the registry holds real paths, so links are put in one at a
+ * time, and the path is compared before anything past a link is read. The
+ * deepest project holds it, so a lane or a subfolder answers as its project.
  */
 function unreadProjectAt(projects: readonly JsonObject[], folder: string): JsonObject | null {
-  const wanted = path.resolve(folder);
+  if (!projects.some((project) => unreadFolder(project).length > 0)) return null;
   const rootOf = (project: JsonObject): string => asString(project.rootPath) ?? "";
-  const [holder] = projects
-    .filter((project) => isPathInside(wanted, rootOf(project)))
-    .sort((a, b) => rootOf(b).length - rootOf(a).length);
-  return holder && unreadFolder(holder).length > 0 ? holder : null;
+  let wanted: string | null = path.resolve(folder);
+  for (let links = 0; wanted !== null && links <= MAX_LINKS; links += 1) {
+    const at: string = wanted;
+    const [holder] = projects
+      .filter((project) => isPathInside(at, rootOf(project)))
+      .sort((a, b) => rootOf(b).length - rootOf(a).length);
+    if (holder && unreadFolder(holder).length > 0) return holder;
+    wanted = throughFirstLink(at);
+  }
+  return null;
 }
 
 /**
@@ -235,7 +262,7 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
   if (gone) return ofRecord(gone);
   // A bare name is a name: it never means the folder of that name in the current one.
   const isPath = path.isAbsolute(named) || /[\\/]/.test(named) || named === "." || named === "..";
-  const byPath = isPath ? registeredFolder(registered, named) : null;
+  const byPath = isPath ? unreadProjectAt(registeredHere, named) ?? registeredFolder(registered, named) : null;
   const isNamed = (project: JsonObject): boolean => asString(project.displayName)?.toLowerCase() === named.toLowerCase();
   const byName = registered.filter(isNamed);
   if (!byPath && byName.length > 1) {

@@ -8,7 +8,7 @@ import {
   type GithubRepoSlug,
 } from "../../../shared/githubRemote";
 import { resolveGithubRemoteRepo } from "../github/githubSshAlias";
-import { isLinkedWorktree, type LinkedWorktreeFlags } from "../../../shared/linkedWorktree";
+import { worktreeParentOf, type LinkedWorktreeFlags } from "../../../shared/linkedWorktree";
 import { folderMayBeThere, type FolderPresence } from "../../../shared/projectFolderState";
 import type {
   ProjectFindForRepoArgs,
@@ -156,7 +156,7 @@ export type RepoProjectCopyOnMachine = {
   displayName: string;
   gitOriginUrl: string | null | undefined;
   isMain?: boolean;
-} & FolderPresence & LinkedWorktreeFlags;
+} & FolderPresence & Pick<LinkedWorktreeFlags, "worktreeOf">;
 
 function isSameGithubRepo(left: GithubRepoSlug | null, right: GithubRepoSlug): boolean {
   return left !== null && sameRepositoryHere(`github.com/${left.owner}/${left.repo}`, `github.com/${right.owner}/${right.repo}`);
@@ -177,7 +177,7 @@ export async function findProjectCopyOnMachineForRepo(
   const targetSlug: GithubRepoSlug = { owner: repo.repoOwner, repo: repo.repoName };
   const withOrigin = copies
     .map((copy) => ({ copy, origin: typeof copy.gitOriginUrl === "string" ? copy.gitOriginUrl.trim() : "" }))
-    .filter(({ copy, origin }) => origin && copy.exists !== false && !isLinkedWorktree(copy));
+    .filter(({ copy, origin }) => origin && copy.exists !== false && worktreeParentOf(copy) === null);
   const pickFrom = (mayBeThere: boolean) => pickRepoFolder(
     withOrigin
       .filter(({ copy }) => folderMayBeThere(copy) === mayBeThere)
