@@ -790,6 +790,378 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     titleChanged.remoteRosterMeta?.title = "Renamed Chat"
     XCTAssertNotEqual(base, titleChanged)
   }
+
+  // MARK: - Workstream Group 4-Shelf Parity, Focus Folding & Sort Stability
+
+  private func makeGroupSession(
+    id: String,
+    laneId: String,
+    laneName: String,
+    group: SessionWorkGroup,
+    toolType: String = "claude-chat",
+    status: String = "running",
+    runtimeState: String = "idle",
+    startedAt: String = "2026-12-09T10:00:00.000Z",
+    lastActivityAt: String? = nil,
+    pinned: Bool = false,
+    configure: (inout TerminalSessionSummary) -> Void = { _ in }
+  ) -> TerminalSessionSummary {
+    var session = makeSession(
+      id: id,
+      laneId: laneId,
+      title: id,
+      status: status,
+      runtimeState: runtimeState
+    )
+    session.laneName = laneName
+    session.toolType = toolType
+    session.startedAt = startedAt
+    session.lastActivityAt = lastActivityAt ?? startedAt
+    session.pinned = pinned
+    session.chatSessionId = nil
+    session.workGroup = group
+    configure(&session)
+    return session
+  }
+
+  private func makeChatSummary(
+    sessionId: String,
+    laneId: String,
+    status: String = "idle",
+    awaitingOwnWorkAt: String? = nil,
+    nextWakeAt: String? = nil
+  ) -> AgentChatSessionSummary {
+    var summary = AgentChatSessionSummary(
+      sessionId: sessionId,
+      laneId: laneId,
+      provider: "claude",
+      model: "claude-sonnet-5",
+      modelId: nil,
+      sessionProfile: nil,
+      title: sessionId,
+      goal: nil,
+      reasoningEffort: nil,
+      codexFastMode: nil,
+      fastMode: nil,
+      executionMode: nil,
+      permissionMode: nil,
+      interactionMode: nil,
+      claudePermissionMode: nil,
+      codexApprovalPolicy: nil,
+      codexSandbox: nil,
+      codexConfigSource: nil,
+      opencodePermissionMode: nil,
+      droidPermissionMode: nil,
+      cursorModeSnapshot: nil,
+      cursorModeId: nil,
+      cursorConfigValues: nil,
+      identityKey: nil,
+      surface: "mobile",
+      automationId: nil,
+      automationRunId: nil,
+      capabilityMode: nil,
+      computerUse: nil,
+      completion: nil,
+      status: status,
+      idleSinceAt: nil,
+      startedAt: "2026-12-09T10:00:00.000Z",
+      endedAt: nil,
+      lastActivityAt: "2026-12-09T10:00:00.000Z",
+      lastOutputPreview: nil,
+      summary: nil,
+      awaitingInput: false,
+      threadId: nil,
+      requestedCwd: nil
+    )
+    summary.awaitingOwnWorkAt = awaitingOwnWorkAt
+    summary.nextWakeAt = nextWakeAt
+    return summary
+  }
+
+  func testWorkStreamGroupFourShelvesFocusAndUnfilteredSearchStability() {
+    let now = workParsedDate("2026-12-09T12:00:00.000Z")!
+    let laneA = makeLane(id: "lane-a", name: "Alpha")
+    let laneB = makeLane(id: "lane-b", name: "Beta")
+    let lanePinned = makeLane(id: "lane-pinned", name: "Pinned")
+
+    let workingGroup = SessionWorkGroup(id: createSessionWorkGroupId("Working Group"), name: "Working Group")
+    let holdoutGroup = SessionWorkGroup(id: createSessionWorkGroupId("Holdout Group"), name: "Holdout Group")
+    let pinnedGroup = SessionWorkGroup(id: createSessionWorkGroupId("Pinned Group"), name: "Pinned Group")
+    let snoozedGroup = SessionWorkGroup(id: createSessionWorkGroupId("Snoozed Group"), name: "Snoozed Group")
+    let settledGroup = SessionWorkGroup(id: createSessionWorkGroupId("Settled Group"), name: "Settled Group")
+    let shellOnlyGroup = SessionWorkGroup(id: createSessionWorkGroupId("Shell Group"), name: "Shell Group")
+    let awaitOwnGroup = SessionWorkGroup(id: createSessionWorkGroupId("Await Own"), name: "Await Own")
+
+    // Busy agent + cleanly finished + stopped siblings still fold into Working.
+    let workingBusy = makeGroupSession(
+      id: "wg-busy", laneId: laneA.id, laneName: laneA.name, group: workingGroup,
+      status: "running", runtimeState: "running"
+    )
+    let workingDone = makeGroupSession(
+      id: "wg-done", laneId: laneB.id, laneName: laneB.name, group: workingGroup,
+      status: "running", runtimeState: "idle"
+    )
+    let workingStopped = makeGroupSession(
+      id: "wg-stopped", laneId: laneB.id, laneName: laneB.name, group: workingGroup,
+      status: "disposed", runtimeState: "killed"
+    )
+
+    // Busy agent + needsYou sibling stays Active.
+    let holdoutBusy = makeGroupSession(
+      id: "hg-busy", laneId: laneA.id, laneName: laneA.name, group: holdoutGroup,
+      status: "running", runtimeState: "running"
+    )
+    let holdoutNeeds = makeGroupSession(
+      id: "hg-needs", laneId: laneB.id, laneName: laneB.name, group: holdoutGroup,
+      status: "running", runtimeState: "idle"
+    ) { $0.pendingInputItemId = "ask-1" }
+
+    // Busy agent in a pinned lane stays Active.
+    let pinnedBusy = makeGroupSession(
+      id: "pg-busy", laneId: lanePinned.id, laneName: lanePinned.name, group: pinnedGroup,
+      status: "running", runtimeState: "running"
+    )
+
+    // Snoozed tie (1 snoozed + 1 settled) lands in Snoozed; settled majority lands in Settled.
+    let sn1 = makeGroupSession(id: "sn-1", laneId: laneA.id, laneName: laneA.name, group: snoozedGroup) {
+      $0.snoozedUntil = "2026-12-09T15:00:00.000Z"
+      $0.snoozedAt = "2026-12-09T11:00:00.000Z"
+    }
+    let sn2 = makeGroupSession(id: "sn-2", laneId: laneA.id, laneName: laneA.name, group: snoozedGroup) {
+      $0.settledAt = "2026-12-09T11:00:00.000Z"
+    }
+    let st1 = makeGroupSession(id: "st-1", laneId: laneB.id, laneName: laneB.name, group: settledGroup) {
+      $0.settledAt = "2026-12-09T11:00:00.000Z"
+    }
+    let st2 = makeGroupSession(id: "st-2", laneId: laneB.id, laneName: laneB.name, group: settledGroup) {
+      $0.settledAt = "2026-12-09T11:05:00.000Z"
+    }
+    let st3 = makeGroupSession(id: "st-3", laneId: laneB.id, laneName: laneB.name, group: settledGroup) {
+      $0.snoozedUntil = "2026-12-09T16:00:00.000Z"
+      $0.snoozedAt = "2026-12-09T11:00:00.000Z"
+    }
+
+    // Plain running shell alone (0 busy agents) stays Active.
+    let shellRunning = makeGroupSession(
+      id: "sh-1", laneId: laneA.id, laneName: laneA.name, group: shellOnlyGroup,
+      toolType: "shell", status: "running", runtimeState: "running"
+    )
+
+    // Resting agent with awaitingOwnWorkAt + busy launched child across allSessions folds to Working.
+    let awaitParent = makeGroupSession(
+      id: "aw-parent", laneId: laneA.id, laneName: laneA.name, group: awaitOwnGroup,
+      status: "running", runtimeState: "idle"
+    )
+    var launchedBusy = makeSession(
+      id: "aw-child", laneId: laneB.id, title: "Child", status: "running", runtimeState: "running"
+    )
+    launchedBusy.launchedBySessionId = awaitParent.id
+    let summaries = [
+      awaitParent.id: makeChatSummary(
+        sessionId: awaitParent.id, laneId: laneA.id, awaitingOwnWorkAt: "2026-12-09T11:55:00.000Z"
+      )
+    ]
+
+    // Build full presentation with 0 ungrouped folded/snoozed/settled lanes to verify shelf synthesis.
+    let presentation = buildWorkRootSessionPresentation(
+      sessions: [
+        workingBusy, workingDone, workingStopped,
+        holdoutBusy, holdoutNeeds, pinnedBusy,
+        sn1, sn2, st1, st2, st3,
+        shellRunning, awaitParent, launchedBusy,
+      ],
+      optimisticSessions: [:],
+      chatSummaries: summaries,
+      archivedSessionIds: [],
+      selectedStatus: .all,
+      selectedLaneId: "all",
+      searchText: "",
+      organization: .byLane,
+      orderedLanes: [laneA, laneB, lanePinned],
+      pinnedLaneIds: [lanePinned.id],
+      foldBusyLanes: true,
+      now: now
+    )
+
+    let shelfByName = Dictionary(uniqueKeysWithValues: presentation.workStreamGroups.map { ($0.group.name, $0.shelf) })
+    XCTAssertEqual(shelfByName["Working Group"], .working)
+    XCTAssertEqual(shelfByName["Await Own"], .working)
+    XCTAssertEqual(shelfByName["Holdout Group"], .active)
+    XCTAssertEqual(shelfByName["Pinned Group"], .active)
+    XCTAssertEqual(shelfByName["Shell Group"], .active)
+    XCTAssertEqual(shelfByName["Snoozed Group"], .snoozed)
+    XCTAssertEqual(shelfByName["Settled Group"], .settled)
+
+    // Working, Snoozed, and Settled shelves exist and count Workstream Group members.
+    let workingShelf = presentation.sessionGroups.first { $0.id == workWorkingSectionId }
+    let snoozedShelf = presentation.sessionGroups.first { $0.id == workSnoozedSectionId }
+    let settledShelf = presentation.sessionGroups.first { $0.id == workSettledSectionId }
+    // Working shelf counts workingGroup (3) + awaitOwnGroup (1) + ungrouped laneB (launchedBusy: 1) = 5.
+    XCTAssertEqual(workingShelf?.displayCount, 5)
+    XCTAssertEqual(snoozedShelf?.displayCount, 2)
+    XCTAssertNotNil(snoozedShelf?.shelfDetail)
+    XCTAssertEqual(settledShelf?.displayCount, 3)
+
+    // Opening a shelved group opens both its parent shelf and the group itself.
+    let workingBucket = presentation.workStreamGroups.first { $0.group.name == "Working Group" }!
+    let settledBucket = presentation.workStreamGroups.first { $0.group.name == "Settled Group" }!
+    let openedWorking = workCollapsedSectionIdsOpeningGroup(["work-group:\(workCollapseMarkerKey(workingBucket.canonicalKey))"], bucket: workingBucket)
+    XCTAssertTrue(openedWorking.contains("shelf-open:\(workWorkingSectionId)"))
+    XCTAssertFalse(workingBucket.isCollapsed(markers: openedWorking))
+    let openedSettled = workCollapsedSectionIdsOpeningGroup([], bucket: settledBucket)
+    XCTAssertTrue(openedSettled.contains("shelf-open:\(workSettledSectionId)"))
+    XCTAssertFalse(settledBucket.isCollapsed(markers: openedSettled))
+
+    // Unseen failure holds out; seen failure folds; nested needsYou child holds out.
+    let failGroup = SessionWorkGroup(id: createSessionWorkGroupId("Fail Group"), name: "Fail Group")
+    let failBusy = makeGroupSession(
+      id: "fg-busy", laneId: laneA.id, laneName: laneA.name, group: failGroup,
+      status: "running", runtimeState: "running"
+    )
+    let failErr = makeGroupSession(
+      id: "fg-err", laneId: laneA.id, laneName: laneA.name, group: failGroup,
+      status: "running", runtimeState: "idle", lastActivityAt: "2026-12-09T11:30:00.000Z"
+    ) { $0.lastTurnFailedAt = "2026-12-09T11:30:00.000Z" }
+    XCTAssertEqual(
+      buildWorkStreamGroupBuckets(
+        sessions: [failBusy, failErr], chatSummaries: [:], archivedSessionIds: [],
+        foldBusyLanes: true, now: now
+      ).first?.shelf,
+      .active
+    )
+    XCTAssertEqual(
+      buildWorkStreamGroupBuckets(
+        sessions: [failBusy, failErr], chatSummaries: [:], archivedSessionIds: [],
+        foldBusyLanes: true, seenAtBySessionId: [failErr.id: now], now: now
+      ).first?.shelf,
+      .working
+    )
+    var nestedAsk = makeSession(id: "fg-child", laneId: laneA.id, title: "Nested", status: "running", runtimeState: "idle")
+    nestedAsk.orchestrationParentSessionId = failBusy.id
+    nestedAsk.spawnKind = .subagent
+    nestedAsk.pendingInputItemId = "ask-nested"
+    XCTAssertEqual(
+      buildWorkStreamGroupBuckets(
+        sessions: [failBusy], allSessions: [failBusy, nestedAsk],
+        chatSummaries: [:], archivedSessionIds: [], foldBusyLanes: true, now: now
+      ).first?.shelf,
+      .active
+    )
+
+    // Unfiltered stability during search: filtering to ONLY the running member must
+    // NOT teleport a holdout group into Working, and filtering to ONLY a settled
+    // member of a mixed group must NOT drop it into Settled.
+    let searchFilteredHoldout = buildWorkStreamGroupBuckets(
+      sessions: [holdoutBusy],
+      allSessions: [holdoutBusy, holdoutNeeds],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      foldBusyLanes: true,
+      now: now
+    )
+    XCTAssertEqual(searchFilteredHoldout.first?.shelf, .active)
+
+    let mixedLive = makeGroupSession(
+      id: "mx-live", laneId: laneA.id, laneName: laneA.name, group: holdoutGroup,
+      status: "running", runtimeState: "idle"
+    )
+    let mixedSettled = makeGroupSession(
+      id: "mx-settled", laneId: laneA.id, laneName: laneA.name, group: holdoutGroup
+    ) { $0.settledAt = "2026-12-09T11:00:00.000Z" }
+    let searchFilteredMixed = buildWorkStreamGroupBuckets(
+      sessions: [mixedSettled],
+      allSessions: [mixedLive, mixedSettled],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      foldBusyLanes: true,
+      now: now
+    )
+    XCTAssertEqual(searchFilteredMixed.first?.shelf, .active)
+  }
+
+  func testWorkStreamGroupSortStabilityAcrossActivityTicksAndKeepingPlaces() {
+    let now = workParsedDate("2026-12-09T12:00:00.000Z")!
+    let lane1 = makeLane(id: "lane-1", name: "Lane 1")
+    let lane2 = makeLane(id: "lane-2", name: "Lane 2")
+    let lanePin = makeLane(id: "lane-pin", name: "Lane Pin")
+
+    let sprint2 = SessionWorkGroup(id: createSessionWorkGroupId("Sprint 2"), name: "Sprint 2")
+    let sprint10 = SessionWorkGroup(id: createSessionWorkGroupId("Sprint 10"), name: "Sprint 10")
+    let pinnedGrp = SessionWorkGroup(id: createSessionWorkGroupId("Alpha Pinned"), name: "Alpha Pinned")
+
+    // Sprint 10 was created newer than Sprint 2, even when Sprint 2 gets a newer lastActivityAt tick.
+    let s10a = makeGroupSession(
+      id: "s10-older", laneId: lane1.id, laneName: lane1.name, group: sprint10,
+      status: "running", runtimeState: "running",
+      startedAt: "2026-12-09T10:30:00.000Z", lastActivityAt: "2026-12-09T10:35:00.000Z", pinned: true
+    )
+    let s10b = makeGroupSession(
+      id: "s10-newer", laneId: lane1.id, laneName: lane1.name, group: sprint10,
+      status: "running", runtimeState: "running",
+      startedAt: "2026-12-09T11:00:00.000Z", lastActivityAt: "2026-12-09T11:05:00.000Z"
+    )
+    let s2OldTick = makeGroupSession(
+      id: "s2-a", laneId: lane2.id, laneName: lane2.name, group: sprint2,
+      status: "running", runtimeState: "running",
+      startedAt: "2026-12-09T09:00:00.000Z", lastActivityAt: "2026-12-09T09:05:00.000Z"
+    )
+    var s2NewTick = s2OldTick
+    s2NewTick.lastActivityAt = "2026-12-09T11:59:59.000Z"
+    let sPin = makeGroupSession(
+      id: "sp-1", laneId: lanePin.id, laneName: lanePin.name, group: pinnedGrp,
+      status: "running", runtimeState: "running",
+      startedAt: "2026-12-09T08:00:00.000Z", lastActivityAt: "2026-12-09T08:05:00.000Z"
+    )
+
+    let beforeTick = buildWorkStreamGroupBuckets(
+      sessions: [s2OldTick, s10b, s10a, sPin],
+      chatSummaries: [:], archivedSessionIds: [],
+      pinnedLaneIds: [lanePin.id], sortMode: .created, now: now
+    )
+    let afterTick = buildWorkStreamGroupBuckets(
+      sessions: [s2NewTick, s10a, s10b, sPin],
+      chatSummaries: [:], archivedSessionIds: [],
+      pinnedLaneIds: [lanePin.id], sortMode: .created, now: now
+    )
+    // Pinned lane group leads, then newest creation anchor desc — immune to lastActivityAt ticks.
+    XCTAssertEqual(beforeTick.map(\.group.name), ["Alpha Pinned", "Sprint 10", "Sprint 2"])
+    XCTAssertEqual(afterTick.map(\.group.name), ["Alpha Pinned", "Sprint 10", "Sprint 2"])
+    // Inside a cluster, pinned chat leads before startedAt desc, regardless of input order.
+    XCTAssertEqual(beforeTick[1].laneClusters.first?.sessions.map(\.id), ["s10-older", "s10-newer"])
+    XCTAssertEqual(afterTick[1].laneClusters.first?.sessions.map(\.id), ["s10-older", "s10-newer"])
+
+    // `.name` sorts naturally (Sprint 2 before Sprint 10); `.activity` uses latestActivityAt desc.
+    let byName = buildWorkStreamGroupBuckets(
+      sessions: [s2NewTick, s10b, sPin],
+      chatSummaries: [:], archivedSessionIds: [],
+      pinnedLaneIds: [], sortMode: .name, now: now
+    )
+    XCTAssertEqual(byName.map(\.group.name), ["Alpha Pinned", "Sprint 2", "Sprint 10"])
+
+    let byActivity = buildWorkStreamGroupBuckets(
+      sessions: [s2NewTick, s10b, sPin],
+      chatSummaries: [:], archivedSessionIds: [],
+      pinnedLaneIds: [], sortMode: .activity, now: now
+    )
+    XCTAssertEqual(byActivity.map(\.group.name), ["Sprint 2", "Sprint 10", "Alpha Pinned"])
+
+    // Shelf change updates renderSignature + placesSignature, and keepingPlaces holds the old shelf.
+    let activePres = buildWorkRootSessionPresentation(
+      sessions: [s2OldTick], optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "", organization: .byLane,
+      orderedLanes: [lane2], foldBusyLanes: false, now: now
+    )
+    let workingPres = buildWorkRootSessionPresentation(
+      sessions: [s2OldTick], optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "", organization: .byLane,
+      orderedLanes: [lane2], foldBusyLanes: true, now: now
+    )
+    XCTAssertNotEqual(activePres, workingPres)
+    XCTAssertFalse(activePres.hasSamePlaces(as: workingPres))
+    let kept = workingPres.keepingPlaces(of: activePres)
+    XCTAssertTrue(kept.hasSamePlaces(as: activePres))
+    XCTAssertEqual(kept.workStreamGroups.first?.shelf, .active)
+  }
 }
 
 private final class LockedIntBox: @unchecked Sendable {

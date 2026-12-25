@@ -1496,10 +1496,13 @@ struct WorkRootListScreen: View, Equatable {
     collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(ids)
   }
 
-  /// A quiet expansion belongs only to the current quiet spell. Once a lane
-  /// contains real work again, discard its inverted marker so the next
-  /// all-quiet transition returns to the thin collapsed row.
-  func pruneStaleQuietOpenMarkers(sessions: [TerminalSessionSummary]) {
+  /// A quiet expansion belongs only to the current quiet spell. Once a lane or
+  /// Workstream Group contains real work again, discard its inverted marker so
+  /// the next all-quiet transition returns to the thin collapsed row.
+  func pruneStaleQuietOpenMarkers(
+    sessions: [TerminalSessionSummary],
+    workStreamGroups: [WorkStreamGroupBucket] = []
+  ) {
     var ids = collapsedSectionIds
     var removedMarkers = Set<String>()
     for marker in ids.filter({ $0.hasPrefix("lane-open:") }) {
@@ -1514,6 +1517,20 @@ struct WorkRootListScreen: View, Equatable {
       ) {
         ids.remove(marker)
         removedMarkers.insert(marker)
+      }
+    }
+    let awakeGroupMarkerKeys = Set(
+      workStreamGroups
+        .filter { !$0.isQuiet }
+        .map { workCollapseMarkerKey($0.canonicalKey) }
+    )
+    if !awakeGroupMarkerKeys.isEmpty {
+      for marker in ids.filter({ $0.hasPrefix("work-group-open:") }) {
+        let key = String(marker.dropFirst("work-group-open:".count))
+        if awakeGroupMarkerKeys.contains(key) {
+          ids.remove(marker)
+          removedMarkers.insert(marker)
+        }
       }
     }
     if !removedMarkers.isEmpty {
@@ -1571,6 +1588,22 @@ struct WorkRootListScreen: View, Equatable {
 
   var workStreamGroups: [WorkStreamGroupBucket] {
     sessionPresentation.workStreamGroups
+  }
+
+  var activeWorkStreamGroups: [WorkStreamGroupBucket] {
+    workStreamGroups.filter { $0.shelf == .active }
+  }
+
+  var workingWorkStreamGroups: [WorkStreamGroupBucket] {
+    workStreamGroups.filter { $0.shelf == .working }
+  }
+
+  var snoozedWorkStreamGroups: [WorkStreamGroupBucket] {
+    workStreamGroups.filter { $0.shelf == .snoozed }
+  }
+
+  var settledWorkStreamGroups: [WorkStreamGroupBucket] {
+    workStreamGroups.filter { $0.shelf == .settled }
   }
 
   /// The row menu's group callbacks, typed once here so the row initializer
@@ -3283,11 +3316,11 @@ struct WorkRootListScreen: View, Equatable {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           } else if !listEmpty {
-            ForEach(workStreamGroups) { bucket in
+            ForEach(activeWorkStreamGroups) { bucket in
               workStreamGroupSection(bucket, notePlaces: notePlaces)
             }
             ForEach(visibleSessionGroups, id: \.listId) { group in
-              workSessionGroupSection(group, notePlaces: notePlaces)
+              workSessionGroupWithWorkStreamGroups(group, notePlaces: notePlaces)
             }
           }
           if selectedStatus != .archived,
@@ -3946,14 +3979,26 @@ struct WorkRootListScreen: View, Equatable {
     func isFirstRow(_ session: TerminalSessionSummary) -> Bool {
       !workIsPendingChatCreationSession(session) && isFirst(session.laneId)
     }
-    for bucket in workStreamGroups where !workStreamGroupIsCollapsed(bucket) {
-      for item in workStreamGroupItems(bucket) {
-        if case .row(let session, _, _, _) = item, isFirstRow(session) {
-          places.rows.insert(session.id)
+    func visitBuckets(_ buckets: [WorkStreamGroupBucket]) {
+      for bucket in buckets where !unnamed.isEmpty && !workStreamGroupIsCollapsed(bucket) {
+        for item in workStreamGroupItems(bucket) where !unnamed.isEmpty {
+          if case .row(let session, _, _, _) = item, isFirstRow(session) {
+            places.rows.insert(session.id)
+          }
         }
       }
     }
+    visitBuckets(activeWorkStreamGroups)
     for group in visibleSessionGroups where !unnamed.isEmpty {
+      if group.id == workWorkingSectionId {
+        if !workGroupIsCollapsed(group) { visitBuckets(workingWorkStreamGroups) }
+        continue
+      }
+      if group.id == workSnoozedSectionId, !workGroupIsCollapsed(group) {
+        visitBuckets(snoozedWorkStreamGroups)
+      } else if group.id == workSettledSectionId, !workGroupIsCollapsed(group) {
+        visitBuckets(settledWorkStreamGroups)
+      }
       if let laneId = group.laneId, !group.isHeaderless {
         if isFirst(laneId) { places.headers.insert(group.listId) }
       } else if !workGroupIsCollapsed(group) {
@@ -4005,6 +4050,129 @@ struct WorkRootListScreen: View, Equatable {
       statusWord: facts.words[laneId] ?? facts.words[factsKey],
       hint: away?.hint
     )
+  }
+
+  @ViewBuilder
+  private func workSessionGroupWithWorkStreamGroups(
+    _ group: WorkSessionGroup,
+    notePlaces: WorkComputerNotePlaces
+  ) -> some View {
+    if group.id == workWorkingSectionId {
+      workSessionGroupSection(group, notePlaces: notePlaces)
+      if !workGroupIsCollapsed(group) {
+        ForEach(workingWorkStreamGroups) { bucket in
+          workStreamGroupSection(bucket, notePlaces: notePlaces)
+        }
+      }
+    } else if group.id == workSnoozedSectionId, !snoozedWorkStreamGroups.isEmpty {
+      workShelfWithWorkStreamGroupsSection(
+        group,
+        buckets: snoozedWorkStreamGroups,
+        notePlaces: notePlaces
+      )
+    } else if group.id == workSettledSectionId, !settledWorkStreamGroups.isEmpty {
+      workShelfWithWorkStreamGroupsSection(
+        group,
+        buckets: settledWorkStreamGroups,
+        notePlaces: notePlaces
+      )
+    } else {
+      workSessionGroupSection(group, notePlaces: notePlaces)
+    }
+  }
+
+  /// Snoozed or Settled shelf when it also holds fully quiet Workstream Groups:
+  /// shelf header first, then its Workstream Groups, then ungrouped rows (and
+  /// "Show older settled" at the bottom of Settled), matching desktop order.
+  @ViewBuilder
+  private func workShelfWithWorkStreamGroupsSection(
+    _ group: WorkSessionGroup,
+    buckets: [WorkStreamGroupBucket],
+    notePlaces: WorkComputerNotePlaces
+  ) -> some View {
+    let collapsed = workGroupIsCollapsed(group)
+    Section {
+    } header: {
+      workSidebarSectionHeaderView(
+        group,
+        collapsed: collapsed,
+        isLaneDeleting: false,
+        computer: WorkRowComputer()
+      )
+    }
+    .id(group.listId)
+
+    if !collapsed {
+      ForEach(buckets) { bucket in
+        workStreamGroupSection(bucket, notePlaces: notePlaces)
+      }
+      let rows = workTopLevelSessions(in: group)
+      let showsOlderSettled = group.id == workSettledSectionId
+        && hasAnyMoreOlderWorkSessions
+        && !hasMoreBeyondSettledShelf
+      if !rows.isEmpty || showsOlderSettled {
+        Section {
+          ForEach(workListCells(rows)) { cell in
+            workListCellView(
+              cell,
+              firstRowId: rows.first?.id,
+              lastRowId: rows.last?.id,
+              compact: false,
+              showsLaneIdentity: true,
+              railColor: nil,
+              notePlaces: notePlaces
+            )
+          }
+          if showsOlderSettled {
+            workLoadMoreSessionsRow(allHistory: false)
+          }
+        }
+        .id("\(group.listId):ungrouped")
+      }
+    }
+  }
+
+  private func workSidebarSectionHeaderView(
+    _ group: WorkSessionGroup,
+    collapsed: Bool,
+    isLaneDeleting: Bool,
+    computer: WorkRowComputer
+  ) -> some View {
+    WorkSidebarSectionHeader(
+      group: group,
+      collapsed: collapsed,
+      onToggle: {
+        withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+          toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id)
+        }
+      },
+      pullRequest: group.isOrphaned ? nil : group.laneId.flatMap { lanePrTagsByLaneId[$0] },
+      onOpenPullRequest: { tag in
+        openLanePullRequest(tag: tag, laneId: group.laneId)
+      },
+      onRefreshOrphanedSessions: group.isOrphaned
+        ? { Task { await refreshFromPullGesture() } }
+        : nil,
+      // Lane-scoped git state belongs to the lane, so it is stated once here
+      // rather than repeated on every row beneath. Orphaned sections have no
+      // lane record to read it from.
+      laneStatus: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0]?.status },
+      // An archived lane keeps its chats but offers no lane actions.
+      lane: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0] }.flatMap { $0.archivedAt == nil ? $0 : nil },
+      laneMenu: workLaneMenuActions,
+      startsQuietZone: group.id == quietZoneStartGroupId,
+      branch: duoLayout.isWide ? group.laneId.flatMap { laneById[$0]?.branchRef } : nil,
+      minimal: duoLayout.isWide,
+      computer: computer
+    )
+    .disabled(isLaneDeleting)
+    .redacted(reason: isLaneDeleting ? .placeholder : [])
+    // Opaque, not `.clear`: a pinned `List(.plain)` header is transparent by
+    // default, so rows would scroll visibly underneath the lane name. This is
+    // the same token `adeScreenBackground()` paints behind the list.
+    .listRowBackground(ADEColor.pageBackground)
+    .listRowSeparator(.hidden)
+    .listRowInsets(workGroupedRowInsets)
   }
 
   @ViewBuilder
@@ -4095,41 +4263,12 @@ struct WorkRootListScreen: View, Equatable {
         }
       }
     } header: {
-      WorkSidebarSectionHeader(
-        group: group,
+      workSidebarSectionHeaderView(
+        group,
         collapsed: collapsed,
-        onToggle: {
-          withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-            toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id)
-          }
-        },
-        pullRequest: group.isOrphaned ? nil : group.laneId.flatMap { lanePrTagsByLaneId[$0] },
-        onOpenPullRequest: { tag in
-          openLanePullRequest(tag: tag, laneId: group.laneId)
-        },
-        onRefreshOrphanedSessions: group.isOrphaned
-          ? { Task { await refreshFromPullGesture() } }
-          : nil,
-        // Lane-scoped git state belongs to the lane, so it is stated once here
-        // rather than repeated on every row beneath. Orphaned sections have no
-        // lane record to read it from.
-        laneStatus: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0]?.status },
-        // An archived lane keeps its chats but offers no lane actions.
-        lane: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0] }.flatMap { $0.archivedAt == nil ? $0 : nil },
-        laneMenu: workLaneMenuActions,
-        startsQuietZone: group.id == quietZoneStartGroupId,
-        branch: duoLayout.isWide ? group.laneId.flatMap { laneById[$0]?.branchRef } : nil,
-        minimal: duoLayout.isWide,
+        isLaneDeleting: isLaneDeleting,
         computer: computer
       )
-      .disabled(isLaneDeleting)
-      .redacted(reason: isLaneDeleting ? .placeholder : [])
-      // Opaque, not `.clear`: a pinned `List(.plain)` header is transparent by
-      // default, so rows would scroll visibly underneath the lane name. This is
-      // the same token `adeScreenBackground()` paints behind the list.
-      .listRowBackground(ADEColor.pageBackground)
-      .listRowSeparator(.hidden)
-      .listRowInsets(workGroupedRowInsets)
     }
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
@@ -4222,6 +4361,7 @@ struct WorkRootListScreen: View, Equatable {
         onDissolve: { workGroupDissolveTarget = bucket.dissolveTarget },
         wide: duoLayout.isWide
       )
+      .opacity(bucket.isQuiet && collapsed ? 0.72 : 1)
       .listRowBackground(ADEColor.pageBackground)
       .listRowSeparator(.hidden)
       .listRowInsets(workGroupedRowInsets)
