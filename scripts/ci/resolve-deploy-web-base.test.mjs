@@ -419,6 +419,14 @@ test("a cancelled newer run stops an older deploy when it may have deployed, and
     assert.deepEqual(await resolve("push", SHA_B, [newer, base], refused, "1"), { deployAll: true, sha: "", reason, runId: 102 });
   }
 
+  // A rerun that cannot read the list of runs may be stale, so it stops too.
+  for (const eventName of ["push", "workflow_dispatch"]) {
+    const { deployAll, reason } = await resolveDeployWebBase({
+      eventName, repository: "arul28/DAEX", runId: "99", runAttempt: "2", headSha: SHA_B, token: "tok", fetchImpl: async () => refused,
+    });
+    assert.deepEqual({ deployAll, reason }, { deployAll: false, reason: "unverified_rerun" });
+  }
+
   // A run cancelled in the queue deployed nothing, so what it would have replaced still deploys.
   assert.deepEqual(await resolve("push", SHA_B, [cancelled(), base], inQueue), {
     deployAll: false, sha: SHA_A, reason: "resolved", runId: 100,
@@ -600,8 +608,8 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
     );
 
     const supersededOut = path.join(dir, "superseded_output");
-    const status = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [symlinkPath], {
+    const rerun = (args) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [symlinkPath, ...args], {
         cwd: repoDir,
         env: {
           ...process.env,
@@ -619,7 +627,10 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
       child.on("error", reject);
       child.on("exit", (code) => resolve(code));
     });
-    assert.equal(status, 1);
+    // Each deploy job of a rerun runs `--check`, which must not add outputs to the job.
+    assert.equal(await rerun(["--check"]), 1);
+    assert.equal(fs.existsSync(supersededOut), false);
+    assert.equal(await rerun([]), 1);
     assert.equal(
       fs.readFileSync(supersededOut, "utf8"),
       `sha=${parentSha}\ndeploy_all=false\nreason=superseded\n`,

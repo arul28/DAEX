@@ -23,9 +23,16 @@
  * - A pre-fix `push` baseline (whose commit tree does not yet include this
  *   resolver) fails open once so the first run after cutover reconciles any
  *   surfaces skipped under the old per-push diff.
+ * - A rerun (attempt > 1) that cannot read the deploy history stops with
+ *   `reason: "unverified_rerun"`, because it may be stale. A new manual run
+ *   deploys everything without that history.
  *
- * Fail-open contract: whenever the base commit cannot be resolved or verified
- * as an ancestor of `HEAD` (and `HEAD` is not superseded), outputs
+ * `--check` only stops a stale rerun and writes no outputs. Every deploy job
+ * runs it (`.github/actions/stop-stale-deploy`), because "Re-run failed jobs"
+ * reuses the outputs of the first attempt.
+ *
+ * Fail-open contract: unless one of the two stops above applies, a base commit
+ * that cannot be resolved or verified as an ancestor of `HEAD` outputs
  * `deploy_all=true` and an empty `sha` so all seven web surfaces deploy rather
  * than risking a silent skip.
  */
@@ -42,6 +49,7 @@ const DEFAULT_API_URL = "https://api.github.com";
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_RETRY_DELAY_MS = 2_000;
 const MAX_CANCELLED_RUN_JOB_CHECKS = 15;
+const STOP_REASONS = new Set(["superseded", "unverified_rerun"]);
 const RESOLVER_REPO_PATH = "scripts/ci/resolve-deploy-web-base.mjs";
 
 function runTimestampMs(run) {
@@ -119,6 +127,13 @@ function safeBool(fn) {
 function parseRunAttempt(raw) {
   const parsed = Number.parseInt(String(raw ?? "1"), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+/** The answer when the deploy history is unreadable: a first attempt deploys everything, a rerun may be stale and stops. */
+function withoutHistory(attempt, headSha, cause) {
+  return attempt > 1
+    ? { deployAll: false, sha: headSha, reason: "unverified_rerun", runId: null, cause }
+    : { deployAll: true, sha: "", reason: cause, runId: null };
 }
 
 async function fetchJsonWithRetry({
@@ -200,10 +215,10 @@ export async function resolveDeployWebBase({
   const normalizedRepo = String(repository ?? "").trim();
   const normalizedToken = String(token ?? "").trim();
   if (!SHA_RE.test(normalizedHead) || !REPO_RE.test(normalizedRepo) || !normalizedToken) {
-    return { deployAll: true, sha: "", reason: isDispatch ? "workflow_dispatch" : "missing_env", runId: null };
+    return withoutHistory(attempt, normalizedHead, "missing_env");
   }
   if (typeof fetchImpl !== "function") {
-    return { deployAll: true, sha: "", reason: isDispatch ? "workflow_dispatch" : "missing_fetch", runId: null };
+    return withoutHistory(attempt, normalizedHead, "missing_fetch");
   }
 
   const baseApi = String(apiUrl || DEFAULT_API_URL).replace(/\/+$/, "");
@@ -218,10 +233,10 @@ export async function resolveDeployWebBase({
     sleep,
   });
   if (!fetched.ok) {
-    return { deployAll: true, sha: "", reason: isDispatch ? "workflow_dispatch" : fetched.reason, runId: null };
+    return withoutHistory(attempt, normalizedHead, fetched.reason);
   }
   if (!fetched.body || !Array.isArray(fetched.body.workflow_runs)) {
-    return { deployAll: true, sha: "", reason: isDispatch ? "workflow_dispatch" : "api_invalid_payload", runId: null };
+    return withoutHistory(attempt, normalizedHead, "api_invalid_payload");
   }
 
   const sorted = filterAndSortCompletedRuns(fetched.body.workflow_runs, { branch, currentRunId: runId });
@@ -356,6 +371,7 @@ function writeOutputs(outputFile, result) {
 }
 
 async function main() {
+  const checkOnly = process.argv.includes("--check");
   let result;
   try {
     result = await resolveDeployWebBase({
@@ -371,12 +387,25 @@ async function main() {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.log(`::warning::Failed to resolve last deployed commit (${message}); falling back to deploying all web surfaces.`);
-    result = { deployAll: true, sha: "", reason: "unexpected_error", runId: null };
+    console.log(`::warning::Failed to resolve last deployed commit (${message}).`);
+    result = withoutHistory(parseRunAttempt(process.env.GITHUB_RUN_ATTEMPT), process.env.GITHUB_SHA ?? "", "unexpected_error");
   }
 
-  writeOutputs(process.env.GITHUB_OUTPUT, result);
+  if (!checkOnly) writeOutputs(process.env.GITHUB_OUTPUT, result);
 
+  if (STOP_REASONS.has(result.reason)) {
+    // Exit non-zero so downstream deploy jobs skip AND this stale rerun ends
+    // with conclusion=failure instead of becoming the next diff base.
+    console.log(result.reason === "superseded"
+      ? `::error::Commit ${result.sha} is superseded by newer run ${result.runId ?? "unknown"}; aborting rollback deploy.`
+      : `::error::GitHub did not give the deploy history (${result.cause}), so this rerun could undo a newer deploy. Try again later, or start a new manual run on main.`);
+    process.exitCode = 1;
+    return;
+  }
+  if (checkOnly) {
+    console.log("No newer commit was deployed. This rerun may continue.");
+    return;
+  }
   if (result.deployAll) {
     if (result.reason === "workflow_dispatch") {
       console.log("workflow_dispatch: deploying all web surfaces.");
@@ -385,15 +414,6 @@ async function main() {
         `::warning::Deploying all web surfaces (reason=${result.reason}${result.runId ? `, run=${result.runId}` : ""}).`,
       );
     }
-    return;
-  }
-  if (result.reason === "superseded") {
-    // Exit non-zero so downstream deploy jobs skip AND this stale rerun ends
-    // with conclusion=failure instead of becoming the next diff base.
-    console.log(
-      `::error::Commit ${result.sha} is superseded by newer run ${result.runId ?? "unknown"}; aborting rollback deploy.`,
-    );
-    process.exitCode = 1;
     return;
   }
   console.log(

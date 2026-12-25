@@ -59,6 +59,9 @@ on:
 
 permissions:
   contents: read
+  # To read earlier runs of this workflow, so that concurrency-cancelled or
+  # failed pushes are never skipped and a stale rerun never deploys.
+  actions: read
 
 concurrency:
   # Non-main manual dispatches get their own noop group so they can never
@@ -75,11 +78,6 @@ jobs:
     # Never deploy production surfaces from a manual dispatch on another branch.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Needs `actions: read` to query prior deploy-web runs on main so
-    # intermediate concurrency-cancelled or failed pushes are never skipped.
-    permissions:
-      contents: read
-      actions: read
     outputs:
       website: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.website == 'true' }}
       webclient: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.webclient == 'true' }}
@@ -198,6 +196,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       # Wrangler is pinned at the root. The public site has its own lockfile.
       - name: Restore workers node_modules cache
         id: cache_workers
@@ -253,6 +252,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       # The node_modules ci.yml's install job caches for this lockfile pair.
       # Restore only; a miss installs them here.
       - name: Restore core node_modules cache
@@ -325,6 +325,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       # The Workers are one npm workspace; restore from ci.yml's cache when warm.
       - name: Restore workers node_modules cache
         id: cache_workers
@@ -373,6 +374,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -418,6 +420,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -486,6 +489,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -515,6 +519,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
