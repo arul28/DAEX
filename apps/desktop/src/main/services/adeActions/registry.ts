@@ -6624,6 +6624,7 @@ function savedChatReads(credentials: CloudAccessDeps): {
       return await server.listSavedChats({
         machineKey: text(request.machineKey),
         projectKey: text(request.projectKey),
+        laneId: text(request.laneId),
         limit: count(request.limit),
         cursor: text(request.cursor),
       });

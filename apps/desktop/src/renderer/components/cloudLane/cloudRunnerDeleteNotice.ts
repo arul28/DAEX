@@ -15,7 +15,8 @@ import {
 } from "../../state/adeCloudLaneIndex";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
-import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
+import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, savedChatSession, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
+import { savedTerminalSession } from "../../state/cloudSavedTerminals";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 import { personalCallResult } from "../personalChats/personalAgentChatApi";
 
@@ -27,6 +28,7 @@ type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessi
 const readRows = new Map<string, SessionLike>();
 const readListeners = new Set<() => void>();
 const BORROWER_READ_MS = 2_000;
+const LANE_READ_MS = 5_000;
 const MAX_PARENT_STEPS = 4;
 /** Grows with each account change: a read that began before it keeps nothing. */
 let accountReads = 0;
@@ -145,6 +147,29 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
     new Promise<void>((resolve) => { timer = window.setTimeout(resolve, BORROWER_READ_MS); }),
   ]);
   window.clearTimeout(timer);
+}
+
+/**
+ * The saved chats and CLI sessions of a lane whose computer is gone, from the account: this window's lists hold only the
+ * open project's, and Settings lists the lanes of every project. It reads nothing when no computer is borrowed, wakes no
+ * computer and gives up after 5 seconds.
+ */
+export async function readSavedSessionsOfLane(laneId: string): Promise<SessionLike[]> {
+  if (!adeCloudRunnersNow().length) return [];
+  const sessions: SessionLike[] = [];
+  const failed = (error: unknown) => console.warn("[cloud] reading the saved chats of a lane failed", error instanceof Error ? error.message : String(error));
+  let timer: number | undefined;
+  await Promise.race([
+    Promise.all([
+      window.ade.cloud?.savedChats?.list({ laneId, limit: 500 })
+        .then((list) => { for (const row of list?.chats ?? []) if (row.laneId === laneId) sessions.push(savedChatSession(row)); }, failed),
+      window.ade.adeCloud?.savedSessions({ laneId })
+        .then((list) => { for (const row of list?.sessions ?? []) if (row.laneId === laneId) sessions.push(savedTerminalSession(row)); }, failed),
+    ]),
+    new Promise<void>((resolve) => { timer = window.setTimeout(resolve, LANE_READ_MS); }),
+  ]);
+  window.clearTimeout(timer);
+  return sessions;
 }
 
 let reading = false;

@@ -34,7 +34,7 @@ export type AdeCloudBridge = {
   cancelChatMessage: (address: AdeCloudChatAddress & { messageId: string }) => Promise<AdeCloudQueueSendAnswer<CloudChatQueuedMessage>>;
   /** Null from an older server, or while signed out. */
   projectOverview: (args: { origin: string }) => Promise<CloudProjectOverview | null>;
-  savedSessions: (args: { machineKey?: string | null; projectKey?: string | null; cursor?: string | null }) =>
+  savedSessions: (args: { machineKey?: string | null; projectKey?: string | null; laneId?: string | null; cursor?: string | null }) =>
     Promise<{ sessions: CloudSessionRow[]; nextCursor: string | null } | null>;
   /** Account data with no computer (`shared/adeCloud/accountCalls.ts`). Optional: an older ADE has none. */
   accountCall?: AdeCloudAccountCallFn;

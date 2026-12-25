@@ -69,7 +69,7 @@ export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
   name: string;
   projectOrigin: string | null;
   machineKey: string | null;
-  /** The cloud computers its chat lives on, as the server said: not in the saved copy, a chat moves. */
+  /** The cloud computers its chat lives on, as the server said. */
   chatInstanceIds?: readonly string[];
 };
 
@@ -281,6 +281,7 @@ function noteCloudLaneComputers(
       machineKey: r.machineKey,
       state: r.state,
       ...(r.os ? { os: r.os } : {}),
+      ...(r.chatInstanceIds ? { chatInstanceIds: r.chatInstanceIds } : {}),
     })),
   });
   emit();

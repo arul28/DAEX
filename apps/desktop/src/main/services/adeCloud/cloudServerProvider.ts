@@ -762,6 +762,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const query = new URLSearchParams();
       if (args.machineKey) query.set("machine", args.machineKey);
       if (args.projectKey) query.set("project", args.projectKey);
+      if (args.laneId) query.set("lane", args.laneId);
       if (args.limit) query.set("limit", String(args.limit));
       if (args.cursor) query.set("cursor", args.cursor);
       try {

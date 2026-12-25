@@ -470,7 +470,12 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const boxes = ((await deps.readMachines()).machines as CloudLaneMachine[]).filter((box) => box.status !== "deleted" && box.state !== "deleting");
       const runners = boxes.filter((box) => box.runnerChatId);
       if (!runners.length) return null;
-      const on = new Set([...computerIds, ...(computerKey ? boxes.filter((box) => hasMachineKey(box, computerKey)).map((box) => box.instanceId) : [])]);
+      const on = new Set(computerIds);
+      if (computerKey) {
+        // As the server deletes it: on the computer that saved the copy, and on the one a size change made of it only once that is gone.
+        const own = boxes.filter((box) => on.has(box.instanceId) || sameMachineKey(box.machineKey, computerKey));
+        for (const box of own.length ? own : boxes.filter((entry) => hasMachineKey(entry, computerKey))) on.add(box.instanceId);
+      }
       const rows: Array<{ sessionId: string; laneId: string | null; machineKey: string; parentChatId?: string | null; spawnKind?: string | null }> = [];
       try {
         for (const row of await chats?.() ?? []) rows.push({ ...row, sessionId: row.chatId });
@@ -836,10 +841,10 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const chatId = text(args, "chatId");
       if (!chatId) throw new AdeExpectedError("Pass the chat id (ade cloud chats).", "user");
       const chat = await findChat(chatId, text(args, "machineKey"));
-      const onComputer = chat.computer?.state === "exists";
-      // Its computer is gone: the chat ends with this copy, unless it goes on elsewhere (after a size change; the account
-      // server checks too). Any other copy (of a chat on the person's own machine) is only a copy.
+      // Its computer is gone: the chat ends with this copy, unless a size change took it to another computer, where the
+      // account server then deletes it. A copy with no computer (of a chat on the person's own machine) is only a copy.
       const ended = chat.computer?.state === "deleted" && await isComputerGone(chat);
+      const onComputer = chat.computer != null && !ended;
       const approval = readApproval(args);
       const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
       await deps.approve(approval, {

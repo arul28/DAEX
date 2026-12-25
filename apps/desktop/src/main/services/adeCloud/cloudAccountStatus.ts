@@ -26,6 +26,7 @@ import {
   cloudAdsSentence,
   cloudAdsViewOf,
   cloudFullPriceReasonLine,
+  cloudPhoneFullPriceReasonLine,
   cloudPhonePriceWords,
   cloudPricingOf,
   cloudPriceNowText,
@@ -302,7 +303,7 @@ function pricingStatusOf(account: CloudAccountState | null, tiers: readonly Clou
       adUntil: until(price.adUntil),
     })),
     iphone: pricing.phone
-      ? { creditsPerMinute: pricing.phone.rateMilli * words.scale / 1000, price: cloudPriceNowText(pricing.phone, view, words, "minute"), reason: cloudFullPriceReasonLine(pricing.phone, view), adUntil: until(pricing.phone.adUntil) }
+      ? { creditsPerMinute: pricing.phone.rateMilli * words.scale / 1000, price: cloudPriceNowText(pricing.phone, view, words, "minute"), reason: cloudPhoneFullPriceReasonLine(pricing.phone, view), adUntil: until(pricing.phone.adUntil) }
       : null,
   };
 }
