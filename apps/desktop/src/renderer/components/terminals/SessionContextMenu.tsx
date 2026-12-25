@@ -1186,7 +1186,7 @@ function SessionContextMenuPanel({
         {isLead && cloud.rest === "asleep" ? ([
           { key: "customize", label: "Customize Lead…", icon: SlidersHorizontal },
           { key: "save-as-scout", label: "Save as Scout…", icon: Robot },
-          { key: "demote", label: "Demote to normal chat", icon: UserCircleMinus },
+          { key: "demote", label: "Demote to chat", icon: UserCircleMinus },
         ]).map((item) => (
           <button
             key={item.key}
@@ -1594,7 +1594,7 @@ function SessionContextMenuPanel({
                 }}
               >
                 <MenuRowIcon icon={UserCircleMinus} />
-                Demote to normal chat
+                Demote to chat
               </button>
             ) : null}
           </MenuSubmenu>
