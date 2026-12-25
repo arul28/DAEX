@@ -61,13 +61,27 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
 /**
  * One word of a command that is printed for a person or an agent to run: bare
  * when no shell on `platform` acts on it, so a plain command reads as typed. A
- * `\` separates folders on Windows only; a POSIX shell takes it off. On Windows
- * every other word gets double quotes, spaces or not: `C:\r&d` is two commands
- * to cmd.exe, and `a,b` two arguments to PowerShell (`WINDOWS_PLAIN_VALUE`).
+ * `\` separates folders on Windows only; a POSIX shell takes it off, and its
+ * interactive line also recalls history at `!` (`quoteTypedPosixArg`).
  */
 export function quotePrintedWord(word: string, platform: ShellPlatform = currentShellPlatform()): string {
-  if (isWindowsPlatform(platform)) return WINDOWS_PLAIN_WORD.test(word) ? word : quoteWindowsArg(word, true);
-  return /^(?!=)[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform });
+  if (isWindowsPlatform(platform)) return WINDOWS_PLAIN_WORD.test(word) ? word : quotePrintedWindowsWord(word);
+  return /^(?!=)[\w@%+=:,./-]+$/.test(word) ? word : quoteTypedPosixArg(word);
+}
+
+/**
+ * A word that needs quotes, for a line pasted at cmd.exe or PowerShell: which
+ * one is not known. Double quotes, spaces or not: `C:\r&d` is two commands to
+ * cmd.exe, and `a,b` two arguments to PowerShell. Inside them PowerShell still
+ * runs `$(…)`, and ends the text at a typographic quote, so it gets its
+ * backtick there. A `"` stays doubled, which both shells read as one: a
+ * backtick before it would end the quotes in cmd.exe, and run what follows.
+ * No command line on Windows carries a line break or another control
+ * character; each is a space. PowerShell 5.1 drops an empty `""`.
+ */
+function quotePrintedWindowsWord(word: string): string {
+  if (!word) return "'\"\"'";
+  return quoteWindowsArg(word.replace(/\p{Cc}/gu, " ").replace(/[`$“”„]/gu, "`$&"), true);
 }
 
 /**
@@ -92,8 +106,8 @@ export function isCommandId(value: string): boolean {
  */
 const WINDOWS_PLAIN_VALUE = /^[\p{L}\p{N}_.\\/][\p{L}\p{M}\p{N}_.:@+~\\/ -]*$/u;
 
-/** The same marks in one bare word, which can also be a flag. */
-const WINDOWS_PLAIN_WORD = /^[\p{L}\p{N}_.\\/-][\p{L}\p{M}\p{N}_.:@+~\\/-]*$/u;
+/** The same marks in one bare word, which can also be a flag. Not a bare `--`, which PowerShell can take for itself. */
+const WINDOWS_PLAIN_WORD = /^(?!--$)[\p{L}\p{N}_.\\/-][\p{L}\p{M}\p{N}_.:@+~\\/-]*$/u;
 
 /** A terminal acts on these before any shell quoting counts. */
 const CONTROL_CHARACTER = /\p{Cc}/u;

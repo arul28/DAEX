@@ -115,6 +115,24 @@ describe("shell helpers", () => {
     },
   );
 
+  // Pasted at either Windows shell, or at an interactive bash or zsh, the word stays one word and runs nothing.
+  it.each([
+    ["win32", "a $(calc) $env:X", '"a `$(calc) `$env:X"'],
+    ["win32", "a`b", '"a``b"'],
+    ["win32", "x” ; calc ; “y", '"x`” ; calc ; `“y"'],
+    // A backtick before the quote would end the quotes in cmd.exe, and run calc there.
+    ["win32", 'a"&calc $x', '"a""&calc `$x"'],
+    ["win32", "a\r\ncalc", '"a  calc"'],
+    ["win32", "", "'\"\"'"],
+    ["win32", "--", '"--"'],
+    ["darwin", "/apps/hey!1", "'/apps/hey!1'"],
+    ["linux", "it's $x!", "'it'\\''s $x!'"],
+    ["linux", "a\n!b", "$'a\\n\\x21b'"],
+    ["linux", "/apps/x", "/apps/x"],
+  ] as const)("prints for %s the word %j", (platform, word, printed) => {
+    expect(quotePrintedWord(word, platform)).toBe(printed);
+  });
+
   it("uses ANSI-C $'...' quoting for posix args with embedded newlines", () => {
     // Plain double-quotes would preserve the \n literally, but when the
     // resulting startupCommand is written into an interactive PTY shell the

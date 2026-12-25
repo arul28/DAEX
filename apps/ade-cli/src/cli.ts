@@ -1112,6 +1112,8 @@ export type GlobalOptions = {
   machine?: string | null;
   /** `--all-machines`: run a list command on every machine and merge the rows. */
   allMachines?: boolean;
+  /** One machine's part of an `--all-machines` list: it reads no folder but the ones named here. */
+  listsOnly?: boolean;
   /** Verified borrowed DAEX Cloud runner target for this command (set by `ensureCloudRunnerTarget` or `withChatDeviceChoice`). */
   cloudRunner?: {
     os?: "linux" | "mac";
@@ -1139,6 +1141,14 @@ export type GlobalOptions = {
    * computer's copy, or to the project on the `--machine` machine.
    */
   projectSelector?: string | null;
+  /**
+   * With `--all-machines`: the folder an `owner/name` typed for
+   * `--project-root` can also be, not looked at yet. The list reads it only
+   * once this machine's brain says that its disk answers.
+   */
+  selectorFolder?: string | null;
+  /** Why the account has no such project, for when `selectorFolder` is no folder here either. */
+  selectorRefusal?: string | null;
   /** `--clone`: set the repository up on that machine when it is missing. */
   machineClone?: boolean;
   cloneDir?: string;
@@ -8430,6 +8440,8 @@ function parseCliArgs(argv: string[]): ParsedCli {
     timeoutMs: 10 * 60 * 1000,
   };
 
+  const words = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
+  const allMachines = words.includes("--all-machines");
   let pendingWaitValue = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
@@ -8483,7 +8495,7 @@ function parseCliArgs(argv: string[]): ParsedCli {
       if (valueFlag.consumed === 1 && valueFlag.value?.startsWith("-")) {
         throw new CliUsageError(`${valueFlag.flag} needs a value.`);
       }
-      GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag));
+      GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag), allMachines);
       index += valueFlag.consumed;
       continue;
     }
@@ -8647,19 +8659,25 @@ function readGlobalValueFlag(
  * `path.resolve` alone turns it into `<cwd>/~/app`: a folder that does not
  * exist, or a project under the current directory picked by mistake.
  */
-const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string) => void> = {
-  "--project-root": (options, value) => {
+const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string, allMachines?: boolean) => void> = {
+  "--project-root": (options, value, allMachines = false) => {
     const resolved = resolveCliPathArg(value);
-    // A folder always wins (it must be a project here: the brain never adds
-    // one on its own), so `--project-root src/app` names that folder; an
-    // account project id or `owner/name` with no such folder names the
-    // account's project, and a local id (`project_<24 hex>`) a project of the
-    // machine's registry (both resolved in `applyAccountProjectSelector`).
+    const selector = parseAccountProjectSelector(value);
+    options.selectorFolder = null;
+    // An id is never read as a folder (`./project_…` names one): an account
+    // project's, or one of the machine's registry (`project_<24 hex>`), both
+    // resolved in `applyAccountProjectSelector`. For `owner/name` a folder
+    // wins (it must be a project here: the brain never adds one on its own),
+    // so `--project-root src/app` names that folder, and with no such folder
+    // the account's project. With `--all-machines` that folder is looked at
+    // later (`selectorFolder`): the shell's disk may never answer.
     // A network path is never probed here (reading one can start an SMB sign-in).
     // Nor is any other value that can only be a path: its drive may never answer.
-    if ((parseAccountProjectSelector(value) || isLocalProjectId(value)) && !isNetworkPath(resolved) && !fs.existsSync(resolved)) {
+    const isId = isLocalProjectId(value) || selector?.kind === "id";
+    if (isId || (selector && !isNetworkPath(resolved) && (allMachines || !fs.existsSync(resolved)))) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
+      if (allMachines && !isId) options.selectorFolder = resolved;
       return;
     }
     options.projectSelector = null;
@@ -32275,7 +32293,7 @@ function projectNotRegisteredMessage(input: {
 let inheritedProjectRootWarned = false;
 
 /** Says once per command, on stderr, that it uses the inherited project and not this folder's. */
-function warnInheritedProjectRoot(conflict: { inherited: string; here: string }): void {
+export function warnInheritedProjectRoot(conflict: { inherited: string; here: string }): void {
   if (inheritedProjectRootWarned) return;
   inheritedProjectRootWarned = true;
   // `DAEX:`, not `daex:`, which starts a failure (`daex: proof attach failed — …`).
@@ -36619,7 +36637,7 @@ async function runServe(
   }
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
-  projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  projectRegistry.setFolderReadSkip((projectId, rootPath) => projectOpenStrikes.blocked(projectId) !== null || folderIsNotAnswering(rootPath));
   // DAEX-WINDOW: projects a failed home move left in the list under the
   // home's other name come back once, before any client asks for the list.
   try {
@@ -36637,13 +36655,13 @@ async function runServe(
   }, 20_000).unref();
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
-  setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
+  setMachineProjectReader(() => projectRegistry.list({ skipOrigins: true }).filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
   // A refused project's folder is not counted for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
     // With no refusal the project list is not needed.
     if (!projectOpenStrikes.anyBlocked()) return false;
     const resolved = path.resolve(rootPath);
-    const record = projectRegistry.list().find((entry) => entry.rootPath === resolved);
+    const record = projectRegistry.list({ skipOrigins: true }).find((entry) => entry.rootPath === resolved);
     return Boolean(record && projectOpenStrikes.blocked(record.projectId));
   };
   const brainAccountAuthService = getSharedAccountAuthService({
@@ -36848,7 +36866,7 @@ async function runServe(
   };
   /** Every runtime this brain has open: each project's, the personal chats', then the Scouts'. Boots none. */
   const bootedRuntimes = async () => {
-    const projects = await Promise.all(projectRegistry.list().map((record) => bootedProjectRuntime(record.projectId)));
+    const projects = await Promise.all(projectRegistry.list({ skipOrigins: true }).map((record) => bootedProjectRuntime(record.projectId)));
     const personal = await personalChatScope.bootedRuntime().catch(() => null);
     const bots = await botsScopeForTimers?.bootedRuntime().catch(() => null);
     return [...projects, personal, bots].filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
@@ -36925,7 +36943,7 @@ async function runServe(
     // no project and no personal chat. One used before stays unknown.
     startChatStartedMarker(chatStartedMarkerFile(layout.adeDir), () => {
       const personalChatsState = layout.personalChatsStateRoot ?? path.join(layout.adeDir, "personal-chats", "state");
-      return projectRegistry.list().length === 0
+      return projectRegistry.list({ skipOrigins: true }).length === 0
         && (!fs.existsSync(personalChatsState) || fs.readdirSync(personalChatsState).length === 0);
     });
     let rememberedDirectory: string | null | undefined;
@@ -37038,7 +37056,7 @@ async function runServe(
         instanceId: cloudInstanceId,
         adeHome: layout.adeDir,
         stateFile: path.join(layout.adeDir, "cloud", "disk-usage.json"),
-        projectRoots: () => projectRegistry.list().map((project) => project.rootPath).filter((root) => !refusedRoot(root)),
+        projectRoots: () => projectRegistry.list({ skipOrigins: true }).map((project) => project.rootPath).filter((root) => !refusedRoot(root)),
         readWork: cloudComputerReports.readWork,
         readIgnored: cloudComputerReports.readIgnored,
         // The measure is Linux only; a Mac's drive has its own care (`cloudMacDriveCare`).
@@ -37053,7 +37071,7 @@ async function runServe(
     const cleanup = setTimeout(() => {
       void import("./services/github/savedGithubHeaderCleanup")
         .then(({ removeSavedGithubHeaders }) => removeSavedGithubHeaders(
-          projectRegistry.list().map((project) => project.rootPath),
+          projectRegistry.list({ skipOrigins: true }).map((project) => project.rootPath),
           { logger: headlessProjectLogger },
         ))
         .catch((error: unknown) => headlessProjectLogger.warn("github.saved_header_cleanup_failed", { error: error instanceof Error ? error.message : String(error) }));
@@ -37118,7 +37136,7 @@ async function runServe(
           const launcher = cloudAdeLauncherPath(layout.adeDir);
           await ensureCloudGitCredentialHelper({ adeHome: layout.adeDir, launcher, logger: headlessProjectLogger });
           if (!launcher) return;
-          for (const project of projectRegistry.list()) {
+          for (const project of projectRegistry.list({ skipOrigins: true })) {
             await repairCloudLocalCredentialHelper(project.rootPath, { launcher, logger: headlessProjectLogger });
           }
         })
@@ -37194,7 +37212,7 @@ async function runServe(
     const notedAt = macDriveNoteAt[kind];
     const since = Date.now() - 2 * 60 * 60_000;
     let told = 0;
-    for (const record of projectRegistry.list()) {
+    for (const record of projectRegistry.list({ skipOrigins: true })) {
       try {
         const chatService = scopeRegistry.getIfReady(record.projectId)?.runtime.agentChatService;
         if (!chatService) continue;
@@ -37275,7 +37293,7 @@ async function runServe(
         // no agent work yet; the next check reads it once it is up, and until
         // then it keeps the computer awake (below).
         const opening = Date.now() - cloudBrainStartedAt < cloudProjectsOpeningBusyMs
-          && projectRegistry.list().some((record) =>
+          && projectRegistry.list({ skipOrigins: true }).some((record) =>
             scopeRegistry.getIfBooted(record.projectId) != null && !scopeRegistry.getIfReady(record.projectId));
         const readyScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
           getIfBooted: (projectId) => {
@@ -37422,7 +37440,7 @@ async function runServe(
         return null;
       }
       const root = chat.projectRoot ? path.resolve(chat.projectRoot) : null;
-      const project = root ? projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root)) : null;
+      const project = root ? projectRegistry.list({ skipOrigins: true }).find((entry) => pathsEqual(entry.rootPath, root)) : null;
       if (!project) return null;
       return (await scopeRegistry.get(project.projectId)).runtime.agentChatService ?? null;
     };
@@ -37462,7 +37480,7 @@ async function runServe(
           active.push({ ...target, chatSessionId: fact.sessionId });
         }
       };
-      for (const project of projectRegistry.list()) {
+      for (const project of projectRegistry.list({ skipOrigins: true })) {
         const scope = scopeRegistry.getIfReady(project.projectId);
         collect(scope?.runtime.agentChatService, { projectRoot: project.rootPath });
       }
@@ -37956,7 +37974,7 @@ async function runServe(
       typeof input.rootPath === "string" && input.rootPath.trim()
         ? path.resolve(input.rootPath)
         : "";
-    const records = projectRegistry.list();
+    const records = projectRegistry.list({ skipOrigins: true });
     const idRecord =
       requestedId.length > 0
         ? records.find((candidate) => candidate.projectId === requestedId) ?? null
@@ -37966,7 +37984,9 @@ async function runServe(
         ? records.find((candidate) => path.resolve(candidate.rootPath) === requestedRootPath) ?? null
         : null;
     const conflict = Boolean(idRecord && rootRecord && idRecord.projectId !== rootRecord.projectId);
-    return { requestedId, requestedRootPath, record: conflict ? null : idRecord ?? rootRecord, conflict };
+    // Only the project asked for has its folder read, for its origin.
+    const found = conflict ? null : idRecord ?? rootRecord;
+    return { requestedId, requestedRootPath, record: found && projectRegistry.get(found.projectId), conflict };
   };
   const forgetHeadlessMobileProject = async (
     input: SyncProjectForgetRequestPayload,
@@ -38075,16 +38095,16 @@ async function runServe(
     listProjects: async () => {
       const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
       const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
+      // Asks each folder whether it is there before it reads one.
+      const listed = await projectRegistry.listForRpc();
       const records = includeHostProjectInCatalog(
-        projectRegistry.listRecent(),
-        catalogHostProjectId
-          ? projectRegistry.get(catalogHostProjectId)
-          : null,
+        listed.filter((record) => record.catalogVisibility === "recent"),
+        listed.find((record) => record.projectId === catalogHostProjectId) ?? null,
       );
       const states = await readProjectFolderStates(records);
       const projects = records
         .map((record, index) => {
-          // The check above is the only look at the folder: a blocking one
+          // The checks above are the only look at the folder: a blocking one
           // on a mount that never answers would hold the whole brain. A
           // refused project is there (it froze while opening), and a disk
           // that did not answer in time may still hold its folder.
@@ -38936,7 +38956,7 @@ async function runServe(
       if (cloudWaits) {
         runtime.automationService?.eventWaits.setAdmissionCheck(() => {
           // The rest save registers no wakes at all while a project's rules and waits can't be read.
-          if (projectRegistry.list().some((record) => !scopeRegistry.getIfReady(record.projectId))) {
+          if (projectRegistry.list({ skipOrigins: true }).some((record) => !scopeRegistry.getIfReady(record.projectId))) {
             throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
           }
           const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
@@ -40080,7 +40100,7 @@ async function runServe(
       // registry still opens a project with open strikes alone
       // (`opensAlone`), and a cloud computer holds few projects, each open
       // from here on anyway.
-      await Promise.all(projectRegistry.list().map((project) =>
+      await Promise.all(projectRegistry.list({ skipOrigins: true }).map((project) =>
         // Not a use of the project: its "last opened" (and the folder a new
         // project defaults to beside) stays the person's.
         scopeRegistry.get(project.projectId, { touch: false }).then(
@@ -40244,7 +40264,7 @@ async function runServe(
   if (cloudInstanceId) {
     // A history fill that died with the last brain left git's automatic maintenance off in its copy.
     void import("../../desktop/src/main/services/projects/cloudPartialClone").then(async ({ clearStaleHistoryFillPause }) => {
-      for (const project of projectRegistry.list()) await clearStaleHistoryFillPause(project.rootPath, headlessProjectLogger);
+      for (const project of projectRegistry.list({ skipOrigins: true })) await clearStaleHistoryFillPause(project.rootPath, headlessProjectLogger);
     }).catch((error: unknown) => {
       headlessProjectLogger.warn("project_scaffold.history_fill_pause_clear_failed", { error: error instanceof Error ? error.message : String(error) });
     });
@@ -40428,7 +40448,7 @@ async function runServe(
       machineKey: thisMachineKey,
       // A missing registered project makes subscription snapshots incomplete.
       openRuntimes: async () => {
-        const booted = await Promise.all(projectRegistry.list().map(async (record) => {
+        const booted = await Promise.all(projectRegistry.list({ skipOrigins: true }).map(async (record) => {
           const runtime = await bootedProjectRuntime(record.projectId);
           return runtime ? { projectId: record.projectId, runtime } : null;
         }));
@@ -40459,7 +40479,7 @@ async function runServe(
         : {}),
       backupLanes: laneBackup.createBackupLaneLister({
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
-        projects: () => projectRegistry.list().map((record) => ({
+        projects: () => projectRegistry.list({ skipOrigins: true }).map((record) => ({
           projectId: record.projectId,
           rootPath: record.rootPath,
           booted: () => bootedProjectRuntime(record.projectId),
@@ -40492,7 +40512,7 @@ async function runServe(
       api: accountCloudApi,
       // The message's own project first, then any project here that has the chat.
       locateChat: async (message) => {
-        const records = projectRegistry.list();
+        const records = projectRegistry.list({ skipOrigins: true });
         const named = message.projectId ? records.find((record) => record.projectId === message.projectId) : undefined;
         for (const record of named ? [named, ...records.filter((entry) => entry !== named)] : records) {
           const scope = await scopeRegistry.get(record.projectId).catch(() => null);
@@ -40534,7 +40554,7 @@ async function runServe(
         const laneId = message.laneId;
         if (!laneId) return null;
         const { chatRestoreSettled, restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
-        for (const record of projectRegistry.list()) {
+        for (const record of projectRegistry.list({ skipOrigins: true })) {
           const scope = await scopeRegistry.get(record.projectId).catch(() => null);
           if (!scope) continue;
           const found = { projectId: record.projectId, rootPath: record.rootPath };
@@ -42128,7 +42148,7 @@ async function runServe(
           void runMachineWipe({
             adeHome: layout.adeDir,
             platform: process.platform,
-            projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
+            projectRoots: () => projectRegistry.list({ skipOrigins: true }).map((project) => project.rootPath),
             signReceipt: wipe.signReceipt,
             signOut: () => brainAccountAuthService.signOut(),
             sendReceipt: (receipt, gaps) => postMachineWipeReceipt(receipt, gaps),
@@ -42344,7 +42364,7 @@ async function runServe(
               }
             : null;
           const { opened } = await openLiveTurnScopesAfterStop(roots, {
-            projectIdAt: (root) => projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
+            projectIdAt: (root) => projectRegistry.list({ skipOrigins: true }).find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
             openProject: (projectId) => scopeRegistry.get(projectId),
             botsScope,
             stopping: () => serveShutdownStarted,
@@ -42775,7 +42795,7 @@ async function runServe(
         || brainAccountUserId() != null,
       accountOtherMachines: readAccountOtherMachines,
       // Every registered project, open or not: a guest's claim opens a closed one.
-      hostedLaneShares: () => countHostedLaneSharesOnDisk(projectRegistry.list().map((record) => record.rootPath)),
+      hostedLaneShares: () => countHostedLaneSharesOnDisk(projectRegistry.list({ skipOrigins: true }).map((record) => record.rootPath)),
       // `scouts` is null here only when their optional start failed: unknown, not none.
       scouts: () => (scouts ? scouts.registry.read().bots.length : null),
       updateInFlight: isMachineUpdateInFlight,
@@ -52585,7 +52605,12 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     // A project id of a machine's own registry: the other machine matches it
     // against its projects; here it is this computer's project with that id.
     const { ProjectRegistry } = await import("./services/projects/projectRegistry");
-    const findRecord = () => new ProjectRegistry(resolveMachineAdeLayout()).getFollowingMoves(typed);
+    const findRecord = () => {
+      const registry = new ProjectRegistry(resolveMachineAdeLayout());
+      // Another project's folder can be on a disk that never answers, and the saved ids are enough here.
+      if (remote) registry.setFolderReadSkip(() => true);
+      return registry.getFollowingMoves(typed);
+    };
     if (remote) {
       // `--all-machines` reads this computer too, where a moved folder has a new id.
       options.machineProject = (options.allMachines ? findRecord()?.projectId : null) ?? typed;
@@ -52629,11 +52654,15 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     );
   }
   const resolved = resolveAccountProject(selector, listed ? state.projects : {});
-  if (resolved.kind === "unknown") {
-    throw new CliUsageError(`Your ${BRAND.NAME} account has no project ${typed}. \`daex projects list --account\` lists them.`);
-  }
-  if (resolved.kind === "removed") {
-    throw new CliUsageError(`${resolved.name} was removed from your ${BRAND.NAME} account. Add it again from ${BRAND.NAME} to use it.`);
+  if (resolved.kind === "unknown" || resolved.kind === "removed") {
+    const refusal = resolved.kind === "unknown"
+      ? `Your ${BRAND.NAME} account has no project ${typed}. \`daex projects list --account\` lists them.`
+      : `${resolved.name} was removed from your ${BRAND.NAME} account. Add it again from ${BRAND.NAME} to use it.`;
+    if (!options.selectorFolder) throw new CliUsageError(refusal);
+    options.selectorRefusal = refusal;
+    options.machineProject = typed;
+    options.projectSelector = null;
+    return;
   }
   if (remote) {
     // The other machine matches the final id or the repository address.

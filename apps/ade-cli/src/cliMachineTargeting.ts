@@ -984,7 +984,8 @@ export async function createMachineRemoteConnection(
   // A person's own app folder (`--project-root` outside this checkout, or a
   // folder with no git origin): Apple calls carry it to the other Mac as a
   // folder copy (cliRemoteFolder.ts), never as this checkout's work copy.
-  const folderRoot = remoteFolderRootFor(options, machine, roots, localOriginUrl);
+  // A list carries none, and the look for one reads the shell's folder.
+  const folderRoot = options.listsOnly ? null : remoteFolderRootFor(options, machine, roots, localOriginUrl);
   const folderId = folderRoot ? remoteFolderId(folderRoot) : null;
   // Set by the first Apple or follow call of the folder: until then this connection is an ordinary one
   // (a non-Apple command run from the same folder keeps its own project scope and proof place).
