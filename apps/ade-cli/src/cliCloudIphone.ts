@@ -982,6 +982,7 @@ function textOf(call: Call, value: unknown): string {
       ? asString(value.phone.state) === "starting" && typeof value.phone.queueUntil === "number"
         ? `phone: queued (${asString(value.phone.device)}). Waiting for capacity; no minutes are counted until it is ready.`
         : `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
+      : value.unreadable === true ? "phone: on, but it does not answer right now. It counts minutes: try again in a moment, or daex apple stop."
       : `phone: off. daex apple launch or start starts it, and it counts minutes from then until it stops. Reads like snapshot start nothing.${asString(value.lastStoppedWhy) ? `\nlast phone ended: ${asString(value.lastStoppedWhy)}.` : ""}`;
     // A build running now: how long, what it last said, and its full log (so a long build reads as working).
     const build = isRecord(value.build)

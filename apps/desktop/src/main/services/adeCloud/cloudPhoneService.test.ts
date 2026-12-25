@@ -158,11 +158,10 @@ describe("ADE Cloud iPhone: an app registered in parts", () => {
     }) as unknown as typeof fetch;
     const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: s3 });
 
-    try {
-      await service.installApp({ appPath: app }).catch(() => null);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    // The person refuses the phone that was to start while the app was registered: the install never asks again.
+    const gate = vi.fn(async () => { throw new CloudPhoneError("No.", "declined"); });
+    await expect(service.withStartApproval(gate, () => service.installApp({ appPath: app })).finally(() => fs.rmSync(dir, { recursive: true, force: true }))).rejects.toMatchObject({ code: "declined" });
+    expect(gate).toHaveBeenCalledTimes(1);
 
     const size = Number(actions.find(({ action }) => action === "build.app_upload")?.body.file_size);
     const parts = Math.ceil(size / PART);

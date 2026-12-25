@@ -397,7 +397,7 @@ import { createDevicePicks } from "../devicePicks/devicePickRuntime";
 import type { AccountComputer } from "../devicePicks/devicePlaces";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
 import { DevicePickRefusal, type DevicePickService } from "../devicePicks/devicePickService";
-import { DEVICE_PLACE_CLOUD_IPHONE } from "../../../shared/devicePicks";
+import { DEVICE_PLACE_CLOUD_IPHONE, DEVICE_PLACE_EXPO_GO, sameDevicePlace } from "../../../shared/devicePicks";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
@@ -407,7 +407,7 @@ import { buildProviderLoginsDomainService } from "../providerLogins/providerLogi
 import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
 import { ADE_CLOUD_HOME_DEVICE_ID, AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
-import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
+import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService, type CloudPhoneStartGate } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
 import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
@@ -5677,6 +5677,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     planGuard(args);
     const gate = cloudPhoneStartGateFor(runtime, service, approvePhoneStart, args);
     rememberCloudPhoneChat(args, runtime);
+    await refuseMovedOffCloudIphone(runtime, args);
     return gate
       ? await service.withStartApproval(gate, () => run(args))
       : await run(args);
@@ -5915,12 +5916,25 @@ async function enforceCloudPhoneDailySpendCap(
   return { enforced: check.enforced, capMinutesPerDay: check.capMinutesPerDay, maxSessionMinutes: check.maxSessionMinutes };
 }
 
+/** The person moved iPhone work off the cloud: their agent doesn't use a phone that still runs either (the start gate hears only starts). */
+async function refuseMovedOffCloudIphone(runtime: AccountDomainRuntime, args: unknown): Promise<void> {
+  const approval = (args as { approval?: { by?: unknown } | null } | null | undefined)?.approval;
+  const chatSessionId = approval && approval.by !== "person" ? cloudPhoneCallerChat(args) : null;
+  const picks = chatSessionId ? await devicePicksOfChat(runtime, chatSessionId) : null;
+  if (!chatSessionId || !picks) return;
+  const work = { kind: "ios" as const, chatSessionId, laneId: null };
+  const place = picks.resolve(work)?.place;
+  if (!place || place === DEVICE_PLACE_EXPO_GO || sameDevicePlace(place, DEVICE_PLACE_CLOUD_IPHONE)) return;
+  await picks.authorize({ ...work, target: DEVICE_PLACE_CLOUD_IPHONE, approved: true })
+    .catch((error: unknown) => { throw cloudPhoneRefusal(error); });
+}
+
 function cloudPhoneStartGateFor(
   runtime: AccountDomainRuntime,
   service: CloudPhoneService,
   approvePhoneStart: CloudPhoneStartApprover,
   args: unknown,
-): (({ device, slot, attach }: { device?: CloudPhoneDevice | null; slot?: string | null; attach?: boolean }) => Promise<{ started?: () => void; release: () => void; maxMinutes?: number; dailyCapMinutes?: number } | null>) | null {
+): CloudPhoneStartGate | null {
   const chats = runtime.agentChatService ?? null;
   const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
   const rawApproval = obj?.approval;
@@ -5935,7 +5949,7 @@ function cloudPhoneStartGateFor(
   // approval cards, but still enforce any active daily spend cap.
   if (!stamp) {
     if (!runtime.db || !hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger)) return null;
-    return async ({ device: startDevice, slot: startSlot, attach }) => {
+    const gate: CloudPhoneStartGate = async ({ device: startDevice, slot: startSlot, attach }) => {
       const device = startDevice ?? requestedDevice;
       const phoneSlot = startSlot ?? requestedSlot;
       const releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
@@ -5960,6 +5974,8 @@ function cloudPhoneStartGateFor(
         throw error;
       }
     };
+    gate.capOnly = true;
+    return gate;
   }
   const chatSessionId = typeof stamp.chatSessionId === "string" && stamp.chatSessionId.trim() ? stamp.chatSessionId.trim() : null;
   const approval: CloudApproval = {

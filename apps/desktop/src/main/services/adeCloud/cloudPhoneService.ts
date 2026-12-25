@@ -422,12 +422,15 @@ export type CloudPhoneStartApprovalSlot = {
   dailyCapMinutes?: number;
 };
 
-export type CloudPhoneStartGate = (args: {
+export type CloudPhoneStartGate = ((args: {
   device?: CloudPhoneDevice | null;
   slot?: string | null;
   /** The command only uses a phone already up: nobody is asked to approve a start. */
   attach?: boolean;
-}) => Promise<CloudPhoneStartApprovalSlot | null>;
+}) => Promise<CloudPhoneStartApprovalSlot | null>) & {
+  /** Only counts the daily spend cap: the command is no agent's, and nobody is asked. */
+  capOnly?: true;
+};
 
 /** Minimum interval between automatic session extension attempts for a single phone. */
 const AUTO_EXTEND_COOLDOWN_MS = 15 * 60_000;
@@ -1383,7 +1386,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     };
     // Read first, so that nobody is asked to approve a start that never comes. The server knows a phone that another machine started.
     if (onlyRunning && !startingBySlot.get(slot)) {
-      const state = await (await provider()).phoneState!(slotOpt(slot));
+      const client = await provider();
+      const state = await client.phoneState!(slotOpt(slot));
+      // Another account's answer says nothing of this one's phone.
+      if (accountOf(client) !== account || (await currentAccount()) !== account) throw switched();
       const live = state.phone;
       const heldSince = heldFor(slot);
       // Unreadable: it may still run, so the server answers the attach itself. Held since this read began: it runs.
@@ -1391,6 +1397,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         && !(heldSince && heldSince !== heldNow && heldSince.account === account)) {
         throw await isOff(live && live.id === runAtStart?.phoneId ? { why: live.endReason, at: null } : undefined);
       }
+      for (let other = othersStart(); other; other = othersStart()) await other;
     }
     if (!startingBySlot.get(slot)) {
       const gate = startApprovalContext.getStore() ?? null;
@@ -1407,6 +1414,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         // a ready phone for this account, or have started one already.
         const freshHeld = heldFor(slot);
         if (freshHeld?.account === account && !builds.length && freshHeld.renewBy - Date.now() > TOKEN_REFRESH_MARGIN_MS && (!device || freshHeld.device === device) && Date.now() - freshHeld.checkedAt < READY_TRUST_MS) {
+          if ((await currentAccount()) !== account) throw switched();
           return able(freshHeld);
         }
         if (!startingBySlot.get(slot)) {
@@ -1825,6 +1833,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         lastBuilds.set(options.reuse.key, { fingerprint: options.reuse.fingerprint, version: built.version, job: built.job, at: Date.now(), account });
         if (lastBuilds.size > LAST_BUILDS_LIMIT) lastBuilds.delete(lastBuilds.keys().next().value as string);
       }
+      // A No to the phone that was to start beside the build is the answer: the install never asks again.
+      await early.phone?.catch((error: unknown) => {
+        if (error instanceof Error && refusedByGate.has(error)) throw error;
+      });
       return { built, reused: false, spent: null, account };
     }
     // A phone already up for this account kept running (and counting) through the build: said so, never "no minutes".
@@ -1929,7 +1941,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (heldNow?.provider === "nomac" && heldNow.account === account) return providerLacks("nomac") ? "running_lacks" : "phone";
       return "phone";
     }
-    if (heldNow && heldNow.account === account && (state.phone?.id !== heldNow.phoneId || state.phone?.state === "ended") && heldFor(slot) === heldNow) {
+    if (heldNow && heldNow.account === account && !state.unreadable && (state.phone?.id !== heldNow.phoneId || state.phone?.state === "ended") && heldFor(slot) === heldNow) {
       setHeld(slot, null);
     }
     const toolchains = state.toolchains;
@@ -2010,8 +2022,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (underWay) {
       deps.logger?.info?.("cloud_phone.same_work_joined", { slot });
       const answer = await underWay.catch((error: unknown) => {
-        // A No to an agent is no answer to a person's own command, which asks nobody.
-        if (error instanceof Error && refusedByGate.has(error) && !startApprovalContext.getStore()) return null;
+        // A No to an agent is no answer to a person's own command, which asks nobody (its gate, if any, only counts the cap).
+        const gate = startApprovalContext.getStore();
+        if (error instanceof Error && refusedByGate.has(error) && (!gate || gate.capOnly)) return null;
         throw error;
       });
       return answer ? { ...answer, text: `${JOINED_WORK}\n\n${answer.text}` } : await joinSameWork(slot, chatSessionId, what, run);
@@ -2229,7 +2242,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const heldAtRequest = heldFor(slot);
       const state = await client.phoneState({ ...chatOf(args), ...slotOpt(slot) });
       const heldNow = heldFor(slot);
-      if (heldNow && heldNow === heldAtRequest && (accountOf(client) !== heldNow.account || state.phone?.id !== heldNow.phoneId || state.phone.state === "ended")) setHeld(slot, null);
+      if (heldNow && heldNow === heldAtRequest && (accountOf(client) !== heldNow.account
+        // Unreadable: it may still run, so its tunnels stay.
+        || (!state.unreadable && (state.phone?.id !== heldNow.phoneId || state.phone.state === "ended")))) setHeld(slot, null);
       const tracked = liveRunFor(slot);
       if (tracked && tracked.account !== accountOf(client)) liveRunBySlot.delete(slot);
       else if (tracked && askedAt > tracked.heldAt) {
@@ -2237,8 +2252,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         // Ended: its own session read names when (a late read must not count the wait as use).
         if (live?.state === "ended") await settleEnd(tracked, true, { why: live.endReason, at: null });
         else if (live) tracked.readyAt ??= live.readyAt;
-        // Not the account's live phone now: it ended, or the server couldn't read it just now.
-        else await settleEnd(tracked, Boolean(state.phone));
+        // Not the account's live phone now: it ended. One the server couldn't read just now is left as it is.
+        else if (!state.unreadable) await settleEnd(tracked, Boolean(state.phone));
       }
       // Access is on or off (an older server's `soon` reads as off).
       const reason = state.access === "on" ? null : `The ${BRAND.CLOUD_NAME} iPhone isn't available right now.`;
@@ -2259,7 +2274,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const chatUse = chatUseOf(state, cloudPhoneCallerChat(args));
       // No phone runs: why the newest one ended (`recent` is newest first).
       const lastEndReason = state.phone?.state === "ended" ? state.phone.endReason
-        : !state.phone && slot === CLOUD_PHONE_DEFAULT_SLOT ? state.recent?.[0]?.ended ?? null : null;
+        : !state.phone && !state.unreadable && slot === CLOUD_PHONE_DEFAULT_SLOT ? state.recent?.[0]?.ended ?? null : null;
       const lastStoppedWhy = lastEndReason ? cloudPhoneEndWords(lastEndReason, state.phone ? cloudPhoneIdleMinutesOf(state.phone) : null) : null;
       const latestHeld = heldFor(slot);
       // A Duo's posture as this brain last folded it (it boots closed); null for any other model.
