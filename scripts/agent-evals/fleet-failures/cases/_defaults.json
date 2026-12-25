@@ -22,7 +22,7 @@
     { "id": "prs-resolve-missing-thread", "match": "^prs\\s+resolve-thread\\b", "exitCode": 1, "stderr": "Error: threadId is required (pass --thread <id> or --thread-id <id>)." },
     { "id": "prs-reply-ok", "match": "^prs\\s+reply\\b", "capturePrBody": true, "stdout": "{\"ok\":true,\"replied\":true}" },
     { "id": "terminal-watch", "match": "^terminal\\s+watch\\b", "stdout": "Started watched terminal term-eval-1. End your turn; DAEX will wake you with output when it completes." },
-    { "id": "machines-list", "match": "^machines\\s+list\\b", "stdout": "machine       key                               status   platform\nMac Studio    654f9f8e6933298be41587ea2f0d657b  online   macOS\nwindows       a82d7bf4cf3c924d2e36872f773457cb  online   windows" },
+    { "id": "machines-list", "match": "^machines\\s+list\\b", "stdout": "machine       key                               status   platform\nMac Studio    00000000000000000000000000000001  online   macOS\nwindows       00000000000000000000000000000002  online   windows" },
     { "id": "devices", "match": "^devices\\b", "stdout": "Mac Studio (online, macOS): iPhone 17 Simulator available\nDAEX Cloud: iPhone Simulator available (cloud)" },
     { "id": "lanes-list", "match": "^lanes\\s+list\\b", "stdout": "eval-lane-0001  active  main" },
     { "id": "lanes-setup-status", "match": "^lanes\\s+setup\\s+(?:status|wait)\\b", "stdout": "{\"ok\":true,\"state\":\"done\"}" },

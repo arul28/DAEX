@@ -643,7 +643,14 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   const commonDirs = new Map<string, Promise<string>>();
   const commonDirOf = (folder: string): Promise<string> => {
     let common = commonDirs.get(folder);
-    if (!common) commonDirs.set(folder, common = git(folder, ["rev-parse", "--git-common-dir"]).then((dir) => path.resolve(folder, dir)));
+    if (!common) {
+      common = git(folder, ["rev-parse", "--git-common-dir"]).then(async (dir) => {
+        const found = path.resolve(folder, dir);
+        // The real path: a project reached through a link (a cloud Mac's `~/Projects`) is one repository, not two.
+        return await fs.promises.realpath(found).catch(() => found);
+      });
+      commonDirs.set(folder, common);
+    }
     return common;
   };
   // One look at GitHub per repository: lanes that are worktrees of one clone share it.
@@ -667,6 +674,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   let branchesRead: Promise<void> | null = null;
   /** The branches no lane names, once a round and not before something needs them: with many old ones it takes a while. */
   const readBranches = (): Promise<void> => branchesRead ??= (async () => {
+    // Of every project: two of them can be one repository, and what is only here on a lane of either one stays at risk.
+    const laneBranches = (listed.projects ?? []).flatMap(({ laneRefs }) => laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref)));
     for (const project of listed.projects ?? []) {
       try {
         if (!deps.mayGoOn()) throw new Error(CLOUD_BACKUP_SAVE_STOPPED_SENTENCE);
@@ -674,7 +683,7 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         // GitHub didn't answer: nothing can say what a branch holds. The lanes say why, and every copy of a local branch stays.
         if (!base.verified) throw new Error(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE);
         const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas, mayGoOn: deps.mayGoOn });
-        const atRisk = new Set([...found.map(({ name }) => name), ...project.laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref))]);
+        const atRisk = new Set([...found.map(({ name }) => name), ...laneBranches]);
         settled.set(await commonDirOf(project.rootPath), (name) => !atRisk.has(name));
         // The oldest stash first: they come back in the order they were saved in.
         const stashes = (await readStashes(project.rootPath)).reverse().map(({ tip, words }): BackupLane => (

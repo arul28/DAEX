@@ -780,6 +780,8 @@ describe("linearOAuthService", () => {
       listenSpy.mockRestore();
     }
 
+    // The system can hold the port for a moment after the close. A listener that stays still fails here.
+    await waitForCallbackPortFree();
     const replacement = createLinearOAuthService({
       credentials: createCredentialsMock() as any,
       logger: createLogger(),

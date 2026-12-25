@@ -864,16 +864,21 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
         ...(maxSeconds == null ? {} : { maxSeconds }),
       }, "mac-desktop-recording");
     }
-    if (mode === "stop")
+    if (mode === "stop") {
+      const caption = readValue(args, ["--caption", "--description", "--desc"]);
       return {
         kind: "execute" as const,
         label: "screen record stop",
         formatter: "mac-desktop-recording",
-        steps: [macDesktopStep("result", "stopRecording", collectGenericObjectArgs(args, laneClaim()))],
+        steps: [macDesktopStep("result", "stopRecording", collectGenericObjectArgs(args, {
+          ...laneClaim(),
+          ...(caption ? { caption } : {}),
+        }))],
         // The stop refused to file an empty or unfinished video: the result
         // still prints (with its `error` line), and the exit code says so.
         exitCodeFromResult: (result: unknown) => (recordingStopLeftNoFile(result) ? 1 : 0),
       };
+    }
     // The lane's recording, as `app-control record status` reports its own.
     if (mode === "status")
       return desktopAction(

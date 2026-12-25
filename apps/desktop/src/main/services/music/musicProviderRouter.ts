@@ -23,7 +23,8 @@ import { BRAND } from "../../../shared/brand";
  */
 
 type Settings = {
-  provider: MusicProvider;
+  /** Null until the person chose one. */
+  provider: MusicProvider | null;
   /** The volume the Apple Music player was left at (0–1), or null before it was ever set. */
   volume: { apple: number | null };
   /** Music pauses for dictation, calls and other sound (`musicMakeWay`). */
@@ -44,15 +45,16 @@ const SETTINGS_FILE = "music-settings.json";
 const VOLUME_SAVE_MS = 250;
 const VOLUME_SAVE_RETRY_MS = 2_000;
 
-function createMusicSettings(dir: string, logger?: { warn: (event: string, data?: Record<string, unknown>) => void }) {
+function createMusicSettings(dir: string, hasApple: boolean, logger?: { warn: (event: string, data?: Record<string, unknown>) => void }) {
   const file = path.join(dir, SETTINGS_FILE);
-  let value: Settings = { provider: "apple", volume: { apple: null }, makeWay: true, spotifyAllowed: false, spotifyMoved: false };
+  let value: Settings = { provider: null, volume: { apple: null }, makeWay: true, spotifyAllowed: false, spotifyMoved: false };
   let outdated = false;
   try {
     // `spotifyClientId` is from versions that signed in to Spotify themselves.
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<Settings> & { spotifyClientId?: string | null };
     value = {
-      provider: parsed.provider === "spotify" ? "spotify" : "apple",
+      // Older versions saved "apple" for everyone. Where it cannot play, that is no choice.
+      provider: parsed.provider === "spotify" || (parsed.provider === "apple" && hasApple) ? parsed.provider : null,
       volume: { apple: clampVolume(parsed.volume?.apple) },
       makeWay: parsed.makeWay !== false,
       spotifyAllowed: parsed.spotifyAllowed === true,
@@ -148,6 +150,8 @@ export function createMusicRouter(args: {
   apple: MusicService;
   spotify: SpotifyApp;
   settings: MusicSettingsStore;
+  /** This computer can play Apple Music. Linux cannot. */
+  hasApple: boolean;
   broadcast: (state: MusicState) => void;
   logger?: { info: (event: string, data?: Record<string, unknown>) => void; warn: (event: string, data?: Record<string, unknown>) => void };
 }) {
@@ -155,7 +159,7 @@ export function createMusicRouter(args: {
   let tabOpen = false;
   let switching: Promise<void> | null = null;
 
-  const selected = (): MusicProvider => args.settings.get().provider;
+  const selected = (): MusicProvider => args.settings.get().provider ?? "apple";
   const player = () => (selected() === "spotify" ? args.spotify : args.apple);
 
   // Nothing is sent when it is what every window already has.
@@ -226,7 +230,7 @@ export function createMusicRouter(args: {
   const selectProvider = async (provider: MusicProvider): Promise<MusicState> => {
     if (switching) await switching;
     makeWay.playerUsed();
-    if (provider !== selected()) {
+    if (provider !== args.settings.get().provider) {
       switching = switchTo(provider);
       try {
         await switching;
@@ -247,6 +251,9 @@ export function createMusicRouter(args: {
     warm: async () => {
       tabOpen = true;
       if (switching) await switching;
+      // Music was opened where it can only be Spotify. Not before: until someone
+      // opens Music, DAEX does not follow their Spotify, and never pauses it.
+      if (!args.hasApple && !args.settings.get().provider) await selectProvider("spotify");
       if (selected() === "apple") return args.apple.warm();
       args.spotify.refresh(true);
     },
@@ -262,7 +269,13 @@ export function createMusicRouter(args: {
       if (on) void known();
     },
     /** Something else on this computer started to play. */
-    otherSound: () => void known().then(makeWay.otherSound),
+    otherSound: () => {
+      const heard = selected();
+      // A player picked while Spotify was looked up is not the one this sound is for.
+      void known().then(() => {
+        if (selected() === heard) makeWay.otherSound();
+      });
+    },
     setMakeWay: async (on: boolean) => {
       args.settings.set({ makeWay: on });
       send(await getState());

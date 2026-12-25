@@ -51,10 +51,11 @@ daex browser batch --tab <id> --steps '[{"action":"drag","points":[[120,200],[24
 
 ```bash
 daex browser observe --tab <id> --diff --text
-daex browser observe --tab <id> --full --text                 # opt out of compact diff
+daex browser observe --tab <id> --full --text                 # whole page, no diff
 ```
 
 - `--diff` returns only `added`, `removed`, and `changed` (replacing `previousRef`) — up to 98–99% smaller on unchanged or 1-element updates. Acting commands (`click`, `fill`, `batch`) already advance the generation and emit the post-action diff, so an immediate `observe --diff` reports `unchanged` (unchanged handles stay valid; pass `--full` to reprint all handles). Expired refs need a fresh `observe`.
+- `--full` lists controls on the whole page, not only the visible part; those outside the window are marked `(off screen)`. Their handles work: a click scrolls to them first.
 
 ## 4. Multi-step local Reflex (`browser do`)
 

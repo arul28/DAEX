@@ -27,6 +27,28 @@ it("validates every stroke before input, sends continuous desktop polyline path,
   });
 });
 
+it("lists a whole page on a full observe without reporting its unseen part as removed on the next step", async () => {
+  const owner = {};
+  const row = (index: number, label: string, offscreen: boolean) =>
+    ({ index, handle: `obs-${label}`, selector: `#${label}`, label, offscreen });
+  const asked: unknown[] = [];
+  const run = (action: string, args: Record<string, unknown>) => runCuaAction(owner, "caller", {
+    domain: "built_in_browser", action, args: { tabId: "tab-1", ...args },
+  }, async (call) => {
+    if (call.action === "observe") asked.push((call.args as { wholePage?: boolean }).wholePage ?? false);
+    const whole = (call.args as { wholePage?: boolean }).wholePage === true;
+    return { result: call.action === "observe" ? {
+      tabId: "tab-1", url: "http://127.0.0.1/", batchGuard: "[]",
+      dom: { elements: [row(1, "top", false), ...(whole ? [row(2, "below", true)] : [])] },
+    } : { ok: true } };
+  });
+  const full = await run("observe", { diff: false }) as { result: { dom: { elements: unknown[] } } };
+  expect(full.result.dom.elements).toHaveLength(2);
+  const next = await run("observe", { diff: true });
+  expect(asked).toEqual([true, false]);
+  expect(JSON.stringify(next)).not.toContain("below");
+});
+
 it("resolves persisted obs- handles in batch on a cold daemon without false stale rejection", async () => {
   const sent: unknown[] = [];
   const res = await runCuaAction({}, "caller", {

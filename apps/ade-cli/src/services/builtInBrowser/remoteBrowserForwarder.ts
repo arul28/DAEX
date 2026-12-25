@@ -24,6 +24,7 @@ import type {
   BuiltInBrowserTabMachine,
 } from "../../../../desktop/src/shared/types/builtInBrowser";
 import { DesktopBridgeTimeoutError, DesktopBridgeUnavailableError } from "./desktopBridgeClient";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { createRemoteBrowserBroadcaster } from "./remoteBrowserBroadcast";
 import { nameTabOwners, type DescribeOwners } from "./remoteBrowserOwnerNames";
 import { receiveRemoteCallFiles } from "./remoteBrowserReceivedFiles";
@@ -750,6 +751,17 @@ export function createRemoteBrowserForwarder(args: {
     return await runHere(ctx, call);
   }
 
+  /** The chat's newest tab on that desktop that no person took: the one its background open may load over. */
+  async function untouchedTabOn(record: Record<string, unknown>, clientId: string): Promise<string | null> {
+    const { chatSessionId, laneId, tabCollection } = record;
+    if (!stringOrNull(chatSessionId)) return null;
+    const status = await callDesktop("getStatus", { chatSessionId, laneId, tabCollection }, clientId);
+    const tabs = status.taken && status.ok && isRecord(status.result) && Array.isArray(status.result.tabs) ? status.result.tabs : [];
+    const own = tabs.filter((tab) => isRecord(tab) && tab.ownerChatSessionId === chatSessionId
+      && tab.openedBy === "chat" && tab.keptByPerson === false && !tab.isolatedProfile);
+    return stringOrNull(own.at(-1)?.id);
+  }
+
   /** "Put this URL on a screen": `navigate`, `createTab`, `showPanel`. */
   async function routeOpen(
     ctx: RouteContext & { isolated: boolean; userKnown: boolean },
@@ -787,8 +799,15 @@ export function createRemoteBrowserForwarder(args: {
     // (or one from a desktop too old to take commands) uses the request
     // path, which brings the Browser pane up. A request to show something
     // may land on any connected desktop when that one does not answer.
-    // The request path only navigates; a new tab is its `newTab` flag.
-    const requestInput = method === "createTab" && isRecord(input) ? { ...input, newTab: true } : input;
+    // The request path only navigates; a new tab is its `newTab` flag. It
+    // cannot say "background" or "an app outside this one" either, so those
+    // ask for a new tab too: they never load over a page the person took.
+    const outsideApp = record.agentCaller === true && !stringOrNull(record.chatSessionId) && !stringOrNull(record.laneId);
+    const wantsNewTab = method === "createTab"
+      || ((record.background === true || outsideApp) && !stringOrNull(record.tabId));
+    const requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
+    // What the user's own desktop is asked: it may name a tab only that one has.
+    let targetInput = requestInput;
     let forwarded: BuiltInBrowserForwardedToDesktop | null = null;
     let isolatedStaysHere = false;
     if (ctx.toUserDesktop && remoteTargetId) {
@@ -800,6 +819,10 @@ export function createRemoteBrowserForwarder(args: {
         const host: BrowserHost = { kind: "desktop", clientId: remoteTargetId, label: outcome.taken ? outcome.desktopLabel : UNNAMED_USER_DESKTOP };
         if (outcome.taken && outcome.ok) return finish(ctx, host, outcome.result);
         if (outcome.taken && !outcome.needsPane) throw onMachine(new Error(outcome.error), host, ctx);
+        if (outcome.taken && method === "navigate" && wantsNewTab && !isolated && record.reuseOwnedTab === true && record.newTab !== true) {
+          const tabId = await untouchedTabOn(record, remoteTargetId);
+          if (tabId) targetInput = { ...record, tabId };
+        }
         if (isolated && (!outcome.taken || !outcome.requestCarriesSignIn)) isolatedStaysHere = true;
       } else if (isolated) {
         // No command path to confirm the request path keeps the sign-in.
@@ -810,7 +833,7 @@ export function createRemoteBrowserForwarder(args: {
         // has not said its request path keeps the sign-in.
         forwarded = showToUser && !isolated
           ? await forwardToUser(requestInput, remoteTargetId)
-          : await forward(requestInput, remoteTargetId, isolated);
+          : await forward(targetInput, remoteTargetId, isolated);
         if (forwarded.acknowledged) {
           rememberHost(ctx.chatSessionId, "user-desktop");
           return forwarded;
@@ -842,8 +865,22 @@ export function createRemoteBrowserForwarder(args: {
           `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.${next ? ` ${next}` : ""}`,
         );
       }
-      const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
-      return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record);
+      let notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      // A quiet open has only asked the user's own desktop. Another one that is
+      // open beats no tab at all.
+      if (forwarded && record.background === true && !showToUser && !noDesktopConnected()) {
+        notTaken = await forward(requestInput, null);
+      }
+      if (notTaken.acknowledged) return notTaken;
+      // Asked to stay out of sight: a window on the lane's screen is not that,
+      // and a tab opened there is not one the next `daex browser` can drive.
+      if (record.background === true) {
+        const next = args.noDesktopNextStep?.(stringOrNull(record.url) ?? "");
+        throw markExpected(new Error(
+          `${BRAND.NAME} Desktop is not running, so no background tab was opened (--background needs its browser). Open ${BRAND.NAME} Desktop and run the command again.${next ? ` To use this machine's own lane screen instead: ${next}` : ""}`,
+        ), "environment");
+      }
+      return await openOnOwnScreenInstead(notTaken, record);
     }
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,

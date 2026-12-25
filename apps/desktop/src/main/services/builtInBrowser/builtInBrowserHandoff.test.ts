@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuiltInBrowserEventPayload } from "../../../shared/types";
 import type { AdeCardPayload } from "../../../shared/adeCard";
@@ -20,6 +23,7 @@ import { createBuiltInBrowserHandoffSessionListener } from "./builtInBrowserHand
 
 const fakes = vi.hoisted(() => {
   type Handler = (...args: unknown[]) => void;
+  type OpenHandler = (details: { url: string; disposition: string }) => { createWindow?: (options: object) => unknown } | null;
 
   class FakeDebugger {
     attached = false;
@@ -81,7 +85,15 @@ const fakes = vi.hoisted(() => {
     getTitle = (): string => "Example";
     setAudioMuted = (): void => undefined;
     setUserAgent = (): void => undefined;
-    setWindowOpenHandler = (): void => undefined;
+    private windowOpenHandler: OpenHandler | null = null;
+    setWindowOpenHandler = (handler: OpenHandler): void => {
+      this.windowOpenHandler = handler;
+    };
+    openWindow = (url: string, disposition: string) => this.windowOpenHandler?.({ url, disposition })?.createWindow?.({});
+    throttlingCalls: boolean[] = [];
+    setBackgroundThrottling = (allowed: boolean): void => {
+      this.throttlingCalls.push(allowed);
+    };
     setZoomFactor = (factor: number): void => {
       this.zoomFactors.push(factor);
     };
@@ -259,6 +271,397 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((next) => { resolve = next; });
+  return { promise, resolve };
+}
+
+/** A service in a focused window, with the pane closed until `setBounds` shows it. */
+function attachedService(overrides: Parameters<typeof createBuiltInBrowserService>[0] = {}) {
+  const collector = collectEvents();
+  const service = createBuiltInBrowserService({ onEvent: collector.onEvent, stateFilePath: null, permissionFilePath: null, ...overrides });
+  const listeners: Array<{ event: string; handler: () => void }> = [];
+  const children: unknown[] = [];
+  let focused = true;
+  const on = (event: string, handler: () => void) => void listeners.push({ event, handler });
+  const webContents = {
+    focusCalls: 0, isDestroyed: () => false, focus: () => { webContents.focusCalls += 1; },
+    on: () => undefined, once: () => undefined, removeListener: () => undefined,
+  };
+  const win = {
+    id: 1, isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => focused,
+    getContentBounds: () => ({ x: 0, y: 0, width: 1280, height: 720 }), webContents, on, once: on, removeListener: () => undefined,
+    contentView: {
+      children,
+      addChildView: (view: unknown) => { if (!children.includes(view)) children.push(view); },
+      removeChildView: (view: unknown) => { if (children.includes(view)) children.splice(children.indexOf(view), 1); },
+    },
+    setFocused: (next: boolean) => { focused = next; },
+    emit: (event: string) => { for (const entry of [...listeners]) if (entry.event === event) entry.handler(); },
+  };
+  service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
+  return { service, win, collector };
+}
+
+describe("built-in browser — agents beside the person", () => {
+  it("follows an agent's open only from its own tab, never from the person's page or while they use it", async () => {
+    const { service } = attachedService();
+    const now = vi.spyOn(Date, "now");
+    try {
+      const user = await service.createTab({ url: "https://start.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
+      const first = await service.navigate({ ...agent, newTab: true, url: "https://first.test" });
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // The person moves to the agent's tab: now its next tab may follow.
+      await service.switchTab({ tabId: first.targetTabId! });
+      now.mockReturnValue(Date.now() + 60_000);
+      const next = await service.createTab({ ...agent, url: "https://next.test" });
+      expect(service.getStatus().activeTabId).toBe(next.targetTabId);
+      fakes.webContentsInstances.at(-1)!.emit("before-mouse-event", {}, { type: "mouseDown" });
+      const second = await service.createTab({ ...agent, url: "https://second.test" });
+      expect(second.targetTabId).not.toBe(next.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(next.targetTabId);
+    } finally {
+      now.mockRestore();
+      service.dispose();
+    }
+  });
+
+  it("loads an agent's page, or a background one, in a tab of its own when none is named", async () => {
+    const { service } = attachedService();
+    try {
+      const user = await service.createTab({ url: "https://draft.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+      const first = await service.navigate({ ...agent, url: "https://agent.test/1" });
+      await service.navigate({ url: "https://terminal.test", background: true });
+      const { activeTabId, tabs } = service.getStatus();
+      expect(activeTabId).toBe(user.targetTabId);
+      expect(tabs.map((tab) => tab.url)).toEqual(["https://draft.test/", "https://agent.test/1", "https://terminal.test/"]);
+      // Its own page in front is still the one it loads over, and so is the person's for the address bar.
+      await service.switchTab({ tabId: first.targetTabId! });
+      expect((await service.navigate({ ...agent, url: "https://agent.test/2" })).targetTabId).toBe(first.targetTabId);
+      await service.switchTab({ tabId: user.targetTabId! });
+      expect((await service.navigate({ url: "https://typed.test" })).targetTabId).toBe(user.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("leaves a page the person used alone until they give it back to the chat", async () => {
+    const { service, collector } = attachedService();
+    const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+    const open = async (named = {}) =>
+      (await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true, ...named })).targetTabId!;
+    const type = (key: Record<string, unknown> = { key: "a" }) =>
+      fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown", ...key });
+    try {
+      const first = await open();
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      // Scrolling to read along leaves it the agent's.
+      fakes.webContentsInstances[0]!.emit("before-mouse-event", {}, { type: "mouseWheel" });
+      type({ key: "PageDown" });
+      expect(await open()).toBe(first);
+      type({ key: "v", control: true });
+      await expect(open({ tabId: first, background: true })).rejects.toThrow(/used by the person/);
+      const second = await open();
+      expect(second).not.toBe(first);
+      // Asked for with no tab named, the pane shows the agent's own page.
+      expect(service.getStatus().activeTabId).toBe(first);
+      await service.showPanel(agent);
+      expect(collector.events.at(-1)).toMatchObject({ type: "open-request", tabId: second });
+      // Attached to the chat, it may be loaded over: not with their text still in it, nor once they use it again.
+      service.handTabToChat({ tabId: first, ...agent });
+      expect(await open()).toBe(second);
+      await service.navigate({ tabId: first, url: "https://mine.test" });
+      // With a draft that has no chat yet, it is nobody's to replace, whichever chat claims it.
+      service.handTabToChat({ tabId: first, chatSessionId: null });
+      service.claim({ tabId: first, ...agent });
+      expect(await open()).toBe(second);
+      // A paste on a Russian keyboard, one with Shift+Insert, and a character deleted from the phone.
+      Object.assign(fakes.webContentsInstances[0]!, { sendInputEvent: () => undefined });
+      for (const change of [
+        () => type({ key: "м", code: "KeyV", control: true }),
+        () => type({ key: "Insert", code: "Insert", shift: true }),
+        () => service.sendTabInputForRuntime({ tabId: first, event: { type: "key", key: "Backspace" } }),
+      ]) {
+        await service.navigate({ tabId: first, url: "https://mine.test" });
+        await change();
+        service.handTabToChat({ tabId: first, ...agent });
+        expect(await open()).toBe(second);
+      }
+      await service.navigate({ tabId: first, url: "https://mine.test" });
+      service.handTabToChat({ tabId: first, ...agent });
+      expect(await open()).toBe(first);
+      type();
+      expect(await open()).toBe(second);
+      // A sign-in is refused while it lasts, not begun again in another tab, and the agent goes on there after.
+      await service.switchTab({ tabId: first });
+      service.startHandoff({ tabId: first, ...agent, reason: "sign in" });
+      type();
+      await expect(open()).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+      await expect(open({ background: true })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+      service.endHandoff({ tabId: first });
+      expect(await open()).toBe(first);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("chooses the agent's tab again after the person has answered its request", async () => {
+    const answered = new Set<string>();
+    const { service } = attachedService({
+      agentAccessInitialMode: "chats",
+      onAgentAccessChange: ({ prompts }) => {
+        for (const { id } of prompts.filter((prompt) => !answered.has(prompt.id))) {
+          answered.add(id);
+          fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown", key: "a" });
+          queueMicrotask(() => service.answerAgentAccessPrompt(id, "chat"));
+        }
+      },
+    });
+    const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+    try {
+      const { targetTabId } = await service.createTab({ url: "https://form.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      service.handTabToChat({ tabId: targetTabId!, ...agent });
+      const opened = await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true });
+      expect(answered.size).toBe(1);
+      expect(opened.targetTabId).not.toBe(targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("lists what is on screen first in a whole-page read, and keeps each handle on its own control", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-whole-page-"));
+    const url = "https://long.test/";
+    const at = (y: number) => ({ frame: { x: 0, y, width: 100, height: 20 }, center: { x: 50, y: y + 10 } });
+    // Row 150 is a tile on screen that only the longer whole-page list has room for.
+    const below = (index: number) => index > 2 && index !== 150;
+    const row = (index: number) => ({ index, tagName: "button", label: `row ${index}`, selector: "button", offscreen: below(index), ...at(below(index) ? 2_000 + index * 30 : index) });
+    let located: Record<string, unknown> | null = null;
+    fakes.setSendCommand(async (method, params) => {
+      if (method === "DOM.getDocument" && params?.depth === -1) {
+        const button = { nodeType: 1, localName: "button", backendNodeId: 7, attributes: ["aria-label", "closed"] };
+        return { root: { nodeType: 1, localName: "x-card", shadowRoots: [{ nodeType: 11, shadowRootType: "closed", children: [button] }] } };
+      }
+      if (method === "DOM.getBoxModel") return { model: { border: [300, 300, 400, 300, 400, 320, 300, 320] } };
+      const payload = method === "Runtime.evaluate" ? String(params?.expression).match(/\)\((\{[\s\S]*\})\)$/) : null;
+      if (!payload) return {};
+      located = (JSON.parse(payload[1]!) as { locate?: Record<string, unknown> }).locate ?? located;
+      const elements = Array.from({ length: 200 }, (_, nth) => row(nth + 1));
+      return { result: { value: { snapshot: { url, timeOrigin: 1, viewport: { x: 0, y: 0, width: 640, height: 480 }, elementCount: 200, elements }, target: row(5), targetReachable: true } } };
+    });
+    fakes.setUserDataPath(root);
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.createTab({ url });
+      const { dom } = await service.observe({ tabId: targetTabId!, wholePage: true, includeScreenshot: false });
+      expect(dom!.elements).toHaveLength(200);
+      expect(dom!.elements.slice(0, 4).map((element) => [element.index, element.label]))
+        .toEqual([[1, "row 1"], [2, "row 2"], [3, "closed"], [4, "row 3"]]);
+      expect(new Set(dom!.elements.map((element) => element.handle)).size).toBe(200);
+      const fifth = dom!.elements.find((element) => element.label === "row 5")!;
+      await service.click({ tabId: targetTabId!, handle: fifth.handle!, observe: false, waitAfterMs: 0 });
+      expect(located).toMatchObject({ matchIndex: 5 });
+    } finally {
+      service.dispose();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("keeps an outside AI app in a tab of its own, behind the person's page", async () => {
+    const { service } = attachedService();
+    try {
+      const user = await service.createTab({ url: "https://draft.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const app = { agentCaller: true };
+      const first = await service.navigate({ ...app, url: "https://app.test/1" });
+      expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // A sign-in it asked for is not begun again in a second tab, and it goes on there after.
+      service.startHandoff({ ...app, tabId: first.targetTabId, reason: "sign in" });
+      service.keepTab({ tabId: first.targetTabId! });
+      await expect(service.navigate({ ...app, url: "https://app.test/2" })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+      service.endHandoff({ tabId: first.targetTabId! });
+      expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
+      // A tab the person used, or gave to a chat, is no longer the app's to load over.
+      await service.navigate({ tabId: first.targetTabId, url: "https://mine.test" });
+      await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
+      const second = await service.navigate({ ...app, url: "https://app.test/3" });
+      service.handTabToChat({ tabId: second.targetTabId!, laneId: "lane-9", chatSessionId: "chat-9" });
+      const third = await service.navigate({ ...app, url: "https://app.test/4" });
+      expect(service.getStatus().tabs.map((tab) => tab.url))
+        .toEqual(["https://draft.test/", "https://mine.test/", "https://app.test/3", "https://app.test/4"]);
+      // With its tab gone, its next command is refused, not sent to the person's page.
+      expect((await service.reload(app)).targetTabId).toBe(third.targetTabId);
+      const thirdPage = fakes.webContentsInstances.at(-1);
+      for (const popup of ["https://sign-in.test/1", "https://sign-in.test/2"]) {
+        thirdPage?.openWindow(popup, "foreground-tab");
+        const opened = service.getStatus().tabs.at(-1)!.id;
+        expect((await service.reload(app)).targetTabId).toBe(opened);
+        await service.closeTab({ tabId: opened });
+        expect((await service.reload(app)).targetTabId).toBe(third.targetTabId);
+      }
+      await service.closeTab({ tabId: third.targetTabId! });
+      await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("sends an agent's commands to the tab it moved on to behind the page in front", async () => {
+    const { service } = attachedService();
+    try {
+      await service.createTab({ url: "https://start.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+      const works = async () => (await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true, activate: false })).targetTabId;
+      const a = await service.navigate({ ...agent, url: "https://a.test", newTab: true, activate: false });
+      const pageOfA = fakes.webContentsInstances.at(-1);
+      const b = await service.navigate({ ...agent, url: "https://b.test", newTab: true, activate: false });
+      // The person reads the agent's second page: it stays in front when the agent goes back to the first.
+      await service.switchTab({ tabId: b.targetTabId! });
+      await service.switchTab({ ...agent, tabId: a.targetTabId! });
+      expect(service.getStatus().activeTabId).toBe(b.targetTabId);
+      expect(await works()).toBe(a.targetTabId);
+      // Opened again by the person, the page in front is the agent's current one once more.
+      await service.switchTab({ tabId: a.targetTabId! });
+      await service.switchTab({ tabId: b.targetTabId! });
+      expect(await works()).toBe(b.targetTabId);
+      // It follows a popup from the page it works in, not a late one from its other tab.
+      pageOfA?.openWindow("https://late.test", "foreground-tab");
+      expect(await works()).toBe(b.targetTabId);
+      await service.switchTab({ ...agent, tabId: a.targetTabId! });
+      pageOfA?.openWindow("https://sign-in.test", "foreground-tab");
+      const signIn = service.getStatus().tabs.at(-1)!.id;
+      expect(await works()).toBe(signIn);
+      await service.closeTab({ tabId: signIn });
+      expect(await works()).toBe(a.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps an agent's popups, panel requests and keyboard focus away from the person's page", async () => {
+    const { service, win, collector } = attachedService();
+    const popupFrom = (wc: (typeof fakes.webContentsInstances)[number] | undefined, url: string) => {
+      wc?.openWindow(url, "foreground-tab");
+      return service.getStatus().tabs.at(-1)!.id;
+    };
+    try {
+      const user = await service.createTab({ url: "https://user.test" });
+      const userPage = fakes.webContentsInstances.at(-1);
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      await service.navigate({ url: "https://agent.test", newTab: true, activate: false, background: true, laneId: "lane-b", chatSessionId: "chat-b" });
+      const agentPage = fakes.webContentsInstances.at(-1)!;
+      collector.events.length = 0;
+
+      const hiddenPopup = popupFrom(agentPage, "https://agent.test/popup");
+      expect(hiddenPopup).not.toBe(user.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      expect(collector.events.filter((event) => event.type === "open-request")).toEqual([]);
+
+      // A page nobody sees took the keyboard: it goes back to the app.
+      const before = win.webContents.focusCalls;
+      Object.assign(agentPage, { isFocused: () => true });
+      agentPage.emit("focus");
+      await vi.waitFor(() => expect(win.webContents.focusCalls).toBeGreaterThan(before));
+      Object.assign(agentPage, { isFocused: () => false });
+
+      // The person's own popup still comes to the front.
+      const ownPopup = popupFrom(userPage, "https://user.test/popup");
+      expect(service.getStatus().activeTabId).toBe(ownPopup);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("returns the keyboard when the window comes back and the page that had it is parked", async () => {
+    const { service, win } = attachedService();
+    try {
+      await service.createTab({ url: "https://user.test" });
+      const page = fakes.webContentsInstances.at(-1)!;
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      Object.assign(page, { isFocused: () => true });
+      page.emit("focus");
+      // The person leaves the window, and the pane closes meanwhile.
+      win.setFocused(false);
+      await service.setBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
+      const before = win.webContents.focusCalls;
+      win.setFocused(true);
+      win.emit("focus");
+      expect(win.webContents.focusCalls).toBeGreaterThan(before);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps --keep-rendering through later opens, and wakes the page each navigation brings", async () => {
+    const { service } = attachedService();
+    const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
+    const keeps = (tabId: string) => service.getStatus().tabs.find((tab) => tab.id === tabId)?.viewportState?.keepRendering;
+    try {
+      const { targetTabId } = await service.navigate({ ...agent, url: "https://app.test/1", newTab: true, keepRendering: true });
+      const tabId = targetTabId!;
+      const page = fakes.webContentsInstances.at(-1)!;
+      page.throttlingCalls.length = 0;
+      await service.navigate({ ...agent, tabId, url: "https://app.test/2" });
+      expect(keeps(tabId)).toBe(true);
+      // Electron applies the setting to the page there is, not to the next one.
+      expect(page.throttlingCalls).toContain(false);
+      await service.navigate({ ...agent, tabId, url: "https://app.test/3", keepRendering: false });
+      expect(keeps(tabId)).toBe(false);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("never changes a phone-size override under the screenshot that renders it", async () => {
+    const { service, win } = attachedService();
+    const shot = createDeferred<unknown>();
+    const sent: string[] = [];
+    fakes.setSendCommand(async (method) => {
+      if (method === "Emulation.setDeviceMetricsOverride" || method === "Page.captureScreenshot") sent.push(method);
+      return method === "Page.captureScreenshot" ? await shot.promise : {};
+    });
+    try {
+      const { targetTabId } = await service.createTab({ url: "https://phone.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      await service.setEmulation({ tabId: targetTabId!, width: 390, height: 844, mobile: true });
+      sent.length = 0;
+      const capture = service.captureScreenshot({ tabId: targetTabId! });
+      await vi.waitFor(() => expect(sent.at(-1)).toBe("Page.captureScreenshot"));
+      const duringCapture = sent.length;
+      // The pane gets narrower: the phone is drawn at another scale.
+      await service.setBounds({ x: 0, y: 0, width: 200, height: 480, scale: 0.5, visible: true });
+      expect(sent).toHaveLength(duringCapture);
+      shot.resolve({ data: "dGVzdA==" });
+      await capture;
+      await vi.waitFor(() => expect(sent.at(-1)).toBe("Emulation.setDeviceMetricsOverride"));
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("ends a wait when its tab closes", async () => {
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.createTab({ url: "https://app.test" });
+      const page = fakes.webContentsInstances.at(-1)!;
+      const waiting = service.wait({ tabId: targetTabId!, text: "never", timeoutMs: 60_000, observe: false });
+      page.isDestroyed = () => true;
+      page.emit("destroyed");
+      await expect(waiting).rejects.toThrow(/closed|destroyed/i);
+    } finally {
+      service.dispose();
+    }
+  });
+});
+
 describe("built-in browser login handoff — ownership flip", () => {
   it("suspends the agent lease, records the previous owner, and reveals the pane", async () => {
     const { service, tabId, collector, lifecycle } = await serviceWithOwnedTab();
@@ -337,6 +740,8 @@ describe("built-in browser login handoff — agent access", () => {
     await expect(
       service.navigate({ tabId, url: "https://elsewhere.test/", chatSessionId: "chat-1" }),
     ).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+    // An outside AI app has no chat or lane, and is no more the person than a chat is.
+    await expect(service.reload({ tabId, agentCaller: true })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
   });
 
   it("still lets the agent read status so it can tell when the handoff ended", async () => {

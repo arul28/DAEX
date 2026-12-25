@@ -588,7 +588,10 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
   const surface = hash([observation.tabId, observation.cdpTargetId, observation.sessionId, observation.url,
     observation.deviceUdid, observation.foregroundPackage]);
   for (const element of elements(observation)) {
-    const { index, handle, ref, ...data } = element;
+    // The rest of a whole page is not what the next read of the screen shows,
+    // so it is no baseline for it: a click would report it all as removed.
+    if (element.offscreen === true) continue;
+    const { index, handle, ref, offscreen: _offscreen, ...data } = element;
     const stableRef = typeof ref === "string" && /^obs-.*:e:\d+$/.test(ref) ? undefined : ref;
     const identity = hash([data.framePath, data.windowId, data.role, data.testId ?? data.selector ?? data.identifier ?? stableRef ?? data.id ?? index]);
     const occurrence = seen.get(identity) ?? 0;
@@ -937,12 +940,14 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     const compact = input.diff === true || (action !== observe && input.diff !== false && !mobile
       && input.includeScreenshot !== true && !input.map
       && (!web || input.includeScreenshot === false) && !input.includeElementMap && !input.includeDiagnostics);
-    let args = web && compact ? { ...input, batchGuard: true } : input;
+    // `observe --full` on a page lists what is below the fold too.
+    let args = web && compact ? { ...input, batchGuard: true }
+      : action === observe && domain === "built_in_browser" && input.diff === false ? { ...input, wholePage: true } : input;
     if (hasAlias) {
       const fresh = await read();
       const previous = cache.get(keyFor(fresh));
       if (!previous) throw new Error("Expired element ref. Observe again before acting.");
-      args = { ...resolve(input, screen(fresh, previous)), ...targetScope(domain, fresh),
+      args = { ...resolve(args, screen(fresh, previous)), ...targetScope(domain, fresh),
         ...(web ? { batchGuard: fresh.batchGuard } : {}) };
     }
     const envelope = await invoke({ ...call, args });

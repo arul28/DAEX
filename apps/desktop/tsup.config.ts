@@ -32,6 +32,10 @@ const minifyBundle = !devMainReadyMarker && process.env.ADE_BUILD_MINIFY !== "0"
 const inProcessProjectRuntime = Boolean(devMainReadyMarker) || process.env.ADE_BUILD_IN_PROCESS_RUNTIME === "1";
 
 export default defineConfig({
+  // Only for `--watch`. None of these holds a source of the bundle, and a
+  // build, a test run or a packaging step that writes there would rebuild main
+  // and restart the running app.
+  ignoreWatch: ["dist", "native", "resources", "release", "coverage", ".vite"].flatMap((dir) => [dir, `${dir}/**`]),
   entry: {
     "main/bootShim": "src/main/bootShimEntry.ts",
     "main/main": "src/main/main.ts",

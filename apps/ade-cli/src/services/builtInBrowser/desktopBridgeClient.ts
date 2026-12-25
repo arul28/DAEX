@@ -1,6 +1,7 @@
 import path from "node:path";
-import { JsonRpcClient, JsonRpcResponseError } from "../../lib/jsonRpcClient";
+import { JsonRpcClient, JsonRpcResponseError, RpcRequestTimeoutError } from "../../lib/jsonRpcClient";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { normalizeBrowserUrl } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserNavigation";
 import { MAX_HANDOFF_TIMEOUT_MS } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoff";
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
 import {
@@ -38,6 +39,13 @@ import { markExpected } from "../../../../desktop/src/shared/expectedError";
  */
 
 const REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * Calls that open a page. The desktop first waits up to 15 s for the user to
+ * allow the address, prepares an isolated sign-in, and then gives the page
+ * 20 s; each of those ends with an answer, which must arrive before this does.
+ */
+const PAGE_OPEN_TIMEOUT_MS = 60_000;
+const PAGE_OPEN_METHODS = new Set(["navigate", "createTab", "showPanel"]);
 const STATUS_PROBE_TIMEOUT_MS = 3_500;
 const CONNECT_TIMEOUT_MS = 3_000;
 /**
@@ -72,6 +80,24 @@ export class DesktopBridgeTimeoutError extends Error {
     this.method = method;
     this.timeoutMs = timeoutMs;
   }
+}
+
+/** The chat's own newest tab at the address a page open asked for, or null. */
+function openedTabIn(status: unknown, params: Record<string, unknown>): string | null {
+  const tabs = (status as { tabs?: unknown } | null)?.tabs;
+  if (!Array.isArray(tabs) || typeof params.chatSessionId !== "string") return null;
+  const address = (value: unknown): string | null => {
+    try {
+      // As the desktop reads it: `localhost:3000` and `example.com` name pages too.
+      return typeof value === "string" && value.trim() ? new URL(normalizeBrowserUrl(value)).href : null;
+    } catch {
+      return null;
+    }
+  };
+  const asked = address(params.url);
+  const own = tabs.filter((tab): tab is { id: string; url?: unknown } =>
+    typeof tab?.id === "string" && tab.ownerChatSessionId === params.chatSessionId && asked != null && address(tab.url) === asked);
+  return own.at(-1)?.id ?? null;
 }
 
 async function raceWithTimeout<T>(
@@ -157,6 +183,7 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
   let client: JsonRpcClient | null = null;
   let connecting: Promise<JsonRpcClient> | null = null;
   let disposed = false;
+  let callsInFlight = 0;
 
   const socketDescription = path.basename(socketPath) || socketPath;
 
@@ -256,6 +283,47 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     };
   };
 
+  /**
+   * A call ran out of time. Ask the desktop for its status, on the same
+   * connection: an answer means the app is fine and the page is slow, so the
+   * caller is told which tab holds it. No answer means the app itself is stuck,
+   * and running the command again only queues a second one behind it.
+   */
+  async function explainTimeout(
+    connection: JsonRpcClient,
+    error: DesktopBridgeTimeoutError,
+    params: Record<string, unknown>,
+  ): Promise<DesktopBridgeTimeoutError> {
+    const { method, timeoutMs } = error;
+    const scope = {
+      projectRoot: params.projectRoot, tabCollection: params.tabCollection, laneId: params.laneId, chatSessionId: params.chatSessionId,
+    };
+    let status: unknown = null;
+    try {
+      status = await raceWithTimeout(
+        connection.request("built_in_browser.getStatus", scope, { timeoutMs: 120_000 }),
+        statusTimeoutMs,
+        "status timed out",
+      );
+    } catch (probeError) {
+      // An error is an answer too.
+      if (!(probeError instanceof JsonRpcResponseError)) {
+        // Only this call is left on the connection, so nothing is lost if the
+        // connection, not the app, is what got stuck: the next call makes one.
+        if (callsInFlight <= 1 && client === connection) drop(error);
+        return new DesktopBridgeTimeoutError(method, timeoutMs,
+          `${error.message} ${BRAND.NAME} Desktop is not answering at all, so its app is busy or stuck, not the page. The command may still run once it recovers: check \`${BRAND.CLI} browser status\` before you run it again.`);
+      }
+    }
+    if (!PAGE_OPEN_METHODS.has(method)) return new DesktopBridgeTimeoutError(method, timeoutMs, `${error.message} ${BRAND.NAME} Desktop itself still answers.`);
+    const tabId = typeof params.tabId === "string" && params.tabId.trim() ? null : openedTabIn(status, params);
+    return new DesktopBridgeTimeoutError(method, timeoutMs, `${error.message} ${BRAND.NAME} Desktop itself still answers, so the page is slow or waits for the user. ${
+      tabId
+        ? `It is in tab ${tabId}: look with \`${BRAND.CLI} browser observe --tab ${tabId}\`, or close it with \`${BRAND.CLI} browser close --tab ${tabId}\`.`
+        : `\`${BRAND.CLI} browser status\` lists any tab it opened; close one you do not need with \`${BRAND.CLI} browser close --tab <id>\`.`
+    }`);
+  }
+
   async function callBridge(
     method: string,
     params?: unknown,
@@ -300,6 +368,12 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     // reply after an event-loop stall always wins while long waits (>120s)
     // still receive a larger RPC transport budget.
     const rpcTimeoutMs = Math.max(120_000, timeoutMs + 5_000);
+    callsInFlight += 1;
+    let waiting = true;
+    const settled = (): void => {
+      if (waiting) callsInFlight -= 1;
+      waiting = false;
+    };
     try {
       return await raceWithTimeout(
         c.request(`built_in_browser.${method}`, requestParams, { timeoutMs: rpcTimeoutMs }),
@@ -309,14 +383,22 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
       );
     } catch (error) {
       // The desktop answered with an error (a bad selector, a missing
-      // element): the socket is fine. A status/discovery probe timing out also
-      // leaves an established shared socket intact so concurrent live browser
-      // operations are not torn down. Anything else drops the connection so
-      // the next call reconnects.
+      // element): the socket is fine. A call that ran out of time leaves the
+      // connection to every other call on it, which closing it would fail.
+      // Anything else drops the connection so the next call reconnects.
+      // After a long stall the client's own, later timer can report first.
+      const timedOut = error instanceof RpcRequestTimeoutError
+        ? new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage)
+        : error;
+      if (timedOut instanceof DesktopBridgeTimeoutError) {
+        throw isStatusProbe ? timedOut : await explainTimeout(c, timedOut, requestParams);
+      }
+      settled();
       const message = error instanceof Error ? error.message : String(error);
-      const keepSharedSocket = (error instanceof JsonRpcResponseError && !OLD_DESKTOP_AUTH_REFUSAL.test(message))
-        || (isStatusProbe && error instanceof DesktopBridgeTimeoutError);
-      if (!keepSharedSocket) drop(error);
+      if (!(error instanceof JsonRpcResponseError) || OLD_DESKTOP_AUTH_REFUSAL.test(message)) {
+        // Not a newer connection another call has made since.
+        if (!client || client === c) drop(error);
+      }
       if (!retried && isClosedSocketError(error)) {
         if (isStatusProbe && Date.now() >= deadlineMs) {
           throw new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage);
@@ -327,6 +409,8 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
         throw new Error(OLD_DESKTOP_MESSAGE);
       }
       throw error;
+    } finally {
+      settled();
     }
   }
 
@@ -355,7 +439,7 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
  * How long one bridge call may take.
  *
  * Everything the browser does is a page interaction and fits the flat budget —
- * except `wait` (when given a custom `timeoutMs`), `waitForHandoff` (which sits
+ * except opening a page (`PAGE_OPEN_TIMEOUT_MS`), `wait` (when given a custom `timeoutMs`), `waitForHandoff` (which sits
  * while a human signs in), and `stopRecording` (which answers only after the
  * demo video is made). Each gets its requested window (capped at the service's
  * own ceiling) plus transport slack.
@@ -368,6 +452,7 @@ function readFiniteTimeoutMs(params: unknown): number | null {
 
 export function bridgeCallTimeoutMs(method: string, params: unknown): number {
   if (isBuiltInBrowserStatusProbeMethod(method)) return STATUS_PROBE_TIMEOUT_MS;
+  if (PAGE_OPEN_METHODS.has(method)) return PAGE_OPEN_TIMEOUT_MS;
   if (method === "stopRecording") return DEMO_RECORDING_STOP_TIMEOUT_MS + REQUEST_TIMEOUT_MS;
   if (method === "wait" || method === "settle") {
     const requested = readFiniteTimeoutMs(params);

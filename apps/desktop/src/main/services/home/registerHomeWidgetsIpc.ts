@@ -37,16 +37,20 @@ export function getNowPlayingService(): NowPlayingService | null {
  * Adds the built-in browser's tabs to Now Playing: a tab playing media
  * (YouTube, SoundCloud, Spotify…) becomes a source. `browserTabIdFor` names a
  * tab of the Browser top tab, which the widget can jump to; other tabs (a
- * project's browser panel) show without the jump.
+ * project's browser panel) show without the jump. `onHeard`: one of them started
+ * to play sound.
  */
-export function connectBrowserToNowPlaying(args: { browserTabIdFor: (wc: WebContents) => string | null }): void {
+export function connectBrowserToNowPlaying(args: {
+  browserTabIdFor: (wc: WebContents) => string | null;
+  onHeard: () => void;
+}): void {
   const service = nowPlaying;
   if (!service) return;
   const media = createBrowserMediaSessions({
     browserTabIdFor: args.browserTabIdFor,
     allowBackgroundAudio: allowBuiltInBrowserBackgroundAudio,
     onChange: () => service.notifyChanged(),
-    onHeard: () => service.browserTabHeard(),
+    onHeard: args.onHeard,
   });
   onBuiltInBrowserWebContents((wc) => media.watch(wc));
   onBuiltInBrowserMute((wc) => media.muteChanged(wc));
