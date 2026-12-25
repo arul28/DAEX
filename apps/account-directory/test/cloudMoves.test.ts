@@ -520,10 +520,14 @@ describe("one thing at a time on a computer", () => {
     save("chat-2");
     const setDeleted = async (deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: ["chat-2"], edit: { deleted } })).json();
     expect(await setDeleted(true)).toEqual({ ok: true, sessionIds: ["chat-2"] });
+    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", TARGET);
+    harness.net.instances.get(TARGET)!.status = "running";
     // The app could not delete it before that: the delete is for both, and one undo takes it back.
     harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
     expect((await ask("delete", { reason: "moved" })).status).toBeGreaterThanOrEqual(500);
     expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'chat-2' order by machine_key")).toEqual([{ machine_key: "mk_source" }, { machine_key: "mk_target" }]);
+    // The new one is on with its projects open, and reads its edits only when it is told.
+    expect(ran.filter((entry) => entry.id === TARGET && entry.command.includes("ade cloud messages drain"))).toHaveLength(1);
     harness.net.instances.delete(INSTANCE);
     await harness.tick();
     expect(computer(harness).deleted_at).not.toBeNull();
@@ -553,6 +557,8 @@ describe("one thing at a time on a computer", () => {
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "agent", deleted_at: NOW, taken_at: NOW, updated_at: NOW });
+    // Deletes the old one shares: with the new one, which did it since, and with one of an earlier change.
+    for (const [session_id, handed_to] of [["done-there", TARGET], ["shared-before", "earlier123"]]) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id, deleted_at: NOW, handed_to, updated_at: NOW });
     const goTarget = () => {
       harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", clock, TARGET);
       harness.net.instances.delete(TARGET);
@@ -580,6 +586,7 @@ describe("one thing at a time on a computer", () => {
     const stays = end === "deleted" ? [] : ["stayed"];
     expect(harness.rows("select session_id, machine_key from cloud_session_edits order by session_id")).toEqual([
       { session_id: "agent", machine_key },
+      { session_id: "shared-before", machine_key },
       ...stays.flatMap((id) => [{ session_id: id, machine_key: "mk_source" }, { session_id: `${id}-agent`, machine_key: "mk_source" }]),
       { session_id: "went-along", machine_key },
     ]);
@@ -592,6 +599,8 @@ describe("one thing at a time on a computer", () => {
     expect(harness.rows("select target_instance_id from cloud_computer_moves where source_instance_id = ?", INSTANCE)).toEqual([{ target_instance_id: TARGET }]);
     // Only what the new computer took along goes on there.
     expect([(await edits("went-along", true) as { ok: boolean }).ok, (await edits("stayed", true) as { error?: { code: string } }).error?.code]).toEqual([true, "computer_gone"]);
+    // Of two that are there, the one it came to last.
+    expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'went-along' and deleted_at is not null")).toEqual([{ machine_key }]);
     await edits("went-along", false);
 
     if (holder !== TARGET && end !== "deleted") goTarget();
@@ -634,6 +643,11 @@ describe("one thing at a time on a computer", () => {
 
     expect((await ask("resize", { shapeId: "c-4x16" }, TARGET)).status).toBe(200);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${TARGET}/move`, { moveId: MOVE.replace(/^./, "7"), to: "full", sizeId: "large" })).status).toBe(201);
+
+    // The new computer did its delete. The old one, deleted before it did the same, gives it none again.
+    harness.exec("delete from cloud_session_edits where machine_key = 'mk_target'");
+    if (!deleted) expect((await ask("delete", { reason: "user" })).status).toBe(200);
+    expect(harness.rows("select session_id, machine_key from cloud_session_edits")).toEqual([]);
   });
 
   it("an app's own move never takes a scout's computer to the other kind, which would leave its chat behind", async () => {
@@ -1012,6 +1026,7 @@ describe("a move of a computer a Scout lives on", () => {
     seedHome();
     await copied();
     harness.exec("update cloud_jobs set facts_json = json_set(facts_json, '$.projects', json(?))", '["/home/node/app"]');
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: job().source_machine_key, session_id: "chat-1", deleted_at: NOW, updated_at: NOW });
     // Gone from the account too, or so far only at the provider.
     if (takes) harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, INSTANCE);
     harness.net.instances.delete(INSTANCE);
@@ -1031,6 +1046,7 @@ describe("a move of a computer a Scout lives on", () => {
     expect(await record()).toMatchObject({ state: "failed", sourceDeleted: true });
     expect(harness.net.instances.get(TARGET)?.status).toBe("running");
     expect(queuedFor()).toEqual([{ instance_id: TARGET, state: "queued" }]);
+    expect(harness.rows("select machine_key, session_id from cloud_session_edits")).toEqual([{ machine_key: job().target_machine_key, session_id: "chat-1" }]);
     expect(asks(TARGET).at(-1)).toContain("--source-gone");
     // Left there too, so its DAEX goes on by itself once the server stops asking: nothing else would move the home off a
     // computer that is gone. After the projects, for the handoff takes their automations and wakes along.
