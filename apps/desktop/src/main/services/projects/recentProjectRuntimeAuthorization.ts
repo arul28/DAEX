@@ -63,8 +63,17 @@ export function authorizeRecentProjectRuntimeRoot(args: {
   if (!candidate) return null;
   // The origin on disk now, over the one recorded: a checkout whose origin
   // changed since must not pass as the old repository. An origin that comes
-  // through `[include]` or `[includeIf]` is git's to answer.
-  const originOnDisk = readGitOriginUrlFromConfigOrGit(candidate.rootPath);
+  // through `[include]` or `[includeIf]` is git's to answer. While git gives no
+  // answer, nothing says that the recorded origin still holds, so refuse.
+  let originOnDisk: string | null;
+  try {
+    originOnDisk = readGitOriginUrlFromConfigOrGit(candidate.rootPath, { throwOnTransient: true });
+  } catch (error) {
+    args.logger?.warn("project_runtime.origin_read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
   const candidateOrigin = originOnDisk ?? candidate.gitOriginUrl ?? null;
   const requestedIdentity = gitRemoteIdentity(candidateOrigin);
   if (!requestedIdentity) return null;

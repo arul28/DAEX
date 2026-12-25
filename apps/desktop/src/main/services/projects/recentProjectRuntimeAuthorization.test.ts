@@ -176,7 +176,7 @@ describe("authorizeRecentProjectRuntimeRoot", () => {
         requestedRootPath: root,
         activeGitOriginUrl: "git@github.com:arul28/ADE.git",
         localRecentProjects: [],
-        findRegisteredProject: () => ({ rootPath: root, gitOriginUrl: null }),
+        findRegisteredProject: () => ({ rootPath: root, gitOriginUrl: "git@github.com:arul28/ADE.git" }),
       });
       setOrigin("https://github.com/arul28/ade.git");
       expect(authorize()).toBe(root);
@@ -186,7 +186,14 @@ describe("authorizeRecentProjectRuntimeRoot", () => {
       const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_001);
       try {
         expect(authorize()).toBeNull();
+        // Nor does a git that will not start leave the recorded origin to vouch
+        // for the folder, on the first call or on those its failure stands for.
+        later.mockReturnValue(Date.now() + 5_001);
+        vi.stubEnv("PATH", temp);
+        expect(authorize()).toBeNull();
+        expect(authorize()).toBeNull();
       } finally {
+        vi.unstubAllEnvs();
         later.mockRestore();
       }
     });

@@ -80,7 +80,7 @@ const WINDOWS_SHELL_SYNTAX = /[&|<>^%$`"'();!{}\r\n]/;
 export function commandFlag(flag: string, value: string, platform: ShellPlatform = currentShellPlatform()): string | null {
   if (!value || value.startsWith("-")) return null;
   if (isWindowsPlatform(platform) && WINDOWS_SHELL_SYNTAX.test(value)) return null;
-  return `${flag} ${quoteShellArg(value, { platform })}`;
+  return `${flag} ${isWindowsPlatform(platform) ? quoteWindowsArg(value) : quoteTypedPosixArg(value)}`;
 }
 
 /** Join an array of command args into a shell-safe command line. */
@@ -274,10 +274,10 @@ function commandArrayToCmdLine(command: readonly string[]): string {
 }
 
 /**
- * A line typed at Git Bash is an interactive one, where `!` recalls history
- * inside double quotes, and after a `\'` inside `$'…'`.
+ * A line typed or pasted at bash or zsh is an interactive one, where `!`
+ * recalls history inside double quotes, and after a `\'` inside `$'…'`.
  */
-function quoteGitBashArg(arg: string): string {
+function quoteTypedPosixArg(arg: string): string {
   const quoted = quoteShellArg(arg, { platform: "linux" });
   if (!arg.includes("!")) return quoted;
   return quoted.startsWith("$'") ? quoted.replace(/!/gu, "\\x21") : `'${arg.replace(/'/gu, "'\\''")}'`;
@@ -302,7 +302,7 @@ export function commandArrayToWindowsShellLine(
 ): string {
   if (!command.length) return "";
   if (target.kind === "cmd") return commandArrayToCmdLine(command);
-  if (target.kind === "git-bash") return command.map(quoteGitBashArg).join(" ");
+  if (target.kind === "git-bash") return command.map(quoteTypedPosixArg).join(" ");
   return commandArrayToPowerShellLine(command, target.shellPath);
 }
 

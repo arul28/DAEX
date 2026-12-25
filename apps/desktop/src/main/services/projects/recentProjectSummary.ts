@@ -697,8 +697,14 @@ function isConfirmedOriginless(config: CheckoutGitConfig, inspection: GitConfigI
  * when the file alone cannot settle it; null when there is none. The brain's
  * project registration takes this path: starting `git` there blocked its event
  * loop for 50-160 ms per new project.
+ *
+ * git timing out or not starting is null too, unless `throwOnTransient`: a
+ * caller that decides access must not read that as "no origin".
  */
-export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | null {
+export function readGitOriginUrlFromConfigOrGit(
+  projectRoot: string,
+  options?: { throwOnTransient?: boolean },
+): string | null {
   // No git metadata, no checkout, so no origin (readGitConfigOriginUrl says the
   // same). Starting git there only re-read the global config: a sync spawn on
   // the brain's loop, once a minute per folder.
@@ -711,8 +717,12 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
   // A self-contained local-only repo with no `[remote ...]` section in global
   // gitconfig cannot produce an origin URL — skip spawning `git`.
   if (isConfirmedOriginless(config, inspection)) return null;
+  const unanswered = (error?: Error): null => {
+    if (options?.throwOnTransient) throw error ?? new Error("git config gave no answer");
+    return null;
+  };
   const standing = standingGitOriginAnswer(projectRoot, inspection);
-  if (standing) return standing.url;
+  if (standing) return standing.failed ? unanswered() : standing.url;
   const result = spawnSync("git", ["config", "--get", "remote.origin.url"], {
     cwd: projectRoot,
     encoding: "utf8",
@@ -724,7 +734,7 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
   // on the next call, which would block for another timeout.
   if (result.error || result.status == null) {
     rememberGitOriginAnswer(projectRoot, inspection, { url: null, failed: true });
-    return null;
+    return unanswered(result.error);
   }
   const value = result.status === 0 && typeof result.stdout === "string" ? result.stdout.trim() : "";
   const url = value || null;

@@ -293,6 +293,8 @@ it.each<[string, NodeJS.Platform, string | null]>([
   ["%PATH%", "win32", null],
   ["$(calc)", "win32", null],
   ["$(touch x)", "linux", '--machine "\\$(touch x)"'],
+  // `!` recalls history inside double quotes at a prompt.
+  ["Box !x", "darwin", "--machine 'Box !x'"],
   ["-rf", "linux", null],
   ["--machine", "win32", null],
 ])("quotes %s for a command on %s, or drops the command", (value, platform, expected) => {
