@@ -72,27 +72,42 @@ func fleetProjectsMatch(
 
 /// Lane ids of another machine live in the list under a namespaced id, so a
 /// lane never merges with a focused-machine lane (or another machine's).
-func workRemoteLaneId(machineKey: String, laneId: String) -> String {
-  "\(workRemoteLaneIdPrefix)\(machineKey)|\(laneId)"
+/// `checkoutProjectId` names the lane's checkout too, for a lane id that two
+/// copies of the project on that machine have (`SyncCopyLaneIds`).
+func workRemoteLaneId(machineKey: String, laneId: String, checkoutProjectId: String? = nil) -> String {
+  let tagged = "\(workRemoteLaneIdPrefix)\(machineKey)|\(laneId)"
+  return checkoutProjectId.map { "\(tagged)\(workRemoteLaneCheckoutSeparator)\($0)" } ?? tagged
 }
 
 private let workRemoteLaneIdPrefix = "fleet|"
+private let workRemoteLaneCheckoutSeparator: Character = "\u{1}"
 
 /// Whether a lane id is another machine's namespaced lane id.
 func isWorkRemoteLaneId(_ laneId: String) -> Bool {
   laneId.hasPrefix(workRemoteLaneIdPrefix)
 }
 
-/// The machine and the plain lane id of a namespaced lane id, or nil for a
-/// focused-machine lane id.
-func workParseRemoteLaneId(_ laneId: String) -> (machineKey: String, laneId: String)? {
+/// What a namespaced lane id says.
+struct WorkRemoteLaneRef: Equatable {
+  let machineKey: String
+  /// The lane's id on its machine.
+  let laneId: String
+  /// The project of the checkout the id names, when it names one.
+  var checkoutProjectId: String?
+}
+
+/// The parts of a namespaced lane id, or nil for a focused-machine lane id.
+func workParseRemoteLaneId(_ laneId: String) -> WorkRemoteLaneRef? {
   guard laneId.hasPrefix(workRemoteLaneIdPrefix) else { return nil }
   let rest = laneId.dropFirst(workRemoteLaneIdPrefix.count)
   guard let bar = rest.firstIndex(of: "|") else { return nil }
   let machineKey = String(rest[..<bar])
-  let plain = String(rest[rest.index(after: bar)...])
+  let lane = rest[rest.index(after: bar)...]
+  let separator = lane.firstIndex(of: workRemoteLaneCheckoutSeparator)
+  let plain = String(lane[..<(separator ?? lane.endIndex)])
   guard !machineKey.isEmpty, !plain.isEmpty else { return nil }
-  return (machineKey, plain)
+  let projectId = separator.map { String(lane[lane.index(after: $0)...]) }
+  return WorkRemoteLaneRef(machineKey: machineKey, laneId: plain, checkoutProjectId: projectId.flatMap(nonEmptyTrimmed))
 }
 
 /// The machine name of another machine's namespaced lane id, for a picker
@@ -118,11 +133,13 @@ func workSessionMachineName(laneId: String, options: [WorkMachineFilterOption]) 
 func workRemoteChatRow(
   _ chat: RemoteRosterChat,
   in repo: WorkRemoteMachineRepo,
-  laneById: [String: RemoteRosterLane]? = nil
+  laneById: [String: RemoteRosterLane]? = nil,
+  copyLaneIds: SyncCopyLaneIds? = nil
 ) -> TerminalSessionSummary {
   let laneName = (laneById?[chat.laneId] ?? repo.lanes.first { $0.id == chat.laneId })?.name ?? "Lane"
   var session = chat.asTerminalSessionSummary(laneName: laneName)
-  session.laneId = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
+  let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
+  session.laneId = copyLaneIds?.laneId(tagged, in: repo) ?? tagged
   return session
 }
 
@@ -373,15 +390,45 @@ struct WorkRemoteMachineMerge {
 /// it is not live (its reconnect window), the copy stays as the fallback.
 /// `focused` is nil while the focused roster has not loaded: then no copy is
 /// dropped, and only an id that a live remote roster lists is replaced.
+/// Lane ids shared by more than one checkout on the same machine across
+/// `remote` (and `focused` when `focusedMachineKey` matches), using the same
+/// `SyncCopyLaneIds` (`\u{1}<projectId>`) disambiguation as Lanes/Files/PRs.
+private func workMergeCopyLaneIds(
+  remote: [WorkRemoteMachineRepo],
+  focused: RemoteRosterProject?,
+  focusedMachineKey: String?
+) -> SyncCopyLaneIds {
+  var shared: [String: Set<String>] = [:]
+  for (machineKey, copies) in Dictionary(grouping: remote, by: \.machineKey) {
+    let open = machineKey == focusedMachineKey ? focused : nil
+    guard copies.count > 1 || open != nil else { continue }
+    var seen = Set(open?.lanes.map(\.id) ?? [])
+    seen.formUnion(open?.chats.map(\.laneId) ?? [])
+    for copy in copies {
+      var laneIds = Set(copy.lanes.map(\.id))
+      laneIds.formUnion(copy.chats.map(\.laneId))
+      shared[machineKey, default: []].formUnion(seen.intersection(laneIds))
+      seen.formUnion(laneIds)
+    }
+  }
+  return SyncCopyLaneIds(shared: shared)
+}
+
 func workMergeRemoteMachineRows(
   sessions: [TerminalSessionSummary],
   lanes: [LaneSummary],
   remote: [WorkRemoteMachineRepo],
-  focused: RemoteRosterProject? = nil
+  focused: RemoteRosterProject? = nil,
+  focusedMachineKey: String? = nil
 ) -> WorkRemoteMachineMerge {
   guard !remote.isEmpty else {
     return WorkRemoteMachineMerge(sessions: sessions, lanes: lanes, remoteChats: [:])
   }
+  let copyLaneIds = workMergeCopyLaneIds(
+    remote: remote,
+    focused: focused,
+    focusedMachineKey: focusedMachineKey
+  )
   let focusedSessionIds = Set(focused?.chats.map(\.id) ?? [])
   let focusedLaneIds = Set(focused?.lanes.map(\.id) ?? [])
   func ownedByFocused(_ session: TerminalSessionSummary) -> Bool {
@@ -415,7 +462,7 @@ func workMergeRemoteMachineRows(
     var usedLaneIdSet = Set<String>()
     for chat in repo.chats {
       guard seenSessionIds.insert(chat.id).inserted else { continue }
-      mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById))
+      mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById, copyLaneIds: copyLaneIds))
       if usedLaneIdSet.insert(chat.laneId).inserted { usedLaneIds.append(chat.laneId) }
       remoteChats[chat.id] = SyncRemoteMachineChat(
         machineKey: repo.machineKey,
@@ -424,7 +471,8 @@ func workMergeRemoteMachineRows(
       )
     }
     for laneId in usedLaneIds {
-      let namespaced = workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
+      let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
+      let namespaced = copyLaneIds.laneId(tagged, in: repo)
       guard seenLaneIds.insert(namespaced).inserted else { continue }
       var summary = (laneById[laneId] ?? RemoteRosterLane(id: laneId, name: "Lane", color: nil, icon: nil, laneType: nil, branchRef: nil)).asLaneSummary()
       summary.id = namespaced

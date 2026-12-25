@@ -1003,8 +1003,8 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let childStale = chat("c-stale", runtimeState: "running") {
       $0.spawnKind = .subagent
       $0.orchestrationParentSessionId = parentStale.id
-      $0.startedAt = "2026-12-09T09:50:00.000Z"
-      $0.lastActivityAt = "2026-12-09T10:00:00.000Z" // > 45m stale
+      $0.startedAt = "2026-12-09T07:50:00.000Z"
+      $0.lastActivityAt = "2026-12-09T08:00:00.000Z" // > 3h stale (`sessionStaleAfterSeconds`)
     }
     let parentStalled = chat("p-stalled")
     let childStalled = chat("c-stalled", runtimeState: "running") {
@@ -1277,6 +1277,162 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertNil(staleProjected?.currentTurnStartedAt)
     XCTAssertEqual(staleProjected?.startedAt, "2026-12-09T08:00:00.000Z")
     XCTAssertEqual(staleProjected?.launchedBySessionId, "rm-parent")
+  }
+
+  func testWave51MultiCheckoutMergeSummaryReconcileArchivedAndQuietParity() throws {
+    let now = Date(timeIntervalSince1970: 1_796_817_600) // 2026-12-09T12:00:00Z
+
+    // 1. P1-2: Multi-checkout same-machine lanes ("primary") get distinct SyncCopyLaneIds (`\u{1}<projectId>`)
+    // in Work merge so neither checkout's LaneSummary is dropped and routing targets the exact copy.
+    let copy1Primary = workRemoteLaneId(machineKey: "mac-b", laneId: "primary", checkoutProjectId: "proj-1")
+    let copy2Primary = workRemoteLaneId(machineKey: "mac-b", laneId: "primary", checkoutProjectId: "proj-2")
+    let checkout1 = WorkRemoteMachineRepo(
+      machineKey: "mac-b", machineName: "Mac B", projectId: "proj-1", rootPath: "/a/repo",
+      lanes: [
+        RemoteRosterLane(id: "primary", name: "Primary A", color: nil, icon: nil, laneType: "primary", branchRef: "main"),
+        RemoteRosterLane(id: "only-1", name: "Only 1", color: nil, icon: nil, laneType: "worktree", branchRef: "f1"),
+      ],
+      chats: [
+        RemoteRosterChat(id: "c-1", laneId: "primary", title: "C1", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+        RemoteRosterChat(id: "c-only", laneId: "only-1", title: "CO", provider: "claude", model: nil, toolType: "claude-chat", status: .idle),
+      ]
+    )
+    let checkout2 = WorkRemoteMachineRepo(
+      machineKey: "mac-b", machineName: "Mac B", projectId: "proj-2", rootPath: "/b/repo",
+      lanes: [RemoteRosterLane(id: "primary", name: "Primary B", color: nil, icon: nil, laneType: "primary", branchRef: "dev")],
+      chats: [RemoteRosterChat(id: "c-2", laneId: "primary", title: "C2", provider: "claude", model: nil, toolType: "claude-chat", status: .idle)]
+    )
+    let mergedMulti = workMergeRemoteMachineRows(sessions: [], lanes: [], remote: [checkout1, checkout2])
+    XCTAssertEqual(mergedMulti.lanes.map(\.id), [
+      copy1Primary,
+      workRemoteLaneId(machineKey: "mac-b", laneId: "only-1"),
+      copy2Primary,
+    ])
+    XCTAssertEqual(mergedMulti.sessions.first { $0.id == "c-2" }?.laneId, copy2Primary)
+    let target2 = try XCTUnwrap(syncRemoteLaneTarget(args: ["laneId": copy2Primary]))
+    XCTAssertEqual(target2.checkoutProjectId, "proj-2")
+    XCTAssertEqual(try syncLaneCheckout(for: target2, in: [checkout1, checkout2], namedProjectId: nil, answeredBy: { _ in nil })?.projectId, "proj-2")
+
+    // Focused-machine other checkout sharing "primary" with open project also gets `\u{1}<projectId>`.
+    let focusedRoster = RemoteRosterProject(
+      projectId: "proj-open", rootPath: "/open", displayName: "Open", iconDataUrl: nil,
+      lastOpenedAt: nil, booted: true, runningCount: 0, attentionCount: 0,
+      lanes: [RemoteRosterLane(id: "primary", name: "Primary", color: nil, icon: nil, laneType: "primary", branchRef: "main")],
+      chats: []
+    )
+    let focusedOther = WorkRemoteMachineRepo(
+      machineKey: "mac-a", machineName: "Mac A", projectId: "proj-other", rootPath: "/other",
+      lanes: [RemoteRosterLane(id: "primary", name: "Primary Other", color: nil, icon: nil, laneType: "primary", branchRef: "dev")],
+      chats: [RemoteRosterChat(id: "c-other", laneId: "primary", title: "Other", provider: "claude", model: nil, toolType: "claude-chat", status: .idle)]
+    )
+    let mergedFocused = workMergeRemoteMachineRows(
+      sessions: [], lanes: [makeLane(id: "primary", name: "Primary")],
+      remote: [focusedOther], focused: focusedRoster, focusedMachineKey: "mac-a"
+    )
+    XCTAssertEqual(
+      mergedFocused.sessions.first { $0.id == "c-other" }?.laneId,
+      workRemoteLaneId(machineKey: "mac-a", laneId: "primary", checkoutProjectId: "proj-other")
+    )
+
+    // 2. P1-3: Reconciled live roster turn/wake/verdict updates derived effectiveChatSummaries so stale summaries cannot false-stall fresh turns.
+    let staleTurnSummary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: Data(#"""
+    {
+      "sessionId": "chat-turn",
+      "laneId": "lane-1",
+      "provider": "claude",
+      "model": "claude-opus",
+      "status": "active",
+      "startedAt": "2026-12-09T09:00:00.000Z",
+      "lastActivityAt": "2026-12-09T11:50:00.000Z",
+      "currentTurnStartedAt": "2026-12-09T11:50:00.000Z",
+      "turnOpenWorkCount": 0,
+      "awaitingOwnWorkAt": "2026-12-09T11:45:00.000Z",
+      "nextWakeAt": "2026-12-09T11:55:00.000Z"
+    }
+    """#.utf8))
+    let freshTurnRoster = RemoteRosterProject(
+      projectId: "p1", rootPath: "/p1", displayName: "P1", iconDataUrl: nil,
+      lastOpenedAt: nil, booted: true, runningCount: 1, attentionCount: 0,
+      lanes: [RemoteRosterLane(id: "lane-1", name: "Alpha", color: nil, icon: nil, laneType: "worktree", branchRef: "a")],
+      chats: [RemoteRosterChat(
+        id: "chat-turn", laneId: "lane-1", title: "Fresh Turn", provider: "claude", model: "claude-opus",
+        toolType: "claude-chat", status: .running, lastActivityAt: "2026-12-09T11:59:30.000Z",
+        lifecycleUpdatedAt: "2026-12-09T11:59:30.000Z",
+        currentTurnStartedAt: "2026-12-09T11:59:30.000Z"
+      )]
+    )
+    let turnBuilt = workPrepareAndBuildRootSessionPresentation(input: WorkRootPresentationBuildInput(
+      localSessions: [], localLanes: [], localArchivedLanes: [],
+      localChatSummaries: ["chat-turn": staleTurnSummary], syncChatSummaryCache: [:],
+      activeRoster: freshTurnRoster, focusedListed: true, remoteMachineRepos: [],
+      activeLaunches: [], sideChatPointerOverrides: [:], knownSideChatSessionIds: [],
+      deletingLaneIds: [], focusedRosterLive: true, pullRequests: [], githubPrs: [],
+      optimisticSessions: [:], includeFocusedOptimistic: false, pendingCreationOptimisticSessions: [:],
+      archivedSessionIdsStorage: "", selectedStatus: .all, selectedLaneId: "all",
+      machineFilterStorage: "", machineFilterOptions: [], searchText: "", terminalBuffers: [:],
+      organization: .byLane, pinnedLaneIds: [], foldBusyLanes: true, laneReturnState: .empty,
+      seenAtBySessionIdOverride: [:]
+    ))
+    let reconciled = try XCTUnwrap(turnBuilt.effectiveChatSummaries["chat-turn"])
+    XCTAssertEqual(reconciled.currentTurnStartedAt, "2026-12-09T11:59:30.000Z")
+    XCTAssertNil(reconciled.turnOpenWorkCount, "New turn must invalidate stale turnOpenWorkCount=0 on effectiveChatSummaries")
+    XCTAssertNil(reconciled.awaitingOwnWorkAt, "Running roster must clear stale awaitingOwnWorkAt on effectiveChatSummaries")
+    XCTAssertEqual(turnBuilt.presentation.effectiveChatSummariesById["chat-turn"]?.currentTurnStartedAt, "2026-12-09T11:59:30.000Z")
+    let turnRow = try XCTUnwrap(turnBuilt.presentation.rowById["chat-turn"])
+    XCTAssertEqual(workRowFocus(session: turnRow, summary: reconciled, archived: false, seen: false, now: now)?.holdsOut, false)
+
+    // 3. P2-1 & P2-2: Archived never folds busy lanes into Working/Snoozed; untucked Lead child stays bright; .byStatus preserves lane-open:.
+    let lane = makeLane(id: "lane-q", name: "Quiet")
+    func makeChat(_ id: String, status: String = "running", runtimeState: String = "running", _ edit: (inout TerminalSessionSummary) -> Void = { _ in }) -> TerminalSessionSummary {
+      var s = makeSession(id: id, laneId: lane.id, title: id, status: status, runtimeState: runtimeState)
+      s.toolType = "claude-chat"
+      s.chatSessionId = nil
+      s.startedAt = "2026-12-09T10:00:00Z"
+      s.lastActivityAt = "2026-12-09T11:59:00Z"
+      edit(&s)
+      return s
+    }
+    let busyLive = makeChat("busy-live")
+    let archivedSnoozed = makeChat("arch-1", status: "completed", runtimeState: "exited") {
+      $0.archivedAt = "2026-12-09T11:00:00Z"
+      $0.snoozedUntil = "2026-12-09T14:00:00Z"
+    }
+    let archivedPres = buildWorkRootSessionPresentation(
+      sessions: [busyLive, archivedSnoozed], optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archivedSnoozed.id], selectedStatus: .archived, selectedLaneId: "all",
+      searchText: "", organization: .byLane, orderedLanes: [lane], foldBusyLanes: true, now: now
+    )
+    XCTAssertFalse(archivedPres.sessionGroups.contains { $0.id == workWorkingSectionId || $0.inWorkingShelf || $0.id == workSnoozedSectionId })
+
+    let settledOwn = makeChat("own-settled", status: "idle", runtimeState: "idle") { $0.settledAt = "2026-12-09T11:00:00Z" }
+    let leadParent = makeChat("lead-p", status: "idle", runtimeState: "idle") {
+      $0.lead = createDefaultLeadConfig(seed: "lead-p", promotedAt: "2026-12-09T10:00:00Z")
+    }
+    let leadChild = makeChat("lead-child-needle") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = leadParent.id
+    }
+    let filteredLeadPres = buildWorkRootSessionPresentation(
+      sessions: [settledOwn, leadParent, leadChild], optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [], selectedStatus: .all, selectedLaneId: "all", searchText: "lead-child-needle",
+      organization: .byLane, orderedLanes: [lane], foldBusyLanes: true, now: now
+    )
+    XCTAssertEqual(filteredLeadPres.sessionGroups.first { $0.laneId == lane.id }?.isQuiet, false, "Untucked live Lead child must not render dimmed/quiet")
+
+    let byStatusPres = buildWorkRootSessionPresentation(
+      sessions: [settledOwn, leadParent, leadChild], optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [], selectedStatus: .all, selectedLaneId: "all", searchText: "",
+      organization: .byStatus, orderedLanes: [lane], foldBusyLanes: true, now: now
+    )
+    let marker = "lane-open:\(lane.id)"
+    let prunedByStatus = workPruneStaleQuietOpenMarkers(
+      collapsedSectionIds: [marker],
+      laneQuietReferenceSessions: byStatusPres.laneQuietReferenceSessions,
+      workStreamGroups: byStatusPres.workStreamGroups,
+      chatSummaries: [:], archivedSessionIds: [], showingArchived: false,
+      organization: byStatusPres.organization, now: now
+    )
+    XCTAssertTrue(prunedByStatus.updatedIds.contains(marker), "Switching to .byStatus must not wipe lane-open: markers")
   }
 }
 

@@ -97,6 +97,7 @@ export type RosterLiveSession = {
   provider?: string | null;
   model?: string | null;
   lastActivityAt?: string | null;
+  startedAt?: string | null;
   /**
    * Provider-reported background tasks still running after the foreground turn
    * ended. `AgentChatSessionSummary` already carries this; the roster reads it
@@ -105,9 +106,13 @@ export type RosterLiveSession = {
   activeBackgroundTaskCount?: number | null;
   /** The chat's next scheduled wake, if one is parked. */
   nextWakeAt?: string | null;
+  /** Live Jev coordinator verdict when waiting on own launched work. */
+  awaitingOwnWorkAt?: string | null;
   /** The tools the chat uses now (`AgentChatSessionSummary.toolUse`) and its running turn's start. */
   toolUse?: SessionToolUse[] | null;
   currentTurnStartedAt?: string | null;
+  /** Live foreground turn open-work count (`0` enables 5m silent-turn stall detection). */
+  turnOpenWorkCount?: number | null;
   /** The chat's live PR watches: it reads running between wakes, like the Work row. */
   activePrWatch?: SessionActivePrWatch | null;
   /**
@@ -119,6 +124,7 @@ export type RosterLiveSession = {
   /** Spawn lineage, so a client can file a child chat under its parent. */
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
+  launchedBySessionId?: string | null;
   /** Inline chatLogV2 freshness so the roster skips per-row `getChatLogState` calls. */
   chatLogState?: AgentChatLogState | null;
   /** True when the live service already resolved every sidecar field for this row. */
@@ -856,14 +862,25 @@ type Sidecar = {
   historyGeneration?: number | null;
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
+  launchedBySessionId?: string | null;
 };
 
 function rosterSpawnKind(value: unknown): AgentChatSpawnKind | null {
   return value === "subagent" || value === "peer" ? value : null;
 }
 
-function rosterParentId(value: unknown): string | null {
+function trimmedNonEmptyString(value: unknown): string | null {
   return typeof value === "string" ? value.trim() || null : null;
+}
+
+function rosterParentId(value: unknown): string | null {
+  return trimmedNonEmptyString(value);
+}
+
+function nonNegativeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
 }
 
 /**
@@ -881,8 +898,9 @@ function resumeMetadataLineage(
 ): {
   spawnKind: AgentChatSpawnKind | null;
   orchestrationParentSessionId: string | null;
+  launchedBySessionId: string | null;
 } {
-  const none = { spawnKind: null, orchestrationParentSessionId: null };
+  const none = { spawnKind: null, orchestrationParentSessionId: null, launchedBySessionId: null };
   if (!raw) return none;
   let parsed: unknown;
   try {
@@ -902,6 +920,7 @@ function resumeMetadataLineage(
   return {
     spawnKind: rosterSpawnKind(record.spawnKind),
     orchestrationParentSessionId: rosterParentId(record.orchestrationParentSessionId),
+    launchedBySessionId: rosterParentId(record.launchedBySessionId),
   };
 }
 
@@ -1072,6 +1091,7 @@ function parseChatSidecar(filePath: string): Sidecar | null {
       historyGeneration: positiveInteger(parsed.historyGeneration),
       spawnKind: rosterSpawnKind(parsed.spawnKind),
       orchestrationParentSessionId: rosterParentId(parsed.orchestrationParentSessionId),
+      launchedBySessionId: rosterParentId(parsed.launchedBySessionId),
     };
   } catch {
     return null;
@@ -1545,6 +1565,17 @@ async function buildRosterProject(
       ?? sidecar?.orchestrationParentSessionId
       ?? cliLineage?.orchestrationParentSessionId
       ?? null;
+    const launchedBySessionId = rosterParentId(live?.launchedBySessionId)
+      ?? sidecar?.launchedBySessionId
+      ?? cliLineage?.launchedBySessionId
+      ?? null;
+    const startedAt = trimmedNonEmptyString(row.started_at) ?? trimmedNonEmptyString(live?.startedAt) ?? null;
+    const awaitingOwnWorkAt = status === "idle"
+      ? trimmedNonEmptyString(live?.awaitingOwnWorkAt)
+      : null;
+    const turnOpenWorkCount = status === "running" && liveTurnRunning
+      ? nonNegativeInteger(live?.turnOpenWorkCount)
+      : null;
     const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     const lead = parseSessionLeadConfigJson(row.lead_json);
     chats.push(withoutNullFields({
@@ -1553,6 +1584,7 @@ async function buildRosterProject(
       chatSessionId: row.chat_session_id,
       ...(spawnKind ? { spawnKind } : {}),
       ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
+      ...(launchedBySessionId ? { launchedBySessionId } : {}),
       title: row.title,
       provider: live?.provider ?? sidecar?.provider ?? null,
       model: live?.model ?? sidecar?.model ?? null,
@@ -1564,6 +1596,7 @@ async function buildRosterProject(
       ...(sideChatAnswering ? { sideChatAnswering: true } : {}),
       ...(awaitingInput ? { awaitingInput: true } : {}),
       ...(row.pinned ? { pinned: true } : {}),
+      ...(startedAt ? { startedAt } : {}),
       lastActivityAt,
       lifecycleUpdatedAt,
       activityStatusChangedAt,
@@ -1580,9 +1613,12 @@ async function buildRosterProject(
       snoozedUntil: row.snoozed_until,
       snoozedAt: row.snoozed_at,
       ...(live?.nextWakeAt ? { nextWakeAt: live.nextWakeAt } : {}),
+      ...(awaitingOwnWorkAt ? { awaitingOwnWorkAt } : {}),
       // Sent even when empty: an empty list is how a client drops a mark.
       ...(Array.isArray(live?.toolUse) ? { toolUse: live.toolUse } : {}),
       ...(live?.currentTurnStartedAt ? { currentTurnStartedAt: live.currentTurnStartedAt } : {}),
+      // Sent even when 0: 0 is what enables 5m silent-turn stall detection.
+      ...(turnOpenWorkCount !== null ? { turnOpenWorkCount } : {}),
       ...(chatLog
         ? { maxSequence: chatLog.maxSequence, historyGeneration: chatLog.historyGeneration }
         : {}),

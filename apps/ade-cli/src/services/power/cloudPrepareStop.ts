@@ -1,9 +1,10 @@
 /**
  * The step before a computer stops at 0 hours, sleeps on the person's Sleep,
  * or is deleted by the server (`ade cloud prepare-stop`): interrupt running
- * chat turns and agent CLIs, then write the saved chat copy and each lane's
- * backup, so the stop that follows loses nothing a save could keep. Nothing
- * is committed or pushed.
+ * chat turns and agent CLIs, then write the saved chat copy, the account copy
+ * of each Scout that lives here (what its next home reads when this one is
+ * gone) and each lane's backup, so the stop that follows loses nothing a save
+ * could keep. Nothing is committed or pushed.
  *
  * Each chat whose turn it stops is marked (`noteCloudChatStoppedForRest`), so
  * its saved row reads Stopped, not Done, while the computer rests. Before a
@@ -54,12 +55,41 @@ function busyChats(runtimes: readonly AdeRuntime[], keepCards: boolean): { runni
   return { running: facts.length - kept, kept };
 }
 
+/**
+ * Saves the account copy of every Scout, and project CTO, hosted here, and
+ * uploads them. Each copy's own save refuses a Scout that lives elsewhere.
+ * Never throws, and never waits past `budgetMs`: the copy of the last turn
+ * is then the one the account has.
+ */
+async function saveScoutCopies(args: Pick<Parameters<typeof prepareCloudComputerToStop>[0], "runtimes" | "syncAccount" | "logger">, budgetMs: number): Promise<void> {
+  const copies = new Set(args.runtimes.flatMap((runtime) => [
+    ...(runtime.botServices?.list().map((set) => set.accountCopy) ?? []),
+    runtime.ctoAccountCopyService,
+  ]).filter((copy): copy is NonNullable<typeof copy> => Boolean(copy)));
+  if (!copies.size) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const saved = Promise.all([...copies].map((copy) => copy.save("move_out")))
+    // Twice: the first may join a sync that began before the copies were written.
+    .then(() => args.syncAccount?.())
+    .then(() => args.syncAccount?.())
+    .then(() => true)
+    .catch((error: unknown) => {
+      args.logger?.warn("cloud.prepare_stop_scouts_failed", { error: error instanceof Error ? error.message : String(error) });
+      return true;
+    });
+  const inTime = await Promise.race([saved, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), budgetMs); })]);
+  if (timer) clearTimeout(timer);
+  if (!inTime) args.logger?.warn("cloud.prepare_stop_scouts_late", { scouts: copies.size });
+}
+
 export async function prepareCloudComputerToStop(args: {
   runtimes: readonly AdeRuntime[];
   timeoutMs: number;
   logger?: { info(event: string, data?: unknown): void; warn(event: string, data?: unknown): void };
   /** A disk grow's restart: the turns keep running (they continue after it), only the chat copy is written. */
   keepTurns?: boolean;
+  /** Uploads the account's vault, where the Scouts' copies are. */
+  syncAccount?: () => Promise<unknown>;
   /** The rest save (capsules too), in the time left after the chats (`cloudRestSave.ts`). */
   saveForRest?: (budgetMs: number) => Promise<{ sessions: number; git: number; backups?: CloudBackupSaveSummary | null }>;
   /** The server deletes the computer next: freeze new work until then (`cloudDeleteFreeze.ts`). */
@@ -125,10 +155,14 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
   if (busy.kept > 0) keptCard = true;
 
   const flushMs = Math.max(2_000, deadline - Date.now());
-  const flush = await uploadPendingCloudChats(flushMs).catch((error: unknown) => {
-    args.logger?.warn("cloud.prepare_stop_flush_failed", { error: error instanceof Error ? error.message : String(error) });
-    return { uploaded: 0, remaining: -1, timedOut: true };
-  });
+  const [flush] = await Promise.all([
+    uploadPendingCloudChats(flushMs).catch((error: unknown) => {
+      args.logger?.warn("cloud.prepare_stop_flush_failed", { error: error instanceof Error ? error.message : String(error) });
+      return { uploaded: 0, remaining: -1, timedOut: true };
+    }),
+    // A little less, so a slow account never makes the chats' own answer late.
+    saveScoutCopies(args, Math.max(1_000, flushMs - 1_000)),
+  ]);
   // The stop is "prepared" when the turns ended and the chats are saved, in time.
   // The rest save below reports its own outcome (`backups`), so its time doesn't count.
   const chatsLate = Date.now() >= deadline;

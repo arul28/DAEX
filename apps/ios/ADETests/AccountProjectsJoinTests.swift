@@ -568,7 +568,7 @@ final class AccountProjectsJoinTests: XCTestCase {
       "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
       "features": ["crossProjectChat": true],
     ])
-    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "chat.approve"].map {
+    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "chat.approve", "chat.openBundle"].map {
       SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
     })
     service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
@@ -578,15 +578,20 @@ final class AccountProjectsJoinTests: XCTestCase {
       )
     })
     service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
+    // "lane-both" is in both: a folder copied with its `.ade`.
+    let lead = SessionLeadConfig(promotedAt: "2026-12-24T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
     service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: ["main", "clone"].map { id in
       RemoteRosterProject(
         projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
         booted: true, runningCount: 0, attentionCount: 0,
-        lanes: [RemoteRosterLane(id: "lane-\(id)", name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)],
+        lanes: ["lane-\(id)", "lane-both"].map {
+          RemoteRosterLane(id: $0, name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)
+        },
         chats: [
           RemoteRosterChat(
             id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
-            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil
+            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil,
+            lead: id == "clone" ? lead : nil
           ),
         ],
         repoOriginUrl: "https://github.com/owner/repo.git"
@@ -621,6 +626,53 @@ final class AccountProjectsJoinTests: XCTestCase {
       _ = await service.sendRemoteCommand(.approveSession, payload: ["sessionId": "chat-clone", "itemId": "item"])
     }
     XCTAssertEqual(chat.projectId, "clone")
+
+    // A lane both clones list goes nowhere by its id alone, and to the clone
+    // that the lane id or the caller's project names.
+    let both = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both")
+    XCTAssertThrowsError(try service.laneRepo(laneId: both))
+    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let picked = try await sent("lanes.rename") {
+      try? await service.renameLane(service.copyLaneIds(of: [clone]).laneId(both, in: clone), name: "Renamed")
+    }
+    XCTAssertEqual(picked.projectId, "clone")
+    XCTAssertEqual(picked.args?["laneId"] as? String, "lane-both")
+
+    // Settings › Sharing changes who can open a lane, so it acts only in the
+    // copy that has it: not when both do, nor when neither is known to.
+    let copies = [
+      ProjectCopyMachine(id: "", name: "Mac Studio", projectId: nil, rootPath: nil),
+      ProjectCopyMachine(repo: clone),
+    ]
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-clone"), .one(copies[1]))
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-both"), .ambiguous(machineName: "Mac Studio"))
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-nowhere"), .unknown(machineName: "Mac Studio"))
+
+    // No roster lists an archived lane. Archived in both, the copy that
+    // answered about it is not the only one.
+    let archivedId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-archived")
+    SyncLaneCheckouts.shared.note(laneId: archivedId, projectId: "clone")
+    defer { SyncLaneCheckouts.shared.clear() }
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .one(copies[1]))
+    var archived = try XCTUnwrap(laneRemoteRosterSnapshots(clone).first).lane
+    archived.id = "lane-archived"
+    try database.replaceLaneSnapshots([archived])
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .ambiguous(machineName: "Mac Studio"))
+
+    // The clone's Lead is found before its chat opens, and from either scope
+    // an open chat has; a chat of the clone names the clone for its lane.
+    XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
+    service.setCrossProjectChatScope(sessionId: "chat-clone", projectId: "clone", projectRootPath: "/clone/Repo")
+    XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
+    service.setRemoteMachineChatScope(
+      sessionId: "chat-clone", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
+    )
+    XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
+    let bundle = try await sent("chat.openBundle") {
+      _ = await service.fetchChatOpenBundle(sessionId: "chat-clone", laneId: both)
+    }
+    XCTAssertEqual(bundle.projectId, "clone")
+    XCTAssertEqual(bundle.args?["laneId"] as? String, "lane-both")
   }
 
   private func projectId(_ seed: String) -> String {

@@ -1213,23 +1213,27 @@ final class MachineFleet: ObservableObject {
     }
   }
 
-  /// Mirrors a Lead promote/customize/generate/demote into the in-memory fleet
-  /// roster immediately so open remote chats and the customize sheet read the
-  /// authoritative config without waiting for the next roster delta. When
-  /// `ifStill` is supplied, only updates rows whose current `lead` still matches.
+  /// Mirrors a Lead promote/customize/generate/demote into one project of one
+  /// machine's in-memory roster immediately, so open remote chats and the
+  /// customize sheet read the authoritative config without waiting for the next
+  /// roster delta. When `ifStill` is supplied, only updates a row whose current
+  /// `lead` still matches.
   @discardableResult
   func applyLocalSessionLeadUpdate(
     sessionId: String,
     lead: SessionLeadConfig?,
-    ifStill expectedLead: SessionLeadConfig?? = nil
+    machineKey: String,
+    projectId: String,
+    ifStill expectedLead: SessionLeadConfig?? = nil,
+    ifNonNil: Bool = false
   ) -> Bool {
-    var anyChanged = false
-    for connection in connections.values {
-      if connection.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead, ifStill: expectedLead) {
-        anyChanged = true
-      }
-    }
-    guard anyChanged else { return false }
+    guard connections[machineKey]?.applyLocalSessionLeadUpdate(
+      sessionId: sessionId,
+      lead: lead,
+      projectId: projectId,
+      ifStill: expectedLead,
+      ifNonNil: ifNonNil
+    ) == true else { return false }
     publish()
     return true
   }

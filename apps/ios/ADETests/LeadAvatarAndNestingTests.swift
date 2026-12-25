@@ -853,27 +853,27 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 1. Clean rollback when the row still holds the optimistic write.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB)
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadB)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(leadB))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 2. Newer in-flight avatar/delta must NOT be clobbered by a failed older write's rollback.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(leadB))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
 
     // 3. Failed demote (`ifStill: .some(nil)`) restores `leadA` only when still nil,
     // and never clobbers a concurrent re-promotion (`leadC`).
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil)
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
     XCTAssertNil(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(nil))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(nil))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
   }
 
@@ -1063,14 +1063,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(secondSaved.avatar.color, "#3ecf8e")
 
     // Unpicked spec in markSaved must still converge to the authoritative saved spec (no split preview/saved state).
-    let owl = try XCTUnwrap(lookupLeadCatalogItem("owl")?.spec)
+    let lightning = try XCTUnwrap(lookupLeadCatalogItem("lightning")?.spec)
     var unpickedDraft = LeadAvatarDraft(lead: firstSaved, seed: "lead-new")
     unpickedDraft.pick(color: LeadColorPreset(id: "sky", label: "Sky", hex: "#38bdf8"))
     let colorOnlyEdit = unpickedDraft
-    var owlGenerated = firstSaved
-    owlGenerated.avatar.definition = owl
-    unpickedDraft.adoptGenerated(owlGenerated, for: colorOnlyEdit)
-    XCTAssertEqual(unpickedDraft.spec.id, "owl")
+    var lightningGenerated = firstSaved
+    lightningGenerated.avatar.definition = lightning
+    unpickedDraft.adoptGenerated(lightningGenerated, for: colorOnlyEdit)
+    XCTAssertEqual(unpickedDraft.spec.id, "lightning")
     var serverSaved = colorOnlyEdit.config()
     serverSaved.avatar.definition = rocket
     unpickedDraft.markSaved(colorOnlyEdit, saved: serverSaved)
@@ -1120,6 +1120,65 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let awakePlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
     let asleepPlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
     XCTAssertNotEqual(asleepPlan.message, awakePlan.message)
+  }
+
+  @MainActor
+  func testGenerateLeadAvatarGuardsAgainstDemotedLocalAndRosterResurrection() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-lead-w51-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let db = DatabaseService(baseURL: dir)
+    let sync = SyncService(database: db)
+    defer {
+      sync.disconnect(clearCredentials: false)
+      db.close()
+      try? FileManager.default.removeItem(at: dir)
+    }
+
+    try db.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at) values
+      ('proj-1', '/tmp/p', 'P', 'main', '2026-12-24T09:00:00.000Z', '2026-12-24T09:00:00.000Z');
+    """)
+    db.setActiveProjectId("proj-1")
+    let lane = RemoteRosterLane(id: "lane-1", name: "Main", color: "#3b82f6", icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    try db.replaceLaneSnapshots([lane])
+    let initialLead = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
+    var generatedLead = initialLead
+    generatedLead.avatar.color = "#3ecf8e"
+    try db.replaceTerminalSessions([makeSession(id: "lead-1", laneId: "lane-1", lead: initialLead)])
+
+    // Active Lead accepts generated avatar update.
+    XCTAssertTrue(try db.updateSessionLeadIfNonNil(sessionId: "lead-1", to: generatedLead))
+    XCTAssertEqual(db.fetchSession(id: "lead-1")?.lead?.avatar.color, "#3ecf8e")
+
+    // After demote (`lead_json = NULL`), late generated avatar MUST NOT resurrect the Lead.
+    try db.updateSessionMeta(sessionId: "lead-1", lead: nil, clearLead: true)
+    XCTAssertNil(db.fetchSession(id: "lead-1")?.lead)
+    var lateGeneratedLead = generatedLead
+    lateGeneratedLead.avatar.color = "#f97316"
+    XCTAssertFalse(try db.updateSessionLeadIfNonNil(sessionId: "lead-1", to: lateGeneratedLead))
+    XCTAssertNil(db.fetchSession(id: "lead-1")?.lead)
+
+    // Same non-nil guard on focused roster (`ifNonNil: true`) scoped to projectId.
+    let demotedChat = RemoteRosterChat(
+      id: "lead-1", laneId: "lane-1", title: "Lead", provider: "claude", model: nil,
+      toolType: "claude-chat", status: .idle, lead: nil
+    )
+    let project = RemoteRosterProject(
+      projectId: "proj-1", rootPath: "/tmp/p", displayName: "P", iconDataUrl: nil,
+      lastOpenedAt: nil, booted: true, runningCount: 0, attentionCount: 0,
+      lanes: [], chats: [demotedChat]
+    )
+    sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
+    XCTAssertFalse(
+      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+    )
+    XCTAssertNil(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead)
+    sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: initialLead, projectId: "proj-1")
+    XCTAssertTrue(
+      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+    )
+    XCTAssertEqual(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead?.avatar.color, "#f97316")
   }
 
   private var leadThreadJSONL: String {

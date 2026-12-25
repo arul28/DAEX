@@ -49,10 +49,10 @@ export type CloudTierChangeFacts = {
   reason: string | null;
 };
 
-/** How long a change takes, as the person reads it. A move makes a new computer and copies the lane. */
+/** How long a change takes, as the person reads it. A move makes a new computer and copies this one's files: a lane, or a Scout. */
 function waitText(move: boolean): string {
   return move
-    ? "About 5 to 10 minutes: a new computer gets the lane's files, then the old one goes. Your files and chats stay."
+    ? "About 5 to 10 minutes: a new computer gets this one's files, then this one goes. Your files and chats stay."
     : "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
 }
 
@@ -190,7 +190,6 @@ export function CloudTierChangeCard({
   computer = null,
   diskOnly = false,
   onShowSizes,
-  sameKindOnly = false,
 }: {
   facts: CloudTierChangeFacts;
   account: CloudAccountState | null;
@@ -220,17 +219,8 @@ export function CloudTierChangeCard({
   diskOnly?: boolean;
   /** Disk only: "Pick a bigger size" turns the card into the size change (the owner sets `diskOnly` false). */
   onShowSizes?: (() => void) | null;
-  /** A scout's computer: only sizes of its own kind. A move between Standard and Full would leave its chat behind, and the server refuses it. */
-  sameKindOnly?: boolean;
 }) {
-  const tiers = useMemo(() => {
-    const all = cloudTiers(cloudCatalogOf(account));
-    const fromType = computer?.type === "vm" ? "vm"
-      : computer?.type === "box" ? "default"
-      : all.find((tier) => tier.id === facts.fromSizeId)?.type;
-    const kind = sameKindOnly ? fromType : undefined;
-    return kind ? all.filter((tier) => tier.type === kind) : all;
-  }, [account, computer?.type, facts.fromSizeId, sameKindOnly]);
+  const tiers = useMemo(() => cloudTiers(cloudCatalogOf(account)), [account]);
   const words = cloudUnitWords(account);
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
   const diskMode = diskOnly;
@@ -287,7 +277,7 @@ export function CloudTierChangeCard({
   const changed = to != null && to.id !== facts.fromSizeId;
   const available = cloudLaneChangesAvailable();
   const leftMilli = hoursLeftOf(account);
-  const hours = hoursText(leftMilli, to, words, cloudPricingOf(account) ? cloudAdsViewOf(account) : null);
+  const hours = hoursText(leftMilli, to, words, cloudPricingOf(account) && !computer?.cloudChatRunner ? cloudAdsViewOf(account) : null);
   const currentDiskGb = computer?.diskGb ?? null;
   // A disk never shrinks: a size whose cap is below it is refused, so it can't be started.
   const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb, fromShape);

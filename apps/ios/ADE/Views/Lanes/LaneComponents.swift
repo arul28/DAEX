@@ -259,6 +259,8 @@ struct LaneRowComputer: Equatable {
   var reconnectNote: LaneReconnectNote?
   /// Why DAEX Cloud deletes the lane's computer soon. It takes the note's place.
   var deletingSoon: String?
+  /// The folder of the computer's second copy of the project, for a lane in it.
+  var copyFolder: String?
 
   /// Nothing opens or runs there, so the whole row is dimmed.
   private var isAway: Bool { !rowState.countsOnline }
@@ -363,9 +365,10 @@ struct LaneStackCard: View, Equatable {
   }
 
   private var spokenLabel: String {
-    if computerDeleted { return "\(stackCardAccessibilityLabel), computer deleted" }
-    if let why = computer.deletingSoon { return "\(stackCardAccessibilityLabel). \(why)" }
-    return stackCardAccessibilityLabel
+    let label = stackCardAccessibilityLabel + (computer.copyFolder.map { ", in \($0)" } ?? "")
+    if computerDeleted { return "\(label), computer deleted" }
+    if let why = computer.deletingSoon { return "\(label). \(why)" }
+    return label
   }
 
   private var laneGlyphTile: some View {
@@ -397,7 +400,8 @@ struct LaneStackCard: View, Equatable {
   /// One line of muted facts, joined with dots: Archived/Primary,
   /// the PR ("Merged #1601", in its state's colour), ahead/behind, "edited"
   /// for uncommitted changes, and the branch when there is no PR. Truncates as
-  /// one line, at the branch. First what there is to say about the computer.
+  /// one line, at the branch. First what there is to say about the computer,
+  /// and the folder of a lane in its second copy of the project.
   @ViewBuilder
   private var metaLine: some View {
     if computerDeleted {
@@ -420,6 +424,9 @@ struct LaneStackCard: View, Equatable {
     var parts: [Text] = []
     if let computerWords {
       parts.append(Text(verbatim: computerWords).foregroundStyle(ADEColor.textSecondary))
+    }
+    if let folder = computer.copyFolder {
+      parts.append(Text(verbatim: folder))
     }
     if snapshot.lane.archivedAt != nil {
       parts.append(Text("Archived"))

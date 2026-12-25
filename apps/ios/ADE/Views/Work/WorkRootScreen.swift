@@ -271,8 +271,11 @@ private extension View {
 private struct WorkViewStateScopeModifier: ViewModifier {
   let filterPanelOpen: Bool
   let signature: WorkProjectViewState
+  /// The focused computer, once it has told which folders it has.
+  let checkoutsKnownOn: String?
   let autoExpandFilterKey: String
   let applyScope: () -> Void
+  let onCheckoutsKnown: () -> Void
   let onFiltersOpened: () -> Void
   let onAutoExpandFilterKeyChanged: (String) -> Void
   let persist: () -> Void
@@ -288,7 +291,13 @@ private struct WorkViewStateScopeModifier: ViewModifier {
         onAutoExpandFilterKeyChanged(next)
       }
       .onChange(of: signature) { _, _ in persist() }
-      .task { applyScope() }
+      .task {
+        applyScope()
+        if checkoutsKnownOn != nil { onCheckoutsKnown() }
+      }
+      .onChange(of: checkoutsKnownOn) { _, machineKey in
+        if machineKey != nil { onCheckoutsKnown() }
+      }
   }
 }
 
@@ -462,6 +471,8 @@ struct WorkRootSyncInputs: Equatable {
   /// answer after a reconnect can be an empty delta that moves no revision,
   /// yet it is what lets Work leave out rows whose lane no computer has.
   var rosterLiveOnConnection = false
+  /// `focusedMachineKey`, once `SyncService.focusedCheckoutsAreKnown`.
+  var checkoutsKnownOn: String?
   var chatLaunchRevision = 0
   /// Side chats opened or ended live: the rows' marks and hiding follow.
   var sideChatRevision = 0
@@ -555,6 +566,7 @@ struct WorkRootSyncInputs: Equatable {
     let activeProject = sync.activeProject
     rosterRevision = sync.rosterRevision(for: activeProject)
     rosterLiveOnConnection = sync.rosterLiveOnConnection
+    checkoutsKnownOn = sync.focusedCheckoutsAreKnown ? sync.focusedMachineKey : nil
     chatLaunchRevision = sync.chatLaunchRevision
     sideChatRevision = sync.sideChatRevision
     knownIdentitySessionIds = sync.knownIdentitySessionIds
@@ -1190,9 +1202,8 @@ struct WorkRootListScreen: View, Equatable {
     guard nextScope != workViewStateScopeKey else { return }
     if workViewStateScopeKey != nil { persistWorkViewState() }
     workViewStateScopeKey = nextScope
-    if handsOver, let machineKey = syncService.focusedMachineKey {
-      workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?.rekeyed(forFocusedMachine: machineKey)
-      showWorkViewState(currentWorkViewState.rekeyed(forFocusedMachine: machineKey))
+    if handsOver, syncService.focusedMachineKey != nil {
+      rekeyWorkViewState()
       persistWorkViewState()
       return
     }
@@ -1200,6 +1211,20 @@ struct WorkRootListScreen: View, Equatable {
     workViewStateBeforeDeeplink = nil
     transientAutoExpand = WorkTransientAutoExpandState()
     showWorkViewState(WorkViewStateStore.load(scope: nextScope))
+  }
+
+  /// The view's lane ids as the focused computer's rows name them. Until that
+  /// computer has told which folders it has, no id says if its lane is the open
+  /// project's: they all stay, and this runs again when it has.
+  func rekeyWorkViewState() {
+    guard let machineKey = syncService.focusedMachineKey else { return }
+    let areKnown = syncService.focusedCheckoutsAreKnown
+    let isOther = { (laneId: String) in !areKnown || syncService.isLaneOfOtherCheckout(laneId) }
+    workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?
+      .rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+    let current = currentWorkViewState
+    let next = current.rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+    if next != current { showWorkViewState(next) }
   }
 
   private func showWorkViewState(_ next: WorkProjectViewState) {
@@ -1349,7 +1374,7 @@ struct WorkRootListScreen: View, Equatable {
   var archivedSessionIds: Set<String> {
     resolvedWorkArchivedSessionIds(
       localStorage: archivedSessionIdsStorage,
-      chatSummaries: chatSummaries,
+      chatSummaries: effectiveChatSummaries,
       sessions: sessions + Array(optimisticSessions.values)
     )
   }
@@ -1507,15 +1532,17 @@ struct WorkRootListScreen: View, Equatable {
     workStreamGroups: [WorkStreamGroupBucket] = [],
     chatSummaries summariesOverride: [String: AgentChatSessionSummary]? = nil,
     archivedSessionIds archivedOverride: Set<String>? = nil,
-    showingArchived: Bool = false
+    showingArchived: Bool = false,
+    organization: WorkSessionOrganization
   ) {
     let result = workPruneStaleQuietOpenMarkers(
       collapsedSectionIds: collapsedSectionIds,
       laneQuietReferenceSessions: sessions,
       workStreamGroups: workStreamGroups,
-      chatSummaries: summariesOverride ?? chatSummaries,
+      chatSummaries: summariesOverride ?? effectiveChatSummaries,
       archivedSessionIds: archivedOverride ?? archivedSessionIds,
       showingArchived: showingArchived,
+      organization: organization,
       now: Date()
     )
     if !result.removedMarkers.isEmpty {
@@ -2465,6 +2492,10 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
+  private var effectiveChatSummaries: [String: AgentChatSessionSummary] {
+    sessionPresentation.mergedSessions.isEmpty ? chatSummaries : sessionPresentation.effectiveChatSummariesById
+  }
+
   private var duoBoardCards: some View {
     let _ = bookkeeping.rowCapabilities.startPass()
     let leadIds = Set(activeLeadSessions.map(\.id))
@@ -2473,7 +2504,7 @@ struct WorkRootListScreen: View, Equatable {
       .map { sessionPresentation.rowById[$0.id] ?? $0 }
     let board = duoWorkBoardColumns(
       sessions: topLevel,
-      chatSummaries: chatSummaries,
+      chatSummaries: effectiveChatSummaries,
       archivedSessionIds: archivedSessionIds,
       laneWaitingReasonByLaneId: workLaneWaitingReasonByLaneId(lanes: lanes, pullRequests: pullRequests),
       busySubagentParentIds: sessionPresentation.busySubagentParentIds
@@ -2488,7 +2519,7 @@ struct WorkRootListScreen: View, Equatable {
       leadsHeader: {
         WorkLeadsShelf(
           leads: activeLeadSessions,
-          chatSummaries: chatSummaries,
+          chatSummaries: effectiveChatSummaries,
           subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
           selectedSessionId: openRoute?.sessionId,
           duoCompact: false,
@@ -2986,7 +3017,7 @@ struct WorkRootListScreen: View, Equatable {
     .environment(\.workChatChildRoster, workChatChildRoster(
       parentId: route.sessionId,
       sessions: mergedSessions,
-      chatSummaries: chatSummaries,
+      chatSummaries: effectiveChatSummaries,
       focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     ))
@@ -3027,6 +3058,7 @@ struct WorkRootListScreen: View, Equatable {
       initialOpeningAttachments: handOver?.attachments ?? route.openingAttachments,
       initialSession: handOver?.chat.map { makeOptimisticSession(for: $0) } ?? initialSession,
       initialChatSummary: handOver?.chat
+        ?? effectiveChatSummaries[sessionId]
         ?? chatSummaries[sessionId]
         ?? workRemoteMachineRosterChat(sessionId: sessionId, in: inputs.remoteMachineRepos)?.rosterChatSummary
         ?? liveRemote?.chat.rosterChatSummary,
@@ -3326,7 +3358,7 @@ struct WorkRootListScreen: View, Equatable {
             if !activeLeadSessions.isEmpty {
               WorkLeadsShelf(
                 leads: activeLeadSessions,
-                chatSummaries: chatSummaries,
+                chatSummaries: effectiveChatSummaries,
                 subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
                 selectedSessionId: duoLayout.isWide ? openRoute?.sessionId : nil,
                 duoCompact: duoColumn,
@@ -3480,8 +3512,10 @@ struct WorkRootListScreen: View, Equatable {
       .modifier(WorkViewStateScopeModifier(
         filterPanelOpen: filterPanelOpen,
         signature: currentWorkViewState,
+        checkoutsKnownOn: inputs.checkoutsKnownOn,
         autoExpandFilterKey: workAutoExpandFilterKey,
         applyScope: { applyWorkViewStateScope() },
+        onCheckoutsKnown: rekeyWorkViewState,
         onFiltersOpened: restoreWorkViewStateAfterDeeplink,
         onAutoExpandFilterKeyChanged: { nextKey in
           transientAutoExpand.sync(filterKey: nextKey)
@@ -4697,7 +4731,7 @@ struct WorkRootListScreen: View, Equatable {
       // with a stale laneId still surface their PR shortcut.
       pullRequest: lanePrTagsByLaneId[session.laneId]
         ?? lanePrTagsByLaneId[resolvedWorkNavigationLaneId(for: session, lanes: lanes)],
-      chatSummary: chatSummaries[session.id],
+      chatSummary: effectiveChatSummaries[session.id],
       savedModel: sessionPresentation.savedModelById[session.id],
       isArchived: sessionPresentation.archivedSessionIds.contains(session.id),
       machineName: workSessionMachineName(laneId: session.laneId, options: inputs.machineFilterOptions),
@@ -4737,9 +4771,9 @@ struct WorkRootListScreen: View, Equatable {
       onDemoteToPeer: demoteSessionToPeer,
       onPromoteToSubagent: promoteSessionToSubagent,
       parentChatTitle: workParentChatRowId(
-        chatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+        effectiveChatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
       ).flatMap { parentId in
-        chatSummaries[parentId]?.title
+        effectiveChatSummaries[parentId]?.title
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       },

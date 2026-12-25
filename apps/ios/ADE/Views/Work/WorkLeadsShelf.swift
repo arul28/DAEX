@@ -945,13 +945,9 @@ struct WorkLeadCustomizeSheet: View {
         var lastObserved: SessionLeadConfig?
         var hasObserved = false
         for await machines in fleet.$machines.values {
-          let focusedKey = syncService.focusedMachineKey
           var found: SessionLeadConfig?
-          for machine in machines where machine.machineKey != focusedKey && !machine.usesSavedProjects {
-            if let chat = machine.projects.lazy.flatMap(\.chats).first(where: { $0.id == sessionId }) {
-              found = chat.lead
-              break
-            }
+          if case .listed(let lead) = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines) {
+            found = lead
           }
           if hasObserved && found == lastObserved { continue }
           hasObserved = true

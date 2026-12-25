@@ -2246,6 +2246,9 @@ class PhysicalSession {
     stopAudio();
     lease_.reset();
     capture_.stop();
+    // The host reports a locked screen as shared. While Windows is locked this
+    // marks the restore pending, and check() finishes it after unlock.
+    restoreDisplayFit();
     if (!wasLocked && target_.has_value() && !ended_) {
       output_.write(eventLine("physical.changed", snapshot()));
     }

@@ -19,7 +19,12 @@ import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
-import { nextScheduledWakeDeadlineMs, nextTurnStallDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
+import {
+  nextScheduledWakeDeadlineMs,
+  nextSessionStaleDeadlineMs,
+  nextTurnStallDeadlineMs,
+  scheduledWakeState,
+} from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -427,7 +432,7 @@ export function partitionRosterForBoard(
     // it would otherwise sit in, including Running — but it YIELDS to a raised
     // hand. A needs_you row is filed normally even while snoozed, which
     // keeps "Until I'm asked" honest.
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     const filingBucket = effectiveFilingBuckets.get(session.id)
       ?? sessionFilingBucket(session, nowMs);
     if (filingBucket === "snoozed") {
@@ -508,7 +513,7 @@ export function appendForeignMachinesToBoard(args: {
     const remainingDone: TerminalSessionSummary[] = [];
     for (const session of buckets.done) {
       if (combinedBusyParents.has(session.id)) {
-        const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+        const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, args.nowMs)).phase;
         if (phase === "ready" || phase === "idle") {
           buckets.waiting.push(session);
           waitingReasons.set(session.id, "subagent");
@@ -591,14 +596,14 @@ export function buildWorkBoardModel(args: {
   const failed: TerminalSessionSummary[] = [];
   const ended: TerminalSessionSummary[] = [];
   for (const session of args.endedFiltered) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     (phase === "failed" ? failed : ended).push(session);
   }
 
   for (const session of args.snoozedFiltered) {
     // The host never files a failure as snoozed (`buildRosterItems`), so a
     // snoozed failure stays in Needs you here too, or the counts disagree.
-    if (sessionCanonicalUiState(canonicalInputFromSummary(session)).phase === "failed") {
+    if (sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase === "failed") {
       failed.push(session);
       continue;
     }
@@ -1622,17 +1627,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   );
   const filingNowMs = useMemo(() => {
     // The epoch is a deadline tick; reading it makes this clock refresh when a
-    // snooze expires even if the roster array retains its identity. Reading the
-    // route also refreshes it when Work is re-entered after a deadline elapsed
-    // while the page was parked on another tab (the timer is intentionally
-    // disabled off-route). Reading the roster refreshes it when a row arrives
-    // after its wake turned overdue, because the timer never fires for a
-    // deadline that has already passed.
+    // snooze expires even if the roster array retains its identity. Reading
+    // `listShown` also refreshes it when Work or the held sidebar becomes
+    // visible after a deadline elapsed while parked off-route (the timer is
+    // intentionally disabled while hidden). Reading the roster refreshes it
+    // when a row arrives after its wake turned overdue, because the timer never
+    // fires for a deadline that has already passed.
     void snoozeEpoch;
-    void isWorkRoute;
+    void listShown;
     void allKnownSessions;
     return Date.now();
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, listShown, snoozeEpoch]);
   const effectiveFilingBuckets = useMemo(
     () => effectiveSessionFilingBuckets(allKnownSessions, filingNowMs),
     [allKnownSessions, filingNowMs],
@@ -3925,8 +3930,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     settledFiltered,
     snoozedFiltered,
   } = useMemo(
-    () => partitionRosterForBoard(chipFiltered, effectiveFilingBuckets, Date.now()),
-    [chipFiltered, effectiveFilingBuckets],
+    () => partitionRosterForBoard(chipFiltered, effectiveFilingBuckets, filingNowMs),
+    [chipFiltered, effectiveFilingBuckets, filingNowMs],
   );
 
   /**
@@ -3965,30 +3970,31 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   );
 
   // Exactly one timer, armed only while something is snoozed, parked on a
-  // scheduled wake, or mid-turn with a turn-stall deadline, firing at the
-  // soonest deadline (clamped so a 100-year "until I'm asked" snooze can't
-  // overflow setTimeout). A wake's deadline is when it turns overdue and a
-  // subagent's turn-stall deadline is when it stops keeping a resting parent
-  // in Waiting; both move the affected card out of Waiting. No polling and no
-  // document-level listener.
+  // scheduled wake, mid-turn with a turn-stall deadline, or approaching the 3h
+  // stale bar (`SESSION_STALE_AFTER_MS`), firing at the soonest deadline
+  // (clamped so a 100-year "until I'm asked" snooze can't overflow setTimeout).
+  // A wake's overdue deadline and a subagent's turn-stall / stale deadlines
+  // move the affected card out of Waiting. No polling and no document-level
+  // listener.
   //
   // Reads the complete Work roster, NOT a filtered view, on purpose: a snoozed
-  // row or stalled subagent hidden by search, lane, status chips, or a
+  // row or stalled/stale subagent hidden by search, lane, status chips, or a
   // foreign-machine slice must still schedule its own wake so its filing
   // bucket and Board Waiting column stay fresh when visible.
   useEffect(() => {
-    if (!isWorkRoute) return undefined;
+    if (!listShown) return undefined;
     const deadlines = [
       nextSnoozeDeadlineMs(allKnownSessions, filingNowMs),
       nextScheduledWakeDeadlineMs(allKnownSessions, filingNowMs),
       nextTurnStallDeadlineMs(allKnownSessions, filingNowMs),
+      nextSessionStaleDeadlineMs(allKnownSessions, filingNowMs),
     ].filter((value): value is number => value != null);
     if (deadlines.length === 0) return undefined;
     const deadlineMs = Math.min(...deadlines);
     const delay = Math.min(Math.max(deadlineMs - Date.now() + 50, 250), SNOOZE_TICK_MAX_DELAY_MS);
     const timer = window.setTimeout(() => setSnoozeEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [allKnownSessions, filingNowMs, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, filingNowMs, listShown, snoozeEpoch]);
 
   const sessionsGroupedByLane = useMemo(() => {
     if (sessionListOrganization !== "by-lane") return null;

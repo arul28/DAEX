@@ -129,10 +129,14 @@ registerAccountOwnedCache("cloud: saved chats sync state", () => {
   wakeHolds.clear();
   lastReadAtMs = 0;
   lastReadProjectKey = null;
+  readSucceeded();
 });
 
 const REFRESH_DEBOUNCE_MS = 500;
 const MIN_REFRESH_INTERVAL_MS = 30_000;
+/** After a failed read the next request waits only this long. */
+const FAILED_READ_PAUSE_MS = 5_000;
+const MAX_FAILED_READ_RETRIES = 3;
 
 export type SavedChatsContext = {
   connections: readonly RemoteRuntimeConnectionStatus[];
@@ -142,7 +146,7 @@ export type SavedChatsContext = {
   machineKey?: string | null;
   /** The folder's project id on that computer when `projectKey` is null, to exclude chats from other projects. */
   projectId?: string | null;
-  /** False once the window hid, or moved to another project: an answer for this read is then dropped. */
+  /** False once the window hid, or moved to another project or account: an answer for this read is then dropped. */
   isActive: () => boolean;
 };
 
@@ -158,6 +162,8 @@ let lastReadAtMs = 0;
 /** The project that read was for: another project's tab reads at once. */
 let lastReadProjectKey: string | null = null;
 let inFlight = false;
+let failedReads = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 /** A forced read is waiting in the debounce. */
 let forcePending = false;
 /** A read asked for while one was running (a project switch); it runs next. */
@@ -282,6 +288,7 @@ export function scheduleCloudSavedChatsRefresh(context: () => SavedChatsContext,
     if (!adeCloudEnabled()) return;
     const next = context();
     if (!force && savedChatsScopeKey(next) === lastReadProjectKey && Date.now() - lastReadAtMs < MIN_REFRESH_INTERVAL_MS) return;
+    if (force) failedReads = 0;
     void refreshCloudSavedChats(next);
   }, REFRESH_DEBOUNCE_MS);
 }
@@ -390,7 +397,8 @@ const SAVED_CHATS_MAX_PAGES = 10;
 /**
  * Follow remaining saved-chat pages from an initial page (`overview.chats` or
  * `bridge.list`), deduplicating by `(machineKey, chatId)` keeping the newer
- * copy. A page that fails after the first keeps what the earlier pages read.
+ * copy. A page that fails after the first keeps what the earlier pages read,
+ * and says so (`partMissing`).
  */
 async function paginateSavedChats(
   bridge: NonNullable<NonNullable<Window["ade"]["cloud"]>["savedChats"]>,
@@ -398,11 +406,12 @@ async function paginateSavedChats(
   initialChats: readonly CloudSavedChatRow[],
   initialCursor: string | null,
   maxContinuationPages: number,
-): Promise<{ chats: CloudSavedChatRow[]; nextCursor: string | null }> {
+): Promise<{ chats: CloudSavedChatRow[]; partMissing: boolean }> {
   let cursor: string | null = initialCursor;
   if (!cursor) {
-    return { chats: [...initialChats], nextCursor: null };
+    return { chats: [...initialChats], partMissing: false };
   }
+  let partMissing = false;
   const merged = new Map<string, CloudSavedChatRow>();
   const recordRow = (row: CloudSavedChatRow): void => {
     const key = `${row.machineKey.toLowerCase()}\u0000${row.chatId}`;
@@ -418,11 +427,14 @@ async function paginateSavedChats(
       console.warn("[cloud] a later saved chats page failed; the list keeps the pages read", error instanceof Error ? error.message : String(error));
       return null;
     });
-    if (!next) break;
+    if (!next) {
+      partMissing = true;
+      break;
+    }
     for (const row of next.chats) recordRow(row);
     cursor = next.nextCursor;
   }
-  return { chats: [...merged.values()], nextCursor: cursor };
+  return { chats: [...merged.values()], partMissing };
 }
 
 /**
@@ -506,6 +518,36 @@ function stillWanted(context: SavedChatsContext): boolean {
   return false;
 }
 
+function cancelRetry(): void {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function readSucceeded(): void {
+  failedReads = 0;
+  cancelRetry();
+}
+
+/**
+ * A read that failed, or a part of it, does not use up the 30 s wait. A
+ * computer that went away asks only once, and the person may only look at the
+ * window: a few tries follow by themselves. After them the wait counts again,
+ * so a part that always fails is not read at every focus.
+ */
+function readFailed(context: SavedChatsContext): void {
+  if (!stillWanted(context)) return;
+  failedReads += 1;
+  cancelRetry();
+  if (failedReads > MAX_FAILED_READ_RETRIES) return;
+  lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    // A newer request is on its way already.
+    if (timer || inFlight || !context.isActive() || !adeCloudEnabled()) return;
+    void refreshCloudSavedChats(context);
+  }, FAILED_READ_PAUSE_MS * failedReads);
+}
+
 export async function refreshCloudSavedChats(context: SavedChatsContext): Promise<void> {
   const bridge = window.ade?.cloud?.savedChats;
   if (inFlight) {
@@ -518,6 +560,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   if (!stillWanted(context)) return;
   inFlight = true;
   lastReadAtMs = Date.now();
+  // Each project gets its own tries after a failed read.
+  if (scopeKey !== lastReadProjectKey) failedReads = 0;
   lastReadProjectKey = scopeKey;
   // Deletes confirmed after this tick are newer than this read's answer.
   const startTick = deleteTick;
@@ -525,9 +569,14 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // Read the project's DAEX Cloud overview first when keyed by repository: it
     // already includes the first page of saved chats alongside lanes, sessions,
     // and Git summaries. For a repo-less resting cloud folder, list by machineKey.
-    const overview = context.projectKey ? await readProjectOverview(context.projectKey) : null;
+    let overviewFailed = false;
+    const overview = await readProjectOverview(context.projectKey).catch((error: unknown) => {
+      console.warn("[cloud] the project overview read failed", error instanceof Error ? error.message : String(error));
+      overviewFailed = true;
+      return null;
+    });
     if (!stillWanted(context)) return;
-    let list: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null;
+    let list: { chats: CloudSavedChatRow[]; partMissing: boolean } | null;
     if (overview && Array.isArray(overview.chats)) {
       // Overview carries a smaller first page (50 rows vs 500), so allow a full
       // `SAVED_CHATS_MAX_PAGES` continuation budget to preserve 5,000+ chat coverage.
@@ -539,7 +588,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const first = await bridge.list(firstQuery);
       list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor, SAVED_CHATS_MAX_PAGES - 1) : null;
     }
-    if (!stillWanted(context) || !list) return;
+    if (!list) return readFailed(context);
+    if (!stillWanted(context)) return;
     // A CTO or scout whose home is a DAEX Cloud computer has its chat saved with
     // the others, and a saved row does not say whose it is; its scout does. It
     // is read on the scout's own page, so it lists nowhere here.
@@ -1059,9 +1109,13 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     }
     if (emptied.length) store.dropCrossMachineLanes(emptied);
     forgetChangesBefore(startTick);
+    // The list shows what could be read. The rest (older chats, or the project's lanes) comes with the next try.
+    if (overviewFailed || list.partMissing) readFailed(context);
+    else readSucceeded();
   } catch (error) {
-    // Keep what the list last showed; the next focus or connection change reads again.
+    // Keep what the list last showed.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
+    readFailed(context);
   } finally {
     inFlight = false;
     const next = queuedContext;
@@ -1108,16 +1162,10 @@ function addRestingLaneFacts(machineId: string, lanes: readonly CloudLaneOvervie
   });
 }
 
-/** The project's ADE Cloud overview from the account, or null (an older server or ADE, or a failed read). */
+/** The project's ADE Cloud overview from the account, or null (an older server or ADE). A failed read throws. */
 async function readProjectOverview(projectKey: string | null): Promise<CloudProjectOverview | null> {
   const read = window.ade?.adeCloud?.projectOverview;
-  if (!read || !projectKey) return null;
-  try {
-    return await read({ origin: projectKey });
-  } catch (error) {
-    console.warn("[cloud] the project overview read failed", error instanceof Error ? error.message : String(error));
-    return null;
-  }
+  return read && projectKey ? await read({ origin: projectKey }) : null;
 }
 
 type SavedLaneColor = { color: string; at: number };

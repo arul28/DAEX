@@ -2942,6 +2942,35 @@ final class DatabaseService {
     }
   }
 
+  /// Persist a generated Lead avatar only while the row is still a Lead
+  /// (`lead_json is not null`), so an in-flight `generateLeadAvatar` reply can
+  /// never resurrect a Lead that was demoted locally or via sync.
+  @discardableResult
+  func updateSessionLeadIfNonNil(
+    sessionId: String,
+    to lead: SessionLeadConfig
+  ) throws -> Bool {
+    let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedSessionId.isEmpty else { return false }
+    guard let encoded = SessionLeadConfigCoding.encode(lead) else {
+      throw sqliteError("Failed to encode Lead config for session \(trimmedSessionId).")
+    }
+    return try withLock {
+      guard db != nil else { return false }
+      let changed = try execute(
+        "update terminal_sessions set lead_json = ? where id = ? and lead_json is not null"
+      ) { statement in
+        try self.bindText(encoded, to: statement, index: 1)
+        try self.bindText(trimmedSessionId, to: statement, index: 2)
+      }
+      if changed > 0 {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+        return true
+      }
+      return false
+    }
+  }
+
   /// Optimistic local write for Workstream Group membership
   /// (`terminal_sessions.work_group_json`). The host's `session.setWorkGroup`
   /// is the source of truth and reconciles over sync; writing here first keeps

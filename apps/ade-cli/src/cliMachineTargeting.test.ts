@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMultiProjectRpcRequestHandler } from "./multiProjectRpcServer";
-import { buildCliPlan, parseCliArgs, runCli } from "./cli";
+import { CLOUD_ON_COMPUTER_PLANS, buildCliPlan, parseCliArgs, runCli } from "./cli";
 import { runMachineHealth } from "./cliCloudHealth";
 import { cloudDeleteFreezeRefusal, freezeCloudComputerForSleep, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import {
@@ -22,6 +22,8 @@ import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../desktop/src/shared/pendingInputCommand";
 import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
 import { commandFlag, parseCommandLine } from "../../desktop/src/shared/shell";
+import { adoptScoutsCommand, scoutAdoptionOf } from "../../account-directory/src/cloud/computerCommands";
+import type { CloudScoutHandoffResult } from "./services/bots/cloudScoutHandoff";
 
 /**
  * A request sent to another machine through this machine's brain. The brain is
@@ -224,9 +226,10 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   expect(new Set(registered)).toEqual(new Set([main]));
 });
 
-it.each(["the other folder", "it"])("says that a clone here was not read while its disk does not answer, when the command names %s", async (named) => {
+it.each(["the other folder", "it", "its path"])("says that a clone here was not read while its disk does not answer, when the command names %s", async (named) => {
   const { main, second, registered, list } = await serveClones({ slow: "second" });
-  expect((await list("--project-root", named === "it" ? secondId : main)).filter(([machine]) => machine === "Here")).toEqual([
+  const target = { "the other folder": main, it: secondId, "its path": second }[named]!;
+  expect((await list("--project-root", target)).filter(([machine]) => machine === "Here")).toEqual([
     ["Here", "repo", "here-main"],
     ["Here", "repo", "shared"],
     ["Here", `repo (${second})`, `the disk of ${second} is not answering; try again`],
@@ -293,6 +296,20 @@ it("reads the clone that is here, and every other machine, while the main folder
   expect(await list("--project-root", goneId)).toEqual([...here, unpluggedRow(), box, ["Nas", goneId, "box-main"]]);
   expect(await list("--project-root", main)).toEqual([...here, box, ["Nas", null, "box-main"]]);
   expect((await list("--project-root", "example/repo")).slice(0, 3)).toEqual([...here, box]);
+  // Its path, a lane in it, a link to it and a shell that stands there name the same folder. None is looked at.
+  const gone = path.join(dir, "gone");
+  const byPath = [...here, unpluggedRow(), box, ["Nas", null, "box-main"]];
+  expect(await list("--project-root", gone)).toEqual(byPath);
+  expect(await list("--project-root", path.join(gone, ".ade", "worktrees", "lane"))).toEqual(byPath);
+  const link = path.join(dir, "link-to-gone");
+  fs.symlinkSync(gone, link, "junction");
+  expect(await list("--project-root", link)).toEqual(byPath);
+  vi.stubEnv("ADE_PROJECT_ROOT", gone);
+  try {
+    expect(await list()).toEqual(byPath);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it.each(["only", "every"] as const)("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in (%s folder)", async (unplugged) => {
@@ -301,6 +318,7 @@ it.each(["only", "every"] as const)("reads the other machine's only clone while 
   expect((await list("--project-root", "example/repo")).slice(0, 2)).toEqual(read);
   // Nas sent no project list, and the id means nothing there: it is asked by the repository's address.
   expect(await list("--project-root", goneId)).toEqual([...read, ["Nas", goneId, "box-main"]]);
+  expect(await list("--project-root", path.join(dir, "gone"))).toEqual([...read, ["Nas", null, "box-main"]]);
 });
 
 it("runs a command that names a repository in its clone here, never in a Git worktree registered as a project", async () => {
@@ -1384,5 +1402,37 @@ describe("daex new chat --machine cloud", () => {
     expect(sent).toEqual([]);
     await run();
     expect(sent[1]!.args.launch.launchId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+});
+
+// The account server deletes the old computer on this command's answer, and it changes where the person's Scouts live.
+describe("cloud adopt-scouts, as the account server runs it on a move's new computer", () => {
+  it("takes over what the server names, answers what the server reads, and does nothing for an agent, a connected app or another computer", async () => {
+    const own = `bot_${"a".repeat(26)}`;
+    const command = adoptScoutsCommand({ jobId: "6f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f", fromInstanceId: "abcde12345", fromMachineKey: "mk_old", fromDeviceId: "dev-old", ownScoutId: own, sizeId: "xlarge", sourceGone: true });
+    const [name, ...args] = /ade cloud (adopt-scouts [^>]*) >/.exec(command)![1]!.trim().split(" ");
+    const plan = CLOUD_ON_COMPUTER_PLANS.get(name!)!([name!, ...args]);
+    if (plan.kind !== "execute") throw new Error("not run on the computer");
+    const { method, params } = plan.steps[0]!;
+    const adoptCloudScouts = vi.fn(async (): Promise<CloudScoutHandoffResult> => ({ ok: true, scouts: [own as never], warnings: ["wakes"] }));
+    const run = async (identity: Record<string, unknown>, asked = params, peer: { peerDeviceId?: string } = {}) => {
+      const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: { list: () => [] } as never, adoptCloudScouts, ...peer });
+      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity } });
+      const result = await handler({ jsonrpc: "2.0", id: 2, method, params: asked as never }).finally(() => handler.dispose());
+      return scoutAdoptionOf(`${plan.rawOutput!(result).stdout}exit ${plan.exitCodeFromResult!(result)}`);
+    };
+
+    await expect(run({ role: "agent", chatSessionId: "chat-1" })).rejects.toThrow(/agent/);
+    await expect(run({ role: "cto", remoteMcpConnectionId: "app-1" })).rejects.toThrow(/server/);
+    await expect(run({ role: "cto" }, params, { peerDeviceId: "dev-phone" })).rejects.toThrow(/server/);
+    await expect(run({ role: "cto" }, {})).rejects.toThrow();
+    expect(adoptCloudScouts).not.toHaveBeenCalled();
+
+    expect(await run({ role: "cto" })).toEqual({ kind: "done", scouts: [own], warnings: ["wakes"] });
+    expect(adoptCloudScouts.mock.calls).toEqual([[{ from: { instanceId: "abcde12345", machineKey: "mk_old", deviceId: "dev-old" }, sizeId: "xlarge", ownScoutId: own, sourceGone: true }]]);
+    for (const retry of [true, false]) {
+      adoptCloudScouts.mockResolvedValueOnce({ ok: false, retry, error: "its chat\ndidn't arrive" });
+      expect(await run({ role: "cto" })).toEqual({ kind: "failed", retry, error: "its chat\ndidn't arrive" });
+    }
   });
 });

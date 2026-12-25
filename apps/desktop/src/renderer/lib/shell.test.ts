@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { quotePrintedWord } from "../../shared/shell";
 import { commandArrayToLine, commandArrayToWindowsShellLine, parseCommandLine, quoteShellArg } from "./shell";
 
 describe("shell helpers", () => {
@@ -100,6 +101,19 @@ describe("shell helpers", () => {
       expect(commandArrayToWindowsShellLine(argv, { kind: "powershell", shellPath }), shellPath).toBe(line);
     }
   });
+
+  // cmd.exe and PowerShell act on these with no space near them, and the command is pasted at one of the two.
+  it.each(["C:\\Dev\\r&d\\app", "a|b", "a(b)", "a;b", "a,b", "--name=x", "=foo", "@app", "100%", "it's", "C:\\my app\\"])(
+    "quotes %s in a printed Windows command",
+    (word) => {
+      const printed = quotePrintedWord(word, "win32");
+      expect(printed).toMatch(/^".*"$/);
+      expect(parseCommandLine(printed, { platform: "win32" })).toEqual([word]);
+      for (const plain of ["--project-root", "C:\\Users\\RUNNER~1\\app", "C:/dev/app@2", "D:\\Développement"]) {
+        expect(quotePrintedWord(plain, "win32")).toBe(plain);
+      }
+    },
+  );
 
   it("uses ANSI-C $'...' quoting for posix args with embedded newlines", () => {
     // Plain double-quotes would preserve the \n literally, but when the

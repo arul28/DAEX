@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { projectCtoBotId } from "./botMigration";
+import { cloudMoveSendRefusal } from "../power/cloudMoveMark";
 import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import {
   configureExternalChatStore,
@@ -29,6 +30,7 @@ const cloudHome = (ids: { instanceId: string | null; deviceId: string | null; ma
 const dirs: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -37,7 +39,7 @@ type ChatFake = Record<string, (...args: never[]) => unknown>;
 function setup(
   rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; homeDeviceId?: string; texts?: true } }[],
   chat: ChatFake | null = null,
-  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"] } = {},
+  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"]; moveRefusal?: BotHostRouterDeps["moveRefusal"] } = {},
 ) {
   const bots = new Map(rows.filter((row) => !row.deleted).map((row) => [row.id, {
     id: row.id,
@@ -88,6 +90,7 @@ function setup(
     cloudApi: async () => (options.cloudApi ?? null) as never,
     serverVersion: "test",
     ...(options.texts ? { texts: options.texts } : {}),
+    ...(options.moveRefusal ? { moveRefusal: options.moveRefusal } : {}),
     stateDir,
     logger: { info: () => {}, warn: () => {} } as never,
   });
@@ -384,6 +387,31 @@ describe("asks kept for a resting cloud home", () => {
     fs.writeFileSync(file, "");
     const blocked = setup(rows, null, { cloudApi: { sendChatMessage }, stateDir: path.join(file, "state") });
     await expect(blocked.router.port.ask(cloudAsk("r2"))).resolves.toMatchObject({ accepted: false, code: "home_offline" });
+  });
+
+  it("starts no turn while DAEX Cloud moves the scout's computer: the caller hears it is moving, and an ask waits with the files that move", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moving-"));
+    dirs.push(adeHome);
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcde12345");
+    const mark = path.join(adeHome, "cloud", "moving.json");
+    fs.mkdirSync(path.dirname(mark));
+    fs.writeFileSync(mark, JSON.stringify({ until: Date.now() + 60_000 }));
+    const turn = vi.fn(async (input: { requestId?: string }) => ({ accepted: true, requestId: input?.requestId, delivery: "now" }));
+    const chat = new Proxy({} as ChatFake, { get: (_target, name) => (name === "then" ? undefined : turn) });
+    const { router, stateDir } = setup([{ id: SCOUT, home: machineHome(HERE), status: { sessionId: "chat-1", homeDeviceId: HERE } }], chat, { moveRefusal: () => cloudMoveSendRefusal(adeHome) });
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+
+    for (const method of ["ask", "chat.send", "chat.startScout", "chat.steer", "chat.approve", "chat.respondToInput", "chat.recoverTurn", "chat.startCodexRealtime"]) {
+      await expect(router.call({ botId: SCOUT, method, args: cloudAsk("r0") }, person), method).rejects.toMatchObject({ code: "computer_moving" });
+    }
+    await expect(router.port.ask(cloudAsk("r1"))).resolves.toMatchObject({ accepted: true });
+    await router.flushDeferred();
+    const kept = () => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8")).map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
+    expect([turn.mock.calls.length, kept()]).toEqual([0, ["r1"]]);
+
+    fs.rmSync(mark);
+    await router.flushDeferred();
+    expect([turn.mock.calls.map(([input]) => input.requestId), kept()]).toEqual([["r1"], []]);
   });
 
   it("uses caller-supplied launchId for chat.startScout and never reuses a cancelled in-flight launch", async () => {

@@ -184,9 +184,12 @@ Small unless the person picks another, kept as `sizeId` on the cloud home and
 sent with the start. Afterwards Settings › Computer shows its size and changes
 it. A scout that moved off DAEX Cloud while its computer is still there goes
 back to that one (`CloudInstance.botId`), so the Move sheet shows its size
-instead of asking. A Standard computer of a
-scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
-resize within its kind works. A turn that fails on its sign-in names the scout's own
+instead of asking. A size of the other kind (Standard or Full) moves the scout
+to a new computer with its whole chat, memory, routines, texts and sign-ins; the
+account server runs that move
+([A move takes its scouts along](../ade-cloud/README.md#a-move-takes-its-scouts-along)),
+and an older app that copies the files itself still gets 409
+`bot_move_unsupported`. A turn that fails on its sign-in names the scout's own
 computer, and the strip above the composer opens the settings page that signs in
 there (`ChatPaneScope.openProviderSignIn`). Work already running on the old
 computer stays there.

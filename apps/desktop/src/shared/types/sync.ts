@@ -1527,6 +1527,30 @@ export type SyncRosterChat = {
    */
   toolUse?: SessionToolUse[];
   currentTurnStartedAt?: string | null;
+  /**
+   * Stable chat creation timestamp (`TerminalSessionSummary.startedAt`), so
+   * Created-mode sort order does not mutate on every message. Optional: older
+   * hosts omit it.
+   */
+  startedAt?: string | null;
+  /**
+   * Passive attribution for `--no-parent` launched chats (`launchedBySessionId`),
+   * so cross-machine coordinator deferral and launcher folding match local lists.
+   * Optional: older hosts omit it.
+   */
+  launchedBySessionId?: string | null;
+  /**
+   * Live Jev coordinator verdict (`awaitingOwnWorkAt`) on booted hosts, so
+   * cross-machine coordinators fold while waiting on busy launched chats.
+   * Optional: older hosts omit it.
+   */
+  awaitingOwnWorkAt?: string | null;
+  /**
+   * Open work count for a live foreground turn (`turnOpenWorkCount`, where `0`
+   * enables 5-minute silent-turn stall detection on cross-machine chats).
+   * Absent when not in a live turn or on older hosts.
+   */
+  turnOpenWorkCount?: number | null;
 };
 
 export type SyncRosterLane = {

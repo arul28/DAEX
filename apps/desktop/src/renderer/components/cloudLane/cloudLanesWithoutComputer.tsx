@@ -461,7 +461,7 @@ export function onlyChatsLeftSentence(count: number): string {
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
-  const runnerWarning = borrowedRunnersWarningForLanes([row.laneId], "lane", row.sessions);
+  const runnerWarning = borrowedRunnersWarningForLanes([], "lane", row.sessions, [row.laneId]);
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
     message: borrowedLead(

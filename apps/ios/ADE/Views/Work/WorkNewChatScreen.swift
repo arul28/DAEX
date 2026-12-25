@@ -1242,9 +1242,11 @@ struct WorkNewChatScreen: View {
   }
 
   private func remoteRepo(machineKey: String) -> WorkRemoteMachineRepo? {
-    workParseRemoteLaneId(selectedLaneId)?.machineKey == machineKey
-      ? syncService.remoteLaneRepo(laneId: selectedLaneId)
-      : syncService.remoteLaneRepo(machineKey: machineKey)
+    // A lane two copies have, named by neither: the machine's main copy, whose
+    // lanes the person then picks from.
+    (workParseRemoteLaneId(selectedLaneId)?.machineKey == machineKey
+      ? syncService.remoteLaneRepo(laneId: selectedLaneId) : nil)
+      ?? syncService.remoteLaneRepo(machineKey: machineKey)
   }
 
   /// ADE Cloud takes files through the account server, so it needs no
@@ -2269,8 +2271,13 @@ struct WorkNewChatScreen: View {
         timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
       )
       guard isCurrent() else { return }
-      let read = snapshots.map(\.lane).filter { $0.archivedAt == nil }
+      let read = syncService.pickerLanes(snapshots.map(\.lane), in: repo)
       remoteLanes = read
+      // The picked lane's id names its copy only while another one has it too.
+      if let picked = workParseRemoteLaneId(selectedLaneId), picked.checkoutProjectId == repo.projectId,
+         let now = read.first(where: { workParseRemoteLaneId($0.id)?.laneId == picked.laneId }) {
+        selectedLaneId = now.id
+      }
       // A lane picked since the read began is newer than what the caller asked.
       let keeps = keepSelection || lanePickGeneration != lanePick
       if !keeps || !read.contains(where: { $0.id == selectedLaneId }) && !isAutoCreateLane {

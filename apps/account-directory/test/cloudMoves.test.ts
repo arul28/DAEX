@@ -1,6 +1,14 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, moveFitReadCommand } from "../src/cloud/computerCommands";
-import type { CloudMoveRecord } from "../src/cloud/contract";
+import {
+  CLOUD_SCOUTS_TO_TAKE_FILE, MOVE_EXIT_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, adoptScoutsCommand, landScoutsCommand, leaveScoutsToTakeCommand, moveArchiveUrl, moveCopyProblem,
+  moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf, stopTakingScoutsCommand,
+} from "../src/cloud/computerCommands";
+import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudMoveRecord } from "../src/cloud/contract";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { runCloudMoves } from "../src/cloud/moves";
 import { createCloudProvider } from "../src/cloud/provider";
@@ -597,18 +605,28 @@ describe("one thing at a time on a computer", () => {
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${TARGET}/move`, { moveId: MOVE.replace(/^./, "7"), to: "full", sizeId: "large" })).status).toBe(201);
   });
 
-  it.each<[string, () => Promise<Response>]>([
-    ["a server move", () => start()],
-    ["an app's own move", () => appMove()],
-  ])("%s never takes a scout's computer to the other kind, which would leave its chat behind", async (_label, send) => {
+  it("an app's own move never takes a scout's computer to the other kind, which would leave its chat behind", async () => {
     seedLarge(10);
     harness.exec("update cloud_computers set disk_gb = 20");
     harness.insert("cloud_bot_computers", { instance_id: INSTANCE, user_id: OWNER, bot_id: "scout-1", launched: 1, created_at: NOW });
 
-    const response = await send();
+    const response = await appMove();
 
     expect([response.status, (await refusal(response)).code]).toEqual([409, "bot_move_unsupported"]);
     expect(providerCalls(harness, /POST .*\/instances$/)).toEqual([]);
+  });
+
+  it.each<[string, Response, number]>([
+    ["has a Scout the person moved onto it", Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: [{ botId: "scout-1", instanceId: null, machineKey: "MK_source" }] }] }), 409],
+    ["may have one, while the account can't say", Response.json({ ok: false }, { status: 503 }), 503],
+    ["has none", Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: [{ botId: "scout-1", instanceId: "elsewhere", machineKey: "mk_other" }] }] }), 201],
+  ])("an app's own move of a lane's computer to the other kind, which %s", async (_label, answer, status) => {
+    seedLarge(10);
+    harness.exec("update cloud_computers set disk_gb = 20");
+    Object.assign(harness.env, { PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "directory-secret", ACTIVITY_RELAY: { fetch: async () => answer } });
+
+    expect((await appMove()).status).toBe(status);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(status === 201 ? 1 : 0);
   });
 
   it.each<[string, string, Row]>([
@@ -819,5 +837,529 @@ describe("one thing at a time on a computer", () => {
 
     expect([response.status, (await refusal(response)).code]).toEqual([409, code]);
     expect(harness.rows("select job_id from cloud_jobs where kind = 'move'")).toEqual([]);
+  });
+});
+
+describe("a move of a computer a Scout lives on", () => {
+  const SCOUT = `bot_${"a".repeat(26)}`;
+  const GUEST = `bot_${"b".repeat(26)}`;
+  const LAUNCH = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+  /** Where the account says each live Scout lives. `null`: the account doesn't answer. */
+  let homes: Array<{ botId: string; instanceId?: string; machineKey?: string; deviceId?: string }> | null;
+  /** What `ade cloud adopt-scouts` does and prints on a computer. */
+  let adopt: (id: string, from: string) => string;
+  /** The Scouts of `from` live on `id` now, as the command writes their homes. */
+  const goOver = (id: string, from: string): void => {
+    for (const home of homes ?? []) if (home.instanceId === from || (home.deviceId === "dev_source" && from === INSTANCE)) Object.assign(home, { instanceId: id, machineKey: id === TARGET ? "mk_target" : "mk_source", deviceId: undefined });
+  };
+  const adopted = (id: string, from: string): string => { goOver(id, from); return `{"ok":true,"scouts":["${SCOUT}"],"warnings":[]}\nexit 0`; };
+  const refused = (retry: boolean, error: string): string => `${JSON.stringify({ ok: false, retry, error })}\nexit 1`;
+  const asks = (id: string): string[] => ran.filter((entry) => entry.id === id).flatMap(({ command }) => /ade cloud (adopt-scouts [^>]*) >/.exec(command)?.[1] ?? []);
+  const linked = () => harness.rows("select instance_id, bot_id, launched from cloud_bot_computers order by instance_id");
+  const updated = (id: string, features = "chat_queue,scout_move"): void => harness.exec("update cloud_computers set ade_features = ?, ade_version_at = ? where instance_id = ?", features, clock, id);
+  const live = () => homes!.map((home) => home.instanceId);
+
+  /** A Large that is the Scout's own (`launched` 1), a CTO's from before Scouts (0), or a lane's that a Scout was moved onto (null). */
+  const seedHome = (launched: 1 | 0 | null = 1): void => {
+    seedLarge(10);
+    harness.insert("machines", { user_id: OWNER, machine_key: "mk_source", device_id: "dev_source", last_seen_at: NOW });
+    if (launched != null) harness.insert("cloud_bot_computers", { instance_id: INSTANCE, user_id: OWNER, bot_id: SCOUT, launched, created_at: NOW });
+    if (launched === 0) harness.net.instances.get(INSTANCE)!.metadata.ade_cto_home = "1";
+    updated(INSTANCE);
+    homes = [{ botId: launched == null ? GUEST : SCOUT, instanceId: INSTANCE, machineKey: "mk_source" }];
+  };
+  const queue = (): void => harness.insert("cloud_chat_messages", {
+    user_id: OWNER, machine_key: "mk_source", chat_id: "chat-1", message_id: "m-1", instance_id: INSTANCE, via_launch: 0, seq: 1, body_sealed: "sealed", state: "queued", created_at: clock, updated_at: clock,
+  });
+  const queuedFor = () => harness.rows("select instance_id, state from cloud_chat_messages");
+  /** The new computer is there, signed in, and its DAEX can take a Scout. */
+  const joined = async () => {
+    expect((await start()).status).toBe(201);
+    await drive("scouts_join");
+    await signIn();
+    updated(TARGET);
+  };
+  const copied = async () => {
+    await joined();
+    await drive("scouts_copy");
+    queue();
+    shell.copy = "0";
+  };
+
+  beforeEach(() => {
+    homes = [];
+    adopt = adopted;
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: {
+        fetch: async () => (homes
+          ? Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: homes.filter((home) => !home.deviceId), machineHomes: homes.filter((home) => home.deviceId) }] })
+          : Response.json({ ok: false }, { status: 503 })),
+      },
+    });
+    const exec = harness.net.hooks.exec!;
+    harness.net.hooks.exec = (id, command) => {
+      const from = /adopt-scouts --from (\S+)/.exec(command)?.[1];
+      const landing = command.includes("scouts-arriving");
+      if (!from && !landing) return exec(id, command);
+      ran.push({ id, command });
+      return { exit_code: 0, stdout: from ? adopt(id, from) : "ready" };
+    };
+  });
+
+  it.each<[string, 1 | 0 | null, Row, string?]>([
+    ["its own", 1, { ade_bot_id: SCOUT }],
+    ["a CTO from before Scouts", 0, { ade_cto_home: "1" }],
+    ["one the person moved onto a lane's computer", null, {}],
+    ["one an agent there made for \"this computer\", whose home names only the device", null, {}, "dev_source"],
+  ])("takes along %s: the new computer takes over before the old one goes, and only then gets its messages", async (_label, launched, named, deviceId) => {
+    seedHome(launched);
+    if (deviceId) homes = [{ botId: GUEST, deviceId }];
+    await joined();
+    const steps = new Set<string>();
+    const until = async (last: string) => { for (let tick = 0; tick < 120 && job().step !== last; tick += 1) { steps.add(String(job().step)); await step(); } expect(job().step).toBe(last); };
+    // The size check counts the Scout's files too.
+    shell.moved = "not_started";
+    await until("scouts_fit");
+    await step();
+    expect(ran).toContainEqual({ id: INSTANCE, command: moveFitStartCommand(MOVE, { scouts: true }) });
+    shell.moved = String(8 * GB);
+    await until("scouts_copy");
+    expect(ran).toContainEqual({ id: INSTANCE, command: pauseAndServeHomeCommand(MOVE_SERVE_PORT, { scouts: true }) });
+    await step();
+    // The new computer's DAEX is held down before the Scout's database lands on it.
+    const receiving = receiveHomeOnceCommand(moveArchiveUrl(`https://serve-${INSTANCE}.test/?sig=secret-link`), { scouts: true });
+    expect(ran).toContainEqual({ id: TARGET, command: expect.stringContaining(receiving) });
+    queue();
+    shell.copy = "0";
+    adopt = () => "running";
+    await until("scouts_handoff");
+    await step();
+    expect([live(), queuedFor(), harness.net.instances.has(INSTANCE)]).toEqual([[deviceId ? undefined : INSTANCE], [{ instance_id: INSTANCE, state: "queued" }], true]);
+    adopt = adopted;
+    await until("end");
+
+    expect(await record()).toMatchObject({ state: "done", sourceDeleted: true });
+    expect([live(), queuedFor(), harness.net.instances.has(INSTANCE)]).toEqual([[TARGET], [{ instance_id: TARGET, state: "queued" }], false]);
+    expect(harness.rows("select bot_id, launched from cloud_bot_computers where instance_id = ?", TARGET)).toEqual(launched == null ? [] : [{ bot_id: SCOUT, launched }]);
+    const { ade_bot_id, ade_cto_home } = providerCalls(harness, /POST .*\/instances$/)[0]!.body!.metadata as Row;
+    expect({ ade_bot_id, ade_cto_home }).toEqual({ ade_bot_id: undefined, ade_cto_home: undefined, ...named });
+    // Only a Scout's own computer is named as its own on the new one.
+    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size medium${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
+    // A server from before this doesn't know these steps: after a rollback it undoes the move, where it would else copy no Scout and delete the old computer.
+    expect([...steps].filter((name) => !name.startsWith("scouts_") && !["make", "delete_source", "confirm_delete", "rename"].includes(name))).toEqual([]);
+  });
+
+  it.each<[string, (id: string, from: string) => string, string]>([
+    ["finds it didn't arrive whole", () => refused(false, "the files of Ops didn't arrive whole: its chat didn't arrive."), "its chat didn't arrive"],
+    // Its answer is believed only once the account says the same.
+    ["says it did, but the account still has it on the old one", () => '{"ok":true,"scouts":[],"warnings":[]}\nexit 0', "still lives on it"],
+    ["took it, and never said so", (id, from) => { goOver(id, from); return "running"; }, "in time"],
+  ])("goes back whole when the new computer %s", async (_label, onTarget, said) => {
+    seedHome();
+    await copied();
+    let backs = 0;
+    // The first try to take it back fails too: until it is back, nothing is deleted.
+    adopt = (id, from) => (id === TARGET ? onTarget(id, from) : (backs += 1) === 1 ? refused(true, "offline") : adopted(id, from));
+    let atDelete: unknown = null;
+    harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${TARGET}$`), run: () => { atDelete = live(); } });
+    clock += 16 * MINUTE;
+    for (let tick = 0; tick < 200 && job().step !== "end"; tick += 1) await step();
+
+    const failed = await record();
+    expect([failed.state, failed.error]).toEqual(["failed", expect.stringContaining(said)]);
+    undone();
+    expect(atDelete).toEqual([INSTANCE]);
+    expect([live(), queuedFor(), linked()]).toEqual([[INSTANCE], [{ instance_id: INSTANCE, state: "queued" }], [{ instance_id: INSTANCE, bot_id: SCOUT, launched: 1 }]]);
+    if (backs) expect(new Set(asks(INSTANCE))).toEqual(new Set([`adopt-scouts --from ${TARGET} --from-key mk_target --size large --own-scout ${SCOUT} --json`]));
+    // What it kept of the Scout outlasts the wait for it: marked before its DAEX runs again.
+    expect(ran.filter(({ id }) => id === INSTANCE).map(({ command }) => command).find((command) => command.includes('rm -f "$ADE_HOME/brain.paused"'))).toMatch(/scouts-arriving[^]*brain\.paused/);
+  });
+
+  it.each<[string, boolean]>([["once it took the Scout over", true], ["also when it never could", false]])("a new computer kept with the only copy gets the messages %s", async (_label, takes) => {
+    seedHome();
+    await copied();
+    harness.exec("update cloud_jobs set facts_json = json_set(facts_json, '$.projects', json(?))", '["/home/node/app"]');
+    // Gone from the account too, or so far only at the provider.
+    if (takes) harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, INSTANCE);
+    harness.net.instances.delete(INSTANCE);
+    adopt = () => refused(true, "offline");
+    await drive("undo");
+    clock += 2 * MINUTE;
+    await step();
+    // Its home still names the computer that is gone: the move isn't over.
+    expect([job().step, queuedFor()]).toEqual(["undo", [{ instance_id: INSTANCE, state: "queued" }]]);
+
+    if (takes) adopt = adopted;
+    else harness.exec("update cloud_jobs set attempts = 29");
+    clock += 2 * MINUTE;
+    await step();
+
+    expect(job().step).toBe("end");
+    expect(await record()).toMatchObject({ state: "failed", sourceDeleted: true });
+    expect(harness.net.instances.get(TARGET)?.status).toBe("running");
+    expect(queuedFor()).toEqual([{ instance_id: TARGET, state: "queued" }]);
+    expect(asks(TARGET).at(-1)).toContain("--source-gone");
+    // Left there too, so its DAEX goes on by itself once the server stops asking: nothing else would move the home off a
+    // computer that is gone. After the projects, for the handoff takes their automations and wakes along.
+    const on = ran.filter(({ id }) => id === TARGET).map(({ command }) => command);
+    const left = on.find((command) => command.includes(CLOUD_SCOUTS_TO_TAKE_FILE))!;
+    expect(left).toMatch(/ade projects add '\/home\/node\/app'[^]*scouts-to-take\.json/);
+    expect(on.indexOf(left)).toBeLessThan(on.findIndex((command) => command.includes("--source-gone")));
+  });
+
+  it("deletes no computer that could still take the Scout over: its DAEX stops before the account is asked", async () => {
+    seedHome();
+    await copied();
+    adopt = () => "running";
+    // The run that outlasted the move's wait writes the home at the worst moment: right after the account said "not yet".
+    let stopped = false;
+    const relay = (harness.env as unknown as { ACTIVITY_RELAY: { fetch: () => Promise<Response> } }).ACTIVITY_RELAY;
+    const read = relay.fetch;
+    relay.fetch = async () => {
+      const answer = await read();
+      if (job().step === "undo" && !stopped) goOver(TARGET, INSTANCE);
+      return answer;
+    };
+    let stubborn = true;
+    const exec = harness.net.hooks.exec!;
+    harness.net.hooks.exec = (id, command) => {
+      if (id !== TARGET || !command.includes("adopt[-]scouts")) return exec(id, command);
+      stopped = !stubborn;
+      return { exit_code: 0, stdout: stubborn ? "brain_running\n" : "" };
+    };
+    clock += 16 * MINUTE;
+    await drive("undo");
+    clock += 2 * MINUTE;
+    await step();
+    expect([job().step, harness.net.instances.has(TARGET), live()]).toEqual(["undo", true, [INSTANCE]]);
+
+    stubborn = false;
+    clock += 2 * MINUTE;
+    await drive("end");
+
+    undone();
+    expect(live()).toEqual([INSTANCE]);
+  });
+
+  it.each<[string, string, string]>([
+    ["which has the Scout, can't be left", TARGET, "over"],
+    ["never took the Scout", INSTANCE, "asked"],
+    ["never got all of its files", INSTANCE, "cut"],
+  ])("both computers stay when an undo gives up: the new one %s", async (_label, keeper, how) => {
+    seedHome();
+    await copied();
+    const over = how === "over";
+    // What can't be undone: the Scout doesn't come back, or the provider never says if the old computer is there.
+    const unsaid = () => { for (let n = 0; n < 9; n += 1) harness.net.once.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 503) }); };
+    adopt = (id, from) => {
+      if (over && id === TARGET) goOver(id, from);
+      if (!over) unsaid();
+      return refused(true, "offline");
+    };
+    if (how === "cut") {
+      shell.copy = "2";
+      unsaid();
+    }
+    clock += 16 * MINUTE;
+    await drive("undo");
+    harness.exec("update cloud_jobs set attempts = 29");
+    clock += 2 * MINUTE;
+    await step();
+
+    expect([job().step, (await record()).state]).toEqual(["end", "failed"]);
+    expect([harness.net.instances.has(INSTANCE), harness.net.instances.has(TARGET)]).toEqual([true, true]);
+    // Its computer, its messages and what its chats borrowed all follow the Scout.
+    expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], [keeper]]);
+    expect(harness.rows("select target_instance_id from cloud_computer_moves")).toHaveLength(over ? 1 : 0);
+    // The copy, or the undo, held its DAEX down; it stays, so that runs again.
+    expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => /(touch|rm -f) "\$ADE_HOME\/brain\.paused"/.exec(command)?.[1]).filter(Boolean).at(-1)).toBe("rm -f");
+  });
+
+  it("takes the Scout back when the old computer, gone by the provider's word, is there after all", async () => {
+    seedHome();
+    await copied();
+    shell.copy = "2";
+    shell.received = "12";
+    const old = harness.net.instances.get(INSTANCE)!;
+    // Asked to keep the only copy, the new computer takes the Scout over, and its answer is lost.
+    adopt = (id, from) => { goOver(id, from); harness.net.instances.set(INSTANCE, old); return "running"; };
+    harness.net.instances.delete(INSTANCE);
+    await drive("undo");
+    expect([harness.net.instances.has(INSTANCE), live()]).toEqual([true, [TARGET]]);
+
+    adopt = adopted;
+    clock += 2 * MINUTE;
+    await drive("end");
+
+    undone();
+    expect([live(), queuedFor()]).toEqual([[INSTANCE], [{ instance_id: INSTANCE, state: "queued" }]]);
+  });
+
+  it("keeps both computers when the account never says that the Scout left the old one", async () => {
+    seedHome();
+    await copied();
+    const read = homes;
+    adopt = (id, from) => { goOver(id, from); homes = null; return `{"ok":true,"scouts":["${SCOUT}"],"warnings":[]}\nexit 0`; };
+    await drive("scouts_handoff");
+    await step();
+    expect([job().step, harness.net.instances.has(INSTANCE)]).toEqual(["scouts_handoff", true]);
+
+    clock += 16 * MINUTE;
+    await drive("end");
+
+    expect(await record()).toMatchObject({ state: "done", sourceDeleted: false });
+    expect([harness.net.instances.has(INSTANCE), harness.net.instances.has(TARGET), read!.map((home) => home.instanceId)]).toEqual([true, true, [TARGET]]);
+    expect(onSource('rm -f "$ADE_HOME/brain.paused"')).toBeGreaterThan(0);
+  });
+
+  it("an old computer that couldn't be deleted is no longer the Scout's: its next start wakes the new one", async () => {
+    seedHome();
+    await copied();
+    for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    await drive("end");
+    expect(await record()).toMatchObject({ state: "done", sourceDeleted: false });
+
+    harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
+    const launched = await (await harness.send(OWNER, "POST", "/cloud/launches", { launchId: LAUNCH, kind: "bot", bot: { botId: SCOUT, name: "Ops" } })).json();
+
+    expect(launched).toMatchObject({ instanceId: TARGET });
+    expect(linked()).toEqual([{ instance_id: TARGET, bot_id: SCOUT, launched: 1 }]);
+  });
+
+  it("never runs beside a start of the Scout's computer, whichever came first", async () => {
+    seedHome();
+    harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
+    const starting = (): void => harness.insert("cloud_launches", { launch_id: LAUNCH, user_id: OWNER, state: "making", kind: "bot", bot_id: SCOUT, request_json: "{}", created_at: clock, updated_at: clock, expires_at: clock + DAY });
+    // One that starts between the move's checks and its own write counts as well.
+    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
+    let raced = false;
+    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
+      if (!raced && sql.trim().startsWith("insert into cloud_jobs")) { raced = true; starting(); }
+      return prepare(sql);
+    });
+    for (let n = 0; n < 2; n += 1) {
+      const response = await start();
+      expect([raced, response.status, (await refusal(response)).code]).toEqual([true, 409, "computer_busy"]);
+    }
+
+    harness.exec("delete from cloud_launches");
+    expect((await start()).status).toBe(201);
+    await drive("scouts_join");
+    const response = await harness.send(OWNER, "POST", "/cloud/launches", { launchId: LAUNCH.replace(/^./, "4"), kind: "bot", bot: { botId: SCOUT, name: "Ops" } });
+    expect([response.status, (await refusal(response)).code]).toEqual([409, "computer_busy"]);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(1);
+  });
+
+  it.each<[string, () => void, number]>([
+    ["its own Scout's, with a DAEX too old to hand it over", () => { seedHome(); updated(INSTANCE, "chat_queue"); }, 409],
+    ["a Scout's guest computer, with a DAEX too old to hand it over", () => { seedHome(null); updated(INSTANCE, "chat_queue"); }, 201],
+    ["one that may have a Scout, while the account can't say", () => { seedHome(null); homes = null; }, 201],
+  ])("makes no computer to move %s", async (_label, seed, status) => {
+    seed();
+    const response = await start();
+    expect(response.status).toBe(status);
+    if (status === 409) expect((await refusal(response)).code).toBe("computer_needs_update");
+    else await drive("end");
+    expect(providerCalls(harness, /POST .*\/instances$/)).toEqual([]);
+    expect(harness.net.instances.get(INSTANCE)?.status).toBe("running");
+  });
+
+  it.each([["lives there by then", true], ["still lives elsewhere", false]])("a lane's computer goes only once the account says whether a Scout moved onto it meanwhile: one %s", async (_label, there) => {
+    seedHome(null);
+    homes = [];
+    expect((await start()).status).toBe(201);
+    await drive("join");
+    await signIn();
+    shell.copy = "0";
+    homes = null;
+    await drive("serve");
+    await step();
+    // Nothing on it stops while nobody knows.
+    expect([job().step, onSource('touch "$ADE_HOME/brain.paused"')]).toEqual(["serve", 0]);
+
+    homes = there ? [{ botId: GUEST, instanceId: INSTANCE, machineKey: "mk_source" }] : [];
+    for (let tick = 0; tick < 120 && job().step !== "end"; tick += 1) await step();
+    if (there) undone();
+    expect(await record()).toMatchObject(there ? { state: "failed", error: expect.stringContaining("moved onto it meanwhile") } : { state: "done", sourceDeleted: true });
+  });
+
+  // With as much room the old computer's save could start at once, beside the making of the new one: it stops the turns that run.
+  it.each([["less", 48], ["as much", 20]])("stops nothing on the old computer when the DAEX of a new one, with %s room, can't take a Scout", async (_label, diskGb) => {
+    seedHome();
+    harness.exec("update cloud_computers set disk_gb = ? where instance_id = ?", diskGb, INSTANCE);
+    await joined();
+    updated(TARGET, "chat_queue");
+    await drive("scouts_wake");
+    clock += HOUR;
+    await drive("end");
+
+    expect((await record()).error).toContain("can't take a ");
+    expect([live(), harness.net.instances.get(INSTANCE)?.status, harness.net.instances.has(TARGET)]).toEqual([[INSTANCE], "running", false]);
+    expect([onSource("ade cloud prepare-stop"), onSource('touch "$ADE_HOME/brain.paused"')]).toEqual([0, 0]);
+  });
+});
+
+/**
+ * The commands a move runs on its two computers, run for real between two
+ * throwaway home folders: what of a Scout's data arrives, what never does,
+ * and that the size check counts exactly that.
+ */
+describe.runIf(process.platform === "linux")("a Scout's data on a move", () => {
+  const SCOUT = `bot_${"a".repeat(26)}`;
+  const JOB = "6f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
+  let root: string;
+
+  /** The command as one computer would run it: its home folder and its /tmp are folders of the test's own. */
+  function on(name: "old" | "new", command: string): string {
+    const own = (text: string) => text.replaceAll("/tmp/", `${path.join(root, `${name}-tmp`)}/`).replaceAll("/home/node", path.join(root, name));
+    const script = own(command).replace(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/g, (_all, encoded: string) =>
+      `printf %s '${Buffer.from(own(Buffer.from(encoded, "base64").toString("utf8"))).toString("base64")}' | base64 -d`);
+    return execFileSync("/bin/sh", ["-c", script], {
+      encoding: "utf8", env: { PATH: `${path.join(root, `${name}-bin`)}:${process.env.PATH}`, ADE_HOME: path.join(root, name, ".ade"), HOME: path.join(root, name) },
+    });
+  }
+  const write = (home: string, files: Record<string, string>) => {
+    for (const [file, text] of Object.entries(files)) {
+      const full = path.join(root, home, file);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, text);
+    }
+  };
+  const program = (name: string, command: string, script: string) => {
+    write(`${name}-bin`, { [command]: `#!/bin/sh\n${script}\n` });
+    fs.chmodSync(path.join(root, `${name}-bin`, command), 0o755);
+  };
+  const filesIn = (home: string, folder = ""): string[] => fs.readdirSync(path.join(root, home, folder), { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? filesIn(home, path.join(folder, entry.name)) : [path.join(folder, entry.name)]).sort();
+  /** The disk a folder takes, as the size check counts it. */
+  const taken = (folder: string): number => {
+    const facts = fs.lstatSync(folder);
+    if (!facts.isDirectory()) return Math.ceil(facts.size / 4096) * 4096;
+    return fs.readdirSync(folder).reduce((total, name) => total + taken(path.join(folder, name)), 4096);
+  };
+  const freePort = async (): Promise<number> => await new Promise((resolve) => {
+    const server = net.createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-move-"));
+    for (const name of ["old", "new"]) {
+      for (const folder of [name, `${name}-tmp`, `${name}-bin`]) fs.mkdirSync(path.join(root, folder));
+      // The brain, asked to stop, takes a moment to close its database.
+      program(name, "pkill", `case "$*" in -9*ade.sock*) touch "${root}/killed" "${root}/${name}-tmp/stopped" ;; *ade.sock*) (sleep 0.6; [ -e "$ADE_HOME/bots/state/.ade/ade.db" ] && printf closed > "$ADE_HOME/bots/state/.ade/ade.db"; touch "${root}/${name}-tmp/stopped") >/dev/null 2>&1 & ;; esac`);
+      program(name, "pgrep", `[ ! -e "${root}/${name}-tmp/stopped" ]`);
+    }
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const bots = ".ade/bots";
+  const lanes = ".ade/linux-desktop/lanes";
+  const GOES = {
+    "app/src/main.ts": "code",
+    [`${bots}/state/.ade/ade.db`]: "being written",
+    [`${bots}/state/.ade/ade.db-wal`]: "",
+    [`${bots}/state/cto/${SCOUT}/cto/MEMORY.md`]: "x".repeat(9000),
+    [`${bots}/workspaces/${SCOUT}/report.md`]: "report",
+    [`${bots}/texting.json`]: "{}",
+    [`${bots}/bot-asks.json`]: "{}",
+    [`${lanes}/${SCOUT}/profiles/chromium/Default/Cookies`]: "signed in",
+    // Only named like something that stays behind.
+    [`${bots}/state/.ade/attachments/yarn.lock`]: "sent to it",
+    [`${bots}/state/.ade/notes.locked.md`]: "notes",
+    [`${bots}/state/.ade/skills/py/.ade/sock`]: "a skill's",
+    [`${bots}/workspaces/${SCOUT}/cloud-home-plan.json`]: "a plan",
+    [`${lanes}/${SCOUT}/profiles/chromium/Default/IndexedDB/https_app/Cache/1`]: "an app's data",
+    [`${lanes}/${SCOUT}/profiles/chromium/Default/Extensions/x/cache2/x.js`]: "an extension",
+  };
+  const STAYS = {
+    [`${bots}/cloud-home-${SCOUT}.json`]: "the old computer's claim",
+    [`${bots}/state/.ade/secrets/sync-site-id`]: "old",
+    [`${bots}/state/.ade/sock/x`]: "",
+    [`${bots}/state/.ade/host.lock`]: "",
+    [`${lanes}/${SCOUT}/profiles/chromium/SingletonLock`]: "",
+    [`${lanes}/${SCOUT}/profiles/chromium/ShaderCache/1`]: "cached",
+    [`${lanes}/${SCOUT}/profiles/chromium/Default/Cache/data_0`]: "cached",
+    [`${lanes}/${SCOUT}/profiles/chromium/Default/Service Worker/CacheStorage/1`]: "cached",
+    [`${lanes}/${SCOUT}/profiles/firefox/cache2/entries/1`]: "cached",
+    [`${lanes}/3f2b7c1a-0000-4000-8000-000000000000/profiles/chromium/Default/Cookies`]: "a lane's",
+    ".ade/secrets/account.json": "the computer's sign-in",
+    ".ade/cloud/moving.json": "{}",
+    ".ade/cloud/holds/move": "",
+  };
+
+  it("arrives whole, closed and alone, takes the disk the size check said, and runs only once it is all there", async () => {
+    write("old", { ...GOES, ...STAYS });
+    // What the new computer's own first start left: a journal that would be played into the database that arrives.
+    write("new", { [`${bots}/state/.ade/ade.db-wal`]: "stale", [`${bots}/state/.ade/stale`]: "stale", ".ade/secrets/account.json": "the new computer's sign-in" });
+    const measured = (options: { scouts?: boolean }) => {
+      on("old", moveFitStartCommand(JOB, options));
+      let bytes = "";
+      for (let n = 0; n < 100 && !/\d/.test(bytes); n += 1) bytes = on("old", `sleep 0.1; ${moveFitReadCommand(JOB)}`);
+      for (const name of fs.readdirSync(path.join(root, "old-tmp"))) fs.rmSync(path.join(root, "old-tmp", name));
+      return Number(bytes);
+    };
+    const withoutScouts = measured({});
+    const scoutsTake = measured({ scouts: true }) - withoutScouts;
+
+    const port = await freePort();
+    expect(on("old", pauseAndServeHomeCommand(port, { scouts: true }))).toMatch(/^started$/m);
+    expect(on("new", receiveHomeOnceCommand(`http://127.0.0.1:${port}/home.tar.gz?token=t`, { scouts: true }))).toMatch(/^started$/m);
+    let exit = "";
+    for (let n = 0; n < 100 && !exit.trim(); n += 1) exit = on("new", `sleep 0.1; ${MOVE_EXIT_COMMAND} || true`);
+
+    expect(exit.trim()).toBe("0");
+    expect(moveCopyProblem(on("old", MOVE_SERVED_COMMAND), on("new", MOVE_RECEIVED_COMMAND))).toBeNull();
+    expect(filesIn("new")).toEqual([...Object.keys(GOES), ".ade/brain.paused", ".ade/secrets/account.json"].sort());
+    const read = (file: string) => fs.readFileSync(path.join(root, "new", file), "utf8");
+    // Copied after the brain closed it by itself, not while it was written or cut off.
+    expect(fs.existsSync(path.join(root, "killed"))).toBe(false);
+    expect([read(`${bots}/state/.ade/ade.db`), read(`${bots}/state/.ade/ade.db-wal`), read(".ade/secrets/account.json")]).toEqual(["closed", "", "the new computer's sign-in"]);
+    expect(scoutsTake).toBe(taken(path.join(root, "new", bots)) + taken(path.join(root, "new", lanes, SCOUT)));
+
+    // The brain starts again on what arrived, told that it was moved here.
+    program("new", "ade", "exit 0");
+    fs.mkdirSync(path.join(root, "new/.ade/bin"), { recursive: true });
+    expect(on("new", landScoutsCommand()).trim()).toBe("ready");
+    expect(filesIn("new", ".ade").filter((file) => !(file in GOES))).toEqual([".ade/bots/state/.ade/secrets/sync-host-copied", ".ade/cloud/scouts-arriving", ".ade/secrets/account.json"]);
+  });
+
+  it("leaves its ask whole or not at all", () => {
+    const leave = leaveScoutsToTakeCommand({ jobId: JOB, fromInstanceId: "old12345", fromMachineKey: "mk_old", ownScoutId: SCOUT });
+    program("new", "base64", "printf '{\"from\"'; exit 1");
+    expect(() => on("new", leave)).toThrow();
+    expect(fs.existsSync(path.join(root, "new/.ade/cloud", CLOUD_SCOUTS_TO_TAKE_FILE))).toBe(false);
+  });
+
+  it("asks the computer that takes a Scout over once at a time, and reads its answer", () => {
+    const ask = { jobId: JOB, fromInstanceId: "old12345", fromMachineKey: "mk_old", ownScoutId: SCOUT };
+    const answers = (line: string, code: number) => program("new", "ade", `case "$1" in cloud) echo "$*" >> "${root}/asked"; echo starting; echo '${line}'; exit ${code};; esac`);
+    answers('{"ok":false,"retry":true,"error":"the account did not answer"}', 1);
+    expect(scoutAdoptionOf(on("new", adoptScoutsCommand(ask)))).toEqual({ kind: "failed", retry: true, error: "the account did not answer" });
+    // DAEX there takes nothing over without this mark, and a run that ends takes it away: each ask leaves it anew.
+    expect(fs.existsSync(path.join(root, "new/.ade/cloud/scouts-arriving"))).toBe(true);
+    answers('{"ok":false,"retry":false,"error":"its chat did not arrive"}', 1);
+    expect(scoutAdoptionOf(on("new", adoptScoutsCommand(ask)))).toEqual({ kind: "failed", retry: false, error: "its chat did not arrive" });
+    answers(`{"ok":true,"scouts":["${SCOUT}"],"warnings":[]}`, 0);
+    expect(scoutAdoptionOf(on("new", adoptScoutsCommand({ ...ask, sourceGone: true })))).toEqual({ kind: "done", scouts: [SCOUT], warnings: [] });
+
+    const asked = `cloud adopt-scouts --from old12345 --from-key mk_old --own-scout ${SCOUT}`;
+    expect(fs.readFileSync(path.join(root, "asked"), "utf8").trim().split("\n")).toEqual([`${asked} --json`, `${asked} --json`, `${asked} --source-gone --json`]);
+
+    // An undo ends a run still going, with its brain, and never its own shell. The ask after it starts anew instead of waiting for the ended one.
+    const started = path.join(root, "new-tmp", /touch \/tmp\/(\S+\.started)/.exec(adoptScoutsCommand(ask))![1]!);
+    fs.writeFileSync(started, "");
+    fs.rmSync(started.replace(".started", ".exit"));
+    fs.mkdirSync(path.join(root, "new/.ade"), { recursive: true });
+    const stop = stopTakingScoutsCommand(JOB);
+    expect(on("new", stop)).not.toContain("brain_running");
+    expect([fs.existsSync(path.join(root, "new-tmp/stopped")), fs.existsSync(path.join(root, "new/.ade/brain.paused"))]).toEqual([true, true]);
+    const ends = new RegExp(/pkill -f "(cloud [^"]+)"/.exec(stop)![1]!);
+    expect([ends.test(adoptScoutsCommand(ask)), ends.test(stop)]).toEqual([true, false]);
+    expect(scoutAdoptionOf(on("new", adoptScoutsCommand(ask))).kind).toBe("done");
   });
 });

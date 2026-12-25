@@ -9,7 +9,7 @@ import { rootAppStoreApi, selectActiveProjectStateKey, useAppStore, workViewStor
 import { buildCrossMachineLaneRows, setCrossMachineReadWhileHidden, useCrossMachineLaneSync } from "../../state/crossMachineLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { resolveEffectiveLead } from "../leads/leadApi";
-import { collectWorkGroupFocus } from "../terminals/workLaneFocus";
+import { collectWorkGroupFocus, mergeNestedChildToRootParentMaps } from "../terminals/workLaneFocus";
 import { createDeskMemory, focusDesk } from "./notchFocusDesk";
 import { notchEventFor } from "./notchEvents";
 import { onTabSessionsRead } from "./notchWatch";
@@ -132,6 +132,9 @@ export function NotchDeskFeed(): null {
           isPinned: (laneId: string) => pinned.has(roster.viewLaneId(laneId)),
         };
       });
+      const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps(
+        preparedRosters.map((entry) => entry.nesting),
+      );
       const groupFocus = collectWorkGroupFocus({
         rosters: preparedRosters.map((entry) => ({
           sessions: entry.roster.sessions,
@@ -142,6 +145,7 @@ export function NotchDeskFeed(): null {
         activeLeadIds: unionActiveLeadIds,
         seenAtBySessionId,
         busySubagentParentIds: unionBusySubagentParentIds,
+        crossRosterNestedToRoot,
         nowMs,
       });
 
@@ -165,6 +169,7 @@ export function NotchDeskFeed(): null {
           groupFocus,
           filingBuckets,
           nesting,
+          crossRosterNestedToRoot,
           activeLeadIds: unionActiveLeadIds,
         });
         const change = memory.observe(roster.machineKey, roster.sessions, area, baseline, nowMs);

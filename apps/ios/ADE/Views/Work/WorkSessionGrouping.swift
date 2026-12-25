@@ -293,6 +293,13 @@ struct WorkRootSessionPresentation: Equatable {
   /// (and their nested subagents / attached shells). Used by lane quietness,
   /// ordering, singleton checks, and `pruneStaleQuietOpenMarkers`.
   let laneQuietReferenceSessions: [TerminalSessionSummary]
+  /// Organization mode this presentation was built under, so marker pruning
+  /// skips by-lane `lane-open:` pruning while viewing `.byStatus` / `.byTime`.
+  let organization: WorkSessionOrganization
+  /// Live-roster-reconciled chat summaries paired with this presentation so
+  /// downstream consumers never let stale `listChatSessions` snapshots override
+  /// fresher roster turn/wake/coordinator transitions.
+  let effectiveChatSummariesById: [String: AgentChatSessionSummary]
   /// The archived ids this build used. Rows read it here: worked out per row,
   /// it rebuilt the whole set once for every row of every list pass.
   let archivedSessionIds: Set<String>
@@ -322,12 +329,16 @@ struct WorkRootSessionPresentation: Equatable {
     laneReturnState: WorkLaneReturnState = .empty,
     workGroupReturnState: WorkLaneReturnState = .empty,
     laneQuietReferenceSessions: [TerminalSessionSummary] = [],
+    organization: WorkSessionOrganization = .byLane,
+    effectiveChatSummariesById: [String: AgentChatSessionSummary] = [:],
     archivedSessionIds: Set<String> = [],
     renderSignature: Int
   ) {
     self.laneReturnState = laneReturnState
     self.workGroupReturnState = workGroupReturnState
     self.laneQuietReferenceSessions = laneQuietReferenceSessions
+    self.organization = organization
+    self.effectiveChatSummariesById = effectiveChatSummariesById
     self.archivedSessionIds = archivedSessionIds
     self.mergedSessions = mergedSessions
     self.rowById = Dictionary(mergedSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -661,7 +672,7 @@ func buildWorkRootSessionPresentation(
   } else {
     workStreamGroupBuild = .empty
   }
-  let foldActive = foldBusyLanes && organization == .byLane
+  let foldActive = foldBusyLanes && organization == .byLane && selectedStatus != .archived
   let nextWorkGroupReturnState: WorkLaneReturnState
   let workStreamGroups: [WorkStreamGroupBucket]
   if foldActive && hasByLaneWorkGroups {
@@ -770,7 +781,7 @@ func buildWorkRootSessionPresentation(
     busySubagentParentIds: busySubagentParentIds,
     nestedChildIds: childSessionIds,
     focusNestedChildIds: unfilteredChildIds,
-    foldBusyLanes: foldBusyLanes,
+    foldBusyLanes: foldActive,
     seenAtBySessionId: seenAtBySessionId,
     pinnedLaneIds: pinnedLaneIds,
     workStreamGroups: workStreamGroups,
@@ -817,6 +828,8 @@ func buildWorkRootSessionPresentation(
     laneReturnState: nextLaneReturnState,
     workGroupReturnState: nextWorkGroupReturnState,
     laneQuietReferenceSessions: laneQuietReferenceSessions,
+    organization: organization,
+    effectiveChatSummariesById: chatSummaries,
     archivedSessionIds: archivedSessionIds,
     renderSignature: workRootSessionPresentationRenderSignature(
       mergedSessions: mergedSessions,
@@ -897,18 +910,40 @@ private func workRootSessionPresentationRenderSignature(
       hasher.combine(summary.title)
       hasher.combine(summary.provider)
       hasher.combine(summary.model)
+      hasher.combine(summary.modelId)
+      hasher.combine(summary.goal)
       hasher.combine(summary.summary)
       hasher.combine(summary.lastOutputPreview)
       hasher.combine(summary.status)
       hasher.combine(summary.idleSinceAt)
+      hasher.combine(summary.startedAt)
       hasher.combine(summary.endedAt)
+      hasher.combine(summary.archivedAt)
+      hasher.combine(summary.lastActivityAt)
       hasher.combine(summary.currentTurnStartedAt)
       hasher.combine(summary.nextWakeAt)
       hasher.combine(summary.awaitingOwnWorkAt)
       hasher.combine(summary.turnOpenWorkCount)
       hasher.combine(summary.launchedBySessionId)
+      hasher.combine(summary.awaitingInput)
+      hasher.combine(summary.pendingInputItemId)
+      hasher.combine(summary.lastTurnInterrupted)
+      hasher.combine(summary.rosterDerived)
+      hasher.combine(summary.completion != nil)
+      hasher.combine(summary.activeBackgroundTaskCount)
+      hasher.combine(summary.backgroundWork?.workingCount)
       hasher.combine(summary.activePrWatch)
       hasher.combine(summary.steeringInput)
+      hasher.combine(summary.sideChatSessionId)
+      hasher.combine(summary.sideChatTurnsBehind)
+      hasher.combine(summary.sideChatAnswering)
+      hasher.combine(summary.chatGoal?.objective)
+      hasher.combine(summary.chatGoal?.status)
+      hasher.combine(summary.codexGoal?.objective)
+      hasher.combine(summary.codexGoal?.status)
+      hasher.combine(summary.claudeGoal?.condition)
+      hasher.combine(summary.cursorCloudAgentId)
+      hasher.combine(summary.crossMachineHandoff)
       hasher.combine(summary.usageLimitResume?.state.rawValue)
       hasher.combine(summary.usageLimitResume?.fireAt)
       hasher.combine(summary.usageLimitResume?.attempts)
@@ -1343,8 +1378,9 @@ func workQuietShelf(
   keepsSettledInLane: Bool,
   now: Date
 ) -> WorkQuietShelf? {
+  guard !archived else { return nil }
   if session.isFiledAsSnoozed(summary: summary, now: now) { return .snoozed }
-  guard !archived, !keepsSettledInLane else { return nil }
+  guard !keepsSettledInLane else { return nil }
   let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
   return canonical.phase == .settled ? .settled : nil
 }
@@ -1361,6 +1397,24 @@ let workSnoozedSectionId = "status:snoozed"
 /// existed stays coherent: it said "collapsed", which is now the default anyway,
 /// making it inert rather than wrong.
 let workSettledSectionId = "status:settled"
+
+private func workSessionIsQuiet(
+  _ session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  archivedSessionIds: Set<String>,
+  now: Date
+) -> Bool {
+  if archivedSessionIds.contains(session.id) { return true }
+  if session.isFiledAsSnoozed(summary: summary, now: now) {
+    return true
+  }
+  let canonical = workCanonicalSessionState(
+    session: session,
+    summary: summary,
+    now: now
+  )
+  return canonical.phase == .settled
+}
 
 /// A lane section holding nothing but quiet work.
 ///
@@ -1379,6 +1433,18 @@ func workLaneGroupIsQuiet(
   now: Date
 ) -> Bool {
   guard let laneId = group.laneId else { return false }
+  // Mirrors desktop `SessionListPane.tsx` (`hasVisibleActive`): if a filter
+  // untucked a live Lead or Workstream Group child into this lane's visible
+  // rows, keep the lane bright instead of dimming/compacting it as settled.
+  let hasVisibleActive = group.sessions.contains { session in
+    !workSessionIsQuiet(
+      session,
+      summary: chatSummaries[session.id],
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    )
+  }
+  if hasVisibleActive { return false }
   return workLaneSessionsAreQuiet(
     laneId: laneId,
     sessions: referenceSessions ?? group.sessions,
@@ -1398,16 +1464,12 @@ func workLaneSessionsAreQuiet(
   let laneSessions = sessions.filter { $0.laneId == laneId }
   guard !laneSessions.isEmpty else { return false }
   return laneSessions.allSatisfy { session in
-    if archivedSessionIds.contains(session.id) { return true }
-    if session.isFiledAsSnoozed(summary: chatSummaries[session.id], now: now) {
-      return true
-    }
-    let canonical = workCanonicalSessionState(
-      session: session,
+    workSessionIsQuiet(
+      session,
       summary: chatSummaries[session.id],
+      archivedSessionIds: archivedSessionIds,
       now: now
     )
-    return canonical.phase == .settled
   }
 }
 
@@ -1416,7 +1478,9 @@ func workLaneSessionsAreQuiet(
 /// sessions are no longer quiet, and removes `work-group-open:` markers once
 /// a Workstream Group has awake work again (skipping `work-group-open:` while
 /// viewing Archived, where `showingArchived` forces every bucket's `isQuiet`
-/// to `false`).
+/// to `false`, and skipping all by-lane marker pruning while organized
+/// `.byStatus` or `.byTime`, where Workstream Group and Lead children stay in
+/// `laneQuietReferenceSessions`).
 func workPruneStaleQuietOpenMarkers(
   collapsedSectionIds: Set<String>,
   laneQuietReferenceSessions: [TerminalSessionSummary],
@@ -1424,8 +1488,12 @@ func workPruneStaleQuietOpenMarkers(
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String>,
   showingArchived: Bool,
+  organization: WorkSessionOrganization = .byLane,
   now: Date = Date()
 ) -> (updatedIds: Set<String>, removedMarkers: Set<String>) {
+  guard organization == .byLane else {
+    return (collapsedSectionIds, [])
+  }
   var ids = collapsedSectionIds
   var removedMarkers = Set<String>()
   for marker in ids where marker.hasPrefix("lane-open:") {
@@ -1940,12 +2008,17 @@ extension WorkProjectViewState {
 }
 
 extension WorkProjectViewState {
-  /// The same view after `machineKey` became the focused computer: its lanes
-  /// lose the computer from their ids, and in the Machine filter it is the
-  /// primary one.
-  func rekeyed(forFocusedMachine machineKey: String) -> WorkProjectViewState {
+  /// The same view after `machineKey` became the focused computer: the open
+  /// project's lanes lose the computer from their ids, and in the Machine
+  /// filter it is the primary one. The lanes of its other checkouts
+  /// (`isLaneOfOtherCheckout`) keep naming it, as their rows do.
+  func rekeyed(
+    forFocusedMachine machineKey: String,
+    isLaneOfOtherCheckout: (String) -> Bool
+  ) -> WorkProjectViewState {
     func plain(_ laneId: String) -> String {
-      guard let lane = workParseRemoteLaneId(laneId), lane.machineKey == machineKey else { return laneId }
+      guard let lane = workParseRemoteLaneId(laneId), lane.machineKey == machineKey,
+            !isLaneOfOtherCheckout(laneId) else { return laneId }
       return lane.laneId
     }
     var next = self

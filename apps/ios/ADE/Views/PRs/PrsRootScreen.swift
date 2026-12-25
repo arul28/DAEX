@@ -296,7 +296,10 @@ struct PRsTabView: View, Equatable {
       ),
       createMachines: createMachines,
       offlineKeys: Set(inputs.offlineMachineKeys),
-      focusedIsOffline: inputs.focusedMachineIsOffline
+      focusedIsOffline: inputs.focusedMachineIsOffline,
+      laneCopyNames: remotePrs.machines.reduce(into: [:]) { names, machine in
+        names.merge(machine.laneCopyNames) { first, _ in first }
+      }
     )
   }
 
