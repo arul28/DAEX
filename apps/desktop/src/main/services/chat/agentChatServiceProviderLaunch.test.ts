@@ -538,8 +538,7 @@ describe("Cursor runs what the user picked", () => {
         await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
         await service.resumeSession({ sessionId });
       });
-      // The way back waits for the list too, so that start saw the chat on Codex.
-      expect([status, inUse]).toEqual([stopped || wait === "Cursor's list" ? "interrupted" : "completed", 1]);
+      expect([status, inUse]).toEqual(["interrupted", 1]);
     });
 
     it("runs the next message of a chat that was stopped, left Cursor and came back", async () => {

@@ -19481,7 +19481,7 @@ export function createAgentChatService(args: {
   /** A Stop of a Cursor turn that has no runtime and no start yet. The next start takes it; a new turn clears it. */
   const cursorRuntimeSetupInterruptRequested = new WeakMap<ManagedChatSession, boolean>();
   /** The Cursor start that owns the chat now. A Stop marks only this one. */
-  type CursorStart = { stopped: boolean; epoch: number; promise: Promise<CursorRuntime> | null };
+  type CursorStart = { stopped: boolean; promise: Promise<CursorRuntime> | null };
   const cursorStarts = new WeakMap<ManagedChatSession, CursorStart>();
   /** Gives back the app-server seat of a Codex start that still waits for `initialize`. */
   const leaveCodexHostInStart = new WeakMap<ManagedChatSession, () => void>();
@@ -61072,6 +61072,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     options: { shared: boolean; accountReadTimeoutMs?: number },
   ): Promise<CodexRuntime> => {
+    const overBefore = managed.deleted || serviceDisposed;
     const codexDownload = chatPinnedToolDownload(managed, "codex", "Codex");
     if (codexDownload) await codexDownload;
     logger.info("agent_chat.codex_runtime_start", {
@@ -61602,7 +61603,7 @@ export function createAgentChatService(args: {
         }
       }, CODEX_REQUEST_TIMEOUT_MS);
       // The chat ended while Codex started: nobody would stop this seat later. A one-off caller stops its own.
-      if (options.shared && (managed.deleted || serviceDisposed)) throw new Error("The chat ended while Codex started.");
+      if (options.shared && !overBefore && (managed.deleted || serviceDisposed)) throw new Error("The chat ended while Codex started.");
     } catch (error) {
       // A process that died before it answered: what it printed is the only
       // account of why, so the turn's Details shows it.
@@ -80780,23 +80781,19 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * The chat's Cursor, opened when it is not open. A caller joins a start that runs, but not one that a Stop ended or
-   * that a teardown took the MCP servers of: it starts afresh, and the older start opens nothing.
+   * The chat's Cursor, opened when it is not open. A caller joins the start that runs. Only a stopped start gets a new
+   * one beside it, so a Stop always reaches the one start that can still open something.
    */
   const ensureCursorSdkRuntime = (managed: ManagedChatSession): Promise<CursorRuntime> => {
     const running = cursorStarts.get(managed);
-    if (running?.promise && !running.stopped && running.epoch === runtimeTeardownEpoch(managed)) return running.promise;
-    const start: CursorStart = {
-      stopped: cursorRuntimeSetupInterruptRequested.get(managed) === true,
-      epoch: runtimeTeardownEpoch(managed),
-      promise: null,
-    };
+    if (running?.promise && !running.stopped) return running.promise;
+    const start: CursorStart = { stopped: cursorRuntimeSetupInterruptRequested.get(managed) === true, promise: null };
     cursorRuntimeSetupInterruptRequested.delete(managed);
     cursorStarts.set(managed, start);
     const isCurrent = (): boolean => cursorStarts.get(managed) === start;
     const run = async (): Promise<CursorRuntime> => {
       try {
-        while (isCurrent()) {
+        for (;;) {
           const runtime = await openCursorSdkRuntime(managed, start);
           if (runtime) return runtime;
         }
@@ -80807,15 +80804,13 @@ export function createAgentChatService(args: {
       } finally {
         if (isCurrent()) cursorStarts.delete(managed);
       }
-      return await ensureCursorSdkRuntime(managed);
     };
     start.promise = run();
     return start.promise;
   };
 
-  /** One try of a start. Null when the chat's settings changed in a wait, or when a newer start took over. */
+  /** One try of a start. Null when the chat changed in a wait and the start must begin again. */
   const openCursorSdkRuntime = async (managed: ManagedChatSession, start: CursorStart): Promise<CursorRuntime | null> => {
-    start.epoch = runtimeTeardownEpoch(managed);
     const launchModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
     /** For after each wait of this start: a chat that was stopped, ended or left Cursor in that time opens nothing. */
     const assertStillCursorChat = (): void => {
@@ -80832,7 +80827,7 @@ export function createAgentChatService(args: {
     const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
     // Both wait for Cursor's list. A switch that came in that time stays: open on its model, or not at all.
     assertStillCursorChat();
-    if (cursorStarts.get(managed) !== start || resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return null;
+    if (resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return null;
     // Read after those waits: the person can take the chat out of Full access while they last.
     const policy = resolveCursorSdkPolicy(managed.session);
     const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
@@ -80845,12 +80840,11 @@ export function createAgentChatService(args: {
     /**
      * Whether the chat's model or access changed in a wait of this start. A worker answers calls by the access it
      * starts with, and an update reaches only a runtime that is open, so such a start begins again. So does one whose
-     * MCP servers a teardown closed. A start that a newer one replaced ends here.
+     * MCP servers a teardown closed.
      */
     const startIsOutdated = (): boolean => {
       assertStillCursorChat();
-      const changed = cursorStarts.get(managed) !== start
-        || start.epoch !== runtimeTeardownEpoch(managed)
+      const changed = teardownEpoch !== runtimeTeardownEpoch(managed)
         || resolveCursorRuntimeModelSdkId(managed.session) !== startModelSdkId
         || cursorSdkPoolKeyFor(managed, resolveCursorSdkPolicy(managed.session), launchModelSdkId, launchModelParams) !== poolKey;
       if (changed) logger.info("agent_chat.cursor_sdk_start_outdated", { sessionId: managed.session.id });
@@ -80884,8 +80878,8 @@ export function createAgentChatService(args: {
       teardownRuntime(managed, "handle_close");
     }
 
-    // The teardowns above are this start's own.
-    start.epoch = runtimeTeardownEpoch(managed);
+    // After the teardowns above: they are this start's own.
+    const teardownEpoch = runtimeTeardownEpoch(managed);
     runtimeBudget.enforce(managed.session.id);
 
     const apiKey = getCursorSdkApiKey();
@@ -107292,8 +107286,9 @@ export function createAgentChatService(args: {
 
       const currentTitle = sessionService.get(sessionId)?.title ?? null;
       if (providerChanged) {
-        // A Cursor start, and its Stop, do not go on after the chat left Cursor, also when it comes back.
-        cursorStarts.delete(managed);
+        // A move away ends the turn that waits for Cursor, as it ends one that runs. The way back starts afresh.
+        const cursorStart = cursorStarts.get(managed);
+        if (cursorStart) cursorStart.stopped = true;
         cursorRuntimeSetupInterruptRequested.delete(managed);
       }
       managed.session.provider = nextProvider;
