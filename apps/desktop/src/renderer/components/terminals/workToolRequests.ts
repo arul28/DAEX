@@ -4,6 +4,15 @@ import { upstreamChatOfRoute } from "../../../shared/upstreamRoutes";
 import { rootAppStoreApi, selectActiveProjectRoot, type WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * "Open this tool in the Work tools pane" — a one-shot request channel.
  *
@@ -18,27 +27,6 @@ import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
  * handler navigated to /work) drains the held request on mount. The mechanics
  * are `createPendingRequestChannel`; only the payload is this module's.
  */
-export type WorkToolRequest = {
-  /** The tool to open, or null to return the pane to its picker page. */
-  tool: WorkSidebarTab | null;
-  /** Originating project surface scope (`projectBinding.key ?? projectRoot`) for warm-surface isolation. */
-  projectScopeKey?: string | null;
-  /**
-   * Distinguishes two requests for the same tool, so asking twice re-opens it
-   * rather than being swallowed as a duplicate.
-   */
-  nonce: string;
-};
-
-function activeRootProjectScopeKey(): string | null {
-  try {
-    const state = rootAppStoreApi.getState();
-    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
 const channel = createPendingRequestChannel<{ tool: WorkSidebarTab | null; projectScopeKey?: string | null }>("work-tool");
 
 export function requestWorkTool(tool: WorkSidebarTab | null, projectScopeKey?: string | null): void {
@@ -145,11 +133,3 @@ export function subscribeGitDiffOpenInTools(listener: (request: GitDiffOpenReque
     gitDiffListeners.delete(listener);
   };
 }
-
-/** Test seam: drops queued state so one test cannot leak into the next. */
-export const resetWorkToolRequestsForTests = () => {
-  channel.resetForTests();
-  gitDiffListeners.clear();
-  pendingGitDiff = null;
-  gitDiffNonce = 0;
-};

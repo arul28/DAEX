@@ -1,5 +1,4 @@
 import { resolveClaudeCliModelAlias } from "../../../shared/claudeCliModels";
-import { getDefaultModelDescriptor, getModelById, resolveModelAlias } from "../../../shared/modelRegistry";
 
 /**
  * Normalize arbitrary Claude model strings into CLI-safe values accepted by
@@ -9,26 +8,4 @@ import { getDefaultModelDescriptor, getModelById, resolveModelAlias } from "../.
  */
 export function resolveClaudeCliModel(model: string | null | undefined): string {
   return resolveClaudeCliModelAlias(model, "claude-sonnet-5") ?? "claude-sonnet-5";
-}
-
-/**
- * Normalize model identifiers for Codex CLI invocation. Supports registry IDs,
- * short aliases, and "openai/<model>" prefixed strings.
- */
-export function resolveCodexCliModel(model: string | null | undefined): string {
-  const raw = String(model ?? "").trim();
-  if (!raw.length) return getDefaultModelDescriptor("codex")?.providerModelId ?? "gpt-6.1-sol";
-
-  const descriptor = getModelById(raw) ?? resolveModelAlias(raw);
-  if (descriptor?.isCliWrapped && descriptor.family === "openai") {
-    return descriptor.providerModelId;
-  }
-
-  const lower = raw.toLowerCase();
-  if (lower.startsWith("openai/")) {
-    const sdk = raw.slice("openai/".length).trim();
-    if (sdk.length) return sdk;
-  }
-
-  return raw;
 }

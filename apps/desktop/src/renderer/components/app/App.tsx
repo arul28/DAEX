@@ -337,7 +337,8 @@ import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplas
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { scoutsByChatId } from "../../state/botsStore";
 import { scoutRoute } from "../bots/useMainScout";
-import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion, routedSavedChatMachineKey } from "../../state/cloudSavedChatsSync";
+import { beginSavedChatRead, currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion, routedSavedChatMachineKey } from "../../state/cloudSavedChatsSync";
+import { accountReadStamp, isAccountReadCurrent, type AccountReadStamp } from "../../state/accountScopedStorage";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
@@ -1802,6 +1803,16 @@ function AppNavigationBridge() {
   // changes AND same-URL project tab switches). A request still waiting when a
   // newer navigation occurs ends, instead of opening over what was asked for after it.
   const navigationSeqRef = React.useRef(0);
+  const activeDispatchAbortRef = React.useRef<AbortController | null>(null);
+  const bumpNavigationSeq = React.useCallback(() => {
+    navigationSeqRef.current += 1;
+    activeDispatchAbortRef.current?.abort();
+    activeDispatchAbortRef.current = null;
+  }, []);
+  React.useEffect(() => () => {
+    activeDispatchAbortRef.current?.abort();
+    activeDispatchAbortRef.current = null;
+  }, []);
   const lastLocationKeyRef = React.useRef(`${location.pathname}${location.search}`);
   React.useEffect(() => {
     const nextLocationKey = `${location.pathname}${location.search}`;
@@ -1810,9 +1821,9 @@ function AppNavigationBridge() {
       // its own: that is not the person moving on, so the link keeps opening.
       const fromStartRoute = SHELL_START_PATHS.has(lastLocationKeyRef.current.split("?", 1)[0] ?? "");
       lastLocationKeyRef.current = nextLocationKey;
-      if (!fromStartRoute) navigationSeqRef.current += 1;
+      if (!fromStartRoute) bumpNavigationSeq();
     }
-  }, [location.pathname, location.search]);
+  }, [bumpNavigationSeq, location.pathname, location.search]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
   const expectedProgrammaticBindingKeyRef = React.useRef<string | null>(null);
   /** A link main sent before this window had a project: its first binding is the link's, not a switch. */
@@ -1836,16 +1847,21 @@ function AppNavigationBridge() {
         expectedProgrammaticBindingKeyRef.current = null;
       } else {
         expectedProgrammaticBindingKeyRef.current = null;
-        navigationSeqRef.current += 1;
+        bumpNavigationSeq();
       }
     }
-  }, [projectBinding?.key]);
+  }, [bumpNavigationSeq, projectBinding?.key]);
 
   const dispatchTarget = React.useCallback(async (
     target: AppNavigationTarget,
     options: InboundDeeplinkDispatchOptions = {},
   ): Promise<boolean> => {
+    activeDispatchAbortRef.current?.abort();
+    const dispatchAbort = new AbortController();
+    activeDispatchAbortRef.current = dispatchAbort;
     const navigationSeq = (navigationSeqRef.current += 1);
+    const dispatchAccount = accountReadStamp();
+    const dispatchSavedChatsGen = currentSavedChatsAccountGeneration();
     const dispatchProjectKey = useAppStore.getState().projectBinding?.key ?? null;
     const superseded = () => navigationSeqRef.current !== navigationSeq;
     const cancelledForProject = () =>
@@ -1964,64 +1980,120 @@ function AppNavigationBridge() {
         event?: string | number | null;
         offset?: string | number | null;
         ownerMachineKey?: string | null;
+        repoOrigin?: string | null;
         savedRow?: CloudSavedChatRow | null;
+        startDeleteTick?: number;
+        requestedAccount?: AccountReadStamp;
+        accountGeneration?: number;
+        signal?: AbortSignal;
       } = {},
     ): Promise<boolean> => {
       const initialProjectKey = useAppStore.getState().projectBinding?.key ?? null;
-      const accountGeneration = currentSavedChatsAccountGeneration();
-      const isAbandoned = openOptions.isAbandoned ?? (() =>
+      const requestedAccount = openOptions.requestedAccount ?? dispatchAccount;
+      const accountGeneration = openOptions.accountGeneration ?? dispatchSavedChatsGen;
+      const parentSignal = openOptions.signal ?? dispatchAbort.signal;
+      const callerAbandoned = openOptions.isAbandoned ?? (() =>
         superseded()
-        || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
-      // A scout's saved chat is no Work row: its own page shows it.
-      const scoutId = (await scoutsByChatId()).get(sessionId);
-      if (isAbandoned()) return true;
-      if (scoutId) {
-        dismissToast(`saved-chat-open-failed:${sessionId}`);
-        // Its page holds the call until the scout's home answers.
-        const freshCall = wantsCall && callStillFresh();
-        if (wantsCall && !freshCall) showCallNotStarted("slow");
-        navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
-        return true;
-      }
-      let waitOwnerMachineKey = openOptions.ownerMachineKey ?? ownerMachineKey;
-      if (openOptions.savedRow) {
-        waitOwnerMachineKey = routedSavedChatMachineKey(openOptions.savedRow) ?? waitOwnerMachineKey;
-        hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
-      } else {
-        // Trigger a paginated single-session lookup in parallel with sidebar sync
-        // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
-        void lookupSavedCopyForSession({
-          sessionId,
-          accountMachineKey: waitOwnerMachineKey,
-        }).then((found) => {
-          if (found?.row && !isAbandoned()) {
-            waitOwnerMachineKey = routedSavedChatMachineKey(found.row) ?? waitOwnerMachineKey;
-            hydrateSavedChatRowInUnion(found.row, { accountGeneration });
+      const isAbandoned = () =>
+        callerAbandoned()
+        || !isAccountReadCurrent(requestedAccount)
+        || currentSavedChatsAccountGeneration() !== accountGeneration;
+      const savedRead = beginSavedChatRead();
+      const effectiveDeleteTick = openOptions.startDeleteTick !== undefined
+        ? Math.min(openOptions.startDeleteTick, savedRead.tick)
+        : savedRead.tick;
+      const lookupAbort = new AbortController();
+      const onParentAbort = () => lookupAbort.abort();
+      if (parentSignal.aborted) lookupAbort.abort();
+      else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      try {
+        // A scout's saved chat is no Work row: its own page shows it.
+        const scoutId = (await scoutsByChatId()).get(sessionId);
+        if (isAbandoned()) return true;
+        if (scoutId) {
+          dismissToast(`saved-chat-open-failed:${sessionId}`);
+          // Its page holds the call until the scout's home answers.
+          const freshCall = wantsCall && callStillFresh();
+          if (wantsCall && !freshCall) showCallNotStarted("slow");
+          navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
+          return true;
+        }
+        let waitOwnerMachineKey = openOptions.ownerMachineKey ?? ownerMachineKey;
+        const lookupRepoOrigin = openOptions.repoOrigin
+          ?? (useAppStore.getState().projectBinding?.gitOriginUrl ?? null);
+        // If hydration resolves straight to an already-live session on the
+        // active remote tab (which lives outside `crossMachineLanesByMachineId`),
+        // skip/end `waitForSavedCopyListing` immediately and navigate to Work.
+        let foundLiveSession = false;
+        const waitAbort = new AbortController();
+        const onLookupAbort = () => waitAbort.abort();
+        if (lookupAbort.signal.aborted) waitAbort.abort();
+        else lookupAbort.signal.addEventListener("abort", onLookupAbort, { once: true });
+        try {
+          if (openOptions.savedRow) {
+            waitOwnerMachineKey = routedSavedChatMachineKey(openOptions.savedRow) ?? waitOwnerMachineKey;
+            const hydrated = hydrateSavedChatRowInUnion(openOptions.savedRow, {
+              accountGeneration,
+              startDeleteTick: effectiveDeleteTick,
+            });
+            if (hydrated && !hydrated.cloudSavedCopy) {
+              foundLiveSession = true;
+            }
+          } else {
+            // Trigger a paginated single-session lookup in parallel with sidebar sync
+            // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
+            void lookupSavedCopyForSession({
+              sessionId,
+              accountMachineKey: waitOwnerMachineKey,
+              repoOrigin: lookupRepoOrigin,
+              signal: lookupAbort.signal,
+            }).then((found) => {
+              if (found?.row && !lookupAbort.signal.aborted && !isAbandoned()) {
+                waitOwnerMachineKey = routedSavedChatMachineKey(found.row) ?? waitOwnerMachineKey;
+                const hydrated = hydrateSavedChatRowInUnion(found.row, {
+                  accountGeneration,
+                  startDeleteTick: effectiveDeleteTick,
+                });
+                if (hydrated && !hydrated.cloudSavedCopy) {
+                  foundLiveSession = true;
+                  waitAbort.abort();
+                }
+              }
+            }).catch(() => undefined);
           }
-        }).catch(() => undefined);
+          const listed = foundLiveSession || await waitForSavedCopyListing(
+            sessionId,
+            requestCloudSavedChatsRead,
+            onOtherMachineWait,
+            () => waitOwnerMachineKey,
+            isAbandoned,
+            waitAbort.signal,
+          ) || foundLiveSession;
+          if (isAbandoned()) return true;
+          if (!listed) {
+            if (openOptions.toastOnFailure === false) return false;
+            showSavedCopyFailure(sessionId);
+            return true;
+          }
+          dismissToast(`saved-chat-open-failed:${sessionId}`);
+          const params = new URLSearchParams({ sessionId });
+          if (laneId) params.set("laneId", laneId);
+          if (openOptions.event != null) params.set("event", String(openOptions.event));
+          if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
+          navigate(`/work?${params.toString()}`);
+          // A saved copy has no computer to run a call on, and opening it wakes none.
+          if (wantsCall && !foundLiveSession) showCallNotStarted("computer_away");
+          return true;
+        } finally {
+          lookupAbort.signal.removeEventListener("abort", onLookupAbort);
+          waitAbort.abort();
+        }
+      } finally {
+        parentSignal.removeEventListener("abort", onParentAbort);
+        lookupAbort.abort();
+        savedRead.end();
       }
-      const listed = await waitForSavedCopyListing(
-        sessionId,
-        requestCloudSavedChatsRead,
-        onOtherMachineWait,
-        () => waitOwnerMachineKey,
-      );
-      if (isAbandoned()) return true;
-      if (!listed) {
-        if (openOptions.toastOnFailure === false) return false;
-        showSavedCopyFailure(sessionId);
-        return true;
-      }
-      dismissToast(`saved-chat-open-failed:${sessionId}`);
-      const params = new URLSearchParams({ sessionId });
-      if (laneId) params.set("laneId", laneId);
-      if (openOptions.event != null) params.set("event", String(openOptions.event));
-      if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
-      navigate(`/work?${params.toString()}`);
-      // A saved copy has no computer to run a call on, and opening it wakes none.
-      if (wantsCall) showCallNotStarted("computer_away");
-      return true;
     };
 
     const currentSessionPin = (): OpenProjectBinding | null => {
@@ -2090,7 +2162,11 @@ function AppNavigationBridge() {
         const leftRequestProject = () =>
           requestProjectKey != null
           && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey;
-        const abandoned = () => superseded() || leftRequestProject();
+        const abandoned = () =>
+          superseded()
+          || leftRequestProject()
+          || !isAccountReadCurrent(dispatchAccount)
+          || currentSavedChatsAccountGeneration() !== dispatchSavedChatsGen;
         // Work lists the chats of every connected machine, so a chat that one
         // of them holds opens there like a local one — constrained to the
         // explicit owner machine whenever ownership is declared on the link.
@@ -2151,6 +2227,7 @@ function AppNavigationBridge() {
             : null;
           void (async () => {
             const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo().catch(() => null);
+            if (!isAccountReadCurrent(dispatchAccount)) return;
             const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
             await connectOnlineUnconnectedMachinesForTarget({
               sessionId,
@@ -2167,52 +2244,69 @@ function AppNavigationBridge() {
           const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo();
           if (abandoned()) return true;
           const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
-          const autoConnect = await connectOnlineUnconnectedMachinesForTarget({
-            sessionId,
-            laneId: target.laneId ?? null,
-            accountMachineKey: ownerMachineKey,
-            repoOrigin: activeOrigin,
-          });
-          if (abandoned()) return true;
-          if (autoConnect.kind === "saved-copy") {
-            return await openFromSavedCopy(autoConnect.sessionId, autoConnect.laneId, {
-              isAbandoned: abandoned,
-              event: target.event,
-              offset: target.offset,
-              ownerMachineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey,
-              savedRow: autoConnect.savedRow ?? null,
+          const preLookupRead = beginSavedChatRead();
+          try {
+            const autoConnect = await connectOnlineUnconnectedMachinesForTarget({
+              sessionId,
+              laneId: target.laneId ?? null,
+              accountMachineKey: ownerMachineKey,
+              repoOrigin: activeOrigin,
+              signal: dispatchAbort.signal,
             });
-          }
-          if (autoConnect.kind === "connected") {
-            const allowedMachines = autoConnect.targetIds.length > 0
-              ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
-              : autoConnect.machineKeys;
-            const hit = await onOtherMachines(
-              (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
-              allowedMachines,
-            );
             if (abandoned()) return true;
-            if (hit === true) {
-              found = true;
-            } else {
-              // The machine connected, but no longer lists the session live (e.g. archived/deleted);
-              // check its saved copy before falling through to the "cannot find" modal.
-              const saved = await lookupSavedCopyForSession({
-                sessionId,
-                accountMachineKey: ownerMachineKey ?? autoConnect.machineKeys[0] ?? null,
+            if (autoConnect.kind === "saved-copy") {
+              return await openFromSavedCopy(autoConnect.sessionId, autoConnect.laneId, {
+                isAbandoned: abandoned,
+                event: target.event,
+                offset: target.offset,
+                ownerMachineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey,
                 repoOrigin: activeOrigin,
+                savedRow: autoConnect.savedRow ?? null,
+                startDeleteTick: preLookupRead.tick,
+                requestedAccount: dispatchAccount,
+                accountGeneration: dispatchSavedChatsGen,
+                signal: dispatchAbort.signal,
               });
+            }
+            if (autoConnect.kind === "connected") {
+              const allowedMachines = autoConnect.targetIds.length > 0
+                ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
+                : autoConnect.machineKeys;
+              const hit = await onOtherMachines(
+                (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
+                allowedMachines,
+              );
               if (abandoned()) return true;
-              if (saved) {
-                return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
-                  isAbandoned: abandoned,
-                  event: target.event,
-                  offset: target.offset,
-                  ownerMachineKey: saved.machineKey ?? ownerMachineKey,
-                  savedRow: saved.row,
+              if (hit === true) {
+                found = true;
+              } else {
+                // The machine connected, but no longer lists the session live (e.g. archived/deleted);
+                // check its saved copy before falling through to the "cannot find" modal.
+                const saved = await lookupSavedCopyForSession({
+                  sessionId,
+                  accountMachineKey: ownerMachineKey ?? autoConnect.machineKeys[0] ?? null,
+                  repoOrigin: activeOrigin,
+                  signal: dispatchAbort.signal,
                 });
+                if (abandoned()) return true;
+                if (saved) {
+                  return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
+                    isAbandoned: abandoned,
+                    event: target.event,
+                    offset: target.offset,
+                    ownerMachineKey: saved.machineKey ?? ownerMachineKey,
+                    repoOrigin: activeOrigin,
+                    savedRow: saved.row,
+                    startDeleteTick: preLookupRead.tick,
+                    requestedAccount: dispatchAccount,
+                    accountGeneration: dispatchSavedChatsGen,
+                    signal: dispatchAbort.signal,
+                  });
+                }
               }
             }
+          } finally {
+            preLookupRead.end();
           }
         }
         if (!found) {
@@ -2474,6 +2568,7 @@ function AppNavigationBridge() {
             event: target.event,
             offset: target.offset,
             ownerMachineKey: target.accountMachineKey ?? null,
+            repoOrigin: target.projectKey ?? null,
           });
         }
         const cloudTabKey = adeCloudBinding(tab).key;
@@ -2491,6 +2586,8 @@ function AppNavigationBridge() {
         }
         const leftCloudTab = () =>
           superseded()
+          || !isAccountReadCurrent(dispatchAccount)
+          || currentSavedChatsAccountGeneration() !== dispatchSavedChatsGen
           || (cloudOpened && (useAppStore.getState().projectBinding?.key ?? null) !== cloudTabKey);
         if (leftCloudTab()) return true;
         const opened = cloudOpened && await openFromSavedCopy(sessionId, target.laneId, {
@@ -2499,6 +2596,7 @@ function AppNavigationBridge() {
           event: target.event,
           offset: target.offset,
           ownerMachineKey: target.accountMachineKey ?? null,
+          repoOrigin: target.projectKey ?? null,
         });
         if (opened || leftCloudTab()) return true;
         // A failed open says so, with a Retry. A window that had no project
@@ -2597,6 +2695,7 @@ function AppNavigationBridge() {
           laneId: target.laneId,
           accountMachineKey: target.ownership?.accountMachineKey ?? null,
           repoOrigin: activeOrigin,
+          signal: dispatchAbort.signal,
         });
         if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) return true;
         if (autoConnect.kind === "connected") {

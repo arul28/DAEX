@@ -10,6 +10,7 @@
 import type { CloudComputerSignInAnswer, CloudInstance } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceType, cloudMachineKindOf, cloudMachineType, cloudShape, cloudSizeName, readCloudComputerLimitDetail, type CloudMachineActionArgs, type CloudMachineActionResult } from "./adeCloud";
 import { cloudResourcesOfInstance } from "./cloudMachineOfInstance";
+import { cloudResizeRefusal } from "./cloudMac";
 import { cloudSizeRequestOfShape, type cloudSizeRequest } from "./cloudTiers";
 import { BRAND } from "./brand";
 
@@ -151,6 +152,8 @@ export async function runCloudMachineLifecycleAction(
       const disk = typeof args.disk === "number" && Number.isInteger(args.disk) && args.disk > 0 ? args.disk : null;
       if ((args.shape !== undefined && !shape) || (!shape && disk == null)) return { ok: false, blocker: null, message: "Pick a size." };
       const instance = await ops.computer(instanceId);
+      const refusal = shape ? cloudResizeRefusal(instance) : null;
+      if (refusal) return { ok: false, blocker: null, message: refusal };
       const current = cloudResourcesOfInstance(instance);
       if (!current) return { ok: false, blocker: null, message: `${BRAND.CLOUD_NAME} didn't say how big this computer is, so ${BRAND.NAME} can't resize it.` };
       const growDisk = disk != null && disk > current.diskGb;

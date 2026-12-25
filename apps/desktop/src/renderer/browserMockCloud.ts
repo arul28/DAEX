@@ -71,6 +71,8 @@ import {
   type CloudSponsoredConsent,
 } from "../shared/adeCloud";
 import { ADE_FREE_MODELS, adeFreeNextReset } from "../shared/adeFreeModels";
+import { cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot } from "../shared/cloudLaneLife";
+import { cloudAllSizes, cloudShapeOfSizeId, cloudTierKindOf, cloudTierOfMachine } from "../shared/cloudTiers";
 import { githubRepoOf, type CloudLaneMachine, type CloudLaneWithoutComputer } from "../shared/cloudLaneLaunch";
 import {
   CLOUD_MAC_SHAPE,
@@ -166,15 +168,14 @@ function heldReasonPreview(kind: string | null): string {
   }
 }
 
-/**
- * The server's own catalog (Pricing v2 numbers), with every plan offered.
- * `?mockSizes=all` offers every size but the retired ones, whatever `plans.ts` offers today.
- */
-const CATALOG: CloudAccountState["catalog"] = (() => {
-  const catalog = cloudCatalog({ pro: true, max: true });
+/** `?mockSizes=all`: a catalog with every size but the retired ones offered, whatever `plans.ts` offers today. */
+function mockSizesOf(catalog: CloudAccountState["catalog"]): CloudAccountState["catalog"] {
   if (new URLSearchParams(INITIAL_SEARCH).get("mockSizes") !== "all") return catalog;
   return { ...catalog, sizes: catalog.sizes.map((size) => ({ ...size, offered: !["vm-2x4", "vm-4x32"].includes(size.id!) })) };
-})();
+}
+
+/** The server's own catalog (Pricing v2 numbers), with every plan offered. */
+const CATALOG: CloudAccountState["catalog"] = mockSizesOf(cloudCatalog({ pro: true, max: true }));
 
 type LaneSpec = {
   id: string;
@@ -214,6 +215,34 @@ function mockLaneIdOf(spec: LaneSpec): string {
   const chatLane = param("mockCloudChatLane");
   if ((chatLane === "awake" && spec.id === "k3j9x0a1") || (chatLane === "asleep" && spec.id === "m2q8w1b2") || (chatLane === "idle" && spec.id === "i9d1l2e3")) return "lane-auth";
   return spec.id === "k3j9x0a1" ? "cloud-lane-checkout" : `lane-${spec.id}`;
+}
+
+/** A size change as the real call answers it: a job, here with every step done (the preview follows none). */
+function mockTierJob(machines: readonly CloudLaneMachine[], args: CloudLaneChangeTierArgs): CloudLaneJobSnapshot {
+  const box = machines.find((entry) => entry.instanceId === args.instanceId) ?? null;
+  const at = new Date().toISOString();
+  const kind = cloudTierKindOf(box?.type) === cloudShapeOfSizeId(args.sizeId).type ? "resize" : "move";
+  return {
+    jobId: `mock-job-${Date.now()}`,
+    kind,
+    timing: args.timing,
+    instanceId: args.instanceId,
+    fromInstanceId: args.instanceId,
+    machineKey: box?.machineKey ?? null,
+    laneId: box?.lane?.laneId ?? null,
+    laneName: box?.lane?.laneName ?? args.instanceId,
+    projectOrigin: box?.lane?.projectOrigin ?? null,
+    ...cloudLaneJobSizeFields(box ? cloudTierOfMachine(box, cloudAllSizes(CATALOG))?.id ?? null : null, args.sizeId),
+    phase: "online",
+    stages: cloudLaneJobStageIds(kind).map((id) => ({ id, status: "done", detail: null, error: null, startedAt: at, endedAt: at })),
+    error: null,
+    requestedByChat: args.requestedByChat ?? null,
+    requestId: args.requestId ?? null,
+    diskGb: args.diskGb ?? null,
+    startedAt: at,
+    updatedAt: at,
+    endedAt: at,
+  };
 }
 
 function machine(spec: LaneSpec, now: number): CloudLaneMachine {
@@ -1002,7 +1031,7 @@ export function applyBrowserMockCloud(ade: any): void {
     const available = pricingKind !== "none";
     const noticeSeen = pricingKind === "on" || pricingKind === "off" || pricingKind === "zero";
     const on = available && (pricingKind === "on" || pricingKind === "zero");
-    const v3 = cloudCatalog({ pro: true, max: true }, state.planId ?? "free", { v3: { discountPct, smallFullMilli: free ? 500 : 0, freeSmallMilli: 500 } });
+    const v3 = mockSizesOf(cloudCatalog({ pro: true, max: true }, state.planId ?? "free", { v3: { discountPct, smallFullMilli: free ? 500 : 0, freeSmallMilli: 500 } }));
     // A Mac offered before keeps its offer, now with its ad price (the server's `adCreditMilliPerMinute`).
     const mac = state.catalog.mac;
     const catalog = mac ? { ...v3, mac: { ...mac, adCreditMilliPerMinute: Math.round((mac.creditMilliPerMinute * (100 - discountPct)) / 100) } } : v3;
@@ -1419,11 +1448,13 @@ export function applyBrowserMockCloud(ade: any): void {
         return { state: "sent", messageId: args.messageId, wake: { state: "launching", launchId: null } };
       },
     } : {}),
-    laneLife: async ({ method }: { method: string }) => {
+    laneLife: async ({ method, args }: { method: string; args?: unknown }) => {
       if (method === "lanesWithoutComputer") return without;
       if (method === "listJobs") return [];
       if (method === "workState") return { unpushed: false, checked: true };
       console.info(`[browser mock] cloud.laneLife ${method}`);
+      if (method === "changeTier") return mockTierJob(machines, args as CloudLaneChangeTierArgs);
+      if (method === "retryJob" || method === "promoteJobNow" || method === "cancelJob" || method === "dismissJob") return null;
       return { ok: true, message: "Done in the preview." };
     },
     onLaneJob: () => () => undefined,

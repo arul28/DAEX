@@ -1,7 +1,7 @@
 import { useMemo, useState, type CSSProperties } from "react";
 import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
-import { cloudAllSizes, type CloudSizeId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudOfferedSize, type CloudSizeId } from "../../../shared/cloudTiers";
 import { pickNewComputerSize } from "../../state/adeCloudChatQueue";
 import { useRootAppStore } from "../../state/appStore";
 import type { OpenProjectBinding } from "../../../shared/types/core";
@@ -205,7 +205,9 @@ function useDeleteAction(facts: CloudLaneComputerDeleted, row: CloudLaneWithoutC
  * again drops the pick: the lane's own Mac is what an unpicked send makes.
  */
 function NewComputerSizeChip({ machineKey, account, facts }: { machineKey: string; account: CloudAccountState | null; facts: CloudLaneComputerDeleted }) {
-  const defaultTier = useRootAppStore((state) => state.cloudDefaultTier);
+  const savedTier = useRootAppStore((state) => state.cloudDefaultTier);
+  // The saved size may be one no longer offered (or not yet): never a pick the server would refuse.
+  const defaultTier = cloudOfferedSize(cloudCatalogOf(account), savedTier)?.id ?? CLOUD_QUEUE_SIZE_ID;
   // The lane's own last size stays pickable though no longer offered: the server makes it again for this lane alone.
   const lastSize = cloudKeptLaneSize(facts.kept);
   const tiers = useMemo(() => cloudAllSizes(cloudCatalogOf(account)).filter((tier) => tier.offered || tier.id === lastSize), [account, lastSize]);

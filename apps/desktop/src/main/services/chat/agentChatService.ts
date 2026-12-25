@@ -96595,6 +96595,9 @@ export function createAgentChatService(args: {
     for (const laneId of laneIds) {
       for (const row of sessionService.list({ laneId, limit: null })) {
         if (parents.has(row.id)) continue;
+        // Promoted Leads own their own lifecycle and subtree, so settling or
+        // unsettling their spawner must not cascade into or past a nested Lead.
+        if (isLeadSession(row)) continue;
         if (row.orchestrationParentSessionId && parents.has(row.orchestrationParentSessionId)) {
           children.push({ sessionId: row.id, parentSessionId: row.orchestrationParentSessionId });
           continue;

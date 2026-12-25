@@ -23247,8 +23247,8 @@ function AgentChatPaneContent({
           // queued bubble takes this one's place, and goes with a Cancel. A
           // shared lane may keep the message as a draft for the owner instead:
           // no turn starts and no `user_message` event arrives.
-          const queuedByAccount = adeCloudQueueHoldsMessage(sendAttemptId)
-            || Boolean(agentChatApiRef.current.consumeQueuedByAccount?.(sessionId));
+          const toldQueued = Boolean(agentChatApiRef.current.consumeQueuedByAccount?.(sessionId));
+          const queuedByAccount = toldQueued || adeCloudQueueHoldsMessage(sendAttemptId);
           const keptAsDraft = !queuedByAccount && Boolean(agentChatApiRef.current.consumeSavedAsDraft?.(sessionId));
           if (queuedByAccount || keptAsDraft) {
             heldElsewhere = true;
@@ -23318,6 +23318,8 @@ function AgentChatPaneContent({
         showOutgoing(null);
         undoListPatchForDraft();
       }
+      // The account's queue took the words meant for a running turn (its computer is moving): the queue's own row shows them.
+      if (steerResult && agentChatApiRef.current.consumeQueuedByAccount?.(sessionId)) heldElsewhere = true;
       listPatch.flush();
       if (steerResult) forgetUnconfirmedSend(identityKey, sendId);
       const takenBack = takenBackBy();

@@ -650,6 +650,8 @@ export function createWebCloudResizes(deps: {
     const job = record.job;
     const api = deps.api();
     let active: CloudLaneJobStageId = "save";
+    // A disk-only grow's save leaves a note on the computer, which would read its next restart as a disk grow.
+    let noteLeft = false;
     try {
       if (!api) throw new Error(`Sign in to ${BRAND.NAME} to change your ${BRAND.CLOUD_NAME} lanes.`);
       // Save work: wait for the agent (or stop its turn), then write the chats' saved copy.
@@ -678,6 +680,7 @@ export function createWebCloudResizes(deps: {
       if (wasAwake) {
         // Stops what still runs and writes the saved chat copy, so the chats read the same while it restarts.
         // A save that fails goes on: the person chose to restart now.
+        noteLeft = growOnly;
         const ran = await api.exec(job.instanceId, prepareStopCommand(growOnly ? { gb: job.diskGb ?? 0, jobId: job.jobId } : null), PREPARE_STOP_TIMEOUT_MS, { onlyIfRunning: true }).catch(() => null);
         setStage(record, "save", ran?.exitCode === 0 ? "done" : "warning", ran?.exitCode === 0 ? null : CLOUD_LANE_SAVE_WARNING_DETAIL);
       } else {
@@ -688,18 +691,10 @@ export function createWebCloudResizes(deps: {
       active = "resize";
       const diskGb = job.diskGb ?? null;
       setStage(record, "resize", "running", diskGb ? `With a ${diskGb} GB disk` : null);
-      let status: string;
-      try {
-        status = (await api.resize(job.instanceId, growOnly
-          ? { disk: diskGb ?? 0, computerIdle: true }
-          : { ...cloudSizeRequest(record.tier.id), cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
-      } catch (error) {
-        // The save left a grow note that would read the next restart as a disk grow.
-        if (growOnly && wasAwake) {
-          await api.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
-        }
-        throw error;
-      }
+      let status = (await api.resize(job.instanceId, growOnly
+        ? { disk: diskGb ?? 0, computerIdle: true }
+        : { ...cloudSizeRequest(record.tier.id), cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
+      noteLeft = false;
       setStage(record, "resize", "done");
 
       active = "start";
@@ -727,6 +722,10 @@ export function createWebCloudResizes(deps: {
       job.endedAt = nowIso();
       publish(record);
     } catch (error) {
+      // No grow came of it (refused, or cancelled during the save): this job's note goes, a newer grow's stays.
+      if (noteLeft) {
+        await api?.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
+      }
       if (error instanceof Stopped) return;
       const message = errorText(error);
       job.phase = "failed";

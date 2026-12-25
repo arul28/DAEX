@@ -1,10 +1,10 @@
 import { useEffect, useId, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
-import { cloudRateText, cloudTierRateNowMilli, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
+import { cloudRateCompactCounted, cloudRateText, cloudTierRateNowMilli, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import {
   CLOUD_KIND_LABELS,
-  CLOUD_KIND_RUNS,
+  cloudKindRuns,
   cloudSizeInKind,
   cloudSizeKinds,
   cloudSizeNoun,
@@ -13,6 +13,7 @@ import {
   cloudTierUsesHours,
   isCloudTierId,
   type CloudSizeId,
+  type CloudSizeKind,
   type CloudTier,
 } from "../../../shared/cloudTiers";
 import { CLOUD_CREDIT_WORDS, type CloudUnitWords } from "../../../shared/cloudUnitWords";
@@ -21,7 +22,7 @@ import { noticeTone } from "../ui/notice/noticeTones";
 import "./cloudSizeStepper.css";
 
 /** One more kind beside Standard and Full, with its own facts in place of the steps (the DAEX Cloud Mac). */
-export type CloudSizeExtraKind = { label: string; runs: string; on: boolean; onPick: () => void; facts: ReactNode };
+export type CloudSizeExtraKind = { label: string; runs: string; rate: string; on: boolean; onPick: () => void; facts: ReactNode };
 
 /** The size last shown of each kind, so switching there and back finds it again. One per picker. */
 export type CloudSizesByKind = Map<CloudTier["type"], CloudSizeId>;
@@ -33,7 +34,9 @@ export type CloudSizesByKind = Map<CloudTier["type"], CloudSizeId>;
  * (the catalog's), so a kind has as many steps as the server offers.
  *
  * The launch shelf's size button, the new-lane dialog, Settings › DAEX Cloud,
- * the change-size card and a Scout's computer all use it.
+ * the change-size card and a Scout's computer all use it. Each kind says what
+ * it costs from, and the size its kind: a Standard and a Full computer can
+ * have the same CPU and memory at very different prices.
  *
  * Two Tab stops: the kinds (a radio group) and the size (a spin button). The
  * arrow keys, Home and End move in each; ◀ ▶ are for a pointer, and leave the
@@ -64,7 +67,7 @@ export function CloudSizeStepper({
   words?: CloudUnitWords;
   /** Pricing v3 (the account has `pricing`): both prices show. Null shows today's one price. */
   priced?: { view: CloudAdsView | null } | null;
-  /** The start pays the full price whatever the ads (a CLI session): time left counts at it. */
+  /** The start pays the full price whatever the ads (a CLI session): every price and the time left are at it. */
   fullPrice?: boolean;
   /** One size gets a tag: the size the computer has now. */
   markId?: CloudSizeId | null;
@@ -101,15 +104,23 @@ export function CloudSizeStepper({
     if (!extraOn && kind.type === shown.type) return;
     // A size this computer can change to, where the kind has one.
     const fitting = refusalOf ? kind.sizes.filter((size) => refusalOf(size) == null) : kind.sizes;
-    onPick(kind.sizes.find((size) => size.id === last.get(kind.type))?.id
+    onPick(fitting.find((size) => size.id === last.get(kind.type))?.id
       ?? cloudSizeInKind(fitting.length ? { ...kind, sizes: fitting } : kind, shown).id);
   };
 
+  const view = fullPrice ? null : priced?.view ?? null;
   const kindCards = [
-    ...kinds.map((kind) => ({ key: kind.type as string, label: kind.label, runs: CLOUD_KIND_RUNS[kind.type], on: !extraOn && kind.type === shown.type })),
-    ...(extraKind ? [{ key: "extra", label: extraKind.label, runs: extraKind.runs, on: extraOn }] : []),
+    ...kinds.map((kind) => ({
+      key: kind.type as string,
+      label: kind.label,
+      runs: cloudKindRuns(kind),
+      rate: kindRateText(kind, view, words),
+      on: !extraOn && kind.type === shown.type,
+    })),
+    ...(extraKind ? [{ key: "extra", label: extraKind.label, runs: extraKind.runs, rate: extraKind.rate, on: extraOn }] : []),
   ];
   const kindKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
     const from = kindCards.findIndex((kind) => kind.on);
     const to = keyTarget(event.key, from, kindCards.length, true);
     if (to === null) return;
@@ -118,6 +129,7 @@ export function CloudSizeStepper({
     pickKind(to);
   };
   const stepKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
     const to = keyTarget(event.key, at, steps.length, false);
     if (to === null) return;
     event.preventDefault();
@@ -141,6 +153,7 @@ export function CloudSizeStepper({
               onClick={() => pickKind(index)}
             >
               <b>{kind.label}</b>
+              <span className="adecs-kind-rate kit-num" data-face="ui">{kind.rate}</span>
               <span>{kind.runs}</span>
             </button>
           ))}
@@ -166,17 +179,16 @@ export function CloudSizeStepper({
             >
               <span className="adecs-face-title">
                 <CloudSizeIcon tier={shown.id} size={20} />
-                <b>{shown.cpu} CPU · {shown.memoryGb} GB memory</b>
+                <b>{CLOUD_KIND_LABELS[shown.type]} · {shown.cpu} CPU · {shown.memoryGb} GB</b>
                 {shown.id === markId ? <span className="kit-tag" data-tone="accent">{markLabel}</span> : null}
               </span>
               <span className="adecs-face-sub">
                 {[isCloudTierId(shown.id) ? shown.label : null, shown.diskMaxGb != null ? `Disk up to ${shown.diskMaxGb} GB` : null].filter(Boolean).join(" · ")}
               </span>
-              {steps.length > 1 ? (
-                <span className="adecs-pips" aria-hidden>
-                  {steps.map((step) => <i key={step.id} data-on={step.id === shown.id || undefined} />)}
-                </span>
-              ) : null}
+              {/* Its row stays with one step too, so the arrows keep their place from kind to kind. */}
+              <span className="adecs-pips" aria-hidden>
+                {steps.length > 1 ? steps.map((step) => <i key={step.id} data-on={step.id === shown.id || undefined} />) : null}
+              </span>
             </div>
             <StepArrow side="bigger" to={steps[at + 1] ?? null} disabled={disabled} onStep={() => pickStep(at + 1)} />
           </div>
@@ -185,14 +197,23 @@ export function CloudSizeStepper({
             tier={shown}
             leftMilli={leftMilli}
             words={words}
-            priced={priced}
-            fullPrice={fullPrice}
+            v3={priced != null}
+            view={view}
             refusal={refusalOf?.(shown) ?? null}
           />
         </>
       )}
     </div>
   );
+}
+
+/** What a kind costs at its cheapest, now: "from 25 credits/h", or "Free, then from 10 credits/h" where its smallest size is free. */
+function kindRateText(kind: CloudSizeKind, view: CloudAdsView | null, words: CloudUnitWords): string {
+  const rates = kind.sizes.map((size) => cloudTierRateNowMilli(size, view));
+  const paid = rates.filter((rate) => rate > 0);
+  if (paid.length === 0) return "Free";
+  const from = `from ${cloudRateCompactCounted({ fullMilli: Math.min(...paid), adMilli: null }, null, words)}`;
+  return paid.length < rates.length ? `Free, then ${from}` : from;
 }
 
 /** Where a key moves to in a row of `count`, or null when it isn't one of the row's keys. A radio group goes around at its ends. */
@@ -229,21 +250,22 @@ function StepArrow({ side, to, disabled, onStep }: { side: "smaller" | "bigger";
 }
 
 /** What the size shown costs, how long the hours left last on it, and what it runs. */
-function StepFacts({ id, tier, leftMilli, words, priced, fullPrice, refusal }: {
+function StepFacts({ id, tier, leftMilli, words, v3, view, refusal }: {
   id: string;
   tier: CloudTier;
   leftMilli: number | null;
   words: CloudUnitWords;
-  priced: { view: CloudAdsView | null } | null;
-  fullPrice: boolean;
+  /** Pricing v3 reaches the account. */
+  v3: boolean;
+  /** Its ads, as they price this start: null where it pays the full price. */
+  view: CloudAdsView | null;
   refusal: string | null;
 }) {
   const facts = cloudTierFacts(tier, words);
   // The price this start pays now: with ads while they are on, unless it pays the full one.
-  const view = fullPrice ? null : priced?.view ?? null;
   const nowMilli = cloudTierRateNowMilli(tier, view);
   const withAds = nowMilli !== tier.multiplierMilli;
-  const price = priced ? cloudRateText(cloudTierRatePair(tier), priced.view, words) : facts.rateLine;
+  const price = v3 ? cloudRateText(cloudTierRatePair(tier), view, words) : facts.rateLine;
   const left = !cloudTierUsesHours(tier) ? { big: "Unlimited", rest: "hours" }
     : nowMilli <= 0 ? { big: "Unlimited", rest: "with ads" }
     : leftMilli == null ? null

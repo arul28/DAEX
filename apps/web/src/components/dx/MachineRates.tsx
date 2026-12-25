@@ -1,8 +1,9 @@
 import { formatCount, type PricingSize } from "../../lib/cloudPricing";
-import { adPriceRuleLines, type LivePricing, type Machine } from "../../lib/pricingView";
+import { adPriceRuleLines, hourPriceOf, type LivePricing, type Machine } from "../../lib/pricingView";
 import { MachineMark } from "./MachineMark";
 
-type Rate = { value: string; note?: string };
+/** `per` stands right after the value; `note` is the line under it. */
+type Rate = { value: string; per?: string; note?: string };
 type Row = { id: string; kind: Machine["kind"]; step?: number; name: string; specs: string[]; more: string[]; rates: Rate[] };
 
 /** "4 CPUs · 8 GB · Full VM · Docker, Android"; a phone leaves out `more` when something stands before it. */
@@ -21,7 +22,10 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
   const { full, withAds } = pricing;
   const views = withAds ? [withAds, full] : [full];
   const columns = withAds ? ["With ads", "No ads"] : ["Credits"];
-  const rate = (price: number): Rate => ({ value: formatCount(price) });
+  /** By the hour, bare as its table's head says; by the minute, with its unit and its hour, so it never reads as an hour's price. */
+  const rate = (machine: Machine): Rate => machine.per === "minute"
+    ? { value: formatCount(machine.price.now), per: "/ min", note: `(${formatCount(hourPriceOf(machine))}/h)` }
+    : { value: formatCount(machine.price.now) };
   const linuxRow = (size: PricingSize, step: number, split: boolean): Row => {
     const shape = [`${size.cpu} CPUs`, `${size.memoryGb} GB`];
     return {
@@ -34,9 +38,9 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
       more: size.full ? ["Docker, Android"] : [],
       rates: views.map((view): Rate => {
         const machine = view.machines.find((item) => item.id === size.id);
-        if (machine) return rate(machine.price.now);
+        if (machine) return rate(machine);
         // Small is free on paid plans; only the Free plan pays for it, and only with no ads.
-        return { value: "Free", note: view.freeSmall.now > 0 ? `${formatCount(view.freeSmall.now)} on Free` : undefined };
+        return view.freeSmall.now > 0 ? { value: formatCount(view.freeSmall.now), note: "Free on paid\u00a0plans" } : { value: "Free" };
       }),
     };
   };
@@ -62,7 +66,7 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
           name: mac ? "Cloud Mac" : "Cloud iPhone",
           specs: mac ? [cpu!, memory!] : [machine.name],
           more: mac ? more : [],
-          rates: views.map((view) => rate((view.machines.find((item) => item.id === machine.id) ?? machine).price.now)),
+          rates: views.map((view) => rate(view.machines.find((item) => item.id === machine.id) ?? machine)),
         }];
       }),
     },
@@ -102,7 +106,8 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
                     {row.rates.map((rate, index) => (
                       <td key={columns[index]}>
                         {rate.value}
-                        {rate.note ? <small>{rate.note}<i> plan</i></small> : null}
+                        {rate.per ? <span> {rate.per}</span> : null}
+                        {rate.note ? <small>{rate.note}</small> : null}
                       </td>
                     ))}
                   </tr>

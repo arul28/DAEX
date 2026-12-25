@@ -535,7 +535,7 @@ final class DriverRuntime: NSObject {
         case .reconcileDisplays: return reconcileDisplays(request)
         case .watchPermissions: return setPermissionWatch(request.bool("watch") ?? false)
         case .requestPermission: return try requestPermission(request)
-        case .listWindows: return listWindows(request)
+        case .listWindows: return try listWindows(request)
         case .parkWindow: return try parkWindow(request)
         case .unparkWindow: return try unparkWindow(request)
         case .launch: return try launch(request)
@@ -833,16 +833,16 @@ final class DriverRuntime: NSObject {
     // Windows
     // -----------------------------------------------------------------------
 
-    private func listWindows(_ request: DriverRequest) -> [String: JSONValue] {
+    private func listWindows(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = request.string("laneId")
-        let pid = request.int("pid").map { pid_t($0) }
+        let pid = try request.pid()
         let list = windows.listWindows(laneId: laneId, pid: pid)
         return ["windows": .array(list.map { .object($0.asJSON()) })]
     }
 
     private func parkWindow(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
-        let windowId = CGWindowID(try request.requireInt("windowId"))
+        let windowId = try request.requireWindowId()
         let parked = try windows.park(
             laneId: laneId,
             windowId: windowId,
@@ -857,7 +857,7 @@ final class DriverRuntime: NSObject {
     /// user; `releasedWindowIds` names every window that left the lane, and
     /// `handedOverPid` the instance the lane no longer watches or quits.
     private func unparkWindow(_ request: DriverRequest) throws -> [String: JSONValue] {
-        let windowId = CGWindowID(try request.requireInt("windowId"))
+        let windowId = try request.requireWindowId()
         // A client that names its lane can only release that lane's windows;
         // one lane's Release must never hand over another lane's app.
         if let refusal = ownership.releaseRefusal(windowId: Int(windowId), laneId: request.string("laneId")) {
@@ -920,11 +920,14 @@ final class DriverRuntime: NSObject {
 
     private func adoptApp(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
-        let pid = pid_t(try request.requireInt("pid"))
+        guard let pid = try request.pid() else {
+            throw DriverError(code: DriverErrorCode.invalidArgument, message: "app.adopt needs a numeric \"pid\".")
+        }
         let recorded = (request.fields["windows"]?.arrayValue ?? []).compactMap { entry -> WindowControl.HandedOffWindow? in
-            guard let object = entry.objectValue, let id = object["id"]?.intValue else { return nil }
+            guard let object = entry.objectValue,
+                  let id = object["id"]?.intValue.flatMap(CGWindowID.init(exactly:)) else { return nil }
             return WindowControl.HandedOffWindow(
-                id: CGWindowID(id),
+                id: id,
                 frame: CGRect(
                     x: object["x"]?.doubleValue ?? 0,
                     y: object["y"]?.doubleValue ?? 0,
@@ -974,7 +977,7 @@ final class DriverRuntime: NSObject {
             )
         }
         let limit = max(1, min(2_000, request.int("limit") ?? 200))
-        let requestedWindowId = request.int("windowId").map { CGWindowID($0) }
+        let requestedWindowId = try request.windowId()
         let laneWindows = windows.listWindows(laneId: laneId)
         var parked = laneWindows
         if let requestedWindowId {
@@ -1271,7 +1274,7 @@ final class DriverRuntime: NSObject {
         }
         let path = request.string("path")
             ?? Self.scratchPath(laneId: laneId, suffix: "shot", extension: "png")
-        let windowId = request.int("windowId").map { CGWindowID($0) }
+        let windowId = try request.windowId()
             ?? (handle.displayId == 0 ? windows.listWindows(laneId: laneId).first?.id : nil)
         let size: (width: Int, height: Int)
         do {
@@ -1376,7 +1379,7 @@ final class DriverRuntime: NSObject {
         if let refusal = windows.stopGate.refusal(laneId: laneId, action: "start a recording") { throw refusal }
         // `windowId` records one window and needs no lane display: App Control
         // records the app it drives. `laneId` is then only the recording's key.
-        let windowId = request.int("windowId").flatMap { $0 > 0 ? CGWindowID($0) : nil }
+        let windowId = try request.windowId()
         let displayId: CGDirectDisplayID
         if windowId != nil {
             displayId = 0

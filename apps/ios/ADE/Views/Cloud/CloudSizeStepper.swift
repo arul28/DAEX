@@ -23,14 +23,18 @@ struct CloudKindSwitch: View {
   let selected: CloudComputerKind?
   let onSelect: (CloudComputerKind) -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Namespace private var selection
 
   var body: some View {
-    HStack(spacing: 0) {
+    // One under the other at the largest text sizes, where the words don't fit side by side.
+    let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+    layout {
       ForEach(kinds, id: \.self) { kind in segment(kind) }
     }
     .padding(3)
-    .background(ADEKit.track, in: Capsule(style: .continuous))
+    // Half the height of the one-row switch, so it is a capsule there.
+    .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Kind of computer")
   }
@@ -75,6 +79,8 @@ struct CloudSizeStepper: View {
   let selected: CloudPhoneTier
   /// The size the computer runs at now, marked Current; nil before there is one.
   var currentId: String? = nil
+  /// What that size costs this computer now ("4 credits an hour"), said beside it while another one shows.
+  var currentRate: String? = nil
   /// Standard | Full above it, and the size each was last on. Nil where the page has its own switch with a Mac.
   var memory: Binding<CloudSizeMemory>? = nil
   let words: CloudBalanceWords
@@ -85,6 +91,7 @@ struct CloudSizeStepper: View {
   var refusal: String? = nil
   let onSelect: (CloudPhoneTier) -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.isEnabled) private var isEnabled
 
   private var steps: [CloudPhoneTier] { sizes.filter { $0.kind == selected.kind } }
@@ -99,6 +106,12 @@ struct CloudSizeStepper: View {
           onSelect(next)
         }
       }
+      if let nowLine {
+        Text(nowLine)
+          .font(.footnote.monospacedDigit())
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       stepper
       facts
     }
@@ -107,14 +120,35 @@ struct CloudSizeStepper: View {
     .adeInspectable("Cloud.SizeStepper", metadata: ["size": selected.id])
   }
 
-  private func step(_ by: Int) {
-    guard steps.indices.contains(at + by) else { return }
-    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { onSelect(steps[at + by]) }
+  /// "Now: Medium, 1 credit an hour" while another size shows: what the change is from.
+  private var nowLine: String? {
+    guard let currentId, currentId != selected.id, let current = sizes.first(where: { $0.id == currentId }) else { return nil }
+    return "Now: \([current.label, currentRate].compactMap { $0 }.joined(separator: ", "))"
+  }
+
+  private func priceText(_ size: CloudPhoneTier) -> String { ad?.rate(size.ratePair) ?? words.uses(size) }
+
+  /// "Medium, 4 CPU, 8 GB memory, 1 credit an hour, size 2 of 4".
+  private func spoken(_ size: CloudPhoneTier) -> String {
+    let named = size.isTier ? [size.label] + size.specs : [size.label]
+    let place = steps.firstIndex { $0.id == size.id }.map { "size \($0 + 1) of \(steps.count)" }
+    return (named + [priceText(size), size.id == currentId ? "its size now" : nil, place]).compactMap { $0 }.joined(separator: ", ")
+  }
+
+  @discardableResult
+  private func step(_ by: Int) -> CloudPhoneTier? {
+    guard steps.indices.contains(at + by) else { return nil }
+    let next = steps[at + by]
+    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { onSelect(next) }
+    return next
   }
 
   private func arrow(_ symbol: String, _ label: String, by: Int) -> some View {
     let on = steps.indices.contains(at + by)
-    return Button { step(by) } label: {
+    return Button {
+      // VoiceOver stays on the arrow, so it is told what the tap picked.
+      if let next = step(by) { AccessibilityNotification.Announcement(spoken(next)).post() }
+    } label: {
       Image(systemName: symbol)
         .font(.system(size: 14, weight: .bold))
         .foregroundStyle(on ? ADEColor.textPrimary : ADEColor.textMuted.opacity(0.5))
@@ -127,46 +161,64 @@ struct CloudSizeStepper: View {
     .accessibilityLabel(label)
   }
 
+  @ViewBuilder
   private var stepper: some View {
-    HStack(spacing: 10) {
-      arrow("chevron.left", "Smaller size", by: -1)
-      VStack(spacing: 5) {
-        Text("\(selected.cpu) CPU · \(cloudGbText(selected.memoryGb)) GB")
-          .font(.title3.weight(.semibold).monospacedDigit())
-          .foregroundStyle(ADEColor.textPrimary)
-          .contentTransition(.numericText())
-          .lineLimit(1)
-          .minimumScaleFactor(0.7)
-        HStack(spacing: 6) {
-          CloudSizeIcon(tierId: selected.id, height: 10)
-          Text(selected.nameBesideShape)
+    let smaller = arrow("chevron.left", "Smaller size", by: -1)
+    let bigger = arrow("chevron.right", "Bigger size", by: 1)
+    if dynamicTypeSize.isAccessibilitySize {
+      // The size takes the whole width; the arrows go under it.
+      VStack(spacing: 10) {
+        shownSize
+        HStack(spacing: 24) { smaller; bigger }
+      }
+    } else {
+      HStack(spacing: 10) { smaller; shownSize; bigger }
+    }
+  }
+
+  private var shownSize: some View {
+    let largeText = dynamicTypeSize.isAccessibilitySize
+    let current = selected.id == currentId
+    return VStack(spacing: 5) {
+      Text("\(selected.cpu) CPU · \(cloudGbText(selected.memoryGb)) GB")
+        .font(.title3.weight(.semibold).monospacedDigit())
+        .foregroundStyle(ADEColor.textPrimary)
+        .contentTransition(.numericText())
+        .multilineTextAlignment(.center)
+        .lineLimit(largeText ? nil : 1)
+        .minimumScaleFactor(largeText ? 1 : 0.7)
+      // A size with no name of its own shows only its shape: the kind is said above it.
+      let layout = largeText ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
+      layout {
+        CloudSizeIcon(tierId: selected.id, height: 10)
+        if let name = selected.tierName {
+          Text(name)
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.textSecondary)
-          if selected.id == currentId { ADEKitTag(text: "Current", tone: .ok) }
         }
-        if steps.count > 1 {
-          HStack(spacing: 5) {
-            ForEach(steps) { size in
-              Circle()
-                .fill(size.id == selected.id ? CloudBrandColor.mark : ADEColor.textMuted.opacity(0.35))
-                .frame(width: 5, height: 5)
-            }
+        if current { ADEKitTag(text: "Current", tone: .ok) }
+      }
+      if steps.count > 1 {
+        HStack(spacing: 5) {
+          ForEach(steps) { size in
+            Circle()
+              .fill(size.id == selected.id ? CloudBrandColor.mark : ADEColor.textMuted.opacity(0.35))
+              .frame(width: 5, height: 5)
           }
-          .padding(.top, 2)
         }
+        .padding(.top, 2)
       }
-      .frame(maxWidth: .infinity)
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("\(selected.label), \(selected.specs.joined(separator: ", "))\(selected.id == currentId ? ", its size now" : "")")
-      .accessibilityValue("Size \(at + 1) of \(steps.count)")
-      .accessibilityAdjustableAction { direction in
-        switch direction {
-        case .increment: step(1)
-        case .decrement: step(-1)
-        @unknown default: break
-        }
+    }
+    .frame(maxWidth: .infinity)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Computer size")
+    .accessibilityValue(spoken(selected))
+    .accessibilityAdjustableAction { direction in
+      switch direction {
+      case .increment: step(1)
+      case .decrement: step(-1)
+      @unknown default: break
       }
-      arrow("chevron.right", "Bigger size", by: 1)
     }
   }
 
@@ -174,20 +226,27 @@ struct CloudSizeStepper: View {
     // Time left at the price paid now: the ad price while ads are on, but never for a computer a cloud chat borrowed.
     let now = ad?.adsCoverAnother == true ? selected : selected.atPriceNow(cloudPricing())
     let left = selected.isFreeOnlyWithAds(now: now) ? "Free in chats with ads" : now.hoursLine(leftMilli: leftMilli, words: words)
-    let price = ad?.rate(selected.ratePair) ?? words.uses(selected)
+    let price = priceText(selected)
     return VStack(alignment: .leading, spacing: 6) {
       if let refusal {
-        fact("exclamationmark.triangle", refusal, tint: ADEColor.warningText)
+        CloudSizeFact(symbol: "exclamationmark.triangle", text: refusal, tint: ADEColor.warningText)
       }
       // A size that uses no credits has no time left to tell: its price says it.
-      if left != price { fact("clock", left) }
-      fact("creditcard", price)
-      if let max = selected.diskMaxGb { fact("internaldrive", "Disk up to \(cloudGbText(max)) GB") }
-      fact(selected.full ? "shippingbox" : "terminal", selected.runsSentence)
+      if left != price { CloudSizeFact(symbol: "clock", text: left) }
+      CloudSizeFact(symbol: "creditcard", text: price)
+      if let max = selected.diskMaxGb { CloudSizeFact(symbol: "internaldrive", text: "Disk up to \(cloudGbText(max)) GB") }
+      CloudSizeFact(symbol: selected.full ? "shippingbox" : "terminal", text: selected.runsSentence)
     }
   }
+}
 
-  private func fact(_ symbol: String, _ text: String, tint: Color = ADEColor.textSecondary) -> some View {
+/// One line under a size, or under the Mac beside them: its time left, price, disk or what it runs.
+struct CloudSizeFact: View {
+  let symbol: String
+  let text: String
+  var tint: Color = ADEColor.textSecondary
+
+  var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: symbol)
         .font(.system(size: 11, weight: .medium))

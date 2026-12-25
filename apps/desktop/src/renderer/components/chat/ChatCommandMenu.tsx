@@ -53,7 +53,7 @@ import {
   slashCommandSectionKey,
   type ClassifiableSlashCommand,
 } from "../../../shared/slashCommandSections";
-import { composerAtFileRankFields, rankComposerAtMenuItems } from "../../../shared/composerAtMenuRanking";
+import { composerAtFileRankFields } from "../../../shared/composerAtMenuRanking";
 import type { ChatMentionKind, ChatMentionSuggestion } from "../../../shared/types/chatMentions";
 import { cn } from "../ui/cn";
 import { MenuSettingsFooter } from "../ui/MenuSettingsFooter";

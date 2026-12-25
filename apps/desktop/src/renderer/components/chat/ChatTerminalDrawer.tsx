@@ -919,31 +919,3 @@ export const ChatTerminalDrawer = memo(function ChatTerminalDrawer({
     </div>
   );
 });
-
-type ChatTerminalToggleProps = {
-  open: boolean;
-  onToggle: () => void;
-};
-
-export const ChatTerminalToggle = memo(function ChatTerminalToggle({
-  open,
-  onToggle,
-}: ChatTerminalToggleProps) {
-  const label = open ? "Close terminal" : "Open terminal";
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      className={cn(
-        "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border font-sans transition-all",
-        open
-          ? "border-violet-400/20 bg-violet-500/[0.08] text-violet-200/80"
-          : "border-fg/[0.08] bg-fg/[0.03] text-fg/45 hover:border-fg/[0.12] hover:text-fg/65",
-      )}
-      title={label}
-      aria-label={label}
-    >
-      <TerminalIcon size={13} weight={open ? "fill" : "regular"} />
-    </button>
-  );
-});

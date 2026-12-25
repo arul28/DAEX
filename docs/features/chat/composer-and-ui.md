@@ -266,8 +266,8 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 - **`@`**: recent rows by kind (chats, lanes, terminals, PRs, machines, MCP
   servers, people, files); a kind word (`@pr`, `@mac`, `@mcp`, `@people`, …)
-  narrows; any other query is one ranked mixed list
-  (`rankComposerAtMenuItems`). Selection inserts an opaque pointer
+  narrows; any other query ranks the rows inside each kind and puts the kind
+  with the best match first. Selection inserts an opaque pointer
   (`@chat:<id>`, `@lane:<id>`, `@term:<id>`, `@pr:<id>`, `@mac:<id>`,
   `@mcp:<name>`, `@person:<source>.<id>`) shown as a chip
   (`shared/chatMentions.ts`).

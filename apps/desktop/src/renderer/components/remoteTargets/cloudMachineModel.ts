@@ -5,17 +5,12 @@
  */
 
 import {
-  capitalizeCloudPhrase,
-  formatCloudHoursRate,
-  type CloudAccountState,
   type CloudMachine,
   type CloudMachineState,
   type CloudPricingState,
 } from "../../../shared/adeCloud";
-import { cloudAdsViewOf, cloudComputerPriceOf, cloudPriceNowCompact } from "../../../shared/cloudAdPriceWords";
-import { cloudMacPricePerMinute, isCloudMacMachine } from "../../../shared/cloudMac";
+import { cloudComputerPriceOf } from "../../../shared/cloudAdPriceWords";
 import { buildAccountMachineSnapshot } from "../../../shared/accountMachineSnapshot";
-import { CLOUD_CREDIT_WORDS, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { AttentionItem } from "../../../shared/types/attention";
 import { BRAND } from "../../../shared/brand";
@@ -112,27 +107,6 @@ function cloudCurrentHoursRate(box: CloudMachine): number | null {
   return box.hoursRate;
 }
 
-/**
- * "Uses 2.5 hours an hour" while awake; "No hours" asleep or stopped (credits words for a credits account).
- * Under Pricing v3 an awake computer the server prices reads its price now, in the compact form ("8/h with ads").
- */
-export function describeCloudRate(
-  box: CloudMachine,
-  words: CloudUnitWords = CLOUD_CREDIT_WORDS,
-  account?: (Pick<CloudAccountState, "plan"> & { pricing?: CloudPricingState | null }) | null,
-): string | null {
-  if (box.pastDue) return "Suspended";
-  if (box.state === "asleep" || box.state === "stopped") return `No ${words.noun}`;
-  const rate = cloudCurrentHoursRate(box);
-  if (rate == null) return null;
-  const listed = cloudComputerPriceOf(account, box.instanceId);
-  if (!listed) return capitalizeCloudPhrase(formatCloudHoursRate(rate, words));
-  // A Mac's price comes an hour from the server and reads a minute.
-  return isCloudMacMachine(box)
-    ? cloudPriceNowCompact(cloudMacPricePerMinute(listed), cloudAdsViewOf(account), words, "minute")
-    : cloudPriceNowCompact(listed, cloudAdsViewOf(account), words);
-}
-
 export const CLOUD_STATE_LABELS: Record<CloudMachineState, string> = {
   running: "Running",
   asleep: "Asleep",
@@ -142,14 +116,6 @@ export const CLOUD_STATE_LABELS: Record<CloudMachineState, string> = {
   deleting: "Deleting",
   error: "Error",
 };
-
-/** The status tag's tone: ok for running, neutral when parked, warn while moving, crit for a failure. */
-export function cloudStateTone(box: CloudMachine): "ok" | "warn" | "crit" | null {
-  if (box.pastDue || box.state === "error") return "crit";
-  if (box.state === "running") return "ok";
-  if (box.state === "starting" || box.state === "stopping" || box.state === "deleting") return "warn";
-  return null;
-}
 
 export type CloudGroupTotals = {
   /** How fast the shown boxes use hours right now, added up. */

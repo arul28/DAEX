@@ -93,7 +93,9 @@ public enum Geometry {
         let frame = display.frame
         let left = Int(frame.minX.rounded()), right = Int(frame.maxX.rounded())
         let top = Int(frame.minY.rounded()), bottom = Int(frame.maxY.rounded())
-        var message = "(\(Int(point.x)), \(Int(point.y))) is not on this lane's display, which is x \(left)..\(right), y \(top)..\(bottom) in global points; background input only reaches the lane's own windows."
+        // A caller can name a point that no `Int` holds, and that conversion ends the driver.
+        let at = [point.x, point.y].map { String(format: "%.0f", $0.rounded(.towardZero) + 0) }.joined(separator: ", ")
+        var message = "(\(at)) is not on this lane's display, which is x \(left)..\(right), y \(top)..\(bottom) in global points; background input only reaches the lane's own windows."
         let looksLocal = point.x >= 0 && point.y >= 0
             && point.x < display.width && point.y < display.height
             && (left != 0 || top != 0)

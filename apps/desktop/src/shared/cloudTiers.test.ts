@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { CloudCatalog } from "../../../account-directory/src/cloud/contract";
 import { askedSize, cloudCatalog, keepsItsDisk, launchSizeFields, sizeOfKey, type CloudSize } from "../../../account-directory/src/cloud/plans";
+import { automationCloudWithSize } from "./automationCloud";
 import {
   cloudAllSizes,
+  cloudKindRuns,
   cloudOfferedSize,
   cloudShapeOfSizeId,
   cloudSizeFields,
@@ -53,6 +55,13 @@ describe("the sizes a catalog offers, as the pickers step through them", () => {
     expect(cloudSizeOfWord(catalog, "512gb")).toEqual(cloudSizeOfWord(ALL_EIGHT, "512gb"));
   });
 
+  // A full 2 CPU, 8 GB computer has Large's memory, and too small a disk for a Windows VM.
+  it("names the size a Windows VM needs only while a smaller full one is offered", () => {
+    const runs = (catalog: CloudCatalog) => cloudKindRuns(cloudSizeKinds(cloudTiers(catalog)).find((kind) => kind.type === "vm")!);
+    expect(runs(ALL_EIGHT)).toContain("from Large");
+    expect(runs(FOUR)).not.toContain("from Large");
+  });
+
   it("knows a hidden or legacy size a computer runs at, and never offers it", () => {
     expect(cloudAllSizes(FOUR).find((size) => size.id === "vm-4x32")).toMatchObject({ cpu: 4, memoryGb: 32, diskMaxGb: 60, multiplierMilli: 7200, offered: false });
     expect(cloudOfferedSize(FOUR, "vm-4x32")?.id).toBe("xlarge");
@@ -78,6 +87,15 @@ describe("a size on the wire", () => {
     expect(cloudSizeIdOf("c-4x8")).toBe("medium");
     expect(cloudSizeOfFields({ sizeId: "xlarge" })).toBe("xlarge");
     for (const word of ["huge", "c-0x4", "mac", "4x16", null]) expect(cloudSizeIdOf(word)).toBeNull();
+  });
+
+  // The run cap is what stops a runaway rule from using up the account's credits.
+  it("changes an automation's size and nothing else it holds", () => {
+    const rule = { ...cloudSizeFields("c-4x16"), maxRunsPerHour: 2, keepComputer: true };
+    const kept = { maxRunsPerHour: 2, keepComputer: true };
+    expect(automationCloudWithSize(rule, "large")).toEqual({ ...kept, sizeId: "large" });
+    expect(automationCloudWithSize(rule, "vm-8x32")).toEqual({ ...kept, ...cloudSizeFields("vm-8x32") });
+    expect(automationCloudWithSize(rule, null)).toEqual(kept);
   });
 });
 

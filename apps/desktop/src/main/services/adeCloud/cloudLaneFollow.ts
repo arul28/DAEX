@@ -33,7 +33,7 @@ import {
 import type { MachineConnector } from "../machines/machineConnector";
 import { redirectGoneTargets } from "../machines/goneTargets";
 import { getErrorMessage, safeJsonParse, writeTextAtomic } from "../shared/utils";
-import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
+import { CLOUD_MACHINE_KEY_METADATA, formerMachineKeysOf } from "./cloudMachines";
 import type { CloudInstance } from "./cloudProvider";
 import { BRAND } from "../../../shared/brand";
 
@@ -74,6 +74,7 @@ function laneComputerSourceOf(instance: CloudInstance): LaneComputerSource {
     lane: cloudMachineLaneFactsOf(instance.metadata),
     createdAtMs: instance.created != null ? instance.created * 1000 : null,
     replacesInstanceId: instance.metadata.ade_moved_from ?? instance.metadata.ade_copied_from ?? null,
+    formerMachineKeys: formerMachineKeysOf(instance.metadata),
   };
 }
 
