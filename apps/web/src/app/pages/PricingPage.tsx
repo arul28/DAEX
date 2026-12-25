@@ -6,6 +6,7 @@ import {
   ADS_FREE_PLAN_SENTENCE,
   FREE_PLAN,
   FREE_RULES,
+  BIG_DISK_IDLE,
   PAID_IDLE_DAYS,
   PRICING_PLANS,
   formatCount,
@@ -125,7 +126,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: "What if I stop using a machine?",
-      a: `${BRAND.NAME} cleans up a cloud computer no one has used for ${FREE_PLAN.idleDays} days on Free, or ${PAID_IDLE_DAYS} days on a paid plan.`,
+      a: `${BRAND.NAME} cleans up a cloud computer no one has used for ${FREE_PLAN.idleDays} days on Free, or ${PAID_IDLE_DAYS} days on a paid plan. If its disk is ${BIG_DISK_IDLE.map((step) => `over ${step.overGb} GB, that is at most ${step.days} days`).join("; ")}.`,
     },
     {
       q: "Can I change or cancel my plan?",

@@ -1418,8 +1418,8 @@ describe("ADE Cloud account", () => {
   // No account-wide disk (Pricing v2): a grow passes inside its size's own disk, whatever the
   // account's other computers hold, and is refused past it.
   it.each<[string, Row, { type: string; cpu: number; memory: number }, number, number, number, string | null]>([
-    ["a grow inside the size's disk passes beside another computer's disk", plusAccount, XLARGE, 28, 100, 200, null],
-    ["a grow past the size's disk is refused", plusAccount, XLARGE, 28, 104, 403, "tier_limit"],
+    ["a grow inside the size's disk passes beside another computer's disk", plusAccount, XLARGE, 28, 60, 200, null],
+    ["a grow past the size's disk is refused", plusAccount, XLARGE, 28, 64, 403, "tier_limit"],
     ["a free Small grows to its 12 GB beside another computer's disk", {}, { type: "default", cpu: 2, memory: 4 }, 8, 12, 200, null],
     ["a free Small can't grow past its 12 GB", {}, { type: "default", cpu: 2, memory: 4 }, 8, 16, 403, "tier_limit"],
   ])("disk grow: %s", async (_label, account, size, fromGb, toGb, status, reason) => {
@@ -1859,7 +1859,7 @@ describe("ADE Cloud account", () => {
     const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
-      // Agent 37 billed $0.50 for the computer on 2026-11-09, its 4 GB disk ($0.012) in it.
+      // Agent 37 billed $0.50 for the computer on 2026-11-09, its 4 GB disk ($0.0107) in it.
       if (url.startsWith(`${PROVIDER}/usage?`)) return reply({ instances: url.includes("from=2026-11-09") ? [{ id: INSTANCE, awake_minutes: 60, total_micros: 500_000 }] : [] });
       if (url === "https://backend.revyl.ai/api/v1/partner/usage") return reply({ meters: [{ meter: "ios_simulator_seconds", unit_price_usd: 0.001 }, { meter: "ios_build_seconds", unit_price_usd: 0.001 }] });
       // The phone's own time is counted per phone; only the 100 build seconds are the day's other cost.
@@ -1873,12 +1873,12 @@ describe("ADE Cloud account", () => {
     clock = NOW + DAY;
     await harness.tick();
 
-    expect(harness.row("select cost_micros, free_cost_micros from cloud_computer_days where instance_id = ? and day = '2026-11-09'", INSTANCE)).toEqual({ cost_micros: 488_000, free_cost_micros: 488_000 });
+    expect(harness.row("select cost_micros, free_cost_micros from cloud_computer_days where instance_id = ? and day = '2026-11-09'", INSTANCE)).toEqual({ cost_micros: 489_332, free_cost_micros: 489_332 });
     expect(harness.row("select cost_micros, free from cloud_revyl_days where user_id = ? and day = '2026-11-09'", OWNER)).toEqual({ cost_micros: 100_000, free: 1 });
     clock += 11 * 60_000;
     await harness.tick();
-    const diskMicros = Number(harness.row("select coalesce(sum(peak_gb), 0) as gb from cloud_disk_days where free = 1").gb) * 3_000;
-    expect(Number(harness.row("select value from cloud_settings where key = 'free_cost_mtd_micros'").value)).toBe(488_000 + 100_000 + diskMicros);
+    const diskMicros = Number(harness.row("select coalesce(sum(peak_gb), 0) as gb from cloud_disk_days where free = 1").gb) * 2_667;
+    expect(Number(harness.row("select value from cloud_settings where key = 'free_cost_mtd_micros'").value)).toBe(489_332 + 100_000 + diskMicros);
   });
 
   // The daily reconcile charges awake minutes nothing explains, never the provider's rounding (it rounds awake time up
@@ -2121,8 +2121,8 @@ describe("ADE Cloud saved chats list", () => {
     expect(Object.fromEntries(chats.map((row) => [row.chatId, row.computer]))).toEqual({
       "chat-live": { state: "exists" },
       // No lane on these chats: no last size (`sizeId` null: Small, or bigger if the project needs it).
-      "chat-mine": { state: "deleted", deletedAt: NOW - DAY, reason: "you", sizeId: null },
-      "chat-idle": { state: "deleted", deletedAt: NOW - 2 * DAY, reason: "idle", sizeId: null },
+      "chat-mine": { state: "deleted", deletedAt: NOW - DAY, reason: "you", sizeId: null, shapeId: null },
+      "chat-idle": { state: "deleted", deletedAt: NOW - 2 * DAY, reason: "idle", sizeId: null, shapeId: null },
       "chat-moved": { state: "exists" },
       "chat-unknown": null,
     });

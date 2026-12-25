@@ -676,13 +676,22 @@ Medium-hour; the person sees credits.
 | Pro | $20 | 600 | 10 | $0.04 | yes |
 | Max | $50 | 2,000 | 20 | $0.04 | yes |
 
-- **Sizes** (`catalog.sizes`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
-  GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 50 GB), X-Large (4/16
-  full, 4x, 100 GB). The DAEX Cloud iPhone draws one credit a minute,
+- **Sizes** (`catalog.sizes`, `plans.ts`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
+  GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 48 GB), X-Large (4/16
+  full, 4x, 60 GB). Those four rows are frozen: every app in use reads them by
+  `tier`. Four more are read but not listed yet (`offered: false`): `c-4x16`
+  (1.65x, 40 GB), `c-4x32` (2.9x, 60 GB), `vm-2x8` (2x, 40 GB) and `vm-8x32`
+  (8x, 80 GB). A request names a size by `shapeId` (the row's `id`), by `type`,
+  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`) stay only
+  for the computers that run at them: nothing new starts at one or resizes
+  into one. The DAEX Cloud iPhone draws one credit a minute,
   charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
-  `tier_limit`); no extra disk is sold.
+  `tier_limit`); no extra disk is sold. A computer whose disk is over its
+  size's maximum (from before the maximum came down) keeps it: it can't grow
+  further, a copy of it holds the same disk, and it can change to any size of
+  its own kind with no less memory (`keepsItsDisk`).
 - **Computer limit** counts every computer, asleep or not; at the limit, 403
   `computer_limit` with `CloudComputerLimitDetail` (least recently used lanes,
   the next plan). The count is inside `reserveComputer`'s conditional insert.
@@ -727,7 +736,11 @@ Freeing keeps the lane and chats (reason `plan_limit`).
 ### Idle cleanup
 
 `idleCleanup.ts`, minute cron. Free: warning at 2 days idle, delete at 3. Paid:
-warning at 7, delete at 10. Never sooner than the stored `idle_deletes_at` plus
+warning at 7, delete at 10. A disk bills asleep as awake, so a bigger one goes
+sooner, on the shorter of the plan's days and the disk's
+(`cloudIdleCleanupDays`): over 20 GB, 4 days (warning at 2; Free keeps its 3);
+over 40 GB, 2 days on any plan (warning at 1). The first warning always gives
+its full lead, so a computer already past a shorter rule is warned first. Never sooner than the stored `idle_deletes_at` plus
 the last email's gap; never for an account out of credits, or a computer awake,
 moving, updating or with a booked wake. Use, credits back, a booked wake or
 **Keep it** (`POST /cloud/instances/:id/keep`, no wake) restart the clock. A
@@ -871,8 +884,8 @@ see the restart is expected and their work/agents are safe, and auto-resumes cha
 after the restart (cause `disk_grow`). Inside the size's maximum it needs no card
 approval; past it the server refuses (`tier_limit`). Disks grow in 4 GB steps from
 a 4 GB start (warm snapshots also step up on launch via `snapshotStartDiskGb` when
-`size_bytes` would leave under 2 GB free), so a maximum off that ladder (Large's
-50 GB) tops out at the last whole step (48): a `--disk` at or under the maximum
+`size_bytes` would leave under 2 GB free), so a maximum off that ladder (50 GB, from an
+older server) tops out at the last whole step (48): a `--disk` at or under the maximum
 stops there and says why, while a `--free` that needs more than it is refused.
 
 A person grows one by hand with **Grow disk**: the chat header's menu, Manage

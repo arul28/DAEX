@@ -17,6 +17,7 @@ import {
   CLOUD_CREDIT_UNIT_SENTENCE,
   CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
   CLOUD_IDLE_CLEANUP_DAYS,
+  CLOUD_IDLE_DISK_DAYS,
   CLOUD_REFERRAL_ENTER_DAYS,
   CLOUD_REFERRAL_REWARD_LIMIT,
   CLOUD_REFERRAL_REWARD_MILLI,
@@ -159,6 +160,8 @@ export const MOST_COMPUTERS = Math.max(...PRICING_PLANS.map((plan) => plan.compu
 
 /** Days an unused computer is kept on every paid plan. */
 export const PAID_IDLE_DAYS = CLOUD_IDLE_CLEANUP_DAYS.paid;
+/** The shorter days of a bigger disk, smallest disk first. */
+export const BIG_DISK_IDLE = [...CLOUD_IDLE_DISK_DAYS].reverse();
 
 export type PricingSize = {
   id: CloudTierId;

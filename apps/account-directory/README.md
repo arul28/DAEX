@@ -739,8 +739,8 @@ account bearer. The plan rules, hours, disk and cleanups are in
   `CloudComputerLimitDetail` (`planId`, `limit`, `total`, `lanes`,
   `nextPlan`) flat on the error.
 - A create ignores the client's template and uses the channel's image in
-  `cloud_settings` (an exact `ade@N`). Sizes are the eight in
-  `src/cloud/plans.ts`; disk is 4 GB on create (or the repository's
+  `cloud_settings` (an exact `ade@N`). Sizes are those in
+  `src/cloud/plans.ts` (`askedSize`; a `legacy` one is refused); disk is 4 GB on create (or the repository's
   remembered setup disk), and grows to the size's `diskMaxGb`: there is no
   account-wide disk and no extra disk (Pricing v2). Each plan allows a
   number of computers (`computerLimit`: Free 2, Plus 3, Pro 10, Max 20);
@@ -1097,9 +1097,14 @@ least 30 days old, one free plan per GitHub account).
   one email with the top three accounts (`owner_cost_step_alert`, a
   conditional claim before the send).
 - **The daily run** writes `cloud_account_days` (cost and income per
-  account), raises alarms (a paid account that costs more than it pays, a
+  account, the cost split into `compute_cost_micros`, `disk_cost_micros`,
+  `snapshot_cost_micros` and `phone_micros`, and how many standard and full
+  computers it had), raises alarms (a paid account that costs more than it pays, a
   free one past $3 a month, a day at twice the week's mean), and emails the
-  owner the daily report.
+  owner the daily report, with the same split on each total and alarm. A
+  snapshot costs the disk's price on its `size_bytes`; one with no size yet is
+  counted apart, never priced at 0. Snapshots are in the report only, not in
+  the month's estimate or the cap.
 
 ## Launches from the web and the phone
 

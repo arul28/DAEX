@@ -5,7 +5,7 @@ import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
 import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessages";
 import { runLinearRenewalCron } from "./linearRenewal";
-import { captureCloudDay, type CloudWaitUntil } from "./analytics";
+import { captureCloudDay, type CloudDayCost, type CloudWaitUntil } from "./analytics";
 import { captureAdoptedComputerAction } from "./adoptedActionAnalytics";
 import { reconcileDays } from "./cronReconcile";
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
@@ -873,15 +873,30 @@ async function writeDiskBaseline(env: CloudEnv, computers: TickComputer[], now: 
   if (statements.length) await env.DB.batch(statements);
 }
 
-/** One `ade_cloud_day` per account with power changes on `day`, counted from the power log. */
+/**
+ * One `ade_cloud_day` per account with power changes on `day` (the power log)
+ * or a disk held that day (`cloud_disk_days`): a big disk that slept all day
+ * costs without one wake. What the day cost is the report's, which ran just before.
+ */
 async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, computers: TickComputer[], day: string): Promise<void> {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const start = Date.parse(`${day}T00:00:00Z`);
-  const rows = await env.DB.prepare(`
-    select user_id, action, count(*) as n from cloud_power_log
-    where created_at >= ? and created_at < ? group by user_id, action
-  `).bind(start, start + 86_400_000).all<{ user_id: string; action: string; n: number }>();
-  const counts = new Map<string, { wakes: number; sleeps: number; stops: number; starts: number }>();
+  const [rows, diskRows, costRows] = await Promise.all([
+    env.DB.prepare(`
+      select user_id, action, count(*) as n from cloud_power_log
+      where created_at >= ? and created_at < ? group by user_id, action
+    `).bind(start, start + 86_400_000).all<{ user_id: string; action: string; n: number }>(),
+    env.DB.prepare("select user_id from cloud_disk_days where day = ? and peak_gb > 0").bind(day).all<{ user_id: string }>(),
+    env.DB.prepare(`
+      select user_id, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
+        snapshot_unknown_count as unknownSnapshots, container_count as containers, vm_count as vms
+      from cloud_account_days where day = ?
+    `).bind(day).all<CloudDayCost & { user_id: string }>(),
+  ]);
+  const costs = new Map((costRows.results ?? []).map((row) => [row.user_id, row]));
+  const counts = new Map<string, { wakes: number; sleeps: number; stops: number; starts: number }>(
+    (diskRows.results ?? []).map((row) => [row.user_id, { wakes: 0, sleeps: 0, stops: 0, starts: 0 }]),
+  );
   for (const row of rows.results ?? []) {
     const entry = counts.get(row.user_id) ?? { wakes: 0, sleeps: 0, stops: 0, starts: 0 };
     if (row.action === "wake") entry.wakes += row.n;
@@ -898,7 +913,10 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   for (const account of accounts) {
     const entry = counts.get(account.user_id);
     if (!entry) continue;
-    captureCloudDay(env, (send) => { sends.push(send); }, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 }, isCompAccount(account));
+    const own = owned.get(account.user_id) ?? [];
+    captureCloudDay(env, (send) => { sends.push(send); }, account.user_id, day, planIdOf(account), {
+      ...entry, computers: own.length, largestDiskGb: Math.max(0, ...own.map((computer) => computer.disk_gb)), cost: costs.get(account.user_id) ?? null,
+    }, isCompAccount(account));
     if (sends.length === 6) await Promise.all(sends.splice(0));
   }
   waitUntil?.(Promise.all(sends));

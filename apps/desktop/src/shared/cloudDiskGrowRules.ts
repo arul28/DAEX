@@ -50,7 +50,7 @@ export function cloudDiskGrowFit(
   const type = computer.type === "vm" ? "vm" : "default";
   const maxGb = catalog.sizes.find((size) => size.type === type && size.cpu === computer.cpu && size.memoryGb === computer.memoryGb)?.diskMaxGb;
   // A size asked for by GB (`--disk`) at or under the maximum stops at the last whole step on the server's ladder
-  // (`nextDisk % stepGb === 0`, e.g. Large's 50 GB tops out at 48) instead of being refused for the step past it.
+  // (`nextDisk % stepGb === 0`, e.g. a 50 GB maximum tops out at 48) instead of being refused for the step past it.
   // A free-space ask still needs every GB it asked for.
   const toGb = "toGb" in want && maxGb != null && want.toGb <= maxGb && rounded > maxGb
     ? Math.floor(maxGb / stepGb) * stepGb

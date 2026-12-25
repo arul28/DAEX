@@ -161,7 +161,9 @@ The cleanup, in order (reads wake nothing):
 <lane>` makes a new computer for a lane whose computer was deleted.
 
 DAEX Cloud deletes unused computers on its own: on Free after 3 days unused
-(warned at 2), on a paid plan after 10 (warned at 7). It commits and pushes
+(warned at 2), on a paid plan after 10 (warned at 7). A bigger disk goes
+sooner: over 20 GB after 4 days on a paid plan (warned at 2), over 40 GB after
+2 on any plan (warned at 1). It commits and pushes
 each lane's work to the lane's branch first and keeps the lane; a push that
 doesn't go through keeps the computer. Files git ignores (`.env`, a local
 database) are never pushed. `dueForDeletion` in the account lists the
