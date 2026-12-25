@@ -92,6 +92,7 @@ function ProjectCopiesList() {
         <button
           type="button"
           className="ade-modern-btn ade-modern-btn-danger"
+          data-size="sm"
           onClick={() => requestRemoveProject({ kind: "copy", bindingKey: inUseKey })}
         >
           Remove project…
@@ -161,7 +162,7 @@ function ProjectCopiesList() {
             return (
               <ModernRow
                 key={`clone\n${choice.machineId}`}
-                leading={<Desktop size={14} aria-hidden style={{ opacity: 0.6, flexShrink: 0 }} />}
+                leading={<Desktop size={14} aria-hidden style={{ color: "var(--kit-text-3)", flexShrink: 0 }} />}
                 title={choice.machineName}
                 hint={job?.status === "failed"
                   ? <span style={{ color: "var(--kit-crit)" }}>{job.failure?.reason ?? "The copy could not be added."}</span>

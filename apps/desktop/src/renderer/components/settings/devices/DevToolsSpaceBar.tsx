@@ -40,20 +40,23 @@ export function DevToolsSpaceBar({
 }) {
   const known = segments.reduce((sum, segment) => sum + (segment.size.state === "ready" ? segment.size.bytes ?? 0 : 0), 0);
   const measuring = segments.some((segment) => segment.size.state === "measuring");
+  const showBar = known > 0 || measuring;
   const sizeWord = (segment: SpaceSegment) => (segment.size.state === "ready" && segment.size.bytes != null ? format(segment.size.bytes) : STATE_WORDS[segment.size.state === "ready" ? "failed" : segment.size.state]);
   return (
     <div className="ade-dev-space" aria-busy={measuring || undefined}>
       <div className="ade-dev-space-headline">{headline}</div>
-      <div className="ade-dev-space-bar" role="img" aria-label={segments.map((segment) => `${segment.label}: ${sizeWord(segment)}`).join(", ")}>
-        {segments.map((segment) => {
-          if (segment.size.state === "measuring") {
-            return <span key={segment.key} className="ade-dev-space-seg" data-measuring="true" style={{ flexGrow: 0, flexBasis: 28, ["--seg-hue" as string]: segment.hue }} />;
-          }
-          const share = known > 0 && segment.size.state === "ready" && segment.size.bytes ? segment.size.bytes / known : 0;
-          if (share <= 0) return null;
-          return <span key={segment.key} className="ade-dev-space-seg" style={{ flexGrow: share, ["--seg-hue" as string]: segment.hue }} />;
-        })}
-      </div>
+      {showBar ? (
+        <div className="ade-dev-space-bar" role="img" aria-label={segments.map((segment) => `${segment.label}: ${sizeWord(segment)}`).join(", ")}>
+          {segments.map((segment) => {
+            if (segment.size.state === "measuring") {
+              return <span key={segment.key} className="ade-dev-space-seg" data-measuring="true" style={{ flexGrow: 0, flexBasis: 28, ["--seg-hue" as string]: segment.hue }} />;
+            }
+            const share = known > 0 && segment.size.state === "ready" && segment.size.bytes ? segment.size.bytes / known : 0;
+            if (share <= 0) return null;
+            return <span key={segment.key} className="ade-dev-space-seg" style={{ flexGrow: share, ["--seg-hue" as string]: segment.hue }} />;
+          })}
+        </div>
+      ) : null}
       <ul className="ade-dev-space-legend">
         {segments.map((segment) => {
           const body = (

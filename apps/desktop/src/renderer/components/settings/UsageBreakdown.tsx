@@ -21,10 +21,11 @@ import { formatSpend, formatTokens } from "../../lib/format";
 import { triggerBrowserDownload } from "../../lib/transcriptExport";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { cn } from "../ui/cn";
-import { UsageSegmented } from "../usage/UsageSegmented";
+import { Banner } from "../ui/notice";
 import { usePageKeydown } from "../app/usePageKeydown";
 import "../usage/usageSurfaces.css";
 import { BRAND } from "../../../shared/brand";
+import { SettingsSegmented } from "./primitives";
 
 export type UsageBreakdownView = "models" | AdeUsageCostBreakdownBy;
 type Metric = "cost" | "tokens";
@@ -116,6 +117,7 @@ function ledgerRows(breakdown: AdeUsageCostBreakdown, metric: Metric, onOpenLane
 
 export function UsageBreakdown({
   models,
+  pending,
   preset,
   scope,
   metric,
@@ -123,6 +125,8 @@ export function UsageBreakdown({
   onOpenModel,
 }: {
   models: readonly AdeUsageModelSummary[];
+  /** The page's first load still runs: `models` is not known yet. */
+  pending: boolean;
   preset: AdeUsageRangePreset;
   scope: AdeUsageScope;
   metric: Metric;
@@ -136,6 +140,7 @@ export function UsageBreakdown({
   const [breakdown, setBreakdown] = React.useState<AdeUsageCostBreakdown | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
+  const [attempt, setAttempt] = React.useState(0);
 
   React.useEffect(() => {
     if (view === "models" || !canReadLedger) return;
@@ -165,7 +170,7 @@ export function UsageBreakdown({
     return () => {
       cancelled = true;
     };
-  }, [canReadLedger, lane, metric, preset, reloadKey, view]);
+  }, [attempt, canReadLedger, lane, metric, preset, reloadKey, view]);
 
   const changeView = React.useCallback((next: UsageBreakdownView) => {
     setLane(null);
@@ -204,6 +209,8 @@ export function UsageBreakdown({
   });
 
   const ledgerView = view !== "models";
+  // Nothing to show yet, which is not the same as nothing used.
+  const waiting = !rows.length && (ledgerView ? loading || (!breakdown && !failed) : pending);
   const viewOptions: Array<{ value: UsageBreakdownView; label: string }> = [
     { value: "models", label: "Models" },
     ...(canReadLedger
@@ -216,9 +223,9 @@ export function UsageBreakdown({
   ];
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <UsageSegmented ariaLabel="Breakdown view" labelCase="sentence" options={viewOptions} value={view} onChange={changeView} />
+        {viewOptions.length > 1 ? <SettingsSegmented ariaLabel="Breakdown view" options={viewOptions} value={view} onChange={changeView} /> : <span />}
         <button
           type="button"
           onClick={exportCsv}
@@ -244,24 +251,40 @@ export function UsageBreakdown({
           {" Value is at list prices; billed is what API keys were charged."}
         </p>
       ) : null}
-      {loading && !rows.length ? (
-        <p className="usage-footnote py-6 text-center">Loading…</p>
-      ) : failed ? (
-        <p className="usage-footnote py-6 text-center">Couldn&apos;t load this view.</p>
+      {waiting ? (
+        <div className="usage-skeleton-rows" role="status" aria-label="Loading the breakdown">
+          {[0, 1, 2].map((row) => <span key={row} aria-hidden className="usage-skeleton" style={{ height: 24 }} />)}
+        </div>
+      ) : ledgerView && failed ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "ade-usage-breakdown-error",
+            tone: "warning",
+            title: "Couldn't load this view.",
+            actions: [{ label: "Try again", onClick: () => setAttempt((value) => value + 1) }],
+          }}
+        />
       ) : ledgerView && breakdown && !breakdown.available ? (
-        <p className="usage-footnote py-6 text-center">This host does not keep a per-turn ledger.</p>
+        <p className="usage-footnote py-6 text-center">This computer keeps no record of single turns.</p>
       ) : rows.length === 0 ? (
         <p className="usage-footnote py-6 text-center">
           {ledgerView ? `No ${BRAND.NAME} chat turns in this range.` : "No model activity in this range."}
         </p>
       ) : (
         <table className="usage-table">
+          <colgroup>
+            <col />
+            <col className="usage-col-value" />
+            {ledgerView ? <col className="usage-col-value" /> : null}
+            <col className="usage-col-share" />
+          </colgroup>
           <thead>
             <tr>
               <th>{viewOptions.find((option) => option.value === view)?.label.replace(/s$/, "")}</th>
               <th style={{ textAlign: "right" }}>{metric === "cost" ? "Cost" : "Tokens"}</th>
               {ledgerView ? <th style={{ textAlign: "right" }}>Billed</th> : null}
-              <th className="w-[30%]" style={{ textAlign: "right" }}>Share</th>
+              <th style={{ textAlign: "right" }}>Share</th>
             </tr>
           </thead>
           <tbody>
@@ -283,11 +306,14 @@ export function UsageBreakdown({
                   tabIndex={interactive ? 0 : undefined}
                   role={interactive ? "button" : undefined}
                 >
-                  <td className="max-w-0">
+                  <td>
                     <span className="flex min-w-0 items-center gap-2">
                       {row.provider ? <ProviderLogo family={row.provider} size={14} /> : null}
-                      <span className="min-w-0 shrink truncate font-mono text-[12px] text-fg" title={row.label}>{row.label}</span>
-                      {row.detail ? <span className="min-w-0 shrink-[4] truncate text-muted-fg" title={row.detail}>{row.detail}</span> : null}
+                      {/* The detail goes under the name, so a long lane name keeps the whole column. */}
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className={cn("truncate text-[12px] text-fg", !ledgerView && "font-mono")} title={row.label}>{row.label}</span>
+                        {row.detail ? <span className="truncate text-[11px] text-muted-fg" title={row.detail}>{row.detail}</span> : null}
+                      </span>
                     </span>
                   </td>
                   <td className="usage-num text-fg">
@@ -299,11 +325,11 @@ export function UsageBreakdown({
                     </td>
                   ) : null}
                   <td>
-                    <span className="flex items-center justify-end gap-3">
-                      <span className="kit-meter w-full max-w-[112px]">
+                    <span className="usage-share">
+                      <span className="usage-share-bar">
                         <span style={{ width: `${(share * 100).toFixed(1)}%` }} />
                       </span>
-                      <span className="usage-num w-9 text-muted-fg">{`${Math.round(share * 100)}%`}</span>
+                      <span className="usage-share-num">{`${Math.round(share * 100)}%`}</span>
                     </span>
                   </td>
                 </tr>

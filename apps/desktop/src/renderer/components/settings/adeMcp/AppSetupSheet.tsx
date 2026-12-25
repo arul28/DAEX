@@ -68,7 +68,7 @@ export function AppSetupSheet({
         {connectedCount > 0 ? (
           <p className="ade-amcp-sheet-connected">
             <CheckCircle size={14} weight="fill" />
-            {connectedCount === 1 ? "Already connected." : `Connected ${connectedCount} times.`} It's listed under Connections.
+            {connectedCount === 1 ? "Already connected." : `Connected ${connectedCount} times.`} It's in your connected AI apps and tokens.
           </p>
         ) : null}
 

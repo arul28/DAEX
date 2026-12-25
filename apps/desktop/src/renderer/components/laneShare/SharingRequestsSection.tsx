@@ -214,13 +214,19 @@ function storeLaneTypeFor(
   return null;
 }
 
+export type RequestsSummary = {
+  ready: boolean;
+  count: number;
+  failed: boolean;
+};
+
 /**
  * People asking for a lane of yours (a knock link, an upgrade, a wake), on
  * any computer: the account directory's list. Each is answered through the
  * computer that holds its lane, wherever this window reaches it: an open
  * tab, a connected computer, or this computer's own copy of the project.
  */
-export function RequestsForYou() {
+export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSummary) => void } = {}) {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const activePin = active ? pin : null;
   const activeLanes = useAppStore((s) => s.lanes);
@@ -255,6 +261,7 @@ export function RequestsForYou() {
   ].join("\n");
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
+  const [readFailed, setReadFailed] = React.useState(false);
   const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
   const [primaryRequestIds, setPrimaryRequestIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [unresolvedLaneTypeIds, setUnresolvedLaneTypeIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -349,6 +356,7 @@ export function RequestsForYou() {
     setPrimaryRequestIds(nextPrimaryIds);
     setUnresolvedLaneTypeIds(shouldLookupLanes ? new Set(unresolvedRequests.map((entry) => entry.id)) : new Set());
     setListened(fulfilledPins);
+    setReadFailed(account === null);
     setRequests(sortedRequests);
     if (shouldLookupLanes) {
       const lookupPins = [...pinsToLookup.values()];
@@ -499,6 +507,12 @@ export function RequestsForYou() {
     if (answer.kind !== "here") return false;
     return storeLaneTypeFor(request.laneId, answer.pins, boundKey, activeLanes, crossMachineLanesByMachineId) === "primary";
   };
+
+  const requestsReady = requests !== null;
+  const requestsCount = requests?.length ?? 0;
+  React.useEffect(() => {
+    onSummary?.({ ready: requestsReady, count: requestsCount, failed: readFailed });
+  }, [onSummary, readFailed, requestsCount, requestsReady]);
 
   if (!requests || requests.length === 0) return null;
   return (
