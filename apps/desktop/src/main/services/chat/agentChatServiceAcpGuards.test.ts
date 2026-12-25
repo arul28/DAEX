@@ -4,7 +4,9 @@ import {
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
+  loadExternalSessionEvents,
   readPersistedChatState,
+  tmpRoot,
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
@@ -61,7 +63,6 @@ describe("acpToolCallOnlyReads", () => {
     ["a folder behind a link", { CommandLine: "cat notes.md", Cwd: `${LANE}/link/../src` }],
     ["two folders compared outside the lane", { CommandLine: "git diff empty repo", Cwd: "/" }],
     ["two folders compared after a cd", { CommandLine: "cd / && git diff empty repo" }],
-    ["two folders compared inside the chat's folder", { CommandLine: "git diff empty ." }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
     ["a command Devin replaced", { command: "git log" }, { _meta: { "cognition.ai/editableCommand": "rm -rf build" } }],
     ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
@@ -306,7 +307,7 @@ describe("Antigravity chats", () => {
     replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
     const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockResolvedValue(true);
     teardown.push(() => readList.mockRestore());
-    const { service, prompts, turn } = open();
+    const { service, ofType, prompts, turn } = open();
     const create = (model: string, modelId?: string) =>
       service.createSession({ laneId: "lane-1", provider: "antigravity", model, ...(modelId ? { modelId } : {}) });
 
@@ -325,6 +326,16 @@ describe("Antigravity chats", () => {
       await expect(create(id, id)).rejects.toThrow(id);
     }
     await expect(service.createSession({ laneId: "lane-1", provider: "grok", model: offline.providerModelId })).rejects.toThrow("has no model");
+    // A session from such a model goes on with the account's default, and the chat says so.
+    vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
+      events: [{ sessionId: "import-preview", timestamp: "2026-09-23T10:00:00.000Z", event: { type: "user_message", text: "Map the flow." } }],
+      hasOlder: false, olderCursor: null, truncated: false,
+    });
+    const imported = await service.importExternalChatSession({
+      provider: "grok", externalSessionId: "grok-1", laneId: "lane-1", cwd: tmpRoot, fork: true, sourceModel: offline.providerModelId,
+    });
+    expect(imported.chatSummary.modelId).toBe("xai/grok-only-this");
+    expect(ofType("system_notice").at(-1)?.message).toContain(offline.providerModelId);
     // A full id moves the chat to the provider that owns it, but a saved key brings its model and moves nothing.
     expect((await create("openai/gpt-5.5")).provider).toBe("codex");
     const onKeyByFullId = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "openai/gpt-5.5", credentialId: "key-1" });

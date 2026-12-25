@@ -19581,7 +19581,7 @@ export function createAgentChatService(args: {
     // A side chat is read-only. A call reaches this callback only when Claude
     // would ask, which a read-only command never does, so anything here that
     // is not on the side-chat list would change something.
-    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input)) {
+    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input, managed.laneWorktreePath)) {
       return { behavior: "deny", message: SIDE_CHAT_READ_ONLY_MESSAGE };
     }
 
@@ -19599,7 +19599,7 @@ export function createAgentChatService(args: {
     // recognize. Anything not on the plan allowlist is refused; read-only
     // built-ins, subagent exploration, the plan-flow tools, and shell commands
     // that only read (`git log`, `ade linear issue ADE-296`) stay usable.
-    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input)) {
+    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, managed.laneWorktreePath)) {
       logger.warn("agent_chat.plan_mode_tool_denied", {
         sessionId: managed.session.id,
         turnId: runtime.activeTurnId ?? undefined,
@@ -52379,7 +52379,7 @@ export function createAgentChatService(args: {
       category === "bash"
       && adeOpenCodeMode(runtime.permissionMode) === "plan"
       && resources.length > 0
-      && resources.every((resource) => shellCommandIsReadOnlyOnPlatform(resource))
+      && resources.every((resource) => shellCommandIsReadOnlyOnPlatform(resource, process.platform, { startsIn: managed.laneWorktreePath }))
       && !permissionPolicyDeniesByFallback(managed.session)
     ) {
       void replyToOpenCodePendingApproval(
@@ -61701,7 +61701,7 @@ export function createAgentChatService(args: {
           // `block`: a guard that crashes must refuse the call, not wave it through.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             const refused = input.hook_event_name === "PreToolUse"
-              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined);
+              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, input.cwd);
             if (refused) {
               return {
                 hookSpecificOutput: {
@@ -61718,7 +61718,7 @@ export function createAgentChatService(args: {
           // hook (2.1.332+) holds it to the same read-only rule.
           PreSkillShellCommand: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             const refused = input.hook_event_name === "PreSkillShellCommand"
-              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined);
+              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, input.cwd);
             if (refused) {
               return {
                 hookSpecificOutput: {
@@ -68950,11 +68950,7 @@ export function createAgentChatService(args: {
       const moves = !listed && !keyBringsModel && found && (requestedName.includes("/") || !launchingProvider);
       const owner = moves ? resolveProviderGroupForModel(found) : launchingProvider;
       if (isAcpChatProvider(owner)) {
-        const row = listed ?? (keyBringsModel
-          ? null
-          : acpDialectFor(owner).modelChoicesIncomplete
-            ? unprovenAcpModel(owner, requestedName)
-            : await resolveAcpModelByName(owner, requestedName));
+        const row = listed ?? (keyBringsModel ? null : await resolveAcpModelByName(owner, requestedName));
         if (!row && !keyBringsModel) {
           throw new AdeExpectedError(
             `${handoffProviderLabel(owner)} has no model '${requestedName}' for this account. ${unknownModelHint(owner)}`,
@@ -70213,7 +70209,7 @@ export function createAgentChatService(args: {
     // No model named: the chat continues on the model the CLI ran, else its agent's default.
     let targetDescriptor = requestedModelId
       ? getModelById(requestedModelId) ?? resolveModelAlias(requestedModelId)
-      : (context.provider ? resolveImportFamilyModel(context.provider, context.model) : null)
+      : (context.provider ? await resolveContinuedSessionModel(context.provider, context.model) : null)
         ?? (context.provider ? getDefaultModelDescriptor(context.provider) : null)
         ?? getAppDefaultModelDescriptor();
     if (requestedModelId && !targetDescriptor) {
@@ -72236,6 +72232,7 @@ export function createAgentChatService(args: {
   /** A registry model for a CLI move's record and checks; the CLI's own model travels in `cli.launch`. */
   const cliMoveModelId = (provider: string, model: string | null): string => {
     const descriptor = (isExternalSessionProvider(provider) ? resolveImportFamilyModel(provider, model) : null)
+      ?? (isAcpChatProvider(provider) && model ? unprovenAcpModel(provider, model) : null)
       ?? getDefaultModelDescriptor(provider as Parameters<typeof getDefaultModelDescriptor>[0])
       ?? getAppDefaultModelDescriptor();
     // Only a label for the record and the checks; a registry with no model at all names the agent.
@@ -75144,14 +75141,16 @@ export function createAgentChatService(args: {
   /**
    * An ACP provider's model by the name the provider gives it. A list that
    * misses it can be old, so only a list the provider gives now proves that
-   * the account lacks the model. With no such list, the name is still what to
-   * run: the agent's session checks it before the first turn.
+   * the account lacks the model. With no such list, or with Devin's, which
+   * names only families, the name is still what to run: the agent's session
+   * checks it before the first turn.
    */
   const resolveAcpModelByName = async (
     provider: AcpChatProvider,
     recorded: string,
   ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
-    const row = listedAcpModel(provider, recorded);
+    const row = listedAcpModel(provider, recorded)
+      ?? (acpDialectFor(provider).modelChoicesIncomplete ? unprovenAcpModel(provider, recorded) : null);
     if (row) return row;
     const listedNow = await refreshAcpModelCatalog(provider, { logger, force: true });
     // A model the person added in Qwen's own settings is not in Qwen's list.
@@ -76073,7 +76072,6 @@ export function createAgentChatService(args: {
       );
     }
     const descriptor = requestedDescriptor
-      ?? await resolveContinuedSessionModel(provider, args.sourceModel)
       ?? getDefaultModelDescriptor(provider)
       ?? null;
     if (!descriptor) {
@@ -76167,7 +76165,6 @@ export function createAgentChatService(args: {
     reopen: ImportReopenSource,
   ): Promise<AgentChatImportExternalSessionResult | null> => {
     const descriptor = (requestedDescriptor && resolveProviderGroupForModel(requestedDescriptor) === "opencode" ? requestedDescriptor : null)
-      ?? resolveImportFamilyModel("opencode", args.sourceModel)
       ?? getDefaultModelDescriptor("opencode")
       ?? null;
     if (!descriptor || resolveProviderGroupForModel(descriptor) !== "opencode") return null;
@@ -76323,13 +76320,27 @@ export function createAgentChatService(args: {
         : null,
       ...(args.sourcePermissionMode ? { sourcePermissionMode: args.sourcePermissionMode } : {}),
     };
+    // No model chosen: keep the one the session ran on, so a Haiku session does
+    // not silently resume on the default model.
+    const sourceDescriptor = targetDescriptor ?? await resolveContinuedSessionModel(provider, sourceModel);
+    /** Says in the chat that the default stands in for a model the account does not have. */
+    const withModelNotice = (result: AgentChatImportExternalSessionResult): AgentChatImportExternalSessionResult => {
+      if (!isAcpChatProvider(provider) || !sourceModel || sourceDescriptor) return result;
+      const managed = ensureManagedSession(result.chatSessionId);
+      const used = managed.session.modelId ? getModelById(managed.session.modelId)?.displayName : undefined;
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "info",
+        message: `This session ran on ${sourceModel}, which your ${importProviderLabel(provider)} account does not have. This chat uses ${used ?? managed.session.model}.`,
+      });
+      return result;
+    };
     const importedAt = Date.now();
     const recovered = internalOptions?.recovery;
     // Recently deleted, with the agent's copy gone: a new conversation of the
     // same agent, given DAEX's kept history as a replay.
     if (reopen?.replayKept && reopen.keptTranscript) {
-      const keptDescriptor = targetDescriptor
-        ?? resolveImportFamilyModel(provider, sourceModel)
+      const keptDescriptor = sourceDescriptor
         ?? getDefaultModelDescriptor(provider)
         ?? getAppDefaultModelDescriptor()
         ?? null;
@@ -76339,23 +76350,20 @@ export function createAgentChatService(args: {
           `No model is available to reopen this ${importProviderLabel(provider)} chat.`,
         );
       }
-      return importExternalChatSessionViaReplay({ ...normalizedArgs, fork: true }, {
+      return withModelNotice(await importExternalChatSessionViaReplay({ ...normalizedArgs, fork: true }, {
         targetProvider: resolveProviderGroupForModel(keptDescriptor),
         targetDescriptor: keptDescriptor,
         laneWorktreePath: launchContext.laneWorktreePath,
         importedAt,
         preserveSourceTimestamps: false,
-      }, reopen);
+      }, reopen));
     }
     if ((provider === "claude" || provider === "codex") && !recovered?.replay) {
-      // No model chosen (a continue): keep the one the session ran on, so a
-      // Haiku session does not silently resume on the default model.
-      const effectiveDescriptor = targetDescriptor ?? resolveImportFamilyModel(provider, sourceModel) ?? null;
-      const targetProvider = effectiveDescriptor ? resolveProviderGroupForModel(effectiveDescriptor) : provider;
-      if (targetProvider !== provider || (internalOptions?.forceReplay && effectiveDescriptor)) {
+      const targetProvider = sourceDescriptor ? resolveProviderGroupForModel(sourceDescriptor) : provider;
+      if (targetProvider !== provider || (internalOptions?.forceReplay && sourceDescriptor)) {
         return importExternalChatSessionViaReplay(normalizedArgs, {
           targetProvider,
-          targetDescriptor: effectiveDescriptor!,
+          targetDescriptor: sourceDescriptor!,
           laneWorktreePath: launchContext.laneWorktreePath,
           importedAt,
           differentLane: internalOptions?.differentLane,
@@ -76368,7 +76376,7 @@ export function createAgentChatService(args: {
           normalizedArgs,
           launchContext.laneWorktreePath,
           importedAt,
-          effectiveDescriptor ?? undefined,
+          sourceDescriptor ?? undefined,
           reopen,
           recovered?.envelopes,
           preserveSourceTimestamps,
@@ -76377,30 +76385,29 @@ export function createAgentChatService(args: {
       return importCodexExternalChatSession(
         normalizedArgs,
         importedAt,
-        effectiveDescriptor ?? undefined,
+        sourceDescriptor ?? undefined,
         reopen,
         recovered?.envelopes,
         preserveSourceTimestamps,
       );
     }
     if (!normalizedArgs.fork) {
-      return importNativeContinueExternalChatSession(
+      return withModelNotice(await importNativeContinueExternalChatSession(
         normalizedArgs,
         launchContext.laneWorktreePath,
         importedAt,
-        targetDescriptor,
+        sourceDescriptor,
         reopen,
         preserveSourceTimestamps,
-      );
+      ));
     }
     if (provider === "opencode" && reopen) {
-      const forked = await importOpenCodeReopenedCopy(normalizedArgs, launchContext.laneWorktreePath, importedAt, targetDescriptor, reopen);
+      const forked = await importOpenCodeReopenedCopy(normalizedArgs, launchContext.laneWorktreePath, importedAt, sourceDescriptor, reopen);
       if (forked) return forked;
     }
     // Every other provider copies by replay, into the family's own model too:
     // none of them can fork a session into an ADE chat natively.
-    const replayDescriptor = targetDescriptor
-      ?? resolveImportFamilyModel(provider, sourceModel)
+    const replayDescriptor = sourceDescriptor
       ?? getDefaultModelDescriptor(provider)
       ?? getAppDefaultModelDescriptor()
       ?? null;
@@ -76410,7 +76417,7 @@ export function createAgentChatService(args: {
         `No model is available to open this ${importProviderLabel(provider)} session as a ${BRAND.NAME} chat.`,
       );
     }
-    return importExternalChatSessionViaReplay(normalizedArgs, {
+    return withModelNotice(await importExternalChatSessionViaReplay(normalizedArgs, {
       targetProvider: resolveProviderGroupForModel(replayDescriptor),
       targetDescriptor: replayDescriptor,
       laneWorktreePath: launchContext.laneWorktreePath,
@@ -76418,7 +76425,7 @@ export function createAgentChatService(args: {
       differentLane: internalOptions?.differentLane,
       ...(recovered ? { envelopes: recovered.envelopes } : {}),
       preserveSourceTimestamps,
-    }, reopen);
+    }, reopen));
   };
 
   /**
@@ -83783,6 +83790,7 @@ export function createAgentChatService(args: {
         const policyDecision = hostPermissionPolicy
           ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
               planMode: mode === "plan",
+              startsIn: target.laneWorktreePath,
               resolvePath: (root, candidate) => {
                 // Relative targets run from Copilot's lane worktree cwd, never from
                 // an arbitrary subfolder sandboxRoot.
@@ -83844,7 +83852,7 @@ export function createAgentChatService(args: {
           && mode === "plan"
           && kind === "shell"
           && request.hasWriteFileRedirection !== true
-          && shellCommandIsReadOnlyOnPlatform(request.fullCommandText)
+          && shellCommandIsReadOnlyOnPlatform(request.fullCommandText, process.platform, { startsIn: target.laneWorktreePath })
           && !permissionPolicyDeniesByFallback(target.session)
         ) {
           return { kind: "approve-once", approvedInteractively: false };
@@ -83852,7 +83860,7 @@ export function createAgentChatService(args: {
         // A shell request that only reads runs without a card (`copilotShellRequestReadsOnly`).
         if (
           !managedApprovalRequired
-          && copilotShellRequestReadsOnly(request, mode === "plan")
+          && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath)
           && !permissionPolicyDeniesByFallback(target.session)
         ) {
           return { kind: "approve-once", approvedInteractively: false };

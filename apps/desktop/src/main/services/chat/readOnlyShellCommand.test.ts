@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 
 import {
   shellCommandIsReadOnly,
@@ -375,14 +378,30 @@ describe("shellCommandIsReadOnly (bash)", () => {
 });
 
 describe("a git diff of two folders from a known folder", () => {
+  // Git compares two folders only when both exist, and a folder can have the name of a revision.
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-git-diff-")));
+  for (const folder of ["HEAD", "main..dev", "repo/sub"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
+  afterAll(() => fs.rmSync(cwd, { recursive: true, force: true }));
+
+  // The last value is for a caller that knows only where the chat's shell started.
   it.each([
-    ["git diff main..dev a.ts", true],
-    ["cd lib && git diff main..dev /repo/src/lib/a.ts", true],
-    ["cd .. && cd .. && git diff main..dev repo", false],
-    ["cd /repo/src && git diff main..dev /other", false],
-    ["git diff empty .", false],
-  ])("%j is read-only: %s", (command, readOnly) => {
-    expect(shellCommandIsReadOnly(command, "bash", { cwd: "/repo/src", root: "/repo" })).toBe(readOnly);
+    ["git diff main repo", true, false],
+    ["git diff HEAD~1 -- repo/a.ts repo/sub", true, true],
+    ["cd repo && git diff --stat HEAD~1 sub", true, true],
+    ["git diff HEAD~1 .", true, false],
+    ["git diff HEAD repo", false, false],
+    ["git diff main..dev -- repo", false, false],
+    ["git diff -S HEAD~1 HEAD repo", false, false],
+    ["git diff - repo", false, false],
+    ["cd nowhere && git diff HEAD repo", false, false],
+    ["cd repo && git diff sub sub", false, false],
+    ["git -C repo diff sub HEAD~1/../sub", false, false],
+    ["cd .. && git diff HEAD~1 repo", false, false],
+    ["cd / && git diff HEAD~1 repo", false, false],
+    ["git diff HEAD~1 /other", false, false],
+  ])("%j is read-only: %s, %s", (command, inFolder, startedThere) => {
+    expect(shellCommandIsReadOnly(command, "bash", { cwd, root: cwd })).toBe(inFolder);
+    expect(shellCommandIsReadOnly(command, "bash", { startsIn: cwd })).toBe(startedThere);
   });
 });
 
@@ -440,6 +459,13 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["git diff a,#'\nb --output=x\n#'", false],
     ["git diff ]--output=x", false],
     ["git diff -M./repo empty", false],
+    // It cuts a comma list at its spaces, quoted or not, and an option after a `,` or `:` at its colon. A cmdlet gets the items.
+    ["git log --grep=a,\"b --output=pwned c\"", false],
+    ["git log --grep=a, \"b --output=pwned c\"", false],
+    ["git log \"a --output=pwned b\" ,c", false],
+    ["git log a,-M:--output=pwned", false],
+    ["git log -S:-M:--output=pwned", false],
+    ["Get-ChildItem src | Select-Object Name, Length", true],
     // Windows PowerShell drops an empty argument, and a `\"` inside one ends it early.
     ["sed -n -e '' 'w pwned.txt' in.txt", false],
     ["git log 'a\" --output=pwned \"b'", false],
@@ -465,13 +491,15 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
   // `cmd.exe` has no `'` quotes, drops `^`, puts in `%name%`, and does not split at `;`.
   it.each([
     ["rg 'plan mode' src", true],
-    ["git log --format=%h%x09%an HEAD^ 2>&1", true],
+    ["git log --format=\"%h: %an\" HEAD^ 2>&1", true],
     ["cd src; git status", true],
     ["echo 'a & calc'", false],
     ["echo \"a & calc\"", false],
     ["git diff --o^utput=x", false],
     ["git log '--format=x --output=pwned '", false],
     ["echo %GITHUB_TOKEN%", false],
+    ["git log %X%", false],
+    ["git log %X:~0,9%", false],
     ["find . ; echo -delete", false],
   ])("on Windows %j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "bash")).toBe(true);

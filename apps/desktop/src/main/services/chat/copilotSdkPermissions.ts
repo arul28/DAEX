@@ -156,10 +156,10 @@ export function copilotSessionApprovalLabel(approval: SessionApproval): string {
  * writing part was allowed for the session can carry it. Plan mode must not
  * write at all, so there only DAEX's reader decides.
  */
-export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean): boolean {
+export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean, startsIn?: string): boolean {
   if (request.kind !== "shell" || request.hasWriteFileRedirection === true) return false;
   if (!planMode && (request.readOnly === true || record(request.promptRequest)?.readOnly === true)) return true;
-  return request.shellType === "powershell" && shellCommandIsReadOnly(request.fullCommandText, "powershell");
+  return request.shellType === "powershell" && shellCommandIsReadOnly(request.fullCommandText, "powershell", { startsIn });
 }
 
 function isAbsoluteAnyPlatform(candidate: string): boolean {
@@ -224,6 +224,8 @@ export function evaluateCopilotPermissionPolicy(
   options: {
     planMode?: boolean;
     platform?: PermissionPolicyPlatform;
+    /** The chat's folder, where its shell starts. */
+    startsIn?: string;
     /** Real-filesystem path resolver (symlink-aware). Returns canonical path inside `sandboxRoot` or null on escape. */
     resolvePath?: (sandboxRoot: string, candidate: string) => string | null;
   } = {},
@@ -285,7 +287,7 @@ export function evaluateCopilotPermissionPolicy(
     return "ask";
   }
   if (decision === "allow" && options.planMode) {
-    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true);
+    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true, options.startsIn);
     if (!readOnly) return "ask";
   }
 

@@ -1130,7 +1130,7 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   if (request.risk !== "shell") return false;
   const input = asRecord(request.toolInput);
   const command = readString(input?.command) ?? readString(input?.cmd);
-  return shellCommandIsReadOnlyOnPlatform(command);
+  return shellCommandIsReadOnlyOnPlatform(command, process.platform, { startsIn: request.cwd });
 }
 
 export function denyCursorHook(reason: string): CursorSdkHookDecision {

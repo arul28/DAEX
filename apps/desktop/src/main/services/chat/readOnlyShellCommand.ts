@@ -17,6 +17,7 @@
  * and, for PowerShell, script blocks and `(...)` expressions.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { ADE_CLI_COMMAND_NAMES, ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
@@ -41,9 +42,11 @@ export type ReadOnlyShellDialect = "bash" | "powershell";
  * `cwd` is the folder the command runs in, when the caller knows it. A lane's
  * checkout is inside DAEX's data folder, so `cat ../../secrets/x` reads that
  * data and names no part of it. `root` is the chat's own folder (`cwd` when it
- * is left out): a `git diff` of two folders stays below it.
+ * is left out): a `git diff` of two folders stays below it. `startsIn` is the
+ * chat's folder for a caller that cannot say where its shell is now. Only
+ * `git diff` uses it, to look for its operands.
  */
-export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string; root?: string };
+export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string; root?: string; startsIn?: string };
 
 /** Programs that only read (their writing options are refused separately). */
 const READ_ONLY_PROGRAMS: ReadonlySet<string> = new Set([
@@ -424,9 +427,9 @@ type Segment = Word[] & { piped?: boolean };
  * A word that PowerShell does not hand to a program as it reads: Windows
  * PowerShell drops an empty one and leaves a `"` or an ending `\` to break the
  * quotes around it (`'a" --output=x "'` is three arguments), and every version
- * cuts `-M./x` into `-M` and `./x`.
+ * cuts a parameter at some dots and colons (`-M./x`, `a,-M:x`, `-S:-M:x`).
  */
-const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|^[-\u2013-\u2015][^-.:][^.:]*\./s;
+const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^-[^:]*:-[^:]*:/s;
 
 /**
  * Splits a command into its commands' words, honoring quotes. Returns null
@@ -440,10 +443,10 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   if (/\$['"]/.test(command)) return null;
   // bash keeps a return in the word: `find . -not -name x\recho -delete`.
   if (dialect === "bash" && command.includes("\r")) return null;
-  // PowerShell also reads curly quotes as quotes and more characters as spaces,
-  // starts a here-string with `@'`, puts a variable's items in place of `@name`,
-  // and ends quoting after `--%`.
-  if (dialect === "powershell" && /@[({'"]|(^|[\s,;|&])@|--%|[\u2018-\u201e\u0085]|[^\S \t\r\n]/.test(command)) return null;
+  // PowerShell also reads curly quotes as quotes, long dashes as dashes and more
+  // characters as spaces, starts a here-string with `@'`, puts a variable's items
+  // in place of `@name`, and ends quoting after `--%`.
+  if (dialect === "powershell" && /@[({'"]|(^|[\s,;|&])@|--%|[\u2013-\u201e\u0085]|[^\S \t\r\n]/.test(command)) return null;
 
   const segments: Segment[] = [];
   let words: Segment = [];
@@ -453,6 +456,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   let wordUnsafe = false;
   let wordQuoted = false;
   let wordHash = false;
+  let wordList = false;
   let quote: "'" | '"' | null = null;
   // A redirection's target is the next word; it must name the null device.
   let pendingRedirect = false;
@@ -464,6 +468,8 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
       pendingRedirect = false;
     } else {
       if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
+      // After a `--`, PowerShell cuts `-M:x` too.
+      if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
       words.push({ text: word, unsafe: wordUnsafe || (wordHash && word.includes(".")) });
     }
     word = "";
@@ -471,8 +477,13 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     wordUnsafe = false;
     wordQuoted = false;
     wordHash = false;
+    wordList = false;
     return true;
   };
+  // PowerShell gives a program a comma list as its source text and cuts that at
+  // each space, quoted or not: `a,"b --output=x"` is `a,"b` and `--output=x"`.
+  // Only a cmdlet (`Select-Object Name, Length`) gets the items.
+  const listIsCut = (): boolean => dialect === "powershell" && !/^[a-z]+-[a-z]+$/i.test(words[0]?.text ?? "");
   const endSegment = (): boolean => {
     if (!endWord() || pendingRedirect) return false;
     if (words.length === 0) return false;
@@ -516,6 +527,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     if (char === "'" || char === '"') {
       // `.'x'` is PowerShell's dot operator and a string.
       if (dialect === "powershell" && word.endsWith(".")) return null;
+      if (wordList && listIsCut()) return null;
       quote = char;
       wordStarted = true;
       wordQuoted = true;
@@ -589,6 +601,10 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
     if ((char === "^" || char === "#") && /(^|[\\/=:])\.[^\\/]*$/.test(word)) wordUnsafe = true;
     if (char === "#") wordHash = true;
+    if (char === ",") {
+      if (listIsCut() && (!wordStarted || !/^[^\s;|&]/.test(command[i + 1] ?? ""))) return null;
+      wordList = true;
+    }
     word += char;
     wordStarted = true;
   }
@@ -604,11 +620,11 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
  * How `cmd.exe` may split a line: `'` quotes nothing, `^` goes away, and `;`
  * separates nothing. An agent that escapes the line's quotes (`\"`) ends them
  * early there, so no quote counts, and each word is judged on its own. Null
- * when the line writes a file, or names a variable that `cmd.exe` replaces
- * (`%GITHUB_TOKEN%`, but not git's `%h%x09%an`).
+ * when the line writes a file, or may name a variable that `cmd.exe` replaces
+ * (`%GITHUB_TOKEN%`, and also git's `%h%x09`).
  */
 function splitForCmd(command: string): Segment[] | null {
-  if (/%(?!x[\da-f]{2}%)[^%\s:,]{3,}(:[^%]*)?%|\^[\r\n]/i.test(command)) return null;
+  if (/%[^%\s:]+(:([~*][^%]*|[^%]*=[^%]*)?)?%|\^[\r\n]/.test(command)) return null;
   const line = command.replace(/["'^]/g, "").replace(/;|[12]?>&[12](?=[\s&|;]|$)/g, " ");
   if (/[<>]/.test(line)) return null;
   return line.split(/[&|\r\n]+/).filter((part) => part.trim()).map((part) => {
@@ -874,28 +890,41 @@ const GIT_DIFF_FLAG = /^(--(stat|shortstat|numstat|summary|name-only|name-status
  * Whether a `git diff` can compare two folders instead of two revisions. It
  * then prints every file below them, the data folder's too, like `grep -r`.
  * Git does that for `--no-index`, and for any two paths, with or without a
- * `--`, when one is outside the repository or the command runs outside one.
- * This check cannot see whether a folder is in a repository. So two operands
- * pass only inside the chat's folder, when one of them can only be a revision.
+ * `--`, when one is outside the repository or git sees no repository. That
+ * needs both paths to exist, so in a known folder two operands pass when one
+ * of them does not. Elsewhere one must look like a revision, and `.` may not
+ * be the other. No operand may leave the chat's folder.
  */
 function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions): boolean {
   let moved = options.cwd !== undefined && !isPathInside(options.cwd, options.root ?? options.cwd);
+  // Every folder the command can be in: a `cd` that fails leaves it in the one before.
+  let folders = [options.cwd ?? options.startsIn].filter((folder) => folder !== undefined);
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
-    if (FOLDER_PROGRAMS.has(program) && (args[0] === undefined || leavesFolder(args[0], options))) moved = true;
+    if (FOLDER_PROGRAMS.has(program)) {
+      if (args[0] === undefined || folders.length > 16 || leavesFolder(args[0], options)) moved = true;
+      else folders = [...folders, ...folders.map((folder) => path.resolve(folder, args[0]!))];
+    }
     if (program !== "git") continue;
-    const { rest, folders } = gitSubcommand(args);
+    const { rest, folders: gitFolders } = gitSubcommand(args);
     if (rest[0] !== "diff") continue;
     if (rest.some((word) => word.length > 5 && "--no-index".startsWith(word))) return true;
     // After a `--` every word is a path, also one that starts with `-`.
     const end = rest.includes("--") ? rest.indexOf("--") : rest.length;
     const places = rest.filter((word, index) => index > 0 && (index > end || word === "-" || !word.startsWith("-")));
     if (places.length < 2) continue;
-    const namesRevision = rest.slice(1, end).some((word, index) => GIT_REVISION.test(word)
-      && (!rest[index]!.startsWith("-") || GIT_DIFF_FLAG.test(rest[index]!)));
-    if (moved || !namesRevision) return true;
-    if ([...folders, ...places].some((place) => leavesFolder(place, options))) return true;
+    if (moved || [...gitFolders, ...places].some((place) => leavesFolder(place, options))) return true;
+    // Git compares the first two paths. An option this check does not know may
+    // take a word as its value, and then any two can be the first.
+    const takesWords = (word: string): boolean => word.startsWith("-") && word !== "-" && !GIT_DIFF_FLAG.test(word);
+    const first = rest.slice(1, end).some(takesWords) ? places : places.slice(0, 2);
+    const canCompare = (folder: string): boolean => first
+      .filter((place) => place === "-" || fs.existsSync(path.resolve(folder, ...gitFolders, place))).length >= 2;
+    if (folders.some(canCompare)) return true;
+    if (options.cwd !== undefined) continue;
+    const namesRevision = rest.slice(1, end).some((word, index) => GIT_REVISION.test(word) && !takesWords(rest[index]!));
+    if (!namesRevision || places.some((place) => /^[.\\/]*$/.test(place))) return true;
   }
   return false;
 }

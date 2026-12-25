@@ -704,13 +704,14 @@ can walk into it without naming it: `grep -r` unless `--exclude-dir` skips every
 name of the folder (`.*`, or `.daex*` and `.ade*`), any `grep -R` (it follows
 links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folder
 (`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` that can compare
-two folders, and a PowerShell listing piped into `Select-String`. Outside a
-repository `git diff a b` compares the folders and prints their files, also with
-`--` and without `--no-index`. So two operands pass only when one before `--` can
-be nothing but a revision (`HEAD`, `main..dev`, `v1~2`), no operand or `-C`
-leaves the folder, and no `cd` moved the command first. `git diff main feature`
-is refused; `git diff main..feature` passes. A caller that knows the command's
-folder (the ACP agents) also gets a `..` path judged from there. A `jq` or `gh --jq` filter that
+two folders, and a PowerShell listing piped into `Select-String`. Where git sees
+no repository, `git diff a b` compares the folders and prints their files, also
+with `--` and without `--no-index`. Git needs both to exist, so in a known folder
+two operands pass when one of them is not on the disk. A caller that knows only
+where the chat's shell started (`startsIn`) also needs one operand that looks like
+a revision (`HEAD~1`, `main..dev`) and no `.`. No operand, `-C` or earlier `cd` may
+leave the folder. A caller that knows the command's folder (the ACP agents) also
+gets a `..` path judged from there. A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are
 `/proc/<process>` and `gh auth status -t`. `find`, `rg`, `grep`, `uniq`, `sort`,
 `tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
@@ -729,7 +730,8 @@ Cursor or OpenCode command, so it must read under PowerShell, a POSIX shell and
 (`powershell -Command "…"`, `bash -lc '…'`) is read only when every shell that can
 run the outer line sees one call with the same words
 (`shellInvocationIsReadOnly`). Text that a shell or a program can split again is
-refused: a PowerShell word with a `"` inside, `%NAME%` and `^` in `cmd.exe`, and
+refused: a PowerShell word with a `"` inside, a comma list with quotes or spaces
+for a program (`a,"b --output=x"` is two arguments), `%NAME%` in `cmd.exe`, and
 `&`, `|`, `<`, `>`, `^`, `%` in the words of a `.cmd` file, which `daex` is on
 Windows.
 

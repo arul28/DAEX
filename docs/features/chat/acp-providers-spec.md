@@ -594,10 +594,11 @@ effort.
   `AcpSession.noteCurrentModel`.
 - **A model the agent does not have** never runs on the agent's own model.
   `createSession` refuses a model, bare name or full id, that a fresh read of the
-  provider's list does not have. The check is for the provider that gets the chat,
-  also when the caller named another one or none. An import has the same check
-  (`resolveImportFamilyModel`). When the list cannot be read, the name is
-  taken as written, and the session decides: a model it does not offer
+  provider's list does not have. The check is for the provider that gets the
+  chat, also when the caller named another one or none. An import of a session
+  from such a model goes on with the provider's default, and the chat says so.
+  When the list cannot be read, the name is taken as written, and the session
+  decides: a model it does not offer
   (`agent_chat.acp_model_not_offered`) or refuses with invalid params is kept in
   `AcpRuntimeState.refusedModel`, and the next turn fails before it is sent, with
   the ids the agent offers (`acpModelRefusal`). Not refused: `default`, a chat
