@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  forgetPendingLinkSavedBy,
   PENDING_TARGET_TTL_MS,
   readPendingPage,
   readPendingTarget,
@@ -87,5 +88,16 @@ describe("the page kept across a sign-in", () => {
     stashPendingPage(`${APP}/bots`, SAVED_AT);
     expect(readPendingTarget(SAVED_AT)).toBeNull();
     expect(readPendingPage(SAVED_AT)).toBe("/bots");
+  });
+
+  it.each([
+    ["page", () => stashPendingPage(`${APP}/settings`, SAVED_AT)],
+    ["target", () => stashPendingTarget({ kind: "lane", laneId: "lane-1" }, SAVED_AT)],
+  ])("an ended session forgets its own %s, not a newer one of another tab", (_kind, save) => {
+    save();
+    forgetPendingLinkSavedBy(SAVED_AT - 1);
+    expect(readPendingPage(SAVED_AT) ?? readPendingTarget(SAVED_AT)).not.toBeNull();
+    forgetPendingLinkSavedBy(SAVED_AT);
+    expect(stored()).toBe("");
   });
 });

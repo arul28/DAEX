@@ -83,8 +83,9 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `pendingTarget.ts` also keeps a page that has no deeplink target (Settings
   with its tab and card, `/bots`, `/activity`, Upstream) across the sign-in for
   10 minutes. `pendingPageOf` builds the kept path from known parts, so no other
-  query or hash value is stored. A sign-out, an expired session or a change of
-  account in an open workspace drops the kept link.
+  query or hash value is stored. A sign-out drops the kept link. An
+  expired session or a change of account drops it too, unless another tab saved
+  a newer one.
 - `shell/ScreenShell.tsx`, `sessionLifecycleChrome.ts`: the startup/error frame
   and touch styling.
 - `webclient.html`, `gate.css`, `apps/desktop/tailwind.gate.config.cjs`: the

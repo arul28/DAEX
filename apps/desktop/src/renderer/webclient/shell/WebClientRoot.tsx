@@ -25,7 +25,7 @@ import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from 
 import { machineCatalogKey } from "../workspace/machineIdentity";
 import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
 import { isActivityRoute } from "../../lib/legacyRoutes";
-import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
+import { forgetPendingLinkSavedBy, pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
 import { hasGithubCloudConnectIntent, peekGithubReturn } from "../../lib/githubCloudReturn";
 import {
@@ -247,18 +247,6 @@ export function WebClientRoot({
   const readHeldTargetSavedAtMs = useCallback((): number | null => (
     pendingTargetRef.current ? pendingTargetHeldAtRef.current : pendingTargetSavedAtMs()
   ), []);
-  /** Forgets the link that waits, a target or a page, here and in storage. */
-  const clearPendingTarget = useCallback(() => {
-    pendingTargetRef.current = null;
-    stashPendingTarget(null);
-  }, []);
-
-  /** Also stops a link that is opening and takes its banner down. */
-  const dismissOwnedLink = useCallback(() => {
-    ownedLinkRunRef.current += 1;
-    setOwnedLink(null);
-    clearPendingTarget();
-  }, [clearPendingTarget]);
   // Set by the signed-in boot, before the workspace mounts.
   const targetPathRef = useRef<((target: DeeplinkTarget) => string) | null>(null);
   const workspaceSnapshotRef = useRef(workspaceSnapshot);
@@ -271,16 +259,20 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
-  useEffect(() => accountClient.onSessionCleared(() => {
+  useEffect(() => accountClient.onSessionCleared((signedOut) => {
     // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
     // account switch). Initial anonymous -> signed-in bootstrap also clears
     // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
     if (browserAccountIsSignedIn(accountRef.current.state)) {
       resetWebClientAnalyticsIdentity();
-      // A link this account left waiting must not open for the next one.
-      dismissOwnedLink();
+      // A link this account left waiting must not open for the next one. After
+      // an expiry, another tab may already hold a newer link for its sign-in.
+      ownedLinkRunRef.current += 1;
+      setOwnedLink(null);
+      pendingTargetRef.current = null;
+      forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
     }
-  }), [accountClient, dismissOwnedLink]);
+  }), [accountClient]);
   useEffect(() => {
     const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
     if (signedInUserId) void identifyWebClientAccount(signedInUserId);
@@ -446,6 +438,11 @@ export function WebClientRoot({
     forgottenMachines: accountClient.getSnapshot().forgotten,
     removedMachines: accountClient.getSnapshot().removed,
   }), [accountClient, sessionManager]);
+
+  const clearPendingTarget = useCallback(() => {
+    pendingTargetRef.current = null;
+    stashPendingTarget(null);
+  }, []);
 
   /**
    * Record an owned link's outcome. Returns the route to land on (its item,
@@ -787,6 +784,7 @@ export function WebClientRoot({
       claimWindowStripForAccount(snapshot.userId);
       const linkTarget = readHeldTarget();
       const linkSavedAtMs = readHeldTargetSavedAtMs();
+      const runId = ++ownedLinkRunRef.current;
       const ownedLinkTarget = isOwnedOrAccountLink(linkTarget) ? linkTarget : null;
       const targetPathsLoad = loadTargetPaths();
       // Awaited below; a failure there reaches the error screen with Retry.
@@ -813,7 +811,6 @@ export function WebClientRoot({
       } else if (ownedLinkTarget) {
         // A chat, lane or PR link names its machine and project: go there, not
         // to whatever this browser had open last.
-        const runId = ++ownedLinkRunRef.current;
         // Each step stays on screen, ticked, so a slow one is plain to see.
         const steps: string[] = [];
         const result = await resolveOwnedTarget(ownedLinkTarget, installed.adapter, (message) => {
@@ -823,7 +820,7 @@ export function WebClientRoot({
           setPhase({ kind: "booting", title: "Opening your link", message, done });
         });
         if (disposed) return;
-        // A sign-out while the link was opening already dropped it.
+        // A session that ended while the link was opening already dropped it.
         const landing = result && ownedLinkRunRef.current === runId ? settleOwnedLink(result, linkSavedAtMs) : null;
         if (landing) {
           initialPath = landing;
@@ -933,6 +930,12 @@ export function WebClientRoot({
     const match = matchOwnedProject(sessionManager.getSession(binding.targetId)?.projects ?? [], ownership, target);
     return match.kind === "found" && match.project.id === binding.projectId;
   }, [currentMachines, sessionManager]);
+
+  const dismissOwnedLink = useCallback(() => {
+    ownedLinkRunRef.current += 1;
+    setOwnedLink(null);
+    clearPendingTarget();
+  }, [clearPendingTarget]);
 
   /**
    * Try the pending link again with the app up: progress and failure ride the

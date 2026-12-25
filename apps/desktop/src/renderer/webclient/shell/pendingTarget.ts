@@ -153,6 +153,15 @@ export function stashPendingPage(address: string, nowMs = Date.now()): void {
   if (page) pendingPage.write(page, nowMs);
 }
 
+/**
+ * Forgets the kept link, a target or a page, unless it was saved after `atMs`.
+ * All tabs share the storage: a newer link belongs to another tab.
+ */
+export function forgetPendingLinkSavedBy(atMs: number): void {
+  const savedAtMs = stash.savedAtMs() ?? pendingPage.savedAtMs();
+  if (savedAtMs === null || savedAtMs <= atMs) stashPendingTarget(null);
+}
+
 export function readPendingPage(nowMs = Date.now()): string | null {
   return pendingPage.read(nowMs);
 }
