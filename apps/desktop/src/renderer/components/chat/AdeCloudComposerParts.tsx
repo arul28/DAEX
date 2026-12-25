@@ -13,7 +13,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
-import { CloudSizeStepper } from "../cloudLane/CloudSizeStepper";
+import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
 import { CloudTierChangeDialog } from "../cloudLane/CloudTierChangeDialog";
 import { cloudLaneChangesAvailable, cloudLaneLifeAvailable, cloudLaneMovesAvailable } from "../cloudLane/cloudLaneActions";
 import { cloudLaneWithoutComputerForBinding, useCloudLanesWithoutComputer } from "../cloudLane/cloudLaneStores";
@@ -85,6 +85,7 @@ export function CloudSizeButton({
   onChooseOs?: (os: CloudComputerOs) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [byKind] = useState<CloudSizesByKind>(() => new Map());
   const macShown = Boolean(macOffer && onChooseOs);
   const mac = macShown && os === "mac" && macOffer ? macOffer : null;
   const portalContainer = usePortalContainer();
@@ -146,6 +147,8 @@ export function CloudSizeButton({
           <CloudSizeStepper
             tiers={tiers}
             value={tierId}
+            byKind={byKind}
+            disabled={disabled}
             onPick={(id) => {
               if (mac) onChooseOs?.("linux");
               if (id !== tierId) onChoose(id);

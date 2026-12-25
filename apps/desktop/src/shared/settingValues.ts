@@ -22,7 +22,7 @@ import { BRAND } from "./brand";
 import { AdeExpectedError } from "./expectedError";
 import { parseScheduleText } from "./appearanceScheduleText";
 import { cloudCatalogOf } from "./adeCloud";
-import { CLOUD_DEFAULT_TIER_SETTING_KEY, cloudTiers } from "./cloudTiers";
+import { CLOUD_DEFAULT_TIER_SETTING_KEY, cloudOfferableSizes } from "./cloudTiers";
 import type { DesktopAppSetting } from "./desktopAppSettings";
 import { FAST_MODE_SETTING_KEY } from "./fastModePolicy";
 import { KEYBINDING_DEFINITIONS, KEYBINDING_UNASSIGNED } from "./keybindings";
@@ -178,7 +178,7 @@ const LANES: SettingValueSpec[] = [
   }, { in: "service", service: "jira", part: "projectKeys" }),
   spec("agents.budget.day", "Spend cap, dollars a day (0 is none)", number(0, SPEND_CAP_MAX_USD, 0.01), { in: "service", service: "spend-cap", part: "usd-per-day" }, { entryId: "agents.budget", ask: "money" }),
   spec("agents.budget.week", "Spend cap, dollars a week (0 is none)", number(0, SPEND_CAP_MAX_USD, 0.01), { in: "service", service: "spend-cap", part: "usd-per-week" }, { entryId: "agents.budget", ask: "money" }),
-  spec("ade-cloud.sizes", `Size of a new ${BRAND.CLOUD_NAME} lane`, { type: "choice", values: cloudTiers(cloudCatalogOf(null)).map((size) => size.id) }, account(CLOUD_DEFAULT_TIER_SETTING_KEY), { ask: "money" }),
+  spec("ade-cloud.sizes", `Size of a new ${BRAND.CLOUD_NAME} lane`, { type: "choice", values: cloudOfferableSizes(cloudCatalogOf(null)).map((size) => size.id) }, account(CLOUD_DEFAULT_TIER_SETTING_KEY), { ask: "money" }),
   spec("general.link-open-mode", "Open links", choice("in-app", "external"), project("browser", "linkOpenMode")),
 ];
 

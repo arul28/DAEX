@@ -6,7 +6,7 @@ import { CLOUD_LANE_BRANCH_METADATA, CLOUD_LANE_ID_METADATA, CLOUD_LANE_NAME_MET
 import { CLOUD_LINUX_AT_REST_WORK_MESSAGE, CLOUD_MAC_AT_REST_WORK_MESSAGE, CLOUD_WORK_UNREAD_MESSAGE, type CloudLaneWorkLane } from "../../../shared/cloudLaneLife";
 import { createCloudLaneLife, type CloudLaneLifeDeps } from "./cloudLaneLife";
 import { CLOUD_FORMER_MACHINE_KEYS_METADATA, CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
-import type { CloudInstance, CloudProvider } from "./cloudProvider";
+import { CloudProviderError, type CloudInstance, type CloudProvider } from "./cloudProvider";
 
 /**
  * Freeing and deleting a lane's computer: the work check decides whether its
@@ -87,7 +87,7 @@ describe("cloud lane life: the work check", () => {
       now: () => 0,
       sleep: async () => undefined,
     } as unknown as CloudLaneLifeDeps;
-    return { lane: createCloudLaneLife(deps), machines: deps.machines };
+    return { lane: createCloudLaneLife(deps), machines: deps.machines, deps };
   }
 
   beforeEach(() => {
@@ -415,5 +415,118 @@ describe("cloud lane life: the work check", () => {
     const after = lane.listJobs().find((j) => j.jobId === started.jobId);
     expect(after?.phase).toBe("cancelled");
     expect(run).not.toHaveBeenCalled();
+  });
+
+  // ADE's server moves the lane and deletes for its own moves. It says the files arrived (`finishing`) before the
+  // move is over, so one it undoes after that leaves the only copy on the old computer: this app never deletes it.
+  describe("a move the server undid after its copy", () => {
+    const OLD = INSTANCE;
+    const NEW = "inst_2";
+    /** The server's moves, newest last, as `POST …/move` and `GET /cloud/moves/:id` answer them. */
+    let moves: Array<Record<string, unknown>>;
+    let alive: Set<string>;
+    const at = (patch: Record<string, unknown>) => Object.assign(moves.at(-1)!, patch);
+
+    function app() {
+      const built = build();
+      const client = {
+        getInstance: vi.fn(async (id: string) => {
+          if (!alive.has(id)) throw new CloudProviderError("Gone.", "not_found", 404);
+          return { ...instance(), id };
+        }),
+        exec,
+        setInstanceName: vi.fn(async () => undefined),
+        startMove: vi.fn(async (_id: string, input: { moveId: string }) => {
+          const same = moves.find((move) => move.moveId === input.moveId);
+          if (same) return { ...same };
+          moves.push({
+            moveId: input.moveId, sourceInstanceId: OLD, sourceName: "Lane one", sourceMachineKey: "mk_1", targetInstanceId: NEW, targetMachineKey: "mk_2",
+            to: "full", state: "making", step: "make", message: "Making it", error: null, approvalUrl: null, sourceDeleted: null, createdAt: 1, updatedAt: 1,
+          });
+          return { ...moves.at(-1)! };
+        }),
+        readMove: vi.fn(async (moveId: string) => ({ ...moves.find((move) => move.moveId === moveId)! })),
+      };
+      const answered: string[] = [];
+      const deps = {
+        ...built.deps,
+        client: async () => client as unknown as CloudProvider,
+        copyDeps: { client: async () => client, renameMachine: vi.fn(async () => undefined), sleep: () => new Promise((resolve) => setTimeout(resolve, 0)) },
+        chatCalls: {
+          machineKeyOf: () => "mk_1",
+          callAction: vi.fn(async (pin: { targetId: string }, call: { args: { outcome: string } }) => { answered.push(`${pin.targetId}:${call.args.outcome}`); }),
+          resolveBinding: async (targetId: string) => ({ ...CHAT_PIN, targetId }),
+        },
+        connectMachine: vi.fn(async (machineKey: string) => ({ targetId: `t_${machineKey}` })),
+      } as unknown as CloudLaneLifeDeps;
+      const lane = createCloudLaneLife(deps);
+      const job = () => lane.listJobs()[0]!;
+      const until = (check: () => boolean) => vi.waitFor(() => { if (!check()) throw new Error(`Still ${JSON.stringify(job())}`); }, { interval: 1 });
+      return { lane, client, job, until, answered };
+    }
+    const CHAT_PIN = { kind: "remote", key: "t:p", targetId: "t_chat", runtimeName: "c", transport: "paired", projectId: "p", rootPath: "/p", displayName: "app" };
+    const change = { instanceId: OLD, sizeId: "large", timing: "now", requestId: "req_1", requestedByChat: "chat_1", requestedByChatPin: CHAT_PIN };
+    const stopped = { state: "failed", error: "DAEX couldn't start the project.", message: "DAEX couldn't start the project." };
+
+    beforeEach(() => {
+      moves = [];
+      alive = new Set([OLD, NEW]);
+    });
+
+    it.each([
+      ["while the app follows it", false],
+      ["while the app was closed", true],
+    ])("keeps the old computer, tells the chat on it, and moves again on Retry: undone %s", async (_name, closed) => {
+      let open = app();
+      await open.lane.changeTier(change as unknown as Parameters<typeof open.lane.changeTier>[0]);
+      await open.until(() => moves.length === 1);
+      at({ state: "finishing", step: "register" });
+      await open.until(() => open.job().stages.find((stage) => stage.id === "copy")?.status === "done");
+      if (closed) open.lane.dispose();
+      at({ ...stopped, step: "undo" });
+      if (!closed) {
+        await open.until(() => open.job().undoing === true);
+        expect(open.job().phase).toBe("running");
+        await expect(open.lane.cancelJob({ jobId: open.job().jobId })).rejects.toThrow(/already stopped/);
+      }
+      alive.delete(NEW);
+      at({ step: "end" });
+      if (closed) {
+        open = app();
+        open.lane.load();
+      }
+      await open.until(() => open.job().phase === "failed" && open.answered.length === 1);
+      expect(open.job()).toMatchObject({ instanceId: OLD, machineKey: "mk_1", error: stopped.error });
+      expect(open.job().stages.filter((stage) => stage.status === "failed").map((stage) => stage.id)).toEqual(["copy"]);
+      expect(open.answered).toEqual(["t_chat:failed"]);
+      // Followed, never started again in its place.
+      expect(moves).toHaveLength(1);
+
+      alive.add(NEW);
+      await open.lane.retryJob({ jobId: open.job().jobId });
+      await open.until(() => moves.length === 2);
+      expect(open.client.startMove.mock.calls.at(-1)?.[0]).toBe(OLD);
+      alive.delete(OLD);
+      at({ state: "done", step: "end", sourceDeleted: true });
+      await open.until(() => open.job().phase === "online");
+      expect(open.job()).toMatchObject({ instanceId: NEW, machineKey: "mk_2" });
+      expect(run.mock.calls.filter(([call]) => call.action === "delete")).toEqual([]);
+    });
+
+    it("goes on from the new computer when the move ended well while the app was closed", async () => {
+      const before = app();
+      await before.lane.changeTier(change as unknown as Parameters<typeof before.lane.changeTier>[0]);
+      await before.until(() => moves.length === 1);
+      at({ state: "finishing", step: "register" });
+      await before.until(() => before.job().stages.find((stage) => stage.id === "copy")?.status === "done");
+      before.lane.dispose();
+      alive.delete(OLD);
+      at({ state: "done", step: "end", sourceDeleted: true });
+      const after = app();
+      after.lane.load();
+      await after.until(() => after.job().phase === "online");
+      expect(after.job()).toMatchObject({ instanceId: NEW, machineKey: "mk_2" });
+      expect(moves).toHaveLength(1);
+    });
   });
 });

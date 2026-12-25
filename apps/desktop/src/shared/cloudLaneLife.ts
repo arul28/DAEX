@@ -291,6 +291,8 @@ export type CloudLaneJobSnapshot = {
    * how the person opens it; null while it never came online.
    */
   keptTarget?: { instanceId: string; machineKey: string | null } | null;
+  /** A move that stopped, while the server still undoes it (`cloudMoveStillUndoing`): it runs, and can't be cancelled. */
+  undoing?: boolean;
   phase: CloudLaneJobPhase;
   stages: CloudLaneJobStage[];
   error: string | null;
@@ -352,6 +354,9 @@ export function cloudMoveStillUndoing(record: { state: string; step?: string }):
 
 /** What the card says meanwhile. */
 export const CLOUD_MOVE_UNDOING_DETAIL = `The move stopped. ${BRAND.NAME} is cleaning up…`;
+
+/** The server no longer knows a move an app followed (404): nothing says how it ended, so the card stops there. */
+export const CLOUD_MOVE_LOST_MESSAGE = `${BRAND.CLOUD_NAME} lost track of the move. Check the computer's card.`;
 
 /** One change of a computer at a time: a second one (a confirm, a Retry) is refused with this. */
 export const CLOUD_LANE_CHANGE_RUNNING_MESSAGE = "A change is already running for this lane.";

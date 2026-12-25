@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
-import { cloudSizeOfWord, cloudSizeWithMoreMemory, cloudSizeWordOf } from "../../../shared/cloudTiers";
+import { cloudOfferableSizes, cloudSizeOfWord, cloudSizeWithMoreMemory, cloudSizeWordOf, cloudTiers } from "../../../shared/cloudTiers";
 import { cloudMemoryKillResizeHint, shellResultLooksKilled } from "./cloudMemoryKillNotice";
 
 // Whether a killed shell command waits for the memory guard's report: a miss
@@ -34,13 +34,17 @@ describe("cloudMemoryKillResizeHint", () => {
     ["a full 8 GB computer", 7.8, "vm"],
     ["an X-Large", 15.7, "vm"],
     ["a full 32 GB computer", 31.3, "vm"],
-  ])("%s asks for the next size there is", (_label, memoryGb, type) => {
-    const catalog = cloudCatalogOf(null);
-    const next = cloudSizeWithMoreMemory(type, memoryGb, catalog);
+  ])("%s asks for the next size there is, on today's sizes and once the server offers every one", (_label, memoryGb, type) => {
+    const today = cloudCatalogOf(null);
+    const offerable = new Set(cloudOfferableSizes(today).map((size) => size.shapeId as string));
+    const every = { ...today, sizes: today.sizes.map((size) => ({ ...size, offered: offerable.has(size.id!) })) };
     const hint = cloudMemoryKillResizeHint(memoryGb, type);
     const asked = /--memory (\d+)/.exec(hint)?.[1] ?? null;
-    expect(asked && cloudSizeOfWord(catalog, cloudSizeWordOf({ memoryGb: asked }), { type, memoryGb }).size?.id).toBe(next?.id ?? null);
-    expect(hint.includes("full computer")).toBe(next != null && next.type !== type);
-    if (!next) expect(hint).toMatch(/no bigger size to ask for/);
+    for (const catalog of [today, every]) {
+      const next = cloudSizeWithMoreMemory(type, memoryGb, cloudTiers(catalog));
+      expect(asked && (cloudSizeOfWord(catalog, cloudSizeWordOf({ memoryGb: asked }), { type, memoryGb }).size?.id ?? null)).toBe(next?.id ?? null);
+      if (next && next.type !== type) expect(hint).toContain("full computer");
+      if (!next) expect(hint).toMatch(/no bigger size to ask for|doesn't offer one now/);
+    }
   });
 });

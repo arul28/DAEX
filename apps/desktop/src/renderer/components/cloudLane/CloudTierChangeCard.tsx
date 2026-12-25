@@ -7,6 +7,7 @@ import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import {
   cloudAllSizes,
+  cloudMemoryDownText,
   cloudSizeInKind,
   cloudSizeKinds,
   cloudSizeRank,
@@ -30,7 +31,7 @@ import { Banner } from "../ui/notice";
 import { noticeTone } from "../ui/notice/noticeTones";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, changeCloudLaneTier, cloudLaneChangesAvailable } from "./cloudLaneActions";
 import { CloudSizeStepper } from "./CloudSizeStepper";
-import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, tierChangeDiskOnlyWait, tierChangeRefusal, type TierChangeComputer } from "./cloudTierChangeFacts";
+import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, tierChangeDiskOnlyWait, tierChangeRefusal, tierChangeWaitText, type TierChangeComputer } from "./cloudTierChangeFacts";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -60,13 +61,6 @@ export type CloudTierChangeFacts = {
   /** The agent's reason, in its words; null for a person's change. */
   reason: string | null;
 };
-
-/** How long a change takes, as the person reads it. A move makes a new computer and copies this one's files: a lane, or a Scout. */
-function waitText(move: boolean): string {
-  return move
-    ? "About 5 to 10 minutes: a new computer gets this one's files, then this one goes. Your files and chats stay."
-    : "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
-}
 
 /** The hours left, the plan's and the earned ones (as the ADE Cloud page counts them); null before the account is read. */
 function hoursLeftOf(account: CloudAccountState | null): number | null {
@@ -299,6 +293,7 @@ export function CloudTierChangeCard({
   const to = diskMode ? from : sizes.find((tier) => tier.id === picked) ?? (pickable ? startSize : null);
   const move = Boolean(fromType && to && fromType !== to.type);
   const changed = to != null && to.id !== facts.fromSizeId;
+  const lessMemory = to && changed ? cloudMemoryDownText(fromShape?.memoryGb, to) : null;
   const available = cloudLaneChangesAvailable();
   const leftMilli = hoursLeftOf(account);
   // A borrowed computer pays the full price, ads or not.
@@ -421,6 +416,7 @@ export function CloudTierChangeCard({
       {changed && !diskMode ? (
         <dl className="adecl-tier-facts">
           {facts.reason ? (<><dt>Why</dt><dd>{facts.reason}</dd></>) : null}
+          {lessMemory ? (<><dt>Memory</dt><dd style={{ color: noticeTone("warning").text }}>{lessMemory}</dd></>) : null}
           {hours ? (<><dt>{words.Noun}</dt><dd>{hours}</dd></>) : null}
           {diskLine || diskGrow.choices.length || diskGrow.why ? (
             <>
@@ -451,7 +447,7 @@ export function CloudTierChangeCard({
           ) : null}
           {android ? (<><dt>Android</dt><dd style={android.fits ? undefined : { color: noticeTone("warning").text }}>{android.sentence}</dd></>) : null}
           {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
-          <dt>{move ? "Move" : "Wait"}</dt><dd>{waitText(move)}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
+          <dt>{move ? "Move" : "Wait"}</dt><dd>{to ? tierChangeWaitText({ to, move }) : null}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
         </dl>
       ) : null}
 

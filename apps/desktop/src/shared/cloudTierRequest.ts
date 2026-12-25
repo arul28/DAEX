@@ -90,19 +90,20 @@ export function cloudTierRequestCardId(requestId: string): string {
 
 /**
  * `labels.rate` is the size row's words, rates now and after
- * (`cloudTierRequestRateText`: "1 credit an hour on Medium (4 now)").
+ * (`cloudTierRequestRateText`: "1 credit an hour on Medium (4 now)"), and
+ * `lessMemory` what follows it when the memory goes down (`cloudMemoryDownText`).
  * `askedAt` makes a repeat of the same words a new emit of the card, so a
  * client that holds only the end of a long chat has it.
  */
 export function buildCloudTierRequestCard(
   request: CloudTierRequest,
-  labels: { from: string | null; rate: string | null; askedAt?: string | null },
+  labels: { from: string | null; rate: string | null; lessMemory?: string | null; askedAt?: string | null },
 ): AdeCardPayload {
   const to = request.toLabel;
   const rows: AdeCardRow[] = [
     { key: ROW.computer, icon: "info", text: request.computerName, detail: request.instanceId },
     // Its text is for people; an older ADE reads the size id from its detail.
-    { key: ROW.size, icon: "info", text: labels.rate ?? `To ${to}`, detail: request.toSizeId },
+    { key: ROW.size, icon: "info", text: [labels.rate ?? `To ${to}`, labels.lessMemory].filter(Boolean).join(". "), detail: request.toSizeId },
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
     { key: ROW.reason, icon: "info", text: request.reason, detail: labels.askedAt ?? null },

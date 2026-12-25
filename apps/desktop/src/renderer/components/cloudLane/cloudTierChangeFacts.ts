@@ -76,6 +76,16 @@ export function tierChangeRefusal(input: { to: CloudTier; computer: TierChangeCo
   return `This computer has ${gbUp(computer!.movedGb!)} GB of files to copy, so the move needs a ${gbUp(fit.neededGb)} GB disk, and ${name} holds ${max} GB. Pick a size that holds that, or clear caches first.`;
 }
 
+/** What a move from a Full computer leaves on it, in the server's words (`MOVE_LEAVES_SENTENCE`, `moveFit.ts`). */
+const MOVE_LEAVES_SENTENCE = "Docker images, containers and volumes, and files outside its home folder, aren't copied.";
+
+/** How long a change takes and what it keeps, as the person reads it. A move makes a new computer and copies this one's files: a lane, or a Scout. */
+export function tierChangeWaitText(input: { to: Pick<CloudTier, "type">; move: boolean }): string {
+  if (!input.move) return "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
+  const move = "About 5 to 10 minutes: a new computer gets this one's files, then this one goes. Your files and chats stay.";
+  return input.to.type === "vm" ? move : `${move} ${MOVE_LEAVES_SENTENCE}`;
+}
+
 /**
  * One line on the disk at the new size: a size change keeps the disk as it is
  * ("Disk stays 4 GB; Medium lets it grow to 20 GB."); a move gets a new computer.

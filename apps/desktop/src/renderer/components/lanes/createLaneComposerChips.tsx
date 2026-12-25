@@ -10,7 +10,7 @@ import { cloudSizeShortLabel, cloudTierRateLabel, cloudTierShapeLabel, type Clou
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudMacRateText, cloudMacShapeText, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
 import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
-import { CloudSizeStepper } from "../cloudLane/CloudSizeStepper";
+import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
 import { ADE_CLOUD_NAME, CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
 import type { CreateLaneMode } from "./CreateLaneDialog";
@@ -403,6 +403,7 @@ export function LaneCloudSizeChip({
   os?: CloudComputerOs;
   onChooseOs?: (os: CloudComputerOs) => void;
 }) {
+  const [byKind] = React.useState<CloudSizesByKind>(() => new Map());
   const current = tiers.find((tier) => tier.id === tierId) ?? null;
   const macShown = Boolean(macOffer && onChooseOs);
   const mac = macShown && os === "mac" ? macOffer : null;
@@ -424,6 +425,7 @@ export function LaneCloudSizeChip({
         <CloudSizeStepper
           tiers={tiers}
           value={tierId}
+          byKind={byKind}
           onPick={(id) => {
             if (mac) onChooseOs?.("linux");
             if (id !== tierId) onChoose(id);

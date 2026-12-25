@@ -8,7 +8,7 @@ import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText, c
 import { pickCloudDefaultTier } from "../../../lib/cloudDefaultTier";
 import { rootAppStoreApi, useRootAppStore } from "../../../state/appStore";
 import { cloudMacKind } from "../../cloudLane/CloudMacKindFacts";
-import { CloudSizeStepper } from "../../cloudLane/CloudSizeStepper";
+import { CloudSizeStepper, type CloudSizesByKind } from "../../cloudLane/CloudSizeStepper";
 import { CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import { BRAND } from "../../../../shared/brand";
 import "./cloudSizes.css";
@@ -32,6 +32,9 @@ type Row = {
 
 /** Rows under one heading; the Mac and the iPhone need none. */
 type Group = { key: string; label: string | null; runs: string | null; rows: Row[] };
+
+/** The sizes last picked here, kept while the page is closed. */
+const sizesByKind: CloudSizesByKind = new Map();
 
 /**
  * Settings › DAEX Cloud's "Sizes and prices": the size new lanes start on (an
@@ -160,6 +163,7 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
       <div className="kit-card-body" data-flush="true">
         <div className="adecd-sizepick" role="group" aria-label="New cloud lanes start on">
           <CloudSizeStepper
+            byKind={sizesByKind}
             tiers={tiers}
             value={current?.id ?? null}
             onPick={(id) => {

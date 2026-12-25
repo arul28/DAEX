@@ -1398,13 +1398,20 @@ describe("daex new chat --machine cloud", () => {
     expect(JSON.parse(run.output)).toMatchObject({ ok: true, launchId: LAUNCH, sessionId: LAUNCH, phase: "running", warning: expect.stringMatching(/1 uncommitted file/) });
   });
 
-  // The brain gets one word and reads it against the account's sizes; the older spellings of a resize stay.
+  // A tier's name goes as `size`. The older spellings of a resize go as `shape`, which the brain reads as they always
+  // read (`large` was 4 CPU, 16 GB): as the tier Large, they would halve an X-Large's memory.
   it.each<[string[], Record<string, unknown>]>([
-    [["resize", "box", "--size", "xlarge"], { machine: "box", shape: "xlarge" }],
+    [["resize", "box", "--size", "X-Large"], { machine: "box", size: "xlarge" }],
+    [["resize", "box", "--shape", "vm-4x16"], { machine: "box", size: "xlarge" }],
+    [["resize", "box", "--type", "vm", "--memory", "32"], { machine: "box", size: "full-32gb" }],
     [["resize", "box", "--shape", "4x8"], { machine: "box", shape: "4x8" }],
     [["resize", "box", "--shape", "4/8"], { machine: "box", shape: "4x8" }],
+    [["resize", "box", "--size", "4x16"], { machine: "box", shape: "4x16" }],
     [["resize", "box", "--shape", "large"], { machine: "box", shape: "large" }],
-    [["resize", "box", "--type", "vm", "--memory", "32"], { machine: "box", shape: "full-32gb" }],
+    [["resize", "box", "--shape", "X-Large"], { machine: "box", shape: "xlarge" }],
+    [["resize", "box", "x-large"], { machine: "box", shape: "xlarge" }],
+    [["resize", "box", "4x8"], { machine: "box", shape: "4x8" }],
+    [["resize", "--request", "--shape", "x-large", "--reason", "tsc"], { size: "xlarge", reason: "tsc" }],
     [["resize", "--request", "--memory", "16", "--reason", "tsc"], { size: "16gb", reason: "tsc" }],
     [["resize", "--request", "--shape", "c-4x16", "--reason", "tsc"], { size: "c-4x16", reason: "tsc" }],
     [["lanes", "start", "lane-1", "--type", "standard", "--memory", "16"], { lane: "lane-1", size: "standard-16gb" }],

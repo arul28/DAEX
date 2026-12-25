@@ -35,7 +35,7 @@ import {
 } from "../../../shared/adeCloud";
 import { cloudMadeByMetadata, normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
 import { CLOUD_LANE_METADATA_KEYS } from "../../../shared/cloudLaneLaunch";
-import { CLOUD_MOVE_UNDOING_DETAIL, cloudMoveStillUndoing } from "../../../shared/cloudLaneLife";
+import { CLOUD_MOVE_LOST_MESSAGE, cloudMoveStillUndoing } from "../../../shared/cloudLaneLife";
 import { cloudSizeRequestOfShape } from "../../../shared/cloudTiers";
 import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger } from "./cloudProvider";
@@ -117,6 +117,12 @@ export class CloudMoveTargetKept extends Error {
   }
 }
 
+/** A move on ADE's server that failed and was undone: the lane is on its old computer, as it was. */
+export class CloudMoveUndone extends Error {}
+
+/** ADE's server has no record of the move any more (it keeps one for a week), so it can't say how it ended. */
+export class CloudMoveLost extends Error {}
+
 export type CloudMoveArgs = {
   instanceId: string;
   machineKey?: string | null;
@@ -135,8 +141,17 @@ export type CloudMoveOptions = {
   onCopied?: (target: { instanceId: string; machineKey: string | null; name: string }) => void;
   /** False: the caller already stopped the turns and saved the chats, so the move doesn't again. */
   save?: boolean;
-  /** Called once ADE's server took the move: it goes on there with no app open. */
-  onServer?: () => void;
+  /** Called once ADE's server took the move, with its id there: it goes on with no app open. */
+  onServer?: (moveId: string) => void;
+  /**
+   * The move the caller already has on ADE's server, read there by its id
+   * (its old computer may be gone). `again` is a Retry: one that ended with
+   * the lane where it was is started anew. Without it (this app opened again)
+   * the move is only followed, and never run from here.
+   */
+  serverMove?: { moveId: string; again: boolean };
+  /** The move stopped and the server undoes it: it can't be cancelled, and only its end says where the lane is. */
+  onUndoing?: () => void;
   /**
    * The server's save of the old computer's chats, which runs while the new
    * computer is made (`saveState`): each change. An older server says nothing;
@@ -173,6 +188,7 @@ export async function moveCloudMachine(
   if (!args.selfApprove) {
     const served = await moveOnServer(deps, client, { ...args, requestId }, onProgress, options);
     if (served) return served;
+    if (options.serverMove && !options.serverMove.again) throw new CloudMoveLost(CLOUD_MOVE_LOST_MESSAGE);
   }
   return await moveHere(deps, client, { ...args, requestId }, onProgress, options);
 }
@@ -182,6 +198,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SERVER_MOVE_POLL_MS = 3_000;
 /** Reads that fail in a row before this app stops following (the move goes on there). */
 const SERVER_MOVE_READ_FAILURES = 40;
+const moveUnreadable = (error: unknown): Error =>
+  new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to follow the move. It goes on there; check the computer's card. (${getErrorMessage(error)})`);
 
 /**
  * The server's move (`POST /cloud/instances/:id/move`), followed to its end
@@ -221,19 +239,34 @@ async function moveOnServer(
       throw error;
     }
   };
-  // The move's id is the request's, so the same request (a restart, a Retry) follows the same move.
-  const first = await start(UUID.test(args.requestId) ? args.requestId : randomUUID());
+  /** The move the caller already has there, or null when the server has none by that id. */
+  const readKnown = async (id: string): Promise<CloudMoveRecord | null> => {
+    for (let failures = 1; ; failures += 1) {
+      try {
+        return await client.readMove!(id);
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return null;
+        if (failures >= SERVER_MOVE_READ_FAILURES || options.signal?.aborted) throw moveUnreadable(error);
+      }
+      await sleep(SERVER_MOVE_POLL_MS);
+    }
+  };
+  const known = options.serverMove ? await readKnown(options.serverMove.moveId) : null;
+  const again = options.serverMove?.again !== false;
+  if (!known && !again) return null;
+  // The move's id is the request's, so the same request again follows the same move.
+  const first = known ?? await start(UUID.test(args.requestId) ? args.requestId : randomUUID());
   if (!first) return null;
   let record: CloudMoveRecord = first;
   // A Retry of a move that ended without moving: a new one. One still being undone, or that kept its new computer, is followed to its end below.
   const moved = record.sourceDeleted === true && record.targetInstanceId != null;
-  if (record.state === "cancelled" || (record.state === "failed" && !moved && !cloudMoveStillUndoing(record))) {
-    const again = await start(randomUUID());
-    if (!again) return null;
-    record = again;
+  if (again && (record.state === "cancelled" || (record.state === "failed" && !moved && !cloudMoveStillUndoing(record)))) {
+    const next = await start(randomUUID());
+    if (!next) return null;
+    record = next;
   }
-  options.onServer?.();
   const moveId = record.moveId;
+  options.onServer?.(moveId);
   const progress = (stage: CloudCreateProgress["stage"], message: string, instanceId?: string | null, approvalUrl?: string | null) =>
     onProgress({ requestId: args.requestId, stage, message, ...(instanceId ? { instanceId } : {}), ...(approvalUrl ? { approvalUrl } : {}) });
   let copying = false;
@@ -292,15 +325,14 @@ async function moveOnServer(
     lastLine = line;
     if (record.state === "done") break;
     if (cloudMoveStillUndoing(record)) {
-      // `creating` only sets the running step's line. Past the copy no step of the caller's runs, so there is none to set.
-      if (!copied) progress("creating", CLOUD_MOVE_UNDOING_DETAIL);
+      options.onUndoing?.();
     } else if (record.state === "failed") {
       const message = record.error ?? record.message;
       if (record.sourceDeleted === true && record.targetInstanceId) {
         forgetSource(record);
         throw new CloudMoveTargetKept(message, { instanceId: record.targetInstanceId, machineKey: record.targetMachineKey ?? null });
       }
-      throw new Error(message);
+      throw new CloudMoveUndone(message);
     }
     if (record.state === "cancelled") throw new CloudCreateCancelled(record.message || "The move was cancelled.");
     await sleep(SERVER_MOVE_POLL_MS);
@@ -309,10 +341,8 @@ async function moveOnServer(
       failures = 0;
     } catch (error) {
       failures += 1;
-      if (error instanceof CloudProviderError && error.status === 404) throw new Error(`${BRAND.CLOUD_NAME} lost track of the move. Check the computer's card.`);
-      if (failures >= SERVER_MOVE_READ_FAILURES) {
-        throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to follow the move. It goes on there; check the computer's card. (${getErrorMessage(error)})`);
-      }
+      if (error instanceof CloudProviderError && error.status === 404) throw new CloudMoveLost(CLOUD_MOVE_LOST_MESSAGE);
+      if (failures >= SERVER_MOVE_READ_FAILURES) throw moveUnreadable(error);
     }
   }
   const sourceDeleted = record.sourceDeleted === true;

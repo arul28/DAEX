@@ -86,7 +86,7 @@ function cloudLaneJobDismissable(job: CloudLaneJobSnapshot): boolean {
 /** Cancel works only before the size changes: while the job waits, or saves the work, and a move until its copy starts. */
 function canCancel(job: CloudLaneJobSnapshot): boolean {
   if (job.phase === "waiting") return true;
-  if (job.phase !== "running") return false;
+  if (job.phase !== "running" || job.undoing) return false;
   // A move until its copy starts: the cancel takes the new computer away (`cancelJob` in main).
   if (job.kind === "move") return job.stages.find((stage) => stage.id === "copy")?.status === "pending";
   return job.stages.every((stage) => stage.id === "save" || stage.status === "pending");

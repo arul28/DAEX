@@ -9,7 +9,9 @@ import { moveCloudMachine, type CloudCopyDeps, type CloudMoveTargetKept } from "
 import { createBotCallRouter, type BotQueueAnswer } from "../../../main/services/bots/botCallRouter";
 import { createBotAgentChatApi } from "../../components/bots/botAgentChatApi";
 import { adeCloudQueueHoldsMessage } from "../../state/adeCloudChatQueue";
-import { laneJobOfMove } from "./cloudMoves";
+import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
+import { createWebTierRequestTeller, createWebToldEnds } from "./cloudLaneLifeWeb";
+import { createWebCloudMoves, laneJobOfMove } from "./cloudMoves";
 
 function makeMove(overrides: Partial<CloudMoveRecord> & { step?: string } = {}): CloudMoveRecord {
   return {
@@ -115,6 +117,49 @@ describe("a move that stopped, while the server still undoes it", () => {
 
   it("ends at once on an older server, which names no step", () => {
     expect(laneJobOfMove(makeMove(stopped)).phase).toBe("failed");
+  });
+});
+
+// The asking agent waits for this answer; each telling may wake its computer.
+describe("a move that ended while no tab was open", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const asked = makeMove({ state: "failed", step: "end", error: "The copy stopped.", requestId: "req-1", requestedByChat: "chat-1", requestedByChatPin: { kind: "remote", targetId: "t-1", projectId: "p-1", rootPath: "/w", displayName: "w" } } as never);
+
+  /** One page load of a browser: `stored` outlives it. */
+  function page(stored: Map<string, unknown>, api: Partial<CloudApiClient>) {
+    const told: string[] = [];
+    const teller = createWebTierRequestTeller({
+      answer: async (_pin, args) => {
+        told.push(`${args.requestId}:${args.outcome}`);
+        return { answered: true, toldAgent: true };
+      },
+      machineKeyOf: async () => "machine-old",
+      pinOnMachine: async () => { throw new Error("not needed"); },
+    }, createWebToldEnds({ get: (key, fallback) => (stored.get(key) ?? fallback) as never, set: (key, value) => void stored.set(key, value), remove: () => {} }));
+    return { told, moves: createWebCloudMoves(() => api as CloudApiClient, { resizeInPlace: () => { throw new Error("no resize"); }, resizing: () => false, teller }) };
+  }
+
+  it("tells the chat once when the next page lists it, and not again on every reload", async () => {
+    const stored = new Map<string, unknown>();
+    const first = page(stored, { moves: async () => [asked] });
+    expect((await first.moves.listJobs())[0]).toMatchObject({ phase: "failed" });
+    await vi.waitFor(() => expect(first.told).toEqual(["req-1:failed"]));
+
+    const reload = page(stored, { moves: async () => [asked] });
+    await reload.moves.listJobs();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(reload.told).toEqual([]);
+  });
+
+  it("ends one the server no longer knows, instead of following it for ever", async () => {
+    vi.useFakeTimers();
+    const move = vi.fn(async () => { throw new CloudApiError("No such move.", "not_found", 404); });
+    const { moves } = page(new Map(), { moves: async () => [makeMove({ state: "copying" })], move });
+    const phases: string[] = [];
+    moves.onLaneJob((job) => phases.push(job.phase));
+    await moves.listJobs();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect([phases, move.mock.calls.length]).toEqual([["failed"], 1]);
   });
 });
 

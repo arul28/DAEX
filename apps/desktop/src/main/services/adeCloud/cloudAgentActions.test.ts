@@ -280,6 +280,38 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(checks).toHaveLength(verb === "lane_delete" ? expectedCards : 0);
   });
 
+  // `large` named 4 CPU and 16 GB of either kind before sizes had names of their own. Read as today's Large, an older
+  // command would halve an X-Large's memory; whatever does lower it says so where the person decides.
+  it.each([
+    ["the older `large` never lowers an X-Large's memory", 16, { shape: "large" }, null, null],
+    ["the older `large` on a Large gives 16 GB", 8, { shape: "large" }, "4x16", null],
+    ["the older `4x8` on an X-Large says the memory goes down", 16, { shape: "4x8" }, "4x8", /memory goes down from 16 GB to 8 GB/],
+    ["the size Large on an X-Large says the memory goes down", 16, { size: "large" }, "4x8", /memory goes down from 16 GB to 8 GB/],
+  ] as const)("resize: %s", async (_label, memoryGb, asked, expected, says) => {
+    const { actions, deps, cardBodies } = setup({ level: "ask", answer: "yes" });
+    const shapes: string[] = [];
+    const list = await deps.machines.list();
+    Object.assign(deps.machines, {
+      list: async () => ({ ...list, machines: list.machines.map((box) => ({ ...box, type: "vm", shapeId: `4x${memoryGb}`, resources: { cpu: 4, memoryGb, diskGb: 20 } })) }),
+      run: async (action: { shape: string }) => {
+        shapes.push(action.shape);
+        return { ok: true, message: "Resizing." };
+      },
+    });
+    const call = actions.resize!({ machine: "lane box", ...asked, approval: agent } as never) as Promise<{ message: string }>;
+    if (!expected) {
+      await expect(call).rejects.toThrow(/already X-Large/);
+      expect([shapes, cardBodies]).toEqual([[], []]);
+      return;
+    }
+    const { message } = await call;
+    expect(shapes).toEqual([expected]);
+    for (const text of [cardBodies[0]!, message]) {
+      if (says) expect(text).toMatch(says);
+      else expect(text).not.toMatch(/goes down/);
+    }
+  });
+
   // Only the start that names a Mac makes one: a launch without `os` goes to Linux, whatever the person saved.
   it.each([
     ["a launch that names a Mac starts a Mac", macLaunchArgs, "mac"],

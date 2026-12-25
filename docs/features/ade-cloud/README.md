@@ -2561,13 +2561,23 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   --prompt "..."` makes one computer for one new lane and starts the chat there;
   no size uses `CLOUD_DEFAULT_TIER_SETTING_KEY`, else Small. `--type` alone is that
   kind's smallest size; `--memory` alone is the cheapest size with that much.
-  `--size small|medium|large|xlarge` works as before, `--shape <id>` names one size
-  exactly (`daex cloud status` lists them), and two ways of naming a size in one
-  command are refused. The CLI sends one word and the machine that starts the lane
+  `--size small|medium|large|xlarge` names one of the four sizes with a name,
+  `--shape <id>` any size exactly (`daex cloud status` lists them), and two ways of
+  naming a size in one command are refused. The CLI sends one word and the machine that starts the lane
   reads it against the live list (`cloudSizeWordOf`, `cloudSizeOfWord`). On a chat,
   `--type` also takes the chat's own type, so there it is a size only with a kind's
-  name. `daex cloud resize` takes the same flags; DAEX MCP takes them on
-  `chat_start` and `lanes_create` as `cloud_type` and `memory_gb`.
+  name. DAEX MCP takes them on `chat_start` and `lanes_create` as `cloud_type` and
+  `memory_gb`.
+- `daex cloud resize <machine>` takes the same flags, and they mean the same:
+  `--size large` is the size Large, 4 CPU and 8 GB. Asked for memory or a kind, it
+  never picks fewer CPUs than the computer has while a size with as many fits.
+  Its older spellings, `--shape large`, `--shape 4x8`, `--size 4x8` and a bare
+  `resize <machine> large`, stay what they were before the sizes had names: CPU and
+  memory of the computer's own kind, where Large was 4 CPU and 16 GB
+  (`cloudOlderShapeId`). They go to the machine as `shape`, a size's name as `size`,
+  so an older command never lowers an X-Large to 8 GB. When a size change does lower
+  the memory, the approval card, the agent's request, the change card and the
+  command's answer say so (`cloudMemoryDownText`).
 - `daex chat launch --machine cloud` (from the pushed branch; `--on
   uncommitted|local`, `--lane`, `--project`, `--clone` refused; a Linear issue
   must be whole JSON).
@@ -3079,6 +3089,13 @@ never a pin.
   `failed` before its undo ends, and only that end says which computer the lane is
   on, so until then the change still runs for the card and the asking chat
   (`cloudMoveStillUndoing`).
+- **The app only follows a server's move.** The server deletes the old computer, or
+  the new one when it undoes the move; the app never deletes either. After a
+  relaunch it reads the move by its id and goes on from what the server says. A move
+  the server undid leaves the job on the old computer, and Retry starts a new move
+  from it (`cloudLaneLife.ts`, `CloudMoveUndone`). One the server no longer knows
+  ends as failed. DAEX on the web tells the asking chat of a move that ended with no tab
+  open once, when the next one lists it (`createWebToldEnds`).
 - **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`
   (`--type`, `--shape` and `--size` work too; `cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,

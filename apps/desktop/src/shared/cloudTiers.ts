@@ -153,9 +153,9 @@ export function cloudSizeRequestOfShape(shape: SizeShape): ReturnType<typeof clo
   return cloudSizeRequest(tierOfOwnShape(shape) ?? ownSizeIdOf(shape));
 }
 
-/** Every size in this catalog, offered or not, Standard first and smallest first: what a computer may run at. */
+/** Every size in this catalog, offered or not, Standard first and smallest first: what a computer may run at. A kind this app doesn't know (a newer server's) is left out. */
 export function cloudAllSizes(catalog: Pick<CloudCatalog, "sizes">): CloudTier[] {
-  const sizes = catalog.sizes as CatalogSize[];
+  const sizes = (catalog.sizes as CatalogSize[]).filter((size) => Object.hasOwn(CLOUD_KIND_LABELS, size.type));
   const named = sizes.some((size) => isCloudTierId(size.tier));
   return sizes.map((size): CloudTier => {
     const tier = named ? (isCloudTierId(size.tier) ? size.tier : null) : tierOfOwnShape(size);
@@ -173,6 +173,18 @@ export function cloudAllSizes(catalog: Pick<CloudCatalog, "sizes">): CloudTier[]
       offered: size.offered ?? tier !== null,
     };
   }).sort(bySize);
+}
+
+/** Sizes only a computer that already runs at one keeps (the server's `isLegacySize`): never offered again. */
+const LEGACY_SIZE_IDS: ReadonlySet<CloudSizeId> = new Set(["vm-2x4", "vm-4x32"]);
+
+/**
+ * The sizes this build knows that an account may be offered, now or later: the
+ * server starts to offer one with no app update. For a place with no account
+ * at hand, given the built-in catalog; the account's own decides in the end.
+ */
+export function cloudOfferableSizes(catalog: Pick<CloudCatalog, "sizes">): CloudTier[] {
+  return cloudAllSizes(catalog).filter((size) => !LEGACY_SIZE_IDS.has(size.id));
 }
 
 /** The sizes this catalog offers, Standard first and smallest first. One it doesn't is left out, so a caller never offers a size the server would refuse. */
@@ -217,12 +229,12 @@ export function cloudSizeInKind(kind: CloudSizeKind, from: Pick<CloudTier, "memo
  * The size an agent may ask the person for when a computer of this kind and
  * memory runs out of it: the next step of its own kind, which resizes in place
  * and costs least; else, for a standard one, the smallest full computer with
- * more, which is a move. Offered sizes only. Null: there is none. A computer
+ * more, which is a move. `sizes`: the ones to pick from (`cloudTiers`). Null: there is none. A computer
  * reports a little under its nominal memory (31.3 of 32 GB), so a bigger size
  * has at least a quarter more than that.
  */
-export function cloudSizeWithMoreMemory(type: CloudTier["type"], memoryGb: number, catalog: Pick<CloudCatalog, "sizes">): CloudTier | null {
-  const bigger = cloudTiers(catalog).filter((size) => size.memoryGb > memoryGb * 1.25);
+export function cloudSizeWithMoreMemory(type: CloudTier["type"], memoryGb: number, sizes: readonly CloudTier[]): CloudTier | null {
+  const bigger = sizes.filter((size) => size.memoryGb > memoryGb * 1.25);
   return bigger.find((size) => size.type === type) ?? bigger.find((size) => size.type === "vm") ?? null;
 }
 
@@ -268,6 +280,24 @@ export function cloudSizeWordOf(ask: CloudSizeAsk): string | null {
   return [kind === null ? null : kind === "vm" ? "full" : "standard", gb === null ? null : `${gb}gb`].filter(Boolean).join("-");
 }
 
+/**
+ * How a resize named a size before sizes had ids, and still may: a shape of the
+ * computer's own kind, as CPU x GB (`4x8`, `4/8`) or by its label then, where
+ * Large was 4 CPU and 16 GB on either kind. Never read as a tier: the tier
+ * Large has 8 GB, so an older command would halve a computer's memory.
+ */
+const OLDER_SHAPE_LABELS: Readonly<Record<string, string>> = { small: "2x4", medium: "4x8", large: "4x16", xlarge: "4x32" };
+
+/** Such a word as the size's own id for a computer of this kind; null for any other word. */
+export function cloudOlderShapeId(word: unknown, type: CloudTier["type"]): CloudOwnSizeId | null {
+  const text = typeof word === "string" ? word.toLowerCase().replace(/[\s-]+/g, "").replace("/", "x") : "";
+  const id = `${type === "vm" ? "vm" : "c"}-${Object.hasOwn(OLDER_SHAPE_LABELS, text) ? OLDER_SHAPE_LABELS[text] : text}`;
+  return shapeOfOwnId(id) ? id as CloudOwnSizeId : null;
+}
+
+/** Whether a word is one of those (`large`, `X-Large`, `4x8`). */
+export const isCloudOlderShapeWord = (word: unknown): boolean => cloudOlderShapeId(word, "default") !== null;
+
 /** The offered size such a word names, or why there is none (one plain sentence that lists what is offered). */
 export type CloudSizeAnswer = { size: CloudTier; error: null } | { size: null; error: string };
 
@@ -276,7 +306,9 @@ export type CloudSizeAnswer = { size: CloudTier; error: null } | { size: null; e
  * alone is its smallest size with no less memory than `from`, the computer it
  * is asked for (none for a new one). Memory alone keeps `from`'s kind (a new
  * computer: Standard), else a full computer that has it, the only other way to
- * it. Where one kind has two sizes with that memory, the one with fewer CPUs.
+ * it. Where one kind has two sizes with that memory, the one with fewer CPUs,
+ * but never fewer than `from` has: nobody who asks for memory gives up CPUs
+ * unasked.
  */
 export function cloudSizeOfWord(catalog: Pick<CloudCatalog, "sizes">, word: unknown, from: CloudTierShape | null = null): CloudSizeAnswer {
   const tiers = cloudTiers(catalog);
@@ -285,7 +317,7 @@ export function cloudSizeOfWord(catalog: Pick<CloudCatalog, "sizes">, word: unkn
   const id = cloudSizeIdOf(text);
   if (id) {
     const size = tiers.find((tier) => tier.id === id);
-    return size ? { size, error: null } : no(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
+    return size ? { size, error: null } : no(`${BRAND.CLOUD_NAME} doesn't offer that size now (${cloudSizeSpecs(cloudShapeOfSizeId(id))}).`);
   }
   const match = /^(standard|full)?-?(?:([1-9]\d{0,3})gb)?$/.exec(text);
   if (!text || !match || (!match[1] && !match[2])) return no("Pick a size.");
@@ -293,10 +325,17 @@ export function cloudSizeOfWord(catalog: Pick<CloudCatalog, "sizes">, word: unkn
   const memoryGb = match[2] ? Number(match[2]) : null;
   const fits = tiers.filter((tier) => (memoryGb === null ? tier.memoryGb >= (from?.memoryGb ?? 0) : tier.memoryGb === memoryGb));
   const own = type ?? cloudTierKindOf(from?.type) ?? "default";
-  const size = fits.find((tier) => tier.type === own) ?? (type === null ? fits.find((tier) => tier.type === "vm") : undefined);
+  const ofKind = (kind: CloudTier["type"]) => fits.find((tier) => tier.type === kind && tier.cpu >= (from?.cpu ?? 0)) ?? fits.find((tier) => tier.type === kind);
+  const size = ofKind(own) ?? (type === null ? ofKind("vm") : undefined);
   if (size) return { size, error: null };
   const kind = type === null ? "computer" : `${CLOUD_KIND_LABELS[type].toLowerCase()} computer`;
   return no(`${BRAND.CLOUD_NAME} offers no ${kind} with ${memoryGb ?? `at least ${from?.memoryGb ?? 0}`} GB of memory now.`);
+}
+
+/** "Its memory goes down from 16 GB to 8 GB.": what every card and answer of a size change says when it does; null when it doesn't, or the memory now is unknown. */
+export function cloudMemoryDownText(fromGb: number | null | undefined, to: Pick<CloudTier, "memoryGb">): string | null {
+  const from = fromGb == null ? null : Math.round(fromGb);
+  return from != null && to.memoryGb < from ? `Its memory goes down from ${from} GB to ${to.memoryGb} GB.` : null;
 }
 
 /** "standard, 4 CPU, 16 GB": a size in the CLI's lists and refusals. */
@@ -476,7 +515,7 @@ function cloudSizeRuns(tier: Pick<CloudTier, "type" | "memoryGb" | "diskMaxGb">)
 /** What each kind is for, under its name in the pickers. */
 export const CLOUD_KIND_RUNS: Readonly<Record<CloudTier["type"], string>> = {
   default: "Agents, builds and tests",
-  vm: "Adds Docker, Android and Windows VMs",
+  vm: "Adds Docker and Android; Windows VMs from Large",
 };
 
 function cloudTierKindOf(type: string | null | undefined): "default" | "vm" | null {

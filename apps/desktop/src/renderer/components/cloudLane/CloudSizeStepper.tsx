@@ -1,4 +1,4 @@
-import { useId, useRef, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
 import { cloudRateText, cloudTierRateNowMilli, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
@@ -22,6 +22,9 @@ import "./cloudSizeStepper.css";
 
 /** One more kind beside Standard and Full, with its own facts in place of the steps (the DAEX Cloud Mac). */
 export type CloudSizeExtraKind = { label: string; runs: string; on: boolean; onPick: () => void; facts: ReactNode };
+
+/** The size last shown of each kind, so switching there and back finds it again. One per picker. */
+export type CloudSizesByKind = Map<CloudTier["type"], CloudSizeId>;
 
 /**
  * The one picker of a DAEX Cloud computer's size: its kind (Standard, Full,
@@ -49,6 +52,7 @@ export function CloudSizeStepper({
   refusalOf,
   extraKind = null,
   disabled = false,
+  byKind,
 }: {
   tiers: readonly CloudTier[];
   /** The size shown. Null (not known yet) shows the first one. */
@@ -69,13 +73,18 @@ export function CloudSizeStepper({
   refusalOf?: (tier: CloudTier) => string | null;
   extraKind?: CloudSizeExtraKind | null;
   disabled?: boolean;
+  /** Kept by a caller that outlives the stepper (a popover's button): without it, a closed popover forgets the sizes. */
+  byKind?: CloudSizesByKind;
 }) {
   const factsId = useId();
   const kinds = cloudSizeKinds(tiers);
   const shown = tiers.find((tier) => tier.id === value) ?? kinds[0]?.sizes[0] ?? null;
-  // The size last shown of each kind: switching there and back finds it again.
-  const last = useRef(new Map<CloudTier["type"], CloudSizeId>());
-  if (shown) last.current.set(shown.type, shown.id);
+  const [ownByKind] = useState<CloudSizesByKind>(() => new Map());
+  const last = byKind ?? ownByKind;
+  const picked = shown?.id === value ? shown : null;
+  useEffect(() => {
+    if (picked) last.set(picked.type, picked.id);
+  }, [last, picked]);
   if (!shown) return null;
   const extraOn = extraKind?.on === true;
   const steps = kinds.find((kind) => kind.type === shown.type)!.sizes;
@@ -92,7 +101,7 @@ export function CloudSizeStepper({
     if (!extraOn && kind.type === shown.type) return;
     // A size this computer can change to, where the kind has one.
     const fitting = refusalOf ? kind.sizes.filter((size) => refusalOf(size) == null) : kind.sizes;
-    onPick(kind.sizes.find((size) => size.id === last.current.get(kind.type))?.id
+    onPick(kind.sizes.find((size) => size.id === last.get(kind.type))?.id
       ?? cloudSizeInKind(fitting.length ? { ...kind, sizes: fitting } : kind, shown).id);
   };
 
@@ -127,7 +136,8 @@ export function CloudSizeStepper({
               aria-checked={kind.on}
               data-cloud-kind={kind.key}
               tabIndex={kind.on ? 0 : -1}
-              disabled={disabled}
+              // Not `disabled`: a pick that saves would take the focus away from under the keys.
+              aria-disabled={disabled || undefined}
               onClick={() => pickKind(index)}
             >
               <b>{kind.label}</b>

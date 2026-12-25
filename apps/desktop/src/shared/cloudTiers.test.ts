@@ -46,6 +46,11 @@ describe("the sizes a catalog offers, as the pickers step through them", () => {
     expect(steps(catalog)).toEqual(expected);
   });
 
+  it("leaves out a kind of computer this app doesn't know, whatever the server says of it", () => {
+    const later = { type: "gpu", cpu: 8, memoryGb: 64, multiplierMilli: 9000, offered: true } as unknown as CloudCatalog["sizes"][number];
+    expect(steps({ ...ALL_EIGHT, sizes: [...ALL_EIGHT.sizes, later] })).toEqual(steps(ALL_EIGHT));
+  });
+
   it("knows a hidden or legacy size a computer runs at, and never offers it", () => {
     expect(cloudAllSizes(FOUR).find((size) => size.id === "vm-4x32")).toMatchObject({ cpu: 4, memoryGb: 32, diskMaxGb: 60, multiplierMilli: 7200, offered: false });
     expect(cloudOfferedSize(FOUR, "vm-4x32")?.id).toBe("xlarge");
@@ -99,7 +104,7 @@ describe("the size an agent asks for when memory runs out", () => {
     ["X-Large", "vm", 15.7, ALL_EIGHT, "vm-8x32"],
     ["X-Large, 32 GB hidden: never the legacy one", "vm", 15.7, FOUR, null],
   ])("%s", (_label, type, memoryGb, catalog, expected) => {
-    expect(cloudSizeWithMoreMemory(type, memoryGb, catalog)?.id ?? null).toBe(expected);
+    expect(cloudSizeWithMoreMemory(type, memoryGb, cloudTiers(catalog))?.id ?? null).toBe(expected);
   });
 });
 
@@ -109,7 +114,7 @@ describe("a size named by --size, --shape, or --type with --memory", () => {
     ["--size as it always was", { size: "X-Large" }, FOUR, "xlarge"],
     ["--type container --memory 16", { type: "container", memoryGb: 16 }, ALL_EIGHT, "c-4x16"],
     ["--type container --memory 16 while it is hidden", { type: "container", memoryGb: 16 }, FOUR, null],
-    ["--type vm --memory 8: the one with fewer CPUs", { type: "vm", memoryGb: "8" }, ALL_EIGHT, "vm-2x8"],
+    ["--type vm --memory 8: the CPUs it has", { type: "vm", memoryGb: "8" }, ALL_EIGHT, "large"],
     ["--type vm --memory 8 with the four tiers", { type: "vm", memoryGb: "8" }, FOUR, "large"],
     ["--type full keeps the memory it has", { type: "full" }, FOUR, "large"],
     ["--memory 16: its own kind first", { memoryGb: "16gb" }, ALL_EIGHT, "c-4x16"],
@@ -120,6 +125,18 @@ describe("a size named by --size, --shape, or --type with --memory", () => {
     const answer = cloudSizeOfWord(catalog, cloudSizeWordOf(ask), MEDIUM);
     expect(answer.size?.id ?? null).toBe(expected);
     if (!expected) expect(answer.error).toMatch(/Sizes: small/);
+  });
+
+  // An agent on a Large that asks for what it has must not get half its CPUs.
+  it.each<[string, CloudSizeAsk, { type: string; cpu: number; memoryGb: number } | null, CloudSizeId]>([
+    ["--type full on a Large", { type: "full" }, { type: "vm", cpu: 4, memoryGb: 8 }, "large"],
+    ["--memory 8 on a Large", { memoryGb: 8 }, { type: "vm", cpu: 4, memoryGb: 8 }, "large"],
+    ["--memory 8 on a full 2 CPU computer", { memoryGb: 8 }, { type: "vm", cpu: 2, memoryGb: 8 }, "vm-2x8"],
+    ["--type full on a Small", { type: "full" }, { type: "default", cpu: 2, memoryGb: 4 }, "vm-2x8"],
+    ["--memory 16 on a full 8 CPU computer: none has as many", { memoryGb: 16 }, { type: "vm", cpu: 8, memoryGb: 32 }, "xlarge"],
+    ["--type full for a new computer", { type: "full" }, null, "vm-2x8"],
+  ])("never gives up CPUs unasked: %s", (_label, ask, from, expected) => {
+    expect(cloudSizeOfWord(ALL_EIGHT, cloudSizeWordOf(ask), from).size?.id).toBe(expected);
   });
 
   it.each<[CloudSizeAsk, RegExp]>([

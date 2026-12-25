@@ -31,7 +31,7 @@ import {
   type CloudTierRequestAnswer,
   type CloudTierRequestOutcome,
 } from "../../../shared/cloudTierRequest";
-import { cloudAllSizes, cloudSizeOfWord, cloudTierOfMachine, cloudTierRequestRateText } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudMemoryDownText, cloudSizeOfWord, cloudTierOfMachine, cloudTierRequestRateText } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { getErrorMessage } from "../shared/utils";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
@@ -145,7 +145,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       const full = to.type === "vm" && box.type === "box"
         ? " This size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it."
         : "";
-      const waits = `Nothing changes until they confirm; keep working or end your turn. ${BRAND.NAME} tells you in this chat when they keep the size, or once the change is done.${full}`;
+      const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, to);
+      const waits = `${lessMemory ? `${lessMemory} ` : ""}Nothing changes until they confirm; keep working or end your turn. ${BRAND.NAME} tells you in this chat when they keep the size, or once the change is done.${full}`;
       return await oneAtATime(chatSessionId, async () => {
         const cards = await deps.approvals?.readCards?.(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT) ?? [];
         const asked = requestsForComputer(cards, chatSessionId, box.instanceId);
@@ -166,7 +167,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         const requestId = same?.request.requestId ?? randomUUID();
         await postCard(chatSessionId, buildCloudTierRequestCard(
           { requestId, instanceId: box.instanceId, computerName, fromSizeId: from?.id ?? null, toSizeId: to.id, toLabel: to.label, reason: clipReason(reason), chatSessionId },
-          { from: from?.label ?? null, rate: cloudTierRequestRateText(from, to, cloudUnitWords(all.account)), askedAt: new Date().toISOString() },
+          { from: from?.label ?? null, rate: cloudTierRequestRateText(from, to, cloudUnitWords(all.account)), lessMemory, askedAt: new Date().toISOString() },
         ));
         await closeRequests(chatSessionId, open.filter((entry) => entry !== same));
         logger.info?.("cloud.tier_requested", { instanceId: box.instanceId, toSizeId: to.id, fromSizeId: from?.id ?? null, repeated: same !== null });

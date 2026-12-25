@@ -68,7 +68,7 @@ import {
   setSharedAccountRollupFetcher,
 } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { consumeCliViaCmdMarker } from "../../desktop/src/main/services/cli/windowsCliLauncher";
-import { isCloudTierId } from "../../desktop/src/shared/cloudTiers";
+import { isCloudOlderShapeWord } from "../../desktop/src/shared/cloudTiers";
 import { liveOnlyCallLabel } from "./lib/liveRuntimeActions";
 import {
   LEDGER_HELP,
@@ -6182,8 +6182,9 @@ ${ASC_HELP}`,
                                                     again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
-    $ daex cloud resize <machine> --size xlarge   Same kind, new size; it restarts
-                                                    (or --memory 16, --type full --memory 16, --shape vm-4x16)
+    $ daex cloud resize <machine> --size medium   Same kind, new size; it restarts (or --memory 8, or --shape
+                                                    c-4x8). Small and Medium are Standard, Large and X-Large
+                                                    Full: the other kind is a move, asked for with --request
     $ daex cloud resize --request --size large --reason "Android needs it"
     $ daex cloud resize --request --memory 16 --reason "tsc ran out of memory"
                                                     An agent asks the person (a card in its chat); nothing changes until they confirm
@@ -26391,23 +26392,36 @@ const CLOUD_ON_COMPUTER_PLANS = new Map<string, (args: string[]) => CliPlan>([
 ]);
 
 /**
- * The size a `daex cloud` command names, as one word. `--shape large` and
- * `--shape 4x8` (or `4/8`) are how a resize named one before sizes had ids: they stay.
+ * The size a `daex cloud` command names, as one word. `older`: as a resize named
+ * one before sizes had ids (`cloudOlderShapeId`: `--shape large`, `--shape 4x8`),
+ * which only a resize reads that way.
  */
-function readCloudSizeWord(args: string[]): string | null {
-  const shape = readValue(args, ["--shape"]);
-  const ask = { size: readValue(args, ["--size"]), type: readValue(args, ["--type"]), memoryGb: readValue(args, ["--memory"]) };
-  const older = shape?.toLowerCase().replace(/\s+/g, "").replace("/", "x") ?? "";
-  if ((isCloudTierId(older) || /^\d+x\d+$/.test(older)) && ask.size == null && ask.type == null && ask.memoryGb == null) return older;
-  return cloudSizeWordArg({ ...ask, shape });
+type CloudSizeWord = { word: string; older: boolean };
+
+const olderCloudSizeWord = (value: string): string => value.toLowerCase().replace(/[\s-]+/g, "").replace("/", "x");
+
+function readCloudSizeWord(args: string[]): CloudSizeWord | null {
+  const ask = { size: readValue(args, ["--size"]), shape: readValue(args, ["--shape"]), type: readValue(args, ["--type"]), memoryGb: readValue(args, ["--memory"]) };
+  // `--size` names a tier, as everywhere else; a CPU x GB pair there is the older way too.
+  const older = ask.size == null ? ask.shape : /^\s*\d+\s*[x/]\s*\d+\s*$/i.test(ask.size) ? ask.size : null;
+  if (older != null && isCloudOlderShapeWord(older) && [ask.size, ask.shape, ask.type, ask.memoryGb].filter((value) => value != null).length === 1) {
+    return { word: olderCloudSizeWord(older), older: true };
+  }
+  const word = cloudSizeWordArg(ask);
+  return word === null ? null : { word, older: false };
 }
+
+/** `daex cloud resize <machine> large`: a size typed with no flag was always the older way. */
+const positionalCloudSizeWord = (value: string | null): CloudSizeWord | null =>
+  (value === null ? null : isCloudOlderShapeWord(value) ? { word: olderCloudSizeWord(value), older: true } : { word: value, older: false });
 
 function buildCloudPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) {
     return { kind: "help", text: HELP_BY_COMMAND.cloud ?? topLevelHelpText() };
   }
   // Every value flag first: positionals are what is left.
-  const size = readCloudSizeWord(args);
+  const asked = readCloudSizeWord(args);
+  const size = asked?.word ?? null;
   const reason = readValue(args, ["--reason"]);
   const project = readValue(args, ["--project", "--origin"]);
   const machineKey = readValue(args, ["--machine-key"]);
@@ -26496,9 +26510,9 @@ function buildCloudPlan(args: string[]): CliPlan {
         return cloudStep("resize request", "tier_request", { size, reason, ...(machine ? { machine } : {}) });
       }
       const machine = target();
-      const shape = size ?? firstPositional(args);
-      if (!shape) throw new CliUsageError("daex cloud resize <machine> --size large (or --memory <GB>)");
-      return cloudStep("resize", "resize", { machine, shape }, "cloud-result", true);
+      const named = asked ?? positionalCloudSizeWord(firstPositional(args));
+      if (!named) throw new CliUsageError("daex cloud resize <machine> --size medium (or --memory <GB>)");
+      return cloudStep("resize", "resize", { machine, ...(named.older ? { shape: named.word } : { size: named.word }) }, "cloud-result", true);
     }
     case "delete":
     case "rm":

@@ -1,8 +1,9 @@
 import { cloudCatalogOf, type CloudCatalog } from "../../../shared/adeCloud";
-import type { CloudApiClient } from "../../../shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import {
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
+  CLOUD_MOVE_LOST_MESSAGE,
   CLOUD_MOVE_UNDOING_DETAIL,
   cloudLaneJobSizeFields,
   cloudLaneJobStageIds,
@@ -154,6 +155,7 @@ export function laneJobOfMove(record: CloudMoveRecord): CloudLaneJobSnapshot {
     projectOrigin: null,
     ...cloudLaneJobSizeFields(null, to),
     ...(kept ? { keptTarget: kept } : {}),
+    ...(cloudMoveStillUndoing(record) ? { undoing: true } : {}),
     phase: phaseOf(record),
     stages: stagesOf(record),
     error: phaseOf(record) === "failed" ? record.error ?? record.message : null,
@@ -163,6 +165,11 @@ export function laneJobOfMove(record: CloudMoveRecord): CloudLaneJobSnapshot {
     updatedAt: iso(record.updatedAt),
     endedAt: isLive(record) ? null : iso(record.updatedAt),
   };
+}
+
+/** A move the server no longer knows: ended, with nothing that says how. Without it a card would wait for ever. */
+function lostMove(record: CloudMoveRecord): CloudMoveRecord {
+  return { ...record, state: "failed", step: undefined, message: CLOUD_MOVE_LOST_MESSAGE, error: CLOUD_MOVE_LOST_MESSAGE, updatedAt: Date.now() };
 }
 
 export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
@@ -179,11 +186,16 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
   const dismissed = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const publish = (record: CloudMoveRecord) => {
+  /** A move as this tab now knows it. Its asking chat hears how it ended, also when the person closed its card, or no tab was open then. */
+  const follow = (record: CloudMoveRecord): CloudLaneJobSnapshot => {
     followed.set(record.moveId, record);
     const job = laneJobOfMove(record);
-    // The chat hears how it ended even when the person closed its card.
     options.teller.note(webTierRequestOf(record), job, record.sourceMachineKey ?? null);
+    return job;
+  };
+
+  const publish = (record: CloudMoveRecord) => {
+    const job = follow(record);
     if (dismissed.has(record.moveId)) return;
     for (const listener of listeners) listener(job);
   };
@@ -203,7 +215,7 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
     const client = api();
     if (!client) return;
     for (const record of [...followed.values()].filter(isLive)) {
-      const next = await client.move(record.moveId).catch(() => null);
+      const next = await client.move(record.moveId).catch((error: unknown) => (error instanceof CloudApiError && error.status === 404 ? lostMove(record) : null));
       if (next && next.updatedAt !== record.updatedAt) publish(next);
     }
     schedule();
@@ -265,9 +277,9 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
     moving,
     async listJobs(): Promise<CloudLaneJobSnapshot[]> {
       const moves = await api()?.moves().catch(() => null);
-      for (const record of moves ?? []) followed.set(record.moveId, record);
+      const jobs = (moves ?? []).map((record) => follow(record));
       schedule();
-      return (moves ?? []).filter((record) => !dismissed.has(record.moveId)).map((record) => laneJobOfMove(record));
+      return jobs.filter((job) => !dismissed.has(job.jobId));
     },
     async cancelJob(raw: unknown): Promise<CloudLaneJobSnapshot | null> {
       const jobId = raw && typeof raw === "object" ? (raw as { jobId?: unknown }).jobId : null;

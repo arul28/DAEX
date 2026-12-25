@@ -51,6 +51,7 @@ import {
 } from "../../../../../account-directory/src/cloud/computerCommands";
 import type { CloudFreeRecord, CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
+import type { LocalState } from "./infra/localState";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 
 /**
@@ -456,6 +457,32 @@ export type WebTierRequestReach = {
   pinOnMachine: (machineKey: string, ref: MachineProjectRef) => Promise<OpenProjectBinding>;
 };
 
+/** The ends (a job and its outcome) this browser told a chat. */
+export type WebToldEnds = { has: (end: string) => boolean; add: (end: string) => void };
+
+function toldInMemory(): WebToldEnds {
+  const ends = new Set<string>();
+  return { has: (end) => ends.has(end), add: (end) => void ends.add(end) };
+}
+
+const TOLD_ENDS_KEY = "cloudChangeEndsTold";
+/** Past the day the server lists an ended move for. */
+const TOLD_ENDS_KEEP_MS = 2 * 24 * 60 * 60_000;
+
+/** The same, kept in this browser across reloads and tabs; this page's own ends stay in memory too, since storage may be full or off. */
+export function createWebToldEnds(local: LocalState): WebToldEnds {
+  const here = toldInMemory();
+  const read = () => local.get<Record<string, number>>(TOLD_ENDS_KEY, {});
+  return {
+    has: (end) => here.has(end) || Object.hasOwn(read(), end),
+    add: (end) => {
+      here.add(end);
+      const now = Date.now();
+      local.set(TOLD_ENDS_KEY, { ...Object.fromEntries(Object.entries(read()).filter(([, at]) => now - at < TOLD_ENDS_KEEP_MS)), [end]: now });
+    },
+  };
+}
+
 /** A chat this tab couldn't tell how its change ended is retried quickly first, then backs off. */
 const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000] as const;
 
@@ -479,16 +506,15 @@ export function webTierRequestOf(raw: WebTierRequestInput | null | undefined): W
  * its end is a new end). A pin that names no machine, or a chat that moved
  * with the lane, is reached by its machine key
  * (`cloudTierRequestChatMachineKey`). The chat's machine tells the agent
- * once, by the card.
+ * once, by the card. `told` keeps the ends told past this page: the server
+ * lists an ended move for a day, and each telling may wake the chat's computer.
  */
-export function createWebTierRequestTeller(reach: WebTierRequestReach) {
+export function createWebTierRequestTeller(reach: WebTierRequestReach, told: WebToldEnds = toldInMemory()) {
   type Entry = {
     request: WebTierRequest;
     job: CloudLaneJobSnapshot;
     /** The machine the job started on: a move's old computer. */
     fromMachineKey: string | null;
-    /** The job and end last told. */
-    told: string | null;
   };
   const byRequest = new Map<string, Entry>();
   const telling = createTierRequestTelling({
@@ -519,7 +545,7 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach) {
       if (!request) return;
       const known = byRequest.get(request.requestId);
       if (known && known.job.jobId !== job.jobId && job.startedAt < known.job.startedAt) return;
-      const entry: Entry = known ?? { request, job, fromMachineKey, told: null };
+      const entry: Entry = known ?? { request, job, fromMachineKey };
       Object.assign(entry, { request, job, fromMachineKey });
       byRequest.set(request.requestId, entry);
       telling.note(request.requestId, {
@@ -528,10 +554,8 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach) {
           // `read` just gave an end, so the job has ended; if not, the try fails and nothing is marked told.
           await reach.answer(await pinNow(entry), cloudTierRequestEndArgs(entry.job, entry.request));
         },
-        isTold: (end) => entry.told === end,
-        markTold: (end) => {
-          entry.told = end;
-        },
+        isTold: (end) => told.has(end),
+        markTold: (end) => told.add(end),
       });
     },
   };

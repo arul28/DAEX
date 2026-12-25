@@ -99,7 +99,7 @@ import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { cloudKnownSize, cloudNearestTier, cloudOfferedSize, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
@@ -976,14 +976,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   });
 
   /**
-   * The size a resize names: a `cloudSizeWordOf` word, or `4x8` for that size
-   * of the computer's own kind. A resize keeps the kind, so the other kind's
+   * The size a resize names: `size`, a `cloudSizeWordOf` word, or `shape`, the
+   * older way (`cloudOlderShapeId`: `4x8` or `large` of the computer's own
+   * kind; a size's own id too). A resize keeps the kind, so the other kind's
    * sizes are refused with where that change is made.
    */
-  const resizeTarget = (word: string, box: CloudMachine, catalog: CloudCatalog): CloudTier => {
+  const resizeTarget = (args: Record<string, unknown>, box: CloudMachine, catalog: CloudCatalog): CloudTier => {
     const type = cloudInstanceType(cloudMachineKindOf(box.type));
-    const bare = /^(\d+)\s*[x/]\s*(\d+)$/i.exec(word);
-    const asked = cloudSizeOfWord(catalog, bare ? `${type === "vm" ? "vm" : "c"}-${bare[1]}x${bare[2]}` : word, { type, memoryGb: box.resources?.memoryGb });
+    const shape = text(args, "shape");
+    const word = text(args, "size") ?? cloudOlderShapeId(shape, type) ?? shape;
+    if (!word) throw new AdeExpectedError("Pass the new size (--size medium, or --memory 16).", "user");
+    const asked = cloudSizeOfWord(catalog, word, { type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
     if (!asked.size) throw new AdeExpectedError(asked.error, "user");
     if (asked.size.type === type) return asked.size;
     throw new AdeExpectedError(`${asked.size.label} is a ${cloudKindLabel(asked.size.type === "vm" ? "vm" : "box")} and this is a ${cloudKindLabel(cloudMachineKindOf(box.type))}. The lane moves to a new computer to change that: pick the size on it in Settings › ${BRAND.CLOUD_NAME}, or an agent asks with --request.`, "user");
@@ -1221,23 +1224,25 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async resize(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
-      const word = text(args, "shape");
-      if (!word) throw new AdeExpectedError("Pass the new size (--size medium, or --memory 16).", "user");
-      const target = resizeTarget(word, box, cloudCatalogOf(await readAccount()));
+      const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
       const shape = cloudShapeFor(target);
       if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");
+      if (target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, target);
       const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shape.id });
       const approval = readApproval(args);
       await approve(approval, {
         action: "spend",
         title: `Resize "${box.name ?? box.instanceId}" to ${target.label}`,
-        body: `It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
+        body: `${lessMemory ? `${lessMemory} ` : ""}It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
         confirm: "Resize",
         tierChange: true,
       });
       // An outside agent's resize says so too (it may wake an asleep computer): the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
-      return await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shape.id, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+      const done = await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shape.id, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+      // The person's own command shows no card: its answer says it.
+      return lessMemory ? { ...done, message: `${done.message} ${lessMemory}` } : done;
     },
 
     /**

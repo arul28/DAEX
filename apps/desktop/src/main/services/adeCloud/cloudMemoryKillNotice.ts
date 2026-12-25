@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { scrubString } from "../../../shared/sentry/scrub";
 import { BRAND } from "../../../shared/brand";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
-import { cloudSizeWithMoreMemory, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudOfferableSizes, cloudSizeWithMoreMemory, cloudTiers, type CloudTier } from "../../../shared/cloudTiers";
 
 /**
  * What a chat is told when ADE Cloud's memory guard stopped a process
@@ -65,14 +65,30 @@ function memoryText(mb: number): string {
 
 const totalText = (totalMb: number) => `${Math.max(1, Math.round(totalMb / 1024))} GB`;
 
-/** The size to ask for, by this build's own catalog: the notice is written with no account at hand, and `cloud.tier_request` reads the account's own. */
-const biggerSize = (type: CloudTier["type"], totalGb: number): CloudTier | null => cloudSizeWithMoreMemory(type, totalGb, cloudCatalogOf(null));
+/**
+ * The size to ask for, by this build's own catalog: the notice is written with
+ * no account at hand, and `cloud.tier_request` reads the account's own. The
+ * server may offer more than this build knew to be offered, so a computer with
+ * no bigger one there gets the next size the build knows, which `sure` says is
+ * only maybe offered.
+ */
+function biggerSize(type: CloudTier["type"], totalGb: number): { size: CloudTier; sure: boolean } | null {
+  const catalog = cloudCatalogOf(null);
+  const offered = cloudSizeWithMoreMemory(type, totalGb, cloudTiers(catalog));
+  if (offered) return { size: offered, sure: true };
+  const known = cloudSizeWithMoreMemory(type, totalGb, cloudOfferableSizes(catalog));
+  return known && { size: known, sure: false };
+}
 
 /** The chat notice: what was stopped, why, and how to get more memory, when the agent's card has a bigger size to ask for (`cloudMemoryKillResizeHint`). */
 export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport, type: CloudTier["type"] = isFullCloudComputer() ? "vm" : "default"): string {
   const ask = biggerSize(type, kill.totalMb / 1024);
   return `This ${BRAND.CLOUD_NAME} computer ran out of memory (${totalText(kill.totalMb)}), so ${BRAND.NAME} stopped its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (${memoryText(kill.rssMb)}), before the computer had to restart. `
-    + (ask ? "For more memory, move the lane to a bigger size: the agent can ask you for one." : "Fewer things running at once use less memory.");
+    + (!ask
+      ? "Fewer things running at once use less memory."
+      : ask.sure
+        ? "For more memory, move the lane to a bigger size: the agent can ask you for one."
+        : "Fewer things running at once use less memory, and the agent can ask you for a bigger size when there is one.");
 }
 
 /** Whether this Linux cloud computer is a full one: only those have KVM. */
@@ -89,8 +105,8 @@ export const isFullCloudComputer = (): boolean => fs.existsSync("/dev/kvm");
 export function cloudMemoryKillResizeHint(totalGb: number, type: CloudTier["type"] = isFullCloudComputer() ? "vm" : "default"): string {
   const ask = biggerSize(type, totalGb);
   if (!ask) return "There is no bigger size to ask for: use less memory (fewer parallel jobs) and tell the person.";
-  const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --memory ${ask.memoryGb} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
-  const full = ask.type === type
+  const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --memory ${ask.size.memoryGb} --reason "<what ran out of memory>"\` so the person can choose a bigger size.${ask.sure ? "" : ` If ${BRAND.CLOUD_NAME} doesn't offer one now, it says so: then use less memory (fewer parallel jobs) and tell the person.`}`;
+  const full = ask.size.type === type
     ? ""
     : " Its answer names the size. When that is a full computer, say so in your reply: it uses several times the credits of this standard one, and the lane moves to a new computer.";
   return `${request}${full} If they already kept the size in this chat, don't ask again: tell them what you can't do at this size.`;
