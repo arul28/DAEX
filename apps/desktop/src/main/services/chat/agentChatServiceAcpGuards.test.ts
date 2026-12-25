@@ -25,6 +25,7 @@ const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ t
 describe("acpToolCallOnlyReads", () => {
   it.each<[string, unknown, Record<string, unknown>?]>([
     ["Antigravity's own fields", { CommandLine: "git log --oneline | head -5", Cwd: LANE, WaitMsBeforeAsync: 500 }],
+    ["Antigravity's copy of the input", { CommandLine: "git log", toolSummary: "Read" }, { args: { CommandLine: "git log", toolSummary: "Read" } }],
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
     ["a revision range", { CommandLine: "git log main..HEAD" }],
@@ -55,6 +56,7 @@ describe("acpToolCallOnlyReads", () => {
     ["DAEX's own data after a cd", { CommandLine: "cd src/a && cat ../../../../local.secret.yaml" }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
     ["a command Devin replaced", { command: "git log" }, { _meta: { "cognition.ai/editableCommand": "rm -rf build" } }],
+    ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
     ["another kind of call", { command: "git log" }, { kind: "delete" }],
   ])("shows the card for %s", (_name, rawInput, extra) => {
     expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(false);
@@ -85,7 +87,7 @@ describe("acpSessionGrantFor", () => {
     expect(first?.key).toBeTruthy();
     expect(grant(execute({ CommandLine: "npm test", toolSummary: "Again", WaitMsBeforeAsync: 9000 }))?.key).toBe(first?.key);
     expect(grant({ kind: "edit", locations: [{ path: "src/a.ts" }] })?.key)
-      .toBe(grant({ kind: "edit", rawInput: { TargetFile: `${LANE}/src/a.ts`, Edits: [{ TargetContent: "a", ReplacementContent: "x" }] } })?.key);
+      .toBe(grant({ kind: "edit", name: "edit_file", rawInput: { Path: `${LANE}/src/a.ts`, Edits: [{ Target: "a", Replacement: "x" }] } })?.key);
     expect(grant(mcp())?.key).toBe(grant(mcp({ Arguments: { id: "B-2" } }))?.key);
   });
 
@@ -120,6 +122,8 @@ describe("acpSessionGrantFor", () => {
     ["an edit that names no file", grant({ kind: "edit", rawInput: { instructions: "all of them" } })],
     ["an edit with a place DAEX does not read", grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { files: ["/etc/hosts"] } })],
     ["an edit that also renames", grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { NewName: "/etc/hosts" } })],
+    ["an edit with a target that is no text", grant({ kind: "edit", locations: [{ path: "src/a.ts" }], rawInput: { Target: "/etc/hosts" } })],
+    ["an edit with a second input that differs", grant({ kind: "edit", rawInput: { Path: "src/a.ts" }, args: { Path: "/etc/hosts" } })],
     ["an edit in another folder", grant({ kind: "edit", rawInput: { Cwd: "/other", TargetFile: "src/a.ts" } })],
     ["an edit in the home folder", grant({ kind: "edit", locations: [{ path: "~/.zshrc" }] })],
     ["an edit with places DAEX cannot read", grant({ kind: "edit", locations: { path: "src/a.ts" }, rawInput: { TargetFile: "src/a.ts" } })],

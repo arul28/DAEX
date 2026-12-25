@@ -276,7 +276,8 @@ before each prompt and reads only the newest new step after it
   is not display text (`BypassSandbox` counts), the exact set of files of an
   edit, or one tool of one MCP server, each only in the permission mode it was
   given in. A call DAEX cannot read whole (an edit with a field that is not a
-  file, its text or display text) gets no such button and always asks.
+  file, its text or display text) gets no such button and always asks. agy sends
+  each input twice, as `rawInput` and `args` (1.6.4): two that differ always ask.
 - In plan mode and side chats a command that only reads runs without a card
   (`acpToolCallOnlyReads`). It reads the command from `command`, `cmd` or
   `CommandLine`. If they differ, or the call has any field DAEX does not know,

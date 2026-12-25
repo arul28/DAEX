@@ -8,6 +8,7 @@
  */
 
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
 import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
 import { isWithinDir } from "../../shared/utils";
@@ -58,6 +59,12 @@ function isEmpty(value: unknown): boolean {
     || (typeof value === "object" && Object.keys(value).length === 0);
 }
 
+/** False when the call carries a second input that differs. Antigravity sends a copy of `rawInput` as `args`. */
+function inputsAgree(toolCall: ToolCall): boolean {
+  const { args } = toolCall as { args?: unknown };
+  return isEmpty(args) || isDeepStrictEqual(args, toolCall.rawInput);
+}
+
 /** The one string these fields agree on; null when none is set; undefined when they differ or one is not a string. */
 function agreedText(input: Record<string, unknown>, keys: readonly string[]): string | null | undefined {
   let agreed: string | null = null;
@@ -80,7 +87,7 @@ type ShellCall = {
 /** The one shell command an `execute` call runs, or null when the call does not name exactly one. */
 function shellCallOf(toolCall: ToolCall, sessionCwd: string): ShellCall | null {
   const input = record(toolCall.rawInput);
-  if (toolCall.kind !== "execute" || !input) return null;
+  if (toolCall.kind !== "execute" || !input || !inputsAgree(toolCall)) return null;
   const otherInput: [string, unknown][] = [];
   for (const [key, value] of Object.entries(input)) {
     if (isEmpty(value) || COMMAND_KEYS.includes(key) || CWD_KEYS.includes(key)) continue;
@@ -119,7 +126,7 @@ export function acpToolCallOnlyReads(toolCall: ToolCall, sessionCwd: string): bo
 
 /** Every file an `edit` call changes, absolute and sorted, or null when the call may change one it does not name. */
 function editedFilesOf(toolCall: ToolCall, sessionCwd: string): string[] | null {
-  if (toolCall.kind !== "edit") return null;
+  if (toolCall.kind !== "edit" || !inputsAgree(toolCall)) return null;
   const files = new Set<string>();
   const add = (value: unknown): boolean => {
     // `~/x` and `file:///x` name a file that is not below the session's folder.
@@ -138,7 +145,9 @@ function editedFilesOf(toolCall: ToolCall, sessionCwd: string): string[] | null 
         return change !== null && readInput(change);
       });
     }
-    return typeof value !== "object" && (EDIT_CONTENT_KEYS.has(folded) || DISPLAY_KEYS.has(folded));
+    // Antigravity's `edit_file` replaces the text `Target` with `Replacement` (1.6.4). Elsewhere a target can be a file.
+    const replacedText = key === "Target" && toolCall.name === "edit_file" && typeof input.Replacement === "string";
+    return typeof value !== "object" && (replacedText || EDIT_CONTENT_KEYS.has(folded) || DISPLAY_KEYS.has(folded));
   });
   const locations: unknown = toolCall.locations ?? [];
   const content: unknown = toolCall.content ?? [];
@@ -158,7 +167,8 @@ function mcpToolOf(toolCall: ToolCall): { server: string; tool: string } | null 
   const server = input?.ServerName;
   const tool = input?.ToolName;
   const isName = (value: unknown): value is string => typeof value === "string" && /^[^\p{C}]{1,128}$/u.test(value) && Boolean(value.trim());
-  if ((toolCall.kind !== "execute" && toolCall.kind !== "other") || !input || !isName(server) || !isName(tool)) return null;
+  if ((toolCall.kind !== "execute" && toolCall.kind !== "other") || !input || !inputsAgree(toolCall)) return null;
+  if (!isName(server) || !isName(tool)) return null;
   if ((toolCall.name && toolCall.name !== "call_mcp_tool") || toolCall.locations?.length) return null;
   const known = new Set(["ServerName", "ToolName", "Arguments"]);
   if (Object.entries(input).some(([key, value]) => !known.has(key) && !isEmpty(value) && !DISPLAY_KEYS.has(foldedKey(key)))) return null;
