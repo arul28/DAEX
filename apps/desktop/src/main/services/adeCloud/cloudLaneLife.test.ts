@@ -431,7 +431,7 @@ describe("cloud lane life: the work check", () => {
     let offline: boolean;
     const at = (patch: Record<string, unknown>) => Object.assign(moves.at(-1)!, patch);
 
-    function app() {
+    function app(overrides: Partial<CloudLaneLifeDeps> = {}) {
       const built = build();
       const client = {
         getInstance: vi.fn(async (id: string) => {
@@ -467,6 +467,7 @@ describe("cloud lane life: the work check", () => {
           resolveBinding: async (targetId: string) => ({ ...CHAT_PIN, targetId }),
         },
         connectMachine: vi.fn(async (machineKey: string) => ({ targetId: `t_${machineKey}` })),
+        ...overrides,
       } as unknown as CloudLaneLifeDeps;
       const lane = createCloudLaneLife(deps);
       const job = () => lane.listJobs()[0]!;
@@ -508,6 +509,7 @@ describe("cloud lane life: the work check", () => {
       await open.until(() => open.job().phase === "failed" && open.answered.length === 1);
       expect(open.job()).toMatchObject({ instanceId: OLD, machineKey: "mk_1", error: stopped.error });
       expect(open.job().stages.filter((stage) => stage.status === "failed").map((stage) => stage.id)).toEqual(["copy"]);
+      expect(open.job().stages.filter((stage) => stage.status === "running")).toEqual([]);
       expect(open.answered).toEqual(["t_chat:failed"]);
       // Followed, never started again in its place.
       expect(moves).toHaveLength(1);
@@ -538,6 +540,62 @@ describe("cloud lane life: the work check", () => {
       await next.lane.cancelJob({ jobId: next.job().jobId });
       await next.until(() => next.job().phase === "cancelled");
       expect(next.client.cancelMove).toHaveBeenCalledTimes(1);
+    });
+
+    it("holds the computer, and tells the asking chat nothing, until the server has undone a cancelled move", async () => {
+      // The wait for a cancel's answer never runs out: only the move itself answers it.
+      const { lane, client, job, until, answered } = app({ sleep: () => new Promise<void>(() => {}) });
+      client.cancelMove.mockImplementation(async () => ({ ...at({ state: "cancelled", step: "undo", cancellable: false, message: "The move was cancelled." }) }));
+      await lane.changeTier(change as unknown as Parameters<typeof lane.changeTier>[0]);
+      await until(() => client.readMove.mock.calls.length > 0);
+      // Answered as cancelled, not as too late: the undo is what still runs.
+      await lane.cancelJob({ jobId: job().jobId });
+      expect(job()).toMatchObject({ phase: "running", undoing: true, endedAt: null });
+      const reads = client.readMove.mock.calls.length;
+      await until(() => client.readMove.mock.calls.length > reads + 1);
+      expect(job().phase).toBe("running");
+      expect(answered).toEqual([]);
+      await expect(lane.changeTier({ ...change, sizeId: "medium" } as unknown as Parameters<typeof lane.changeTier>[0])).rejects.toThrow(/already/);
+
+      at({ step: "end" });
+      await until(() => job().phase === "cancelled" && answered.length === 1);
+      expect(answered).toEqual(["t_chat:cancelled"]);
+      expect(job()).toMatchObject({ instanceId: OLD, machineKey: "mk_1" });
+      expect(moves).toHaveLength(1);
+    });
+
+    it("names the step it stopped at, not the new computer it had made, and goes on from there on Retry", async () => {
+      const { lane, client, job, until } = app();
+      const steps = () => job().stages.map((stage) => `${stage.id}:${stage.status}`);
+      await lane.changeTier(change as unknown as Parameters<typeof lane.changeTier>[0]);
+      await until(() => moves.length === 1);
+      at({ state: "finishing", step: "register", saveState: "done", cancellable: false });
+      await until(() => steps().includes("copy:done"));
+      offline = true;
+      await until(() => job().phase === "failed");
+      expect(steps()).toEqual(expect.arrayContaining(["computer:done", "copy:done", "remove:failed"]));
+
+      // A Retry with the server still out of reach stops at the same step.
+      await lane.retryJob({ jobId: job().jobId });
+      expect(steps()).toEqual(expect.arrayContaining(["computer:done", "copy:done", "remove:pending"]));
+      await until(() => job().phase === "failed");
+      expect(steps()).toEqual(expect.arrayContaining(["computer:done", "copy:done", "remove:failed"]));
+
+      // The same move, followed again: its new computer isn't made twice.
+      offline = false;
+      const reads = client.readMove.mock.calls.length;
+      await lane.retryJob({ jobId: job().jobId });
+      await until(() => client.readMove.mock.calls.length > reads + 1);
+      expect(job().phase).toBe("running");
+      expect(steps()).toEqual(expect.arrayContaining(["computer:done", "copy:done"]));
+
+      at({ ...stopped, step: "undo" });
+      await until(() => job().undoing === true);
+      expect(steps()).toEqual(expect.arrayContaining(["computer:done", "copy:running"]));
+      at({ step: "end" });
+      await until(() => job().phase === "failed");
+      expect(steps()).toEqual(expect.arrayContaining(["computer:done", "copy:failed"]));
+      expect(job().stages.filter((stage) => stage.status === "running" || (stage.id === "computer" && !stage.endedAt))).toEqual([]);
     });
 
     // The chats went on where they were since the first save: a copy without a new one would lose what they did.

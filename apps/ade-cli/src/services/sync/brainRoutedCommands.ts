@@ -72,6 +72,11 @@ function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** Whether a command says which project it is for. */
+export function namesProject(payload: Pick<SyncCommandPayload, "projectId" | "projectRootPath"> | null, envelopeProjectId: string | null): boolean {
+  return Boolean(optionalString(payload?.projectId) || envelopeProjectId || optionalString(payload?.projectRootPath));
+}
+
 type BrainCommandRecord<P extends BrainRoutedCommandPeer> = {
   action: string;
   argsFingerprint: string;
@@ -203,12 +208,7 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
 
     /** True when a command names a project this handler should route. */
     wantsCommand(payload: SyncCommandPayload | null, envelopeProjectId: string | null): boolean {
-      return Boolean(router)
-        && Boolean(
-          optionalString(payload?.projectId)
-          || envelopeProjectId
-          || optionalString(payload?.projectRootPath),
-        );
+      return Boolean(router) && namesProject(payload, envelopeProjectId);
     },
 
     /**

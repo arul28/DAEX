@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { DesktopPairedMachineStore } from "../../../../desktop/src/main/services/remoteRuntime/syncPairedMachineStore";
 import { openPairedSyncConnection } from "../../../../desktop/src/main/services/remoteRuntime/syncRuntimeTransport";
 import { createSign, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -12,7 +13,7 @@ import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentChatEventEnvelope, AgentChatEventHistorySnapshot, CrsqlChangeRow, SyncChangesetAckPayload, SyncChangesetBatchPayload, SyncCommandPayload, SyncHelloOkPayload, SyncInvalidationBatchPayload, SyncMobileProjectSummary, SyncPeerMetadata, SyncProjectHostChangedPayload, SyncRemoteCommandDescriptor } from "../../../../desktop/src/shared/types";
+import type { AgentChatEventEnvelope, AgentChatEventHistorySnapshot, CrsqlChangeRow, PersonalChatScopeContract, SyncChangesetAckPayload, SyncChangesetBatchPayload, SyncCommandPayload, SyncHelloOkPayload, SyncInvalidationBatchPayload, SyncMobileProjectSummary, SyncPeerMetadata, SyncProjectHostChangedPayload, SyncRemoteCommandDescriptor } from "../../../../desktop/src/shared/types";
 import { SYNC_CHANGESET_ACK_WINDOW_CAPABILITY, SYNC_COMPACT_INVALIDATION_V1_CAPABILITY, SYNC_INVALIDATION_ONLY_V1_CAPABILITY, SYNC_MOBILE_CHAT_SLIM_CAPABILITY, SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY, SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY } from "../../../../desktop/src/shared/types";
 import { PROVIDER_ACCOUNT_REMOTE_COMMANDS } from "../../../../desktop/src/shared/types/sync";
 import { PAIRED_RUNTIME_PROBE_CLOSE_REASON } from "../../../../desktop/src/shared/types/pairedRuntime";
@@ -422,10 +423,7 @@ describe("brain project actions fallback handler", () => {
     let client: WebSocket | null = null;
     let fresh: WebSocket | null = null;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       client = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`);
       const { envelopes } = trackClientEnvelopes(client);
       await new Promise<void>((resolve, reject) => {
@@ -543,10 +541,7 @@ describe("brain project actions fallback handler", () => {
     }));
     let client: WebSocket | null = null;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const address = server.address();
       const port = typeof address === "object" && address ? address.port : 0;
       client = new WebSocket(`ws://127.0.0.1:${port}`);
@@ -610,10 +605,7 @@ describe("brain project actions fallback handler", () => {
     });
     let client: WebSocket | null = null;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const address = server.address();
       expect(typeof address).toBe("object");
       const port = typeof address === "object" && address ? address.port : 0;
@@ -4742,10 +4734,7 @@ describe("sync host account authentication", () => {
     }));
     let client: WebSocket | null = null;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const opened = await openAccountClient((server.address() as AddressInfo).port);
       client = opened.ws;
       opened.ws.send(encodeSyncEnvelope({
@@ -4806,6 +4795,7 @@ describe("sync host account authentication", () => {
    */
   async function withProjectlessPhone(
     run: (phone: WebSocket, replies: ParsedSyncEnvelope[]) => Promise<void>,
+    brain: Partial<Parameters<typeof createBrainProjectActionsSyncHandler>[0]> = {},
   ) {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const secretsDir = path.join(projectRoot, "secrets");
@@ -4825,6 +4815,7 @@ describe("sync host account authentication", () => {
       secretsDir,
       localDeviceIdPath: path.join(secretsDir, "sync-device-id"),
       localSiteIdPath: path.join(secretsDir, "sync-site-id"),
+      ...brain,
     });
     // Stands in for `ade sync pin generate` / the desktop pairing card, which
     // both reach this store through the brain's RPC surface.
@@ -4839,10 +4830,7 @@ describe("sync host account authentication", () => {
     }));
     let client: WebSocket | null = null;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       client = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`);
       const { envelopes } = trackClientEnvelopes(client);
       await new Promise<void>((resolve, reject) => {
@@ -4979,6 +4967,28 @@ describe("sync host account authentication", () => {
     }
   });
 
+  // A personal chat is in no project, so the phone has none to name when its size change ends: every try was refused.
+  it("projectless brain: takes the answer to a size request of a personal chat, and no other cloud command", async () => {
+    const answers: unknown[] = [];
+    const personalChatScope = {
+      capabilities: () => ({ version: 1, actions: [] }),
+      answerCloudTierRequest: async (answer: unknown) => {
+        answers.push(answer);
+        return { answered: true, toldAgent: true };
+      },
+    } as unknown as PersonalChatScopeContract;
+    await withProjectlessPhone(async (phone, replies) => {
+      const send = async (id: string, args: Record<string, unknown>) => {
+        phone.send(encodeSyncEnvelope({ type: "command", requestId: id, payload: { commandId: id, action: "cloud.write", args } }));
+        return (await waitForEnvelope(replies, "command_result", id)).payload;
+      };
+      const end = { chatSessionId: "personal-1", requestId: "req-1", answer: "now", outcome: "online" };
+      expect(await send("end", { action: "tier_request_answer", args: end })).toMatchObject({ ok: true, result: { toldAgent: true } });
+      expect(await send("sleep", { action: "sleep", args: { machine: "box-1" } })).toMatchObject({ ok: false });
+      expect(answers).toEqual([end]);
+    }, { personalChatScope });
+  });
+
   /**
    * Regression (2026-08-06): an expired or unreadable account session read as a
    * deliberate sign-out.
@@ -5062,10 +5072,7 @@ describe("sync host account authentication", () => {
         remotePort: request.socket.remotePort ?? null,
         transportOrigin: "direct",
       }));
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const port = (server.address() as AddressInfo).port;
       const openClients: WebSocket[] = [];
       const pairedHello = async (
@@ -5292,10 +5299,7 @@ describe("sync host account authentication", () => {
     }));
     let client: WebSocket | null = null;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const opened = await openAccountClient((server.address() as AddressInfo).port);
       client = opened.ws;
       opened.ws.send(encodeSyncEnvelope({
@@ -5441,10 +5445,7 @@ describe("sync host account authentication", () => {
     }));
     const clients: WebSocket[] = [];
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const port = (server.address() as AddressInfo).port;
       const connectPaired = async (peer: SyncPeerMetadata, secret: string, requestId: string) => {
         const client = await openAccountClient(port);
@@ -5594,7 +5595,7 @@ describe("sync host account authentication", () => {
           actions: ["createScheduledWork" as const, "respondToInput" as const],
           pushEvents: true,
         })),
-        call: personalCall,
+        call: personalCall, answerCloudTierRequest: vi.fn(),
         streamEvents: vi.fn(async () => ({ events: [], nextCursor: 0, hasMore: false })),
         transcriptPath: vi.fn(async () => null),
         isTurnActive: vi.fn(async () => false),
@@ -5609,10 +5610,7 @@ describe("sync host account authentication", () => {
     }));
     const clients: WebSocket[] = [];
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve);
-        server.once("error", reject);
-      });
+      await once(server, "listening");
       const port = (server.address() as AddressInfo).port;
       const connectPaired = async (peer: SyncPeerMetadata, secret: string, requestId: string) => {
         const client = await openAccountClient(port);
@@ -9663,7 +9661,7 @@ describe("sync host reliability guards", () => {
           }
           return chatPath;
         },
-        isTurnActive: async () => false,
+        isTurnActive: async () => false, answerCloudTierRequest: vi.fn(),
       },
       messageTimeoutMs: 5_000,
       macDesktopService: {} as never,
@@ -9820,7 +9818,7 @@ describe("sync host reliability guards", () => {
           }
           return chatPath;
         },
-        isTurnActive: async () => false,
+        isTurnActive: async () => false, answerCloudTierRequest: vi.fn(),
       },
       messageTimeoutMs: 5_000,
       appControlSyncStream: {

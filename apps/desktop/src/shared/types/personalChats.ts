@@ -320,4 +320,9 @@ export type PersonalChatScopeContract = {
   streamEvents(args: unknown): Promise<PersonalChatStreamEventsResult>;
   transcriptPath(sessionId: unknown): Promise<string | null>;
   isTurnActive(sessionId: unknown): Promise<boolean>;
+  /**
+   * The person's answer to a DAEX Cloud size request in a personal chat, or how
+   * its change ended (`cloud.tier_request_answer`). Only from their own device.
+   */
+  answerCloudTierRequest(args: unknown): Promise<unknown>;
 };

@@ -215,7 +215,8 @@ function NewComputerSizeChip({ machineKey, account, facts }: { machineKey: strin
   return (
     <CloudSizeButton
       tiers={tiers}
-      tierId={facts.chipTier ?? CLOUD_QUEUE_SIZE_ID}
+      // A Mac lane has no Linux size of its own: the way to Linux starts at the person's, and picks no other by itself.
+      tierId={facts.chipTier ?? (facts.mac ? defaultTier : CLOUD_QUEUE_SIZE_ID)}
       macOffer={macOffer}
       os={facts.mac ? "mac" : "linux"}
       onChooseOs={macOffer ? (os) => pickNewComputerSize(machineKey, os === "mac" ? null : facts.chipTier ?? defaultTier) : undefined}

@@ -627,6 +627,12 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     Object.assign(stageOf(record, "start") ?? {}, { status: "pending", detail: null, error: null, startedAt: null, endedAt: null });
   };
 
+  /** The step a move is on, or stopped at: the copy once it runs, else the first of the move's own steps that didn't end. */
+  const moveStepOf = (record: JobRecord): CloudLaneJobStageId =>
+    stageOf(record, "copy")?.status === "running"
+      ? "copy"
+      : (["computer", "copy", "remove"] as const).find((id) => !finished(stageOf(record, id))) ?? "remove";
+
   /** These steps as before the job began. */
   const resetStages = (record: JobRecord, ids: readonly CloudLaneJobStageId[]): void => {
     for (const id of ids) {
@@ -695,6 +701,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
 
   /** `resumed`: this app opened again and goes on with the job, with no word from the person. */
   const runMove = async (record: JobRecord, signal: AbortSignal, resumed: boolean): Promise<void> => {
+    // A Retry or a restart goes on where the move was: with the copy begun, its new computer is made.
+    if (!finished(stageOf(record, "computer"))) setStage(record, "computer", stageOf(record, "copy")?.status === "pending" ? "running" : "done");
     if (finished(stageOf(record, "copy")) && (!record.serverMove || finished(stageOf(record, "remove")))) {
       await finishMoveAfterCopy(record);
       return;
@@ -712,7 +720,6 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     };
     /** ADE's server reports its save (`saveState`); an older one doesn't. */
     let serverSaid = false;
-    setStage(record, "computer", "running");
     const controller = new AbortController();
     moveCancels.set(job.jobId, controller);
     // With its reason: a quit only stops the following (`CLOUD_STOP_FOLLOWING`), any other abort is a Cancel.
@@ -786,12 +793,13 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
           record.serverMoveId = moveId;
           persist(record);
         },
-        onUndoing: () => {
+        onUndoing: (cancelled) => {
           if (job.undoing) return;
           job.undoing = true;
-          settleCancel(job.jobId, false);
+          // A cancel that worked is answered now; the job ends with the undo.
+          settleCancel(job.jobId, cancelled);
           reopenCopy(record);
-          setStage(record, stageOf(record, "copy")?.status === "running" ? "copy" : "computer", "running", { detail: CLOUD_MOVE_UNDOING_DETAIL });
+          setStage(record, moveStepOf(record), "running", { detail: CLOUD_MOVE_UNDOING_DETAIL });
         },
         // Saved before the old computer is deleted: a quit from here on goes
         // on from the new computer, and Retry never starts from a deleted one.
@@ -917,8 +925,11 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         return;
       }
       if (error instanceof JobStopped || disposed) return;
-      // A move's failing step: the copy, unless the new computer never came.
-      if (job.kind === "move" && active === "computer" && stageOf(record, "copy")?.status === "running") active = "copy";
+      if (job.kind === "move" && active === "computer") {
+        active = moveStepOf(record);
+        // Past it, the new computer was made: only the step that stopped is left open.
+        if (active !== "computer" && !finished(stageOf(record, "computer"))) setStage(record, "computer", "done");
+      }
       // A save cut by the move's failure runs again on Retry.
       if (job.kind === "move" && active !== "save") resetRunningSave(record);
       const message = getErrorMessage(error);

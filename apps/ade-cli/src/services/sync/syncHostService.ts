@@ -1465,7 +1465,7 @@ type SyncHostServiceArgs = {
   cloudAgentsService?: CloudAgentsService | null;
   personalChatScope?: Pick<
     PersonalChatScopeContract,
-    "call" | "streamEvents" | "transcriptPath" | "isTurnActive"
+    "call" | "streamEvents" | "transcriptPath" | "isTurnActive" | "answerCloudTierRequest"
   >;
   aiIntegrationService?: ReturnType<typeof createAiIntegrationService> | null;
   jevService?: Pick<JevService, "decide" | "status"> | null;

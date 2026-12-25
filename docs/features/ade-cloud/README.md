@@ -441,8 +441,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   `cloudDefaultTier`, Small). A size pick there, or in the new lane dialog,
   saves `cloudDefaultTier` (a tier, or the size's own id when it has none; an
   app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`.
-  A step through the sizes only shows them (`useCloudSizePreview`): closing the
-  popover, or a press outside it (Send), saves the size shown, Escape goes back, and Settings saves with its own button. A
+  A step through the sizes only shows them (`useCloudSizePreview`): "Use …" (or
+  Enter on the size) saves the size shown, and "Keep …", Escape, or a press
+  outside the popover (Send) goes back to the one before. Settings saves with its own button. A
   Linear batch and a deleted computer's banner keep their own pick. Send turns
   off when the account is out of credits,
   at its computer limit, or the disk is full.
@@ -3106,8 +3107,9 @@ never a pin.
   - Docker images, containers and volumes, and files outside the home folder,
     aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
     computer to a standard one says so when it is refused and when it is done; the
-    change card says it before every move (`tierChangeMoveLoses`), and an agent's
-    request asks a second time before a move starts.
+    change card says it before every move (`tierChangeMoveLoses`), with what a
+    standard computer can't run (`tierChangeCantRun`), and asks a second time
+    before a move starts, whoever asked for it.
   - The old computer goes only after the copy is checked (`moveCopyProblem`): both
     ends count what they packed and unpacked, and a file that couldn't be read,
     or a count that differs, fails the move and keeps the old computer. If the old

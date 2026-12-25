@@ -37,7 +37,9 @@
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
-.adecs-kinds > button b { font-size: 12px; font-weight: 600; }
+/* A kind that isn't picked: its name reads at least as bright as its price. */
+.adecs-kinds > button b { font-size: 12px; font-weight: 600; color: var(--kit-text-2); }
+.adecs-kinds > button:is(:hover:not([aria-disabled]), [aria-checked="true"]) b { color: inherit; }
 .adecs-kinds > button span { font-size: 10.5px; line-height: 1.3; }
 .adecs-kinds > button .adecs-kind-rate { font-size: 11px; color: var(--kit-text-2); }
 .adecs-kinds > button:hover:not([aria-disabled]) { color: var(--color-fg); }
@@ -91,6 +93,10 @@
   .adecs-pips > i, .adecs-kinds > button, .adecs-arrow { transition: none; }
 }
 html[data-motion="reduced"] .adecs-pips > i { transition: none; }
+
+/* A size shown and not picked yet, at the foot of a picker's popover. */
+.adecs-pick { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
+.cl-pop-size > .adecs-pick { padding: 8px 0 2px; }
 
 /* The Mac, in place of the steps: one size, by the minute. */
 .adecs-mac { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 8px 6px 0; }

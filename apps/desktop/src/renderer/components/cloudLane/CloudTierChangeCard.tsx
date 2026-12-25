@@ -16,6 +16,7 @@ import {
   cloudTierChangeRateText,
   cloudTierHoursOnText,
   cloudTierKindOf,
+  cloudTierShapeLabel,
   type CloudSizeId,
   type CloudTier,
   type CloudTierShape,
@@ -39,6 +40,7 @@ import {
   tierChangeDiskChoices,
   tierChangeDiskLine,
   tierChangeDiskOnlyWait,
+  tierChangeCantRun,
   tierChangeMoveLoses,
   tierChangeRefusal,
   tierChangeWaitText,
@@ -329,6 +331,10 @@ export function CloudTierChangeCard({
   const atNow = <T extends CloudTier>(tier: T): T => ({ ...tier, multiplierMilli: cloudTierRateNowMilli(tier, adsView) });
   const withAds = [from, to].some((tier) => tier != null && atNow(tier).multiplierMilli !== tier.multiplierMilli);
   const hours = hoursText(leftMilli, to, words, adsView);
+  /** The price after the change and now; null before the account's own is read. */
+  const rateChange = account && to ? `${cloudTierChangeRateText(from && atNow(from), atNow(to), words)}${withAds ? ", with ads" : ""}` : null;
+  const cantRun = to && move ? tierChangeCantRun(to) : null;
+  const warningText = { color: noticeTone("warning").text };
   const currentDiskGb = computer?.diskGb ?? null;
   // A size this computer's disk or files don't fit is refused, so it can't be started.
   const refusalOf = (tier: CloudTier) => tierChangeRefusal({ to: tier, computer, from: fromShape });
@@ -365,11 +371,19 @@ export function CloudTierChangeCard({
 
   const start = async (timing: CloudLaneTierTiming) => {
     if (!to || !startable || !diskFits || notNowBusy || asking.current) return;
-    if (move && !pickable) {
+    if (move) {
       asking.current = true;
       const confirmed = await confirmDialog({
-        title: `Delete this computer and move ${facts.laneName}?`,
+        title: `Delete this computer and move ${facts.laneName} to ${cloudSizeShortLabel(to)}?`,
         message: tierChangeMoveLoses(to),
+        children: (
+          <dl className="adecl-tier-facts adecl-move-facts">
+            <dt>New size</dt><dd>{cloudSizeShortLabel(to)} ({cloudTierShapeLabel(to)})</dd>
+            {lessMemory ? (<><dt>Memory</dt><dd style={warningText}>{lessMemory}</dd></>) : null}
+            {cantRun ? (<><dt>Loses</dt><dd style={warningText}>{cantRun}</dd></>) : null}
+            {rateChange ? (<><dt>Price</dt><dd>{rateChange}</dd></>) : null}
+          </dl>
+        ),
         confirmLabel: "Move and delete it",
         cancelLabel: "Go back",
         destructive: true,
@@ -404,13 +418,12 @@ export function CloudTierChangeCard({
     : !to || !changed
     ? `Change the size of ${facts.laneName}`
     : move ? `Move ${facts.laneName} to ${cloudSizeWithArticle(cloudSizeShortLabel(to))} computer?` : `Change ${facts.laneName} to ${cloudSizeShortLabel(to)}?`;
+  const startVerb = move && to ? `Move to ${cloudSizeShortLabel(to)}` : "Change size";
   const startLabel = diskMode
     ? (growDiskGb ? `Grow to ${growDiskGb} GB` : "Grow disk")
-    : turnState === "idle"
-      ? (move ? "Move now" : "Change size now")
-      : turnState === "busy"
-        ? (stopTurn ? (move ? "Move now" : "Change size now") : "Wait for turn to finish")
-        : (move ? "Move it" : "Change size");
+    : turnState === "busy" && !stopTurn
+      ? `${move ? "Move" : "Change size"} when the turn ends`
+      : turnState === "unknown" ? startVerb : `${startVerb} now`;
 
   return (
     <div className={cn("adecl-tier", className)} data-cloud-tier-card={request?.requestId ?? "person"}>
@@ -465,8 +478,8 @@ export function CloudTierChangeCard({
             {cloudSizeShortLabel(to)}
           </span>
           {/* The picker above says the new rate; here only what it is now. No price before the account's own is read. */}
-          <span className="adecl-tier-rate kit-num">
-            {!account ? null : !pickable ? `${cloudTierChangeRateText(from && atNow(from), atNow(to), words)}${withAds ? ", with ads" : ""}`
+          <span className="adecl-tier-rate kit-num" data-face="ui">
+            {!account ? null : !pickable ? rateChange
               : from ? `${words.hourly(atNow(from).multiplierMilli / 1000)} now` : null}
           </span>
         </div>
@@ -475,12 +488,13 @@ export function CloudTierChangeCard({
       {changed && !diskMode ? (
         <dl className="adecl-tier-facts">
           {facts.reason ? (<><dt>Why</dt><dd>{facts.reason}</dd></>) : null}
-          {lessMemory ? (<><dt>Memory</dt><dd style={{ color: noticeTone("warning").text }}>{lessMemory}</dd></>) : null}
+          {lessMemory ? (<><dt>Memory</dt><dd style={warningText}>{lessMemory}</dd></>) : null}
+          {cantRun ? (<><dt>Loses</dt><dd style={warningText}>{cantRun}</dd></>) : null}
           {hours && !pickable ? (<><dt>{words.Noun}</dt><dd>{hours}</dd></>) : null}
           {diskLine || diskGrow.choices.length || diskGrow.why ? (
             <>
               <dt>Disk</dt>
-              <dd style={diskFits ? undefined : { color: noticeTone("warning").text }}>
+              <dd style={diskFits ? undefined : warningText}>
                 {diskLine}
                 {diskGrow.choices.length ? (
                   <label className="adecl-tier-grow">
@@ -504,9 +518,13 @@ export function CloudTierChangeCard({
               </dd>
             </>
           ) : null}
-          {android ? (<><dt>Android</dt><dd style={android.fits ? undefined : { color: noticeTone("warning").text }}>{android.sentence}</dd></>) : null}
+          {android ? (<><dt>Android</dt><dd style={android.fits ? undefined : warningText}>{android.sentence}</dd></>) : null}
           {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
-          <dt>{move ? "Move" : "Wait"}</dt><dd style={move ? { color: noticeTone("warning").text } : undefined}>{to ? tierChangeWaitText({ to, move }) : null}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
+          <dt>{move ? "Move" : "Wait"}</dt>
+          <dd>
+            {to && move ? <span style={warningText}>{tierChangeMoveLoses(to)} </span> : null}
+            {tierChangeWaitText(move)}{growDiskGb ? " Growing the disk adds a few minutes." : ""}
+          </dd>
         </dl>
       ) : null}
 

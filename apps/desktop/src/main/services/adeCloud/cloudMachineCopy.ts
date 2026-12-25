@@ -150,8 +150,8 @@ export type CloudMoveOptions = {
    * the move is only followed, and never run from here.
    */
   serverMove?: { moveId: string; again: boolean };
-  /** The move stopped and the server undoes it: it can't be cancelled, and only its end says where the lane is. */
-  onUndoing?: () => void;
+  /** The move stopped, or was cancelled, and the server undoes it: it can't be cancelled (again), and only its end says where the lane is. */
+  onUndoing?: (cancelled: boolean) => void;
   /**
    * A Retry's known move ended with the lane where it was (`lost`: the server
    * has no record of it any more), so a new one starts once this resolves. The
@@ -274,7 +274,7 @@ async function moveOnServer(
   let record: CloudMoveRecord = first;
   // A Retry of a move that ended without moving: a new one. One still being undone, or that kept its new computer, is followed to its end below.
   const moved = record.sourceDeleted === true && record.targetInstanceId != null;
-  if (again && (record.state === "cancelled" || (record.state === "failed" && !moved && !cloudMoveStillUndoing(record)))) {
+  if (again && !cloudMoveStillUndoing(record) && (record.state === "cancelled" || (record.state === "failed" && !moved))) {
     await startAgain(false);
     const next = await start(randomUUID());
     if (!next) return null;
@@ -340,7 +340,7 @@ async function moveOnServer(
     lastLine = line;
     if (record.state === "done") break;
     if (cloudMoveStillUndoing(record)) {
-      options.onUndoing?.();
+      options.onUndoing?.(record.state === "cancelled");
     } else if (record.state === "failed") {
       const message = record.error ?? record.message;
       if (record.sourceDeleted === true && record.targetInstanceId) {
@@ -348,8 +348,9 @@ async function moveOnServer(
         throw new CloudMoveTargetKept(message, { instanceId: record.targetInstanceId, machineKey: record.targetMachineKey ?? null });
       }
       throw new CloudMoveUndone(message);
+    } else if (record.state === "cancelled") {
+      throw new CloudCreateCancelled(record.message || "The move was cancelled.");
     }
-    if (record.state === "cancelled") throw new CloudCreateCancelled(record.message || "The move was cancelled.");
     await sleep(SERVER_MOVE_POLL_MS);
     try {
       record = await client.readMove(moveId);

@@ -69,8 +69,8 @@ function isWaitingForIdle(record: CloudMoveRecord): boolean {
 /**
  * The step a move is on, or stopped at, as the desktop's move steps name it.
  * Once it stops, `step` only says `undo` or `end`, so what it had reached says
- * where: the copy when that began or the new computer is all that is left,
- * else the new computer. Never "Remove old computer": a move that got there
+ * where: the copy when that began or the new computer is all that is left, the
+ * wait for the agent when nothing after it began, else the new computer. Never "Remove old computer": a move that got there
  * and stopped shows the copy that was undone, or kept.
  */
 function activeStageOf(record: CloudMoveRecord): CloudLaneJobStageId {
@@ -78,7 +78,9 @@ function activeStageOf(record: CloudMoveRecord): CloudLaneJobStageId {
   switch (record.state) {
     case "failed":
     case "cancelled": {
-      if (record.step === "wait_idle") return "save";
+      // The save begins with the new computer, so one that ran says the wait was over.
+      const stillWaited = record.timing === "idle" && record.copyStarted === false && record.targetInstanceId == null && record.saveState == null;
+      if (stillWaited || record.step === "wait_idle") return "save";
       // An older server doesn't say whether the copy began: it did soon after the new computer joined.
       const copied = record.copyStarted ?? record.targetMachineKey != null;
       return copied || record.sourceDeleted === true ? "copy" : "computer";
@@ -100,6 +102,7 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
   const finished = record.state === "done";
   const waitingIdle = isWaitingForIdle(record);
   const active = ids.indexOf(activeStageOf(record));
+  const undoing = cloudMoveStillUndoing(record);
   // `copying` reads from the new computer's sign-in on; the copy itself waits for the save (`copyStarted`).
   const waitingOnSave = record.state === "copying" && record.copyStarted === false;
   return ids.map((id, index) => {
@@ -118,24 +121,24 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
       }
       // The server saves the chats while it makes the new computer (`saveState`). An older server
       // says nothing of its save, which runs right before the copy: not a step this card follows.
-      const status: CloudLaneJobStage["status"] = index === active && record.state === "failed" ? "failed" : record.saveState ?? "skipped";
+      const status: CloudLaneJobStage["status"] = index !== active ? record.saveState ?? "skipped" : undoing ? "running" : record.state === "failed" ? "failed" : "skipped";
       return {
         id,
         status,
-        detail: status === "warning" ? CLOUD_LANE_SAVE_WARNING_DETAIL : null,
+        detail: status === "running" && undoing ? CLOUD_MOVE_UNDOING_DETAIL : status === "warning" ? CLOUD_LANE_SAVE_WARNING_DETAIL : null,
         error: status === "failed" ? record.error ?? record.message : null,
-        startedAt: null,
+        startedAt: status === "running" && undoing ? iso(record.createdAt) : null,
         endedAt: null,
       };
     }
     let status: CloudLaneJobStage["status"] = index < active ? "done" : index === active ? (waitingOnSave ? "pending" : "running") : "pending";
     if (finished) status = id === "remove" && record.sourceDeleted === false ? "warning" : "done";
-    if (!finished && index === active && record.state === "failed" && !isLive(record)) status = "failed";
-    if (!finished && index === active && record.state === "cancelled") status = "skipped";
+    if (!finished && index === active && record.state === "failed" && !undoing) status = "failed";
+    if (!finished && index === active && record.state === "cancelled" && !undoing) status = "skipped";
     return {
       id,
       status,
-      detail: index === active && isLive(record) && !waitingOnSave ? (cloudMoveStillUndoing(record) ? CLOUD_MOVE_UNDOING_DETAIL : record.message) : id === "remove" && status === "warning" ? "The old computer is still there. Delete it from its card." : null,
+      detail: index === active && isLive(record) && !waitingOnSave ? (undoing ? CLOUD_MOVE_UNDOING_DETAIL : record.message) : id === "remove" && status === "warning" ? "The old computer is still there. Delete it from its card." : null,
       error: status === "failed" ? record.error ?? record.message : null,
       startedAt: status === "pending" ? null : index <= active ? iso(record.createdAt) : null,
       endedAt: status === "done" || status === "failed" || status === "warning" ? at : null,
@@ -146,7 +149,7 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
 function phaseOf(record: CloudMoveRecord): CloudLaneJobPhase {
   if (record.state === "done") return "online";
   if (record.state === "failed" && !isLive(record)) return "failed";
-  if (record.state === "cancelled") return "cancelled";
+  if (record.state === "cancelled" && !isLive(record)) return "cancelled";
   if (isWaitingForIdle(record)) return "waiting";
   return "running";
 }

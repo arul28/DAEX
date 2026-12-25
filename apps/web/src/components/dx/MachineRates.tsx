@@ -2,8 +2,8 @@ import { formatCount, type PricingSize } from "../../lib/cloudPricing";
 import { adPriceRuleLines, hourPriceOf, type LivePricing, type Machine } from "../../lib/pricingView";
 import { MachineMark } from "./MachineMark";
 
-/** `per` stands right after the value; `note` is the line under it. */
-type Rate = { value: string; per?: string; note?: string };
+/** `note` is the line under the value. */
+type Rate = { value: string; note?: string };
 type Row = { id: string; kind: Machine["kind"]; step?: number; name: string; specs: string[]; more: string[]; rates: Rate[] };
 
 /** "4 CPUs · 8 GB · Full VM · Docker, Android"; a phone leaves out `more` when something stands before it. */
@@ -22,9 +22,9 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
   const { full, withAds } = pricing;
   const views = withAds ? [withAds, full] : [full];
   const columns = withAds ? ["With ads", "No ads"] : ["Credits"];
-  /** By the hour, bare as its table's head says; by the minute, with its unit and its hour, so it never reads as an hour's price. */
+  /** In the unit its table's head says; by the minute, with its hour under it, so it never reads as an hour's price. */
   const rate = (machine: Machine): Rate => machine.per === "minute"
-    ? { value: formatCount(machine.price.now), per: "/ min", note: `(${formatCount(hourPriceOf(machine))}/h)` }
+    ? { value: formatCount(machine.price.now), note: `(${formatCount(hourPriceOf(machine))}/h)` }
     : { value: formatCount(machine.price.now) };
   const linuxRow = (size: PricingSize, step: number, split: boolean): Row => {
     const shape = [`${size.cpu} CPUs`, `${size.memoryGb} GB`];
@@ -106,7 +106,6 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
                     {row.rates.map((rate, index) => (
                       <td key={columns[index]}>
                         {rate.value}
-                        {rate.per ? <span> {rate.per}</span> : null}
                         {rate.note ? <small>{rate.note}</small> : null}
                       </td>
                     ))}
