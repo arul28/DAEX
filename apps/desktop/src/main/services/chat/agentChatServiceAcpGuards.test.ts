@@ -42,6 +42,7 @@ describe("acpOwnToolReads", () => {
     ["qwen", { title: "Read docs/mcp.md", kind: "read" }, true],
     ["qwen", { title: "get_issue (github MCP Server)", kind: "read" }, false],
     ["qwen", { title: "github__get_issue /lane/a.ts", kind: "read" }, false],
+    ["qwen", { title: "Run mcp__github__get_issue", kind: "read" }, false],
     ["qwen", { title: "Read /lane/a.ts", kind: "read", _meta: { toolName: "mcp__github__get" } }, false],
     ["qwen", { kind: "read" }, false],
   ])("%s %j: %s", (provider, call, reads) => {

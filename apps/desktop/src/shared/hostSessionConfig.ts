@@ -273,7 +273,8 @@ export const PERMISSION_POLICY_SUPPORT = {
     mechanism:
       "none for Cursor's own tools — the Cursor SDK takes a mode preset, not a rule set. DAEX's "
       + "tool hook judges only MCP calls and Cursor's MCP resource tools: deniedTools, then "
-      + "allowedTools and autoApproveMcpServers, then fallback.",
+      + "allowedTools and autoApproveMcpServers, then fallback. A list of the resources of all "
+      + "servers goes to fallback when deniedTools refuses it on one of them.",
     residual:
       "Commands and file changes follow the session's mode preset, so deniedTools and "
       + "sandboxRoot do not stop them. When the preset asks about one, fallback 'deny' refuses "

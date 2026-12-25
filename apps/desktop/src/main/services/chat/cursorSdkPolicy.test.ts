@@ -472,9 +472,11 @@ describe("Cursor SDK policy", () => {
       [resource, { allowedTools: ["FetchMcpResource"], deniedTools: ["mcp:github:*"] }, "deny", "deny"],
       [resource, { allowedTools: ["mcp:github:create_issue"] }, "ask", "deny"],
       [listing, trusted, "ask", "deny"],
-      [listing, { allowedTools: ["*"] }, "allow", "allow"],
+      [listing, { allowedTools: ["mcp:*"] }, "allow", "allow"],
+      [listing, { allowedTools: ["*"], deniedTools: ["mcp:github:delete_repo"] }, "allow", "allow"],
       // It lists the resources of every server, a denied one included.
       [listing, { allowedTools: ["*"], deniedTools: ["mcp:github:*"] }, "ask", "deny"],
+      [listing, { allowedTools: ["*"], deniedTools: ["mcp:git*"] }, "ask", "deny"],
       // The agent writes the input, so an MCP tool with such a name cannot choose its server there.
       [{ tool_name: "MCP:read_mcp_resource", tool_input: { server: "github" } }, trusted, "ask", "deny"],
     ] as const) {

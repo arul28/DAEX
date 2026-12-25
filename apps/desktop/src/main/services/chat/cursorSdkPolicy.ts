@@ -341,13 +341,17 @@ function hostVerdictOnCursorMcp(policy: AgentChatPermissionPolicy, request: Curs
   if (isCursorMcpResourceTool(request.toolName)) {
     // Only the input names the server of a resource, and Cursor asks that one.
     const asked = server ?? readString(asRecord(request.toolInput)?.server);
+    const judge = (rules: Partial<AgentChatPermissionPolicy>, toolName: string) =>
+      evaluatePermissionPolicy({ ...rules, fallback: "ask" }, { toolName, provider: "cursor" });
     // A rule can name Cursor's tool or the server, so `fallback` answers only when neither has one.
-    const verdicts = [request.toolName, ...(asked ? [`mcp:${asked}:${request.toolName}`] : [])]
-      .map((toolName) => evaluatePermissionPolicy({ ...policy, fallback: "ask" }, { toolName, provider: "cursor" }));
+    const verdicts = [request.toolName, `mcp:${asked ?? "*"}:${request.toolName}`].map((toolName) => judge(policy, toolName));
     if (verdicts.includes("deny")) return "deny";
-    // Without a server the call reads them all, a denied one included.
-    const readsDenied = !asked && policy.deniedTools?.some((rule) => /^\s*mcp/i.test(rule));
-    if (verdicts.includes("allow") && !readsDenied) return "allow";
+    // Without a server the call lists them all, also one where a rule refuses it.
+    const refusedOnOne = !asked && policy.deniedTools?.some((rule) => {
+      const named = parseMcpToolName(rule);
+      return named ? judge({ deniedTools: [rule] }, `mcp:${named.server}:${request.toolName}`) === "deny" : /^\s*mcp/i.test(rule);
+    });
+    if (verdicts.includes("allow") && !refusedOnOne) return "allow";
   } else if (server) {
     return evaluateMcpToolApprovalPolicy(policy, server, extractCursorHookMcpToolName(request));
   } else if (!isCursorMcpToolName(request.toolName)) {

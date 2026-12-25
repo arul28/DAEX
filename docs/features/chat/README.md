@@ -775,8 +775,10 @@ ignored and logged once.
   such a chat to the host (`hostDecidesCursorHook`), also with full access. A tool
   that the policy allows runs without a card, but the path guard and plan mode still
   refuse it. A resource tool (`FetchMcpResource`) follows the rules for its own name and
-  for its server, and a refusal wins. With `fallback: "deny"` no call gets a card: a tool
-  of Cursor itself runs when `allowedTools` names it, or when the mode does not ask about it.
+  for its server, and a refusal wins. A list of the resources of all servers goes to
+  `fallback` when `deniedTools` refuses it on one of them. With `fallback: "deny"` no call
+  gets a card: a tool of Cursor itself runs when `allowedTools` names it, or when the mode
+  does not ask about it.
 - **Copilot:** with `fallback: "deny"` no permission request gets a card. A sandbox bypass, a
   request that the organization wants a person to approve, and a plan-mode call that does
   not only read are refused there, also when the policy allows the tool.
