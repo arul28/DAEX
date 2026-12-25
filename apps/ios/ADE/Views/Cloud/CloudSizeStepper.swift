@@ -173,14 +173,17 @@ struct CloudSizeStepper: View {
   private var facts: some View {
     // Time left at the price paid now (the ad price while ads are on).
     let now = selected.atPriceNow(cloudPricing())
+    let left = selected.isFreeOnlyWithAds(now: now) ? "Free in chats with ads" : now.hoursLine(leftMilli: leftMilli, words: words)
+    let price = ad?.rate(selected.ratePair) ?? words.uses(selected)
     return VStack(alignment: .leading, spacing: 6) {
       if let refusal {
         fact("exclamationmark.triangle", refusal, tint: ADEColor.warningText)
       }
-      fact("clock", selected.isFreeOnlyWithAds(now: now) ? "Free in chats with ads" : now.hoursLine(leftMilli: leftMilli, words: words))
-      fact("creditcard", ad?.rate(selected.ratePair) ?? words.uses(selected))
+      // A size that uses no credits has no time left to tell: its price says it.
+      if left != price { fact("clock", left) }
+      fact("creditcard", price)
       if let max = selected.diskMaxGb { fact("internaldrive", "Disk up to \(cloudGbText(max)) GB") }
-      fact(selected.full ? "shippingbox" : "terminal", selected.kind.runs)
+      fact(selected.full ? "shippingbox" : "terminal", selected.runsSentence)
     }
   }
 

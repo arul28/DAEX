@@ -11,12 +11,6 @@ enum CloudSizeKind: String, CaseIterable {
   case full = "vm"
 
   var label: String { self == .full ? "Full" : "Standard" }
-  /// What a computer of this kind runs.
-  var runs: String {
-    self == .full
-      ? "Runs Docker, Android and Windows VMs too."
-      : "For agents, builds and tests."
-  }
 }
 
 /// A computer's kind and shape, as the server reports it.
@@ -100,6 +94,15 @@ func cloudAllSizes(_ catalog: CloudPhoneAccount.Catalog?) -> [CloudPhoneTier] {
   }
   return all.sorted {
     ($0.full ? 1 : 0, $0.memoryGb, $0.cpu) < ($1.full ? 1 : 0, $1.memoryGb, $1.cpu)
+  }
+}
+
+extension CloudPhoneTier {
+  /// What a computer of this size runs. A Windows VM needs 4 CPU (the daex-cloud
+  /// skill's `windows-vm.md`: Large or X-Large), so a smaller Full size doesn't promise one.
+  var runsSentence: String {
+    guard full else { return "For agents, builds and tests." }
+    return cpu >= 4 && memoryGb >= 8 ? "Runs Docker, Android and Windows VMs too." : "Runs Docker and Android too."
   }
 }
 
