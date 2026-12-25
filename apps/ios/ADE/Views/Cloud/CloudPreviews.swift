@@ -201,7 +201,8 @@ enum CloudPreviews {
         nextPlan: .init(planId: "pro", computerLimit: 10)
       )))
     case "duo-cloud-machine":
-      return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "k2p8a1b2c3") })
+      // Its "Delete lane" asks through the app's root, which a preview does not have.
+      return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "k2p8a1b2c3") }.cloudLaneActionsHost())
     case "duo-cloud-mac-machine":
       return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "mac0stopped") })
     case "duo-cloud-invite":
