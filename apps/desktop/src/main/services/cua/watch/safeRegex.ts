@@ -17,6 +17,8 @@ export const MAX_WATCH_REGEX_LENGTH = 256;
 export const MAX_WATCH_TEXT_LENGTH = 1_000;
 /** One check's whole regex budget, over every text it reads. */
 export const WATCH_MATCH_BUDGET_MS = 25;
+/** The budget of the one second try. The clock is real time, so a busy computer can use up the first. */
+const WATCH_MATCH_RETRY_BUDGET_MS = 100;
 
 /** A watch the engine refuses: a bad regex, region or app filter, or one too many. */
 export class WatchPredicateError extends Error {
@@ -129,7 +131,7 @@ export function boundWatchText(text: string): string {
   return text.length > MAX_WATCH_TEXT_LENGTH ? text.slice(0, MAX_WATCH_TEXT_LENGTH) : text;
 }
 
-/** A watch pattern that ran past {@link WATCH_MATCH_BUDGET_MS}: the watch ends rather than retry it. */
+/** A watch pattern that ran past both its budgets: the watch ends. */
 export class WatchPatternTooSlowError extends Error {
   constructor() {
     super("Watch regex took too long to match.");
@@ -146,8 +148,9 @@ const matchScript = new vm.Script(
 
 /**
  * Whether `pattern` matches any of `texts` (each cut by `boundWatchText`),
- * within {@link WATCH_MATCH_BUDGET_MS}. Throws {@link WatchPatternTooSlowError}
- * past the budget.
+ * within {@link WATCH_MATCH_BUDGET_MS}, or on a second try within
+ * {@link WATCH_MATCH_RETRY_BUDGET_MS}. Throws {@link WatchPatternTooSlowError}
+ * past both.
  */
 export function matchesAnyWatchText(pattern: RegExp, texts: readonly string[]): boolean {
   if (!texts.length) return false;
@@ -155,10 +158,14 @@ export function matchesAnyWatchText(pattern: RegExp, texts: readonly string[]): 
   context.re = pattern;
   context.texts = texts.map(boundWatchText);
   try {
-    return matchScript.runInContext(context, { timeout: WATCH_MATCH_BUDGET_MS }) === true;
-  } catch (error) {
-    if ((error as { code?: unknown } | null)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") throw new WatchPatternTooSlowError();
-    throw error;
+    for (const timeout of [WATCH_MATCH_BUDGET_MS, WATCH_MATCH_RETRY_BUDGET_MS]) {
+      try {
+        return matchScript.runInContext(context, { timeout }) === true;
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+      }
+    }
+    throw new WatchPatternTooSlowError();
   } finally {
     context.re = null;
     context.texts = null;
