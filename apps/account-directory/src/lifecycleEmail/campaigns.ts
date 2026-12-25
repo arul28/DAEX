@@ -121,13 +121,15 @@ export type LifecycleCampaign = {
 /**
  * SQL: `alias.user_id` has no row of this campaign's occurrence that settles
  * it. A failed try or a cap skip a day old (the campaign's `retryAfterMs`)
- * may run again (up to 3 tries), and a claim 10 minutes old is a send that
- * died. Binds: campaign id, then `openRowBinds(now, retryAfterMs)`. The
- * engine's claim takes over exactly these rows.
+ * may run again, as may a claim 10 minutes old, a send that died: 3 tries at
+ * most, since a dead one may have reached the inbox. Binds: campaign id, then
+ * `openRowBinds(now, retryAfterMs)`. The engine's claim takes over exactly
+ * these rows.
  */
 export function openRowSql(alias: string, occurrenceSql: string): string {
   return `not exists (select 1 from lifecycle_email_log l where l.user_id = ${alias}.user_id and l.campaign_id = ? and l.occurrence = ${occurrenceSql}
-    and not ((((l.outcome = 'failed' and l.attempts < 3) or l.outcome = 'skipped_cap') and l.claimed_at < ?) or (l.outcome = 'sending' and l.claimed_at < ?)))`;
+    and not (((l.outcome in ('failed', 'sending') and l.attempts < 3) or l.outcome = 'skipped_cap')
+      and l.claimed_at < case when l.outcome <> 'sending' then ? else ? end))`;
 }
 export const RETRY_AFTER_MS = DAY_MS;
 export const CLAIM_TIMEOUT_MS = 10 * 60_000;

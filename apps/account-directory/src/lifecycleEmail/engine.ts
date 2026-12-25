@@ -113,9 +113,9 @@ async function readSwitches(db: D1Database): Promise<Set<string>> {
 }
 
 /** SQL over the existing row in an upsert: a row a new try may take over (the cron's `openRowSql`, same rule; `retryForMs` is for the owner's campaigns only). Binds ?8 to ?10. */
-// A cap wait is not a send attempt: only failed sends count toward the 3 tries.
-const OPEN_ROW_UPDATE = `(((lifecycle_email_log.outcome = 'failed' and lifecycle_email_log.attempts < 3) or lifecycle_email_log.outcome = 'skipped_cap') and lifecycle_email_log.claimed_at < ?8
-  or (lifecycle_email_log.outcome = 'sending' and lifecycle_email_log.claimed_at < ?9))
+// A cap wait is not a send attempt: only failed and dead sends count toward the 3 tries.
+const OPEN_ROW_UPDATE = `((lifecycle_email_log.outcome in ('failed', 'sending') and lifecycle_email_log.attempts < 3) or lifecycle_email_log.outcome = 'skipped_cap')
+  and lifecycle_email_log.claimed_at < case when lifecycle_email_log.outcome <> 'sending' then ?8 else ?9 end
   and (lifecycle_email_log.outcome = 'skipped_cap' or lifecycle_email_log.claimed_at > ?10)`;
 /** A failed or dead try from before this is not tried again. */
 const oldestRetry = (campaign: LifecycleCampaign, now: number): number => (campaign.retryForMs ? now - campaign.retryForMs : 0);
@@ -175,10 +175,9 @@ async function settledOutcome(db: D1Database, campaign: LifecycleCampaign, candi
     select outcome, claimed_at, attempts from lifecycle_email_log where user_id = ? and campaign_id = ? and occurrence = ?
   `).bind(candidate.userId, campaign.id, candidate.occurrence).first<{ outcome: string; claimed_at: number; attempts: number }>();
   if (!row) return null;
-  if ((row.outcome === "failed" && row.attempts >= 3)
-    || ((row.outcome === "failed" || row.outcome === "sending") && row.claimed_at <= oldestRetry(campaign, now))) return "gave_up";
-  const retryable = ((row.outcome === "failed" || row.outcome === "skipped_cap") && row.claimed_at < now - retryAfterOf(campaign))
-    || (row.outcome === "sending" && row.claimed_at < now - CLAIM_TIMEOUT_MS);
+  const dead = row.outcome === "sending" && row.claimed_at < now - CLAIM_TIMEOUT_MS;
+  if ((row.outcome === "failed" || dead) && (row.attempts >= 3 || row.claimed_at <= oldestRetry(campaign, now))) return "gave_up";
+  const retryable = dead || ((row.outcome === "failed" || row.outcome === "skipped_cap") && row.claimed_at < now - retryAfterOf(campaign));
   return retryable ? null : row.outcome;
 }
 

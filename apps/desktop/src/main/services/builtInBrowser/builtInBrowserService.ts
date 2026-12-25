@@ -4106,8 +4106,7 @@ function createBuiltInBrowserWindowService(args: {
    * and no agent could see them to close them (2026-10-18).
    */
   const isUnownedTab = (tab: BrowserTabState): boolean =>
-    !tab.handoff?.previousOwner.laneId
-    && !tab.handoff?.previousOwner.chatSessionId
+    !tab.handoff
     && ((!tab.ownerLaneId && !tab.ownerChatSessionId) || isLeaseExpired(tab.ownerLeaseExpiresAt));
 
   /**
@@ -8029,7 +8028,7 @@ function createBuiltInBrowserWindowService(args: {
       if (requester && requester === tab.handoff.requestedByChatSessionId) {
         return {
           tabId: tab.id,
-          handoff: handoffSnapshot(tab.handoff),
+          handoff: handoffSnapshot(tab.handoff, tab),
           status: scopeStatusForInput(getStatus(), input),
         };
       }

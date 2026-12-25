@@ -254,6 +254,17 @@ describe("createWorkGroupWriter", () => {
     expect(useAppStore.getState().sessionsCacheByProject[studio.key]?.[0]?.workGroup).toEqual(group("second"));
   });
 
+  it("shows a change on its way in a page that opens meanwhile, over what its first read says", async () => {
+    const slow = deferred();
+    const moved = openTab().move(group("next"), async () => { await slow.promise; throw new Error("offline"); });
+    const { tab } = openTab();
+    const reads = () => applyHeldWorkGroup(tab.held, chat("own", group("start")), Date.now()).workGroup;
+    expect([tab.group, reads()]).toEqual([group("next"), group("next")]);
+    slow.resolve();
+    await moved.catch(() => undefined);
+    expect([tab.group, reads()]).toEqual([group("start"), group("start")]);
+  });
+
   it("undoes a change whose sending throws, and does not block the next one", async () => {
     const { tab, move } = openTab();
     await expect(move(null, async () => { throw new Error("connection dropped"); })).rejects.toThrow("connection dropped");

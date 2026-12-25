@@ -595,6 +595,7 @@ describe("built-in browser — agents beside the person", () => {
       popupPage.openWindow("https://accounts.test/passkey", "background-tab");
       const second = service.getStatus().tabs.at(-1)!.id;
       expect(service.getStatus().activeTabId).toBe(popup);
+      expect(service.getStatus({ laneId: "lane-2", chatSessionId: "chat-2" }).tabs.filter((tab) => tab.claimable)).toEqual([]);
 
       const active = new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE);
       await expect(service.reload(caller)).rejects.toThrow(active);

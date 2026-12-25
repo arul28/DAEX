@@ -2108,7 +2108,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
     },
   }));
-  useEffect(() => workGroupWriter.attach(), [workGroupWriter]);
 
   /** The chats of a group change once each, with the group their row shows and the one it gets. */
   const workGroupTargets = useCallback(
@@ -3086,6 +3085,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
   }, [appStore, projectStateKey]);
+
+  // After the reset above, which drops the last project's holds.
+  useEffect(() => workGroupWriter.attach(), [workGroupWriter, projectStateKey]);
 
   useLayoutEffect(() => {
     if (pendingProjectSwitchRef.current !== projectStateKey) return;

@@ -139,12 +139,17 @@ const origin = (process.env.ADE_ACCOUNT_ORIGIN || "https://account.ade-app.dev")
 }
 const token = process.env.CLOUD_OWNER_TOKEN?.trim();
 
+/** Ends the run with its message alone. Not `process.exit()`: right after a request that crashes Node on Windows. */
+class Stop extends Error {}
+process.on("uncaughtException", (error) => {
+  console.error(error instanceof Stop ? error.message : error);
+  process.exitCode = 1;
+});
 function fail(message) {
-  console.error(message);
-  process.exit(1);
+  throw new Stop(message);
 }
 
-/** The run is over and something is still open. No `exit()`: right after a request it crashes Node on Windows. */
+/** The run is over and something is still open. */
 function endUnfinished(message) {
   console.error(message);
   process.exitCode = 1;
@@ -271,7 +276,8 @@ async function campaignPass({ campaign, body = {}, outcomes, cursor, nextKey, st
     for (const { userId, result, reason } of answer.recipients) {
       if (outcomes.get(userId) !== "sent") outcomes.set(userId, reason ? `${result}:${reason}` : result);
     }
-    console.log(`  ${label} · accounts ${listed + 1} to ${listed + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
+    // A cohort that ends on a full page has an empty one after it.
+    if (answer.listed) console.log(`  ${label} · accounts ${listed + 1} to ${listed + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ")}`);
     listed += answer.listed;
     page = answer[nextKey] ?? null;
   }
@@ -621,14 +627,16 @@ switch (command) {
       resume: () => "Run the same command again: nobody gets it twice.",
     });
     console.log(confirm ? "SENDING the No GitHub needed letter" : "Dry run (nothing is sent)");
-    await pass("pass 1", true);
     const sentNow = () => tally(outcomes, /^sent$/);
-    const closed = [[/^retry_later:github_gate_closed$/, "free_github_gate isn't open"], [/^retry_later:creates_paused$/, "new cloud computers are paused (CLOUD_CREATES_PAUSED)"]]
-      .find(([reason]) => tally(outcomes, reason));
-    if (closed) {
-      endUnfinished(`${tally(outcomes, closed[0])} accounts wait: ${closed[1]}, so the letter would be untrue. ${sentNow() ? `${sentNow()} got it before that.` : "Nothing was sent."}`);
-      break;
-    }
+    /** Whether the owner's own switches make the letter untrue now, and says which. */
+    const isHeldBack = () => {
+      const held = [[/^retry_later:github_gate_closed$/, "free_github_gate isn't open"], [/^retry_later:creates_paused$/, "new cloud computers are paused (CLOUD_CREATES_PAUSED)"]]
+        .find(([reason]) => tally(outcomes, reason));
+      if (held) endUnfinished(`${tally(outcomes, held[0])} accounts wait: ${held[1]}, so the letter would be untrue. ${sentNow() ? `${sentNow()} got it before that.` : "Nothing was sent."}`);
+      return held !== undefined;
+    };
+    await pass("pass 1", true);
+    if (isHeldBack()) break;
     if (!confirm) {
       console.log(`Eligible now: ${tally(outcomes, /^would_send$/)} accounts would get this email.`);
       break;
@@ -643,6 +651,7 @@ switch (command) {
     console.log(`This run: sent ${sentNow()}, skipped ${skipped}, failed or waiting ${open}.${already ? ` ${already} already had it.` : ""}`);
     reportGaveUp(outcomes);
     if (capped) console.log(`${capped} of the skipped got another DAEX email in the last days. Run the same command again in 3 days to reach them.`);
+    if (isHeldBack()) break;
     if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
     else console.log("Done: every account this could reach now has the email.");
     break;

@@ -35,12 +35,12 @@ export function CloudSignInModelSwitcher({
   freeModelLabel?: string | null;
   emphasize?: boolean;
   disabled?: boolean;
-  onSwitched?: (choice: CloudSignInModelChoice) => void;
+  /** The server took the switch: the caller shows it in this step's place. */
+  onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
   const { catalog } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog), [catalog]);
   const [busy, setBusy] = useState(false);
-  const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const labelForModel = (modelId: string): string => {
@@ -60,14 +60,9 @@ export function CloudSignInModelSwitcher({
     return resolveChatRuntimeProvider(modelId);
   };
 
-  const finishSwitch = (choice: CloudSignInModelChoice): void => {
-    setSwitchedLabel(choice.declined ? "a free model" : choice.label);
-    onSwitched?.(choice);
-  };
-
   const handleSelectModel = async (nextModelId: string) => {
     const trimmed = nextModelId.trim();
-    if (!trimmed || trimmed === currentModelId || busy || switchedLabel) return;
+    if (!trimmed || trimmed === currentModelId || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -94,7 +89,7 @@ export function CloudSignInModelSwitcher({
           setError(freeAnswer.message);
           return;
         }
-        finishSwitch({
+        onSwitched({
           modelId: trimmed,
           label: freeModelLabel?.trim() || labelForModel(trimmed),
           declined: consent === "declined",
@@ -117,7 +112,7 @@ export function CloudSignInModelSwitcher({
         return;
       }
 
-      finishSwitch({ modelId: trimmed, label: labelForModel(trimmed), declined: false });
+      onSwitched({ modelId: trimmed, label: labelForModel(trimmed), declined: false });
     } catch (cause) {
       setError(extractError(cause));
     } finally {
@@ -126,7 +121,7 @@ export function CloudSignInModelSwitcher({
   };
 
   const catalogReady = catalog != null && availableModelIds.length > 0;
-  const triggerDisabled = Boolean(disabled) || busy || Boolean(switchedLabel) || !catalogReady;
+  const triggerDisabled = Boolean(disabled) || busy || !catalogReady;
 
   return (
     <div className="inline-flex flex-col items-start gap-1.5" data-testid="cloud-sign-in-model-switcher">
@@ -146,20 +141,14 @@ export function CloudSignInModelSwitcher({
             type="button"
             className={cn(
               "kit-btn inline-flex items-center gap-1.5",
-              emphasize && !switchedLabel && "kit-btn-primary",
+              emphasize && "kit-btn-primary",
             )}
             data-size="sm"
             data-testid="cloud-sign-in-switch-model-btn"
             disabled={triggerDisabled}
           >
             <ArrowsLeftRight size={13} aria-hidden />
-            <span>
-              {switchedLabel
-                ? `Switched to ${switchedLabel}…`
-                : busy
-                  ? "Switching model…"
-                  : "Switch model"}
-            </span>
+            <span>{busy ? "Switching model…" : "Switch model"}</span>
           </button>
         )}
       />

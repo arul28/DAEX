@@ -114,7 +114,12 @@ export type WorkGroupSend = (write: {
   signal: AbortSignal;
 }) => Promise<void>;
 
-type Write = { confirmed: { workGroup: SessionWorkGroup | null }; done: Promise<void> };
+type Write = {
+  origin: WorkGroupWriteOrigin;
+  target: WorkGroupWriteTarget;
+  confirmed: { workGroup: SessionWorkGroup | null };
+  done: Promise<void>;
+};
 
 /** The newest unfinished write of each chat, over every Work page: two project tabs can list the same chat. */
 const newestWrites = new Map<string, Write>();
@@ -127,6 +132,20 @@ type WorkGroupPage = {
 
 /** Every open Work page. A page keeps its own rows, so a change made in another tab has to reach it too. */
 const openPages = new Set<WorkGroupPage>();
+
+type Row = { target: WorkGroupWriteTarget; workGroup: SessionWorkGroup | null };
+
+/** Shows the rows of `rows` that the page lists. */
+function showOnPage(page: WorkGroupPage, origin: WorkGroupWriteOrigin, rows: ReadonlyArray<Row>, state: WorkGroupHoldState): void {
+  const tab = page.tab();
+  const tabRows = new Map(rows
+    .filter(({ target }) => {
+      const machine = target.binding ?? origin.binding;
+      return machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey;
+    })
+    .map(({ target, workGroup }) => [target.sessionId, workGroup]));
+  if (tabRows.size > 0) page.showTabRows(tabRows, state);
+}
 
 /** One copy of a chat: a chat that moved to another computer has the same id on both. */
 const chatCopyKey = (origin: WorkGroupWriteOrigin, { sessionId, binding }: WorkGroupWriteTarget): string =>
@@ -143,8 +162,6 @@ export function createWorkGroupWriter(view: WorkGroupPage & {
   keepTabRows: (changes: WorkGroupChanges, owner: WorkGroupWriteOrigin) => void;
   showForeignRows: (binding: OpenProjectBinding, changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
 }) {
-  type Row = { target: WorkGroupWriteTarget; workGroup: SessionWorkGroup | null };
-
   /**
    * Shows `rows` in every page and list. Only a chat's newest change comes here,
    * from whichever page made it: an overtaken one shows and holds nothing more,
@@ -170,23 +187,19 @@ export function createWorkGroupWriter(view: WorkGroupPage & {
       foreign.set(machine.key, entry);
     }
     for (const { owner, changes } of kept.values()) view.keepTabRows(changes, owner);
-    for (const page of new Set<WorkGroupPage>([view, ...openPages])) {
-      const tab = page.tab();
-      const tabRows = new Map(rows
-        .filter(({ target }) => {
-          const machine = target.binding ?? origin.binding;
-          return machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey;
-        })
-        .map(({ target, workGroup }) => [target.sessionId, workGroup]));
-      if (tabRows.size > 0) page.showTabRows(tabRows, state);
-    }
+    for (const page of openPages) showOnPage(page, origin, rows, state);
     for (const { machine, changes } of foreign.values()) view.showForeignRows(machine, changes, state);
   };
 
   return {
-    /** The page is open: changes made in other tabs reach it until the returned call. */
+    /**
+     * The page opened, or shows another project: every change reaches it until
+     * the returned call, also those already on their way, which its next read
+     * would undo.
+     */
     attach(): () => void {
       openPages.add(view);
+      for (const { origin, target } of newestWrites.values()) showOnPage(view, origin, [{ target, workGroup: target.next }], "writing");
       return () => { openPages.delete(view); };
     },
     /** Shows `targets`, then calls `send` once every earlier change to the same chats has ended. */
@@ -201,8 +214,10 @@ export function createWorkGroupWriter(view: WorkGroupPage & {
       const done = new Promise<void>((resolve) => { finish = resolve; });
       // Overlapping writes share what is confirmed, so the last one to fail
       // rolls back to what an earlier one landed.
-      const writes = targets.map(({ current }, index): Write => ({
-        confirmed: earlier[index]?.confirmed ?? { workGroup: current },
+      const writes = targets.map((target, index): Write => ({
+        origin,
+        target,
+        confirmed: earlier[index]?.confirmed ?? { workGroup: target.current },
         done,
       }));
       keys.forEach((key, index) => newestWrites.set(key, writes[index]!));
