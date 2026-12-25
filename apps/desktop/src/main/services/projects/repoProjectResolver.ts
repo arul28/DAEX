@@ -9,11 +9,12 @@ import {
 } from "../../../shared/githubRemote";
 import { resolveGithubRemoteRepo } from "../github/githubSshAlias";
 import { worktreeParentOf, type LinkedWorktreeFlags } from "../../../shared/linkedWorktree";
-import { folderMayBeThere, type FolderPresence } from "../../../shared/projectFolderState";
+import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "../../../shared/projectFolderState";
 import type {
   ProjectFindForRepoArgs,
   ProjectFindForRepoResult,
   RecentProjectSummary,
+  RemoteRuntimeConnectionStatus,
 } from "../../../shared/types";
 
 type OriginCacheEntry = {
@@ -106,11 +107,14 @@ function readOriginRemoteUrl(rootPath: string): string | null {
 /**
  * The folder here a GitHub link opens. A renamed repository answers to all its
  * addresses (`sameRepositoryHere`), and its main folder wins: an exact match
- * alone opened a second clone made under the new name.
+ * alone opened a second clone made under the new name. Never a Git worktree,
+ * or a folder that is not there. `mustNotRead`: the folders the brain refused
+ * as too slow to open; the origin is read on this thread, which one would hold.
  */
 export async function findRecentProjectForRepo(
   recentProjects: RecentProjectSummary[],
   repo: ProjectFindForRepoArgs,
+  mustNotRead: (rootPath: string) => boolean = () => false,
 ): Promise<ProjectFindForRepoResult> {
   const targetSlug: GithubRepoSlug = {
     owner: repo.repoOwner,
@@ -119,7 +123,8 @@ export async function findRecentProjectForRepo(
 
   const candidates: Array<{ project: RecentProjectSummary; remoteUrl: string; slug: GithubRepoSlug | null }> = [];
   for (const project of recentProjects) {
-    if (project.remote || project.kind === "remote" || project.exists === false) continue;
+    if (project.remote || project.kind === "remote" || !folderMayBeThere(project) || worktreeParentOf(project) !== null) continue;
+    if (mustNotRead(project.rootPath)) continue;
     const remoteUrl = readOriginRemoteUrl(project.rootPath);
     if (remoteUrl) candidates.push({ project, remoteUrl, slug: parseGithubRemoteUrl(remoteUrl) });
   }
@@ -157,6 +162,57 @@ export type RepoProjectCopyOnMachine = {
   gitOriginUrl: string | null | undefined;
   isMain?: boolean;
 } & FolderPresence & Pick<LinkedWorktreeFlags, "worktreeOf">;
+
+/**
+ * Every copy this app knows on the account's other machines: first the
+ * connected machines' own project lists (their brains read the origins), then
+ * the recents this app kept. Where a folder stands is that machine's word, so
+ * a recent its list no longer has was removed there and is no copy. An empty
+ * list says nothing: a machine shows as connected before its list arrives.
+ */
+export function projectCopiesOnMachines(
+  connections: readonly Pick<RemoteRuntimeConnectionStatus, "state" | "target" | "projects">[],
+  recentProjects: readonly RecentProjectSummary[],
+): RepoProjectCopyOnMachine[] {
+  const copies: RepoProjectCopyOnMachine[] = [];
+  const folders = new Map<string, Pick<RepoProjectCopyOnMachine, "exists" | "folderState" | "worktreeOf">>();
+  const listedTargets = new Set<string>();
+  const copyKey = (targetId: string, projectId: string) => JSON.stringify([targetId, projectId]);
+  for (const { state, target, projects } of connections) {
+    if (state !== "connected") continue;
+    for (const project of projects ?? []) {
+      const folder = { ...folderPresenceOf(project), worktreeOf: project.worktreeOf };
+      listedTargets.add(target.id);
+      folders.set(copyKey(target.id, project.projectId), folder);
+      copies.push({
+        targetId: target.id,
+        machineName: target.name,
+        projectId: project.projectId,
+        rootPath: project.rootPath,
+        displayName: project.displayName || path.basename(project.rootPath),
+        gitOriginUrl: project.gitOriginUrl,
+        ...(project.isMain ? { isMain: true } : {}),
+        ...folder,
+      });
+    }
+  }
+  for (const recent of recentProjects) {
+    if (recent.kind !== "remote" || !recent.remote) continue;
+    const { targetId, projectId, runtimeName, gitOriginUrl } = recent.remote;
+    const folder = folders.get(copyKey(targetId, projectId));
+    if (!folder && listedTargets.has(targetId)) continue;
+    copies.push({
+      targetId,
+      machineName: runtimeName,
+      projectId,
+      rootPath: recent.rootPath,
+      displayName: recent.displayName,
+      gitOriginUrl: gitOriginUrl ?? recent.gitOriginUrl,
+      ...folder,
+    });
+  }
+  return copies;
+}
 
 function isSameGithubRepo(left: GithubRepoSlug | null, right: GithubRepoSlug): boolean {
   return left !== null && sameRepositoryHere(`github.com/${left.owner}/${left.repo}`, `github.com/${right.owner}/${right.repo}`);

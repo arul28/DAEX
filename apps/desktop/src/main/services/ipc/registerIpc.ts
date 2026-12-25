@@ -53,7 +53,6 @@ import {
   SYSTEM_SETTINGS_PANE_URLS,
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
-import { folderPresenceOf } from "../../../shared/projectFolderState";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
 import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
 import type {
@@ -135,7 +134,7 @@ import { reportsAsPackagedRelease } from "../../sentry/releaseBuild";
 import {
   findProjectCopyOnMachineForRepo,
   findRecentProjectForRepo,
-  type RepoProjectCopyOnMachine,
+  projectCopiesOnMachines,
 } from "../projects/repoProjectResolver";
 import { isAgentChatTurnRecoveryAction, normalizeChatReactionEmoji, normalizeChatReactionPart } from "../../../shared/types/chat";
 import { isAgentChatStopMode } from "../../../shared/chatStopModes";
@@ -5204,44 +5203,16 @@ export function registerIpc({
       // from .git/config (no git subprocess), cached by config mtime. An SSH
       // origin on a host that is not GitHub or a known forge runs `ssh -G`,
       // once for each host; the cache answers after that.
-      const local = await findRecentProjectForRepo(listLocalRecentProjectSummaries(), { repoOwner, repoName });
+      const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
+      const local = await findRecentProjectForRepo(
+        listLocalRecentProjectSummaries(),
+        { repoOwner, repoName },
+        (rootPath) => refusalPool?.isKnownRefused(rootPath) === true,
+      );
       if (local) return local;
       // A project is the repository: with no copy here, a copy on another
-      // machine of the account opens there. Connected machines' project lists
-      // first (their brains read the origin), then the recents this app kept.
-      const copies: RepoProjectCopyOnMachine[] = [];
-      // Where a connected machine says each of its folders stands. The recents do not know.
-      const folderOf = new Map<string, Pick<RepoProjectCopyOnMachine, "exists" | "folderState" | "worktreeOf">>();
-      const copyKey = (targetId: string, projectId: string) => JSON.stringify([targetId, projectId]);
-      for (const connection of runtimeBridge.snapshot().connections) {
-        if (connection.state !== "connected") continue;
-        for (const project of connection.projects ?? []) {
-          const folder = { ...folderPresenceOf(project), worktreeOf: project.worktreeOf };
-          folderOf.set(copyKey(connection.target.id, project.projectId), folder);
-          copies.push({
-            targetId: connection.target.id,
-            machineName: connection.target.name,
-            projectId: project.projectId,
-            rootPath: project.rootPath,
-            displayName: project.displayName || path.basename(project.rootPath),
-            gitOriginUrl: project.gitOriginUrl,
-            ...(project.isMain ? { isMain: true } : {}),
-            ...folder,
-          });
-        }
-      }
-      for (const recent of listRecentProjectSummaries()) {
-        if (recent.kind !== "remote" || !recent.remote) continue;
-        copies.push({
-          targetId: recent.remote.targetId,
-          machineName: recent.remote.runtimeName,
-          projectId: recent.remote.projectId,
-          rootPath: recent.rootPath,
-          displayName: recent.displayName,
-          gitOriginUrl: recent.remote.gitOriginUrl ?? recent.gitOriginUrl,
-          ...folderOf.get(copyKey(recent.remote.targetId, recent.remote.projectId)),
-        });
-      }
+      // machine of the account opens there.
+      const copies = projectCopiesOnMachines(runtimeBridge.snapshot().connections, listRecentProjectSummaries());
       return await findProjectCopyOnMachineForRepo(copies, { repoOwner, repoName });
     },
   );

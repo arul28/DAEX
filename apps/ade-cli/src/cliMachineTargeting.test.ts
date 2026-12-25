@@ -199,12 +199,13 @@ async function serveClones({ slow = false, unplugged = null }: { slow?: "main" |
     if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
     return {};
   });
+  const run = (...command: string[]) => runCli(["--socket", socketPath, ...command, "--all-machines", "--json"]);
   const list = async (...project: string[]) => {
-    const answer = await runCli(["--socket", socketPath, "chat", "list", "--all-machines", "--json", ...project]);
+    const answer = await run("chat", "list", ...project);
     const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
     return rows.map((row) => [row.machine, row.machineProject, row.sessionId ?? row.unavailable]);
   };
-  return { main, second, registered, list };
+  return { main, second, registered, list, run };
 }
 
 const secondId = `project_${"2".repeat(24)}`;
@@ -308,6 +309,37 @@ it("reads the clone that is here, and every other machine, while the main folder
   try {
     expect(await list()).toEqual(byPath);
   } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+// A read there would hold the command open for good: a blocked read also keeps the process from ending.
+it("never reads the shell's folder with --all-machines while its disk does not answer", async () => {
+  const { main, second, list, run } = await serveClones({ slow: "second" });
+  const shell = path.join(second, "src");
+  const reads: string[] = [];
+  vi.stubEnv("ADE_PROJECT_ROOT", "");
+  vi.spyOn(process, "cwd").mockReturnValue(shell);
+  for (const name of ["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync"] as const) {
+    const real = fs[name] as (...args: unknown[]) => unknown;
+    vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
+      if (String(args[0]).startsWith(second)) reads.push(`${name} ${String(args[0])}`);
+      return real.apply(fs, args);
+    }) as never);
+  }
+  try {
+    expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
+    expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
+    expect((await list("--project-root", main))[0]).toEqual(["Here", "repo", "here-main"]);
+    expect((await list("--project-root", goneId))[0]).toEqual(["Here", "repo", "here-main"]);
+    vi.stubEnv("ADE_PROJECT_ROOT", main);
+    expect((await list())[0]).toEqual(["Here", "repo", "here-main"]);
+    vi.stubEnv("ADE_PROJECT_ROOT", "");
+    await run("projects", "list");
+    await run("usage", "limits");
+    expect(reads).toEqual([]);
+  } finally {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   }
 });

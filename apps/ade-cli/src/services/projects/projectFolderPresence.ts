@@ -208,13 +208,15 @@ export async function readProjectFolderStates(
 
 /**
  * True while a check of the folder is still out after its caller stopped
- * waiting, or just failed: a blocking read there would hold the whole brain.
+ * waiting, or just failed (or found no folder, but only after that wait: a
+ * dead network share): a blocking read there would hold the whole brain.
  * Never a check of its own, so a folder nobody asked about reads as answering.
  */
 export function folderIsNotAnswering(rootPath: string): boolean {
   const entry = folderPresence.get(rootPath);
   if (!entry) return false;
-  return entry.settledAt === null ? entry.overdue === true : entry.state === "unknown" && entryFresh(entry, Date.now());
+  if (entry.settledAt === null) return entry.overdue === true;
+  return (entry.state === "unknown" || (entry.overdue === true && entry.state !== "present")) && entryFresh(entry, Date.now());
 }
 
 /**
