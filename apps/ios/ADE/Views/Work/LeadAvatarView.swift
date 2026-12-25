@@ -128,7 +128,7 @@ func workLeadUrgency(
 /// - Clipped body path from `SvgPathParser` with depth shadow and material finish (`flat`, `fluffy`, `glass`)
 /// - Expressive eyes positioned at `eyes.x`, `eyes.y`, `eyes.spacing`, `eyes.scale` with state variations
 /// - Motion only while working or generating; every resting state is a still frame
-/// - One arc circling the avatar: bright while `lead.avatar.generating == true`, calmer while working
+/// - One arc circling the avatar only while `lead.avatar.generating == true`; working is the pose alone
 /// - Respects `@Environment(\.accessibilityReduceMotion)` and keeps `size <= 24` completely static.
 struct LeadAvatarView: View, Equatable {
   let lead: SessionLeadConfig?
@@ -167,11 +167,6 @@ struct LeadAvatarView: View, Equatable {
     return isGenerating || appearance.state == .working
   }
 
-  private var ring: LeadAvatarRing? {
-    if isGenerating { return .generating }
-    return animated && size > Self.stillMaxSize && appearance.state == .working ? .working : nil
-  }
-
   private var frameInterval: Double {
     ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 15.0) : (1.0 / 30.0)
   }
@@ -182,7 +177,6 @@ struct LeadAvatarView: View, Equatable {
     let eyeHex = lead?.avatar.eyeColor ?? defaultLeadAvatarEyeColor
     let material = lead?.avatar.material ?? .defaultMaterial
     let generating = isGenerating
-    let ring = ring
     let paused = !onScreen || scenePhase != .active
     let settle: Animation? = reduceMotion || size <= Self.stillMaxSize ? nil : .easeInOut(duration: 0.3)
 
@@ -214,22 +208,20 @@ struct LeadAvatarView: View, Equatable {
         )
       }
     }
-    .animation(settle) { $0.scaleEffect(ring == nil ? 1 : Self.ringedScale) }
+    .animation(settle) { $0.scaleEffect(generating ? Self.ringedScale : 1) }
     .overlay {
       ZStack {
-        if let ring {
+        if generating {
           LeadAvatarOrbit(
-            ring: ring,
             color: leadSwiftUIColor(hex: bodyHex),
             size: size,
             spins: shouldAnimate,
             paused: paused
           )
-          .id(ring)
           .transition(.opacity)
         }
       }
-      .animation(settle, value: ring)
+      .animation(settle, value: generating)
     }
     .frame(width: size, height: size)
     .onAppear { onScreen = true }
@@ -493,25 +485,17 @@ struct LeadAvatarView: View, Equatable {
   }
 }
 
-private enum LeadAvatarRing: Hashable {
-  case generating
-  case working
-
-  var secondsPerTurn: Double { self == .generating ? 1.4 : 2.2 }
-  /// The part of the circle the arc covers.
-  var arc: CGFloat { self == .generating ? 0.7 : 0.38 }
-  var arcOpacity: Double { self == .generating ? 1 : 0.7 }
-  var trackOpacity: Double { self == .generating ? 0.18 : 0.12 }
-}
-
 /// An arc that turns at one constant speed around the avatar. Only its rotation
 /// changes from frame to frame. A ring that does not spin is a still, glowing circle.
 private struct LeadAvatarOrbit: View {
-  let ring: LeadAvatarRing
   let color: Color
   let size: CGFloat
   let spins: Bool
   let paused: Bool
+
+  private static let secondsPerTurn = 1.4
+  /// The part of the circle the arc covers.
+  private static let arcLength: CGFloat = 0.7
 
   private var lineWidth: CGFloat { max(1.5, size * 0.036) }
 
@@ -520,15 +504,15 @@ private struct LeadAvatarOrbit: View {
       if spins {
         let interval: Double? = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1.0 / 30.0 : nil
         TimelineView(.animation(minimumInterval: interval, paused: paused)) { context in
-          let turn = (context.date.timeIntervalSinceReferenceDate / ring.secondsPerTurn)
+          let turn = (context.date.timeIntervalSinceReferenceDate / Self.secondsPerTurn)
             .truncatingRemainder(dividingBy: 1)
           arc.rotationEffect(.degrees(turn * 360))
         }
-        .background { Circle().stroke(color.opacity(ring.trackOpacity), lineWidth: lineWidth) }
+        .background { Circle().stroke(color.opacity(0.18), lineWidth: lineWidth) }
       } else {
         Circle()
-          .stroke(color.opacity(ring.arcOpacity * 0.7), lineWidth: lineWidth)
-          .shadow(color: color.opacity(ring.arcOpacity * 0.6), radius: lineWidth)
+          .stroke(color.opacity(0.7), lineWidth: lineWidth)
+          .shadow(color: color.opacity(0.6), radius: lineWidth)
       }
     }
     .padding(lineWidth / 2)
@@ -539,8 +523,7 @@ private struct LeadAvatarOrbit: View {
     // The arc starts a little way in, so its round tail lies where the color is
     // still clear and never shows as a dot.
     let start: CGFloat = 0.04
-    let end = start + ring.arc
-    let head = color.opacity(ring.arcOpacity)
+    let end = start + Self.arcLength
     return Circle()
       .trim(from: start, to: end)
       .stroke(
@@ -548,8 +531,8 @@ private struct LeadAvatarOrbit: View {
           stops: [
             .init(color: color.opacity(0), location: 0),
             .init(color: color.opacity(0), location: start),
-            .init(color: head, location: end),
-            .init(color: head, location: 1),
+            .init(color: color, location: end),
+            .init(color: color, location: 1),
           ],
           center: .center
         ),

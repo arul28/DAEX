@@ -3601,45 +3601,60 @@ struct WorkAdeMessageRow: View {
   }
 }
 
-/// What a Lead's footer says, or nil when nothing works. The Lead's own step
-/// wins; between its turns the line is about the threads it waits for.
-/// Mirrors desktop `LeadWorkingFooter.tsx`.
-func workLeadStatusLine(isLeadRunning: Bool, activity: String?, crewNames: [String]) -> String? {
-  let namedCrew = crewNames
-    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-    .filter { !$0.isEmpty }
-  let crewCount = crewNames.count
-  if isLeadRunning {
-    let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !activity.isEmpty {
-      return crewCount > 0
-        ? "\(activity) · \(crewCount) \(crewCount == 1 ? "thread" : "threads")"
-        : activity
-    }
-    if crewCount == 0 { return "Working" }
+/// Steps that say less than the Lead's own note or what its crew does.
+private let workLeadVagueSteps: Set<String> = [
+  "Starting a helper", "Checking helpers", "Running a command", "Finding the right tool",
+  "Reading a file", "Editing a file", "Searching the project", "Planning",
+]
+
+/// A status line that says what goes on now; nil for an empty one, for work
+/// that is over, and for one word that only says that something goes on.
+private func workLeadUsableNote(_ raw: String?) -> String? {
+  guard let note = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else { return nil }
+  let finished = #"\b(?:done|completed?|summarized|finished)[\s.!…]*$"#
+  let filler = #"^(?:working|thinking|coordinating|monitoring|waiting|planning|running|busy)[\s.!…]*$"#
+  for pattern in [finished, filler]
+  where note.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+    return nil
   }
-  switch crewCount {
-  case 0: return nil
-  case 1:
-    if let only = namedCrew.first {
-      return "\(only) is working"
-    }
-    return "1 thread working"
-  default:
-    let summary = "\(crewCount) threads working"
-    guard !namedCrew.isEmpty else { return summary }
-    let preview = namedCrew.prefix(2).joined(separator: ", ")
-    let more = namedCrew.count > 2 ? " +\(namedCrew.count - 2) more" : ""
-    return "\(summary) · \(preview)\(more)"
-  }
+  return note
 }
 
-/// A Lead's live status, directly above the composer: its working face
-/// and one line. Tapping it opens the steps, or Chat Info between turns.
+/// What a Lead's footer says, or nil when nothing works: one short phrase. A
+/// thread that waits for the person comes first, then the Lead's own concrete
+/// step, its status line, its only thread's status line, and last how many
+/// threads work. Never a list of titles: a tap opens the sheet that has them.
+/// Mirrors desktop `LeadWorkingFooter.tsx`.
+func workLeadStatusLine(
+  isLeadRunning: Bool,
+  waitingThread: String? = nil,
+  step: String? = nil,
+  activity: String? = nil,
+  statusNote: String? = nil,
+  crewNames: [String] = [],
+  onlyThreadNote: String? = nil
+) -> String? {
+  if let waitingThread { return "\(ctoClipWords(waitingThread, max: 42)) needs you" }
+  guard isLeadRunning || !crewNames.isEmpty else { return nil }
+  let step = isLeadRunning ? step : nil
+  if let step, !workLeadVagueSteps.contains(step) { return step }
+  if let note = workLeadUsableNote(statusNote) ?? workLeadUsableNote(onlyThreadNote) { return note }
+  if crewNames.count > 1 { return "Working on \(crewNames.count) threads" }
+  if let only = crewNames.first {
+    let name = ctoClipWords(only, max: 42)
+    if name.isEmpty { return "Working on 1 thread" }
+    return name.count <= 30 ? "Working on \(name)" : name
+  }
+  return step ?? workLeadUsableNote(activity) ?? "Thinking…"
+}
+
+/// A Lead's live status, directly above the composer: its face and one line.
+/// Tapping it opens the steps, or Chat Info between turns.
 struct WorkLeadWorkingFooter: View {
   let lead: SessionLeadConfig
   let seed: String
   let status: String
+  var appearance: LeadAvatarAppearance = .working
   var onOpen: (() -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -3649,7 +3664,7 @@ struct WorkLeadWorkingFooter: View {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        LeadAvatarView(lead: lead, seed: seed, appearance: .working, size: 30)
+        LeadAvatarView(lead: lead, seed: seed, appearance: appearance, size: 30)
         Text(status)
           .font(.footnote.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)

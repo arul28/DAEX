@@ -7355,8 +7355,8 @@ type ManagedChatSession = {
   /**
    * The chat's first message started its title (a `session_title` task), so
    * the end of that turn writes no status line: a second model call for the
-   * same opening turn. One naming call per chat start, every provider. Cleared
-   * at the next turn end. In memory only.
+   * same opening turn. One naming call per chat start, every provider; a Lead
+   * writes its status line anyway. Cleared at the next turn end. In memory only.
    */
   statusLineCoveredByTitle?: boolean;
   /**
@@ -31212,10 +31212,12 @@ export function createAgentChatService(args: {
     if (!turnStartedAt) return;
     if (managed.deleted) return;
     // The opening turn's title is its naming call (`statusLineCoveredByTitle`).
-    if (managed.statusLineCoveredByTitle === true) {
-      managed.statusLineCoveredByTitle = false;
-      return;
-    }
+    // Not for a Lead: that turn usually starts its crew, and the footer shows
+    // this line for as long as the crew works.
+    const isLead = getSessionLead(managed.session.id) != null;
+    const coveredByTitle = managed.statusLineCoveredByTitle === true;
+    managed.statusLineCoveredByTitle = false;
+    if (coveredByTitle && !isLead) return;
     // A chat on a self-hosted model gets no status call: the agent's own note
     // stands, and the row shows the reply's tail without one.
     if (sessionRunsOnSelfHostedModel(managed)) return;
@@ -31228,7 +31230,10 @@ export function createAgentChatService(args: {
     setTimeout(() => storageOwed.run(() => {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
-      if (noteUpdatedAt) {
+      // A Lead's old line is cleared when the person opens a turn; that is a
+      // newer write, but not one the agent made.
+      const clearedForLead = isLead && !sessionService.get(managed.session.id)?.statusNote?.trim();
+      if (noteUpdatedAt && !clearedForLead) {
         const noteMs = Date.parse(noteUpdatedAt);
         const turnMs = Date.parse(turnStartedAt);
         if (Number.isFinite(noteMs) && Number.isFinite(turnMs) && noteMs >= turnMs) {

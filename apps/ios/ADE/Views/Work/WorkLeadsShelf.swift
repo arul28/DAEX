@@ -159,9 +159,7 @@ private struct WorkLeadShelfTile: View {
   }
 
   var body: some View {
-    let appearance = leadStatus.appearance
-    let urgency = leadStatus.urgency
-    return Button {
+    Button {
       ADEHaptics.light()
       onOpen()
     } label: {
@@ -169,10 +167,12 @@ private struct WorkLeadShelfTile: View {
         LeadAvatarView(
           lead: session.lead,
           seed: leadAvatarSeed(title: chatSummary?.title ?? session.title, sessionId: session.id),
-          appearance: appearance,
+          appearance: leadStatus.appearance,
           size: 54
         )
-        .overlay(alignment: .bottomTrailing) { badge(appearance, urgency: urgency) }
+        .overlay(alignment: .bottomTrailing) {
+          WorkLeadShelfBadge(status: leadStatus, crewCount: workingCrewCount)
+        }
 
         Text(title)
           .font(.caption.weight(.medium))
@@ -204,26 +204,6 @@ private struct WorkLeadShelfTile: View {
     .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 
-  /// The working crew's size, or a dot when the Lead needs a look.
-  @ViewBuilder
-  private func badge(_ appearance: LeadAvatarAppearance, urgency: WorkLeadUrgency) -> some View {
-    if appearance.state == .blocked {
-      Circle()
-        .fill(urgency == .failed ? ADEColor.danger : ADEColor.warning)
-        .frame(width: 10, height: 10)
-        .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 2))
-    } else if workingCrewCount > 0 {
-      Text("\(workingCrewCount)")
-        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-        .foregroundStyle(ADEColor.textPrimary)
-        .padding(.horizontal, 4)
-        .frame(minWidth: 17, minHeight: 17)
-        .background(ADEColor.raisedBackground, in: Capsule())
-        .overlay(Capsule().stroke(ADEColor.pageBackground, lineWidth: 2))
-        .offset(x: 3)
-    }
-  }
-
   private var accessibilityLabel: String {
     let appearance = leadStatus.appearance
     let urgency = leadStatus.urgency
@@ -239,6 +219,74 @@ private struct WorkLeadShelfTile: View {
       parts.append(mark.accessibilityLabel)
     }
     return parts.joined(separator: ", ")
+  }
+}
+
+/// What a Lead or its crew does, in the Work rows' own status marks. A solid
+/// disc of the page's color cuts each mark out of the avatar and draws no edge;
+/// a resting Lead has no mark. Mirrors desktop `LeadShelfBadge`.
+private struct WorkLeadShelfBadge: View {
+  let status: WorkLeadStatus
+  let crewCount: Int
+
+  private static let markSize: CGFloat = 16
+  private static let cutout: CGFloat = 2
+
+  var body: some View {
+    switch status.appearance.state {
+    case .blocked where status.urgency == .failed:
+      symbol("xmark.circle.fill", tint: ADEColor.danger)
+    case .blocked:
+      Circle()
+        .fill(ADEColor.warning)
+        .frame(width: 10, height: 10)
+        .padding(Self.cutout)
+        .background(ADEColor.pageBackground, in: Circle())
+    case .working where crewCount > 0:
+      crewRing
+    case .working:
+      symbol("circle.dashed", tint: ADEColor.workingText)
+    case .waiting:
+      symbol("alarm", tint: ADEColor.textMuted)
+    case .idle where status.appearance.mood == .happy:
+      symbol("checkmark.circle.fill", tint: ADEColor.success)
+    case .idle:
+      EmptyView()
+    }
+  }
+
+  private func symbol(_ name: String, tint: Color) -> some View {
+    Image(systemName: name)
+      .resizable()
+      .scaledToFit()
+      .fontWeight(.bold)
+      .foregroundStyle(tint)
+      .frame(width: Self.markSize, height: Self.markSize)
+      .padding(Self.cutout)
+      .background(ADEColor.pageBackground, in: Circle())
+      .offset(x: 3, y: 3)
+  }
+
+  /// The working mark drawn larger, with the number of crew at work inside.
+  private var crewRing: some View {
+    let text = crewCount > 99 ? "99+" : "\(crewCount)"
+    let diameter: CGFloat = 18
+    let dash = diameter * .pi / 8
+    return Circle()
+      .stroke(
+        ADEColor.workingText,
+        style: StrokeStyle(lineWidth: 1.7, lineCap: .round, dash: [dash * 0.44, dash * 0.56], dashPhase: dash * 0.22)
+      )
+      .frame(width: diameter, height: diameter)
+      .overlay {
+        Text(text)
+          .font(.system(size: text.count == 1 ? 11 : text.count == 2 ? 9 : 7, weight: .bold).monospacedDigit())
+          .foregroundStyle(ADEColor.workingText)
+          .fixedSize()
+      }
+      .padding(Self.cutout + 0.85)
+      .background(ADEColor.pageBackground, in: Circle())
+      .offset(x: 4, y: 4)
   }
 }
 

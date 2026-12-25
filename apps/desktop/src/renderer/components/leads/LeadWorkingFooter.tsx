@@ -14,19 +14,37 @@ export type LeadWorkingInfo = {
   subagentLabels: readonly string[];
   /** The titles of the Lead's child chats at work. */
   threadTitles: readonly string[];
+  /** The status line of the crew's only member, when that is a child chat. */
+  onlyThreadNote: string | null;
   /** A child chat that waits for the person while the others work on. */
   waitingThread: { title: string; onOpen: () => void } | null;
   onOpenManaging: () => void;
 };
 
-/** Steps that say less than the names of the crew or the Lead's own note. */
-const VAGUE_STEPS: ReadonlySet<string> = new Set(["Starting a helper", "Running a command", "Finding the right tool"]);
+/** Steps that say less than the Lead's own note or what its crew does. */
+const VAGUE_STEPS: ReadonlySet<string> = new Set([
+  "Starting a helper",
+  "Checking helpers",
+  "Running a command",
+  "Finding the right tool",
+  "Reading a file",
+  "Searching the project",
+  "Planning",
+]);
 /** A note about work that is over, left from an earlier turn. */
 const FINISHED_NOTE = /\b(?:done|completed?|summarized|finished)[\s.!…]*$/i;
-const VAGUE_ACTIVITY = /^(?:calling tool|running command|tool calling|working)[\s.…]*$/i;
+/** One word that only says that something goes on. */
+const FILLER_NOTE = /^(?:working|thinking|coordinating|monitoring|waiting|planning|running|busy)[\s.!…]*$/i;
+const VAGUE_ACTIVITY = /^(?:calling tool|running command|tool calling|working|thinking.*)[\s.…]*$/i;
 
 function liveStep(entries: readonly ChatWorkLogEntry[]): string | null {
   const known = ctoLatestStepWords(entries);
+  if (known === "Reading a file") {
+    const path = entries.findLast((entry) => entry.status === "running" && entry.toolName === "Read")?.args;
+    const file = path && typeof path === "object" ? (path as { file_path?: unknown }).file_path : null;
+    const name = typeof file === "string" ? file.split(/[\\/]/).pop() : null;
+    return name ? `Reading ${name}` : known;
+  }
   if (known) return known;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
@@ -37,49 +55,53 @@ function liveStep(entries: readonly ChatWorkLogEntry[]): string | null {
   return null;
 }
 
-function crewLabel(raw: string, max: number): string {
+/** A status line that says what goes on now; null for a finished or empty one. */
+function usableNote(raw: string | null): string | null {
+  const note = raw?.trim();
+  return note && !FINISHED_NOTE.test(note) && !FILLER_NOTE.test(note) ? note : null;
+}
+
+function crewLabel(raw: string): string {
   const text = raw.trim().replace(/^running\s+/i, "");
-  return clipWords(text.charAt(0).toUpperCase() + text.slice(1), max);
+  return clipWords(text.charAt(0).toUpperCase() + text.slice(1), 42);
 }
 
-function crewCount(total: number): string {
-  return `${total} ${total === 1 ? "thread" : "threads"}`;
+/** Never lists titles: a click opens the pane that does. */
+function crewLine(subagentLabels: readonly string[], threadTitles: readonly string[]): string | null {
+  const total = subagentLabels.length + threadTitles.length;
+  if (total === 0) return null;
+  if (total > 1) return `Working on ${total} threads`;
+  // A subagent's label says what it does; a thread's title only names it.
+  if (subagentLabels.length === 1) return crewLabel(subagentLabels[0]!) || "Working on 1 thread";
+  const title = crewLabel(threadTitles[0]!);
+  if (!title) return "Working on 1 thread";
+  return title.length <= 30 ? `Working on ${title}` : title;
 }
 
-function crewLine(subagentLabels: readonly string[], threadTitles: readonly string[]): string {
-  const labels = [...subagentLabels, ...threadTitles];
-  if (labels.length === 1) {
-    const label = crewLabel(labels[0]!, 42);
-    // A subagent's label says what it does; a thread's title only names it.
-    return threadTitles.length === 1 && label.length <= 30 ? `Working on ${label}` : label;
-  }
-  const named = labels.slice(0, 2).map((label) => crewLabel(label, 28)).join(", ");
-  const more = labels.length > 2 ? ` +${labels.length - 2} more` : "";
-  return `${crewCount(labels.length)} working · ${named}${more}`;
-}
-
-/** The clearest plain words for what goes on now: never a raw tool name, never a finished note. */
+/**
+ * One short phrase for what goes on now: the Lead's own concrete step, its
+ * status line, its only thread's status line, then how many threads work.
+ * Never a raw tool name, a finished note or a list of titles.
+ */
 function workingLine({
   toolEntries,
   activity,
   statusNote,
   subagentLabels,
   threadTitles,
-}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles"> & {
+  onlyThreadNote,
+}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "onlyThreadNote"> & {
   toolEntries: readonly ChatWorkLogEntry[];
   activity: string | null;
 }): string {
   const step = liveStep(toolEntries);
-  const crew = subagentLabels.length + threadTitles.length;
-  if (step && !VAGUE_STEPS.has(step)) {
-    return crew > 0 ? `${step} · ${crewCount(crew)} working` : step;
-  }
-  if (crew > 0) return crewLine(subagentLabels, threadTitles);
-  const note = statusNote?.trim();
-  if (note && !FINISHED_NOTE.test(note)) return note;
-  if (step) return step;
+  if (step && !VAGUE_STEPS.has(step)) return step;
   const said = activity?.trim();
-  return said && !VAGUE_ACTIVITY.test(said) && !/^thinking/i.test(said) ? said : "Thinking…";
+  return usableNote(statusNote)
+    ?? usableNote(onlyThreadNote)
+    ?? crewLine(subagentLabels, threadTitles)
+    ?? step
+    ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking…");
 }
 
 /**
@@ -99,10 +121,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   /** The live turn's generic label ("Editing file App.tsx"), for when no tool call has plain words. */
   activity: string | null;
 }) {
-  const stillWorking = work.subagentLabels.length + work.threadTitles.length;
-  const line = waitingThread
-    ? `${crewLabel(waitingThread.title, 42)} needs you${stillWorking > 0 ? ` · ${crewCount(stillWorking)} still working` : ""}`
-    : workingLine(work);
+  const line = waitingThread ? `${crewLabel(waitingThread.title)} needs you` : workingLine(work);
   const title = waitingThread
     ? `Open ${waitingThread.title}`
     : work.threadTitles.length > 0 ? "Show managed threads" : "Show activity";
@@ -112,7 +131,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
       onClick={waitingThread?.onOpen ?? onOpenManaging}
       title={title}
       data-testid="lead-working-footer"
-      // The padding is the ring's room: the transcript clips at its edge.
+      // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
       className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
     >
       <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />

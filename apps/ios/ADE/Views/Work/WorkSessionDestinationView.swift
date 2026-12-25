@@ -4834,6 +4834,7 @@ struct WorkSessionDestinationContent: View {
     chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
+    chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
     chatView.leadPromotion = leadPromotion
     chatView.onMakeLead = makeLead
     chatView.livePillStore = livePillStore

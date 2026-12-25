@@ -889,6 +889,7 @@ func workChatInfoSubagentsWithChildChats(
     }
     let childPhase = phase(child)
     next.needsInput = childPhase == .needsYou
+    next.childStatusNote = child.statusNote
     // The row says what the child chat's card and Work row say. A row the
     // transcript left "running" (a child that never got a prompt, or whose
     // turn ended without a report) follows the child, which is idle. A child
@@ -924,7 +925,8 @@ func workChatInfoSubagentsWithChildChats(
       startedAt: child.startedAt.isEmpty ? nil : child.startedAt,
       updatedAt: child.lastActivityAt,
       spawnKind: .subagent,
-      needsInput: childPhase == .needsYou
+      needsInput: childPhase == .needsYou,
+      childStatusNote: child.statusNote
     ))
   }
   return result

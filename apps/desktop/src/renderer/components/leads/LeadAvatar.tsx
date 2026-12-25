@@ -36,8 +36,8 @@ const ENGINE_WORKING_STATE = stateDefinition("working");
 /**
  * The engine's `working` (its lean, bob, squint and darting eyes) without the
  * ribbons that sweep round it now and then. A frame with ribbons cannot reuse
- * the painted body, so it draws the whole fur again; the ring the avatar wears
- * (`LeadAvatarRing`) says "working" in their place, for no redraw at all.
+ * the painted body, so it draws the whole fur again. The pose alone says
+ * "working": no ring turns round an avatar at work.
  */
 const LEAD_WORKING_AVATAR_STATE: AvatarStateDefinition = {
   id: "ade-lead-working",
@@ -132,7 +132,7 @@ type LeadAvatarProps = {
   mood?: AvatarMood;
   /** The avatar looks at the pointer (default). One listener and one frame loop serve every avatar. */
   followPointer?: boolean;
-  /** Paint one frame with the full finish and hold it. The ring still turns: it needs no redraw. */
+  /** Paint one frame with the full finish and hold it. The generating ring still turns: it needs no redraw. */
   still?: boolean;
   /** Being drawn: the avatar stays, calm, inside a turning ring. */
   generating?: boolean;
@@ -146,14 +146,12 @@ function ringOutset(size: number): number {
 }
 
 /**
- * The ring round an avatar that is being drawn or at work. The whole SVG turns
+ * The ring round an avatar that is being drawn, never one at work. The whole SVG turns
  * as one compositor layer, so its frames cost no paint and no script.
  */
 const LeadAvatarRing = React.memo(function LeadAvatarRing({
-  kind,
   size,
 }: {
-  kind: "generating" | "working";
   size: number;
 }) {
   const gradientId = `ade-lead-ring-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
@@ -163,38 +161,12 @@ const LeadAvatarRing = React.memo(function LeadAvatarRing({
   const glow = stroke * 2;
   const center = box / 2;
   const radius = center - glow / 2;
-  if (kind === "working") {
-    return (
-      <svg
-        className="ade-lead-ring"
-        data-lead-ring="working"
-        viewBox={`0 0 ${box} ${box}`}
-        style={{ inset: -outset, width: box, height: box }}
-        fill="none"
-        aria-hidden
-      >
-        <circle cx={center} cy={center} r={radius} stroke="currentColor" strokeWidth={stroke * 0.6} strokeOpacity={0.16} />
-        <circle
-          cx={center}
-          cy={center}
-          r={radius}
-          stroke="currentColor"
-          strokeWidth={stroke * 0.7}
-          strokeOpacity={0.9}
-          strokeLinecap="round"
-          pathLength={100}
-          strokeDasharray="24 76"
-        />
-      </svg>
-    );
-  }
   // Half a turn, clockwise from the top to the bottom, which it leads with: one
   // straight gradient then fades the tail evenly along it.
   const arc = `M${center} ${center - radius}A${radius} ${radius} 0 0 1 ${center} ${center + radius}`;
   return (
     <svg
       className="ade-lead-ring"
-      data-lead-ring="generating"
       viewBox={`0 0 ${box} ${box}`}
       style={{ inset: -outset, width: box, height: box }}
       fill="none"
@@ -254,8 +226,6 @@ export const LeadAvatar = React.memo(function LeadAvatar({
   const isStaticSize = size <= 24;
   const shownState = generating ? "idle" : state === "working" ? LEAD_WORKING_AVATAR_STATE : state;
   const shownMood = generating ? "neutral" : mood;
-
-  const ring = generating ? "generating" : state === "working" ? "working" : null;
 
   const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -379,7 +349,7 @@ export const LeadAvatar = React.memo(function LeadAvatar({
         />
       ) : null}
       {/* Gone while hidden or parked, like the live avatar: a turning layer costs the GPU too. */}
-      {ring && liveAllowed ? <LeadAvatarRing kind={ring} size={size} /> : null}
+      {generating && liveAllowed ? <LeadAvatarRing size={size} /> : null}
     </div>
   );
 });

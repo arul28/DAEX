@@ -26,6 +26,8 @@ export type LeadHeaderStatus = LeadCrewSummary & {
   sessionSummary: TerminalSessionSummary | null;
   /** The titles of the child chats at work. */
   activeManagedTitles: readonly string[];
+  /** The status line of the one child chat at work; null when several work. */
+  onlyThreadNote: string | null;
   /** Child chats outside this chat's own lane. */
   managedCount: number;
   /** Known machine binding for `waitingThread` when it lives on the Lead's or active tab's machine. */
@@ -125,6 +127,7 @@ export function useChatLeadStatus(args: {
       lead,
       sessionSummary,
       activeManagedTitles: crew.activeThreads.map(primarySessionLabel),
+      onlyThreadNote: crew.activeCrewCount === 1 ? crew.activeThreads[0]?.statusNote ?? null : null,
       managedCount: foreign.length
         + local.filter((child) => sessionSummary?.laneId && child.laneId !== sessionSummary.laneId).length,
       waitingThreadBinding,
