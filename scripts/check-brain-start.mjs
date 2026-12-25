@@ -30,7 +30,7 @@ async function answeringPid(timeout) {
   try {
     const { stdout } = await promisify(execFile)(process.execPath, [cli, "runtime", "status", "--json"], { cwd: home, env, timeout });
     const status = JSON.parse(stdout);
-    return status.running === true ? status.pid : null;
+    return status.running === true && Number.isInteger(status.pid) ? status.pid : null;
   } catch {
     return null;
   }
@@ -39,16 +39,18 @@ async function answeringPid(timeout) {
 const logFile = path.join(home, "brain.log");
 const log = fs.openSync(logFile, "w");
 const brain = spawn(process.execPath, [cli, "--role", "cto", "serve", "--no-sync"], { cwd: home, env, stdio: ["ignore", log, log] });
+let ended = false;
+const end = new Promise((resolve) => brain.once("close", () => { ended = true; resolve(); }));
 let problem = null;
 try {
   const deadline = Date.now() + FIRST_ANSWER_LIMIT_MS;
   let first = null;
-  while (first === null && brain.exitCode === null && Date.now() < deadline) {
+  while (first === null && !ended && Date.now() < deadline) {
     first = await answeringPid(ANSWER_LIMIT_MS);
     if (first === null) await wait(500);
   }
   if (first === null) {
-    problem = `The brain gave no answer in ${FIRST_ANSWER_LIMIT_MS / 1000} s after its start.`;
+    problem = ended ? "The brain ended before its first answer." : `The brain gave no answer in ${FIRST_ANSWER_LIMIT_MS / 1000} s after its start.`;
   } else {
     await wait(SETTLE_MS);
     if (await answeringPid(ANSWER_LIMIT_MS) !== first) {
@@ -56,10 +58,16 @@ try {
     }
   }
 } finally {
-  if (problem) console.error(fs.readFileSync(logFile, "utf8").slice(-4_000));
-  brain.kill("SIGKILL");
+  // A normal stop lets the brain end its own helpers. A stopped brain does not
+  // hear it, so it is killed after a short wait.
+  brain.kill();
+  await Promise.race([end, wait(3_000)]);
+  if (!ended) {
+    brain.kill("SIGKILL");
+    await Promise.race([end, wait(3_000)]);
+  }
   fs.closeSync(log);
-  await wait(500);
+  if (problem) console.error(fs.readFileSync(logFile, "utf8").slice(-4_000));
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 if (problem) {

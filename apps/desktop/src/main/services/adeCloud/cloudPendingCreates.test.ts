@@ -290,7 +290,7 @@ describe("the account's answer that agents' skills follow", () => {
         if (looks > 100) throw new Error("The answer asks again without an end.");
         return signedIn;
       },
-      accountId: () => "account",
+      accountId: () => `skills-${serverAsks}`,
       accessToken: async () => "account-token",
       directoryBaseUrl: () => "https://directory.invalid",
       fetch: async () => {
