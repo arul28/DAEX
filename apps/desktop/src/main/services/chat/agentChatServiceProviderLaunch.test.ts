@@ -762,6 +762,41 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     service.forceDisposeAll();
   });
 
+  // Pi fixes a worker's tools when it starts, so plan mode needs another worker.
+  it("gives a chat that enters or leaves plan mode another Pi worker, and steers nothing into the old one", async () => {
+    let turnEnds = (): void => {};
+    const pooled = installFakePiWorker(() => new Promise<unknown>((resolve) => { turnEnds = () => resolve({}); }));
+    const acquire = mockState.piAcquire!;
+    const starts: Array<Record<string, unknown>> = [];
+    mockState.piAcquire = (args) => {
+      starts.push(args);
+      return acquire(args);
+    };
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await createPiSession(service, { permissionMode: "full-auto" });
+    const turnsDone = () => events.filter(({ event }) => event.type === "done").length;
+
+    void service.sendMessage({ sessionId, text: "Build it." });
+    await vi.waitFor(() => expect(pooled.sendPrompt).toHaveBeenCalledTimes(1));
+    await service.updateSession({ sessionId, permissionMode: "plan" });
+    // The running turn still has its write tools, so this waits for the read-only worker.
+    await expect(service.steer({ sessionId, text: "Only plan now.", dispatchMode: "inline" })).resolves.toMatchObject({ queued: true });
+    turnEnds();
+    await vi.waitFor(() => expect(pooled.sendPrompt).toHaveBeenCalledTimes(2));
+    expect(pooled.steer).not.toHaveBeenCalled();
+    expect(JSON.stringify(pooled.sendPrompt.mock.calls[1])).toContain("Only plan now.");
+    turnEnds();
+    await vi.waitFor(() => expect(turnsDone()).toBe(2));
+
+    await service.updateSession({ sessionId, permissionMode: "full-auto" });
+    void service.sendMessage({ sessionId, text: "Now build it." });
+    await vi.waitFor(() => expect(pooled.sendPrompt).toHaveBeenCalledTimes(3));
+    turnEnds();
+    expect(starts.map(({ readOnly, tools }) => [readOnly === true, (tools as string[]).includes("write")])).toEqual([[false, true], [true, false], [false, true]]);
+    service.forceDisposeAll();
+  });
+
   // A message sent while the first message's Pi worker starts: that turn
   // shows as working but holds no runtime yet. The message once ran its own
   // start and was refused behind the first turn, its text gone. It waits for

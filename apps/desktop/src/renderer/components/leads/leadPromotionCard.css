@@ -76,9 +76,9 @@
   cursor: pointer;
   transition: background 120ms ease;
 }
-.ade-lead-promo-cta:hover:not(:disabled) { background: #e9e5ff; }
-.ade-lead-promo-cta:active:not(:disabled) { background: #dad3ff; }
-.ade-lead-promo-cta:disabled { background: rgba(255, 255, 255, 0.82); cursor: default; }
+.ade-lead-promo-cta:hover { background: #e9e5ff; }
+.ade-lead-promo-cta:active { background: #dad3ff; }
+.ade-lead-promo-cta[aria-disabled="true"] { background: rgba(255, 255, 255, 0.82); cursor: default; }
 
 .ade-lead-promo-close {
   position: absolute;
@@ -95,7 +95,8 @@
   color: rgba(255, 255, 255, 0.78);
   cursor: pointer;
 }
-.ade-lead-promo-close:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+.ade-lead-promo-close:disabled { opacity: 0.4; cursor: default; }
+.ade-lead-promo-close:hover:not(:disabled) { background: rgba(255, 255, 255, 0.18); color: #fff; }
 :is(.ade-lead-promo-cta, .ade-lead-promo-close):focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
 /* A split pane: the button takes its own line under the words. */

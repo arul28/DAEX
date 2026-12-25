@@ -5,6 +5,15 @@
  */
 export const WELCOME_PATH = "/work";
 
+/**
+ * Whether this address asks for nothing by itself: `/`, or `WELCOME_PATH` with
+ * no query. The signed-out page and the sign-in return both leave the tab
+ * there, so a link that waits in storage goes on from it. A hash does not count.
+ */
+export function isPlainStart(pathname: string, search: string): boolean {
+  return (pathname === "/" || pathname === WELCOME_PATH) && !search;
+}
+
 const APP_ROUTE_ROOTS = [
   "/work",
   // Activity is a modal, but its pathname is a real deep link the shell turns

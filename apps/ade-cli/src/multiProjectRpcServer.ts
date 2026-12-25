@@ -1734,10 +1734,12 @@ function statStamp(entry: string): Promise<string> {
 
 /** Null when the folder's disk is not answering. */
 async function projectIconSignature(rootPath: string, sourcePath: string | null): Promise<string | null> {
-  // First, and off the event loop: finding the settings file reads the folder
-  // on it, which a mount that stopped answering would hold.
-  await readProjectFolderStates([{ rootPath }]);
+  // Before any other read, each of which would take a thread and never end.
+  const [state] = await readProjectFolderStates([{ rootPath }]);
+  if (state === "unknown") return null;
   const root = await statStamp(rootPath);
+  // Again: finding the settings file reads the folder on the event loop,
+  // which a mount that stopped answering since would hold.
   if (folderIsNotAnswering(rootPath)) return null;
   const watched = [
     path.join(rootPath, "apps"),
@@ -5400,8 +5402,15 @@ export function createMultiProjectRpcRequestHandler(
       const verifiedUserClient = options.runtimeProfile !== "embedded"
         && caller.userClient
         && callerHasRoleAtLeast(caller.role, "cto");
-      return verifiedUserClient
-        ? await personalChatScope.call(params.action, params.args, { userClient: true })
+      // The chat this connection runs in, from its own identity: a row report
+      // (`daex chat note`) is held to it.
+      const chatSessionId = callerIdentity()?.chatSessionId;
+      const callerSessionId = typeof chatSessionId === "string" ? chatSessionId.trim() : "";
+      return verifiedUserClient || callerSessionId
+        ? await personalChatScope.call(params.action, params.args, {
+          ...(verifiedUserClient ? { userClient: true } : {}),
+          ...(callerSessionId ? { callerSessionId } : {}),
+        })
         : await personalChatScope.call(params.action, params.args);
     }
 

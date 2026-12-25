@@ -765,16 +765,15 @@ export function freeModelsLockSentence(reason: CloudFreeModelsLock["reason"], ol
   }
 }
 
-/** Marks the account unlocked by a saved card (once), then settles the rules so the hours come back now. */
+/** Marks the account unlocked by a saved card (once, and never a deleted one), then settles the rules so the hours come back now. False when nothing changed. */
 export async function unlockFreePlanWithCard(env: CloudEnv, account: AccountRow, source: "checkout" | "card_on_file", ctx: Ctx): Promise<boolean> {
-  const result = await env.DB.prepare("update cloud_accounts set free_card_unlocked_at = ?, updated_at = ? where user_id = ? and free_card_unlocked_at is null")
-    .bind(ctx.now, ctx.now, account.user_id).run();
-  const changed = (result.meta.changes ?? 0) === 1;
-  if (changed) {
-    account.free_card_unlocked_at = ctx.now;
-    logCloud("cloud.free_plan.card_unlocked", { userId: account.user_id, source });
-    captureCloudFreePlan(env, ctx.waitUntil, account.user_id, "card_unlocked", null, ctx.now);
-  }
+  const result = await env.DB.prepare(`update cloud_accounts set free_card_unlocked_at = ?1, updated_at = ?1
+    where user_id = ?2 and free_card_unlocked_at is null and deleted_at is null and not exists (select 1 from account_erasures where user_id = ?2)`)
+    .bind(ctx.now, account.user_id).run();
+  if (result.meta.changes !== 1) return false;
+  account.free_card_unlocked_at = ctx.now;
+  logCloud("cloud.free_plan.card_unlocked", { userId: account.user_id, source });
+  captureCloudFreePlan(env, ctx.waitUntil, account.user_id, "card_unlocked", null, ctx.now);
   await settleFreePlanGithub(env, account, ctx);
-  return changed;
+  return true;
 }

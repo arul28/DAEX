@@ -129,6 +129,8 @@ export async function deleteCloudAccount(
   // and so do referral rows and earned-hour grants (the referral cap and the friends'
   // rewards are counted from them), each re-keyed to a hash so none names the person.
   const gone = await deletedAccountKey(userId);
+  const movedMeters = `user_id = ? and source not in (select phone_id from cloud_phones where user_id = ?)
+    and not (source like 'workspace:%' and exists (select 1 from cloud_phone_revyl where user_id = ?))`;
   await env.DB.batch([
     env.DB.prepare("delete from cloud_invite_codes where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_account_computers where user_id = ?").bind(userId),
@@ -160,6 +162,14 @@ export async function deleteCloudAccount(
     // (`deleteAccountPhone` stopped them at NoMac above, or does on the retry).
     // Until NoMac's cleanup succeeded they stay under the account, so Clerk's retry still finds them.
     env.DB.prepare("update cloud_phones set user_id = ?, state = 'ended', stop_at = null, ended_at = coalesce(ended_at, ?) where user_id = ? and ? = 0").bind(gone, Date.now(), userId, phoneFailure ? 1 : 0),
+    // How much of each charge the spending backstop has counted (`spendStatements`) goes with them, so a late bill adds only
+    // the rest. A phone, or a Revyl workspace, still under the account ID (its cleanup failed) keeps its own there.
+    env.DB.prepare(`
+      insert into cloud_unverified_meters (user_id, kind, source, micros, updated_at)
+      select ?, kind, source, micros, updated_at from cloud_unverified_meters where ${movedMeters}
+      on conflict (user_id, kind, source) do update set micros = max(micros, excluded.micros), updated_at = max(updated_at, excluded.updated_at)
+    `).bind(gone, userId, userId, userId),
+    env.DB.prepare(`delete from cloud_unverified_meters where ${movedMeters}`).bind(userId, userId, userId),
     // Revyl's build charges (`recordRevylDayCosts`, read once more before the workspace was disconnected) stay for the
     // cost report under the hash; a day the hash already has (a retried deletion) keeps the higher read.
     env.DB.prepare(`

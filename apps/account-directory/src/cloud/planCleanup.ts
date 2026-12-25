@@ -8,14 +8,15 @@ import {
   type CloudPlanCleanupComputer,
   type CloudPlanCleanupDone,
   type CloudPlanCleanupPick,
+  type CloudLaneWithoutComputer,
   type CloudPlanId,
 } from "./contract";
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_PREPARE_FAILED_SENTENCE, type CloudSaveForRestReport } from "./contract";
 import { backupNotSavedReason } from "./laneBackups";
 import { sendCloudEmail } from "./email";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
-import { claimComputerDelete, serverJobHolds, unclaimComputerDelete } from "./jobs";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import { claimComputerDelete, cleanupBusy, deleteClaimCutoff, notDeletingSql, unclaimComputerDelete } from "./jobs";
+import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -36,6 +37,7 @@ import {
   type AccountRow,
   type CloudEnv,
   type ComputerRow,
+  type DeleteArgs,
 } from "./store";
 
 /**
@@ -622,12 +624,10 @@ async function stillPicked(env: CloudEnv, userId: string, instanceId: string, ch
   const account = await env.DB.prepare("select * from cloud_accounts where user_id = ? and deleted_at is null").bind(userId).first<AccountRow>();
   const current = account ? choiceOf(account) : null;
   if (!(account != null && current != null && current.at === choice.at && current.instanceIds.includes(instanceId) && choiceApplies(account, current))) return false;
-  // A move that began after the run's snapshot carries this computer's files: deleting it would cut the move short.
-  const moving = await env.DB.prepare(
-    "select 1 as busy from cloud_computers where deleted_at is null and (moving_from = ? or (instance_id = ? and moving_from is not null)) limit 1",
-  ).bind(instanceId, instanceId).first();
-  const busy = moving != null || await serverJobHolds(env, instanceId) != null;
-  if (busy) logCloud("cloud.plan_cleanup_skip_moving", { userId, instanceId });
+  // A move that began after the run's snapshot carries this computer's files: deleting it would cut the move short. A
+  // resize or an update is over in minutes: the next tick asks again.
+  const busy = await cleanupBusy(env, instanceId) != null;
+  if (busy) logCloud("cloud.plan_cleanup_skip_busy", { userId, instanceId });
   return !busy;
 }
 
@@ -695,29 +695,21 @@ async function freeComputer(env: CloudEnv, provider: CloudProvider, choice: Plan
     // The save took minutes: the person may have stayed on Pro since, or started it.
     // An awake computer was frozen for the delete (`saveBeforeDelete`): it takes work again at once.
     if (!(await stillPicked(env, computer.user_id, computer.instance_id, choice))) {
-      if (!resting) await unfreezeComputer(provider, computer.instance_id);
+      if (!resting) await unfreezeComputer(env, provider, computer.instance_id);
       return await release();
     }
     if (resting && !(await stillRestsWithBackups(env, computer.instance_id))) return await release();
 
     // As every delete: what began on it since is asked in the same write, and nothing starts on it from here on.
-    const held = await claimComputerDelete(env, computer.instance_id, now);
+    const held = await claimComputerDelete(env, computer.instance_id, now, { waits: true });
     if (held) {
-      if (!resting) await unfreezeComputer(provider, computer.instance_id);
+      if (!resting) await unfreezeComputer(env, provider, computer.instance_id);
       return await release();
     }
     const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(metadata));
     const laneKept = namesLane(lane);
-    try {
-      if (laneKept) await markKeepLaneStatement(env, computer, lane, "plan_limit").run();
-      await deleteComputer(env, provider, computer, { who: "system", reason: "plan_limit" }, Date.now());
-    } catch (error) {
-      // Deleted, only its row still open: it keeps its marks, and the tick that finds the computer gone closes it.
-      if (error instanceof ComputerCloseError) throw error;
-      await unclaimComputerDelete(env, computer.instance_id, now);
-      if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
-      throw error;
-    }
+    await deleteClaimedComputer(env, provider, computer, { who: "system", reason: "plan_limit" },
+      { claimedAt: now, keepLane: laneKept ? { lane, reason: "plan_limit" } : null, frozen: !resting });
     logCloud("cloud.plan_cleanup_freed", { instanceId: computer.instance_id, keptLane: laneKept, saved: choice.push, resting });
     return { kind: "freed", name: nameOf(computer), branch: lane.branch, laneKept };
   } catch (error) {
@@ -774,18 +766,18 @@ export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, c
   const freezes = reason !== "idle_cleanup";
   /** The computer stays (a throw is read as "couldn't reach it"): it takes work again. */
   const unfreezeOnThrow = async (error: unknown): Promise<never> => {
-    if (freezes) await unfreezeComputer(provider, computer.instance_id);
+    if (freezes) await unfreezeComputer(env, provider, computer.instance_id);
     throw error;
   };
   const prepared = await provider.exec(computer.instance_id, freezes ? PREPARE_FOR_DELETE_COMMAND : PREPARE_COMMAND, PREPARE_TIMEOUT_MS)
     .catch(unfreezeOnThrow);
   if (!prepareConfirmed(prepared.exitCode, prepared.stdout)) {
     // A readable answer that is not confirmed: the computer ended its own freeze. Any other answer may hide one.
-    if (freezes && (prepared.exitCode !== 0 || readResult(prepared.stdout) == null)) await unfreezeComputer(provider, computer.instance_id);
+    if (freezes && (prepared.exitCode !== 0 || readResult(prepared.stdout) == null)) await unfreezeComputer(env, provider, computer.instance_id);
     return { ok: false, reason: CLOUD_SAVE_PREPARE_FAILED_SENTENCE, code: "prepare_stop_failed" };
   }
   const kept = async (outcome: SaveBeforeDeleteOutcome): Promise<SaveBeforeDeleteOutcome> => {
-    if (freezes) await unfreezeComputer(provider, computer.instance_id);
+    if (freezes) await unfreezeComputer(env, provider, computer.instance_id);
     return outcome;
   };
   const saved = await provider.exec(computer.instance_id, SAVE_FOR_REST_COMMAND, SAVE_FOR_REST_TIMEOUT_MS).catch(unfreezeOnThrow);
@@ -807,13 +799,46 @@ export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, c
 }
 
 /**
+ * Deletes a computer whose delete claim (`idle_deleting_at`) the caller took at `claimedAt`, keeping its lane when
+ * `keepLane` names one. A failed delete throws with everything given back: the claim, the lane's mark, and the freeze of
+ * an awake computer (`frozen`). Deleted with only its row still open (`ComputerCloseError`) is deleted: the row keeps its
+ * marks, and the tick that finds the computer gone closes it and keeps the lane.
+ */
+export async function deleteClaimedComputer(
+  env: CloudEnv,
+  provider: CloudProvider,
+  computer: ComputerRow,
+  by: DeleteArgs,
+  { claimedAt, keepLane = null, frozen = false }: { claimedAt: number; keepLane?: { lane: CloudLaneFacts; reason: CloudLaneWithoutComputer["reason"] } | null; frozen?: boolean },
+): Promise<void> {
+  try {
+    if (keepLane) await markKeepLaneStatement(env, computer, keepLane.lane, keepLane.reason).run();
+    await deleteComputer(env, provider, computer, by, Date.now());
+  } catch (error) {
+    if (error instanceof ComputerCloseError) {
+      reportCloudFailure("cloud.cleanup_close_failed", { instanceId: computer.instance_id, reason: by.reason, message: error.message });
+      return;
+    }
+    await unclaimComputerDelete(env, computer.instance_id, claimedAt);
+    if (keepLane) await unmarkKeepLaneStatement(env, computer.instance_id).run();
+    if (frozen) await unfreezeComputer(env, provider, computer.instance_id);
+    throw error;
+  }
+}
+
+/**
  * Ends the freeze of a computer `saveBeforeDelete` prepared for a delete that
  * now does not happen, so it takes work again at once, not when the freeze
- * runs out (10 minutes). Best effort, and only on a computer that is awake:
- * exec wakes a sleeping computer, and a sleeping one does no work.
+ * runs out (10 minutes). Not while another delete holds it: that one saved it
+ * too, and work written now would go with it. Best effort, and only on a
+ * computer that is awake: exec wakes a sleeping computer, and a sleeping one
+ * does no work.
  */
-export async function unfreezeComputer(provider: CloudProvider, instanceId: string): Promise<void> {
+export async function unfreezeComputer(env: CloudEnv, provider: CloudProvider, instanceId: string): Promise<void> {
   try {
+    const stays = await env.DB.prepare(`select 1 from cloud_computers where instance_id = ? and deleted_at is null and ${notDeletingSql("cloud_computers")}`)
+      .bind(instanceId, deleteClaimCutoff(Date.now())).first();
+    if (!stays) return;
     const instance = await provider.getInstance(instanceId);
     if (!isMeteredStatus(instance.status)) return;
     const result = await provider.exec(instanceId, UNFREEZE_COMMAND, UNFREEZE_TIMEOUT_MS);

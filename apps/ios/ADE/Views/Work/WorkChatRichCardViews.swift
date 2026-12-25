@@ -4187,7 +4187,8 @@ struct WorkChatInfoDetailsSheet: View {
     var earlier: [WorkSubagentSnapshot] = []
     var clearedCount = 0
     for item in items {
-      if pinned.contains(item.taskId) {
+      // A thread that asks again comes back after a Clear.
+      if pinned.contains(item.taskId) || item.needsInput {
         active.append(item)
       } else if cleared.contains(item.taskId) {
         clearedCount += 1
@@ -4198,6 +4199,12 @@ struct WorkChatInfoDetailsSheet: View {
       }
     }
     return (active, earlier, clearedCount)
+  }
+
+  /// A section with a thread that needs the person stays open, also when it was collapsed before.
+  private func canCollapseThreads(active: [WorkSubagentSnapshot], earlier: [WorkSubagentSnapshot]) -> Bool {
+    if active.contains(where: { $0.needsInput }) { return false }
+    return !earlier.isEmpty || active.count > subagentsCap
   }
 
   private func partitionScheduled(
@@ -4241,10 +4248,10 @@ struct WorkChatInfoDetailsSheet: View {
     let backgroundPartition = partitionScheduled(backgroundItems, section: "background", isEarlier: workBackgroundItemIsEarlier)
     let schedulePartition = partitionScheduled(scheduleItems, section: "schedule", isEarlier: workScheduleItemIsEarlier)
     let visibleSubagents = capped(subagentPartition.active, cap: subagentsCap, showAll: showAllSections.contains("subagents")) {
-      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+      $0.needsInput || $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleManaged = capped(managedPartition.active, cap: subagentsCap, showAll: showAllSections.contains("managing")) {
-      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+      $0.needsInput || $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleBackground = capped(backgroundPartition.active, cap: backgroundCap, showAll: showAllSections.contains("background")) {
       $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
@@ -4301,7 +4308,7 @@ struct WorkChatInfoDetailsSheet: View {
                     failed: subagentPartition.active.count { $0.status == .failed }
                   ),
                   key: "subagents",
-                  collapsible: !subagentPartition.earlier.isEmpty || subagentPartition.active.count > subagentsCap,
+                  collapsible: canCollapseThreads(active: subagentPartition.active, earlier: subagentPartition.earlier),
                   clearIds: subagentPartition.earlier.map(\.taskId),
                   clearedCount: subagentPartition.clearedCount,
                   allClear: subagentPartition.active.isEmpty && subagentPartition.earlier.isEmpty && subagentPartition.clearedCount > 0
@@ -4353,7 +4360,7 @@ struct WorkChatInfoDetailsSheet: View {
                     failed: managedPartition.active.count { $0.status == .failed }
                   ),
                   key: "managing",
-                  collapsible: !managedPartition.earlier.isEmpty || managedPartition.active.count > subagentsCap,
+                  collapsible: canCollapseThreads(active: managedPartition.active, earlier: managedPartition.earlier),
                   clearIds: managedPartition.earlier.map(\.taskId),
                   clearedCount: managedPartition.clearedCount,
                   allClear: managedPartition.active.isEmpty && managedPartition.earlier.isEmpty && managedPartition.clearedCount > 0

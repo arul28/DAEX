@@ -85,7 +85,6 @@ enum SessionReplay {
   @MainActor private static var isAppActive = false
   /// PostHog's last answer, and whom it was about.
   @MainActor private static var answer: (distinctId: String, allowed: Bool, at: ContinuousClock.Instant)?
-  @MainActor private static var lastFlagsLoadFailed = false
 
   /// Sets replay up once, `startDelay` after launch. Call after the account
   /// has been reconciled, so the first `/flags` request names the right person.
@@ -138,15 +137,17 @@ enum SessionReplay {
       if answer.allowed { sdk.startSessionRecording(resumeCurrent: true) }
       return
     }
-    sdk.reloadFeatureFlags {
+    sdk.reloadFeatureFlags { result in
+      let errorsLoading = result.errorsLoading
       DispatchQueue.main.async {
+        let sdk = PostHogSDK.shared
         // An answer for an identity that has since changed decides nothing.
         guard sdk.getDistinctId() == requestedFor,
               ProductAnalytics.shared.currentDistinctId() == requestedFor else { return }
-        let allowed = !lastFlagsLoadFailed
+        let allowed = !errorsLoading
           && sdk.isFeatureEnabled(linkedFlagKey, sendFeatureFlagEvent: false)
           && !sdk.isFeatureEnabled(killSwitchFlagKey, sendFeatureFlagEvent: false)
-        if !lastFlagsLoadFailed { answer = (requestedFor, allowed, .now) }
+        if !errorsLoading { answer = (requestedFor, allowed, .now) }
         // The app can leave the foreground while PostHog answers.
         if allowed, isAppActive {
           sdk.startSessionRecording(resumeCurrent: true)
@@ -212,7 +213,6 @@ enum SessionReplay {
       PostHogSDK.shared.setup(makeConfig(projectToken: projectToken, host: host, distinctId: distinctId))
     }.value
     lock.withLock { didSetup = true }
-    PostHogSDK.shared.onFeatureFlags { lastFlagsLoadFailed = $0.errorsLoading }
     // A bootstrap is ignored for an install the SDK already identified as
     // someone else, and the account can change while setup runs; this moves
     // it to the id the product events use now (and then asks for flags).
@@ -255,11 +255,9 @@ enum SessionReplay {
     // Off at setup: `startIfFlagAllows` starts it once PostHog has answered.
     config.sessionReplay = false
     let replay = config.sessionReplayConfig
-    // SwiftUI is recorded only as screenshots; every text, input, image and
-    // system view is painted over before a frame leaves the device.
-    replay.screenshotMode = true
-    // 3.93.3 fixes encoder quality at 0.3. Scale is relative to native
-    // pixels and debouncerDelay is a deprecated alias for throttleDelay.
+    // posthog-ios 4.x always records session replay as masked screenshots;
+    // every text, input, image and system view is painted over before a frame
+    // leaves the device. Scale is relative to native pixels.
     replay.screenshotScale = 0.2
     replay.throttleDelay = 3
     replay.maskAllTextInputs = true

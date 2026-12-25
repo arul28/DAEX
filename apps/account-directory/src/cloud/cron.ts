@@ -262,16 +262,16 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     // A size change claims the computer the same way with its disk as it was (`handleResize`): the disk says nothing about it.
     const grows = computer.disk_confirmed_gb !== computer.disk_gb;
     const expired = pending && now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS;
-    const settles = pending
-      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || expired)
-      : disk != null && disk > 0 && disk !== computer.disk_gb && isRestingStatus(instance.status);
-    if (settles && disk) {
+    // With no reading of the disk, a claim still expires: back to the size before it.
+    const settled = disk != null && disk > 0 ? disk : expired ? computer.disk_confirmed_gb ?? computer.disk_gb : null;
+    const settles = settled != null && (pending ? grows && settled >= computer.disk_gb || expired : settled !== computer.disk_gb && isRestingStatus(instance.status));
+    if (settles) {
       const heldOn = expired ? "0" : OVER_UNANSWERED_RESIZE_SQL;
       statements.push(env.DB.prepare(`update cloud_computers set disk_gb = ?, disk_confirmed_gb = case when ${heldOn} then ? end, disk_reserved_at = case when ${heldOn} then disk_reserved_at end
         where instance_id = ? and disk_gb = ? and disk_reserved_at is ?`)
-        .bind(disk, disk, computer.instance_id, computer.disk_gb, computer.disk_reserved_at));
+        .bind(settled, settled, computer.instance_id, computer.disk_gb, computer.disk_reserved_at));
       if (pending) diskConfirmed.set(computer.user_id, true);
-      computer.disk_gb = disk;
+      computer.disk_gb = settled;
       computer.disk_reserved_at = null;
       computer.disk_confirmed_gb = null;
     }

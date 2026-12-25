@@ -68,9 +68,26 @@ extension SyncService {
   /// for a chat of the open project. The rosters answer for a chat the Work
   /// list does not hold (an archived one, or one of another project).
   func otherCheckoutChatContext(sessionId: String, laneId: String?) -> WorkChatCrossProjectContext? {
-    guard let machineKey = laneId.flatMap(workParseRemoteLaneId)?.machineKey else { return nil }
-    if let remote = remoteMachineChat(sessionId: sessionId) { return WorkChatCrossProjectContext(remote: remote) }
-    guard let location = fleetChatLocation(sessionId: sessionId, preferredMachineKey: machineKey),
+    guard let lane = laneId.flatMap(workParseRemoteLaneId) else { return nil }
+    // A lane id that names its copy opens the chat there: another copy can have
+    // a chat with the same id, and a route to it may still be open.
+    if let remote = remoteMachineChat(sessionId: sessionId),
+       lane.checkoutProjectId == nil || (remote.machineKey == lane.machineKey && remote.projectId == lane.checkoutProjectId) {
+      return WorkChatCrossProjectContext(remote: remote)
+    }
+    if let projectId = lane.checkoutProjectId,
+       let checkout = checkoutsOfActiveProject(on: lane.machineKey).first(where: { $0.projectId == projectId }) {
+      return WorkChatCrossProjectContext(remote: SyncRemoteMachineChat(
+        machineKey: checkout.machineKey,
+        projectId: checkout.projectId,
+        rootPath: checkout.rootPath ?? ""
+      ))
+    }
+    guard let location = fleetChatLocation(
+            sessionId: sessionId,
+            preferredMachineKey: lane.machineKey,
+            preferredProjectId: lane.checkoutProjectId
+          ),
           location.machineKey != focusedMachineKey
             || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
     else { return nil }

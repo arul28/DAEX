@@ -26445,6 +26445,7 @@ function AgentChatPaneContent({
     lead: chatLead,
     activeCrewCount: chatLeadCrewCount,
     waitingThread: chatLeadWaitingThread,
+    waitingThreadCount: chatLeadWaitingThreadCount,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
     onlyThreadNote: chatLeadOnlyThreadNote,
   } = chatLeadStatus;
@@ -26466,6 +26467,7 @@ function AgentChatPaneContent({
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
+          others: chatLeadWaitingThreadCount - 1,
           onOpen: () => {
             const targetBinding = chatLeadWaitingThreadBinding
               ?? Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
@@ -26476,7 +26478,14 @@ function AgentChatPaneContent({
         }
       : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+
+  // The chat reads as a Lead before the backend answers; its promotion card stays until then.
+  const [promotingLeadId, setPromotingLeadId] = useState<string | null>(null);
+  const handleLeadPromotingChange = useCallback((sessionId: string, promoting: boolean) => {
+    setPromotingLeadId((current) => (promoting ? sessionId : current === sessionId ? null : current));
+  }, []);
+  const focusComposerAfterPromotion = useCallback(() => setComposerFocusRequest((current) => current + 1), []);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
@@ -26488,13 +26497,16 @@ function AgentChatPaneContent({
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
-      && !chatLeadStatus.lead && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
+      && (!chatLeadStatus.lead || promotingLeadId === selectedSessionId) && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (
         <LeadPromotionCard
           key={selectedSessionId}
           session={chatLeadStatus.sessionSummary}
           managedCount={chatLeadStatus.managedCount}
           binding={composerRuntimePin}
+          promoting={promotingLeadId === selectedSessionId}
+          onPromotingChange={handleLeadPromotingChange}
+          onFocusComposer={focusComposerAfterPromotion}
         />
       )
       : null;
@@ -26514,7 +26526,7 @@ function AgentChatPaneContent({
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatComputerAway, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
+  }, [aboveComposer, adeCloudNotice, chatComputerAway, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, focusComposerAfterPromotion, handBackHold, handleLeadPromotingChange, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, promotingLeadId, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same

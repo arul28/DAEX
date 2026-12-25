@@ -11,13 +11,17 @@ import {
   canConnectToSocket,
   devRuntimeEnv,
   ensureRuntime,
+  isInterrupted,
+  killSpawnedTree,
   resolveDefaultFirstRunSocketPath,
   resolveDevAdeHome,
   resolveDevSocketPath,
   resolveProjectRoot,
   runNpm,
+  runUntilInterrupted,
   repoRoot,
   shutdownRuntime,
+  terminateSpawnedTree,
 } from "./dev-shared.mjs";
 import { devDesktopUserDataFolder, pruneStaleDevUserData, userDataInUse } from "./dev-user-data.mjs";
 
@@ -58,8 +62,8 @@ function usage() {
     "--harness opens past the sign-in screen without an account: nothing signs in, so",
     "sync, Cloud and the Lead stay off. It never touches your DAEX: a new temp folder",
     "holds its home, app data and empty project, and goes when the app closes. It opens",
-    "on Home (or a throwaway --project-root), with its own brain and the first free CDP",
-    "port from 9222, and quits without asking unless a file has unsaved edits.",
+    "on Home (or a throwaway --project-root), with its own brain and a free CDP port,",
+    "which it prints, and quits without asking unless a file has unsaved edits.",
   ].join("\n");
 }
 
@@ -307,25 +311,38 @@ async function main() {
   }
   // Read before a harness clears the launching agent's names from this process.
   const devTools = devToolsEnv();
-  let harness = null;
-  if (options.harness) {
-    // Loaded here: it reads the app's own TypeScript, which the other modes do without.
-    const { prepareHarness } = await import("./dev-harness.mjs");
-    harness = await prepareHarness(options);
-    options.projectRoot = harness.projectRoot;
-    options.socketPath = harness.socketPath;
-    options.home = harness.home;
-  }
-  let closed = false;
-  try {
-    await launch(options, harness, devTools);
-    closed = true;
-  } finally {
-    harness?.finish(closed || harness.interrupted);
-  }
+  /** What a second signal still has to clean up. */
+  const session = { harness: null, runtime: null };
+  await runUntilInterrupted(async (signal) => {
+    if (options.harness) {
+      // Loaded here: it reads the app's own TypeScript, which the other modes do without.
+      const { prepareHarness } = await import("./dev-harness.mjs");
+      session.harness = await prepareHarness(options);
+      options.projectRoot = session.harness.projectRoot;
+      options.socketPath = session.harness.socketPath;
+      options.home = session.harness.home;
+    }
+    let failed = false;
+    try {
+      await launch(options, session, devTools, signal);
+    } catch (error) {
+      failed = !isInterrupted(error) && !signal.aborted;
+      throw error;
+    } finally {
+      session.harness?.finish(!failed);
+    }
+  }, {
+    leaveNow: () => {
+      // Any other brain is on a home that stays, and closes by itself once this process is gone (`exitWithLauncher`).
+      if (!session.harness) return;
+      killSpawnedTree(session.runtime?.child);
+      session.harness.finish(true);
+    },
+  });
 }
 
-async function launch(options, harness, devTools) {
+async function launch(options, session, devTools, signal) {
+  const { harness } = session;
   if (options.firstRun) await prepareFirstRun(options.socketPath, { keep: options.keep, attach: options.mode === "attach" });
   if (!harness && !fs.existsSync(`${options.projectRoot}/.ade`)) {
     process.stderr.write(`[ade] warning: ${options.projectRoot} does not contain .ade; desktop may open the project picker.\n`);
@@ -336,39 +353,21 @@ async function launch(options, harness, devTools) {
   if (options.mode === "attach" && !(await canConnectToSocket(options.socketPath))) {
     throw new Error(`No dev runtime is listening at ${options.socketPath}. Start it with npm run dev:runtime.`);
   }
-  await buildRuntimeCliForDevClient(options.skipRuntimeBuild, options.socketPath);
-  let runtimeStartedByLauncher = false;
-  // Known for a harness only: its brain is stopped by name, never whatever holds the socket by then.
-  let ownRuntimePid = null;
-  let runtimeStopPromise = null;
-  const stopOwnedRuntime = () => {
-    if (!runtimeStartedByLauncher) return Promise.resolve();
-    if (runtimeStopPromise) return runtimeStopPromise;
-    runtimeStopPromise = shutdownRuntime(options.socketPath, { pid: ownRuntimePid })
-      .catch((error) => {
-        process.stderr.write(
-          `[ade] failed to stop owned dev runtime: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-      });
-    return runtimeStopPromise;
+  await buildRuntimeCliForDevClient(options.skipRuntimeBuild, options.socketPath, { signal });
+  const stopOwnedRuntime = async () => {
+    const { runtime } = session;
+    if (!runtime?.started) return;
+    try {
+      // A harness knows its brain's pid: it stops that one, never whatever holds the socket by then.
+      await shutdownRuntime(options.socketPath, { pid: runtime.pid });
+    } catch (error) {
+      process.stderr.write(
+        `[ade] dev runtime did not stop when asked: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      // Only the process this launcher spawned, and only while it runs.
+      await terminateSpawnedTree(runtime.child);
+    }
   };
-  let signalCount = 0;
-  const handleSignal = () => {
-    // Ctrl+C is also delivered to the npm/Electron child. Keep this launcher
-    // alive just long enough to stop the detached runtime it created. A second
-    // signal means the user wants out now: the brain watches this process
-    // (exitWithLauncher), so exiting does not leak it.
-    signalCount += 1;
-    if (harness) harness.interrupted = true;
-    if (signalCount > 1) process.exit(130);
-    void stopOwnedRuntime();
-  };
-  // App Control stops an app with SIGINT, then SIGTERM, then closes its
-  // terminal (SIGHUP). Each must reach the handler, or the launcher dies before
-  // it stops its brain.
-  process.on("SIGINT", handleSignal);
-  process.on("SIGTERM", handleSignal);
-  process.on("SIGHUP", handleSignal);
   // Before anything starts: a dev app on somebody else's state root boots
   // cleanly and then shows a different database.
   assertDevAdeHome();
@@ -377,16 +376,15 @@ async function launch(options, harness, devTools) {
     if (options.mode === "attach") {
       await assertRuntimeFresh(options.socketPath, options.projectRoot);
     } else {
-      const runtime = await ensureRuntime(options.socketPath, options.projectRoot, {
+      session.runtime = await ensureRuntime(options.socketPath, options.projectRoot, {
         exitWithLauncher: true,
         // A harness runs on a brain it started, and stops no other.
         exclusive: harness != null,
+        signal,
       });
-      runtimeStartedByLauncher = runtime.started;
-      ownRuntimePid = runtime.pid;
     }
     printDevIsolationReport(options.socketPath, options.projectRoot, {
-      ownsRuntime: runtimeStartedByLauncher,
+      ownsRuntime: session.runtime?.started ?? false,
     });
     const desktopScript = options.clean ? "dev:clean" : "dev";
     // The desktop dev script reads its Electron CDP port from the environment
@@ -411,16 +409,14 @@ async function launch(options, harness, devTools) {
     // `--home`: no startup project, so the window opens on Home the way an
     // installed ADE does. The runtime above still uses the project root.
     if (options.home) desktopEnv.ADE_PROJECT_ROOT = "";
-    await runNpm(["--prefix", "apps/desktop", "run", desktopScript], desktopEnv);
+    await runNpm(["--prefix", "apps/desktop", "run", desktopScript], desktopEnv, { signal });
   } finally {
-    process.off("SIGINT", handleSignal);
-    process.off("SIGTERM", handleSignal);
-    process.off("SIGHUP", handleSignal);
     await stopOwnedRuntime();
   }
 }
 
 main().catch((error) => {
+  if (isInterrupted(error)) process.exit(130);
   process.stderr.write(`[ade] dev desktop failed: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 });

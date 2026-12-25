@@ -57,7 +57,16 @@ describe("DAEX Cloud sizes", () => {
       ["xlarge", "X-Large", "vm", 4, 16, 4000, true],
     ]);
     expect(catalog.sizes.filter((size) => ![size.cpu, size.memoryGb, size.multiplierMilli, size.diskMaxGb].every(Number.isInteger))).toEqual([]);
-    expect(catalog.sizes.filter((size) => !size.tier && size.offered)).toEqual([]);
+    expect(catalog.sizes.filter((size) => !size.tier && size.offered).map((size) => size.id)).toEqual([
+      "c-4x16",
+      "c-4x32",
+      "vm-2x8",
+      "vm-8x32",
+    ]);
+    expect(catalog.sizes.filter((size) => !size.offered).map((size) => size.id)).toEqual([
+      "vm-2x4",
+      "vm-4x32",
+    ]);
   });
 
   it.each<[string, Shape, number, "resize" | "fork", Row, number]>([

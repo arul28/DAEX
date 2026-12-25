@@ -454,7 +454,7 @@ export class BrowserAccountClient {
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
   private readonly directoryEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 16 });
   private readonly bootstrapSeedStore = new BootstrapCloudSeedStore();
-  private readonly sessionClearListeners = new Set<() => void>();
+  private readonly sessionClearListeners = new Set<(signedOut: boolean) => void>();
   private currentSnapshot: BrowserAccountSnapshot;
   private readonly options: BrowserAccountClientOptions;
   private readonly sessionStore: BrowserAccountSessionPersistence;
@@ -799,8 +799,11 @@ export class BrowserAccountClient {
     return url;
   }
 
-  /** Subscribe to session clear events (sign-out, expiry, account switch) so dependent caches drop eagerly. */
-  onSessionCleared(listener: () => void): () => void {
+  /**
+   * Subscribe to session clear events (sign-out, expiry, account switch) so dependent caches drop eagerly.
+   * `signedOut` is true only when the person signed out in this tab.
+   */
+  onSessionCleared(listener: (signedOut: boolean) => void): () => void {
     this.sessionClearListeners.add(listener);
     return () => {
       this.sessionClearListeners.delete(listener);
@@ -822,14 +825,14 @@ export class BrowserAccountClient {
     this.invalidateBootstrapCloudSeed();
   }
 
-  private clearSessionCaches(): void {
+  private clearSessionCaches(signedOut = false): void {
     this.machinesApplyEpoch += 1;
     this.invalidateBootstrapCloudSeed();
     this.directoryEtagCache.clear();
     clearAccountDirectoryEtagCache();
     for (const listener of [...this.sessionClearListeners]) {
       try {
-        listener();
+        listener(signedOut);
       } catch {
         // Cache cleanup listeners must never disrupt sign-out.
       }
@@ -840,7 +843,7 @@ export class BrowserAccountClient {
     this.session = null;
     this.sessionGeneration += 1;
     this.refreshPromise = null;
-    this.clearSessionCaches();
+    this.clearSessionCaches(true);
     this.clearAllPendingOAuth();
     this.writeSignedOutByUser(true);
     this.snapshot = {

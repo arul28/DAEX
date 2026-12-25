@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { BellSimple, Compass, Stack, X } from "@phosphor-icons/react";
 import { createDefaultLeadConfig, DEFAULT_LEAD_DRAFT_AVATAR, type LeadAvatarConfig } from "../../../shared/lead";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
@@ -34,21 +34,29 @@ function promotionPreviewAvatar(seed: string): LeadAvatarConfig {
 
 /**
  * Offers to make a chat a Lead, above its composer. The chat pane shows it from
- * `LEAD_PROMOTION_MANAGED_THRESHOLD` threads on. Key it by chat.
+ * `LEAD_PROMOTION_MANAGED_THRESHOLD` threads on. Key it by chat. The pane owns
+ * `promoting`: the chat reads as a Lead at once, and the card has to outlast that.
  */
 export const LeadPromotionCard = React.memo(function LeadPromotionCard({
   session,
   managedCount,
   binding = null,
+  promoting,
+  onPromotingChange,
+  onFocusComposer,
 }: {
   session: TerminalSessionSummary;
   managedCount: number;
   binding?: OpenProjectBinding | null;
+  promoting: boolean;
+  onPromotingChange: (sessionId: string, promoting: boolean) => void;
+  /** Takes the keyboard focus when the card goes away under it. */
+  onFocusComposer: () => void;
 }) {
   const [dismissed, setDismissed] = useState(() => isPromotionDismissed(session.id));
-  const [promoting, setPromoting] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [ctaFocused, setCtaFocused] = useState(false);
+  const ctaRef = useRef<HTMLButtonElement>(null);
   const seed = primarySessionLabel(session) || session.id;
   const avatar = useMemo(() => promotionPreviewAvatar(seed), [seed]);
 
@@ -63,8 +71,13 @@ export const LeadPromotionCard = React.memo(function LeadPromotionCard({
     }
   };
   const promote = () => {
-    setPromoting(true);
-    void promoteSessionToLead(session, binding).finally(() => setPromoting(false));
+    if (promoting) return;
+    onPromotingChange(session.id, true);
+    void promoteSessionToLead(session, binding)
+      .then((promoted) => {
+        if (promoted && ctaRef.current && document.activeElement === ctaRef.current) onFocusComposer();
+      })
+      .finally(() => onPromotingChange(session.id, false));
   };
 
   const threads = `${managedCount} ${managedCount === 1 ? "thread" : "threads"}`;
@@ -96,9 +109,11 @@ export const LeadPromotionCard = React.memo(function LeadPromotionCard({
           </ul>
         </div>
         <button
+          ref={ctaRef}
           type="button"
           className="ade-lead-promo-cta"
-          disabled={promoting}
+          // Not `disabled`: that would drop the keyboard focus while it works.
+          aria-disabled={promoting}
           onClick={promote}
           onFocus={() => setCtaFocused(true)}
           onBlur={() => setCtaFocused(false)}
@@ -106,7 +121,8 @@ export const LeadPromotionCard = React.memo(function LeadPromotionCard({
           {promoting ? "Making Lead…" : "Make Lead"}
         </button>
       </div>
-      <button type="button" className="ade-lead-promo-close" title="Not now" aria-label="Not now" onClick={dismiss}>
+      <span className="sr-only" role="status">{promoting ? "Making Lead…" : ""}</span>
+      <button type="button" className="ade-lead-promo-close" title="Not now" aria-label="Not now" disabled={promoting} onClick={dismiss}>
         <X size={13} weight="bold" aria-hidden />
       </button>
     </div>

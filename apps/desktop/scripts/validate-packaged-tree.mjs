@@ -68,11 +68,14 @@ function collectAsarEmbeddedFiles(node, prefix, out) {
 
 /**
  * One of these is in every piece of `dev:desktop --harness` code. That mode
- * skips the sign-in screen, so no shipped bundle may hold it. Twins:
- * DEV_HARNESS_ARGV in src/shared/packageChannel.ts, which main, the preload and
- * the renderer use, and the file src/main/bootShimEntry.ts loads.
+ * skips the sign-in screen, so no shipped bundle may hold it. In order: the
+ * value of DEV_HARNESS_ARGV in src/shared/packageChannel.ts, which main and the
+ * preload use; the file src/main/bootShimEntry.ts loads; the variables that turn
+ * the mode on, under both names, or the build flag itself when a bundler left it
+ * in; and `window.ade.app.devHarness`, which is all a renderer branch holds (a
+ * minifier keeps property names).
  */
-const DEV_HARNESS_MARKERS = ["__ADE_DEV_HARNESS_ACTIVE__", "harnessIsolation.cjs"];
+const DEV_HARNESS_MARKERS = ["__ADE_DEV_HARNESS_ACTIVE__", "harnessIsolation.cjs", "ADE_DEV_HARNESS", "DAEX_DEV_HARNESS", "devHarness"];
 /** The app's own bundles, in `dist` and in app.asar. */
 const APP_BUNDLE_DIRS = ["main", "preload", "renderer"];
 

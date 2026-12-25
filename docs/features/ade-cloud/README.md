@@ -695,10 +695,10 @@ Medium-hour; the person sees credits.
 - **Sizes** (`catalog.sizes`, `plans.ts`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
   GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 48 GB), X-Large (4/16
   full, 4x, 60 GB). Those four rows are frozen: every app in use reads them by
-  `tier`. Four more are read but not listed yet (`offered: false`): `c-4x16`
+  `tier`. Four more shapes are offered (`offered: true`) beside them: `c-4x16`
   (1.65x, 40 GB), `c-4x32` (2.9x, 60 GB), `vm-2x8` (2x, 40 GB) and `vm-8x32`
   (8x, 80 GB). A request names a size by `shapeId` (the row's `id`), by `type`,
-  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`) stay only
+  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`, `offered: false`) stay only
   for the computers that run at them (their disks grow to 48 and 60 GB):
   nothing new starts at one or resizes into one, but a lane kept without its
   computer may come back at the one it had. A message that restores a kept
@@ -723,8 +723,9 @@ Medium-hour; the person sees credits.
     still shows its real CPU, memory and rate, and is never offered again.
   - A borrowed computer (runner), `@DAEX Cloud` in a message and a device source
     stay on the four tiers.
-  - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
-    `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
+  - All eight active shapes (`c-2x4`, `c-4x8`, `c-4x16`, `c-4x32`, `vm-2x8`,
+    `vm-4x8`, `vm-4x16`, `vm-8x32`) are offered in `plans.ts`; `cloudTiers.test.ts`
+    and the website's `pricingView.test.ts` test all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. **On Free**, all of the account's
   computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
@@ -2943,8 +2944,8 @@ no answer starts no move.
   The new one's DAEX is stopped first, with any handoff still running or asked
   for there, so no home is written after the account was read. An undo that can't
   take them back keeps both computers and says so, also when the account doesn't
-  say which one has the scouts: both then stay the scout's computers. Until the
-  undo knows which computer has the scouts (`scoutsOn`), or while the old computer
+  say which one has the scouts, or the new one couldn't be stopped: both then stay
+  the scout's computers. Until the undo knows which computer has the scouts (`scoutsOn`), or while the old computer
   is gone and the new one isn't ready, their messages wait (`undoHolds`); an undo
   of a plain lane move holds none, as the old computer works on.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
@@ -3066,28 +3067,36 @@ never a pin.
     holds, answers 409. One that ended with no answer from the provider
     (`resize_unanswered` in `cloud_power_log`) can be tried again at once; its
     claim ends once the provider's list shows it done, or after 10 minutes
-    (`cron.ts`). The one that went over it keeps its own claim until its own
-    answer, also when the first one lands late. A move in turn doesn't start on
-    a computer in a job, being updated or rolled back, resized or held by a
-    delete (`moveCollision`, and
-    again in the write that starts it, `jobMayStartSql`); nor does Free computer,
-    and a copy only waits out an update. A failed update rolls back only once no
-    job works on the computer.
+    (`cron.ts`), also when the list shows no disk. The one that went over it keeps its own claim until its own
+    answer, also when the first one lands late. A move, a copy and Free computer
+    in turn don't start on a computer in a job, being updated or rolled back
+    (409 `update_in_progress`), resized or held by a delete (`moveCollision`, and
+    again in the write that starts it, `jobMayStartSql`).
+  - An update and a resize never run on one computer at once: a resize waits for
+    the update's boot report or its rollback's (409 `update_in_progress`), and an
+    update waits for the resize and for a delete that began (`startCloudUpdate`,
+    `jobStartRefusal`). A failed update rolls back only once no job, resize or
+    delete works on the computer.
   - A move that waits for the agents (`wait_idle`, up to a day) still lets the
     computer grow its disk, and makes nothing until that grow is over. A wake
     during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
     (`serverJobHolds`), also while a failed move's undo still runs: the files may
-    be half on each. The computer's own idle sleep, the idle cleanup and a
-    cheaper plan's pick wait for the job too, and the idle cleanup for a resize;
-    a person's Delete doesn't wait for one. Every delete claims the
+    be half on each. The computer's own idle sleep, the idle cleanup, a
+    cheaper plan's pick and the end of an automation's run wait for the job too,
+    and for a resize, an update and an app's own move (`cleanupBusy`,
+    `claimComputerDelete`'s `waits`); a project's delete keeps such a computer and
+    says why. A person's own Delete goes over those three. Every delete claims the
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409
     `computer_deleting`). A delete runs to its end when its caller goes away; a
     claim left by one that died counts for nothing after 20 minutes
-    (`deleteClaimCutoff`), and the computer reads as its own status again. The
+    (`deleteClaimCutoff`), and the computer reads as its own status again. When the
+    provider deleted the computer but its row couldn't be closed
+    (`ComputerCloseError`), the claim and the lane's keep mark stay: the next tick
+    finds the computer gone, closes the row and keeps the lane. The
     move is over once it ends, also when its old computer stays: the new one can be resized, updated
     or moved again at once (`notMovingSql`).
   - A move to a size whose disk is smaller than the computer's goes by what it
