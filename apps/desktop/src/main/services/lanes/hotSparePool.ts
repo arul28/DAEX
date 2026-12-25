@@ -1617,19 +1617,30 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       depManifestFile: manifestFile,
     };
     saveLaneProvenance(provenance);
+    // Only the one this record took the place of. Any other can be the one that another process's record names by
+    // now; what a crash left, maintenance removes.
+    const old = existing?.depManifestFile;
+    if (old && old !== manifestFile && laneIdOfManifest(old) === laneId) removeLaneFile(laneId, path.join(laneManifestsDir, old));
+  };
+
+  /** Never throws: a file that a program holds is left for maintenance, and nothing after it is held up. */
+  const removeLaneFile = (laneId: string, file: string): void => {
     try {
-      removeLaneManifests(laneId, manifestFile);
-    } catch {
-      // The next one removes it, or the lane's end.
+      fs.rmSync(file, { force: true });
+    } catch (error) {
+      logger.warn("lane.hot_spare.lane_file_cleanup_failed", { laneId, file: path.basename(file), error: errorMessageOf(error) });
     }
   };
 
-  /** Remove the lane's manifests, also those a crash left, but not `except`. */
-  const removeLaneManifests = (laneId: string, except?: string): void => {
-    if (!fs.existsSync(laneManifestsDir)) return;
-    for (const name of fs.readdirSync(laneManifestsDir)) {
-      if (name !== except && laneIdOfManifest(name) === laneId) fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+  /** Remove all the lane's manifests, also those a crash left. */
+  const removeLaneManifests = (laneId: string): void => {
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(laneManifestsDir);
+    } catch {
+      // No lane had one yet.
     }
+    for (const name of names) if (laneIdOfManifest(name) === laneId) removeLaneFile(laneId, path.join(laneManifestsDir, name));
   };
 
   const captureIndexForRecycle = (laneId: string, adminDir: string | null): void => {
@@ -1652,9 +1663,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   const cleanupLaneRecycleArtifacts = (laneId: string): void => {
     freshClaimDepHandoffs.delete(laneId);
-    fs.rmSync(laneMetaPath(laneId), { force: true });
+    removeLaneFile(laneId, laneMetaPath(laneId));
     removeLaneManifests(laneId);
-    fs.rmSync(recycleIndexPath(laneId), { force: true });
+    removeLaneFile(laneId, recycleIndexPath(laneId));
   };
 
   /**
@@ -1712,8 +1723,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     const readyCount = listSlotMetas().filter((m) => m.state === "ready").length;
     if (readyCount + recyclingCount >= cfg.targetCount) return reject("pool-full");
 
-    const provenance = getLaneProvenance(laneId);
-    if (!provenance) return reject("no-provenance");
+    const claimed = getLaneProvenance(laneId);
+    if (!claimed) return reject("no-provenance");
 
     recyclingCount += 1;
     newSlotId = `spare-${randomBytes(4).toString("hex")}`;
@@ -1758,6 +1769,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       let verifiedManifest: DepTreeManifest | null = null;
       let verifiedDepRoots: string[] = [];
+      // Read again: a new record since then took the old one's manifest away.
+      const provenance = getLaneProvenance(laneId) ?? claimed;
       if (provenance.depRoots.length > 0) {
         if (!provenance.depManifestFile) return reject("missing-dep-manifest");
         const manifestFilePath = path.join(laneManifestsDir, provenance.depManifestFile);
@@ -1930,6 +1943,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       renameSyncFn,
       getFreeDiskBytesFn,
       listActiveLaneIds,
+      getLaneProvenance,
       logger,
     });
 

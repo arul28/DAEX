@@ -12,9 +12,10 @@ import {
   readSpareSlotMeta,
   removeGitAdminDirSafe,
   removeStaleLockFile,
+  STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
 import { findOwnWorktreeRecord, removeLaneTrashInBackground } from "./laneFolderRemoval";
-import type { HotSparePoolConfig, SpareSlotMeta } from "./hotSparePool";
+import type { HotSparePoolConfig, LaneSpareProvenance, SpareSlotMeta } from "./hotSparePool";
 
 /**
  * Startup recovery sweep and periodic maintenance for the hot-spare pool:
@@ -24,7 +25,7 @@ import type { HotSparePoolConfig, SpareSlotMeta } from "./hotSparePool";
  * - Sweeps `.spare-pool/quarantine/`.
  * - Evicts idle spares older than `maxIdleMs`, spares when free disk drops below
  *   `minFreeDiskBytes`, or excess spares beyond `targetCount`.
- * - Prunes stale lane-manifests for deleted lanes.
+ * - Prunes stale lane-manifests for deleted lanes, and those a crash left for the others.
  */
 
 export type HotSpareMaintenanceResult = {
@@ -48,6 +49,8 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   renameSyncFn: (src: string, dst: string) => void;
   getFreeDiskBytesFn: (dirPath: string) => Promise<number | null>;
   listActiveLaneIds?: () => Set<string>;
+  /** The lane's record, or null when there is none that can be used. */
+  getLaneProvenance: (laneId: string) => LaneSpareProvenance | null;
   logger: Logger;
 }): Promise<HotSpareMaintenanceResult> {
   const {
@@ -64,6 +67,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     renameSyncFn,
     getFreeDiskBytesFn,
     listActiveLaneIds,
+    getLaneProvenance,
     logger,
   } = args;
 
@@ -240,7 +244,14 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     }
   }
 
-  // 6. Prune stale lane-manifests for lanes no longer in DB.
+  // 6. Prune stale lane-manifests: those of lanes no longer in DB, and old ones that their lane's record doesn't name.
+  const isLeftBehind = (laneId: string, name: string): boolean => {
+    if (laneIdOfManifest(name) === null) return false;
+    // Without a record nothing says which one is in use. A new one can be about to get its record.
+    const provenance = getLaneProvenance(laneId);
+    return provenance !== null && provenance.depManifestFile !== name
+      && Date.now() - fs.statSync(path.join(laneManifestsDir, name)).mtimeMs > STALE_CLAIM_LOCK_MS;
+  };
   if (listActiveLaneIds && fs.existsSync(laneManifestsDir)) {
     try {
       const activeIds = listActiveLaneIds();
@@ -248,8 +259,11 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         const laneId = name.endsWith(".meta.json")
           ? name.slice(0, -".meta.json".length)
           : laneIdOfManifest(name);
-        if (laneId && !activeIds.has(laneId)) {
-          fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+        if (!laneId) continue;
+        try {
+          if (!activeIds.has(laneId) || isLeftBehind(laneId, name)) fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+        } catch {
+          // A program holds it: the next maintenance tries again.
         }
       }
     } catch {
