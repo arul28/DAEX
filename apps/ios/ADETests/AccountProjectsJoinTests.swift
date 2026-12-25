@@ -632,18 +632,18 @@ final class AccountProjectsJoinTests: XCTestCase {
         sessions: service.leadDeleteCandidateSessions(of: lead, additional: listed),
         chatSummaries: [:],
         listedCount: 0
-      )?.threads.map(\.id) ?? []
+      )?.threads.map(\.id).sorted() ?? []
     }
 
     let listed = clone.chats.map { workRemoteChatRow($0, in: clone) }
-    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: listed), ["thread-main"])
-    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: []), ["thread-main"])
+    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: listed), ["thread-both", "thread-main"])
+    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: []), ["thread-both", "thread-main"])
 
     service.setRemoteMachineChatScope(
       sessionId: "lead", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
     )
-    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: listed), ["thread-clone"])
-    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: []), ["thread-clone"])
+    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: listed), ["thread-both", "thread-clone"])
+    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: []), ["thread-both", "thread-clone"])
   }
 
   /// A lane's delete goes to the copy its id means, never to the open project
@@ -767,7 +767,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     })
     service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
     // "lane-both" and the Lead "lead" are in both: a folder copied with its
-    // `.ade`. Each copy's Lead has a thread of its own.
+    // `.ade`. Each copy's Lead has a thread of its own, and "thread-both".
     let lead = SessionLeadConfig(promotedAt: "2026-12-24T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
     guard rosterArrives else { return (service, database, lead) }
     service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: try ["main", "clone"].map { id in
@@ -780,6 +780,7 @@ final class AccountProjectsJoinTests: XCTestCase {
         chats: [
           try rosterChat("lead", leadOf: lead),
           try rosterChat("thread-\(id)", parentId: "lead"),
+          try rosterChat("thread-both", parentId: "lead"),
           RemoteRosterChat(
             id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
             toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil,

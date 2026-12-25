@@ -96,6 +96,13 @@ extension SyncService {
         ? rosterProjectsIncludingOlderChats
         : others.first { $0.machineKey == home.machineKey && !$0.usesSavedProjects }?.projects ?? []
       append(projects: projects.filter { $0.projectId == home.projectId }, machineKey: home.machineKey)
+    } else if !isWorkRemoteLaneId(lead.laneId) {
+      // `additional` can list another copy's thread under an id of the Lead's own.
+      for row in additional where !isWorkRemoteLaneId(row.laneId) && seen.insert(row.id).inserted { result.append(row) }
+      append(
+        projects: rosterProjectsIncludingOlderChats.filter { isActiveProject(id: $0.projectId, rootPath: $0.rootPath) },
+        machineKey: focusedMachineKey
+      )
     }
     for row in additional where seen.insert(row.id).inserted { result.append(row) }
     append(projects: rosterProjectsIncludingOlderChats, machineKey: focusedMachineKey)
