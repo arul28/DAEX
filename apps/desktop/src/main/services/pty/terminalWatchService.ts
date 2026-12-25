@@ -1019,14 +1019,15 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       return arm({ chatSessionId, terminalId: terminal.terminalId, title: terminal.title, matcher, lifetimeMs, armedBy });
     },
 
-    /** Stop watches quietly: by id, grantId, (chat, terminal), or all of a chat's. */
+    /** Stop watches quietly: by id, grantId(s), (chat, terminal), or all of a chat's. */
     unwatch(args: TerminalUnwatchArgs): TerminalUnwatchResult {
       const watchId = args?.watchId?.trim() || null;
       const grantId = args?.grantId?.trim() || null;
+      const grantIds = args?.grantIds ? new Set(args.grantIds.map((id) => id.trim()).filter(Boolean)) : null;
       const terminalId = args?.terminalId?.trim() || null;
       const chatSessionId = args?.chatSessionId?.trim() || null;
       // A terminal alone would reach every chat's watch on it.
-      if (!watchId && !grantId && !chatSessionId) {
+      if (!watchId && !grantId && !grantIds && !chatSessionId) {
         throw new Error("terminal.unwatch requires a watch id, or the chat (and optionally the terminal) to stop.");
       }
       const targets = [...watches.values()].filter((watch) => {
@@ -1034,6 +1035,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         // reaches another chat's watch.
         if (watchId && watch.id !== watchId) return false;
         if (grantId && watch.remoteWatcher?.grantId !== grantId) return false;
+        if (grantIds && (!watch.remoteWatcher?.grantId || !grantIds.has(watch.remoteWatcher.grantId))) return false;
         if (chatSessionId && watch.chatSessionId !== chatSessionId) return false;
         if (terminalId && watch.terminalId !== terminalId) return false;
         return true;
@@ -1044,7 +1046,13 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         stopped.push(summarize(watch));
       }
       if (deps.remoteWatches) {
-        for (const remoteStopped of deps.remoteWatches.unwatch({ watchId, grantId, terminalId, chatSessionId })) {
+        for (const remoteStopped of deps.remoteWatches.unwatch({
+          watchId,
+          grantId,
+          ...(args?.grantIds ? { grantIds: args.grantIds } : {}),
+          terminalId,
+          chatSessionId,
+        })) {
           stopped.push(remoteStopped);
         }
       }

@@ -955,10 +955,6 @@ describe("cross-machine terminal watch", () => {
     // serialize concurrent arms on the same terminal so call 2 does not enter bridge.call before call 1 settles.
     const order: string[] = [];
     let releaseFirstArm!: () => void;
-    const firstArmEntered = new Promise<void>((resolve) => {
-      void resolve;
-    });
-    void firstArmEntered;
     let markFirstEntered!: () => void;
     const firstEnteredGate = new Promise<void>((resolve) => { markFirstEntered = resolve; });
     let armIndex = 0;
@@ -1204,6 +1200,160 @@ describe("cross-machine terminal watch", () => {
       .toEqual(["w-p1"]);
     // owner_changed return from retireRemoteTerminalWatch
     expect(brainA.service.retireRemoteTerminalWatch("g-p1", "chat_gone", { expectedOwner: "wrong-owner" })).toBe("owner_changed");
+
+    // 5. Dual commit+journal failure retry MUST keep returning "failed" until persisted,
+    // and unreadable commit journal defers checkExpiredRemoteTerminalWatches (no false watch_lost).
+    brainA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "g-dual", wakeToken: "t-dual", callerChatSessionId: "chat-d4",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-dual", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    brainA.service.finalizeRemoteTerminalWatch({
+      grantId: "g-dual", watchId: "w-dual", projectId: "proj-r1", projectName: "ADE", projectRootPath: "/repo",
+      terminalId: "term-dual", terminalTitle: "dual", match: null, expiresAtMs: baseClock + 60_000,
+    });
+    const dualWake = {
+      wakeToken: "t-dual",
+      terminalWatch: {
+        version: 1, grantId: "g-dual", watchId: "w-dual", seq: 1,
+        terminalId: "term-dual", terminalTitle: "dual", match: null, excerpt: "done",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 4, droppedChars: 0, wakeCount: 0,
+        finalReason: "terminal_exited", exitCode: 0, mayWakeCloud: true,
+      },
+    };
+    const realWriteFileSync = fs.writeFileSync.bind(fs);
+    const failWrites = vi.spyOn(fs, "writeFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, data: unknown, opts?: unknown) => {
+      if (String(p).startsWith(stateDir)) {
+        const err = new Error("ENOSPC") as NodeJS.ErrnoException;
+        err.code = "ENOSPC";
+        throw err;
+      }
+      return realWriteFileSync(p, data as never, opts as never);
+    }) as typeof fs.writeFileSync);
+    try {
+      // Lock grants + fail journal write -> first attempt returns "failed", retry STILL returns "failed"!
+      realWriteFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      expect(await brainA.service.acceptRemoteWake(dualWake)).toBe("failed");
+      expect(await brainA.service.acceptRemoteWake(dualWake)).toBe("failed");
+    } finally {
+      failWrites.mockRestore();
+      fs.rmSync(lockPath, { force: true });
+    }
+    // Once disk recovers, retry flushes durably and returns "delivered".
+    expect(await brainA.service.acceptRemoteWake(dualWake)).toBe("delivered");
+
+    // 6. Unreadable commit journal defers sibling watchdog (no false watch_lost).
+    brainA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "g-unrj", wakeToken: "t-unrj", callerChatSessionId: "chat-d4",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-unrj", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    brainA.service.finalizeRemoteTerminalWatch({
+      grantId: "g-unrj", watchId: "w-unrj", projectId: "proj-r1", projectName: "ADE", projectRootPath: "/repo",
+      terminalId: "term-unrj", terminalTitle: "unrj", match: null, expiresAtMs: baseClock + 60_000,
+    });
+    const fakeJournalPath = path.join(stateDir, "remote-terminal-watch-commit-deadbeef0000000000000001.json");
+    fs.writeFileSync(fakeJournalPath, JSON.stringify({ kind: "watch_lost", grantId: "g-unrj", at: baseClock + 10 }));
+    const callsBeforeUnrJournal = proj.chats.messageSession.mock.calls.length;
+    const readSpyJ = vi.spyOn(fs, "readFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, opts?: unknown) => {
+      if (String(p) === fakeJournalPath) {
+        const err = new Error("EBUSY") as NodeJS.ErrnoException;
+        err.code = "EBUSY";
+        throw err;
+      }
+      return realReadFileSync(p, opts as never);
+    }) as typeof fs.readFileSync);
+    try {
+      await brainB.service.checkExpiredRemoteTerminalWatches();
+      expect(proj.chats.messageSession.mock.calls.length).toBe(callsBeforeUnrJournal);
+    } finally {
+      readSpyJ.mockRestore();
+      fs.rmSync(fakeJournalPath, { force: true });
+    }
+
+    // 7. Real terminalWatchService respects snapshotted grantIds so newly armed watches stay alive,
+    // and offline selector unwatch with explicit --project never retires a watch in another project.
+    const twSvc = createTerminalWatchService({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      ptyService: {
+        onData: () => () => {},
+        onExit: () => () => {},
+        readTerminal: async ({ terminalId }) => ({ terminalId: terminalId ?? "t-snap", data: "", nextSince: 0 }),
+        hasLivePty: () => true,
+      },
+      sessionService: {
+        get: (id) => (id.startsWith("t-snap") ? { toolType: "shell", title: "Snap", exitCode: null } : null),
+      },
+      messageSession: vi.fn(async () => undefined),
+      deliverRemoteWake: vi.fn(async () => "delivered" as const),
+    });
+    await twSvc.watch({
+      terminalId: "t-snap-1",
+      chatSessionId: "remote:mk-w:chat-d4",
+      remoteWatcher: {
+        foreignId: "remote:mk-w:chat-d4", callerChatSessionId: "chat-d4", machineKey: "mk-w", machineName: "Win",
+        wakeToken: "tok-s1", grantId: "g-snap-old",
+      },
+    });
+    await twSvc.watch({
+      terminalId: "t-snap-2",
+      chatSessionId: "remote:mk-w:chat-d4",
+      remoteWatcher: {
+        foreignId: "remote:mk-w:chat-d4", callerChatSessionId: "chat-d4", machineKey: "mk-w", machineName: "Win",
+        wakeToken: "tok-s2", grantId: "g-snap-new",
+      },
+    });
+    const snapStopped = twSvc.unwatch({ chatSessionId: "remote:mk-w:chat-d4", grantIds: ["g-snap-old"] });
+    expect(snapStopped.stopped.map((s) => s.terminalId)).toEqual(["t-snap-1"]);
+    expect(twSvc.listWatches({ chatSessionId: "remote:mk-w:chat-d4" }).map((w) => w.terminalId)).toEqual(["t-snap-2"]);
+    twSvc.dispose();
+
+    // Offline explicit --project P1 unwatch for a watch in P2 leaves P2 intact.
+    brainA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "g-iso-p2", wakeToken: "t-iso-p2", callerChatSessionId: "chat-d4",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-iso-p2", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    brainA.service.finalizeRemoteTerminalWatch({
+      grantId: "g-iso-p2", watchId: "w-iso-p2", projectId: "proj-r2", projectName: "Other", projectRootPath: "/other",
+      terminalId: "term-iso-p2", terminalTitle: "p2", match: null, expiresAtMs: baseClock + 60_000,
+    });
+    const offlineBridge = vi.fn(async () => {
+      throw Object.assign(new Error("Mac Studio is offline."), { code: "machine_offline" });
+    });
+    const offlineRpc = makeRpc(offlineBridge);
+    await offlineRpc({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: initParams });
+    await expect(offlineRpc({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "machines.call",
+      params: {
+        machine: "Mac Studio",
+        scope: { kind: "project", selector: "proj-r1" },
+        request: {
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "terminal", action: "unwatch", args: { watchId: "w-iso-p2" } } },
+        },
+      },
+    })).rejects.toThrow(/offline/);
+    expect(brainA.service.listRemoteTerminalWatches({ chatSessionId: "chat-d4" }).some((w) => w.watchId === "w-iso-p2")).toBe(true);
+    // Offline selector-less unwatch by project NAME ("Other") retires w-iso-p2 while keeping proj-r1's w-p1.
+    await expect(offlineRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "machines.call",
+      params: {
+        machine: "Mac Studio",
+        scope: { kind: "project", selector: "Other" },
+        request: {
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "terminal", action: "unwatch", args: {} } },
+        },
+      },
+    })).rejects.toThrow(/offline/);
+    expect(brainA.service.listRemoteTerminalWatches({ chatSessionId: "chat-d4" }).some((w) => w.watchId === "w-iso-p2")).toBe(false);
+    expect(brainA.service.listRemoteTerminalWatches({ chatSessionId: "chat-d4" }).some((w) => w.watchId === "w-p1")).toBe(true);
+    offlineRpc.dispose();
     scopedRpc.dispose();
   });
 });

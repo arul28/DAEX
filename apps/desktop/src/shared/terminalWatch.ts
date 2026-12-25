@@ -184,6 +184,8 @@ export type TerminalUnwatchArgs = {
   watchId?: string | null;
   /** Provisional grant id for cleaning up a timed-out remote arm call. */
   grantId?: string | null;
+  /** Snapshotted grant ids for caller-scoped unwatch so newly armed watches in flight stay alive. */
+  grantIds?: readonly string[] | null;
   /** With `chatSessionId`: stop that chat's watch on this terminal. */
   terminalId?: string | null;
   /** Alone: stop every watch this chat has. */
@@ -245,11 +247,26 @@ export function readTerminalWatchArgs(value: unknown): TerminalWatchArgs {
   };
 }
 
+function optionalTextArray(record: Record<string, unknown>, key: string, maxItems = 64): string[] | null {
+  const value = record[key];
+  if (value == null) return null;
+  if (!Array.isArray(value)) throw new Error(`Terminal watch '${key}' must be a list of strings.`);
+  const out: string[] = [];
+  for (const item of value.slice(0, maxItems)) {
+    if (typeof item !== "string") throw new Error(`Terminal watch '${key}' entries must be text.`);
+    const trimmed = item.trim();
+    if (trimmed) out.push(trimmed);
+  }
+  return out;
+}
+
 export function readTerminalUnwatchArgs(value: unknown): TerminalUnwatchArgs {
   const record = argsRecord(value);
+  const grantIds = optionalTextArray(record, "grantIds");
   return {
     watchId: optionalText(record, "watchId"),
     grantId: optionalText(record, "grantId"),
+    ...(grantIds ? { grantIds } : {}),
     terminalId: optionalText(record, "terminalId"),
     chatSessionId: optionalText(record, "chatSessionId"),
   };

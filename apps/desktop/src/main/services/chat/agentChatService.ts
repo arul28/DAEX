@@ -90852,27 +90852,43 @@ export function createAgentChatService(args: {
     unsent: (reason) => Promise.reject(unsentError(sessionId, reason, undefined)),
   });
 
-  const hasTranscriptClientSendId = async (sessionId: string, targetClientSendId: string): Promise<boolean> => {
-    try {
-      const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
-      const matched = ({ event }: AgentChatEventEnvelope) =>
-        event.type === "user_message" && event.clientSendId === targetClientSendId;
-      if (log.envelopes.some(matched)) return true;
-      if (!log.truncated) return false;
-      const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
-      if (!transcriptPath) return false;
-      let beforeOffset = log.startOffset;
-      let pages = 0;
-      while (beforeOffset > 0 && pages < 10 && !serviceDisposed) {
-        pages += 1;
-        const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
-        if (page.envelopes.some(matched)) return true;
-        if (page.startOffset >= beforeOffset) break;
-        beforeOffset = page.startOffset;
+  const checkTranscriptClientSendId = async (
+    sessionId: string,
+    targetClientSendId: string,
+  ): Promise<"delivered" | "absent" | "unknown"> => {
+    const latestStateBySteerId = new Map<string, string | undefined>();
+    const scanNewestFirst = (envelopes: readonly AgentChatEventEnvelope[]): boolean => {
+      for (let i = envelopes.length - 1; i >= 0; i -= 1) {
+        const event = envelopes[i]?.event;
+        if (!event || event.type !== "user_message") continue;
+        if (event.steerId && !latestStateBySteerId.has(event.steerId)) {
+          latestStateBySteerId.set(event.steerId, event.deliveryState);
+        }
+        if (event.clientSendId === targetClientSendId) {
+          const effectiveState = (event.steerId ? latestStateBySteerId.get(event.steerId) : undefined) ?? event.deliveryState;
+          if (effectiveState !== "failed" && effectiveState !== "unprocessed") return true;
+        }
       }
       return false;
+    };
+    const buffered = eventHistoryBySession.get(sessionId);
+    if (buffered && scanNewestFirst(buffered)) return "delivered";
+    try {
+      const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
+      if (scanNewestFirst(log.envelopes)) return "delivered";
+      if (!log.truncated) return "absent";
+      const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
+      if (!transcriptPath) return "unknown";
+      let beforeOffset = log.startOffset;
+      while (beforeOffset > 0 && !serviceDisposed) {
+        const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
+        if (scanNewestFirst(page.envelopes)) return "delivered";
+        if (page.startOffset >= beforeOffset) return "unknown";
+        beforeOffset = page.startOffset;
+      }
+      return serviceDisposed ? "unknown" : "absent";
     } catch {
-      return false;
+      return "unknown";
     }
   };
 
@@ -90968,9 +90984,14 @@ export function createAgentChatService(args: {
     if (
       remoteTwSendId
       && (remoteTwSendId.startsWith("remote-tw:") || remoteTwSendId.startsWith("remote-tw-lost:"))
-      && await hasTranscriptClientSendId(sessionId, remoteTwSendId)
     ) {
-      return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "sendMessage", delivery: "sent" };
+      const priorDelivery = await checkTranscriptClientSendId(sessionId, remoteTwSendId);
+      if (priorDelivery === "delivered") {
+        return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "sendMessage", delivery: "sent" };
+      }
+      if (priorDelivery === "unknown") {
+        throw new Error("Could not verify prior terminal watch delivery from chat history.");
+      }
     }
     const key = noteSender && normalizeClientSendId(clientSendId);
     const retryId = noteSender && key ? childNoteId(noteSender, key) : null;
