@@ -480,7 +480,7 @@ struct CloudLaneStatusSheet: View {
           account: store.account,
           adWords: CloudAdPriceWords(store.account),
           now: now.timeIntervalSince1970 * 1000,
-          job: isBorrowed ? nil : cloudLaneMoveLine(move, laneName: subjectName, tiers: cloudPhoneTiers(store.account?.catalog)),
+          job: isBorrowed ? nil : cloudLaneMoveLine(move, laneName: subjectName, tiers: store.allSizes),
           setup: isBorrowed ? nil : setupLine(instance),
           timeText: { Date(timeIntervalSince1970: $0 / 1000).formatted(date: .omitted, time: .shortened) },
           inChat: !inTerminal,
@@ -676,7 +676,7 @@ struct CloudLaneStatusSheet: View {
   /// A bigger disk exists for its size: the page offers Grow disk only then.
   private func canGrowDisk(_ instance: CloudServerInstance) -> Bool {
     guard let resources = instance.resources,
-          let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudPhoneTiers(store.account?.catalog)),
+          let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: store.allSizes),
           let maxGb = tier.diskMaxGb else { return false }
     let step = store.account?.catalog?.diskStepGb ?? CloudMachineCardLimits.defaultDiskStepGb
     return !cloudDiskGrowSizes(currentGb: resources.disk, maxGb: maxGb, stepGb: step).isEmpty
@@ -834,8 +834,8 @@ struct CloudLaneStatusSheet: View {
     let rows: [AnyView] = {
       var rows: [AnyView] = []
       if idle != nil {
-        let days = idle.map { cloudDeletingSoonDays(deletesAt: $0.deletesAt) } ?? 1
-        rows.append(AnyView(actionRow(keeping ? "Keeping…" : "Keep this computer", symbol: "clock.arrow.circlepath", hint: "Otherwise it is deleted in \(days) \(days == 1 ? "day" : "days") because it isn't used.", disabled: keeping || deletingHeld) { keep(instance) }))
+        let when = idle.map { cloudIdleCleanupWhen($0.deletesAt, now: Date().timeIntervalSince1970 * 1000) } ?? "deleted soon"
+        rows.append(AnyView(actionRow(keeping ? "Keeping…" : "Keep this computer", symbol: "clock.arrow.circlepath", hint: "Otherwise it is \(when) because it isn't used.", disabled: keeping || deletingHeld) { keep(instance) }))
       }
       // Kept after a failed save: desktop's "Delete anyway" (an account call, no wake).
       if let idle, let held = CloudIdleHeldWords(idle, now: Date().timeIntervalSince1970 * 1000) {
