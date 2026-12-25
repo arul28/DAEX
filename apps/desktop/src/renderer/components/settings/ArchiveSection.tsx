@@ -25,7 +25,8 @@ import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
 import { NoProjectCopyNotice } from "./ProjectCopyScope";
-import { borrowedRunnersWarningForChats, borrowedRunnersWarningForLanes, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, borrowedRunnersWarningForLanes } from "../cloudLane/cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 
 /**
  * Settings → Deleted & Archived → Archive: every lane, chat and shell you

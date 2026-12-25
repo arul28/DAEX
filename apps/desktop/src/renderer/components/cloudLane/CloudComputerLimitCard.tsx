@@ -23,7 +23,8 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { borrowedRunnersWarningForCloudInstances, withBorrowedLead } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";

@@ -1,5 +1,4 @@
 import {
-  CLOUD_CHATS_ENDED_QUERY,
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_CHAT_MAX_ACCOUNT_BYTES,
   CLOUD_CHAT_MAX_PAGE_PARTS,
@@ -32,7 +31,7 @@ import { macReaches } from "./macSwitch";
 import { payPromoQuietly } from "./promoCodes";
 import type { CloudProvider } from "./provider";
 import { rewardAfterCloudChat } from "./referrals";
-import { releaseBorrowedComputersForSavedChats } from "./runnerComputers";
+import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, type CloudEnv } from "./store";
 import { digestFor, openBytes, openText, sealBytes, sealText, userKeys, type UserKeys } from "./seal";
@@ -1348,12 +1347,6 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
   }
   const [machineKey, second, third, fourth] = segments;
   if (!machineKey || !ROW_ID.test(machineKey) || segments.length > 4) return notFound();
-  // Chats that end with their copies (not a move's leftovers) give back what they borrowed first: the copies are how a next try finds it.
-  const release = async (chats: { chatId?: string; laneId?: string }): Promise<Response | null> =>
-    url.searchParams.get(CLOUD_CHATS_ENDED_QUERY) !== "1"
-      || await releaseBorrowedComputersForSavedChats(env, userId, machineKey, chats, { provider, now, waitUntil })
-      ? null
-      : fail("unavailable", "The computers these chats borrowed couldn't be deleted just now. Try again soon.", 503);
   if (segments.length === 2 && second === "settle" && request.method === "POST") {
     return handleSettleChats(request, env, userId, machineKey, now);
   }
@@ -1361,7 +1354,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     if (request.method === "GET") return handleGetChat(url, env, userId, machineKey, second, now);
     if (request.method === "DELETE") {
       if (!bucketFor(env)) return unavailable();
-      return await release({ chatId: second }) ?? json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
+      return await releaseComputersOfEndedCopies(url, env, userId, { chatId: second }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
     }
     return notFound();
   }
@@ -1370,7 +1363,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
   }
   if (segments.length === 3 && second === "lanes" && third && ROW_ID.test(third) && request.method === "DELETE") {
     if (!bucketFor(env)) return unavailable();
-    return await release({ laneId: third }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
+    return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
     return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);

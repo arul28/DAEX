@@ -16,7 +16,7 @@
 
 import { BRAND } from "../../../desktop/src/shared/brand";
 import type { CloudWaitUntil } from "./analytics";
-import { CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudRunnerChatMoveResponse } from "./contract";
+import { CLOUD_CHATS_ENDED_QUERY, CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudRunnerChatMoveResponse } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { isMacRow, type MacDeleteAfterSave } from "./macProvider";
 import { DELETE_OWED_FREE_MS, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
@@ -491,21 +491,26 @@ export function releaseBorrowedComputersForDeletedComputer(
 }
 
 /**
- * Releases what saved chats borrowed when their copies on one computer are deleted for good (`CLOUD_CHATS_ENDED_QUERY`;
- * call BEFORE the delete): one chat, or a lane's.
+ * Before saved copies are deleted for good (`CLOUD_CHATS_ENDED_QUERY`, not a move's leftovers): gives back what their
+ * chats borrowed, for the copies are how a next try finds it. One chat or CLI, under whichever computer's key its copy
+ * is now, or a lane's on one computer. A chat that still lives somewhere keeps its own: on a live cloud computer, or on
+ * the person's own machine it moved to, whichever copy is named here. The answer that stops the delete; null to go on.
  */
-export function releaseBorrowedComputersForSavedChats(
+export async function releaseComputersOfEndedCopies(
+  url: URL,
   env: CloudEnv,
   userId: string,
-  machineKey: string,
-  { chatId = null, laneId = null }: { chatId?: string | null; laneId?: string | null },
+  copies: { chatId: string } | { machineKey: string; laneId: string },
   runtime: RunnerReleaseRuntime = {},
-): Promise<boolean> {
-  const readChatIds = async () => ((await env.DB.prepare(`
-    select chat_id from ${SAVED_RUNNER_OWNERS_SQL}
-    where user_id = ?1 and lower(machine_key) = lower(?2) and (?3 is null or chat_id = ?3) and (?4 is null or lane_id = ?4)
-  `).bind(userId, machineKey, chatId, laneId).all<{ chat_id: string }>()).results ?? []).map((row) => row.chat_id);
-  return releaseBorrowedComputersForChats(env, userId, readChatIds, { ...runtime, exclude: { instanceId: null, machineKey }, ...(laneId ? { laneId } : {}) });
+): Promise<Response | null> {
+  if (url.searchParams.get(CLOUD_CHATS_ENDED_QUERY) !== "1") return null;
+  const read = "chatId" in copies
+    ? env.DB.prepare(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and chat_id = ?`).bind(userId, copies.chatId)
+    : env.DB.prepare(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lower(machine_key) = lower(?) and lane_id = ?`)
+      .bind(userId, copies.machineKey, copies.laneId);
+  const readChatIds = async () => ((await read.all<{ chat_id: string }>()).results ?? []).map((row) => row.chat_id);
+  const released = await releaseBorrowedComputersForChats(env, userId, readChatIds, { ...runtime, ...("laneId" in copies ? { laneId: copies.laneId } : {}) });
+  return released ? null : fail("unavailable", "The computers these chats borrowed couldn't be deleted just now. Try again soon.", 503);
 }
 
 /**

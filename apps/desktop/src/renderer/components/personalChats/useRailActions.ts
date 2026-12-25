@@ -33,7 +33,8 @@ import {
 import { showToast } from "../app/toast/toastStore";
 import { renameBot } from "../bots/avatar/botLookRegistry";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "../bots/botActions";
-import { borrowedRunnersWarningForChats, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import type { PersonalChatRow } from "./personalChatMachines";
 import type { ChatItem, RailItem, RowMenuState, ScoutItem } from "./railModel";

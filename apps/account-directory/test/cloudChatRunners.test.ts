@@ -475,19 +475,40 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     const a = await makeLaneWithMac("keep-lane", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     const b = await makeLaneWithMac("moved", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
     const c = await makeLaneWithMac("keep-chats", "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    const restored = await makeLaneWithMac("restored", "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+    const cli = await makeLaneWithMac("cli", "ffffffff-ffff-4fff-8fff-ffffffffffff");
 
     expect((await send("DELETE", `/cloud/instances/${a.laneId}`, { keepLane: { branchRef: "main" } })).status).toBe(200);
     expect((await send("DELETE", `/cloud/instances/${b.laneId}`, { reason: "moved" })).status).toBe(200);
-    expect((await send("DELETE", `/cloud/instances/${c.laneId}`, { reason: "user", keepChats: true })).status).toBe(200);
+    for (const { laneId } of [c, restored, cli]) {
+      expect((await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", keepChats: true })).status).toBe(200);
+    }
 
     const isGone = async (macId: string) => {
       const row = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ?")
         .bind(macId).first<{ deleted_at: number | null; mac_delete_after_save_at: number | null }>();
       return row!.deleted_at != null || row!.mac_delete_after_save_at != null;
     };
-    for (const { macId } of [a, b, c]) expect(await isGone(macId)).toBe(false);
+    for (const { macId } of [a, b, c, restored, cli]) expect(await isGone(macId)).toBe(false);
 
     Object.assign(env, { CLOUD_CHATS: memoryBucket() });
+    // The kept lane's chat went home to the person's own machine, another was restored under a later computer's key (gone too), one is a CLI.
+    await db.DB.batch([
+      db.DB.prepare("update cloud_chat_copies set machine_key = 'mk-own-laptop', instance_id = null, forked_from_machine_key = 'mk-keep-lane', forked_from_chat_id = chat_id where chat_id = 'chat-keep-lane'"),
+      db.DB.prepare("update cloud_chat_copies set machine_key = 'mk-keep-chats', instance_id = ?, forked_from_machine_key = 'mk-restored', forked_from_chat_id = chat_id where chat_id = 'chat-restored'").bind(c.laneId),
+      db.DB.prepare("delete from cloud_chat_copies where chat_id = 'chat-cli'"),
+      db.DB.prepare(`
+        insert into cloud_session_copies (user_id, machine_key, session_id, instance_id, lane_id, kind, r2_key, updated_at)
+        values (?, 'mk-cli', 'chat-cli', ?, 'lane-cli', 'cli', 'sessions/u/cli', ?)
+      `).bind(OWNER, cli.laneId, NOW),
+    ]);
+    for (const path of ["chats/mk-own-laptop/chat-keep-lane", "chats/mk-restored/chat-restored", "sessions/mk-cli/chat-cli"]) {
+      expect((await send("DELETE", `/cloud/${path}?ended=1`)).status).toBe(200);
+    }
+    // The chat at home still uses its Mac: only its saved copy went.
+    expect(await isGone(a.macId)).toBe(false);
+    expect(await isGone(restored.macId)).toBe(true);
+    expect(await isGone(cli.macId)).toBe(true);
     // A move clears the old computer's copies: its chats go on elsewhere. "Delete lane" on what is left ends them.
     expect((await send("DELETE", "/cloud/chats/mk-moved/chat-moved")).status).toBe(200);
     expect((await send("DELETE", "/cloud/chats/mk-keep-chats/lanes/lane-keep-chats?ended=1")).status).toBe(200);

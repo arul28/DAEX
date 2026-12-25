@@ -849,8 +849,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** One copy; null when the server has none (or predates copies). */
     savedSession: (machineKey: string, sessionId: string) =>
       orNullOn404(() => request<CloudSessionCopy>("GET", cloudSessionPath(machineKey, sessionId))),
-    deleteSavedSession: (machineKey: string, sessionId: string) =>
-      request<{ deleted: boolean }>("DELETE", cloudSessionPath(machineKey, sessionId)),
+    /** `ended`: the CLI ends with its copy (its computer is gone), and what it borrowed goes too. */
+    deleteSavedSession: (machineKey: string, sessionId: string, { ended }: { ended?: boolean } = {}) =>
+      request<{ deleted: boolean }>("DELETE", `${cloudSessionPath(machineKey, sessionId)}${cloudChatsEndedSuffix(ended)}`),
     /** A continued CLI's copy and queued messages go to the new computer's key. */
     moveSavedSession: (fromMachineKey: string, sessionId: string, move: CloudChatMoveRequest) =>
       request<CloudSessionMoveResult>("POST", `${cloudSessionPath(fromMachineKey, sessionId)}/move`, { body: move }),

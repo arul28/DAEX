@@ -26,7 +26,7 @@ import { sameMachineKey } from "../../../shared/machineAddress";
 import { describeCloudMachineSize, cloudCatalogOf } from "../../../shared/adeCloud";
 import { cloudCreditScaleOf } from "../../../shared/cloudUnitWords";
 import { getErrorMessage } from "../shared/utils";
-import type { CloudLaneBackup } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudLaneBackup, CloudSessionRow } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudStatusDeletedLane } from "./cloudAccountStatus";
 import { readApproval, record, text } from "./cloudActionArgs";
 import type { CloudApproval } from "./cloudAgentActions";
@@ -99,6 +99,17 @@ const CHAT_PAGES = 5;
 const CHAT_PAGE = 200;
 /** How many pages (100 each) of CLI and shell copies a lookup by id reads. */
 const SESSION_PAGES = 20;
+
+/** Saved CLI and shell copies, newest first, from at most `SESSION_PAGES` pages: one lane's, one computer's, or the account's. */
+async function* savedSessionRows(api: CloudApiClient, where: { laneId?: string; machineKey?: string }): AsyncGenerator<CloudSessionRow> {
+  let cursor: string | null = null;
+  for (let page = 0; page < SESSION_PAGES; page += 1) {
+    const listed = await api.savedSessions({ ...where, cursor });
+    yield* listed?.sessions ?? [];
+    cursor = listed?.nextCursor ?? null;
+    if (!cursor) return;
+  }
+}
 /** How many pages of one computer's saved chats a chat lookup with a machine key reads. */
 const MACHINE_CHAT_PAGES = 20;
 /** A lane unused this long counts as stale (`ade cloud lanes --stale`). */
@@ -433,13 +444,13 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
    * What a delete card says first: the computers these chats and CLI sessions borrowed, which go with them. Null when
    * none were, or when the account's computers can't be read (the card then asks without it).
    */
-  const borrowedLead = async (subject: "chat" | "lane", { chats, goes, sessionsOf, subagents = true }: {
+  const borrowedLead = async (subject: "chat" | "session" | "lane", { chats, goes, sessionsOf, subagents = false }: {
     chats: () => Promise<readonly CloudSavedChatRow[]>;
     /** The rows this delete names. */
     goes: (row: { sessionId: string; laneId: string | null; machineKey: string }) => boolean;
-    /** Where their CLI sessions are listed. */
-    sessionsOf: { laneId?: string; machineKey?: string };
-    /** False: the delete leaves their subagents. */
+    /** Where the CLI sessions that may go with them are listed. */
+    sessionsOf: ReadonlyArray<{ laneId: string } | { machineKey: string }>;
+    /** True: their subagents go too, wherever those work. */
     subagents?: boolean;
   }): Promise<string | null> => {
     try {
@@ -447,11 +458,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!runners.length) return null;
       const rows = (await chats()).map((row) => ({ sessionId: row.chatId, laneId: row.laneId, machineKey: row.machineKey, parentChatId: row.parentChatId ?? null, spawnKind: row.spawnKind ?? null }));
       const api = deps.api();
-      for (let cursor: string | null = null, page = 0; api && page < SESSION_PAGES; page += 1) {
-        const listed = await api.savedSessions({ ...sessionsOf, cursor });
-        rows.push(...(listed?.sessions ?? []).filter((row) => row.kind === "cli").map((row) => ({ ...row, spawnKind: row.spawnKind ?? null })));
-        cursor = listed?.nextCursor ?? null;
-        if (!cursor) break;
+      for (const where of api ? sessionsOf : []) {
+        for await (const row of savedSessionRows(api!, where)) if (row.kind === "cli") rows.push({ ...row, spawnKind: row.spawnKind ?? null });
       }
       const going = new Set(rows.filter(goes).map((row) => row.sessionId));
       for (let grew = subagents; grew;) {
@@ -476,20 +484,25 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
   ): Promise<string | null> => borrowedLead("lane", {
     chats,
     goes: (row) => (computer.laneId != null && row.laneId === computer.laneId) || sameMachineKey(row.machineKey, computer.machineKey),
-    sessionsOf: computer.laneId ? { laneId: computer.laneId } : computer.machineKey ? { machineKey: computer.machineKey } : {},
+    sessionsOf: [...(computer.laneId ? [{ laneId: computer.laneId }] : []), ...(computer.machineKey ? [{ machineKey: computer.machineKey }] : [])],
   });
 
-  /** Which computer saved a CLI or shell copy, from at most `SESSION_PAGES` pages of the account's copies. */
-  const sessionMachineKey = async (api: CloudApiClient, sessionId: string): Promise<string | null> => {
-    let cursor: string | null = null;
-    for (let page = 0; page < SESSION_PAGES; page += 1) {
-      const listed = await api.savedSessions({ cursor });
-      const found = listed?.sessions.find((session) => session.sessionId === sessionId);
-      if (found) return found.machineKey;
-      cursor = listed?.nextCursor ?? null;
-      if (!cursor) return null;
-    }
+  /** A CLI or shell copy's row, among one computer's copies or the account's newest (`savedSessionRows`). */
+  const findSession = async (api: CloudApiClient, sessionId: string, machineKey: string | null): Promise<CloudSessionRow | null> => {
+    for await (const row of savedSessionRows(api, machineKey ? { machineKey } : {})) if (row.sessionId === sessionId) return row;
     return null;
+  };
+
+  /** Whether the cloud computer that saved this copy is gone, so the copy is all that is left of its session. False when that can't be read. */
+  const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey">): Promise<boolean> => {
+    if (!row.instanceId) return false;
+    try {
+      const { machines } = await deps.readMachines();
+      return !machines.some((box) => (box.instanceId === row.instanceId || sameMachineKey(box.machineKey, row.machineKey)) && box.status !== "deleted" && box.state !== "deleting");
+    } catch (error) {
+      logger.warn?.("cloud.session_computer_read_failed", { error: getErrorMessage(error) });
+      return false;
+    }
   };
 
   /**
@@ -599,7 +612,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           title: `Delete lane "${lane.name}"`,
           question: `Delete ${lane.name}?`,
           body: async () => withBorrowedLead(
-            await borrowedLead("lane", { chats: async () => chatRows, goes: (row) => row.laneId === lane.laneId, sessionsOf: { laneId: lane.laneId } }),
+            await borrowedLeadOfComputer({ machineKey: null, laneId: lane.laneId }, async () => chatRows),
             `${lane.chats > 0 ? `Its ${plural(lane.chats, "saved chat")}` : "Its saved chats"}${saved} go for good. Its computer is already gone.`,
           ),
           confirm: "Delete lane",
@@ -793,18 +806,22 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!chatId) throw new AdeExpectedError("Pass the chat id (ade cloud chats).", "user");
       const chat = await findChat(chatId, text(args, "machineKey"));
       const onComputer = chat.computer?.state === "exists";
+      // Its computer is gone, so the chat ends with this copy. Any other copy (of a chat that moved to the person's own machine) is only a copy.
+      const ended = chat.computer?.state === "deleted";
       const approval = readApproval(args);
       const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
       await deps.approve(approval, {
         action: "delete",
         title: `Delete ${what}`,
         body: async () => withBorrowedLead(
-          await borrowedLead("chat", {
-            chats: async () => [chat, ...(await readChats()).chats],
-            goes: (row) => row.sessionId === chat.chatId,
-            sessionsOf: { machineKey: chat.machineKey },
-            subagents: onComputer,
-          }),
+          onComputer || ended
+            ? await borrowedLead("chat", {
+              chats: async () => onComputer ? [chat, ...(await readChats()).chats] : [chat],
+              goes: (row) => row.sessionId === chat.chatId,
+              sessionsOf: onComputer ? [{ machineKey: chat.machineKey }] : [],
+              subagents: onComputer,
+            })
+            : null,
           onComputer
             ? "Its subagents are deleted too. The chat can come back from Recently deleted on its computer for 30 days."
             : `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
@@ -814,7 +831,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       });
       return await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
         if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
-        else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ended: true });
+        else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ended });
         return { deleted: true, chatId: chat.chatId };
       });
     },
@@ -833,7 +850,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const sessionId = text(args, "sessionId");
       if (!sessionId) throw new AdeExpectedError("Pass the session id (ade cloud sessions).", "user");
       const api = requireApi();
-      const machineKey = text(args, "machineKey") ?? await sessionMachineKey(api, sessionId);
+      const machineKey = text(args, "machineKey") ?? (await findSession(api, sessionId, null))?.machineKey ?? null;
       const copy = machineKey ? await api.savedSession(machineKey, sessionId) : null;
       if (!copy) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId}${machineKey ? "" : " among your newest copies; pass --machine-key"}. ade cloud sessions lists them.`, "user");
       return copy;
@@ -844,21 +861,26 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const sessionId = text(args, "sessionId");
       if (!sessionId) throw new AdeExpectedError("Pass the session id (ade cloud sessions).", "user");
       const api = requireApi();
-      const machineKey = text(args, "machineKey") ?? await sessionMachineKey(api, sessionId);
+      const row = await findSession(api, sessionId, text(args, "machineKey"));
+      const machineKey = row?.machineKey ?? text(args, "machineKey");
       if (!machineKey) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId} among your newest copies. Pass --machine-key, or see ade cloud sessions.`, "user");
+      const ended = row?.kind === "cli" && await isComputerGone(row);
       const approval = readApproval(args);
       await deps.approve(approval, {
         action: "delete",
         title: "Delete a saved terminal copy",
         question: "Delete this saved terminal copy?",
-        body: `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this CLI or shell session for good.`,
+        body: async () => withBorrowedLead(
+          ended ? await borrowedLead("session", { chats: async () => [], goes: (going) => going.sessionId === sessionId, sessionsOf: [{ machineKey }] }) : null,
+          `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this CLI or shell session for good.`,
+        ),
         confirm: "Delete copy",
         personPlace: PERSON_PLACE,
       });
       return await shownInChat(
         approval,
         { running: "Deleting the saved terminal copy…", done: "Deleted the saved terminal copy", failed: "Couldn't delete the saved terminal copy" },
-        () => api.deleteSavedSession(machineKey, sessionId),
+        () => api.deleteSavedSession(machineKey, sessionId, { ended }),
       );
     },
 

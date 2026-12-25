@@ -3,7 +3,8 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
-import { borrowedRunnersWarningForLanes, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForLanes } from "../cloudLane/cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 
 export type HistoryLaneActionId =
   | "fetch"

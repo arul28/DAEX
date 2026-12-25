@@ -120,7 +120,7 @@ import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome }
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
-import { finishAfterSteps, runAfterSteps, setMarkFacts, type AfterSteps } from "./computerDeleteAfter";
+import { finishAfterSteps, markSql, runAfterSteps, setMarkFacts, type AfterSteps } from "./computerDeleteAfter";
 import { DELETE_OWED_FREE_MS, providerCodeOf, stopOwedComputer, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
 import { macReaches } from "./macSwitch";
 import { markKeepLaneStatement, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
@@ -2819,10 +2819,9 @@ const MAC_SAVE_STUCK_MS = 60 * 60_000;
 async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: number): Promise<void> {
   // Each kind has its own share of the tick, and owed deletes go in the order of their last try: deletes the
   // provider refuses for hours can't hide newer ones, or the Macs waiting on a save.
-  const owedSql = "case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '$.owed') end";
-  const markSql = (path: string) => `case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '${path}') end`;
+  const owedSql = markSql("$.owed");
   // A Mac NoMac refused outright waits `MAC_DELETE_REFUSED_RETRY_MS` between tries; deleted computers whose after-steps failed are retried.
-  await finishAfterSteps(env, provider, now, markSql, UNJOINED_PER_TICK);
+  await finishAfterSteps(env, provider, now, UNJOINED_PER_TICK);
   const [macs, owedRows] = await Promise.all([
     env.DB.prepare(`
       select * from cloud_computers where mac_delete_after_save_at is not null and deleted_at is null and coalesce(${owedSql}, 0) <> 1

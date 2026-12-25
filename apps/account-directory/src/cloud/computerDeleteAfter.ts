@@ -272,11 +272,15 @@ export async function runAfterSteps(env: CloudEnv, provider: CloudProvider, comp
   }
 }
 
+/** One fact of a marked computer's `mac_delete_after_save_json`, in SQL. `path` is code, never input. */
+export const markSql = (path: `$.${string}`): string =>
+  `case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '${path}') end`;
+
 /**
  * Deleted computers whose after-steps (`runAfterSteps`) haven't run to the end: tried again, a share of the tick, the
  * longest waiting first (by the last try, else the mark), so rows that keep failing never hold the rest back.
  */
-export async function finishAfterSteps(env: CloudEnv, provider: CloudProvider, now: number, markSql: (path: string) => string, limit: number): Promise<void> {
+export async function finishAfterSteps(env: CloudEnv, provider: CloudProvider, now: number, limit: number): Promise<void> {
   const rows = (await env.DB.prepare(`
     select * from cloud_computers where deleted_at is not null and mac_delete_after_save_at is not null
       and ${markSql("$.after")} is not null and ${markSql("$.afterDone")} is null

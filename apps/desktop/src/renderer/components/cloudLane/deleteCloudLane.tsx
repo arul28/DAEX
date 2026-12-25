@@ -12,7 +12,8 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
-import { borrowedRunnersWarningForCloudInstances, withBorrowedLead } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 

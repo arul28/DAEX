@@ -1,7 +1,8 @@
 import { BRAND } from "../../../shared/brand";
 import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
-import { borrowedRunnersWarningForChats, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { botRecordOf } from "./avatar/botLookRegistry";
 
 /** The one confirm copy for deleting a scout; the settings Delete section and the rail share it. */

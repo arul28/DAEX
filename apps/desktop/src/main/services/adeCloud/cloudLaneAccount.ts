@@ -211,13 +211,13 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
    * still leads on to the rest. True when some are left past the page limit.
    * `ended`: the chats end here, and what they borrowed goes with them.
    */
-  const clearSavedChats = async (client: CloudProvider, machineKey: string, deletable: (chat: CloudSavedChatRow) => boolean, count: () => void, ended = false): Promise<boolean> => {
+  const clearSavedChats = async (client: CloudProvider, machineKey: string, deletable: (chat: CloudSavedChatRow) => boolean, count: () => void, options: { ended?: boolean } = {}): Promise<boolean> => {
     let cursor: string | null = null;
     for (let pass = 0; pass < SAVED_CHAT_PAGES; pass += 1) {
       const page = await client.listSavedChats({ machineKey, limit: SAVED_CHAT_PAGE, cursor });
       const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && deletable(chat));
       for (const chat of mine) {
-        await client.deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ...(ended ? { ended } : {}) });
+        await client.deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ...options });
         count();
       }
       cursor = page.nextCursor;
@@ -457,7 +457,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       }
       for (const machineKey of keys) {
         const deletable = (chat: CloudSavedChatRow) => chat.laneId === args.laneId && chat.computer?.state === "deleted";
-        if (await clearSavedChats(client, machineKey, deletable, count, true)) chatsLeft = true;
+        if (await clearSavedChats(client, machineKey, deletable, count, { ended: true })) chatsLeft = true;
         // Also purge saved CLI/shell copies, fork capsules and Git summaries for this lane,
         // but only once confirmed no live cloud computer holds this machine key.
         if (liveMachineKeys != null && !liveMachineKeys.has(machineKey.toLowerCase())) {

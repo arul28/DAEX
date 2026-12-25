@@ -3,11 +3,12 @@
 import { BRAND } from "./brand";
 import { CLOUD_MAC_NAME, type CloudComputerOs } from "./cloudMac";
 
-export type CloudRunnerDeleteSubject = "chat" | "chats" | "lane" | "lanes" | "scout" | "items";
+export type CloudRunnerDeleteSubject = "chat" | "chats" | "session" | "lane" | "lanes" | "scout" | "items";
 
 const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
   chat: "this chat borrowed",
   chats: "these chats borrowed",
+  session: "this session borrowed",
   lane: "this lane's chats borrowed",
   lanes: "these lanes' chats borrowed",
   scout: "this scout borrowed",

@@ -72,7 +72,10 @@ type PendingRunnerDelete = {
   accountId: string;
   deletedAt: number;
   settleUntil: number;
+  /** Every try: how long the next one waits. */
   attempts: number;
+  /** The tries DAEX Cloud itself refused: only these can give it up. */
+  refusals: number;
   nextRetryAt: number;
 };
 
@@ -91,6 +94,11 @@ function normalizeText(value: unknown): string {
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
+}
+
+/** A count kept in the file; 0 when it is missing (an older file) or no count. */
+function countOf(value: unknown): number {
+  return isFiniteNumber(value) && value >= 0 ? Math.floor(value) : 0;
 }
 
 export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
@@ -204,7 +212,8 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
         accountId,
         deletedAt: rec.deletedAt,
         settleUntil: rec.settleUntil,
-        attempts: isFiniteNumber(rec.attempts) && rec.attempts >= 0 ? Math.floor(rec.attempts) : 0,
+        attempts: countOf(rec.attempts),
+        refusals: countOf(rec.refusals),
         nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.deletedAt,
       });
     }
@@ -277,7 +286,8 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   /** Tries an entry again later. Only one that was refused (`errors`) can be given up: offline or without access, it waits. */
   const retryLater = (entry: PendingRunnerDelete, delayMs = retryDelayMs(entry.attempts + 1), errors: string[] = []): void => {
     entry.attempts += 1;
-    const expired = errors.length > 0 && entry.attempts >= GIVE_UP_ATTEMPTS && now() - entry.deletedAt >= MAX_ENTRY_AGE_MS;
+    if (errors.length > 0) entry.refusals += 1;
+    const expired = errors.length > 0 && entry.refusals >= GIVE_UP_ATTEMPTS && now() - entry.deletedAt >= MAX_ENTRY_AGE_MS;
     if (expired) pending.delete(entryKey(entry.accountId, entry.sessionId));
     else entry.nextRetryAt = now() + delayMs;
     if (errors.length > 0) {
@@ -422,6 +432,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
           deletedAt: existing ? Math.min(existing.deletedAt, at) : at,
           settleUntil: existing ? Math.max(existing.settleUntil, settleUntil) : settleUntil,
           attempts: 0,
+          refusals: 0,
           nextRetryAt: at,
         });
         persistToDisk();

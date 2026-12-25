@@ -1,4 +1,4 @@
-import { cloudRunnerDeleteSentence, withBorrowedLead, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
+import { cloudRunnerDeleteSentence, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
 import type { TerminalSessionSummary } from "../../../shared/types";
 import {
   adeCloudLaneComputersNow,
@@ -9,8 +9,6 @@ import {
 import { rootAppStoreApi } from "../../state/appStore";
 import { savedChatIdsForLanes } from "../../state/cloudSavedChats";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
-
-export { withBorrowedLead };
 
 type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId"> & {
   laneId?: string | null;
@@ -35,10 +33,11 @@ function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): Session
   return out;
 }
 
-/** Expand a set of chat ids to include their side chats and descendant subagents. */
+/** These chats, their side chats and their subagents. `inLanes`: the lanes that go; a subagent in another lane stays. */
 function expandWithDescendants(
   rootIds: Iterable<string | null | undefined>,
   sessions: readonly SessionLike[],
+  inLanes: ReadonlySet<string> | null = null,
 ): Set<string> {
   const ids = new Set<string>();
   for (const raw of rootIds) {
@@ -59,7 +58,8 @@ function expandWithDescendants(
         continue;
       }
       const parent = session.orchestrationParentSessionId?.trim();
-      if (parent && ids.has(parent)) {
+      const stays = inLanes != null && session.laneId != null && !inLanes.has(session.laneId);
+      if (parent && ids.has(parent) && !stays) {
         ids.add(session.id);
         grew = true;
       }
@@ -101,24 +101,26 @@ export function borrowedRunnersWarningForChats(
 
 /**
  * First-line warning for deleting one or more lanes, naming any live borrowed
- * DAEX Cloud computers owned by chats in those lanes (or their subagents).
+ * DAEX Cloud computers owned by chats in those lanes. `machineKeys`: cloud
+ * computers that go with everything they saved, in any lane.
  */
 export function borrowedRunnersWarningForLanes(
   laneIds: Iterable<string | null | undefined>,
   subject: "lane" | "lanes",
   extraSessions?: Iterable<SessionLike> | null,
   runners: readonly AdeCloudRunnerComputer[] = adeCloudRunnersNow(),
+  machineKeys: readonly string[] = [],
 ): string | null {
   if (!runners.length) return null;
   const lanes = normalizedLaneIdSet(laneIds);
   if (lanes.size === 0) return null;
   const sessions = allKnownSessions(extraSessions);
-  const rootIds: string[] = [...savedChatIdsForLanes(lanes)];
+  const rootIds: string[] = savedChatIdsForLanes(lanes, machineKeys);
   for (const session of sessions) {
     if (session.laneId && lanes.has(session.laneId)) rootIds.push(session.id);
   }
   if (rootIds.length === 0) return null;
-  const expanded = expandWithDescendants(rootIds, sessions);
+  const expanded = expandWithDescendants(rootIds, sessions, lanes);
   return cloudRunnerDeleteSentence(cloudRunnersForChats(expanded, runners), subject);
 }
 
@@ -137,8 +139,12 @@ export function borrowedRunnersWarningForCloudInstances(
     if (id) ids.add(id);
   }
   if (ids.size === 0) return null;
-  const laneIds = adeCloudLaneComputersNow()
-    .filter((computer) => ids.has(computer.instanceId))
-    .map((computer) => computer.laneId);
-  return borrowedRunnersWarningForLanes(laneIds, subject, null, runners);
+  const computers = adeCloudLaneComputersNow().filter((computer) => ids.has(computer.instanceId));
+  return borrowedRunnersWarningForLanes(
+    computers.map((computer) => computer.laneId),
+    subject,
+    null,
+    runners,
+    computers.flatMap((computer) => computer.machineKey ?? []),
+  );
 }
