@@ -34,7 +34,8 @@ struct WorkCloudTierRequestFacts: Equatable {
   let answer: String?
   /// How the change ended as the card says (`online`, `failed`, `cancelled`); nil before it ends.
   let outcome: String?
-  /// The failed move left only the new computer (`tier_request_kept_target`): there is nothing to try again.
+  /// The failed move left only the new computer: there is nothing to try again. The card has a
+  /// `tier_request_kept_target` row only then, whatever its detail says.
   let keptTarget: Bool
 
   init?(_ card: WorkAdeCardModel) {
@@ -59,7 +60,7 @@ struct WorkCloudTierRequestFacts: Equatable {
     answer = ["idle", "now", "dismiss"].contains(answered ?? "") ? answered : nil
     let ended = row("tier_request_outcome")?.detail
     outcome = ["online", "failed", "cancelled"].contains(ended ?? "") ? ended : nil
-    keptTarget = row("tier_request_kept_target")?.detail == "true"
+    keptTarget = row("tier_request_kept_target") != nil
   }
 
   /// A yes whose change failed, here (`run`) or as the card says, can run again: never once a

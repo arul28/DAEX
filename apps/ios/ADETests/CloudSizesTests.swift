@@ -294,7 +294,7 @@ final class CloudSizesTests: XCTestCase {
     let plain = try facts(failed)
     XCTAssertTrue(plain.canRetry(after: nil))
     XCTAssertFalse(plain.canRetry(after: .working("Moving")))
-    let kept = try facts(failed + #",{"key":"tier_request_kept_target","icon":"info","text":"lane is on the new computer now.","detail":"true"}"#)
+    let kept = try facts(failed + #",{"key":"tier_request_kept_target","icon":"info","text":"lane is on the new computer now."}"#)
     XCTAssertTrue(kept.keptTarget)
     XCTAssertFalse(kept.canRetry(after: nil))
     XCTAssertFalse(kept.canRetry(after: .failed("It stopped")), "not from this phone's own memory of it either")
