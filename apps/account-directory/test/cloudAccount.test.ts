@@ -78,7 +78,7 @@ import {
   OWNER,
   provide,
   PROVIDER,
-  providerCalls,
+  landBeforeIn, providerCalls,
   RESEND,
   SANDBOX,
   SECOND,
@@ -107,34 +107,8 @@ const originalFetch = globalThis.fetch;
 
 const openFreeGate = () => harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
 
-/** The race, written down: `run` (the other request) lands just before the first statement matching `match`. */
-function landBefore(match: RegExp, run: () => Promise<unknown>): void {
-  const db = harness.env.DB;
-  let armed = true;
-  const hold = async () => {
-    if (!armed) return;
-    armed = false;
-    await run();
-  };
-  const wrap = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
-    const hit = () => (match.test(sql) ? hold() : Promise.resolve());
-    return {
-      ...statement,
-      sql,
-      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
-      run: async () => { await hit(); return statement.run(); },
-      first: async (...args: []) => { await hit(); return statement.first(...args); },
-      all: async () => { await hit(); return statement.all(); },
-    } as unknown as D1PreparedStatement;
-  };
-  harness.env.DB = {
-    prepare: (sql: string) => wrap(db.prepare(sql), sql),
-    batch: async (statements: Array<D1PreparedStatement & { sql?: string }>) => {
-      if (statements.some((statement) => match.test(statement.sql ?? ""))) await hold();
-      return db.batch(statements);
-    },
-  } as unknown as D1Database;
-}
+/** `landBeforeIn` on this test's harness. */
+const landBefore = (match: RegExp, run: () => Promise<unknown>): void => landBeforeIn(harness, match, run);
 
 /**
  * One repository renamed on GitHub (acme/widgets → acme/gadgets, id 42) on the account's project list, beside a

@@ -11,7 +11,7 @@ import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
 import { loadAccount, statusChangeStatements, type ComputerRow } from "../src/cloud/store";
 import { runCloudWakes } from "../src/cloudWake";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, landBeforeIn, MINUTE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 /**
@@ -227,12 +227,19 @@ describe("the Free plan's 60 GB of disk", () => {
     expect([held(), harness.rows("select launch_id from cloud_launches")]).toEqual([before, []]);
   });
 
-  it("a grow and a new computer asked for at once can't both take the last of it", async () => {
+  // The second request lands whole after the first passed every check and before its write.
+  it.each<[string, keyof typeof asks, RegExp, keyof typeof asks]>([
+    ["a new computer finds the last of it taken by a grow", "create", /insert into cloud_computers/, "grow"],
+    ["a grow finds the last of it taken by a new computer", "grow", /update cloud_computers set disk_gb = \?, disk_reserved_at = \?/, "create"],
+  ])("asked for at once: %s", async (_label, first, write, second) => {
     seedDisks({}, [56]);
+    let other: Response | undefined;
+    landBeforeIn(harness, write, async () => { other = await asks[second](); });
 
-    const answers = await Promise.all([asks.grow(), asks.create()]);
+    const refused = await asks[first]();
 
-    expect(answers.filter((answer) => answer.status === 403)).toHaveLength(1);
+    expect(other?.ok).toBe(true);
+    expect([refused.status, ((await refused.json()) as { error: Row }).error.reason]).toEqual([403, "plan_disk"]);
     expect(held().reduce((sum, row) => sum + Number(row.disk_gb), 0)).toBe(60);
   });
 
