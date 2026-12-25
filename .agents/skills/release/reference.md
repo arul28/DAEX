@@ -1147,11 +1147,11 @@ Then diff each surface against its own baseline (`$base` from above), using
 
 ```bash
 git log <base>..origin/main --oneline -- apps/web apps/account-directory/src/cloud/{plans,contract}.ts apps/desktop/src/shared/brand.ts package-lock.json  # website
-git log <base>..origin/main --oneline -- apps/account-directory   # account-directory
-git log <base>..origin/main --oneline -- apps/webhook-relay       # webhook-relay
-git log <base>..origin/main --oneline -- apps/tunnel-relay        # tunnel-relay
-git log <base>..origin/main --oneline -- apps/push-relay          # push-relay
-git log <base>..origin/main --oneline -- apps/password-key-service  # password-key-service
+git log <base>..origin/main --oneline -- apps/account-directory apps/worker-common apps/desktop/src/shared/{routerRegistry,routineEventFilter,automationWebhooks}.ts package-lock.json  # account-directory
+git log <base>..origin/main --oneline -- apps/webhook-relay apps/worker-common apps/desktop/src/shared/{chatEventWait,routineEventFilter,automationWebhooks}.ts apps/desktop/src/main/services/automations/linearAutomationDispatch.ts package-lock.json  # webhook-relay
+git log <base>..origin/main --oneline -- apps/tunnel-relay apps/worker-common package-lock.json        # tunnel-relay
+git log <base>..origin/main --oneline -- apps/push-relay apps/worker-common apps/account-directory/src/whereScope.ts package-lock.json  # push-relay
+git log <base>..origin/main --oneline -- apps/password-key-service package-lock.json  # password-key-service
 git log <base>..origin/main --oneline -- \
   apps/desktop/src/renderer apps/desktop/src/shared apps/desktop/vite.webclient.config.ts  # webclient
 ```
@@ -1394,7 +1394,7 @@ npx wrangler@4.105.0 pages deploy apps/desktop/dist/web-client \
 
 # Workers: one install at the repo root covers all of them.
 # Each Worker sends to Sentry only when deployed with SENTRY_RELEASE
-# (`workerSentryEnabled` in src/sentryScrub.ts), so pass the release the way
+# (`workerSentryEnabled` in apps/worker-common/src/sentryScrub.ts), so pass the release the way
 # deploy-web.yml computes it, or production errors go unreported.
 npm ci
 version="$(git describe --tags --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')"

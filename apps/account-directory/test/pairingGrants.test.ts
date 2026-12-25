@@ -228,6 +228,7 @@ describe("device-login pairing grants", () => {
       error: "Sign in again on this computer to reconnect it to your DAEX account",
       code: "pairing_authentication_required",
       revokedAt: expect.any(Number),
+      signOut: true,
     });
   });
 
@@ -301,7 +302,7 @@ describe("two-phase pairing-grant redemption", () => {
 
     // Another registration is mid-relay with this grant right now. Single-use
     // is what the reservation is for, so this one gets nothing.
-    env.DB.pairingGrants[0]!.reserved_at = Date.now();
+    env.DB.write("update machine_pairing_grants set reserved_at = ?", Date.now());
     const contended = await handleRequest(
       pairingRequest(token, { pairingGrant: grant }),
       env,
@@ -315,7 +316,7 @@ describe("two-phase pairing-grant redemption", () => {
     // Same row, but the holder died without consuming or releasing it. Without
     // the staleness bound the grant would now be unspendable until it expired
     // — a lockout with extra steps.
-    env.DB.pairingGrants[0]!.reserved_at = Date.now() - (PAIRING_GRANT_RESERVATION_MS + 1_000);
+    env.DB.write("update machine_pairing_grants set reserved_at = ?", Date.now() - (PAIRING_GRANT_RESERVATION_MS + 1_000));
     const recovered = await handleRequest(
       pairingRequest(token, { pairingGrant: grant }),
       env,

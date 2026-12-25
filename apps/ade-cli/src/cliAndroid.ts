@@ -437,12 +437,12 @@ export function androidEmulatorErrorHint(message: string): string | null {
     }
     if (personOnly[1] === "setMachinePreferences") {
       return "Only the user changes this machine's Android preferences (tap rings, key badges, auto-record, the storage warning, the remote bitrate), "
-        + `in the ${BRAND.NAME} desktop app: Settings › Android devices. Ask the user. To stop auto-record in this lane: daex android auto-record off.`;
+        + `in the ${BRAND.NAME} desktop app: Settings › Simulators › Android emulators. Ask the user. To stop auto-record in this lane: daex android auto-record off.`;
     }
     return personOnly[1] === "setSdkPath"
-      ? `Only the user picks this machine's Android SDK folder, in the ${BRAND.NAME} desktop app: Settings › Android devices. Ask the user.`
+      ? `Only the user picks this machine's Android SDK folder, in the ${BRAND.NAME} desktop app: Settings › Simulators › Android emulators. Ask the user.`
       : `Only the user installs the Android SDK and accepts Google's licences, in the ${BRAND.NAME} desktop app: `
-        + "the setup card in the Android tool, or Settings › Android devices. Ask the user.";
+        + "the setup card in the Android tool, or Settings › Simulators › Android emulators. Ask the user.";
   }
   if (message.includes("ANDROID_NO_ACCELERATION:") && ANDROID_CLOUD_BOX_REFUSAL.test(message)) return CLOUD_BOX_ANDROID_HINT;
   return ANDROID_ERROR_HINT_ENTRIES.find(([code]) => message.includes(`${code}:`))?.[1] ?? null;

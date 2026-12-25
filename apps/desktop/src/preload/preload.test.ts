@@ -1,22 +1,29 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipc";
+import { mountPreloadBridge } from "./mountPreloadBridge.testHarness";
 import {
   LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS,
   REMOTE_RUNTIME_EVENT_IDLE_POLL_MS,
 } from "./pinnedRuntimeEvents";
 
+/** The project binding most tests give the window: one on a remote machine, one on this computer. */
+const REMOTE_BINDING = {
+  kind: "remote",
+  key: "remote:target-1:project-1",
+  targetId: "target-1",
+  runtimeName: "Remote",
+  projectId: "project-1",
+  rootPath: "/remote/project",
+  displayName: "Project",
+};
+const LOCAL_BINDING = { kind: "local", key: "local:/repo", rootPath: "/repo", displayName: "Project" };
+
+afterEach(() => {
+  vi.resetModules();
+  vi.doUnmock("electron");
+});
+
 describe("preload OAuth bridge", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   /**
    * The window-capture bridge is GONE, not inert.
    *
@@ -30,34 +37,6 @@ describe("preload OAuth bridge", () => {
    */
 
 describe("preload Apple device input routing", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-  });
-
-  const mountBridge = async (invoke: ReturnType<typeof vi.fn>) => {
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-    await import("./preload");
-    return (globalThis as any).__adeBridge;
-  };
-
   it("stamps every input this window sends as a person's", async () => {
     // Round 3, A2. Agents never come through the preload, so this is where a
     // human's tap stops looking like an agent's verification run — and stops
@@ -78,7 +57,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const bridge = await mountBridge(invoke);
+    const { bridge } = await mountPreloadBridge(invoke);
 
     await bridge.iosSimulator.tap({ deviceUdid: "device-1", x: 10, y: 20 });
     await bridge.iosSimulator.typeText({ deviceUdid: "device-1", text: "hi" });
@@ -103,7 +82,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const bridge = await mountBridge(invoke);
+    const { bridge } = await mountPreloadBridge(invoke);
     await bridge.app.getWindowSession();
     const callbackResults: Promise<unknown>[] = [];
     const unsubscribe = bridge.app.onProjectBindingChanged(() => {
@@ -126,41 +105,14 @@ describe("preload Apple device input routing", () => {
 });
 
   it("rejects lane folder opens for remote project bindings before local lane IPC", async () => {
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: null, binding };
       }
       return undefined;
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.lanes.openFolder({ laneId: "lane-1" })).rejects.toThrow(/remote lane folders/i);
 
     expect(invoke).toHaveBeenCalledWith(IPC.appGetWindowSession);
@@ -168,41 +120,14 @@ describe("preload Apple device input routing", () => {
   });
 
   it("rejects local desktop path actions for remote project bindings before local IPC", async () => {
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: null, binding };
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.app.revealPath("/remote/project/file.txt")).rejects.toThrow(/remote project paths/i);
     await expect(bridge.app.openPath("/remote/project/file.txt")).rejects.toThrow(/remote project paths/i);
     await expect(bridge.app.getImageDataUrl("/remote/project/image.png")).rejects.toThrow(/remote project paths/i);
@@ -241,17 +166,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.passwordsCall) return { action: (payload as { action: string }).action };
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-      webFrame: { getZoomLevel: vi.fn(() => 0), setZoomLevel: vi.fn(), getZoomFactor: vi.fn(() => 1) },
-    }));
-
-    await import("./preload");
-    const passwords = (globalThis as any).__adeBridge.passwords;
+    const { bridge: { passwords } } = await mountPreloadBridge(invoke);
     await passwords.list({});
     await passwords.saveSecret({ name: "API_KEY", value: "local-value", projectScope: null });
     await passwords.importSecrets({ projectScope: null, entries: [{ name: "API_KEY", value: "local-value" }] });
@@ -276,14 +191,7 @@ describe("preload Apple device input routing", () => {
       if (channel === actionChannel) { readStarted(); return response; }
       return undefined;
     });
-    const on = vi.fn();
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld: (_name: string, value: unknown) => { (globalThis as any).__adeBridge = value; } },
-      ipcRenderer: { invoke, on, removeListener: vi.fn() },
-      webFrame: { getZoomLevel: () => 0, setZoomLevel: vi.fn(), getZoomFactor: () => 1 },
-    }));
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge, on } = await mountPreloadBridge(invoke);
     bridge.app.onProjectBindingChanged(vi.fn());
     const read = domain === "file"
       ? bridge.files.quickOpen({ query: "src" })
@@ -304,15 +212,7 @@ describe("preload Apple device input routing", () => {
       rootPath: "/old",
       displayName: "Old",
     };
-    const newerRemoteBinding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const newerRemoteBinding = REMOTE_BINDING;
     let resolveSession: (value: unknown) => void = () => {};
     const sessionPromise = new Promise((resolve) => {
       resolveSession = resolve;
@@ -322,26 +222,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.lanesOpenFolder) throw new Error("stale local IPC should not run");
       return undefined;
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge, on } = await mountPreloadBridge(invoke);
     bridge.app.onProjectBindingChanged(vi.fn());
     const openFolder = bridge.lanes.openFolder({ laneId: "lane-1" });
 
@@ -357,12 +238,7 @@ describe("preload Apple device input routing", () => {
   });
 
   it("surfaces local runtime action failures instead of falling back to in-process IPC", async () => {
-    const binding = {
-      kind: "local",
-      key: "local:/repo",
-      rootPath: "/repo",
-      displayName: "Project",
-    };
+    const binding = LOCAL_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: { rootPath: "/repo", displayName: "Project" }, binding };
@@ -375,26 +251,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.lanesList) return [];
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.lanes.list()).rejects.toThrow(/timed out after 30000ms/);
 
     expect(invoke).toHaveBeenCalledWith(IPC.localRuntimeCallAction, {
@@ -405,12 +262,7 @@ describe("preload Apple device input routing", () => {
   });
 
   it("does not fall back chat create when local runtime callAction times out", async () => {
-    const binding = {
-      kind: "local",
-      key: "local:/repo",
-      rootPath: "/repo",
-      displayName: "Project",
-    };
+    const binding = LOCAL_BINDING;
     const created = { id: "chat-1", laneId: "lane-1", provider: "cursor", model: "composer-2.5-fast", modelId: "cursor/composer-2.5-fast" };
     const invoke = vi.fn(async (channel: string, arg?: unknown) => {
       if (channel === IPC.appGetWindowSession) {
@@ -427,26 +279,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.agentChatCreate) return created;
       throw new Error(`unexpected IPC: ${channel} ${JSON.stringify(arg)}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.agentChat.create({
       laneId: "lane-1",
       provider: "cursor",
@@ -469,12 +302,7 @@ describe("preload Apple device input routing", () => {
   });
 
   it("does not fall back when the local runtime does not expose a new action yet", async () => {
-    const binding = {
-      kind: "local",
-      key: "local:/repo",
-      rootPath: "/repo",
-      displayName: "Project",
-    };
+    const binding = LOCAL_BINDING;
     const catalog = {
       generatedAt: "2026-05-18T18:00:00.000Z",
       stale: false,
@@ -493,26 +321,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.agentChatModelCatalog) return catalog;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.agentChat.modelCatalog({ mode: "cached" })).rejects.toThrow(/not callable/);
 
     expect(invoke).toHaveBeenCalledWith(IPC.localRuntimeCallAction, {
@@ -523,12 +332,7 @@ describe("preload Apple device input routing", () => {
   });
 
   it("does not fall through to in-process PR branch import IPC when a bound local runtime action is missing", async () => {
-    const binding = {
-      kind: "local",
-      key: "local:/repo",
-      rootPath: "/repo",
-      displayName: "Project",
-    };
+    const binding = LOCAL_BINDING;
     const invoke = vi.fn(async (channel: string, arg?: unknown) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: { rootPath: "/repo", displayName: "Project" }, binding };
@@ -542,26 +346,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel} ${JSON.stringify(arg)}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const args = { repoOwner: "owner", repoName: "repo", githubPrNumber: 12 };
 
     await expect(bridge.prs.preflightCreateLaneFromPrBranch(args)).rejects.toThrow("not callable");
@@ -586,12 +371,7 @@ describe("preload Apple device input routing", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-10T12:00:00.000Z"));
     try {
-      const binding = {
-        kind: "local",
-        key: "local:/repo",
-        rootPath: "/repo",
-        displayName: "Project",
-      };
+      const binding = LOCAL_BINDING;
       const conflictEvent = { type: "rebase-started", laneId: "lane-1", timestamp: "now" };
       const batch = {
         events: [
@@ -624,21 +404,7 @@ describe("preload Apple device input routing", () => {
         }
         throw new Error(`unexpected IPC: ${channel}`);
       });
-      const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-        (globalThis as any).__adeBridge = value;
-      });
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       const conflicts = vi.fn();
       const stopConflicts = bridge.conflicts.onEvent(conflicts);
       // Subscribing to project state is what starts the poller.
@@ -660,12 +426,7 @@ describe("preload Apple device input routing", () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const binding = {
-        kind: "local",
-        key: "local:/repo",
-        rootPath: "/repo",
-        displayName: "Project",
-      };
+      const binding = LOCAL_BINDING;
       const invoke = vi.fn(async (channel: string) => {
         if (channel === IPC.appGetWindowSession) {
           return { windowId: 1, project: { rootPath: "/repo", displayName: "Project" }, binding };
@@ -675,26 +436,7 @@ describe("preload Apple device input routing", () => {
         }
         throw new Error(`unexpected IPC: ${channel}`);
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       const unsubscribe = bridge.project.onStateEvent(vi.fn());
       await vi.advanceTimersByTimeAsync(0);
 
@@ -720,12 +462,7 @@ describe("preload Apple device input routing", () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const localBinding = {
-        kind: "local",
-        key: "local:/repo",
-        rootPath: "/repo",
-        displayName: "Project",
-      };
+      const localBinding = LOCAL_BINDING;
       const remoteBinding = {
         kind: "remote",
         key: "remote:target-1:project-1",
@@ -751,26 +488,7 @@ describe("preload Apple device input routing", () => {
         }
         throw new Error(`unexpected IPC: ${channel}`);
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge, on } = await mountPreloadBridge(invoke);
       const unsubscribeState = bridge.project.onStateEvent(vi.fn());
       const unsubscribeBinding = bridge.app.onProjectBindingChanged(vi.fn());
       await vi.advanceTimersByTimeAsync(0);
@@ -805,12 +523,7 @@ describe("preload Apple device input routing", () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const localBinding = {
-        kind: "local",
-        key: "local:/repo",
-        rootPath: "/repo",
-        displayName: "Project",
-      };
+      const localBinding = LOCAL_BINDING;
       const remoteBinding = {
         kind: "remote",
         key: "remote:target-1:project-1",
@@ -841,26 +554,7 @@ describe("preload Apple device input routing", () => {
         }
         throw new Error(`unexpected IPC: ${channel}`);
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge, on } = await mountPreloadBridge(invoke);
       const unsubscribeState = bridge.project.onStateEvent(vi.fn());
       const unsubscribeBinding = bridge.app.onProjectBindingChanged(vi.fn());
       await vi.advanceTimersByTimeAsync(0);
@@ -891,15 +585,7 @@ describe("preload Apple device input routing", () => {
   });
 
   it("does not fall back to local slash commands after a remote empty result", async () => {
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const input = { laneId: "lane-1", provider: "codex" };
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
@@ -910,26 +596,7 @@ describe("preload Apple device input routing", () => {
       }
       return undefined;
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.agentChat.slashCommands(input)).resolves.toEqual([]);
 
     expect(invoke).toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, {
@@ -945,15 +612,7 @@ describe("preload Apple device input routing", () => {
   });
 
   it("does not fall back to a local PR lookup when remote open-in-GitHub misses", async () => {
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: null, binding };
@@ -963,26 +622,7 @@ describe("preload Apple device input routing", () => {
       }
       return undefined;
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.prs.openInGitHub("pr-404")).rejects.toThrow(/Remote PR pr-404/);
 
     expect(invoke).toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, {
@@ -1002,15 +642,7 @@ describe("preload Apple device input routing", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-10T12:00:00.000Z"));
     try {
-      const binding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const binding = REMOTE_BINDING;
       const projectEvent = {
         type: "config-changed",
         at: "2026-05-10T11:55:00.000Z",
@@ -1029,26 +661,7 @@ describe("preload Apple device input routing", () => {
         }
         return undefined;
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       const callback = vi.fn();
       const unsubscribe = bridge.project.onStateEvent(callback);
 
@@ -1078,38 +691,14 @@ describe("preload Apple device input routing", () => {
    * not a second one.
    */
   it("publishes an in-preload rebind once and does not repeat it for main's push", async () => {
-    const binding = {
-      kind: "local",
-      key: "local:/repo",
-      rootPath: "/repo",
-      displayName: "Project",
-    };
+    const binding = LOCAL_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: { rootPath: "/repo", displayName: "Project" }, binding };
       }
       return undefined;
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge, on } = await mountPreloadBridge(invoke);
     const bindingChanged = vi.fn();
     const unsubscribeBinding = bridge.app.onProjectBindingChanged(bindingChanged);
 
@@ -1138,15 +727,7 @@ describe("preload Apple device input routing", () => {
   it("does not notify project binding listeners for same-binding event polling gaps", async () => {
     vi.useFakeTimers();
     try {
-      const binding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const binding = REMOTE_BINDING;
       const invoke = vi.fn(async (channel: string) => {
         if (channel === IPC.appGetWindowSession) {
           return { windowId: 1, project: null, binding };
@@ -1162,26 +743,7 @@ describe("preload Apple device input routing", () => {
         }
         return undefined;
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge, on } = await mountPreloadBridge(invoke);
       const bindingChanged = vi.fn();
       const unsubscribeBinding = bridge.app.onProjectBindingChanged(bindingChanged);
       const unsubscribeEvents = bridge.project.onStateEvent(vi.fn());
@@ -1213,15 +775,7 @@ describe("preload Apple device input routing", () => {
   it("stops remote event polling after disconnecting the active remote target", async () => {
     vi.useFakeTimers();
     try {
-      const binding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const binding = REMOTE_BINDING;
       const streamRequests: unknown[] = [];
       const invoke = vi.fn(async (channel: string, arg?: unknown) => {
         if (channel === IPC.appGetWindowSession) {
@@ -1241,26 +795,7 @@ describe("preload Apple device input routing", () => {
         }
         return undefined;
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       const unsubscribe = bridge.project.onStateEvent(vi.fn());
 
       await vi.advanceTimersByTimeAsync(0);
@@ -1286,15 +821,7 @@ describe("preload Apple device input routing", () => {
   it("sends nothing to a machine main reports as disconnected, and resumes when it connects", async () => {
     vi.useFakeTimers();
     try {
-      const binding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const binding = REMOTE_BINDING;
       const snapshot = (disconnected: boolean, updatedAt: number) => ({
         connections: [{ target: { id: "target-1" }, reconnectBlocked: disconnected ? "disconnected" : null }],
         connectedCount: 0,
@@ -1307,19 +834,7 @@ describe("preload Apple device input routing", () => {
         if (channel === IPC.remoteRuntimeCallAction) return { result: "ok" };
         return undefined;
       });
-      const on = vi.fn();
-      vi.doMock("electron", () => ({
-        contextBridge: {
-          exposeInMainWorld: vi.fn((_name: string, value: unknown) => {
-            (globalThis as any).__adeBridge = value;
-          }),
-        },
-        ipcRenderer: { invoke, on, removeListener: vi.fn() },
-        webFrame: { getZoomLevel: vi.fn(() => 0), setZoomLevel: vi.fn(), getZoomFactor: vi.fn(() => 1) },
-      }));
-
-      await import("./preload");
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge, on } = await mountPreloadBridge(invoke);
       const remoteCalls = () => invoke.mock.calls.filter(([channel]) =>
         channel === IPC.remoteRuntimeStreamEvents || channel === IPC.remoteRuntimeCallAction).length;
       const unsubscribe = bridge.project.onStateEvent(vi.fn());
@@ -1355,15 +870,7 @@ describe("preload Apple device input routing", () => {
   it("drops stale remote runtime catch-up when the project binding changes mid-poll", async () => {
     vi.useFakeTimers();
     try {
-      const firstBinding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const firstBinding = REMOTE_BINDING;
       const secondBinding = {
         kind: "remote",
         key: "remote:target-2:project-2",
@@ -1405,26 +912,7 @@ describe("preload Apple device input routing", () => {
         }
         return undefined;
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge, on } = await mountPreloadBridge(invoke);
       const callback = vi.fn();
       const unsubscribe = bridge.project.onStateEvent(callback);
       const unsubscribeBinding = bridge.app.onProjectBindingChanged(vi.fn());
@@ -1470,15 +958,7 @@ describe("preload Apple device input routing", () => {
   it("resets the remote runtime event cursor when the runtime event epoch changes", async () => {
     vi.useFakeTimers();
     try {
-      const binding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const binding = REMOTE_BINDING;
       const oldEvent = {
         type: "config-changed",
         at: "2026-05-10T11:55:00.000Z",
@@ -1535,26 +1015,7 @@ describe("preload Apple device input routing", () => {
         }
         return undefined;
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       const callback = vi.fn();
       const unsubscribe = bridge.project.onStateEvent(callback);
       await vi.advanceTimersByTimeAsync(0);
@@ -1590,15 +1051,7 @@ describe("preload Apple device input routing", () => {
   it("resets a stale nonzero cursor when a runtime first reports an event epoch", async () => {
     vi.useFakeTimers();
     try {
-      const binding = {
-        kind: "remote",
-        key: "remote:target-1:project-1",
-        targetId: "target-1",
-        runtimeName: "Remote",
-        projectId: "project-1",
-        rootPath: "/remote/project",
-        displayName: "Project",
-      };
+      const binding = REMOTE_BINDING;
       const oldEvent = {
         type: "config-changed",
         at: "2026-05-10T11:55:00.000Z",
@@ -1654,26 +1107,7 @@ describe("preload Apple device input routing", () => {
         }
         return undefined;
       });
-      const on = vi.fn();
-      const removeListener = vi.fn();
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on, removeListener },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       const callback = vi.fn();
       const unsubscribe = bridge.project.onStateEvent(callback);
       await vi.advanceTimersByTimeAsync(0);
@@ -1729,26 +1163,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const pendingSwitch = bridge.project.switchToPath("/next");
     await expect(
       bridge.agentChat.send({ sessionId: "session-1", text: "hello" }),
@@ -1807,26 +1222,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.projectCloseCurrent) return closePromise;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     // Switching TO a remote project: the binding is transiently null, so the
     // in-flight remote open is what identifies the runtime as remote.
@@ -1914,26 +1310,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.agentChatGetEventHistory) return localSnapshot;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await bridge.remoteRuntime.openProject("target-1", "project-2");
     await bridge.project.closeCurrent();
 
@@ -1967,26 +1344,7 @@ describe("preload Apple device input routing", () => {
       if (channel === IPC.agentChatGetEventHistory) return localSnapshot;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const pendingSwitch = bridge.project.switchToPath("/next");
     await expect(
       bridge.agentChat.getEventHistory({ sessionId: "local-session" }),
@@ -2010,26 +1368,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const pendingSwitch = bridge.project.switchToPath("/next");
 
     await expect(
@@ -2066,26 +1405,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const pendingSwitch = bridge.project.switchToPath("/next");
 
     let listSettled = false;
@@ -2116,22 +1436,7 @@ describe("preload Apple device input routing", () => {
         if (channel === IPC.projectSwitchToPath) return new Promise(() => {});
         throw new Error(`unexpected IPC: ${channel}`);
       });
-      const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-        (globalThis as any).__bridgeName = name;
-        (globalThis as any).__adeBridge = value;
-      });
-      vi.doMock("electron", () => ({
-        contextBridge: { exposeInMainWorld },
-        ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-        webFrame: {
-          getZoomLevel: vi.fn(() => 0),
-          setZoomLevel: vi.fn(),
-          getZoomFactor: vi.fn(() => 1),
-        },
-      }));
-
-      await import("./preload");
-      const bridge = (globalThis as any).__adeBridge;
+      const { bridge } = await mountPreloadBridge(invoke);
       void bridge.project.switchToPath("/next");
 
       const pendingList = bridge.agentChat.drafts.list();
@@ -2186,26 +1491,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const pendingSwitch = bridge.project.switchToPath("/next");
 
     await expect(bridge.lanes.list()).resolves.toEqual([]);
@@ -2243,26 +1529,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.project.switchToPath("   ")).rejects.toThrow(/required/i);
 
     expect(invoke).not.toHaveBeenCalledWith(IPC.projectSwitchToPath, expect.anything());
@@ -2295,26 +1562,7 @@ describe("preload Apple device input routing", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((name: string, value: unknown) => {
-      (globalThis as any).__bridgeName = name;
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     const pendingSwitch = bridge.project.switchToPath("/next");
     // Read-only chat call must fall through to the IPC-backed read API
     // instead of rejecting because a project transition is in flight.
@@ -2330,17 +1578,6 @@ describe("preload Apple device input routing", () => {
 });
 
 describe("preload openRepo binding", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   it("restores the previous binding when openRepo is cancelled", async () => {
     const remoteRuntimeProjects: string[] = [];
     const invoke = vi.fn(async (channel: string, arg?: unknown) => {
@@ -2375,24 +1612,7 @@ describe("preload openRepo binding", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     await expect(bridge.lanes.list()).resolves.toEqual([]);
     await expect(bridge.project.openRepo()).resolves.toBeNull();
@@ -2402,17 +1622,6 @@ describe("preload openRepo binding", () => {
 });
 
 describe("preload remote project binding", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   it("keeps the latest remote project binding when openProject calls overlap", async () => {
     const bindingA = {
       kind: "remote",
@@ -2459,24 +1668,7 @@ describe("preload remote project binding", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     const slowOpen = bridge.remoteRuntime.openProject("target-1", "project-a");
     await bridge.remoteRuntime.openProject("target-1", "project-b");
@@ -2504,15 +1696,7 @@ describe("preload remote project binding", () => {
   });
 
   it("waits for remote project open before routing read-only project calls", async () => {
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     let resolveOpen: (value: typeof binding) => void = () => {};
     const remoteRuntimeProjects: string[] = [];
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
@@ -2532,24 +1716,7 @@ describe("preload remote project binding", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     const pendingOpen = bridge.remoteRuntime.openProject("target-1", "project-1");
     const pendingLaneList = bridge.lanes.list();
@@ -2586,21 +1753,7 @@ describe("preload remote project binding", () => {
       if (channel === IPC.syncGetStatus) return status;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.sync.getStatus()).resolves.toBe(status);
     expect(invoke).toHaveBeenCalledWith(IPC.localRuntimeCallSync, {
       rootPath: "/repo",
@@ -2622,15 +1775,7 @@ describe("preload remote project binding", () => {
 
   it("blocks mutating sync calls while a remote project switch is in flight", async () => {
     let resolveOpen: (value: unknown) => void = () => {};
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: null, binding };
@@ -2642,24 +1787,7 @@ describe("preload remote project binding", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     const pendingOpen = bridge.remoteRuntime.openProject("target-1", "project-2");
     await expect(bridge.sync.setPin({ pin: "123456" })).rejects.toThrow(
@@ -2676,15 +1804,7 @@ describe("preload remote project binding", () => {
 
   it("blocks file mutations while a remote project switch is in flight", async () => {
     let resolveOpen: (value: unknown) => void = () => {};
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: null, binding };
@@ -2696,24 +1816,7 @@ describe("preload remote project binding", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     const pendingOpen = bridge.remoteRuntime.openProject("target-1", "project-2");
     await expect(
@@ -2739,15 +1842,7 @@ describe("preload remote project binding", () => {
 
   it("blocks lane port lease allocation while a remote project switch is in flight", async () => {
     let resolveOpen: (value: unknown) => void = () => {};
-    const binding = {
-      kind: "remote",
-      key: "remote:target-1:project-1",
-      targetId: "target-1",
-      runtimeName: "Remote",
-      projectId: "project-1",
-      rootPath: "/remote/project",
-      displayName: "Project",
-    };
+    const binding = REMOTE_BINDING;
     const invoke = vi.fn(async (channel: string) => {
       if (channel === IPC.appGetWindowSession) {
         return { windowId: 1, project: null, binding };
@@ -2759,24 +1854,7 @@ describe("preload remote project binding", () => {
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     const pendingOpen = bridge.remoteRuntime.openProject("target-1", "project-2");
     await expect(bridge.lanes.portGetLease({ laneId: "lane-1", port: 5173 }))
@@ -2800,17 +1878,6 @@ describe("preload remote project binding", () => {
 // unpinned calls go, the failed front the renderer is told about, and what main
 // holds. A wrong answer sends a tab's calls to another machine's copy.
 describe("preload window binding interleavings", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   const local = (rootPath: string) => ({ kind: "local", key: `local:${rootPath}`, rootPath, displayName: rootPath });
   const remote = (projectId: string) => ({
     kind: "remote",
@@ -2972,14 +2039,7 @@ describe("preload window binding interleavings", () => {
     // Lets the preload finish what the answers started (a reopen it runs on its own).
     const settle = async () => {
       for (let turn = 0; turn < 20; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
-    };
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld: (_name: string, value: unknown) => { (globalThis as any).__adeBridge = value; } },
-      ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-      webFrame: { getZoomLevel: vi.fn(() => 0), setZoomLevel: vi.fn(), getZoomFactor: vi.fn(() => 1) },
-    }));
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    };    const { bridge } = await mountPreloadBridge(invoke);
     await bridge.app.getWindowSession();
 
     const presses: Promise<unknown>[] = [];
@@ -3026,17 +2086,9 @@ describe("preload window binding interleavings", () => {
 });
 
 describe("per-chat runtime routing", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
   afterEach(() => {
     vi.useRealTimers();
     vi.clearAllTimers();
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
   });
 
   const machineA = {
@@ -3106,27 +2158,7 @@ describe("per-chat runtime routing", () => {
       if (channel === IPC.agentChatDraftsDelete) return true;
       throw new Error(`unexpected IPC: ${channel} ${JSON.stringify(arg)}`);
     });
-    const exposeInMainWorld = vi.fn((_name: string, value: unknown) => {
-      (globalThis as any).__adeBridge = value;
-    });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    vi.doMock("electron", () => ({
-      contextBridge: { exposeInMainWorld },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-    await import("./preload");
-    return {
-      bridge: (globalThis as any).__adeBridge,
-      invoke,
-      on,
-      removeListener,
-    };
+    return mountPreloadBridge(invoke);
   }
 
   it("surfaces PR runtime outages instead of treating them as missing actions", async () => {
@@ -4090,17 +3122,6 @@ describe("preload built-in browser loopback tunneling", () => {
     displayName: "repo-a",
   };
 
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   async function loadBridge(options: { holdForwards?: boolean } = {}) {
     let forwardCalls = 0;
     let localPort = 52413;
@@ -4128,30 +3149,14 @@ describe("preload built-in browser loopback tunneling", () => {
       }
       return { ok: true };
     });
-    vi.doMock("electron", () => ({
-      contextBridge: {
-        exposeInMainWorld: vi.fn((_name: string, value: unknown) => {
-          (globalThis as any).__adeBridge = value;
-        }),
-      },
-      ipcRenderer: {
-        invoke,
-        on: vi.fn((channel: string, listener: (event: unknown, payload: unknown) => void) => {
-          const existing = listeners.get(channel) ?? [];
-          existing.push(listener);
-          listeners.set(channel, existing);
-        }),
-        removeListener: vi.fn(),
-      },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-    await import("./preload");
+    const on = vi.fn((channel: string, listener: (event: unknown, payload: unknown) => void) => {
+      const existing = listeners.get(channel) ?? [];
+      existing.push(listener);
+      listeners.set(channel, existing);
+    });
+    const { bridge } = await mountPreloadBridge(invoke, { on });
     return {
-      bridge: (globalThis as any).__adeBridge,
+      bridge,
       invoke,
       forwardCalls: () => forwardCalls,
       setLocalPort: (port: number) => {
@@ -4222,17 +3227,6 @@ describe("preload built-in browser loopback tunneling", () => {
 });
 
 describe("preload provider API credential bridge", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    delete (globalThis as any).__adeBridge;
-  });
-
-  afterEach(() => {
-    vi.resetModules();
-    vi.doUnmock("electron");
-    delete (globalThis as any).__adeBridge;
-  });
-
   const summary = {
     provider: "anthropic",
     credentialId: "default",
@@ -4243,22 +3237,6 @@ describe("preload provider API credential bridge", () => {
     updatedAt: "2026-09-01T00:00:00.000Z",
     maskedTail: "••••3c1x",
   };
-
-  function mockElectron(invoke: ReturnType<typeof vi.fn>) {
-    vi.doMock("electron", () => ({
-      contextBridge: {
-        exposeInMainWorld: vi.fn((_name: string, value: unknown) => {
-          (globalThis as any).__adeBridge = value;
-        }),
-      },
-      ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-  }
 
   it("routes every call at local IPC, and never at a remote runtime", async () => {
     // The store desktop main writes is THIS machine's Electron safeStorage, so
@@ -4278,9 +3256,7 @@ describe("preload provider API credential bridge", () => {
       if (channel === IPC.apiCredentialsRemove) return undefined;
       throw new Error(`unexpected IPC: ${channel}`);
     });
-    mockElectron(invoke);
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge } = await mountPreloadBridge(invoke);
 
     await expect(bridge.apiCredentials.list()).resolves.toEqual([summary]);
     await expect(bridge.apiCredentials.get({ provider: "anthropic" })).resolves.toEqual(summary);
@@ -4345,24 +3321,7 @@ describe("preload provider API credential bridge", () => {
       if (channel === IPC.runtimeEventsRelease) return { ok: true };
       return null;
     });
-    const on = vi.fn();
-    const removeListener = vi.fn();
-    vi.doMock("electron", () => ({
-      contextBridge: {
-        exposeInMainWorld: (_name: string, value: unknown) => {
-          (globalThis as any).__adeBridge = value;
-        },
-      },
-      ipcRenderer: { invoke, on, removeListener },
-      webFrame: {
-        getZoomLevel: vi.fn(() => 0),
-        setZoomLevel: vi.fn(),
-        getZoomFactor: vi.fn(() => 1),
-      },
-    }));
-
-    await import("./preload");
-    const bridge = (globalThis as any).__adeBridge;
+    const { bridge, on } = await mountPreloadBridge(invoke);
     const offBinding = bridge.app.onProjectBindingChanged(() => {});
     // Settle initial active binding to remoteBinding.
     await bridge.app.getWindowSession();

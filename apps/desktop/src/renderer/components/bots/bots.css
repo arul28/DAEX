@@ -387,6 +387,24 @@
   opacity: 0.72;
   cursor: default;
 }
+/* The size of a scout's DAEX Cloud computer, under the home that needs one. */
+.ade-scout-size {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
+}
+/* The composer's size chip is quiet; here it is the row's one control. */
+.ade-scout-size-button [data-ade-cloud-size]:not(:disabled) {
+  color: var(--color-fg);
+  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
+  border-color: color-mix(in srgb, var(--color-fg) 16%, transparent);
+}
+.ade-scout-size-button [data-ade-cloud-size]:not(:disabled):hover {
+  background: color-mix(in srgb, var(--color-fg) 13%, transparent);
+}
 .ade-bot-cloud-note {
   display: flex;
   align-items: center;

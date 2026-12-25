@@ -1,7 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   handleAccountSettingsRoute,
@@ -9,88 +5,27 @@ import {
   MAX_SETTINGS_PER_READ,
 } from "../src/accountSettings";
 import type { AttentionRelayEnv } from "../src/attentionShared";
-
-// Vitest 0.34 resolves bare specifiers through Vite, which cannot see
-// `node:sqlite`. `createRequire` loads the builtin directly.
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string) => {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      get(...values: never[]): unknown;
-      all(...values: never[]): unknown[];
-      run(...values: never[]): { changes?: number | bigint };
-    };
-  };
-};
-type DatabaseSync = InstanceType<typeof DatabaseSync>;
+import { sqliteD1 } from "./sqliteD1";
 
 /**
- * These run the REAL migration against real SQLite rather than a hand-matched
+ * These run the REAL migrations against real SQLite rather than a hand-matched
  * fake, because most of what is worth testing here is the SQL itself: the
  * upsert's conflict target, the `updated_at > ?` cursor, and the primary key
  * that makes last-writer-wins per key rather than per account. A fake that
  * pattern-matches the query string would agree with any of those being wrong.
  */
 
-const MIGRATION = fs.readFileSync(
-  path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "..",
-    "migrations",
-    "0008_account_settings.sql",
-  ),
-  "utf8",
-);
-
-/** The slice of D1's surface this module uses, over node:sqlite. */
-function createDatabase(): { db: D1Database; raw: DatabaseSync } {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec(MIGRATION);
-
-  const prepare = (sql: string) => {
-    let bound: unknown[] = [];
-    const statement = {
-      bind(...values: unknown[]) {
-        bound = values;
-        return statement;
-      },
-      async first<T>(): Promise<T | null> {
-        return (raw.prepare(sql).get(...(bound as never[])) ?? null) as T | null;
-      },
-      async all<T>(): Promise<{ results: T[] }> {
-        return { results: raw.prepare(sql).all(...(bound as never[])) as T[] };
-      },
-      async run() {
-        const result = raw.prepare(sql).run(...(bound as never[]));
-        return { success: true, meta: { changes: Number(result.changes ?? 0) } };
-      },
-    };
-    return statement;
-  };
-
-  const db = {
-    prepare,
-    async batch(statements: Array<{ run(): Promise<unknown> }>) {
-      const results = [];
-      for (const statement of statements) results.push(await statement.run());
-      return results;
-    },
-  } as unknown as D1Database;
-
-  return { db, raw };
-}
-
 const USER = "user_ada";
 const OTHER_USER = "user_grace";
 
 describe("account settings store", () => {
-  let db: D1Database;
-  let raw: DatabaseSync;
+  let raw: ReturnType<typeof sqliteD1>["native"];
   let env: AttentionRelayEnv;
 
   beforeEach(() => {
-    ({ db, raw } = createDatabase());
-    env = { DB: db } as AttentionRelayEnv;
+    const { DB, native } = sqliteD1();
+    raw = native;
+    env = { DB } as AttentionRelayEnv;
   });
 
   async function call(

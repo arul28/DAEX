@@ -19,7 +19,7 @@
  * server's own persistent grant.
  */
 import { attachAgentCard, buildMcpElicitationAgentCard } from "../../../shared/agentCard";
-import { readRecord } from "../../../shared/readRecord";
+import { readRecord } from "../../../shared/guards";
 import type { PendingInputQuestion, PendingInputRequest, PendingInputSource } from "../../../shared/types";
 
 function readString(value: unknown): string | null {

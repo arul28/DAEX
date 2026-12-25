@@ -5265,6 +5265,7 @@ function renderEvent(
     return (
       <AdeCard
         card={card}
+        runtimePin={options?.runtimePin ?? null}
         onAction={(actionId) => dispatchAdeCardAction(card, actionId, options?.sessionId ?? null)}
       />
     );

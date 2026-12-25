@@ -188,7 +188,6 @@ input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--projec
   box-shadow: none;
 }
 .ade-dialog-panel.ade-project-panel > div > .ade-notice-btn { min-height: 34px; }
-.ade-project-symbol { color: var(--project-accent); }
 .ade-project-ok { color: var(--project-live); }
 
 .ade-project-input-wrap { position: relative; display: flex; flex: 1; min-width: 0; align-items: center; color: var(--project-accent); }
@@ -205,7 +204,7 @@ input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--projec
   font-size: 14px;
 }
 .ade-project-input:disabled { opacity: .65; }
-.ade-project-input.font-mono, .ade-project-folders .kit-input.font-mono { font: 12.5px var(--font-mono); }
+.ade-project-input.font-mono { font: 12.5px var(--font-mono); }
 .ade-project-input-wrap .ade-project-input { padding-left: 39px; }
 /* A placeholder is quieter than a value, so an empty field reads as empty. */
 :is(.ade-project-form, .ade-project-repo-form) input::placeholder { color: var(--kit-text-3); opacity: 1; }
@@ -351,21 +350,12 @@ input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--projec
   box-shadow: 0 0 0 2px var(--project-surface), 0 0 9px color-mix(in srgb, var(--project-live) 40%, transparent);
 }
 .ade-project-tick { margin: 0; flex: none; width: 16px; height: 16px; cursor: inherit; accent-color: var(--project-accent); }
-.ade-project-folders [role="radio"] { min-height: 42px; border-radius: 9px; text-align: left; }
 .ade-project-form label.ade-project-machine:has(input:checked),
-.ade-project-folders [aria-checked="true"], .ade-project-form .ade-project-browse[aria-expanded="true"] {
+.ade-project-form .ade-project-browse[aria-expanded="true"] {
   background: color-mix(in srgb, var(--project-focus) 12%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--project-focus) 40%, transparent);
 }
-/* Where a folder or new project is, and where copies go: two quiet lines,
-   a label column and its controls, no boxed list. */
-.ade-project-route {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  align-items: center;
-  gap: 10px 18px;
-  padding: 2px 0 6px;
-}
+/* Where a folder or new project is: a quiet picker, no boxed list. */
 .ade-project-source { position: relative; display: inline-flex; align-items: center; justify-self: start; min-width: 0; color: var(--color-fg); }
 .ade-project-source select {
   appearance: none;
@@ -395,34 +385,6 @@ input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--projec
   background: var(--project-live);
 }
 .ade-project-source-caret { position: absolute; right: 10px; pointer-events: none; color: var(--kit-text-3); }
-.ade-project-route-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.ade-project-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 220px;
-  height: 30px;
-  padding: 0 12px 0 10px;
-  border: 1px dashed var(--project-edge);
-  border-radius: 8px;
-  background: transparent;
-  font: 500 12.5px/1 var(--font-sans);
-  color: var(--kit-text-2);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color .15s var(--project-ease), border-color .15s var(--project-ease), color .15s var(--project-ease);
-}
-.ade-project-chip:hover:enabled { color: var(--color-fg); border-color: color-mix(in srgb, var(--color-fg) 26%, transparent); }
-.ade-project-chip[aria-pressed="true"] {
-  border-style: solid;
-  border-color: color-mix(in srgb, var(--project-focus) 60%, transparent);
-  background: color-mix(in srgb, var(--project-focus) 20%, transparent);
-  color: var(--color-fg);
-}
-.ade-project-chip:disabled { opacity: .5; cursor: default; }
-.ade-project-chip > svg { flex: none; }
-.ade-project-chip-mark { color: var(--project-accent); }
-.ade-project-route-note { font-size: 12px; color: var(--kit-text-3); }
 
 .ade-project-success {
   position: relative;
@@ -470,7 +432,7 @@ input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--projec
     .ade-project-repos, .ade-project-connect, .ade-dialog-body > .ade-gh-publish-body {
       animation: project-enter 270ms var(--project-ease) backwards;
     }
-    .ade-project-tick:checked, .ade-project-ok, .ade-project-folders [aria-checked="true"] .ade-project-symbol {
+    .ade-project-tick:checked, .ade-project-ok {
       animation: project-check 300ms var(--project-ease) backwards;
     }
     .ade-project-success { animation: project-check 450ms var(--project-ease) backwards; }

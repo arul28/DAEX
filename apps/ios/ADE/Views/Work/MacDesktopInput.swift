@@ -244,7 +244,10 @@ struct MacDesktopTrackpadInterpreter {
     )
 
     var intents: [MacDesktopTrackpadIntent] = []
-    if kind == .undecided, travel > Self.tapSlop {
+    // A slow single-finger stroke used to lose the first seven points
+    // entirely. Keep the wider threshold for scrolling and double-tap drag.
+    let threshold: CGFloat = maxFingers == 1 && !secondTouch ? 3 : Self.tapSlop
+    if kind == .undecided, travel > threshold {
       if maxFingers >= 2 {
         kind = .scroll
       } else if secondTouch {
@@ -252,6 +255,10 @@ struct MacDesktopTrackpadInterpreter {
         intents.append(.dragBegan)
       } else {
         kind = .pointer
+        if let location = touches.values.first {
+          dx = location.x - startLocation.x
+          dy = location.y - startLocation.y
+        }
       }
     }
     switch kind {
@@ -622,7 +629,9 @@ func macDesktopWireModifiers(_ flags: UIKeyModifierFlags) -> [String] {
 
 // MARK: - Ordered sender
 
-/// Every takeover input goes through here, one call at a time and in order.
+/// Hover moves can overlap while awaiting replies. On ordered hosts, wheel
+/// events can also overlap. Absolute clicks can skip redundant trailing
+/// hover positions, but must preserve scroll deltas and held movement.
 ///
 /// Pointer moves coalesce to the latest point, and back-to-back scrolls the
 /// same way and typed text merge, so a slow link sends less rather than
@@ -636,7 +645,8 @@ final class MacDesktopInputSender {
   private let laneId: String
   private let controllerId: String
   private weak var holder: MacDesktopControlHolder?
-  private let queue = LiveInputQueue<MacDesktopControlEvent>()
+  private let queue: LiveInputQueue<MacDesktopControlEvent>
+  var orderedClicks: Bool
   private let send: @MainActor (String, [String: Any]) async throws -> Void
   /// Bumped by `cancelAll`, so an answer from before it reports nothing.
   private var generation = 0
@@ -652,25 +662,82 @@ final class MacDesktopInputSender {
     laneId: String,
     controllerId: String,
     holder: MacDesktopControlHolder,
+    orderedClicks: Bool = false,
     send: @escaping @MainActor (String, [String: Any]) async throws -> Void
   ) {
     self.laneId = laneId
     self.controllerId = controllerId
     self.holder = holder
+    // Physical streams can have 200 ms of replies in flight at 60 Hz.
+    // The queue still merges unsent moves and preserves action barriers.
+    queue = LiveInputQueue(maxPipelinedInFlight: holder.physicalShare ? 12 : 6)
+    self.orderedClicks = orderedClicks
     self.send = send
   }
 
   func enqueue(_ event: MacDesktopControlEvent) {
     guard holder?.controlling == true else { return }
     let replacesPrevious: Bool
-    if case .move = event { replacesPrevious = true } else { replacesPrevious = false }
-    queue.enqueue(event, replacesPrevious: replacesPrevious, merge: Self.merge, send: { [weak self] next in
+    let hasAbsoluteTarget: Bool
+    switch event {
+    case .move:
+      replacesPrevious = true
+      hasAbsoluteTarget = false
+    case .click, .press:
+      replacesPrevious = false
+      hasAbsoluteTarget = true
+    case .drag:
+      replacesPrevious = false
+      hasAbsoluteTarget = holder?.physicalShare == true
+    default:
+      replacesPrevious = false
+      hasAbsoluteTarget = false
+    }
+    // The press relay updates the holder synchronously between gestures.
+    let noHeldButton = holder?.pressOutstanding == false
+    // Ordered physical hosts serialize these calls on the same connection. Submit the
+    // press and moves without waiting one round trip per point. The lift
+    // follows the final move and blocks the next gesture until answered.
+    let orderedDrag = orderedClicks && holder?.physicalShare == true
+    let motion = replacesPrevious && (noHeldButton || orderedDrag)
+    let down: Bool
+    let up: Bool
+    switch event {
+    case .buttonDown: down = orderedDrag; up = false
+    case .buttonUp: down = false; up = orderedDrag
+    default: down = false; up = false
+    }
+    // Physical hosts process input in wire order. Wheel deltas can overlap
+    // without waiting a round trip per step. Unlike hovers they are never discarded.
+    let wheel: Bool
+    if case .scroll = event { wheel = orderedClicks && noHeldButton } else { wheel = false }
+    let orderedTarget = orderedClicks && hasAbsoluteTarget && noHeldButton
+    // A click carries its own position and completes on the host in wire
+    // order. Let the next hover follow it without a round-trip pause.
+    // A whole drag or a held-button release still ends the pipeline.
+    let orderedClick: Bool
+    switch event {
+    case .click, .press: orderedClick = orderedTarget && holder?.physicalShare == true
+    default: orderedClick = false
+    }
+    let queuedAt = ProcessInfo.processInfo.systemUptime
+    queue.enqueue(
+      event,
+      replacesPrevious: replacesPrevious && noHeldButton,
+      pipelineable: motion || wheel || down || orderedClick,
+      followsPipelined: orderedTarget || up,
+      discardsTrailingPipelined: orderedTarget,
+      merge: Self.merge,
+      send: { [weak self] next in
       guard let self else { return }
       guard self.holder?.controlling == true else {
         self.cancelAll()
         return
       }
-      let call = MacDesktopControlWire.call(laneId: self.laneId, controllerId: self.controllerId, event: next)
+      var call = MacDesktopControlWire.call(laneId: self.laneId, controllerId: self.controllerId, event: next)
+      if self.holder?.machineDesktop != nil {
+        call["queueMs"] = (ProcessInfo.processInfo.systemUptime - queuedAt) * 1000
+      }
       let generation = self.generation
       let isDown: Bool
       let isHeld: Bool
@@ -743,7 +810,10 @@ func macDesktopInputLostLease(_ error: Error) -> Bool {
   let nsError = error as NSError
   let code = (nsError.userInfo["ADEErrorCode"] as? String ?? "").uppercased()
   let message = nsError.localizedDescription.uppercased()
-  let codes = ["MAC_DESKTOP_INPUT_LEASE_REQUIRED", "MAC_DESKTOP_USER_HAS_CONTROL", "MAC_DESKTOP_LEASE_HELD_BY_OTHER", "WINDOWS_DESKTOP_HELD"]
+  let codes = [
+    "MAC_DESKTOP_INPUT_LEASE_REQUIRED", "MAC_DESKTOP_USER_HAS_CONTROL", "MAC_DESKTOP_LEASE_HELD_BY_OTHER",
+    "MACHINE_DESKTOP_LEASE_REQUIRED", "MACHINE_DESKTOP_LEASE_HELD", "WINDOWS_DESKTOP_HELD"
+  ]
   return codes.contains { code.contains($0) || message.hasPrefix($0) }
 }
 
@@ -797,21 +867,11 @@ final class MacDesktopTouchView: UIView {
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
     if let onTimed { return onTimed(.moved, timed(touches, with: event)) }
-    // Coalesced touches give the stroke at the screen's full sample rate,
-    // which is what makes a slow stroke land on the point it was aimed at.
-    // Only the last sample of each finger is applied, after the earlier
-    // ones in order.
-    var steps: [[MacDesktopTouchSample]] = []
-    for touch in touches {
-      let id = ObjectIdentifier(touch).hashValue
-      let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
-      for (index, sample) in coalesced.enumerated() {
-        if steps.count <= index { steps.append([]) }
-        steps[index].append(MacDesktopTouchSample(id: id, location: sample.location(in: self)))
-      }
-    }
-    let time = event?.timestamp ?? ProcessInfo.processInfo.systemUptime
-    for step in steps { onMoved?(step, time) }
+    // UIKit already batches the hardware samples for this update. Commit
+    // the latest position of each finger together. Replaying the history
+    // with one timestamp distorts pointer speed and publishes extra moves.
+    let time = touches.map(\.timestamp).max() ?? event?.timestamp ?? ProcessInfo.processInfo.systemUptime
+    onMoved?(samples(touches), time)
   }
 
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {

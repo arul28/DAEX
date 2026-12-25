@@ -3,6 +3,7 @@ import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
+import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
 import type { CloudPlanId } from "./billingPaths";
 
 /**
@@ -430,7 +431,18 @@ export const cloudInstanceMacViewPath = (instanceId: string): string => `${CLOUD
 /** `/cloud/sessions/:machine/:session`. */
 export const cloudSessionPath = (machineKey: string, sessionId: string): string =>
   `${CLOUD_PATHS.sessions}/${encodeURIComponent(machineKey)}/${encodeURIComponent(sessionId)}`;
-/** `/cloud/mentions/:machine`: `PUT` (the computer, at rest) or `GET ?project=&lane=&since=` (any of the person's clients). */
+/**
+ * The query field that asks `GET /cloud/mentions/:machine` for one part of the
+ * saved copy. `part=models`: `CloudMentionModelsAnswer`. A server from before
+ * it ignores the field and answers the whole copy (`{ snapshot }`), so a
+ * client reads both (`expandCloudSavedModels`).
+ */
+export const CLOUD_MENTIONS_PART_QUERY = "part";
+/** `models` is null when the computer saved no model list (an older DAEX). */
+export type CloudMentionModelsAnswer =
+  | { unchanged: true; savedAt: number }
+  | { unchanged?: false; savedAt: number; models: CloudSavedModelsCompact | null };
+/** `/cloud/mentions/:machine`: `PUT` (the computer, at rest) or `GET ?project=&lane=&since=&part=` (any of the person's clients). */
 export const cloudMentionsPath = (machineKey: string): string => `${CLOUD_PATHS.mentions}/${encodeURIComponent(machineKey)}`;
 /** `/cloud/git/:machine/:lane`. */
 export const cloudGitPath = (machineKey: string, laneId: string): string =>
@@ -3146,6 +3158,10 @@ export type CloudSessionRowInput = {
   projectId: string | null;
   /** The chat that started it, when an agent did. */
   parentChatId: string | null;
+  /** Spawn lineage (`subagent` or `peer`) for CLI subagents; null/omitted from older computers. */
+  spawnKind?: "subagent" | "peer" | null;
+  /** Owning chat session id for an attached shell (may be `remote:<device>:<chat>`); null/omitted from older computers. */
+  chatSessionId?: string | null;
   /** `running` or `exited`, as the computer last saw it. */
   status: string | null;
   lastActivityAt: string | null;
@@ -3181,6 +3197,37 @@ export const CLOUD_GIT_SUMMARY_MAX_BYTES = 64 * 1024;
 
 export type CloudGitChangedFile = { path: string; status: string; added: number; removed: number };
 
+/** Pull requests kept for one lane. */
+export const CLOUD_LANE_MAX_PRS = 10;
+/** Chat ids kept in each link list of one pull request, the newest. */
+export const CLOUD_LANE_PR_MAX_CHATS = 20;
+
+/**
+ * One pull request of a cloud lane, known with no computer awake. It is a
+ * bookmark: GitHub has the live state, by repository and number. The computer
+ * saves every field; the account's own records know fewer of them, so each
+ * field but the number and the repository can be null.
+ */
+export type CloudLanePr = {
+  number: number;
+  title: string | null;
+  state: CloudLaneWork["prState"];
+  /** The repository the pull request is in (its base), not the fork its head can be in. */
+  repoOwner: string;
+  repoName: string;
+  /** Null: unknown, never "another branch". */
+  headBranch: string | null;
+  baseBranch: string | null;
+  /** `owner/name` of the head's repository; differs from `repoOwner/repoName` for a fork. Null: unknown. */
+  headRepoFullName: string | null;
+  /** GitHub's own change time (ms), as last read. */
+  updatedAt: number | null;
+  /** Links of the lane's chats, as `PrSummary` has them; left out when there are none. At most `CLOUD_LANE_PR_MAX_CHATS` each. */
+  chatSessionIds?: string[];
+  crossLaneChatSessionIds?: string[];
+  dismissedChatSessionIds?: string[];
+};
+
 /** What the computer read of one lane at rest. */
 export type CloudGitSummaryInput = {
   branch: string | null;
@@ -3192,6 +3239,12 @@ export type CloudGitSummaryInput = {
   /** At most `CLOUD_GIT_MAX_CHANGED`; `truncated` when there were more. */
   changed: CloudGitChangedFile[];
   truncated: boolean;
+  /**
+   * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`; empty when it has
+   * none. A computer that is older, or that could not read them, leaves the
+   * key out: that says nothing about them, and the server keeps the saved list.
+   */
+  prs?: CloudLanePr[];
   /** When the computer read it (ms): an older read never replaces a newer one. */
   checkedAt: number;
 };
@@ -3204,8 +3257,8 @@ export type CloudGitSummary = CloudGitSummaryInput & {
   updatedAt: number;
 };
 
-/** The overview's form: counts only, no file list. */
-export type CloudGitSummaryCounts = Omit<CloudGitSummary, "changed"> & { changedCount: number; added: number; removed: number };
+/** The overview's form: counts only, no file list. The lane's pull requests are in `CloudLaneOverview.prs`. */
+export type CloudGitSummaryCounts = Omit<CloudGitSummary, "changed" | "prs"> & { changedCount: number; added: number; removed: number };
 
 /** `PUT /cloud/git/:m/:lane`. */
 export type CloudGitSummaryUpload = { instanceId: string; projectKey: string | null; summary: CloudGitSummaryInput };
@@ -3278,6 +3331,13 @@ export type CloudLaneOverview = {
   computer: CloudComputerTruth | null;
   withoutComputer: Pick<CloudLaneWithoutComputer, "reason" | "since" | "formerInstanceId" | "sizeId"> | null;
   prState: CloudLaneWork["prState"];
+  /**
+   * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: the one of its
+   * Upstream task when the computer saved no row for it, then what the computer
+   * saved, or (for a computer that saves none yet) the number in the account's
+   * lane index. Older servers leave it out.
+   */
+  prs?: CloudLanePr[];
 };
 
 export type CloudProjectOverview = {
@@ -4072,9 +4132,9 @@ export type CloudMachineLaunchFacts = {
 };
 
 /**
- * `POST /cloud/launches` with `kind: "bot"`: a bot's own Small computer (DAEX
- * Scouts; `bot` in code). No repository, no lane, no chat: the computer
- * joins, its brain's bots scope restores the bot from its account copy and
+ * `POST /cloud/launches` with `kind: "bot"`: a bot's own computer (DAEX
+ * Scouts; `bot` in code), Small unless `sizeId` names another size. No
+ * repository, no lane, no chat: the computer joins, its brain's bots scope restores the bot from its account copy and
  * writes `bots.home.<botId>`. Every plan may launch one, Free too; a bot
  * computer counts toward the plan's `computerLimit` like any other
  * computer (owner, 2026-12-03). One live computer per bot: a second

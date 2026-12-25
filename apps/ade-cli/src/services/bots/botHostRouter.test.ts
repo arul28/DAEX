@@ -490,7 +490,7 @@ describe("asks kept for a resting cloud home", () => {
   it("handles gone cloud computer relaunch, adProof, per-message cancel, and retry preservation", async () => {
     const { CLOUD_BOT_COMPUTER_GONE_CODE } = await import("../../../../account-directory/src/cloud/contract");
     const person = { role: "cto" as const, userClient: true, remoteBrain: false };
-    const deadHome = cloudHome({ instanceId: "i-dead", deviceId: "device-dead", machineKey: "machine-dead" });
+    const deadHome = { ...cloudHome({ instanceId: "i-dead", deviceId: "device-dead", machineKey: "machine-dead" }), sizeId: "medium" } as BotHome;
     const startLaunchCalls: Array<Record<string, unknown>> = [];
     let failLaunch: Error | null = null;
     let launchState: string = "starting";
@@ -520,8 +520,9 @@ describe("asks kept for a resting cloud home", () => {
       person,
     );
     expect(first).toMatchObject({ started: true, launchId: "launch-a" });
-    expect(bots.get(SCOUT)!.home).toMatchObject({ kind: "cloud", instanceId: null, deviceId: null, machineKey: null });
-    expect(startLaunchCalls[0]).toMatchObject({ launchId: "launch-a", kind: "bot", adProof: { chatId: "launch-a", messageId: "send-1" } });
+    // The size the person picked outlives the deleted computer: the new one is asked for at that size.
+    expect(bots.get(SCOUT)!.home).toMatchObject({ kind: "cloud", instanceId: null, deviceId: null, machineKey: null, sizeId: "medium" });
+    expect(startLaunchCalls[0]).toMatchObject({ launchId: "launch-a", kind: "bot", sizeId: "medium", adProof: { chatId: "launch-a", messageId: "send-1" } });
 
     // Second held message while booting shares the live launch and is listed with clientSendId.
     await router.call(

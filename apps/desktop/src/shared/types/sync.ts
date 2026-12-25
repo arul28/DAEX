@@ -2159,6 +2159,8 @@ export type SyncHelloErrorPayload =
        * revokes the share).
        */
       code:
+        // A fresh proof after clock correction can use the same pairing.
+        | "clock_skew"
         | "auth_failed"
         | "repair_required"
         | "account_not_signed_in"
@@ -2910,10 +2912,13 @@ export type SyncMacDesktopStreamRecordPayload = {
    * on receipt of the envelope, before base64 or video decoding.
    */
   ackId?: number;
-  kind: "config" | "frame";
+  /** Audio has a separate sequence and no video acknowledgement. */
+  kind: "config" | "frame" | "audio";
   keyframe: boolean;
   /** Microseconds since the subscription attached; monotonic per subscription. */
   timestampUs: number;
+  /** Host monotonic clock shared with the physical input reply. Never compare to a phone clock. */
+  hostSentMs?: number;
   data: string;
 };
 
@@ -2935,6 +2940,15 @@ export type SyncMacDesktopStreamEndedPayload = {
 
 /** The `macDesktop.streamSubscribe` reply. */
 export type SyncMacDesktopStreamSubscribeResult = {
+  /** Full Mac displays only. Mono 24 kHz PCM16LE. */
+  systemAudioAvailable?: boolean;
+  orderedInput?: boolean;
+  /** The physical Mac display accepts a live left-button drag. */
+  liveDrag?: boolean;
+  /** Actual mode of a display that accepts in-place changes from its controller. */
+  displayMode?: "virtual" | "shared";
+  canSetCursor?: boolean;
+  systemAudioEnabled?: boolean;
   ok: true;
   width: number | null;
   height: number | null;

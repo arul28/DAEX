@@ -19,7 +19,6 @@ import {
 } from "./handoffNamingContext";
 import { AGENT_CARD_LABELS, attachAgentCard, buildPlanApprovalRequest, deriveAgentCard, planAnswerApproves } from "../../../shared/agentCard";
 import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
-import { StringDecoder } from "node:string_decoder";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
@@ -104,7 +103,6 @@ import {
 import { PROVIDER_IMPORT_RULES } from "../../../shared/externalSessionPolicy";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -1437,6 +1435,7 @@ import {
   isCtoReviewMessage,
   newCtoQuietTurnState,
   noteCtoSteerStarted,
+  ctoUnansweredPreviews,
   resolveCtoFinalReplyTarget,
   startCtoQuietTurn,
   stepCtoQuietTurn,
@@ -1947,7 +1946,6 @@ import {
   sanitizePortableGitRemote,
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity, resolveGithubSshAliasUrl } from "../github/githubSshAlias";
-import { stripAnsi } from "../../../shared/ansiStrip";
 import { foldCtoPreferenceProvider, type createCtoStateService, type CtoMemoryContextSectionId } from "../cto/ctoStateService";
 import type { CtoMemoryService, CtoTidyMergeRunner } from "../cto/ctoMemoryService";
 import { TIDY_MERGE_JSON_SCHEMA } from "../cto/ctoMemoryTidy";
@@ -2029,6 +2027,7 @@ import { inspectLocalProvider } from "../ai/localModelDiscovery";
 import { resolveDroidExecutable } from "../ai/droidExecutable";
 import { PI_ROUTE_PROVIDER_ID } from "./harnessRouteLaunch";
 import { checkKimiWindowsPrerequisites, resolveAcpExecutable } from "../ai/acpExecutables";
+import { findWindowsGitBash } from "../ai/windowsGitBash";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
 import { AcpConnectionClosedError } from "./acpHost/acpConnection";
@@ -2108,7 +2107,7 @@ import {
 import { devinDirectoryStatus } from "./devinCloudDirectory";
 import { syncCloudLaneMirror } from "../lanes/cloudLaneMirror";
 import { devinCloudAcpSessionId, devinCloudBareSessionId } from "./acpHost/acpDialects/devinCloud";
-import { ANTIGRAVITY_GOAL_STOP_MESSAGE, takeAntigravityGoalMarkers } from "./acpHost/acpDialects/antigravity";
+import { ANTIGRAVITY_GOAL_STOP_MESSAGE, antigravityWorktreeGitGuidance, takeAntigravityGoalMarkers } from "./acpHost/acpDialects/antigravity";
 import {
   applyPersistedAcpModelCatalogsAsync,
   buildLiveAcpModelDescriptors,
@@ -6793,40 +6792,6 @@ function uniqueNonEmpty(values: Array<string | null | undefined>, limit = values
   return result;
 }
 
-type ClaudeBackgroundJobState = {
-  state?: string;
-  detail?: string;
-  tempo?: string;
-  output?: unknown;
-  intent?: string;
-  sessionId?: string;
-  resumeSessionId?: string;
-  daemonShort?: string;
-  cwd?: string;
-  updatedAt?: string;
-  linkScanPath?: string;
-};
-
-type ClaudeDaemonRequest = {
-  proto?: number;
-  op: string;
-  short?: string;
-  text?: string;
-};
-
-type ClaudeDaemonResponse = {
-  ok?: boolean;
-  op?: string;
-  jobs?: Array<Record<string, unknown>>;
-  error?: string;
-  code?: string;
-  short?: string;
-  alive?: boolean;
-  present?: boolean;
-};
-
-const MAX_CLAUDE_DAEMON_RESPONSE_BYTES = 1024 * 1024;
-
 /** A live CLI's screen is read for a report once two reads this far apart match, at most this many more times. */
 const CLI_TAIL_SETTLE_INTERVAL_MS = 300;
 const CLI_TAIL_SETTLE_READS = 5;
@@ -6835,272 +6800,10 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function claudeConfigDir(): string {
-  const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
-  return configured?.length ? configured : path.join(os.homedir(), ".claude");
-}
-
-function claudeBackgroundJobStatePath(short: string): string {
-  return path.join(claudeConfigDir(), "jobs", short, "state.json");
-}
-
-function readClaudeBackgroundJobState(short: string | null | undefined): ClaudeBackgroundJobState | null {
-  const normalizedShort = trimLine(short);
-  if (!normalizedShort) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(claudeBackgroundJobStatePath(normalizedShort), "utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed as ClaudeBackgroundJobState;
-  } catch {
-    return null;
-  }
-}
-
 function normalizeClaudeBackgroundShort(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return /^[A-Za-z0-9_-]{4,64}$/.test(trimmed) ? trimmed : null;
-}
-
-function parseClaudeBackgroundShort(text: string): string | null {
-  const cleaned = stripAnsi(text);
-  const backgrounded = cleaned.match(/backgrounded\s*[·•]\s*([A-Za-z0-9_-]{4,64})/i);
-  if (backgrounded?.[1]) return backgrounded[1];
-  const attach = cleaned.match(/\bclaude\s+attach\s+([A-Za-z0-9_-]{4,64})\b/i);
-  return attach?.[1] ?? null;
-}
-
-function claudeBackgroundStateIsTerminal(state: ClaudeBackgroundJobState | null): boolean {
-  const normalized = state?.state?.trim().toLowerCase();
-  if (!normalized) return false;
-  return normalized === "done"
-    || normalized === "completed"
-    || normalized === "failed"
-    || normalized === "error"
-    || normalized === "errored"
-    || normalized === "stopped"
-    || normalized === "killed"
-    || normalized === "crashed";
-}
-
-function claudeBackgroundStateSucceeded(state: ClaudeBackgroundJobState | null): boolean {
-  const normalized = state?.state?.trim().toLowerCase();
-  return normalized === "done" || normalized === "completed";
-}
-
-function extractClaudeBackgroundStateText(state: ClaudeBackgroundJobState | null): string {
-  const transcriptText = extractClaudeBackgroundTranscriptText(state);
-  if (transcriptText) return transcriptText;
-  const output = state?.output;
-  if (typeof output === "string" && output.trim().length) return output.trim();
-  if (output && typeof output === "object") {
-    const record = output as Record<string, unknown>;
-    for (const key of ["summary", "result", "message", "text"]) {
-      const value = record[key];
-      if (typeof value === "string" && value.trim().length) return value.trim();
-    }
-  }
-  return typeof state?.detail === "string" ? state.detail.trim() : "";
-}
-
-function sanitizeClaudeBackgroundLog(value: string): string {
-  return stripAnsi(value)
-    .replace(/\u001b[78]/g, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .replace(/\n{4,}/g, "\n\n\n")
-    .trim();
-}
-
-function readFileTailUtf8(filePath: string, maxBytes = 512 * 1024): string {
-  const stat = fs.statSync(filePath);
-  const start = Math.max(0, stat.size - maxBytes);
-  const length = stat.size - start;
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buffer = Buffer.alloc(length);
-    fs.readSync(fd, buffer, 0, length, start);
-    const raw = buffer.toString("utf8");
-    if (start === 0) return raw;
-    const firstNewline = raw.indexOf("\n");
-    return firstNewline >= 0 ? raw.slice(firstNewline + 1) : raw;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function claudeMessageContentText(content: unknown): string | null {
-  if (typeof content === "string") return content.trim() || null;
-  if (!Array.isArray(content)) return null;
-  const parts = content
-    .map((part) => {
-      if (!part || typeof part !== "object") return "";
-      const record = part as Record<string, unknown>;
-      if (record.type !== "text") return "";
-      return typeof record.text === "string" ? record.text : "";
-    })
-    .filter((part) => part.trim().length > 0);
-  return parts.length ? parts.join("\n").trim() : null;
-}
-
-function extractClaudeBackgroundTranscriptText(state: ClaudeBackgroundJobState | null): string {
-  const rawPath = trimLine(state?.linkScanPath);
-  if (!rawPath) return "";
-  const resolvedPath = path.resolve(rawPath);
-  const configRoot = path.resolve(claudeConfigDir());
-  if (!resolvedPath.startsWith(`${configRoot}${path.sep}`)) return "";
-  if (!fs.existsSync(resolvedPath)) return "";
-  let realPath = resolvedPath;
-  let realConfigRoot = configRoot;
-  try {
-    realPath = fs.realpathSync(resolvedPath);
-    realConfigRoot = fs.realpathSync(configRoot);
-  } catch {
-    return "";
-  }
-  if (!realPath.startsWith(`${realConfigRoot}${path.sep}`)) return "";
-  try {
-    const text = readFileTailUtf8(realPath);
-    let latest = "";
-    for (const line of text.split(/\n+/)) {
-      if (!line.trim()) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (!parsed || typeof parsed !== "object") continue;
-      const record = parsed as Record<string, unknown>;
-      if (record.type !== "assistant") continue;
-      const message = record.message && typeof record.message === "object"
-        ? record.message as Record<string, unknown>
-        : null;
-      if (message?.role !== "assistant") continue;
-      const contentText = claudeMessageContentText(message.content);
-      if (contentText) latest = contentText;
-    }
-    return latest.trim();
-  } catch {
-    return "";
-  }
-}
-
-function claudeDaemonBaseDir(): string | null {
-  try {
-    const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().uid;
-    return path.join(os.tmpdir(), `cc-daemon-${uid}`);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The nonce Claude Code's daemon names its Windows control pipe with.
- *
- * Windows has no Unix socket, so the daemon publishes
- * `\\.\pipe\cc-daemon-<nonce>-control` instead of a `control.sock` file and
- * writes the nonce to `<config dir>/daemon/pipe.key`. It validates the file as
- * 16 hex characters, so anything else is a half-written or stale key, not an
- * endpoint to guess at.
- */
-function readClaudeDaemonPipeNonce(): string | null {
-  try {
-    const raw = fs.readFileSync(path.join(claudeConfigDir(), "daemon", "pipe.key"), "utf8").trim();
-    return /^[a-f0-9]{16}$/.test(raw) ? raw : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Claude Code's control endpoint on this platform, before any liveness check. */
-function claudeDaemonControlEndpoints(): string[] {
-  if (process.platform === "win32") {
-    const nonce = readClaudeDaemonPipeNonce();
-    return nonce ? [`\\\\.\\pipe\\cc-daemon-${nonce}-control`] : [];
-  }
-  const baseDir = claudeDaemonBaseDir();
-  if (!baseDir || !fs.existsSync(baseDir)) return [];
-  let entries;
-  try {
-    entries = fs.readdirSync(baseDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(baseDir, entry.name, "control.sock"))
-    .filter((socketPath) => fs.existsSync(socketPath));
-}
-
-async function sendClaudeDaemonRequest(
-  socketPath: string,
-  request: ClaudeDaemonRequest,
-  timeoutMs = 2_500,
-): Promise<ClaudeDaemonResponse> {
-  return await new Promise<ClaudeDaemonResponse>((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
-    let settled = false;
-    let buffer = "";
-    const decoder = new StringDecoder("utf8");
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { socket.destroy(); } catch { /* ignore */ }
-      fn();
-    };
-    const timer = setTimeout(() => {
-      finish(() => reject(new Error("Claude daemon request timed out.")));
-    }, timeoutMs);
-    socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ proto: 1, ...request })}\n`);
-    });
-    socket.on("data", (chunk) => {
-      if (Buffer.byteLength(buffer, "utf8") + chunk.length > MAX_CLAUDE_DAEMON_RESPONSE_BYTES) {
-        finish(() => reject(new Error("Claude daemon response exceeded the 1MB limit.")));
-        return;
-      }
-      buffer += decoder.write(chunk);
-      const newline = buffer.indexOf("\n");
-      const raw = (newline >= 0 ? buffer.slice(0, newline) : buffer).trim();
-      if (!raw) return;
-      try {
-        const parsed = JSON.parse(raw) as ClaudeDaemonResponse;
-        finish(() => resolve(parsed));
-      } catch {
-        // Wait for more bytes.
-      }
-    });
-    socket.on("end", () => {
-      const raw = (buffer + decoder.end()).trim();
-      if (!raw) {
-        finish(() => reject(new Error("Claude daemon closed without a response.")));
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw) as ClaudeDaemonResponse;
-        finish(() => resolve(parsed));
-      } catch (error) {
-        finish(() => reject(error instanceof Error ? error : new Error(String(error))));
-      }
-    });
-    socket.on("error", (error) => {
-      finish(() => reject(error));
-    });
-  });
-}
-
-async function resolveClaudeDaemonControlSocket(): Promise<string | null> {
-  for (const endpoint of claudeDaemonControlEndpoints()) {
-    try {
-      const pong = await sendClaudeDaemonRequest(endpoint, { op: "ping" });
-      if (pong.ok === true) return endpoint;
-    } catch {
-      // Try the next candidate.
-    }
-  }
-  return null;
 }
 
 /**
@@ -8395,7 +8098,7 @@ const defaultClaudeModel = (): string => {
 };
 const DEFAULT_OPENCODE_MODEL_ID = DEFAULT_OPENCODE_DESCRIPTOR?.id ?? "anthropic/claude-sonnet-5";
 const DEFAULT_CURSOR_MODEL = DEFAULT_CURSOR_DESCRIPTOR?.providerModelId ?? "auto";
-const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-4-5-20250929";
+const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-5";
 const DEFAULT_MUSE_MODEL = getDefaultModelDescriptor("muse")?.providerModelId ?? "muse-spark-1.3";
 /**
  * Muse cuts a tool's transcript-visible output at its surface budget and keeps
@@ -36114,7 +35817,9 @@ export function createAgentChatService(args: {
   ): boolean => {
     if (record.type !== "command_lifecycle") return false;
     const commandUuid = compactString(record.command_uuid);
-    const status = compactString(record.status);
+    // Claude names the step `state`. A record with `status` is the shape these rows were first made for.
+    const shown = compactString(record.status);
+    const status = shown ?? compactString(record.state);
     if (
       !commandUuid
       || (status !== "queued" && status !== "started" && status !== "completed" && status !== "cancelled" && status !== "discarded")
@@ -36128,14 +35833,20 @@ export function createAgentChatService(args: {
       const oldest = runtime.commandLifecycleByUuid.keys().next().value;
       if (typeof oldest === "string") runtime.commandLifecycleByUuid.delete(oldest);
     }
-    emitChatEvent(managed, {
+    const event: AgentChatEvent = {
       type: "command_lifecycle",
       commandUuid,
       status,
       preview: known.preview,
       ...(known.steerId ? { steerId: known.steerId } : {}),
       ...(turnId ? { turnId } : {}),
-    });
+    };
+    if (shown) {
+      emitChatEvent(managed, event);
+    } else if ((status === "queued" || status === "started") && managed.session.identityKey === "cto") {
+      // Texting must know which texts wait in Claude's own queue, and when it gets to one (`botTexting.ts`). Nothing to draw or keep.
+      emitLiveOnlyChatEvent(managed, event);
+    }
     if (
       status === "started"
       && managed.session.identityKey === "cto"
@@ -41527,6 +41238,12 @@ export function createAgentChatService(args: {
   const laneGuidanceKey = (threadId: string | null | undefined, text: string): string =>
     `${threadId?.trim() || "pending"}::${directiveTextFingerprint(text.trim())}`;
 
+  /** An ACP agent's lane guidance. One text for both channels, so a session that heard it is not told twice. */
+  const acpLaneGuidanceText = (managed: ManagedChatSession): string => [
+    buildAdeGuidanceForLane(managed.laneWorktreePath, managed.session, spawnSelfReportOpts(managed.session)),
+    managed.session.provider === "antigravity" ? antigravityWorktreeGitGuidance(managed.laneWorktreePath) : null,
+  ].filter(Boolean).join("\n");
+
   const undeliveredLaneGuidance = (
     managed: ManagedChatSession,
     threadId: string | null | undefined,
@@ -44183,6 +43900,7 @@ export function createAgentChatService(args: {
               type: "tool_call",
               tool: toolName,
               args: block.input ?? {},
+              ...(providerMessageId ? { messageId: providerMessageId } : {}),
               itemId,
               turnId,
             });
@@ -44332,6 +44050,7 @@ export function createAgentChatService(args: {
           type: "tool_call",
           tool: toolName,
           args: block.input ?? {},
+          ...(state.currentStreamMessageId ? { messageId: state.currentStreamMessageId } : {}),
           itemId,
           turnId,
         });
@@ -44364,6 +44083,7 @@ export function createAgentChatService(args: {
             type: "tool_call",
             tool: meta.toolName,
             args: parsed,
+            ...(state.currentStreamMessageId ? { messageId: state.currentStreamMessageId } : {}),
             itemId: meta.itemId,
             turnId,
           });
@@ -46796,6 +46516,7 @@ export function createAgentChatService(args: {
                       type: "tool_call",
                       tool: toolName,
                       args: block.input ?? {},
+                      ...(assistantProviderMessageId ? { messageId: assistantProviderMessageId } : {}),
                       itemId,
                       turnId,
                     });
@@ -46950,6 +46671,7 @@ export function createAgentChatService(args: {
                   type: "tool_call",
                   tool: toolName,
                   args: block.input ?? {},
+                  ...(currentClaudeStreamMessageId ? { messageId: currentClaudeStreamMessageId } : {}),
                   itemId,
                   turnId,
                 });
@@ -47014,6 +46736,7 @@ export function createAgentChatService(args: {
                     type: "tool_call",
                     tool: meta.toolName,
                     args: parsed as Record<string, unknown>,
+                    ...(currentClaudeStreamMessageId ? { messageId: currentClaudeStreamMessageId } : {}),
                     itemId: meta.itemId,
                     turnId,
                   });
@@ -47876,448 +47599,6 @@ export function createAgentChatService(args: {
     detail: SkillDeliveryDetail,
   ): void => {
     recordSkillDelivery(logger, managed.session, detail);
-  };
-
-  const buildClaudeBackgroundSystemPrompt = (
-    managed: ManagedChatSession,
-    pluginRoots: readonly string[] = [],
-  ): string => {
-    resolveManagedClaudeOutputStyle(managed);
-    const projectSlashCommands = (() => {
-      try {
-        return discoverClaudeSlashCommands(managed.laneWorktreePath)
-          .filter(isDispatchableClaudeSdkSlashCommand)
-          // `disable-model-invocation` is the author saying the model must not
-          // reach for this one. Listing it here would be ADE handing the model
-          // the exact path and telling it to use the skill when it seems
-          // relevant — the opposite instruction, from a louder place.
-          .filter((cmd) => cmd.modelInvocable !== false);
-      } catch {
-        return [];
-      }
-    })();
-    const injectionPlan = planClaudeSlashCommandInjection(projectSlashCommands, {
-      cwd: managed.laneWorktreePath,
-      pluginRoots,
-      bundledSkills: {
-        pluginRoots,
-        copyRoots: adePromptAgentSkillRoots({ cwd: managed.laneWorktreePath }),
-      },
-    });
-    const renderedSkills = renderClaudeSlashCommandEntries(injectionPlan.skills);
-    const slashCommandsSection = (injectionPlan.commands.length || renderedSkills.lines.length)
-      ? [
-          "",
-          "## Project slash commands and skills",
-          "DAEX walks up from the lane worktree to discover `.claude/commands/*.md` plus `.claude/skills/<name>/SKILL.md`, `.agents/skills/<name>/SKILL.md`, `.daex/skills/<name>/SKILL.md` (or `.ade/skills/...`), user skill roots, and DAEX bundled skills. Claude Code already lists `<cwd>/.claude/`, `~/.claude/`, and DAEX's bundled `daex:*` plugin skills for you, so this section lists only the roots it cannot see.",
-          "**User-invoked (`/<name>`):** When the user sends a message that is exactly `/<name>` or `/<name> <args>`, DAEX may pre-expand the file's body and substitute `$ARGUMENTS` before it reaches you. You'll see the expanded instructions, not necessarily the literal `/<name>`.",
-          "**Mid-sentence reference:** When the user mentions a command/skill mid-sentence, read the file at the path below and follow it.",
-          "**Autonomous skill use:** If, while working on a task, you decide a discovered skill applies, read its SKILL.md file and follow it as if it had been invoked.",
-          ...(injectionPlan.commands.length ? [
-            "",
-            "Commands (file-backed prompts):",
-            ...injectionPlan.commands.map(formatClaudeSlashCommandEntry),
-          ] : []),
-          ...(renderedSkills.lines.length ? [
-            "",
-            "Skills (autonomously usable when relevant):",
-            ...renderedSkills.lines,
-            ...(renderedSkills.omitted > 0 ? [`- ${renderedSkills.omitted} more skill(s) omitted to stay inside DAEX's skill-listing budget. Run \`daex skill list --text\` if none of the listed skills fits.`] : []),
-          ] : []),
-        ]
-      : [];
-
-    const harnessPrompt = buildCodingAgentSystemPrompt({
-      cwd: managed.laneWorktreePath,
-      mode: "coding",
-      permissionMode: toHarnessPermissionMode(managed.session.permissionMode),
-      interactive: true,
-      runtime: "claude-code-cli",
-      adeSkillRoots: adePromptAgentSkillRoots({ cwd: managed.laneWorktreePath }),
-      sessionActivityGuidance: buildSessionActivityGuidance(
-        managed.session,
-        managed.session.permissionMode !== "plan"
-          && managed.session.interactionMode !== "plan"
-          && managed.session.claudePermissionMode !== "plan",
-      ),
-    });
-    return [
-      harnessPrompt,
-      "",
-      "**Lifecycle:** Keep working in the background when useful. DAEX keeps the transcript and session pointer, and later user messages may arrive by Agent View reply or by resuming the saved conversation.",
-      "**UI contract:** Do not ask the user to run `claude attach`, `claude logs`, or a resume command. DAEX owns those mechanics.",
-      "",
-      "## DAEX Workspace",
-      `DAEX launched this session in lane worktree: ${managed.laneWorktreePath}.`,
-      laneWriteScopeSentence("Read-only inspection outside that worktree is allowed when needed. Edit files and run mutating commands only inside that worktree unless DAEX explicitly relaunches you elsewhere."),
-      "",
-      buildAdeSessionLineageGuidance(managed.session, spawnSelfReportOpts(managed.session)) ?? "",
-      "",
-      ...slashCommandsSection,
-    ].join("\n");
-  };
-
-  const buildClaudeBackgroundArgs = (
-    managed: ManagedChatSession,
-    promptText: string,
-    resumeSessionId: string | null,
-  ): string[] => {
-    const permissionMode = resolveClaudeTurnPermissionMode(managed);
-    const model = resolveClaudeCliModel(managed.session.model);
-    const rowTitle = sessionService.get(managed.session.id)?.title?.trim();
-    // The SDK path passes the bundled skills as a local plugin and the tracked
-    // CLI gets `--plugin-dir` at the PTY boundary. Without this the background
-    // CLI was the one Claude surface that saw ADE's own skills only as file
-    // paths in prose, so it could not invoke them as `ade:<name>`.
-    const bundledPluginPaths = adeSkillCatalogFor(managed.session) === "none"
-      ? []
-      : claudeAgentSkillPluginRoots(agentSkillRootEnvFor(managed));
-    const cliArgs = [
-      "--bg",
-      "--model",
-      model,
-      "--permission-mode",
-      permissionMode,
-      ...bundledPluginPaths.flatMap((pluginPath) => ["--plugin-dir", pluginPath]),
-      "--append-system-prompt",
-      buildClaudeBackgroundSystemPrompt(managed, bundledPluginPaths),
-    ];
-    if (rowTitle) {
-      cliArgs.push("--name", rowTitle);
-    }
-    if (resumeSessionId) {
-      cliArgs.push("--resume", resumeSessionId);
-    }
-    const claudeDescriptor = resolveSessionModelDescriptor(managed.session);
-    const claudeSupportsReasoning = claudeDescriptor?.capabilities.reasoning ?? true;
-    if (claudeSupportsReasoning) {
-      const effort = managed.session.reasoningEffort;
-      const runtimeEffort = claudeRuntimeEffortForReasoningEffort(effort);
-      if (runtimeEffort) {
-        cliArgs.push("--effort", runtimeEffort);
-      }
-      if (isClaudeUltracodeEffort(effort)) {
-        cliArgs.push("--settings", JSON.stringify({ ultracode: true }));
-      }
-    }
-    cliArgs.push(promptText);
-    return cliArgs;
-  };
-
-  const rememberClaudeBackgroundJob = (
-    managed: ManagedChatSession,
-    short: string,
-    state: ClaudeBackgroundJobState | null,
-  ): void => {
-    const normalizedShort = normalizeClaudeBackgroundShort(short);
-    if (!normalizedShort) return;
-    const resumeSessionId = trimLine(state?.resumeSessionId)
-      ?? trimLine(state?.sessionId)
-      ?? managed.claudeBackgroundResumeSessionId;
-    managed.claudeBackgroundJobShort = normalizedShort;
-    if (resumeSessionId) {
-      managed.claudeBackgroundResumeSessionId = resumeSessionId;
-      mirrorClaudeSessionPointer(managed, resumeSessionId);
-    }
-    sessionService.setResumeCommand(managed.session.id, resumeSessionId
-      ? `claude --resume ${resumeSessionId}`
-      : `claude attach ${normalizedShort}`);
-    persistChatState(managed);
-  };
-
-  const getLiveClaudeBackgroundSocket = async (
-    short: string | null | undefined,
-  ): Promise<string | null> => {
-    const normalizedShort = normalizeClaudeBackgroundShort(short);
-    if (!normalizedShort) return null;
-    const socketPath = await resolveClaudeDaemonControlSocket();
-    if (!socketPath) return null;
-    try {
-      const response = await sendClaudeDaemonRequest(socketPath, { op: "has", short: normalizedShort });
-      if (response.ok === true && (response.alive === true || response.present === true)) return socketPath;
-    } catch {
-      return null;
-    }
-    return null;
-  };
-
-  const dispatchClaudeBackgroundPrompt = async (
-    managed: ManagedChatSession,
-    promptText: string,
-  ): Promise<{ short: string; state: ClaudeBackgroundJobState | null; dispatchedBy: "reply" | "spawn" }> => {
-    const existingShort = managed.claudeBackgroundJobShort;
-    const socketPath = await getLiveClaudeBackgroundSocket(existingShort);
-    if (socketPath && existingShort) {
-      let response: ClaudeDaemonResponse;
-      try {
-        response = await sendClaudeDaemonRequest(socketPath, {
-          op: "reply",
-          short: existingShort,
-          text: promptText,
-        });
-      } catch (error) {
-        response = {
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-      if (response.ok === true) {
-        const state = readClaudeBackgroundJobState(existingShort);
-        rememberClaudeBackgroundJob(managed, existingShort, state);
-        return { short: existingShort, state, dispatchedBy: "reply" };
-      }
-      logger.warn("agent_chat.claude_background_reply_failed", {
-        sessionId: managed.session.id,
-        short: existingShort,
-        error: response.error ?? response.code ?? "unknown",
-      });
-    }
-
-    const existingState = readClaudeBackgroundJobState(existingShort);
-    const resumeSessionId = trimLine(existingState?.resumeSessionId)
-      ?? trimLine(existingState?.sessionId)
-      ?? managed.claudeBackgroundResumeSessionId
-      ?? readPersistedState(managed.session.id)?.claudeBackgroundResumeSessionId
-      ?? readPersistedState(managed.session.id)?.sdkSessionId
-      ?? null;
-    const result = await runClaudeBackgroundCliCommand(
-      managed,
-      buildClaudeBackgroundArgs(managed, promptText, resumeSessionId),
-      60_000,
-    );
-    const output = `${result.stdout}\n${result.stderr}`;
-    if (result.exitCode !== 0) {
-      throw new Error(sanitizeClaudeBackgroundLog(output) || `Claude background session exited with code ${result.exitCode}.`);
-    }
-    const short = parseClaudeBackgroundShort(output);
-    if (!short) {
-      throw new Error(`Claude background session did not report a job id.\n${sanitizeClaudeBackgroundLog(output)}`);
-    }
-    const state = readClaudeBackgroundJobState(short);
-    rememberClaudeBackgroundJob(managed, short, state);
-    return { short, state, dispatchedBy: "spawn" };
-  };
-
-  const buildClaudeBackgroundPromptText = async (
-    managed: ManagedChatSession,
-    args: {
-      promptText: string;
-      userText: string;
-      attachments: AgentChatFileRef[];
-      resolvedAttachments: ResolvedAgentChatFileRef[];
-      providerSlashCommand?: boolean;
-    },
-  ): Promise<{ promptText: string; consumedTurnContext: ConsumedTurnContextPrefix | null }> => {
-    const providerSlashCommand = args.providerSlashCommand === true;
-    const consumedTurnContext = consumePendingTurnContextPrefix(managed, providerSlashCommand);
-    const reconstructionContext = consumedTurnContext?.composed ?? "";
-    if (reconstructionContext.length) {
-      persistChatState(managed);
-    }
-    const attachmentText = args.resolvedAttachments.length
-      ? [
-          "DAEX attached files/images for this turn:",
-          ...args.resolvedAttachments.map((attachment) => {
-            const pathText = attachmentAgentPath(attachment);
-            const label = path.basename(pathText) || pathText;
-            return `- ${label}: ${pathText}`;
-          }),
-        ].join("\n")
-      : null;
-    const promptText = [
-      reconstructionContext.length ? reconstructionContext : null,
-      args.promptText,
-      attachmentText,
-    ].filter((section): section is string => Boolean(section)).join("\n\n");
-    return { promptText, consumedTurnContext };
-  };
-
-  const monitorClaudeBackgroundJob = async (
-    managed: ManagedChatSession,
-    short: string,
-    turnId: string,
-  ): Promise<{ status: "completed" | "interrupted" | "failed"; assistantText: string; state: ClaudeBackgroundJobState | null }> => {
-    const start = Date.now();
-    const maxDurationMs = 6 * 60 * 60 * 1_000;
-    let assistantText = "";
-    let lastState = readClaudeBackgroundJobState(short);
-    let lastDetail = "";
-    let emittedStateText = "";
-    const emitStateText = (state: ClaudeBackgroundJobState | null): void => {
-      const stateText = extractClaudeBackgroundStateText(state);
-      if (!stateText.length || stateText === emittedStateText) return;
-      emittedStateText = stateText;
-      assistantText += stateText;
-      emitChatEvent(managed, { type: "text", text: stateText, turnId });
-      persistChatState(managed);
-    };
-    const isManagedSessionStopped = (): boolean =>
-      managed.closed
-      || managed.session.status !== "active"
-      || (managed.runtime?.kind === "claude" && managed.runtime.interrupted);
-
-    while (Date.now() - start < maxDurationMs) {
-      if (isManagedSessionStopped()) {
-        return { status: "interrupted", assistantText, state: lastState };
-      }
-      lastState = readClaudeBackgroundJobState(short);
-      if (lastState) {
-        rememberClaudeBackgroundJob(managed, short, lastState);
-      }
-      const detail = lastState?.detail?.trim() ?? "";
-      if (detail && detail !== lastDetail && !claudeBackgroundStateIsTerminal(lastState)) {
-        lastDetail = detail;
-        emitChatEvent(managed, {
-          type: "activity",
-          activity: "working",
-          detail,
-          turnId,
-        });
-      }
-      const normalizedState = lastState?.state?.trim().toLowerCase() ?? "";
-      const waitingForUser = normalizedState === "needs_input"
-        || normalizedState === "blocked"
-        || normalizedState === "idle";
-      if (claudeBackgroundStateIsTerminal(lastState) || waitingForUser) {
-        await sleepMs(500);
-        lastState = readClaudeBackgroundJobState(short) ?? lastState;
-        emitStateText(lastState);
-        if (waitingForUser || claudeBackgroundStateSucceeded(lastState)) {
-          return { status: "completed", assistantText, state: lastState };
-        }
-        if (normalizedState === "stopped" || normalizedState === "killed") {
-          return { status: "interrupted", assistantText, state: lastState };
-        }
-        return { status: "failed", assistantText, state: lastState };
-      }
-      await sleepMs(1_500);
-    }
-    return { status: "failed", assistantText, state: lastState };
-  };
-
-  const _runClaudeBackgroundTurn = async (
-    managed: ManagedChatSession,
-    args: {
-      promptText: string;
-      userText?: string;
-      displayText?: string;
-      attachments?: AgentChatFileRef[];
-      contextAttachments?: AgentChatContextAttachment[];
-      resolvedAttachments?: ResolvedAgentChatFileRef[];
-      metadata?: AgentChatEventMetadata | null | undefined;
-      laneDirectiveKey?: string | null;
-      providerSlashCommand?: boolean;
-      forceClaudeUserMessage?: boolean;
-      onDispatched?: () => void;
-    },
-  ): Promise<void> => {
-    if (managed.closed) {
-      logger.warn("agent_chat.turn_not_ready", { sessionId: managed.session.id, reason: "Session is disposed" });
-      throw new Error("Session is disposed");
-    }
-    if (hasLivePendingInput(managed)) {
-      logger.warn("agent_chat.turn_not_ready", { sessionId: managed.session.id, reason: PENDING_INPUT_SEND_BLOCKED_MESSAGE });
-      throw new Error(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
-    }
-    if (managed.session.status === "active") {
-      logger.warn("agent_chat.turn_not_ready", { sessionId: managed.session.id, reason: "Turn already active" });
-      throw new Error("Turn already active");
-    }
-
-    const turnId = randomUUID();
-    const userMessageId = randomUUID();
-    setSessionActive(managed);
-    const attachments = args.attachments ?? [];
-    const contextAttachments = args.contextAttachments ?? [];
-    const resolvedAttachments = args.resolvedAttachments ?? attachments.map((attachment) => ({
-      ...attachment,
-      _resolvedPath: attachment.path,
-      _rootPath: managed.laneWorktreePath,
-    }));
-    const displayText = args.displayText !== undefined ? args.displayText.trim() : args.promptText;
-    const userText = args.userText?.trim().length ? args.userText.trim() : displayText;
-    emitPreparedUserMessage(managed, {
-      text: userText,
-      displayText,
-      attachments,
-      contextAttachments,
-      metadata: args.metadata,
-      turnId,
-      messageId: userMessageId,
-      laneDirectiveKey: args.laneDirectiveKey,
-      onDispatched: args.onDispatched,
-    });
-    emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
-    captureTurnBeforeSha(managed);
-    emitChatEvent(managed, {
-      type: "activity",
-      ...initialTurnActivity(managed.session),
-      turnId,
-    });
-
-    const doneModel = resolveClaudeTurnModelPayload(managed.session, [resolveClaudeCliModel(managed.session.model)]);
-    // What this turn took from the staged context until the job has it: a
-    // failed dispatch gives it back, as the foreground Claude send does.
-    let undispatchedTurnContext: ConsumedTurnContextPrefix | null = null;
-    try {
-      const built = await buildClaudeBackgroundPromptText(managed, {
-        promptText: args.promptText,
-        userText,
-        attachments,
-        resolvedAttachments,
-        providerSlashCommand: args.providerSlashCommand,
-      });
-      undispatchedTurnContext = built.consumedTurnContext;
-      const dispatched = await dispatchClaudeBackgroundPrompt(managed, built.promptText);
-      undispatchedTurnContext = null;
-      persistDeliveredLaneDirectiveKey(managed, args.laneDirectiveKey);
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: dispatched.dispatchedBy === "reply"
-          ? `Sent to Claude background session ${dispatched.short}.`
-          : `Started Claude background session ${dispatched.short}.`,
-        turnId,
-      });
-      const result = await monitorClaudeBackgroundJob(managed, dispatched.short, turnId);
-      markSessionIdleWithFreshCache(managed);
-      if (result.status === "completed") {
-        reportProviderRuntimeReady("claude");
-      } else {
-        reportChatProviderFailure(managed, "claude", result.state?.detail ?? result.state?.state ?? result.status);
-      }
-      const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-      if (endSha) {
-        saveHeadShaEnd(managed, endSha);
-      }
-      void emitTurnDiffSummaryIfChanged(managed, turnId);
-      emitChatEvent(managed, { type: "status", turnStatus: result.status, turnId });
-      emitChatEvent(managed, {
-        type: "done",
-        turnId,
-        status: result.status,
-        ...doneModel,
-      });
-      persistChatState(managed);
-    } catch (error) {
-      if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
-      markSessionIdleWithFreshCache(managed);
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      reportChatProviderFailure(managed, "claude", errorMessage);
-      emitChatEvent(managed, {
-        type: "error",
-        message: errorMessage,
-        turnId,
-      });
-      emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
-      emitChatEvent(managed, {
-        type: "done",
-        turnId,
-        status: "failed",
-        ...doneModel,
-      });
-      persistChatState(managed);
-    }
   };
 
   // ── ACP providers: qwen, kimi, grok, devin ─────────────────────────────────
@@ -49226,11 +48507,7 @@ export function createAgentChatService(args: {
       // every session it opens; the turn below then finds it delivered.
       ...(dialect.systemPromptMeta && !devinCloud && !isPersonalSession(managed.session)
         ? {
-            systemPromptAppend: buildAdeGuidanceForLane(
-              managed.laneWorktreePath,
-              managed.session,
-              spawnSelfReportOpts(managed.session),
-            ),
+            systemPromptAppend: acpLaneGuidanceText(managed),
           }
         : {}),
       logger,
@@ -50102,11 +49379,7 @@ export function createAgentChatService(args: {
         acpLaneGuidance = undeliveredLaneGuidance(
           managed,
           runtime.session.sessionId,
-          buildAdeGuidanceForLane(
-            managed.laneWorktreePath,
-            managed.session,
-            spawnSelfReportOpts(managed.session),
-          ),
+          acpLaneGuidanceText(managed),
         );
         // The person's text goes first and the guidance after a `---` rule, as
         // on a CLI's first message (`workTabCliPrompt`): an agent names its
@@ -61841,30 +61114,15 @@ export function createAgentChatService(args: {
     refreshCodexRateLimits(managed, runtime);
   };
 
-  const stringifyClaudeToolOutput = (output: unknown): string => {
-    if (typeof output === "string") return output;
-    try {
-      return JSON.stringify(output, null, 2);
-    } catch {
-      return String(output);
-    }
-  };
-
-  const buildClaudeTrimmedToolOutput = (input: HookInput): {
-    originalBytes: number;
-    trimmedBytes: number;
-    updatedToolOutput: string;
-  } | null => {
-    if (input.hook_event_name !== "PostToolUse") return null;
-    const text = stringifyClaudeToolOutput(input.tool_response);
+  /** `text` cut to its first and last part, or as given when it is under the limit. */
+  const trimClaudeToolText = (toolName: string, text: string): string => {
     const originalBytes = Buffer.byteLength(text, "utf8");
-    if (originalBytes <= CLAUDE_TOOL_OUTPUT_TRIM_THRESHOLD_BYTES) return null;
-
+    if (originalBytes <= CLAUDE_TOOL_OUTPUT_TRIM_THRESHOLD_BYTES) return text;
     const halfPreviewChars = Math.floor(CLAUDE_TOOL_OUTPUT_TRIM_PREVIEW_CHARS / 2);
     const head = text.slice(0, halfPreviewChars);
-    const tail = text.slice(Math.max(halfPreviewChars, text.length - halfPreviewChars));
-    const updatedToolOutput = [
-      `[DAEX] Large ${input.tool_name} tool output trimmed before model context.`,
+    const tail = text.slice(-halfPreviewChars);
+    return [
+      `[DAEX] Large ${toolName} tool output trimmed before model context.`,
       `Original size: ${originalBytes} bytes. Retained first and last ${halfPreviewChars} characters.`,
       "",
       "----- BEGIN FIRST PREVIEW -----",
@@ -61877,12 +61135,57 @@ export function createAgentChatService(args: {
       tail,
       "----- END LAST PREVIEW -----",
     ].join("\n");
+  };
 
-    return {
-      originalBytes,
-      trimmedBytes: Buffer.byteLength(updatedToolOutput, "utf8"),
-      updatedToolOutput,
+  /**
+   * A tool result with its very long text cut, in the shape the tool gave it.
+   * Claude Code checks `updatedToolOutput` against the tool's own output type
+   * (live, 2.1.354): for a built-in tool a plain string is a hook error and the
+   * original goes through, Bash included, and for an MCP tool a string is
+   * taken but replaces the images too. So only text the model reads is cut: an
+   * MCP result's text and a shell's `stdout`/`stderr`. The size of a Read or
+   * an Edit over the limit is image data or the file before the edit.
+   *
+   * Claude Code cuts long text itself before this hook and saves all of it to
+   * a file: 25,000 tokens for MCP, and for a shell 30,000 characters, or 150,000
+   * bytes at the most where the person raised that. So today only an MCP result
+   * under a raised limit is cut here, and the shell part is a backstop.
+   */
+  const buildClaudeTrimmedToolOutput = (input: HookInput): {
+    originalBytes: number;
+    trimmedBytes: number;
+    updatedToolOutput: unknown;
+  } | null => {
+    if (input.hook_event_name !== "PostToolUse") return null;
+    let originalBytes = 0;
+    let trimmedBytes = 0;
+    const trim = (text: string): string => {
+      const trimmed = trimClaudeToolText(input.tool_name, text);
+      if (trimmed !== text) {
+        originalBytes += Buffer.byteLength(text, "utf8");
+        trimmedBytes += Buffer.byteLength(trimmed, "utf8");
+      }
+      return trimmed;
     };
+    const response: unknown = input.tool_response;
+    let updatedToolOutput: unknown;
+    if (typeof response === "string") {
+      updatedToolOutput = trim(response);
+    } else if (Array.isArray(response)) {
+      // All its text is cut as one, into the first text block, so many blocks
+      // under the limit cannot add up past it. The other blocks stay.
+      const isText = (block: { type?: unknown; text?: unknown } | null | undefined): boolean => block?.type === "text" && typeof block.text === "string";
+      const text = trim(response.filter(isText).map((block) => block.text).join("\n"));
+      const first = response.findIndex(isText);
+      updatedToolOutput = response.flatMap((block, index) => (
+        index === first ? [{ ...block, text }] : isText(block) ? [] : [block]
+      ));
+    } else {
+      const shell = response as { stdout?: unknown; stderr?: unknown; isImage?: unknown } | null | undefined;
+      if (typeof shell?.stdout !== "string" || typeof shell.stderr !== "string" || shell.isImage === true) return null;
+      updatedToolOutput = { ...shell, stdout: trim(shell.stdout), stderr: trim(shell.stderr) };
+    }
+    return originalBytes ? { originalBytes, trimmedBytes, updatedToolOutput } : null;
   };
 
   /**
@@ -62628,11 +61931,10 @@ export function createAgentChatService(args: {
       try {
         return discoverClaudeSlashCommands(laneWorktreePath)
           .filter(isDispatchableClaudeSdkSlashCommand)
-          // See the twin in `buildClaudeBackgroundSystemPrompt`: a skill that
-          // declares `disable-model-invocation` must not be advertised to the
-          // model as autonomously usable. The user can still invoke it — ADE
-          // expands `/<name>` before the message reaches the model, so that
-          // path does not need this list.
+          // A skill that declares `disable-model-invocation` must not be
+          // advertised to the model as autonomously usable. The user can still
+          // invoke it — ADE expands `/<name>` before the message reaches the
+          // model, so that path does not need this list.
           .filter((cmd) => cmd.modelInvocable !== false)
           // An assistant chat's catalog withholds the lane-only skills; the
           // listing walks the same bundled roots and must withhold them too.
@@ -62689,6 +61991,13 @@ export function createAgentChatService(args: {
     return { injectionPlan, renderedSkills, slashCommandsSection, listedEntries };
   };
 
+  /**
+   * The Git Bash that Claude chats on Windows get, looked up once: a dead network
+   * folder on PATH can hold this thread for seconds. Undefined until then. Claude
+   * Code finds a Git installed later in its normal folder by itself.
+   */
+  let claudeWindowsGitBash: string | null | undefined;
+
   const buildClaudeQueryOptions = (
     managed: ManagedChatSession,
     callerClaudeMcpServers: CallerMcpServers | null,
@@ -62739,7 +62048,7 @@ export function createAgentChatService(args: {
     // The preset decides the model id and the built-in agent pins. Its env is
     // already inside `buildAgentRuntimeEnv`; what is read here is the rest.
     const claudePresetPlan = resolveSessionLaunchPlan(managed);
-    const claudeEnv = {
+    const claudeEnv: NodeJS.ProcessEnv = {
       ...buildAgentRuntimeEnv(managed),
       // Claude Code has changed these defaults between public builds. ADE owns
       // the agent-tree UX, so keep the harness behavior deterministic.
@@ -62782,6 +62091,15 @@ export function createAgentChatService(args: {
         noticeKind: "info",
         message: "Auto mode may ask you more often on this route, because Claude's safety check usually can't run through it.",
       });
+    }
+    // On Windows, Claude Code runs commands in PowerShell when it finds no Git
+    // Bash, so it gets the one Pi and Kimi use. The person's own path stays, in
+    // any letter case: this copy of the environment keeps each name as it was set.
+    const hasOwnGitBash = Object.entries(claudeEnv)
+      .some(([name, value]) => name.toUpperCase() === "CLAUDE_CODE_GIT_BASH_PATH" && value?.trim());
+    if (!hasOwnGitBash) {
+      if (claudeWindowsGitBash === undefined) claudeWindowsGitBash = findWindowsGitBash({ env: claudeEnv });
+      if (claudeWindowsGitBash) claudeEnv.CLAUDE_CODE_GIT_BASH_PATH = claudeWindowsGitBash;
     }
     const claudeExecutable = resolveClaudeCodeExecutable({ env: claudeEnv });
     // Callers await the download first; still none means it failed, is not
@@ -79669,7 +78987,7 @@ export function createAgentChatService(args: {
     const apiKey = getCursorSdkApiKey();
     if (!apiKey) {
       throw new Error(
-        "Cursor SDK chat requires a Cursor API key. Add a Cursor key in Settings > AI Providers or set CURSOR_API_KEY.",
+        "Cursor SDK chat requires a Cursor API key. Add a Cursor key in Settings > Providers or set CURSOR_API_KEY.",
       );
     }
 
@@ -81739,7 +81057,7 @@ export function createAgentChatService(args: {
     const apiKey = getCursorSdkApiKey();
     if (!apiKey) {
       throw new Error(
-        "Cursor Cloud requires a Cursor API key. Add a Cursor key in Settings > AI Providers or set CURSOR_API_KEY.",
+        "Cursor Cloud requires a Cursor API key. Add a Cursor key in Settings > Providers or set CURSOR_API_KEY.",
       );
     }
 
@@ -84224,10 +83542,10 @@ export function createAgentChatService(args: {
             }
           })();
           const signInMessage = token.off
-            ? `${serverName} needs a sign-in, but ${registryName} is off here in ${BRAND.NAME}'s MCP servers. Turn it on in Settings → MCP servers, then start a new chat.`
+            ? `${serverName} needs a sign-in, but ${registryName} is off here in ${BRAND.NAME}'s MCP servers. Turn it on in Settings → Integrations → MCP servers, then start a new chat.`
             : token.registryConfigured
-              ? `${serverName} needs a sign-in. Sign in to ${registryName} from Settings → MCP servers, then start a new chat.`
-              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → MCP servers: Import, or Add with ${shownUrl}) and sign in once — every agent will use it.`;
+              ? `${serverName} needs a sign-in. Sign in to ${registryName} from Settings → Integrations → MCP servers, then start a new chat.`
+              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → Integrations → MCP servers: Import, or Add with ${shownUrl}) and sign in once — every agent will use it.`;
           const key = `${chatId}:${serverUrl || serverName}`;
           if (!copilotMcpAuthNotices.has(key)) {
             copilotMcpAuthNotices.add(key);
@@ -84240,7 +83558,7 @@ export function createAgentChatService(args: {
           copilotMcpAuthNotices.add(key);
           emitChatEvent(target, {
             type: "system_notice", noticeKind: "warning", severity: "warning",
-            message: `${serverName} needs a sign-in. Sign in from Settings → MCP servers, then reconnect the chat.`,
+            message: `${serverName} needs a sign-in. Sign in from Settings → Integrations → MCP servers, then reconnect the chat.`,
           });
         }
         return { kind: "cancelled" };
@@ -87412,7 +86730,7 @@ export function createAgentChatService(args: {
     const hasExplicitReplyTo = Boolean(args.replyTo?.trim());
     const replyTo = hasExplicitReplyTo
       ? resolveCtoReplyTarget(managed, args.replyTo)
-      : (midTaskTargets[replies.posted]
+      : (midTaskTargets.find((target) => !managed.ctoTurn?.answeredMidTaskKeys.has(target.targetKey))
         ?? midTaskTargets[midTaskTargets.length - 1]
         ?? managed.ctoTurn?.replyTarget
         ?? null);
@@ -87436,7 +86754,11 @@ export function createAgentChatService(args: {
     // Committed now, not after the 100 ms buffer: the provider's next delta
     // must not find this reply still open.
     flushBufferedText(managed, "interleave");
-    return { posted: true };
+    const open = managed.ctoTurn ? ctoUnansweredPreviews(managed.ctoTurn) : [];
+    return {
+      posted: true,
+      ...(open.length ? { note: `No quick reply covers these yet: ${open.map((preview) => `"${preview}"`).join(", ")}. Answer in your final reply any you haven't.` } : {}),
+    };
   };
 
   /** The running CTO turn, or why there is none (shared by `replyNow`, `noReply` and `react`). */
@@ -87489,7 +86811,8 @@ export function createAgentChatService(args: {
   /**
    * `react`: the CTO answers the person's newest message with an emoji
    * instead of words, and the turn ends with no written reply (except 👀,
-   * which the look's findings may follow). A newer
+   * which the look's findings may follow, and a message the person sent while
+   * the model was already reacting, which it still has to read). A newer
    * reaction on the same message replaces the older one (clients keep the
    * newest `user_message_reaction` per key).
    */
@@ -87531,7 +86854,11 @@ export function createAgentChatService(args: {
       emoji: args.emoji,
       ...(turn.turnId ? { turnId: turn.turnId } : {}),
     });
-    if (ctoReactionEndsTurn(args.emoji)) endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
+    if (!ctoReactionEndsTurn(args.emoji)) return { reacted: true };
+    if (ctoTurn?.personWroteSinceStep) {
+      return { reacted: true, note: "They wrote again while you reacted, so the turn goes on. Answer what needs an answer in words. If nothing does, end with noReply." };
+    }
+    endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
     return { reacted: true };
   };
 
@@ -112018,9 +111345,16 @@ ${schedule.prompt}`
   /** The menu's rows an ADE Cloud computer saves before it rests (`cloudMentionSnapshot.ts`). */
   const listMentionSnapshotRows = (): Promise<{ rows: ChatMentionSuggestion[]; complete: boolean }> => chatMentionService.listMentionSnapshotRows();
   /** The models that menu offers, from the list this computer last built: no agent is asked again just before it rests. */
-  const listMentionSnapshotModels = async (): Promise<{ groups: AgentChatModelCatalog["groups"]; mayLackSome: boolean }> => {
+  const listMentionSnapshotModels = async (): Promise<{ groups: AgentChatModelCatalog["groups"]; mayLackSome: boolean; asked: string[] }> => {
     const { groups } = await getModelCatalog({ mode: "cached" });
-    return { groups, mayLackSome: !modelCatalogAskedAgents };
+    // Names only: with a time in it, the copy would change, and upload again, at every rest.
+    // Cursor by its SDK list, the one its chats run. Claude's list is whole without asking an agent.
+    const asked = [
+      ...modelCatalogProviderRefreshedAt.keys(),
+      ...(cursorCatalogSourceRefreshedAt.has("sdk") ? ["cursor"] : []),
+      ...(providerIsDisabled("claude") ? [] : ["claude"]),
+    ].sort();
+    return { groups, mayLackSome: !modelCatalogAskedAgents, asked };
   };
 
   /**
@@ -113132,34 +112466,6 @@ ${schedule.prompt}`
     listWebhooks: chatWebhookRegistry.list,
     cancelWebhook: chatWebhookRegistry.cancel,
     holdBackgroundWork,
-    /**
-     * Is a persisted Claude `--bg` job actually still running?
-     *
-     * `claudeBackgroundJobShort` is a RECORD, not a liveness signal — it stays
-     * on the session after the job finishes or is stopped. Settle teardown has
-     * to distinguish the two: counting a finished job as work makes every later
-     * settle spend the confirmation budget and then report residue that does
-     * not exist.
-     */
-    hasLiveClaudeBackgroundJob: async (
-      short: string | null | undefined,
-    ): Promise<"alive" | "gone" | "unknown"> => {
-      const normalized = normalizeClaudeBackgroundShort(short);
-      if (!normalized) return "gone";
-      const socketPath = await resolveClaudeDaemonControlSocket();
-      // No daemon socket, or a request that failed: we do not KNOW the job is
-      // gone. Collapsing that to "gone" is how a settle confirms a clean
-      // teardown over a job that is still running — the same mistake as
-      // treating a timed-out liveness read as an idle session.
-      if (!socketPath) return "unknown";
-      try {
-        const response = await sendClaudeDaemonRequest(socketPath, { op: "has", short: normalized });
-        if (response.ok !== true) return "unknown";
-        return response.alive === true || response.present === true ? "alive" : "gone";
-      } catch {
-        return "unknown";
-      }
-    },
     restoreCancelledQueue,
     recoverTurn,
     recoverCodexTurn,

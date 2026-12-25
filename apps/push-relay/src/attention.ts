@@ -4,7 +4,7 @@ import {
   type ApnsSendResult,
 } from "./apns";
 import { handleAccountSettingsRoute } from "./accountSettings";
-import { withCloudflareRetry } from "./cloudflareTransient";
+import { withCloudflareRetry } from "../../worker-common/src/cloudflareTransient";
 import { handleAccountVaultRoute } from "./accountVault";
 import { handlePasswordsRoute } from "./passwords";
 import {
@@ -17,9 +17,7 @@ import {
 import {
   accountChangeMarks,
   apnsConfig,
-  boundedDisplayText,
   boundedText,
-  constantTimeEqual,
   decodePathSegment,
   isActivityBoardColumn,
   isActivityWaitingReason,
@@ -31,7 +29,6 @@ import {
   preferenceNumber,
   readPreferences,
   requiredString,
-  sha256Hex,
   MAX_DETAIL_LENGTH,
   MAX_PREVIEW_LENGTH,
   MAX_TITLE_LENGTH,
@@ -39,6 +36,8 @@ import {
   type AttentionRelayEnv,
   type ParsedAttentionItem,
 } from "./attentionShared";
+import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
+import { boundedDisplayText } from "../../worker-common/src/displayText";
 import { deliverAccountLiveActivity } from "./liveActivity";
 import { ACCOUNT_NEEDS_YOU_NOTIFY_LIMIT_PER_HOUR, ACCOUNT_NOTIFY_LIMIT_PER_HOUR, checkAccountNotifyQuota } from "./spendGuards";
 export {
@@ -1768,18 +1767,6 @@ function attentionAlertCopy(
   };
 }
 
-/** Length-independent comparison so a wrong secret leaks no timing signal. */
-function secretsMatch(left: string, right: string): boolean {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  let difference = leftBytes.length ^ rightBytes.length;
-  const length = Math.max(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    difference |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
-  }
-  return difference === 0;
-}
-
 /**
  * Prove a request came from the account-directory worker, not merely from
  * something holding a valid account token.
@@ -1816,7 +1803,7 @@ export function assertDirectoryProvenance(
     };
   }
   const presented = request.headers.get("x-ade-directory-auth")?.trim();
-  if (!presented || !secretsMatch(presented, expected)) {
+  if (!presented || !constantTimeEqual(presented, expected)) {
     return {
       response: json({
         ok: false,

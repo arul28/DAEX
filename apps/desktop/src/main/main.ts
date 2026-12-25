@@ -254,7 +254,6 @@ import {
 } from "./services/appControl/appControlFrameSubscriptions";
 import { createExternalFilesWorkspaceRegistry, createFileService, type FileServiceLaneAdapter } from "./services/files/fileService";
 import type { createConflictService } from "./services/conflicts/conflictService";
-// `./services/processes/orphanedAgentProcessReaper` is loaded lazily in deferred startup.
 import type { createTestService } from "./services/tests/testService";
 import type { createGitOperationsService } from "./services/git/gitOperationsService";
 import type { SearchService } from "./services/search/searchService";
@@ -288,7 +287,7 @@ import {
 } from "./services/ai/cliExecutableResolver";
 import { applyOsSpellCheckerLanguages } from "./services/window/spellCheckerLanguages";
 // `./services/chat/cursorSdkPool` and `./services/chat/cursorSdkWorkerOrphans` are loaded lazily on shutdown / deferred startup.
-import { createGithubService } from "./services/github/githubService";
+import { createDesktopGithubService } from "./services/github/desktopGithubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
 import type { createPrService } from "./services/prs/prService";
@@ -432,6 +431,7 @@ import {
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
 } from "../../../ade-cli/src/services/projects/machineLayout";
+import { screenSharingStatus, showScreenSharing } from "./screenSharing";
 import { takeMachineResetReceipt } from "./services/runtime/machineResetLauncher";
 import { localIpcListenOptions } from "../../../ade-cli/src/services/runtime/localIpcListenOptions";
 import { readSavedUpdateTrack, writeSavedUpdateTrack } from "../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -625,12 +625,14 @@ import {
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
 import { createUpdateBlockReportWriter } from "./services/updates/updateBlockReport";
+import { createUpdateWaitingReporter } from "./services/updates/updateWaitingReport";
 import {
   createFileSentKeysStore,
   createUpdateHealthReporter,
   runLaunchHealthCheckIns,
 } from "./services/updates/updateHealthReporter";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
+import { setDesktopInstallTiming } from "./services/updates/accountInstallTiming";
 import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
@@ -3176,7 +3178,7 @@ app.whenReady().then(async () => {
   let remoteUpdateInstaller: RemoteUpdateInstaller | null = null;
   // Filled in once each exists, further down.
   const appHeldSettings: {
-    updates: ReturnType<typeof createAutoUpdateService> | null;
+    updates: ReturnType<Parameters<typeof createDesktopAppSettings>[0]["updates"]>;
     quit: ReturnType<typeof createQuitPrompt> | null;
     quickPrompt: ReturnType<typeof registerQuickPrompt> | null;
     notch: NotchService | null;
@@ -5544,6 +5546,9 @@ app.whenReady().then(async () => {
   // over: a fast layer or a full install landed it.
   const updateBlockReport = createUpdateBlockReportWriter({ runtimeDir: machineAdeLayout.runtimeDir, logger: updateLogger });
   void updateBlockReport.clearIfLanded(runningAppVersion);
+  const reportUpdateWaiting = createUpdateWaitingReporter({ runtimeDir: machineAdeLayout.runtimeDir, logger: updateLogger });
+  autoUpdateService.onStateChange(reportUpdateWaiting);
+  reportUpdateWaiting(autoUpdateService.getSnapshot());
   remoteUpdateInstaller = createRemoteUpdateInstaller({
     getService: () => autoUpdateService,
     // The same gate as the update checks themselves: a development or channel
@@ -6790,7 +6795,7 @@ app.whenReady().then(async () => {
     }
 
     let githubRelaySecretService: ReturnType<typeof createAutomationSecretService> | null = null;
-    const githubService = createGithubService({
+    const githubService = createDesktopGithubService({
       logger,
       projectRoot,
       appDataDir: app.getPath("userData"),
@@ -9452,7 +9457,7 @@ app.whenReady().then(async () => {
     // The account's GitHub App sign-in, so a welcome-screen clone works on a
     // machine with no GitHub sign-in of its own.
     const dormantAccountAuthService = getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir, logger });
-    const dormantGithubService = createGithubService({
+    const dormantGithubService = createDesktopGithubService({
       logger,
       projectRoot: normalizedRoot,
       appDataDir: app.getPath("userData"),
@@ -12183,7 +12188,10 @@ app.whenReady().then(async () => {
     getUnsavedEditorCount: getTotalDirtyBufferCount,
   });
   appHeldSettings.quit = quitPrompt;
-  appHeldSettings.updates = autoUpdateService;
+  appHeldSettings.updates = {
+    getPreferences: autoUpdateService.getPreferences,
+    setPreferences: (patch) => setDesktopInstallTiming({ patch, account: resolveSharedTrafficCopContext, autoUpdateService, logger: updateLogger }),
+  };
   registerBackgroundServiceControls({
     logger: localRuntimeLogger,
     analytics: productAnalyticsService,
@@ -12425,6 +12433,14 @@ app.whenReady().then(async () => {
   const sharedAccountAuth = getSharedAccountAuthService({
     secretsDir: machineAdeLayout.secretsDir,
   });
+  const screenSharingAccount = () => {
+    const status = sharedAccountAuth.getStatus();
+    return status.signedIn ? status.userId ?? null : null;
+  };
+  const manageScreenSharing = () => showScreenSharing(resolveMachineAdeDir(), screenSharingAccount());
+  createTrustedIpcHandle(updateLogger)(IPC.appScreenSharingStatus, () =>
+    screenSharingStatus(resolveMachineAdeDir(), screenSharingAccount()));
+  createTrustedIpcHandle(updateLogger)(IPC.appManageScreenSharing, manageScreenSharing);
   const refreshUpdatePolicyOnAuthChange = (event: "signed_in" | "signed_out") => {
     void autoUpdateService.refreshPolicy().catch((error) => {
       updateLogger.warn("autoUpdate.auth_change_policy_refresh_failed", {
@@ -13216,6 +13232,7 @@ app.whenReady().then(async () => {
             submenu: [
               { role: "about" as const, label: `About ${menuProductName}` },
               nativeUpdateMenuItem(autoUpdateService.getSnapshot(), runUpdateFromNativeUi),
+              { label: "Screen Sharing…", click: () => { void manageScreenSharing(); } },
               { type: "separator" as const },
               { role: "hide" as const, label: `Hide ${menuProductName}` },
               { role: "hideOthers" as const },
@@ -13235,6 +13252,11 @@ app.whenReady().then(async () => {
               void openAdeWindow();
             },
           },
+          ...(process.platform === "win32" ? [{
+            label: "Screen Sharing…",
+            accelerator: "Ctrl+Shift+F12",
+            click: () => { void manageScreenSharing(); },
+          }] : []),
           { type: "separator" },
           {
             // Not `role: "close"`: inside the built-in browser ⌘W has to close

@@ -140,6 +140,7 @@ jobs:
           src/services/projects/machineLayout.test.ts
           src/services/projects/projectHome.test.ts
           src/services/projects/projectIconResolver.test.ts
+          src/services/projects/projectMove/moveGitLinks.test.ts
           src/services/projects/projectRegistry.test.ts
           src/services/runtime/adeCliShim.test.ts
           src/services/runtime/brainCleanIdleExit.test.ts
@@ -161,6 +162,13 @@ jobs:
       - name: Test Windows standalone installer and uninstall cleanup scripts
         if: matrix.group == 'desktop-platform'
         run: cd apps/desktop && node --test ./scripts/windows-uninstall-cleanup.test.mjs
+
+      # Lint runs oxlint's native binary and its JS plugins, which reserve
+      # memory differently on Windows. The Linux job (lint-desktop) cannot show
+      # that the same command works on a Windows computer.
+      - name: Run the desktop lint and its tests on Windows
+        if: matrix.group == 'desktop-platform'
+        run: cd apps/desktop && npm run test:lint-tooling && npm run lint:ci
 
       # Consolidated desktop-platform Vitest run so localRuntimeConnectionPool
       # overlaps with the 29 path/spawn/window/update/SDK/smoke suites on all 4

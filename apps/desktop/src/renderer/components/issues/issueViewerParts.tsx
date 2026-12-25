@@ -196,7 +196,7 @@ export function IssueNoMachineNotice({ url, openLabel, onLeave }: { url?: string
           title: "No computer is online",
           detail: `${BRAND.NAME} reads issues through a computer that has this project. Open ${BRAND.NAME} on one, or connect it.`,
           actions: [
-            { label: "Machines", onClick: () => { onLeave?.(); window.location.hash = `#${settingsRouteFor("machines.list")}`; } },
+            { label: "Your computers", onClick: () => { onLeave?.(); window.location.hash = `#${settingsRouteFor("machines.list")}`; } },
             ...(url ? [{ label: openLabel ?? "Open on the web", href: url }] : []),
           ],
         }}

@@ -7,11 +7,13 @@ import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
 import { projectRecordScope } from "../shared/projectRecord";
 import { DEFAULT_PROVIDER_MACHINE_SETTINGS, type ProviderMachineSettingsSnapshot, type ProviderMachineSettingsUpdate } from "../shared/providerMachineSettings";
 import { createBrowserMockMusic } from "./browserMockMusic";
+import { type Ade, stubEvents, stubReplies } from "./browserMockStubs";
 import { browserMockProviderContextInventory } from "./browserMockProviderContext";
 import type { GetProviderContextInventoryArgs } from "../shared/types/providerContext";
+import type { DbBreakdownEntry } from "../shared/types/storage";
 import type { TerminalShellSettings } from "../shared/types/terminalShells";
 import type { ProjectHealthIssue } from "../shared/types/projectHealth";
-import type { ProviderLoginStatus } from "../shared/types";
+import type { NewLaneDefaultsSnapshot, ProviderLoginStatus } from "../shared/types";
 import {
   ATTENTION_DEVICE_CUSTOM_NAME_MAX,
   cleanAttentionDeviceCustomName,
@@ -120,6 +122,7 @@ import {
   isAdeUsageRangePreset,
   type AdeUsageRangePreset,
   type AutoUpdatePreferences,
+  type AutoUpdatePreferencesPatch,
   type AgentChatRecoverCodexTurnArgs,
   type AgentChatRecoverCodexTurnResult,
   type AgentChatRecoverTurnArgs,
@@ -157,6 +160,7 @@ import {
   type RemoteRuntimeActionRequest,
   type ExternalSessionProvider,
 } from "../shared/types";
+import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
 import type { LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
@@ -643,7 +647,7 @@ function createMockStorageSnapshot(now: string) {
         { table: "operations", label: "Sync bookkeeping", bytes: 46 * MB, category: "sync_bookkeeping", action: "compactable" },
         { table: "pull_request_snapshots", label: "Pull request cache", bytes: 18 * MB, category: "pr_cache", action: "prunable" },
         { table: "core", label: "Core data", bytes: 136 * MB, category: "core", action: null },
-      ],
+      ] satisfies DbBreakdownEntry[],
       maintenance: { lastRun: journal[0], journal },
       safeReclaimableBytes: 486 * MB,
       policyChips: {},
@@ -661,7 +665,7 @@ function createMockStorageSnapshot(now: string) {
       policy: {
         archiveIdleAfterDays: 14,
         freeUpSpaceAfterDays: 14,
-        freeUpSpaceMode: "ask",
+        freeUpSpaceMode: "ask" as const,
         deleteArchivedAfterDays: 0,
         deleteLocalBranchOnAutoDelete: false,
         cleanBuildOutputAfterDays: 7,
@@ -713,6 +717,10 @@ function createMockProjectHealthReport(now: string) {
       lane("lane-spike", "perf-spike", { pr: { number: 398, state: "closed", url: null, mergedAt: null }, stale: "pr-closed", dirty: true, changedFileCount: 3, lastActivityAt: daysAgo(9) }),
       lane("lane-auth", "auth-refactor", { pr: { number: 431, state: "open", url: null, mergedAt: null }, runningSessions: 1, lastActivityAt: daysAgo(0) }),
       lane("lane-docs", "docs-pass", { unpushedCommits: 2, lastActivityAt: daysAgo(2) }),
+      lane("lane-cart", "cart-drawer", { pr: { number: 435, state: "open", url: null, mergedAt: null }, lastActivityAt: daysAgo(1) }),
+      lane("lane-coupons", "coupon-codes", { runningSessions: 2, lastActivityAt: daysAgo(0) }),
+      lane("lane-footer", "footer-links", { pr: { number: 405, state: "merged", url: null, mergedAt: daysAgo(6) }, stale: "pr-merged", lastActivityAt: daysAgo(6) }),
+      lane("lane-emails", "receipt-emails", { lastActivityAt: daysAgo(4) }),
     ],
     staleAfterDays: 14,
     projectRoot: root,
@@ -1226,8 +1234,10 @@ function createMockAppControl() {
       syncFrames();
       return { ok: true as const, previousSession: previous };
     },
-    focusWindow: resolvedArg({ ok: true as const }),
-    minimizeWindow: resolvedArg({ ok: true as const }),
+    ...stubReplies<Ade["appControl"]>({
+      focusWindow: { ok: true }, minimizeWindow: { ok: true }, inspectPoint: {}, selectPoint: {}, observe: {},
+      click: { ok: true }, typeText: { ok: true }, scroll: { ok: true }, dispatchKey: { ok: true },
+    }),
     screenshot: async () => ({
       sessionId: "mock-app-control-session",
       capturedAt: new Date().toISOString(),
@@ -1256,12 +1266,6 @@ function createMockAppControl() {
         title: `${BRAND.NAME} Playground`,
       };
     },
-    inspectPoint: resolvedArg({} as any),
-    selectPoint: resolvedArg({} as any),
-    click: resolvedArg({ ok: true as const }),
-    typeText: resolvedArg({ ok: true as const }),
-    scroll: resolvedArg({ ok: true as const }),
-    dispatchKey: resolvedArg({ ok: true as const }),
     listTargets: async () => (state === "off" ? [] : [
       { id: "mock-target", title: `${BRAND.NAME} Playground`, url: "http://localhost:5173/sign-in", type: "page", active: true },
     ]),
@@ -1279,7 +1283,6 @@ function createMockAppControl() {
         },
       ],
     }),
-    observe: resolvedArg({} as any),
     getTrace: async () => ({ sessionId: activeSession()?.id ?? null, entries: [] }),
     windows: async () => ({ sessionId: activeSession()?.id ?? null, activeTargetId: "mock-target", windows: [] }),
     switchWindow: async () => ({ sessionId: activeSession()?.id ?? null, activeTargetId: "mock-target", windows: [] }),
@@ -1792,7 +1795,10 @@ function browserMockBotRows(): BotRegistryRowInput[] {
 
   bot(research, "bot", "Research Scout", { animal: "penguin", color: "teal", skin: "hue180" }, 60 * 5);
   add("project", research, null);
-  add("home", research, { kind: "cloud", instanceId: "i-mockscout01", deviceId: "dev_scout_cloud", machineKey: "mk_scout_cloud", name: null, chosenAt: at(60 * 5) });
+  // `?mockScoutUnmade`: its cloud computer isn't made yet, so its size can still be picked.
+  add("home", research, browserMockFlag("mockScoutUnmade")
+    ? { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, name: null, chosenAt: at(5) }
+    : { kind: "cloud", instanceId: "i-mockscout01", deviceId: "dev_scout_cloud", machineKey: "mk_scout_cloud", name: null, chosenAt: at(60 * 5) });
   add("brain", research, { modelId: "anthropic/claude-sonnet-5-5", reasoningEffort: "medium" });
   status(research, "dev_scout_cloud", { lastReplySeq: 2 });
   add("read", research, { seq: 2 });
@@ -2108,9 +2114,9 @@ const BROWSER_MOCK_LOCAL_MAC_DESKTOP_STATUS = {
   hostIsLocal: false,
 };
 
-const browserMockMacScreen = (browserMockParam("mockRemoteWork") === null
+const browserMockMacScreen = browserMockParam("mockRemoteWork") === null
   ? createMockMacScreen(BROWSER_MOCK_LOCAL_MAC_DESKTOP_STATUS)
-  : null) as any;
+  : null;
 
 /** `?mockRemoteWork`'s machine: a Mac whose screen for the work copy is off. */
 function browserMockRemoteMacDesktopStatus() {
@@ -2148,12 +2154,12 @@ function browserMockHeldElsewhereConnection(): any[] {
       port: null,
       sshKeyPath: null,
       lastSeenArch: "darwin-arm64",
-      runtimeBinaryVersion: "0.0.0-browser",
+      runtimeBinaryVersion: "1.2.152",
       lastConnectedAt: Date.now() - 60_000,
     },
     state: "error",
     arch: "darwin-arm64",
-    version: "0.0.0-browser",
+    version: "1.2.152",
     route: null,
     capabilities: null,
     projects: [],
@@ -2189,7 +2195,7 @@ function browserMockOfflineMacTarget(mac: (typeof BROWSER_MOCK_OFFLINE_MACS)[num
     port: null,
     sshKeyPath: null,
     lastSeenArch: "darwin-arm64",
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: Date.now() - mac.hoursAgo * 3_600_000,
     autoConnect: true,
   };
@@ -2203,7 +2209,7 @@ function browserMockOfflineMacConnections(): any[] {
       target: browserMockOfflineMacTarget(mac),
       state: "error",
       arch: "darwin-arm64",
-      version: "0.0.0-browser",
+      version: "1.2.152",
       route: null,
       capabilities: null,
       projects: [],
@@ -2291,7 +2297,7 @@ function withOfflineMacsConnect(connect: (id: string) => Promise<any>): (id: str
 async function browserMockConnectHeldTarget(): Promise<any> {
   await new Promise((resolve) => window.setTimeout(resolve, 1_500));
   const [held] = browserMockHeldElsewhereConnection();
-  return { target: { ...held.target, lastConnectedAt: Date.now() }, arch: "darwin-arm64", version: "0.0.0-browser", projects: [] };
+  return { target: { ...held.target, lastConnectedAt: Date.now() }, arch: "darwin-arm64", version: "1.2.152", projects: [] };
 }
 
 /** `remoteRuntime.connect`, except "Use it here" on `?mockRemoteConnect=in-use`'s machine connects it after a beat. */
@@ -2581,7 +2587,7 @@ const browserMockCliLogin = (() => {
       output: "",
       ...(flow.state === "succeeded" ? { email: "arul@example.com" } : {}),
       startedAt: flow.startedAt,
-    } as any;
+    };
   };
   return {
     start(args: any) {
@@ -2632,7 +2638,7 @@ const browserMockAntigravitySignIn = (() => {
     recordedMethod: flow?.phase === "succeeded" ? "oauth-personal" : null,
     signedIn: flow?.phase === "succeeded",
     agentPlatform: { project: null, location: null },
-  }) as any;
+  });
   return {
     start() {
       flow = { id: `mock-antigravity-${Date.now()}`, polls: 0, phase: "waiting" };
@@ -6082,7 +6088,7 @@ function mockCloudLaneTargets(): any[] {
     port: null,
     sshKeyPath: null,
     lastSeenArch: "linux-x64",
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: Date.now(),
   });
   // One computer under an instance-derived name, one under a prompt-derived name (the lanes' computers of `?mockCloud=plus`).
@@ -7370,19 +7376,19 @@ const MOCK_LIVE_PR_FILES: Record<string, any[]> = {};
 
 // ── New lane defaults (one set per account per repo) ─────────
 // `let`: a save keeps its result, so the next save and the next read see it.
-let MOCK_NEW_LANE_DEFAULTS = {
-  defaults: { start: { from: "default", on: "remote" } as any, templateId: null as string | null, branchPattern: "ade/{slug}" },
+let MOCK_NEW_LANE_DEFAULTS: NewLaneDefaultsSnapshot & Required<Pick<NewLaneDefaultsSnapshot, "branchNames">> = {
+  defaults: { start: { from: "default", on: "remote" }, templateId: null, branchPattern: "ade/{slug}" },
   scope: { kind: "account-repo", repo: "github.com/acme/app" },
   defaultBranch: "main",
   primaryBranch: "main",
   branchPrefix: "ade/",
   branchUser: "arul-sharma",
   branchNames: {
-    everywhere: { branchPattern: "ade/{slug}" } as any,
-    computers: [] as Array<{ computer: string; naming: any }>,
-    projects: "all" as "all" | "this",
+    everywhere: { branchPattern: "ade/{slug}" },
+    computers: [],
+    projects: "all",
   },
-  startProjects: "all" as "all" | "this",
+  startProjects: "all",
 };
 
 // ── Rebase Needs (all urgency categories) ─────────────────────
@@ -7945,6 +7951,9 @@ function browserMockPrSummaryWithStack(pr: any): any {
 // Wire it up
 // ═══════════════════════════════════════════════════════════════
 
+/** This window as the mock sees it: `ade` stays untyped, because a demo answers only part of the contract. */
+type BrowserMockWindow = { ade?: any; __adeBrowserMock?: boolean };
+
 /**
  * In Electron, preload already set `window.ade` and must win. In the Vite dev browser
  * we set `__adeBrowserMock` so we can re-run this file on HMR (Vite re-executes the module,
@@ -7953,8 +7962,7 @@ function browserMockPrSummaryWithStack(pr: any): any {
  * is present: a partial `window.ade` from another script would otherwise keep a broken object
  * (missing `sync`, `onboarding`, …).
  */
-function shouldInstallBrowserMock(target: Window): boolean {
-  const w = target as any;
+function shouldInstallBrowserMock(w: BrowserMockWindow): boolean {
   return !(
     w.ade &&
     !w.__adeBrowserMock &&
@@ -7963,7 +7971,7 @@ function shouldInstallBrowserMock(target: Window): boolean {
 }
 
 if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
-  const w = window as any;
+  const w: BrowserMockWindow = window;
   if (w.ade) {
     console.warn(
       "[ADE] Re-applying full window.ade browser mock (e.g. Vite HMR).",
@@ -7975,6 +7983,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   }
   w.__adeBrowserMock = true;
   let mockZoomLevel = 0;
+  let mockUpdatePreferences: AutoUpdatePreferences = { ...DEFAULT_AUTO_UPDATE_PREFERENCES, accountManaged: true };
   const vitestRuntime = typeof process !== "undefined" && Boolean(process.env.VITEST);
   if (!vitestRuntime) {
     applyHostedWebZoom(zoomFactorForDisplay(getStoredZoomLevel()));
@@ -7983,7 +7992,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     deviceId: "browser-mock-device",
     siteId: "browser-mock-site",
     // `?mockSameNameMachines`: this computer and two paired ones all named "Studio Mac".
-    name: browserMockFlag("mockSameNameMachines") ? "Studio Mac" : "Browser preview",
+    name: browserMockFlag("mockSameNameMachines") ? "Studio Mac" : "Studio",
     platform: "macOS",
     deviceType: "desktop",
     createdAt: now,
@@ -8027,7 +8036,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       syncLag: null,
       lastRemoteDbVersion: 0,
       brainDeviceId: BROWSER_MOCK_LOCAL_DEVICE.deviceId,
-      hostName: "Browser preview",
+      hostName: "Studio",
       error: null,
       message: null,
       savedDraft: null,
@@ -8141,9 +8150,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     ];
   }
 
-  // First-run preview: a realistic mix on "Connect your agents" (Claude and
-  // Copilot connected, Codex and Cursor waiting for a sign-in, Droid and Kimi
-  // installed but signed out, the rest not set up), so every tile shape shows.
+  // First-run preview: a realistic mix of agents (Claude and Copilot connected;
+  // Codex, Droid and Kimi installed but signed out; the rest not set up).
   if (browserMockFirstRun() && !BROWSER_MOCK_DEMO) {
     const connection = (provider: string, state: "connected" | "signed-out" | "missing", extra = {}) => ({
       ...BROWSER_MOCK_PROVIDER_CONNECTION("droid"),
@@ -8746,7 +8754,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
 
   const BROWSER_MOCK_BUDGET_CONFIG: any = {
     refreshIntervalMin: 15,
-    budgetCaps: [] as any[],
+    budgetCaps: [],
     preset: "conservative",
   };
 
@@ -8915,7 +8923,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   seedBrowserMockTour();
   const mockActivityItems = browserMockActivityItems();
 
-  (window as any).ade = {
+  w.ade = {
     ...(mockActivityItems.length || browserMockFlag("mockPhones")
       ? {
           attention: {
@@ -9594,9 +9602,34 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       // Mirrors the preload's synchronous platform bridge, so platform-gated UI
       // can be previewed with ?adePlatform=win32.
       runtimeTarget: { platform: browserMockPlatform(), arch: "x64" },
-      ping: resolved("pong" as const),
+      ...stubReplies<Ade["app"]>({
+        ping: "pong",
+        getBackgroundService: {
+          manageable: true,
+          runner: "service",
+          activity: { runningChats: [], otherProjectsBusy: false },
+        },
+        getRuntimeHealth: { slowActions24h: 3, slowActionP95Ms: 1_840, failedActions24h: 0, sampledAt: now },
+        getLatestRelease: {
+          version: "1.0.0",
+          htmlUrl: "https://github.com/acme-labs/acme-shop/releases/latest",
+          publishedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
+          updateAvailable: false,
+        },
+        getProject: browserMockFreshComputer() ? null : MOCK_PROJECT, notifyLayerHealthy: { ok: true },
+        resolveLaunchGate: { resolved: true }, setWindowProjectTabs: { openProjectTabs: [MOCK_PROJECT] },
+        newWindow: { windowId: 2 }, openProjectInNewWindow: { windowId: 2, project: MOCK_PROJECT },
+        projectTabDragStart: { windowId: null }, projectTabDragEnd: { merged: false, intoSender: false },
+        closeWindow: { closed: false }, revealPath: undefined, hasClipboardImage: false, readClipboardImage: null,
+        saveClipboardImageAttachment: null, getImageDataUrl: { dataUrl: BROWSER_MOCK_IMAGE_DATA_URL },
+        writeClipboardImage: undefined, openPath: undefined, openPathInEditor: undefined,
+      }),
+      ...stubEvents<Ade["app"]>(
+        "onRuntimeStatusChanged", "onAdoptProjectTab", "onProjectChanged", "onProjectBindingChanged", "onNavigate",
+        "onNavigationPending", "onNavigationFailed",
+      ),
       getInfo: resolved({
-        appVersion: "0.0.0-browser",
+        appVersion: "1.2.152",
         packageChannel: browserMockPackageChannel(),
         isPackaged: false,
         automationsEnabled: true,
@@ -9605,10 +9638,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         platform: browserMockPlatform(),
         arch: "web",
         versions: {
-          electron: "0.0.0-browser",
-          chrome: "0.0.0-browser",
-          node: "0.0.0-browser",
-          v8: "0.0.0-browser",
+          electron: "1.2.152",
+          chrome: "1.2.152",
+          node: "1.2.152",
+          v8: "1.2.152",
         },
         env: {},
         localRuntime: {
@@ -9621,8 +9654,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           runtimeMode: "primary",
           versionSkew: {
             state: "none",
-            appVersion: "0.0.0-browser",
-            runtimeVersion: "0.0.0-browser",
+            appVersion: "1.2.152",
+            runtimeVersion: "1.2.152",
             message: null,
             updatedAt: null,
           },
@@ -9646,7 +9679,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           },
         },
       }),
-      onRuntimeStatusChanged: () => () => {},
       getResourceUsage: resolved({
         sampledAt: now,
         processCount: 1,
@@ -9666,19 +9698,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           { role: "ade-runtime", processCount: 1, cpuPercent: 2, memoryMB: 280 },
         ],
       }),
-      getRuntimeHealth: resolved({
-        slowActions24h: 3,
-        slowActionP95Ms: 1_840,
-        failedActions24h: 0,
-        sampledAt: now,
-      }),
-      getLatestRelease: resolved({
-        version: "1.0.0",
-        htmlUrl: "https://github.com/acme-labs/acme-shop/releases/latest",
-        publishedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
-        updateAvailable: false,
-      }),
-      getProject: resolved(browserMockFreshComputer() ? null : MOCK_PROJECT),
       getWindowSession: resolved(browserMockFreshComputer() ? {
         windowId: 1,
         project: null,
@@ -9802,49 +9821,25 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       initialLaunchGateResolved: browserMockGateState() === null,
       notifyRendererReady: () => {},
-      notifyLayerHealthy: resolved({ ok: true as const }),
       getLaunchGateState: async () => ({ resolved: browserMockGateState() === null }),
-      resolveLaunchGate: resolved({ resolved: true as const }),
-      setWindowProjectTabs: resolved({ openProjectTabs: [MOCK_PROJECT] }),
-      newWindow: resolved({ windowId: 2 }),
-      openProjectInNewWindow: resolvedArg({
-        windowId: 2,
-        project: MOCK_PROJECT,
-      }),
-      projectTabDragStart: resolvedArg({ windowId: null }),
       projectTabDragMove: () => {},
-      projectTabDragEnd: resolvedArg({ merged: false, intoSender: false }),
-      onAdoptProjectTab: () => () => {},
-      closeWindow: resolvedArg({ closed: false }),
-      onProjectChanged: () => () => {},
-      onProjectBindingChanged: () => () => {},
-      onNavigate: () => () => {},
-      onNavigationPending: () => () => {},
-      onNavigationFailed: () => () => {},
       // The preview opens nothing outside; it says what the app would have opened.
       openExternal: async (url: string) => {
         void import("./components/app/toast/toastStore").then(({ showToast }) =>
           showToast({ title: "Opens in your browser", message: url, tone: "info" }));
       },
-      revealPath: resolvedArg(undefined),
       writeClipboardText: async (text: string): Promise<void> => {
         const writeText = window.navigator.clipboard?.writeText;
         if (typeof writeText !== "function") return;
         await writeText.call(window.navigator.clipboard, text);
       },
-      hasClipboardImage: resolved(false),
-      readClipboardImage: resolved(null),
-      saveClipboardImageAttachment: resolved(null),
-      getImageDataUrl: resolvedArg({ dataUrl: BROWSER_MOCK_IMAGE_DATA_URL }),
-      writeClipboardImage: resolvedArg(undefined),
-      openPath: resolvedArg(undefined),
-      openPathInEditor: resolvedArg(undefined),
       logDebugEvent: () => {},
     },
     // The project-shaped view of Passwords & Secrets (agents' secret cards use it).
     projectSecrets: {
-      list: resolved({ secrets: [] }),
-      set: resolvedArg({ name: "NEW_KEY", createdAt: now, updatedAt: now, valueLength: 8, storage: "account" as const }),
+      ...stubReplies<Ade["projectSecrets"]>({
+        list: { secrets: [] }, set: { name: "NEW_KEY", createdAt: now, updatedAt: now, valueLength: 8, storage: "account" },
+      }),
     },
     // Sample Passwords items so Settings › Passwords & Secrets renders its lists in the
     // preview. Fake data only, and no field here holds a value: the real
@@ -9998,21 +9993,32 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         importCsv: async () => ({ imported: 0, skippedDuplicate: 0, skippedInvalid: 0 }),
         importSecrets: async (args: { entries: Array<{ name: string }> }) => ({ imported: args.entries.map((entry) => entry.name), replaced: [] }),
         exportSecrets: async () => ({ filePath: "~/Downloads/ade-secrets.env", secretCount: items.filter((item) => item.kind === "secret").length }),
-        chooseEnvFile: async () => null,
+        ...stubReplies<Ade["passwords"]>({ chooseEnvFile: null, sync: undefined }),
         projects: async () => ["preview", "website", "mobile"].map((name) => ({ scope: `repo:github.com/ade/${name}`, name, rootPath: `/${name}` })),
-        sync: async () => undefined,
       };
     })(),
     storage: {
-      getPressure: resolved({
-        state: "normal" as const,
-        freeBytes: 100 * 1024 ** 3,
-        totalBytes: 500 * 1024 ** 3,
-        freeFraction: 0.2,
-        perRoot: [],
-        sampledAt: now,
+      ...stubReplies<Ade["storage"]>({
+        getPressure: {
+          state: "normal",
+          freeBytes: 100 * 1024 ** 3,
+          totalBytes: 500 * 1024 ** 3,
+          freeFraction: 0.2,
+          perRoot: [],
+          sampledAt: now,
+        },
+        getSnapshot: createMockStorageSnapshot(now), compressNow: { filesCompressed: 0, savedBytes: 0 },
+        cleanup: { removed: [], failed: [], freedBytes: 0 },
+        deletedLaneChatsSummary: { chatCount: 813, bytes: 528 * 1024 * 1024, directory: `${MOCK_PROJECT.rootPath}/.ade/transcripts/chat` },
+        runMaintenanceNow: {
+          startedAt: now,
+          finishedAt: now,
+          trigger: "manual",
+          actions: [],
+          reclaimedBytes: 18 * 1024 ** 2,
+          dbSizeBytes: 20 * 1024 ** 2,
+        },
       }),
-      getSnapshot: resolvedArg(createMockStorageSnapshot(now)),
       cleanupPreview: async (targets: Array<{ path: string }>) => {
         const items = (Array.isArray(targets) ? targets : []).map((target, index) => ({
           path: target.path,
@@ -10022,18 +10028,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }));
         return { items, totalBytes: items.reduce((sum, item) => sum + item.bytes, 0), blocked: [] };
       },
-      compressNow: resolvedArg({ filesCompressed: 0, savedBytes: 0 }),
-      cleanup: resolvedArg({ removed: [], failed: [], freedBytes: 0 }),
       laneBuildOutputRemoved: async () => ({ at: new Date(Date.now() - 9 * 86_400_000).toISOString(), bytes: 1.3 * 1024 ** 3, folders: ["node_modules", "apps/web/.next"] }),
-      deletedLaneChatsSummary: resolved({ chatCount: 813, bytes: 528 * 1024 * 1024, directory: `${MOCK_PROJECT.rootPath}/.ade/transcripts/chat` }),
-      runMaintenanceNow: resolved({
-        startedAt: now,
-        finishedAt: now,
-        trigger: "manual" as const,
-        actions: [],
-        reclaimedBytes: 18 * 1024 ** 2,
-        dbSizeBytes: 20 * 1024 ** 2,
-      }),
     },
     projectHealth: (() => {
       // Stateful like the brain: an ignored folder leaves the line, a hidden line leaves the list.
@@ -10083,12 +10078,26 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     })(),
     archive: createMockArchive(),
     project: {
-      openRepo: resolved(MOCK_PROJECT),
+      ...stubReplies<Ade["project"]>({
+        openRepo: MOCK_PROJECT, chooseDirectory: null, openAdeFolder: undefined,
+        clearLocalData: { deletedPaths: [], clearedAt: new Date().toISOString() }, listThisComputer: [], closeCurrent: undefined,
+        resolveIcon: { dataUrl: null, sourcePath: null, mimeType: null }, chooseIcon: null,
+        removeIcon: { dataUrl: null, sourcePath: null, mimeType: null }, switchToPath: MOCK_PROJECT, forgetRecent: [],
+        retryOpen: true, reorderRecent: [], setRecentPinned: [], initializeOrRepair: { changed: false, actions: [] },
+        runIntegrityCheck: { changed: false, actions: [] },
+      }),
+      ...stubEvents<Ade["project"]>("onMissing", "onStateEvent"),
       // Add project's New project makes the folder (nothing is written).
+      // Sizes for Disk space › All projects: the folder, and what DAEX keeps for it.
+      getCopySize: async (rootPath: string) => {
+        const sizes: Record<string, [number, number]> = { ADE: [6.1, 8.2], storefront: [3.4, 5.9], "docs-site": [1.2, 0.8], "ios-companion": [4.8, 2.1], dotfiles: [0.02, 0.1], "notes-api": [0.9, 0.4] };
+        const [repo, ade] = sizes[rootPath.split("/").pop() ?? ""] ?? [1.6, 0.7];
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        return { repoBytes: repo * 1024 ** 3, repoPartial: false, adeBytes: ade * 1024 ** 3, adePartial: false, platform: "darwin", measuredAt: new Date().toISOString() };
+      },
       createLocal: async ({ name, parentDir }: { name: string; parentDir: string }) => ({ rootPath: `${parentDir}/${name}` }),
       // Add project's first screen reads it to fill the folder field.
       getDefaultParentDir: resolved("/Users/ade/Projects"),
-      chooseDirectory: resolvedArg(null),
       browseDirectories: async (args?: { inputPath?: string }) => {
         const inputPath =
           typeof args?.inputPath === "string" &&
@@ -10120,33 +10129,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         subdirectoryCount: null,
       }),
       getDroppedPath: (_file: unknown) => "",
-      openAdeFolder: resolved(undefined),
-      clearLocalData: resolved({
-        deletedPaths: [],
-        clearedAt: new Date().toISOString(),
-      }),
       // `?mockCtoCloud` gives the open project a GitHub origin, so the CTO page can offer ADE Cloud.
       listRecent: async () => (new URLSearchParams(window.location.search).has("mockCtoCloud") || BROWSER_MOCK_SCOUT_PR_LINKS
         ? [{ rootPath: MOCK_PROJECT.rootPath, displayName: MOCK_PROJECT.displayName, lastOpenedAt: new Date().toISOString(), exists: true, kind: "local" as const, gitOriginUrl: BUILTIN_MOCK_PROJECT.gitRemoteUrl }, ...BROWSER_MOCK_RECENT_PROJECTS]
         : BROWSER_MOCK_RECENT_PROJECTS),
-      listThisComputer: resolved([]),
       // The preview's own project answers for its repository (a PR link opens it).
       findForRepo: async (args: { repoOwner: string; repoName: string }) =>
         `https://github.com/${args.repoOwner}/${args.repoName}`.toLowerCase() === BUILTIN_MOCK_PROJECT.gitRemoteUrl.toLowerCase()
           ? { rootPath: MOCK_PROJECT.rootPath, displayName: MOCK_PROJECT.displayName }
           : null,
-      closeCurrent: resolved(undefined),
-      resolveIcon: resolvedArg({
-        dataUrl: null,
-        sourcePath: null,
-        mimeType: null,
-      }),
-      chooseIcon: resolvedArg(null),
-      removeIcon: resolvedArg({
-        dataUrl: null,
-        sourcePath: null,
-        mimeType: null,
-      }),
       // Names kept for the session, so a rename shows in the preview's tabs.
       readDisplayNames: async (args: { scopes: string[]; roots: string[] }) => ({
         byScope: Object.fromEntries(args.scopes.flatMap((scope) => (mockDisplayNames.has(scope) ? [[scope, mockDisplayNames.get(scope)!]] : []))),
@@ -10161,11 +10152,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return { saved: projectRecordScope(args.gitOriginUrl ?? null) ? "account" as const : "this-computer" as const, name };
       },
-      switchToPath: resolvedArg(MOCK_PROJECT),
-      forgetRecent: resolvedArg([]),
-      retryOpen: resolvedArg(true),
-      reorderRecent: resolvedArg([]),
-      setRecentPinned: resolvedArg([]),
       getSnapshot: resolved({
         rootPath: MOCK_PROJECT.rootPath,
         adeDir: `${MOCK_PROJECT.rootPath}/.ade`,
@@ -10182,10 +10168,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           },
         },
       }),
-      initializeOrRepair: resolved({ changed: false, actions: [] }),
-      runIntegrityCheck: resolved({ changed: false, actions: [] }),
-      onMissing: noop,
-      onStateEvent: noop,
     },
     machines: {
       connect: browserMockConnectMachine,
@@ -10235,7 +10217,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         port: null,
         sshKeyPath: null,
         lastSeenArch: "darwin-arm64",
-        runtimeBinaryVersion: "0.0.0-browser",
+        runtimeBinaryVersion: "1.2.152",
         lastConnectedAt: Date.now(),
       }, ...mockCloudLaneTargets(), ...browserMockOfflineMacConnections().map((entry) => entry.target)]).filter(
         (target) => !mockRemovedTargets.has(target.id) && !(target.pairedMachine?.machineKey && mockRemovedMachines.has(target.pairedMachine.machineKey)),
@@ -10253,12 +10235,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             port: null,
             sshKeyPath: null,
             lastSeenArch: "darwin-arm64",
-            runtimeBinaryVersion: "0.0.0-browser",
+            runtimeBinaryVersion: "1.2.152",
             lastConnectedAt: Date.now(),
           },
           state: "connected" as const,
           arch: "darwin-arm64",
-          version: browserMockFlag("mockHealthyMachines") ? MOCK_HEALTHY_MACHINE_VERSION : "0.0.0-browser",
+          version: browserMockFlag("mockHealthyMachines") ? MOCK_HEALTHY_MACHINE_VERSION : "1.2.152",
           // `?mockMachineDrift`: the Studio's brain was updated alone, its app was not.
           ...(browserMockFlag("mockMachineDrift") ? { appVersion: "0.0.0-app" } : {}),
           route: { kind: "tailnet" as const, endpoint: "100.64.0.2" },
@@ -10301,12 +10283,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             port: null,
             sshKeyPath: null,
             lastSeenArch: "win32-x64",
-            runtimeBinaryVersion: "0.0.0-browser",
+            runtimeBinaryVersion: "1.2.152",
             lastConnectedAt: Date.now() - 3 * 86_400_000,
           },
           state: "idle" as const,
           arch: "win32-x64",
-          version: "0.0.0-browser",
+          version: "1.2.152",
           route: null,
           capabilities: null,
           projects: [],
@@ -10341,7 +10323,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           target,
           state: "connected" as const,
           arch: "linux-x64",
-          version: "0.0.0-browser",
+          version: "1.2.152",
           route: { kind: "relay" as const, endpoint: "relay.ade-app.dev" },
           capabilities: { projects: true },
           projects: [{
@@ -10368,7 +10350,31 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         mockConnectionSnapshotListeners.add(listener);
         return () => { mockConnectionSnapshotListeners.delete(listener); };
       },
-      listDiscoveredMachines: resolved({ machines: [], diagnostics: [] }),
+      ...stubReplies<Ade["remoteRuntime"]>({
+        listDiscoveredMachines: { machines: [], diagnostics: [] },
+        setAutoConnect: {
+          id: "mock-remote",
+          name: "Mock remote",
+          hostname: "mock.local",
+          sshUser: "ade",
+          port: 22,
+          sshKeyPath: null,
+          lastSeenArch: null,
+          runtimeBinaryVersion: null,
+          lastConnectedAt: null,
+          autoConnect: true,
+        },
+        listProjects: [{
+          projectId: "mock-remote-project",
+          rootPath: "/Users/ade/Projects/browser-preview",
+          displayName: "Browser Preview",
+          addedAt: Date.now(),
+          lastOpenedAt: Date.now(),
+          gitOriginUrl: "git@github.com:ade/browser-preview.git",
+        }],
+        chooseProjectIcon: null, removeProjectIcon: null, getDefaultParentDir: "/Users/ade/Projects",
+        streamEvents: { events: [], nextCursor: 0, hasMore: false }, disconnect: { disconnected: true },
+      }),
       saveTarget: async () => {
         mockRemovedTargets.delete("mock-remote");
         emitMockConnectionSnapshot();
@@ -10384,18 +10390,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           lastConnectedAt: null,
         };
       },
-      setAutoConnect: resolvedArg({
-        id: "mock-remote",
-        name: "Mock remote",
-        hostname: "mock.local",
-        sshUser: "ade",
-        port: 22,
-        sshKeyPath: null,
-        lastSeenArch: null,
-        runtimeBinaryVersion: null,
-        lastConnectedAt: null,
-        autoConnect: true,
-      }),
       removeTarget: async (targetId: string) => {
         mockRemovedTargets.add(targetId);
         emitMockConnectionSnapshot();
@@ -10412,21 +10406,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           port: 22,
           sshKeyPath: null,
           lastSeenArch: "darwin-arm64",
-          runtimeBinaryVersion: "0.0.0-browser",
+          runtimeBinaryVersion: "1.2.152",
           lastConnectedAt: Date.now(),
         },
         arch: "darwin-arm64",
-        version: "0.0.0-browser",
+        version: "1.2.152",
         projects: [],
       }))),
-      listProjects: resolvedArg([{
-        projectId: "mock-remote-project",
-        rootPath: "/Users/ade/Projects/browser-preview",
-        displayName: "Browser Preview",
-        addedAt: Date.now(),
-        lastOpenedAt: Date.now(),
-        gitOriginUrl: "git@github.com:ade/browser-preview.git",
-      }]),
       addProject: async (_id: string, rootPath: string) => ({
         projectId: `mock-${
           rootPath
@@ -10450,8 +10436,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         openableProjectRoot: null,
         entries: [],
       }),
-      chooseProjectIcon: async (_id: string, _rootPath: string) => null,
-      removeProjectIcon: async (_id: string, _rootPath: string) => null,
       getProjectDetail: async (_id: string, rootPath: string) => ({
         rootPath,
         isGitRepo: true,
@@ -10466,7 +10450,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         lastOpenedAt: null,
         subdirectoryCount: 0,
       }),
-      getDefaultParentDir: resolved("/Users/ade/Projects"),
       getHandoffStoragePreflight: resolvedArg2({
         parentDir: "/Users/ade/Projects",
         targetPath: "/Users/ade/Projects/browser-preview",
@@ -10592,16 +10575,20 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         statusHints: {},
         });
       },
-      streamEvents: resolvedArg({ events: [], nextCursor: 0, hasMore: false }),
-      disconnect: resolvedArg({ disconnected: true }),
     },
     keybindings: {
-      get: resolved({ definitions: [], overrides: [] }),
-      set: resolvedArg({ definitions: [], overrides: [] }),
+      ...stubReplies<Ade["keybindings"]>({ get: { definitions: [], overrides: [] }, set: { definitions: [], overrides: [] } }),
     },
     sync: {
-      getStatus: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
-      getLocalStatus: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
+      ...stubReplies<Ade["sync"]>({
+        getStatus: BROWSER_MOCK_SYNC_SNAPSHOT, getLocalStatus: BROWSER_MOCK_SYNC_SNAPSHOT,
+        refreshDiscovery: BROWSER_MOCK_SYNC_SNAPSHOT, listDevices: [], updateLocalDevice: BROWSER_MOCK_LOCAL_DEVICE,
+        connectToBrain: BROWSER_MOCK_SYNC_SNAPSHOT, disconnectFromBrain: BROWSER_MOCK_SYNC_SNAPSHOT,
+        forgetDevice: BROWSER_MOCK_SYNC_SNAPSHOT, getTransferReadiness: { ready: true, blockers: [], survivableState: [] },
+        transferBrainToLocal: BROWSER_MOCK_SYNC_SNAPSHOT, getPin: { pin: null }, setPin: BROWSER_MOCK_SYNC_SNAPSHOT,
+        generatePin: BROWSER_MOCK_SYNC_SNAPSHOT, clearPin: BROWSER_MOCK_SYNC_SNAPSHOT, setActiveLanePresence: undefined,
+      }),
+      ...stubEvents<Ade["sync"]>("onEvent"),
       checkLocalReachability: async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));
         return {
@@ -10622,22 +10609,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ],
         };
       },
-      refreshDiscovery: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
-      listDevices: resolved([]),
-      updateLocalDevice: resolvedArg(BROWSER_MOCK_LOCAL_DEVICE),
-      connectToBrain: resolvedArg(BROWSER_MOCK_SYNC_SNAPSHOT),
-      disconnectFromBrain: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
-      forgetDevice: resolvedArg(BROWSER_MOCK_SYNC_SNAPSHOT),
-      getTransferReadiness: resolved({
-        ready: true,
-        blockers: [],
-        survivableState: [],
-      }),
-      transferBrainToLocal: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
-      getPin: resolved({ pin: null }),
-      setPin: resolvedArg(BROWSER_MOCK_SYNC_SNAPSHOT),
-      generatePin: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
-      clearPin: resolved(BROWSER_MOCK_SYNC_SNAPSHOT),
       getRuntimeName: async () => ({ runtimeName: BROWSER_MOCK_SYNC_SNAPSHOT.runtimeName ?? null }),
       setRuntimeName: async (name: string) => {
         const trimmed = String(name ?? "").trim();
@@ -10648,8 +10619,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         BROWSER_MOCK_SYNC_SNAPSHOT.runtimeName = null;
         return BROWSER_MOCK_SYNC_SNAPSHOT;
       },
-      setActiveLanePresence: resolvedArg(undefined),
-      onEvent: () => () => {},
     },
     ai: {
       getProviderMachineSettings: async () => browserMockProviderMachineSettings,
@@ -10663,22 +10632,30 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       // One value per machine; the preview keeps it for the session.
       // Settings › Chat's Smart decisions asks this; the preview has no Jev.
       jevStatus: resolved(null),
-      getContinueAfterRestart: async () => ({ enabled: browserMockContinueAfterRestart }),
+      // Settings › Repair & reset times this read, so it takes as long as a real service.
+      getContinueAfterRestart: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 6 + Math.random() * 16));
+        return { enabled: browserMockContinueAfterRestart };
+      },
       setContinueAfterRestart: async (enabled: boolean) => {
         browserMockContinueAfterRestart = enabled;
         return { enabled };
       },
       getStatus: async () => browserMockAiStatusWithSignIns(BROWSER_MOCK_AI_STATUS),
-      getOpenCodeRuntimeDiagnostics: resolved({} as any),
-      storeApiKey: resolvedArg(undefined),
-      deleteApiKey: resolvedArg(undefined),
-      listApiKeys: resolved([]),
-      verifyApiKey: resolvedArg({
-        provider: "mock",
-        ok: false,
-        message: "browser",
-        verifiedAt: now,
-      } as any),
+      ...stubReplies<Ade["ai"]>({
+        getOpenCodeRuntimeDiagnostics: {}, storeApiKey: undefined, deleteApiKey: undefined, listApiKeys: [],
+        verifyApiKey: { provider: "mock", ok: false, message: "browser", verifiedAt: now }, opencodeAuthMethods: { methods: {} },
+        opencodeOAuthStart: { url: "", method: "auto", instructions: "" }, opencodeOAuthCancel: undefined,
+        setOpencodeProviderKey: { ok: false, error: "browser" }, clearOpencodeProviderKey: { ok: false, error: "browser" },
+        opencodeAccounts: { accounts: [] }, opencodeAccountActivate: { ok: false, error: "browser" },
+        opencodeAccountRename: { ok: false, error: "browser" }, opencodeAccountRemove: { ok: false, error: "browser" },
+        opencodeCloudConnect: { ok: false, error: "browser" }, refreshModelsDev: { lastFetchedAt: null }, piLoginProviders: [],
+        piLoginStart: { ok: false, error: "browser" }, piLoginSubmit: { ok: false, error: "browser" }, piLoginCancel: undefined,
+        cursorAuthStatus: { sdkStatus: "logged-out", adeKeyPresent: false, loginInProgress: false },
+        cursorAuthLogin: { ok: false, error: "browser" }, cursorAuthLogout: { ok: false, error: "browser" },
+        cursorAuthCancel: undefined, cursorCloudWatchMirror: undefined,
+      }),
+      ...stubEvents<Ade["ai"]>("onOpencodeOAuthStatus", "onPiAuthStatus", "onCursorAuthStatus"),
       verifyProviderSignIn: async (args: { provider: string }) => ({
         provider: args.provider,
         state: "unknown" as const,
@@ -10694,29 +10671,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       getProviderContextInventory: async (args: GetProviderContextInventoryArgs) => browserMockProviderContextInventory(args),
-      opencodeAuthMethods: resolved({ methods: {} }),
-      opencodeOAuthStart: resolvedArg({ url: "", method: "auto", instructions: "" } as any),
-      opencodeOAuthCancel: resolvedArg(undefined),
-      setOpencodeProviderKey: resolvedArg({ ok: false, error: "browser" } as any),
-      clearOpencodeProviderKey: resolvedArg({ ok: false, error: "browser" } as any),
-      opencodeAccounts: resolvedArg({ accounts: [] }),
-      opencodeAccountActivate: resolvedArg({ ok: false, error: "browser" } as any),
-      opencodeAccountRename: resolvedArg({ ok: false, error: "browser" } as any),
-      opencodeAccountRemove: resolvedArg({ ok: false, error: "browser" } as any),
-      opencodeCloudConnect: resolvedArg({ ok: false, error: "browser" } as any),
-      refreshModelsDev: resolved({ lastFetchedAt: null }),
-      onOpencodeOAuthStatus: () => () => {},
-      piLoginProviders: resolved([]),
-      piLoginStart: resolvedArg({ ok: false, error: "browser" } as any),
-      piLoginSubmit: resolvedArg({ ok: false, error: "browser" } as any),
-      piLoginCancel: resolvedArg(undefined),
-      onPiAuthStatus: () => () => {},
-      cursorAuthStatus: resolved({
-        sdkStatus: "logged-out",
-        adeKeyPresent: false,
-        loginInProgress: false,
-      } as any),
-      cursorAuthLogin: resolvedArg({ ok: false, error: "browser" } as any),
       // The agent CLI sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi): a device code or a pasted code, then success.
       cliLoginStart: async (args: any) => browserMockCliLogin.start(args),
       cliLoginStatus: async (args: any) => browserMockCliLogin.read(args?.loginId),
@@ -10727,11 +10681,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       antigravitySignInStatus: async () => browserMockAntigravitySignIn.read(),
       antigravitySignInCancel: async () => browserMockAntigravitySignIn.cancel(),
       antigravitySignInComplete: async () => browserMockAntigravitySignIn.read(),
-      cursorAuthLogout: resolvedArg({ ok: false, error: "browser" } as any),
-      cursorAuthCancel: resolvedArg(undefined),
-      onCursorAuthStatus: () => () => {},
-      cursorCloudOpenChat: resolvedArg({ sessionId: "", session: null } as any),
-      cursorCloudWatchMirror: resolvedArg(undefined),
+      cursorCloudOpenChat: resolvedArg({ sessionId: "", session: null }),
     },
     cloudAgents: {
       list: async (args: { provider: "devin" | "cursor" }) => ({
@@ -10742,10 +10692,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         unavailableReason: null,
         models: [],
       }),
-      open: resolvedArg({ chatSessionId: "", laneId: "", laneName: null, createdLane: false }),
-      stop: resolvedArg({ stopped: true as const }),
+      ...stubReplies<Ade["cloudAgents"]>({
+        open: { chatSessionId: "", laneId: "", laneName: null, createdLane: false }, stop: { stopped: true },
+        launch: { chatSessionId: "", laneId: "", laneName: null, createdLane: false },
+      }),
       archive: async (args: { archived: boolean }) => ({ archived: args.archived }),
-      launch: resolvedArg({ chatSessionId: "", laneId: "", laneName: null, createdLane: false }),
     },
     agentTools: {
       detect: resolved([]),
@@ -10966,25 +10917,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ...(filtered.length > rows.length ? { omittedRows: filtered.length - rows.length } : {}),
         };
       },
-      getSnapshot: resolved(BROWSER_USAGE_SNAPSHOT),
-      refresh: resolved(BROWSER_USAGE_SNAPSHOT),
-      refreshHistory: resolved(BROWSER_USAGE_SNAPSHOT),
-      noteDemand: resolved(BROWSER_USAGE_SNAPSHOT),
-      checkBudget: resolvedArg({
-        allowed: true,
-        warnings: [] as string[],
-      }),
-      getCumulativeUsage: resolvedArg({
-        totalTokens: 0,
-        totalCostUsd: 0,
-        weekKey: "2026-W01",
+      ...stubReplies<Ade["usage"]>({
+        getSnapshot: BROWSER_USAGE_SNAPSHOT, refresh: BROWSER_USAGE_SNAPSHOT, refreshHistory: BROWSER_USAGE_SNAPSHOT,
+        noteDemand: BROWSER_USAGE_SNAPSHOT, checkBudget: { allowed: true, warnings: [] },
+        getCumulativeUsage: { totalTokens: 0, totalCostUsd: 0, weekKey: "2026-W01" }, getBudgetConfig: BROWSER_MOCK_BUDGET_CONFIG,
+        saveBudgetConfig: BROWSER_MOCK_BUDGET_CONFIG,
       }),
       consumeResetCredit: async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));
         return { ok: true as const, status: "reset" as const };
       },
-      getBudgetConfig: resolved(BROWSER_MOCK_BUDGET_CONFIG),
-      saveBudgetConfig: resolvedArg(BROWSER_MOCK_BUDGET_CONFIG),
       onUpdate: (cb: (snapshot: any) => void) => {
         queueMicrotask(() => {
           try {
@@ -11005,15 +10947,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     scene: {
       prepare: async (html: string) =>
         URL.createObjectURL(new Blob([String(html ?? "")], { type: "text/html" })),
-      snapshot: resolvedArg(null),
-      attachProof: resolvedArg(false),
+      ...stubReplies<Ade["scene"]>({ snapshot: null, attachProof: false }),
     },
     computerUse: {
-      listArtifacts: resolvedArg([]),
-      getOwnerSnapshot: resolvedArg({} as any),
-      updateArtifactReview: resolvedArg({} as any),
-      readArtifactPreview: resolvedArg(null),
-      mediaBaseUrl: resolved(null),
+      ...stubReplies<Ade["computerUse"]>({
+        listArtifacts: [], getOwnerSnapshot: {}, updateArtifactReview: {}, readArtifactPreview: null, mediaBaseUrl: null,
+      }),
+      ...stubEvents<Ade["computerUse"]>("onEvent"),
       // The drawer calls these directly; without them the standalone web
       // renderer throws a TypeError on the delete and recover controls.
       deleteArtifacts: resolvedArg({ deleted: [], missing: [], failed: [], freedBytes: 0 }),
@@ -11040,22 +10980,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         reviewNote: null,
         availability: "available",
       }),
-      onEvent: () => () => {},
     },
     onboarding: {
-      getStatus: resolved({
-        completedAt: new Date().toISOString(),
-        dismissedAt: null,
-        freshProject: false,
-      }),
-      detectDefaults: resolved({} as any),
-      setDismissed: resolvedArg({
-        completedAt: null,
-        dismissedAt: new Date().toISOString(),
-      } as any),
-      complete: resolved({
-        completedAt: new Date().toISOString(),
-        dismissedAt: null,
+      ...stubReplies<Ade["onboarding"]>({
+        getStatus: { completedAt: new Date().toISOString(), dismissedAt: null, freshProject: false }, detectDefaults: {},
+        setDismissed: { completedAt: null, dismissedAt: new Date().toISOString() },
+        complete: { completedAt: new Date().toISOString(), dismissedAt: null },
       }),
     },
     automations: {
@@ -11141,7 +11071,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               },
             ],
       ),
-      toggle: resolvedArg([]),
+      ...stubReplies<Ade["automations"]>({
+        toggle: [], cleanUpTestRun: { removed: [], failed: [] },
+        validateDraft: { ok: true, normalized: null, issues: [], requiredConfirmations: [] },
+        saveDraft: { rule: { id: "mock-rule" }, rules: [] },
+        simulate: { normalized: null, actions: [], notes: ["Mock simulation"], issues: [] },
+      }),
+      ...stubEvents<Ade["automations"]>("onEvent"),
       triggerManually: resolvedArg({
         id: "run-1",
         automationId: "auto-session-review",
@@ -11197,7 +11133,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         summary: null,
         billingCode: "auto:session-review",
       }),
-      cleanUpTestRun: resolvedArg({ removed: [], failed: [] }),
       getHistory: resolvedArg(
         USE_ADE_DB_SNAPSHOT && Array.isArray(ADE_DB_AUTOMATIONS?.runs)
           ? ADE_DB_AUTOMATIONS.runs
@@ -11451,20 +11386,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         issues: [],
         plannerCommandPreview: "codex automation planner preview",
       }),
-      validateDraft: resolvedArg({
-        ok: true,
-        normalized: null,
-        issues: [],
-        requiredConfirmations: [],
-      }),
-      saveDraft: resolvedArg({ rule: { id: "mock-rule" }, rules: [] }),
-      simulate: resolvedArg({
-        normalized: null,
-        actions: [],
-        notes: ["Mock simulation"],
-        issues: [],
-      }),
-      onEvent: noop,
     },
     actions: {
       listRegistry: resolved([]),
@@ -11524,25 +11445,86 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       list: async (_args?: any, binding?: any) => (isMockCloudLaneBinding(binding) ? mockCloudLaneRows().lanes : MOCK_LANES),
       listSnapshots: async () =>
         MOCK_LANES.map((lane) => makeLaneSnapshot(lane)),
-      create: resolvedArg({ id: "mock", name: "mock" }),
-      importBranch: resolvedArg({ id: "mock", name: "mock" }),
-      previewBranchSwitch: resolvedArg({
-        laneId: "mock",
-        currentBranchRef: "main",
-        targetBranchRef: "main",
-        mode: "existing",
-        dirty: false,
-        duplicateLaneId: null,
-        duplicateLaneName: null,
-        activeWork: [],
-        targetProfile: null,
+      ...stubReplies<Ade["lanes"]>({
+        create: { id: "mock", name: "mock" }, importBranch: { id: "mock", name: "mock" },
+        previewBranchSwitch: {
+          laneId: "mock",
+          currentBranchRef: "main",
+          targetBranchRef: "main",
+          mode: "existing",
+          dirty: false,
+          duplicateLaneId: null,
+          duplicateLaneName: null,
+          activeWork: [],
+          targetProfile: null,
+        },
+        switchBranch: { lane: MOCK_LANES[0], previousBranchRef: "main", activeWork: [] }, rename: undefined,
+        updateAppearance: undefined, archive: undefined,
+        archiveAndReclaim: {
+          laneId: "",
+          reclaimedBytes: 0,
+          worktreeRemoved: true,
+          generatedDataRemoved: true,
+          warnings: [],
+        },
+        unarchive: { lane: MOCK_LANES[0], worktreeRecreated: false }, delete: undefined, listDeleteProgress: [],
+        cancelDelete: { cancelled: false, reason: "no active delete" }, cancelGitWrite: { cancelled: false },
+        getDeleteRisk: {
+          laneId: "mock",
+          branchRef: null,
+          dirty: false,
+          hasUnpushedCommits: false,
+          unpushedCommitCount: 0,
+          remoteBranchExists: false,
+          activeChatCount: 0,
+          activePtyCount: 0,
+          activeWatcherCount: 0,
+          envInitialized: false,
+        },
+        openFolder: undefined, revealWorktree: undefined, revealLeftoverWorktree: undefined,
+        deleteLeftoverWorktree: { removed: false },
+        initEnv: { laneId: "mock", steps: [], startedAt: now, completedAt: now, overallStatus: "completed" }, getEnvStatus: null,
+        getOverlay: {}, listTemplates: [], getTemplate: null, getDefaultTemplate: null, setDefaultTemplate: undefined,
+        applyTemplate: { laneId: "mock", steps: [], startedAt: now, completedAt: now, overallStatus: "completed" },
+        portGetLease: null, portListLeases: [],
+        portAcquire: { laneId: "mock", rangeStart: 3000, rangeEnd: 3099, status: "active", leasedAt: now },
+        portRelease: undefined, portListConflicts: [], portRecoverOrphans: [],
+        proxyGetStatus: { running: false, proxyPort: 8080, routes: [] },
+        proxyStart: { running: true, proxyPort: 8080, routes: [], startedAt: now }, proxyStop: undefined,
+        proxyAddRoute: {
+          laneId: "mock",
+          hostname: "mock.localhost",
+          targetPort: 3000,
+          status: "active",
+          createdAt: now,
+        },
+        proxyRemoveRoute: undefined,
+        proxyGetPreviewInfo: {
+          laneId: "mock",
+          hostname: "mock.localhost",
+          previewUrl: "http://mock.localhost:8080",
+          proxyPort: 8080,
+          targetPort: 3000,
+          active: false,
+        },
+        proxyOpenPreview: undefined,
+        oauthGetStatus: { enabled: false, routingMode: "state-parameter", activeSessions: [], callbackPaths: [] },
+        oauthUpdateConfig: undefined, oauthGenerateRedirectUris: [{ provider: "google", uris: [], instructions: "" }],
+        oauthEncodeState: "ade:mock", oauthDecodeState: null, oauthListSessions: [],
+        diagnosticsGetStatus: {
+          lanes: [],
+          proxyRunning: false,
+          proxyPort: 8080,
+          totalRoutes: 0,
+          activeConflicts: 0,
+          fallbackLanes: [],
+        },
+        diagnosticsRunFullCheck: [], diagnosticsActivateFallback: undefined, diagnosticsDeactivateFallback: undefined,
       }),
-      switchBranch: resolvedArg({
-        lane: MOCK_LANES[0],
-        previousBranchRef: "main",
-        activeWork: [],
-      }),
-      rename: resolvedArg(undefined),
+      ...stubEvents<Ade["lanes"]>(
+        "onDeleteEvent", "onLifecycleEvent", "rebaseSubscribe", "onEnvEvent", "onPortEvent", "onOAuthEvent", "onDiagnosticsEvent",
+        "onProxyEvent",
+      ),
       renameBranch: async (args: { laneId: string; branchName?: string; dryRun?: boolean }) => {
         const lane = MOCK_LANES.find((entry) => entry.id === args.laneId);
         // Bare names, as the real API answers: never `refs/heads/…`.
@@ -11561,35 +11543,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           problem: taken ? `Branch "${taken}" already exists. Choose a different branch name.` : null,
         };
       },
-      updateAppearance: resolvedArg(undefined),
-      archive: resolvedArg(undefined),
-      archiveAndReclaim: resolvedArg({
-        laneId: "",
-        reclaimedBytes: 0,
-        worktreeRemoved: true,
-        generatedDataRemoved: true,
-        warnings: [],
-      }),
-      unarchive: resolvedArg({ lane: MOCK_LANES[0], worktreeRecreated: false }),
-      delete: resolvedArg(undefined),
-      listDeleteProgress: resolved([]),
-      cancelDelete: resolvedArg({
-        cancelled: false,
-        reason: "no active delete",
-      }),
-      cancelGitWrite: resolvedArg({ cancelled: false }),
-      getDeleteRisk: resolvedArg({
-        laneId: "mock",
-        branchRef: null,
-        dirty: false,
-        hasUnpushedCommits: false,
-        unpushedCommitCount: 0,
-        remoteBranchExists: false,
-        activeChatCount: 0,
-        activePtyCount: 0,
-        activeWatcherCount: 0,
-        envInitialized: false,
-      }),
       getReclaimRisk: resolvedArg({
         laneId: "",
         laneName: "Lane",
@@ -11611,8 +11564,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         lastFailure: null,
         retryCount: 0,
       }),
-      onDeleteEvent: noop,
-      onLifecycleEvent: noop,
       rebaseStart: resolvedArg({
         runId: "mock-run",
         run: {
@@ -11680,23 +11631,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         pushedLaneIds: [],
         canRollback: false,
       }),
-      rebaseSubscribe: noop,
-      openFolder: resolvedArg(undefined),
-      revealWorktree: resolvedArg(undefined),
-      revealLeftoverWorktree: resolvedArg(undefined),
-      deleteLeftoverWorktree: resolvedArg({ removed: false }),
-      initEnv: resolvedArg({
-        laneId: "mock",
-        steps: [],
-        startedAt: now,
-        completedAt: now,
-        overallStatus: "completed",
-      }),
-      getEnvStatus: resolvedArg(null),
-      getOverlay: resolvedArg({}),
-      onEnvEvent: noop,
-      listTemplates: resolved([]),
-      getTemplate: resolvedArg(null),
       getNewLaneDefaults: async () => MOCK_NEW_LANE_DEFAULTS,
       setNewLaneDefaults: async (args: { defaults: any }) => {
         const { startProjects = MOCK_NEW_LANE_DEFAULTS.startProjects, ...patch } = args.defaults;
@@ -11714,79 +11648,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         MOCK_NEW_LANE_DEFAULTS = { ...MOCK_NEW_LANE_DEFAULTS, branchNames };
         return MOCK_NEW_LANE_DEFAULTS;
       },
-      getDefaultTemplate: resolvedArg(null),
-      setDefaultTemplate: resolvedArg(undefined),
-      applyTemplate: resolvedArg({
-        laneId: "mock",
-        steps: [],
-        startedAt: now,
-        completedAt: now,
-        overallStatus: "completed",
-      }),
-      portGetLease: resolvedArg(null),
-      portListLeases: resolved([]),
-      portAcquire: resolvedArg({
-        laneId: "mock",
-        rangeStart: 3000,
-        rangeEnd: 3099,
-        status: "active",
-        leasedAt: now,
-      }),
-      portRelease: resolvedArg(undefined),
-      portListConflicts: resolved([]),
-      portRecoverOrphans: resolved([]),
-      onPortEvent: noop,
-      proxyGetStatus: resolved({
-        running: false,
-        proxyPort: 8080,
-        routes: [],
-      }),
-      proxyStart: resolvedArg({
-        running: true,
-        proxyPort: 8080,
-        routes: [],
-        startedAt: now,
-      }),
-      proxyStop: resolvedArg(undefined),
-      proxyAddRoute: resolvedArg({
-        laneId: "mock",
-        hostname: "mock.localhost",
-        targetPort: 3000,
-        status: "active",
-        createdAt: now,
-      }),
-      proxyRemoveRoute: resolvedArg(undefined),
-      proxyGetPreviewInfo: resolvedArg({
-        laneId: "mock",
-        hostname: "mock.localhost",
-        previewUrl: "http://mock.localhost:8080",
-        proxyPort: 8080,
-        targetPort: 3000,
-        active: false,
-      }),
-      proxyOpenPreview: resolvedArg(undefined),
-      oauthGetStatus: resolved({
-        enabled: false,
-        routingMode: "state-parameter" as const,
-        activeSessions: [],
-        callbackPaths: [],
-      }),
-      oauthUpdateConfig: resolvedArg(undefined),
-      oauthGenerateRedirectUris: resolvedArg([
-        { provider: "google", uris: [] as string[], instructions: "" },
-      ]),
-      oauthEncodeState: resolvedArg("ade:mock"),
-      oauthDecodeState: resolvedArg(null),
-      oauthListSessions: resolved([]),
-      onOAuthEvent: noop,
-      diagnosticsGetStatus: resolved({
-        lanes: [],
-        proxyRunning: false,
-        proxyPort: 8080,
-        totalRoutes: 0,
-        activeConflicts: 0,
-        fallbackLanes: [] as string[],
-      }),
       diagnosticsGetLaneHealth: async (args: { laneId: string }) =>
         typeof args?.laneId === "string"
           ? mockBrowserLaneHealth(args.laneId)
@@ -11795,15 +11656,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         mockBrowserLaneHealth(
           typeof args?.laneId === "string" ? args.laneId : "mock",
         ),
-      diagnosticsRunFullCheck: resolved([]),
-      diagnosticsActivateFallback: resolvedArg(undefined),
-      diagnosticsDeactivateFallback: resolvedArg(undefined),
-      onDiagnosticsEvent: noop,
-      onProxyEvent: noop,
     },
     sessions: {
-      getLifecycleSettings: resolved({ autoSettleLaneSessionsOnPrMerge: true, releaseLaneResourcesOnSettle: false }),
-      updateLifecycleSettings: resolvedArg({ autoSettleLaneSessionsOnPrMerge: true, releaseLaneResourcesOnSettle: false }),
+      ...stubReplies<Ade["sessions"]>({
+        getLifecycleSettings: { autoSettleLaneSessionsOnPrMerge: true, releaseLaneResourcesOnSettle: false },
+        updateLifecycleSettings: { autoSettleLaneSessionsOnPrMerge: true, releaseLaneResourcesOnSettle: false },
+        delete: undefined, updateMeta: null, getDelta: null,
+      }),
       list: async (args: any = {}, binding?: any) => {
         // `?mockCloudLaneMachine=1`: the cloud lane computer answers with its own chat, not this machine's.
         let rows = isMockCloudLaneBinding(binding) ? mockCloudLaneRows().sessions : MOCK_SESSIONS;
@@ -11826,8 +11685,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       get: async (sessionId: string) =>
         MOCK_SESSIONS.find((session) => session.id === sessionId) ?? null,
-      delete: resolvedArg(undefined),
-      updateMeta: resolvedArg(null),
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();
         const lines = getMockChatTranscriptEvents(sessionId).map((entry) =>
@@ -11841,7 +11698,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ? raw.slice(Math.max(0, raw.length - maxBytes))
           : raw;
       },
-      getDelta: resolvedArg(null),
       onChanged: (listener: (event: { sessionId: string; reason: "meta-updated" | "created" }) => void) => {
         browserMockSessionListeners.add(listener);
         return () => browserMockSessionListeners.delete(listener);
@@ -11899,7 +11755,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       const emit = (event: BotEvent) => {
         for (const listener of listeners) listener(event);
       };
-      const ade = () => (window as any).ade;
+      const ade = () => w.ade;
       const [mockMode, mockPhase] = (new URLSearchParams(window.location.search).get("mockScreen") ?? "off:").split(":");
       let screenControl = readScreenControlState({
         supported: true,
@@ -11956,7 +11812,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           if (!target?.machineId?.trim()) {
             throw new Error(`${BRAND.NAME} doesn't know which computer this ${BRAND.BOT_NOUN} lives on, so it sent nothing. Choose its home in its settings.`);
           }
-          const { botId, method, args } = request;
+          const { botId, method } = request;
+          const args: any = request.args;
           if (botId === BROWSER_MOCK_BOT_IDS.inbox) {
             throw new Error(`${BROWSER_MOCK_OFFLINE_BOT_HOME} is offline. This ${BRAND.BOT_NOUN} lives there, so it answers once that computer is back.`);
           }
@@ -11978,7 +11835,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             // `?mockScreen=drive:takeover`: the mode and phase that Screen control starts with.
             case "getScreenControl": return screenControl;
             case "setScreenControl": {
-              const mode = (args as any).mode as ScreenControlMode;
+              const mode = args.mode as ScreenControlMode;
               const session = mode === "off" ? null : mode;
               screenControl = { ...screenControl, choice: mode, session, phase: session && (session === "teach" ? "watching" : "acting") };
               emit({ kind: "screen", botId, state: screenControl });
@@ -11988,8 +11845,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             case "getMemory": return await ade().cto.getMemory();
             case "getAttention": return await ade().cto.getAttention();
             case "getNeeds": return await ade().cto.getNeeds();
-            case "updateIdentity": return await ade().cto.updateIdentity((args as any)?.patch ?? {});
-            case "ask": return { accepted: true, requestId: (args as any)?.requestId ?? "mock", delivery: "live" };
+            case "updateIdentity": return await ade().cto.updateIdentity(args?.patch ?? {});
+            case "ask": return { accepted: true, requestId: args?.requestId ?? "mock", delivery: "live" };
             // Release Scout has the iPhone and a browser open in its scouts space;
             // the CTO has the browser open in its project's main checkout.
             case "computerView": return {
@@ -12039,7 +11896,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             case "chat.streamEvents": {
               const sid = browserMockScoutSessionId(botId);
               const sent = browserMockSentEvents.get(sid) ?? [];
-              const cursor = Math.max(0, Number((args as any)?.cursor ?? 0) || 0);
+              const cursor = Math.max(0, Number(args?.cursor ?? 0) || 0);
               return { events: sent.slice(cursor), nextCursor: sent.length, hasMore: false };
             }
             // `?mockScoutPrLinks`: the CTO scout started two of the project's chats.
@@ -12344,6 +12201,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
     },
     agentChat: {
+      codex: { listVoices: async () => ({ voices: ["cove", "juniper", "maple"], selected: null }) },
       list: async (args: any = {}) => listMockAgentChatSummaries(args),
       listDeleted: async (args: any = {}) => listMockDeletedChats(args),
       getDeletedDetail: async (args: any) => mockDeletedChatDetail(args),
@@ -12375,8 +12233,48 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getFallbackChain: async (args: any = {}) => mockFallbackChainView(String(args?.sessionId ?? "")),
       setFallbackChain: async (args: any = {}) => setMockFallbackChain(args),
       create: async (args: any = {}) => createBrowserMockDemoChat(args),
-      launchCli: resolvedArg({ sessionId: "mock-cli", ptyId: "mock-pty", pid: null, attachedLinearIssueIds: [] } as any),
-      suggestLaneName: resolvedArg("browser-mock-chat"),
+      ...stubReplies<Ade["agentChat"]>({
+        launchCli: { sessionId: "mock-cli", ptyId: "mock-pty", pid: null, attachedLinearIssueIds: [] },
+        suggestLaneName: "browser-mock-chat", validateCrossMachineSource: undefined, markCrossMachineHandoff: undefined,
+        editSteer: undefined, cancelDispatchedSteer: { cancelled: false },
+        interrupt: { mode: "stop_and_clear", cancelledQueuedCount: 0 }, stopTask: { sessionId: "", taskId: "", stopped: false },
+        backgroundCommand: { sessionId: "", itemId: "", moved: false },
+        restartSession: { sessionId: "", restarted: true, stoppedTurn: false, backgroundJobsStopped: 0 },
+        restoreCancelledQueue: { restored: false, restoredCount: 0 }, approve: undefined, dismissPendingInput: undefined,
+        launchDefaults: null, models: [], archive: undefined, unarchive: undefined, delete: undefined,
+        regenerateSessionMetadata: {
+          sessionId: "mock",
+          applied: [],
+          skipped: ["title", "laneName", "statusLine"],
+          modelId: null,
+        },
+        listEventWaits: [], listScheduledWork: [], warmupModel: undefined, prewarmDraft: { warming: false },
+        listClaudePlugins: [], listCodexPlugins: [], listCodexHooks: [],
+        reloadClaudePlugins: { plugins: [], commands: [], agents: [], errorCount: 0 },
+        listClaudeOutputStyles: [
+          { name: "Default", source: "builtin" },
+          { name: "Proactive", source: "builtin" },
+          { name: "Explanatory", source: "builtin" },
+          { name: "Learning", source: "builtin" },
+        ],
+        setClaudeOutputStyle: { id: "mock", provider: "claude", claudeOutputStyle: "Default" }, listClaudeSessions: [],
+        getClaudeSessionInfo: null, getClaudeSessionMessages: [], getMainTranscript: null, getSubagentTranscript: null,
+        getContextUsage: null, rewindFiles: { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, dryRun: true },
+        fileSearch: [], getTurnFileDiff: null, listSubagents: [], listPendingInputs: { requests: [] }, killDroidWorker: undefined,
+        getSessionCapabilities: {
+          supportsSubagentInspection: false,
+          supportsSubagentControl: false,
+          supportsReviewMode: false,
+          subagent: {
+            canList: false,
+            canViewFullTranscript: false,
+            statsFields: [],
+            kinds: [],
+            hasRichMetadata: false,
+          },
+        },
+        saveTempAttachment: { path: "/tmp/browser-mock-attachment" }, getImageDataUrl: { dataUrl: BROWSER_MOCK_IMAGE_DATA_URL },
+      }),
       generateAutoLaneIdentity: async (args: any = {}) => ({
         laneTitle: String(args.fallbackName ?? "Browser Mock Chat"),
         branchFragment: "browser-mock-chat",
@@ -12396,8 +12294,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         return { values, missingVars: [], branchPreview: "", notes: null, source: "ai" };
       },
       parallelLaunchState: {
-        get: resolvedArg(null),
-        set: resolvedArg(undefined),
+        ...stubReplies<Ade["agentChat"]["parallelLaunchState"]>({ get: null, set: undefined }),
       },
       threadComments: {
         list: async (args: { sessionId: string }) => browserMockThreadComments.get(args.sessionId) ?? [],
@@ -12561,8 +12458,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         usedFallbackSummary: false,
         sanitizedSensitiveContext: false,
       }),
-      validateCrossMachineSource: resolvedArg(undefined),
-      markCrossMachineHandoff: resolvedArg(undefined),
       // The brain-owned move. The preview has one paired machine with the
       // repository, so the setup modal can be walked end to end.
       getCrossMachineHandoffOptions: async (args: AgentChatCrossMachineHandoffSessionArgs) => ({
@@ -12759,7 +12654,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           message: "Queued message cancelled.",
         }, true);
       },
-      editSteer: resolvedArg(undefined),
       moveSteer: async (args: AgentChatMoveSteerArgs) => {
         const queue = (browserMockStagedSteers.get(args.sessionId) ?? []).filter((id) => id !== args.steerId);
         queue.splice(Math.max(0, Math.min(queue.length, args.toIndex)), 0, args.steerId);
@@ -12769,18 +12663,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       dispatchSteer: resolvedArg({
         delivered: false,
         reason: "Browser mock does not run chat sessions.",
-      }),
-      cancelDispatchedSteer: resolvedArg({ cancelled: false }),
-      interrupt: resolvedArg<AgentChatInterruptResult>({
-        mode: "stop_and_clear",
-        cancelledQueuedCount: 0,
-      }),
-      stopTask: resolvedArg({ sessionId: "", taskId: "", stopped: false }),
-      backgroundCommand: resolvedArg({ sessionId: "", itemId: "", moved: false }),
-      restartSession: resolvedArg({ sessionId: "", restarted: true, stoppedTurn: false, backgroundJobsStopped: 0 }),
-      restoreCancelledQueue: resolvedArg<AgentChatRestoreCancelledQueueResult>({
-        restored: false,
-        restoredCount: 0,
       }),
       recoverTurn: async (
         args: AgentChatRecoverTurnArgs,
@@ -12834,7 +12716,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           changed: true,
         };
       },
-      approve: resolvedArg(undefined),
       getDevicePick: async ({ sessionId, kind }: { sessionId: string; kind: "ios" | "android" | "mac" }) => ({
         sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: kind === "ios" ? browserMockDevicePick : null,
         places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: "lane",
@@ -12857,15 +12738,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return undefined;
       },
-      dismissPendingInput: resolvedArg(undefined),
-      launchDefaults: resolvedArg(null),
-      models: resolvedArg([]),
       modelCatalog: async () => (browserMockFlag("mockCopilotModels")
         ? browserMockCopilotModelCatalog()
         : { groups: [], fetchedAt: new Date(0).toISOString() }),
-      archive: resolvedArg(undefined),
-      unarchive: resolvedArg(undefined),
-      delete: resolvedArg(undefined),
       // Keep the change on the chat and return it, like the real service: the
       // pane reads its controls back from this answer and the next summary.
       updateSession: async ({ sessionId, ...patch }: Record<string, unknown>) => {
@@ -12873,19 +12748,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         if (row) row.resumeMetadata = { ...(row.resumeMetadata ?? {}), ...patch };
         return { id: sessionId ?? "mock", ...patch };
       },
-      regenerateSessionMetadata: resolvedArg({
-        sessionId: "mock",
-        applied: [],
-        skipped: ["title", "laneName", "statusLine"],
-        modelId: null,
-      }),
-      listEventWaits: resolved([]),
       createEventWait: async () => { throw new Error("Connect a runtime to wait for events."); },
       cancelEventWait: async () => { throw new Error("Connect a runtime to manage waits."); },
       createScheduledWork: async () => {
         throw new Error("Scheduled work is unavailable in the browser preview.");
       },
-      listScheduledWork: resolved([]),
       cancelScheduledWork: async () => {
         throw new Error("Scheduled work is unavailable in the browser preview.");
       },
@@ -12894,8 +12761,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         paused: args.paused,
         nextWakeAt: null,
       }),
-      warmupModel: resolvedArg(undefined),
-      prewarmDraft: resolvedArg({ warming: false }),
       onEvent: (listener: (envelope: any) => void) => {
         browserMockChatListeners.add(listener);
         // `window.__adeMockEmitChatEvent(sessionId, event)` streams a chat event
@@ -12913,33 +12778,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         kind: "skill",
         origin: "project",
       }))),
-      listClaudePlugins: resolvedArg([]),
-      listCodexPlugins: resolvedArg([]),
-      listCodexHooks: resolvedArg([]),
-      reloadClaudePlugins: resolvedArg({
-        plugins: [],
-        commands: [],
-        agents: [],
-        errorCount: 0,
-      }),
-      listClaudeOutputStyles: resolvedArg([
-        { name: "Default", source: "builtin" },
-        { name: "Proactive", source: "builtin" },
-        { name: "Explanatory", source: "builtin" },
-        { name: "Learning", source: "builtin" },
-      ]),
-      setClaudeOutputStyle: resolvedArg({
-        id: "mock",
-        provider: "claude",
-        claudeOutputStyle: "Default",
-      }),
-      listClaudeSessions: resolvedArg([]),
-      getClaudeSessionInfo: resolvedArg(null),
-      getClaudeSessionMessages: resolvedArg([]),
-      getMainTranscript: resolvedArg(null),
-      getSubagentTranscript: resolvedArg(null),
       getTeamBoard: async (args: TeamBoardArgs) => browserMockTeamBoard(args),
-      getContextUsage: resolvedArg(null),
       getClaudeUsage: async (args: { skipBehaviors?: boolean }) => ({
         session: {
           costUsd: 1.84,
@@ -12987,14 +12826,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           },
         },
       }),
-      rewindFiles: resolvedArg({
-        canRewind: false,
-        filesChanged: [],
-        insertions: 0,
-        deletions: 0,
-        dryRun: true,
-      }),
-      fileSearch: resolvedArg([]),
       // Composer @-mention suggestions. Mirrors the real action's contract
       // (per-kind cap + shared ranking) off the mock rosters so the sectioned
       // @ menu is exercisable in the Vite-only preview.
@@ -13065,23 +12896,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             : rankChatMentionSuggestions(perKind, filter.rest, CHAT_MENTION_MAX_RESULTS),
         };
       },
-      getTurnFileDiff: resolvedArg(null),
-      listSubagents: resolvedArg([]),
-      listPendingInputs: resolvedArg({ requests: [] }),
-      killDroidWorker: resolvedArg(undefined),
-      getSessionCapabilities: resolvedArg({
-        supportsSubagentInspection: false,
-        supportsSubagentControl: false,
-        supportsReviewMode: false,
-        subagent: {
-          canList: false,
-          canViewFullTranscript: false,
-          statsFields: [],
-          kinds: [],
-          hasRichMetadata: false,
-        },
-      }),
-      saveTempAttachment: resolvedArg({ path: "/tmp/browser-mock-attachment" }),
       // Vite-only preview runs in a browser: no webUtils, so no real path.
       getAttachmentStagingMode: resolvedArg({
         mode: "base64" as const,
@@ -13090,7 +12904,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       stageFileAttachment: async () => {
         throw new Error("Attachment upload is not available in the browser preview.");
       },
-      getImageDataUrl: resolvedArg({ dataUrl: BROWSER_MOCK_IMAGE_DATA_URL }),
       resolveSmartLinkPreview: async ({ url }: { url: string }) => deriveSmartLinkPreview(url),
       resolveSmartLinkImage: async () => ({ dataUrl: null }),
       resolveSourceFavicons: async () => ({ icons: {} }),
@@ -13153,20 +12966,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     appControl: createMockAppControl(),
     // No tools pane runs in the preview; the Work keep-alive still subscribes.
     workTools: {
-      getLaneState: resolved(null),
-      setActiveTool: resolvedArg(undefined),
-      readObservationPreview: resolvedArg(null),
-      readBrowserTabFrame: resolvedArg(null),
-      sendBrowserTabInput: resolvedArg({ ok: false }),
-      onShowRequest: noop,
-      acknowledgeShow: resolvedArg({ ok: false }),
-      listHolds: resolvedArg({ holds: [] }),
+      ...stubReplies<Ade["workTools"]>({
+        getLaneState: null, setActiveTool: undefined, readObservationPreview: null, readBrowserTabFrame: null,
+        sendBrowserTabInput: { ok: false }, acknowledgeShow: { ok: false }, listHolds: { holds: [] }, takeOver: null,
+        handBack: { ended: null },
+      }),
+      ...stubEvents<Ade["workTools"]>("onShowRequest", "onHoldChanged"),
       listDevServers: async () => ({
         servers: Array.isArray(ADE_DB_SNAPSHOT?.devServers) ? ADE_DB_SNAPSHOT.devServers : [],
       }),
-      takeOver: resolvedArg(null),
-      handBack: resolvedArg({ ended: null }),
-      onHoldChanged: noop,
     },
     iosSimulator: {
       /*
@@ -13190,7 +12998,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           deviceSession: null,
           laneDevice: null,
           helper: { present: true, path: "/mock/ade-sim-helper", version: "mock" },
-        } as any;
+        };
       },
       // `?mockIosLive`: the lane holds the booted iPhone 17 Pro, which streams
       // the Android mock's test picture and records each tap in
@@ -13228,15 +13036,71 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             { udid: "pad13", ownership: "unknown", markerLaneId: null, looksLikeAde: false },
           ]
           : null,
-      }) as any,
-      deviceStart: resolvedArg({} as any),
-      deviceStop: resolvedArg(undefined as any),
-      deviceCreate: resolvedArg({} as any),
-      deviceAttach: resolvedArg({} as any),
-      deviceDelete: resolvedArg(undefined as any),
-      deviceDetach: resolvedArg(null as any),
-      deviceDeleteInstalled: resolvedArg(undefined as any),
-      deviceCleanup: resolvedArg({ deleted: [], poweredOff: [], forgottenRows: [], released: [], errors: [] } as any),
+      }),
+      ...stubReplies<Ade["iosSimulator"]>({
+        deviceStart: {}, deviceStop: undefined, deviceCreate: {}, deviceAttach: {}, deviceDelete: undefined, deviceDetach: null,
+        deviceDeleteInstalled: undefined,
+        deviceCleanup: { deleted: [], poweredOff: [], forgottenRows: [], released: [], errors: [] }, runtimeInstall: null,
+        runtimeInstallCancel: null, runtimeDelete: { deleted: [], moved: [], erased: [], errors: [] },
+        runtimePrune: { deleted: [], moved: [], erased: [], errors: [] }, xcodeRunFirstLaunch: null,
+        setPosture: { applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } },
+        getPosture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null },
+        getDuoModel: { base64: null, path: null }, duoAppStoreScreenshots: { shots: [] },
+        addDuoSkill: { skill: "app-resizability", path: "", added: false }, attachRenderProof: { proofArtifactId: null },
+        listDevices: [], listLaunchTargets: [], launch: {}, attachToChatSession: null, shutdown: { ok: true }, screenshot: {},
+        getInspectorSnapshot: null, inspectPoint: {}, getPreviewCapability: BROWSER_MOCK_PREVIEW_CAPABILITY_UNSUPPORTED,
+        listPreviewTargets: [],
+        resolvePreviewMatch: {
+          status: "no-context",
+          target: null,
+          confidence: "none",
+          reason: "Browser preview has no iOS simulator context.",
+          selectedSourceFile: null,
+          selectedSourceLine: null,
+          suggestedTitle: null,
+          suggestedSourceFile: null,
+          suggestedSourceFilePath: null,
+        },
+        ensurePreviewWorkspace: {
+          ok: false,
+          opened: false,
+          path: null,
+          capability: BROWSER_MOCK_PREVIEW_CAPABILITY_UNSUPPORTED,
+          error: "Browser preview cannot manage Xcode.",
+        },
+        renderPreview: {}, openPreviewWorkspace: { ok: true, path: "/tmp" },
+        longPress: { ok: true, action: "long-press", durationMs: 1000 }, typeText: { ok: true }, drag: { ok: true },
+        touch: { ok: true }, swipe: { ok: true }, selectPoint: {},
+        openDevice: {
+          deviceUdid: "browser-mock-device",
+          deviceName: "Browser preview",
+          chatSessionId: null,
+          laneId: null,
+          openedAt: now,
+          bootedByAde: false,
+        },
+        closeDevice: { released: false, shutdown: false, previousDeviceSession: null },
+        getDeviceSettings: BROWSER_MOCK_IOS_DEVICE_SETTINGS, setAppearance: BROWSER_MOCK_IOS_DEVICE_SETTINGS,
+        setContentSize: BROWSER_MOCK_IOS_DEVICE_SETTINGS, setAccessibilityOption: BROWSER_MOCK_IOS_DEVICE_SETTINGS,
+        setLocation: BROWSER_MOCK_IOS_DEVICE_SETTINGS, clearLocation: BROWSER_MOCK_IOS_DEVICE_SETTINGS,
+        setPermission: { ok: true }, sendPushNotification: { ok: true }, openUrl: { ok: true },
+        relaunchApp: { bundleId: "com.example.app", running: false, pid: null, checkedAt: now }, terminateApp: { ok: true },
+        uninstallApp: { ok: true }, setStatusBar: { ok: true }, clearStatusBar: { ok: true },
+        getAppState: { bundleId: "com.ade.browser-mock", running: false, pid: null, checkedAt: now }, getForegroundApp: null,
+        startEventLog: BROWSER_MOCK_IOS_LOG_PAGE, stopEventLog: BROWSER_MOCK_IOS_LOG_PAGE, getEventLog: BROWSER_MOCK_IOS_LOG_PAGE,
+        findElement: browserMockIosElementResult("assert"), tapElement: browserMockIosElementResult("tap"),
+        fillElement: browserMockIosElementResult("fill"), waitForElement: browserMockIosElementResult("wait"),
+        assertVisible: browserMockIosElementResult("assert"),
+        captureProofBundle: {
+          dir: "/tmp",
+          screenshotPath: "/tmp/ios-proof.png",
+          metadataPath: "/tmp/ios-proof.json",
+          elementsPath: null,
+          logPath: null,
+          caption: null,
+          capturedAt: now,
+        },
+      }),
       runtimeList: resolved({
         runtimes: [
           {
@@ -13296,49 +13160,32 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           appPath: "/Applications/Xcode.app",
         },
         freeBytes: null,
-      } as any),
-      runtimeInstall: resolvedArg(null as any),
-      runtimeInstallCancel: resolved(null as any),
-      runtimeDelete: resolvedArg({ deleted: [], moved: [], erased: [], errors: [] } as any),
-      runtimePrune: resolvedArg({ deleted: [], moved: [], erased: [], errors: [] } as any),
-      xcodeRunFirstLaunch: resolvedArg(null as any),
-      derivedDataList: async (args?: { measure?: boolean | null }) => browserMockDerivedDataList(args) as any,
-      derivedDataDelete: async (args: { paths: string[]; confirmedByUser: true }) => browserMockDerivedDataDelete(args) as any,
+      }),
+      derivedDataList: async (args?: { measure?: boolean | null }) => browserMockDerivedDataList(args),
+      derivedDataDelete: async (args: { paths: string[]; confirmedByUser: true }) => browserMockDerivedDataDelete(args),
       // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview.
       expoPreviewStatus: resolvedArg({
         servers: [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
-      } as any),
+      }),
       expoSendToPhone: async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));
-        return { ready: true, reason: null, previewId: "4242-8081", message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true } as any;
+        return { ready: true, reason: null, previewId: "4242-8081", message: null, projectName: "daily-planner", sdkMajor: 54, compatibleWithAppStoreExpoGo: true };
       },
-      setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
-      getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
-      getDuoModel: resolved({ base64: null, path: null } as any),
       setPlanPreference: async (args?: { slot?: string; value?: string; label?: string | null }) => {
         if (args?.slot && typeof args.value === "string") {
           mockApplePlanDefaults[args.slot] = { value: args.value, label: args.label ?? null };
         }
-        return null as any;
+        return null;
       },
       // `slots` says the brain knows `sim_model`, so Settings shows the Default simulator row.
       getPlanPreferences: async () => ({
         projectDefaults: { ...mockApplePlanDefaults },
         slots: [...APPLE_PLAN_PREF_SLOTS],
-      } as any),
+      }),
       clearPlanPreference: async (args?: { slot?: string }) => {
         if (args?.slot) delete mockApplePlanDefaults[args.slot];
-        return null as any;
+        return null;
       },
-      duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
-      addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),
-      attachRenderProof: resolvedArg({ proofArtifactId: null } as any),
-      listDevices: resolved([]),
-      listLaunchTargets: resolved([]),
-      launch: resolvedArg({} as any),
-      attachToChatSession: resolved(null),
-      shutdown: resolvedArg({ ok: true } as any),
-      screenshot: resolvedArg({} as any),
       // `?mockIosLive`: Inspect finds one element, the white circle of the
       // test picture, so its box can be checked against the circle on screen.
       getScreenSnapshot: browserMockFlag("mockIosLive")
@@ -13356,31 +13203,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             elements: [circle],
             hitElement: null,
             providers: [{ source: "accessibility", available: true, elementCount: 1 }],
-          } as any;
+          };
         }
-        : resolvedArg({} as any),
-      getInspectorSnapshot: resolved(null),
-      inspectPoint: resolvedArg({} as any),
-      getPreviewCapability: resolvedArg(BROWSER_MOCK_PREVIEW_CAPABILITY_UNSUPPORTED as any),
-      listPreviewTargets: resolved([]),
-      resolvePreviewMatch: resolvedArg({
-        status: "no-context",
-        target: null,
-        confidence: "none",
-        reason: "Browser preview has no iOS simulator context.",
-        selectedSourceFile: null,
-        selectedSourceLine: null,
-        suggestedTitle: null,
-        suggestedSourceFile: null,
-        suggestedSourceFilePath: null,
-      } as any),
-      ensurePreviewWorkspace: resolvedArg({
-        ok: false,
-        opened: false,
-        path: null,
-        capability: BROWSER_MOCK_PREVIEW_CAPABILITY_UNSUPPORTED,
-        error: "Browser preview cannot manage Xcode.",
-      } as any),
+        : resolvedArg({}),
       renderCurrentPreview: resolvedArg({
         ok: false,
         match: {
@@ -13397,9 +13222,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         target: null,
         render: null,
         error: "Browser preview cannot manage Xcode.",
-      } as any),
-      renderPreview: resolvedArg({} as any),
-      openPreviewWorkspace: resolved({ ok: true as const, path: "/tmp" }),
+      }),
       // `?mockIosStop502`: five seconds in, an agent stops the device. The
       // stream breaks first and its next read fails, before any "off" news.
       startStream: browserMockFlag("mockIosLive")
@@ -13419,78 +13242,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             streaming: true,
             streamUrl: url,
             transport: { url, token: "mock-token", width: 576, height: 1280 },
-          } as any;
+          };
         }
-        : resolvedArg({ streaming: false, streamUrl: null, transport: null } as any),
-      stopStream: resolvedArg({ streaming: false, streamUrl: null } as any),
-      getStreamStatus: resolvedArg({ streaming: false, streamUrl: null } as any),
+        : resolvedArg({ streaming: false, streamUrl: null, transport: null }),
+      stopStream: resolvedArg({ streaming: false, streamUrl: null }),
+      getStreamStatus: resolvedArg({ streaming: false, streamUrl: null }),
       tap: async (args: unknown) => {
         const taps = ((window as unknown as { __adeMockIosTaps?: unknown[] }).__adeMockIosTaps ??= []);
         taps.push(args);
         return { ok: true as const };
       },
-      longPress: resolved({ ok: true as const, action: "long-press" as const, durationMs: 1000 }),
-      typeText: resolved({ ok: true as const }),
-      drag: resolved({ ok: true as const }),
-      touch: resolved({ ok: true as const }),
-      swipe: resolved({ ok: true as const }),
-      selectPoint: resolvedArg({} as any),
-      openDevice: resolvedArg({
-        deviceUdid: "browser-mock-device",
-        deviceName: "Browser preview",
-        chatSessionId: null,
-        laneId: null,
-        openedAt: now,
-        bootedByAde: false,
-      }),
-      closeDevice: resolvedArg({
-        released: false,
-        shutdown: false,
-        previousDeviceSession: null,
-      }),
-      getDeviceSettings: resolvedArg(BROWSER_MOCK_IOS_DEVICE_SETTINGS),
-      setAppearance: resolvedArg(BROWSER_MOCK_IOS_DEVICE_SETTINGS),
-      setContentSize: resolvedArg(BROWSER_MOCK_IOS_DEVICE_SETTINGS),
-      setAccessibilityOption: resolvedArg(BROWSER_MOCK_IOS_DEVICE_SETTINGS),
-      setLocation: resolvedArg(BROWSER_MOCK_IOS_DEVICE_SETTINGS),
-      clearLocation: resolvedArg(BROWSER_MOCK_IOS_DEVICE_SETTINGS),
-      setPermission: resolvedArg({ ok: true as const }),
-      sendPushNotification: resolvedArg({ ok: true as const }),
-      openUrl: resolvedArg({ ok: true as const }),
-      relaunchApp: resolvedArg({
-        bundleId: "com.example.app",
-        running: false,
-        pid: null,
-        checkedAt: now,
-      }),
-      terminateApp: resolvedArg({ ok: true as const }),
-      uninstallApp: resolvedArg({ ok: true as const }),
-      setStatusBar: resolvedArg({ ok: true as const }),
-      clearStatusBar: resolvedArg({ ok: true as const }),
-      getAppState: resolvedArg({
-        bundleId: "com.ade.browser-mock",
-        running: false,
-        pid: null,
-        checkedAt: now,
-      }),
-      getForegroundApp: resolvedArg(null),
-      startEventLog: resolvedArg(BROWSER_MOCK_IOS_LOG_PAGE),
-      stopEventLog: resolved(BROWSER_MOCK_IOS_LOG_PAGE),
-      getEventLog: resolvedArg(BROWSER_MOCK_IOS_LOG_PAGE),
-      findElement: resolvedArg(browserMockIosElementResult("assert")),
-      tapElement: resolvedArg(browserMockIosElementResult("tap")),
-      fillElement: resolvedArg(browserMockIosElementResult("fill")),
-      waitForElement: resolvedArg(browserMockIosElementResult("wait")),
-      assertVisible: resolvedArg(browserMockIosElementResult("assert")),
-      captureProofBundle: resolvedArg({
-        dir: "/tmp",
-        screenshotPath: "/tmp/ios-proof.png",
-        metadataPath: "/tmp/ios-proof.json",
-        elementsPath: null,
-        logPath: null,
-        caption: null,
-        capturedAt: now,
-      }),
       resolveStreamUrl: browserMockFlag("mockIosLive")
         ? async (url: string) => ({ url, forwarded: false, error: null })
         : resolvedArg({ url: null, forwarded: false, error: null }),
@@ -13514,33 +13275,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     macDesktop: browserMockMacScreen ?? {
       getStatus: async (_args?: unknown, pin?: OpenProjectBinding | null) => (pin?.kind === "remote" && pin.targetId === BROWSER_MOCK_REMOTE_WORK_TARGET_ID
         ? browserMockRemoteMacDesktopStatus()
-        : BROWSER_MOCK_LOCAL_MAC_DESKTOP_STATUS) as any,
-      start: resolvedArg(null as never),
-      stop: resolvedArg({ stopped: false, releasedWindows: 0 }),
-      listWindows: resolvedArg([]),
-      open: resolvedArg(null as never),
-      claimWindow: resolvedArg(null as never),
-      releaseWindow: resolvedArg({ released: 0 }),
-      closeWindow: resolvedArg(null as never),
-      observe: resolvedArg(null as never),
-      click: resolvedArg(null as never),
-      type: resolvedArg(null as never),
-      press: resolvedArg(null as never),
-      scroll: resolvedArg(null as never),
-      drag: resolvedArg(null as never),
-      wait: resolvedArg(null as never),
-      screenshot: resolvedArg(null as never),
-      startRecording: resolvedArg(null as never),
-      stopRecording: resolvedArg(null as never),
-      startStream: resolvedArg(null as never),
-      stopStream: resolvedArg(null as never),
-      getStreamStatus: resolvedArg(null as never),
-      takeControl: resolvedArg(null as never),
-      returnControl: resolvedArg(null),
-      renewLease: resolvedArg(null),
-      present: resolvedArg({ moved: 0 }),
-      resolveStreamUrl: resolvedArg({ url: null, forwarded: false, error: null }),
-      onEvent: () => () => {},
+        : BROWSER_MOCK_LOCAL_MAC_DESKTOP_STATUS),
+      ...stubReplies<Ade["macDesktop"]>({
+        start: null, stop: { stopped: false, releasedWindows: 0 }, listWindows: [], open: null, claimWindow: null,
+        releaseWindow: { released: 0 }, closeWindow: null, observe: null, click: null, type: null, press: null, scroll: null,
+        drag: null, wait: null, screenshot: null, startRecording: null, stopRecording: null, startStream: null, stopStream: null,
+        getStreamStatus: null, takeControl: null, returnControl: null, renewLease: null, present: { moved: 0 },
+        resolveStreamUrl: { url: null, forwarded: false, error: null },
+      }),
+      ...stubEvents<Ade["macDesktop"]>("onEvent"),
     },
     builtInBrowser: {
       getStatus: resolved({
@@ -13566,12 +13309,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         ownerClaimedAt: null,
         ownerLeaseExpiresAt: null,
       }),
-      requestOriginAccess: resolvedArg({
-        origin: null,
-        required: false,
-        granted: true,
-        status: {} as any,
+      ...stubReplies<Ade["builtInBrowser"]>({
+        requestOriginAccess: { origin: null, required: false, granted: true, status: {} }, listPermissions: { permissions: [] },
+        clearPermissions: { removed: 0, permissions: [] }, listTrustedCertificates: { certificates: [] },
+        revokeTrustedCertificates: { certificates: [] }, showPanel: {}, setBounds: {}, navigate: {}, createTab: {}, switchTab: {},
+        keepTab: {}, handTabToChat: {}, closeTab: {}, reload: {}, goBack: {}, goForward: {}, stop: {}, startInspect: {},
+        captureScreenshot: {}, selectPoint: {}, selectCurrent: {}, clearSelection: { ok: true },
       }),
+      ...stubEvents<Ade["builtInBrowser"]>("onEvent"),
       getProfileDiagnostics: resolved({
         partition: "persist:ade-browser",
         storageProfileKey: "global" as const,
@@ -13585,70 +13330,122 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         tabRestorationEnabled: false,
         lastStorageFlushAt: null,
       }),
-      listPermissions: resolved({ permissions: [] }),
-      clearPermissions: resolvedArg({ removed: 0, permissions: [] }),
-      listTrustedCertificates: resolved({ certificates: [] }),
-      revokeTrustedCertificates: resolvedArg({ certificates: [] }),
       browserSettings: createMockBrowserSettings(),
       agentAccess: createMockBrowserAgentAccess(),
       loginImport: {
-        capabilities: resolved({ platform: "other" as const, anySupported: false, browsers: [] }),
-        listSources: resolved({
-          platform: "other" as const,
-          sources: [],
-          capabilities: { platform: "other" as const, anySupported: false, browsers: [] },
+        ...stubReplies<Ade["builtInBrowser"]["loginImport"]>({
+          capabilities: { platform: "other", anySupported: false, browsers: [] },
+          listSources: {
+            platform: "other",
+            sources: [],
+            capabilities: { platform: "other", anySupported: false, browsers: [] },
+          },
+          // Shape-conforming, like the hosted web client's stub: an empty object
+          // has none of `ok`/`sourceId`/`status`, which is a different failure
+          // from "not available here".
+          listDomains: LOGIN_IMPORT_UNAVAILABLE, import: LOGIN_IMPORT_UNAVAILABLE,
         }),
-        // Shape-conforming, like the hosted web client's stub: `{} as any`
-        // handed a preview run an object with none of `ok`/`sourceId`/`status`,
-        // which is a different failure from "not available here".
-        listDomains: resolvedArg(LOGIN_IMPORT_UNAVAILABLE),
-        import: resolvedArg(LOGIN_IMPORT_UNAVAILABLE),
       },
-      claim: resolvedArg({} as any),
-      showPanel: resolvedArg({} as any),
-      setBounds: resolvedArg({} as any),
-      navigate: resolvedArg({} as any),
-      createTab: resolvedArg({} as any),
-      switchTab: resolvedArg({} as any),
-      keepTab: resolvedArg({} as any),
-      handTabToChat: resolvedArg({} as any),
-      closeTab: resolvedArg({} as any),
-      reload: resolvedArg({} as any),
-      goBack: resolvedArg({} as any),
-      goForward: resolvedArg({} as any),
-      stop: resolvedArg({} as any),
-      startInspect: resolvedArg({} as any),
       stopInspect: resolved(async () => {}),
-      captureScreenshot: resolvedArg({} as any),
-      selectPoint: resolvedArg({} as any),
-      selectCurrent: resolvedArg({} as any),
-      clearSelection: resolved({ ok: true as const }),
-      onEvent: () => () => {},
     },
     terminal: {
-      list: async (_args: any = {}) => [] as any[],
+      list: async (_args: any = {}) => [],
       read: async () => ({ output: "", truncated: false, exitCode: null }),
       preview: async () => ({ output: "", truncated: false }),
-      write: resolved({ ok: true as const }),
-      signal: resolved({ ok: true as const }),
-      activeForChat: async () => null,
+      ...stubReplies<Ade["terminal"]>({ write: { ok: true }, signal: { ok: true }, activeForChat: null }),
       reattachChatCli: async () => ({
         ok: false as const,
         reason: "Browser mock does not attach chat CLI terminals.",
       }),
     },
     cto: {
-      getAttention: resolved({ status: "idle", awaitingInput: false, since: null }),
-      getNeeds: resolved({ needs: [] }),
-      getState: resolvedArg({
-        identity: ADE_DB_SNAPSHOT?.ctoState?.identity ?? {
-          name: "CTO",
-          version: 1,
-          persona: "Mock CTO persona",
-          modelPreferences: { provider: "claude", model: "sonnet" },
+      ...stubReplies<Ade["cto"]>({
+        getAttention: { status: "idle", awaitingInput: false, since: null }, getNeeds: { needs: [] },
+        getState: {
+          identity: ADE_DB_SNAPSHOT?.ctoState?.identity ?? {
+            name: "CTO",
+            version: 1,
+            persona: "Mock CTO persona",
+            modelPreferences: { provider: "claude", model: "sonnet" },
+            updatedAt: now,
+          },
+          recentSessions: ADE_DB_SNAPSHOT?.ctoState?.recentSessions ?? [],
+        },
+        updateOpenWork: {
+          memory: "", memoryBytes: 0, memoryLimitBytes: 4096,
+          userNotes: "", userNotesBytes: 0, userNotesLimitBytes: 2048, openWork: [],
           updatedAt: now,
         },
-        recentSessions: ADE_DB_SNAPSHOT?.ctoState?.recentSessions ?? [],
+        refreshContext: { refreshed: true },
+        ensureSession: {
+          id: "mock-cto-session",
+          laneId: "lane-main",
+          provider: "claude",
+          model: "sonnet",
+          identityKey: "cto",
+          capabilityMode: "full_tooling",
+          // `?mockCtoSpawns=working` leaves the CTO's own turn running.
+          status: BROWSER_MOCK_CTO_SPAWNS === "working" ? "active" : "idle",
+          createdAt: now,
+          lastActivityAt: now,
+        },
+        updateIdentity: {
+          identity: {
+            name: "CTO",
+            version: 1,
+            persona: "Mock CTO persona",
+            modelPreferences: { provider: "claude", model: "sonnet" },
+            updatedAt: now,
+          },
+          recentSessions: [],
+        },
+        getLinearProjects: MOCK_LINEAR_PROJECTS, getLinearIssuePickerData: MOCK_LINEAR_PICKER,
+        getLinearCustomViews: MOCK_LINEAR_VIEWS,
+        getLinearIssueComments: [
+          {
+            id: "mock-linear-comment-1",
+            body: "Repro is stable on the preview build.",
+            createdAt: now,
+            userName: "riley",
+            userDisplayName: "Riley Chen",
+          },
+        ],
+        getLinearConnectionStatus: browserMockFlag("mockLinearOff")
+          ? { ...MOCK_LINEAR_CONNECTION, tokenStored: false, connected: false }
+          // `?mockLinearMember`: signed in as a workspace member, not an admin.
+          : { ...MOCK_LINEAR_CONNECTION, viewerIsAdmin: !browserMockFlag("mockLinearMember") },
+        setLinearToken: {
+          ...MOCK_LINEAR_CONNECTION,
+          authMode: "manual",
+          message: "Linear token accepted in browser preview.",
+        },
+        setLinearOAuthClient: {
+          tokenStored: false,
+          connected: false,
+          viewerId: null,
+          viewerName: null,
+          checkedAt: now,
+          authMode: null,
+          oauthAvailable: true,
+          tokenExpiresAt: null,
+          message: "Linear OAuth configured.",
+        },
+        clearLinearOAuthClient: {
+          tokenStored: false,
+          connected: false,
+          viewerId: null,
+          viewerName: null,
+          checkedAt: now,
+          authMode: null,
+          oauthAvailable: false,
+          tokenExpiresAt: null,
+          message: "Linear OAuth configuration cleared.",
+        },
+        startLinearOAuth: {
+          sessionId: "linear-oauth-mock",
+          authUrl: "https://linear.app/oauth/authorize",
+          redirectUri: "http://127.0.0.1:3000/oauth/callback",
+        },
       }),
       getOnboardingState: resolved({
         completedSteps: ["identity"],
@@ -13663,11 +13460,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         mockCtoNotes[args.scope] = args.text;
         return mockCtoMemorySnapshot();
       },
-      updateOpenWork: resolvedArg({
-        memory: "", memoryBytes: 0, memoryLimitBytes: 4096,
-        userNotes: "", userNotesBytes: 0, userNotesLimitBytes: 2048, openWork: [],
-        updatedAt: now,
-      }),
       searchMemoryArchive: async (args: { query?: string; kinds?: string[]; id?: number } = {}) => {
         const visible = mockCtoArchive.filter((entry) => !entry.pinned);
         const counts: Record<string, number> = { note: 0, fact: 0, decision: 0, discovery: 0, story: 0 };
@@ -13694,29 +13486,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return mockCtoMemorySnapshot();
       },
-      refreshContext: resolvedArg({ refreshed: true }),
-      ensureSession: resolvedArg({
-        id: "mock-cto-session",
-        laneId: "lane-main",
-        provider: "claude",
-        model: "sonnet",
-        identityKey: "cto",
-        capabilityMode: "full_tooling",
-        // `?mockCtoSpawns=working` leaves the CTO's own turn running.
-        status: BROWSER_MOCK_CTO_SPAWNS === "working" ? "active" : "idle",
-        createdAt: now,
-        lastActivityAt: now,
-      }),
-      updateIdentity: resolvedArg({
-        identity: {
-          name: "CTO",
-          version: 1,
-          persona: "Mock CTO persona",
-          modelPreferences: { provider: "claude", model: "sonnet" },
-          updatedAt: now,
-        },
-        recentSessions: [],
-      }),
       previewSystemPrompt: resolvedArg({
         prompt: `You are the CTO for this project inside ${BRAND.NAME}.`,
         tokenEstimate: 10,
@@ -13738,7 +13507,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           },
         ],
       }),
-      getLinearProjects: resolvedArg(MOCK_LINEAR_PROJECTS),
       getLinearQuickView: resolvedArg({
         connection: MOCK_LINEAR_CONNECTION,
         organization: {
@@ -13825,7 +13593,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ],
         },
       }),
-      getLinearIssuePickerData: resolvedArg(MOCK_LINEAR_PICKER),
       searchLinearIssues: async (args: MockLinearSearchArgs = {}) => mockLinearSearch(args),
       countLinearIssues: async (args: { queries?: Record<string, MockLinearSearchArgs>; cap?: number } = {}) => ({
         counts: Object.fromEntries(Object.entries(args.queries ?? {}).map(([key, query]) => {
@@ -13834,7 +13601,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return [key, cap !== null && count > cap ? { count: cap, capped: true } : { count, capped: false }];
         })),
       }),
-      getLinearCustomViews: resolvedArg(MOCK_LINEAR_VIEWS),
       getLinearViewPreferences: async (args: { viewType?: string; customViewId?: string | null } = {}) => mockLinearGetPrefs(args),
       updateLinearViewPreferences: async (args: Parameters<typeof mockLinearUpdatePrefs>[0]) => mockLinearUpdatePrefs(args),
       getLinearRailData: async (args: { teamKey?: string | null } | undefined) => mockLinearRailData(args ?? {}),
@@ -13847,15 +13613,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         return issue ? { ...issue } : null;
       },
       updateLinearIssue: async (args: Parameters<typeof mockLinearUpdate>[0]) => mockLinearUpdate(args),
-      getLinearIssueComments: resolvedArg([
-        {
-          id: "mock-linear-comment-1",
-          body: "Repro is stable on the preview build.",
-          createdAt: now,
-          userName: "riley",
-          userDisplayName: "Riley Chen",
-        },
-      ]),
       // The ADE agent, installed with no rules yet: the settings card shows step 2.
       getLinearAgentOverview: resolvedArg({
         available: true,
@@ -13880,17 +13637,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         rules: [],
         activeSessions: [],
       }),
-      getLinearConnectionStatus: resolvedArg(
-        browserMockFlag("mockLinearOff")
-          ? { ...MOCK_LINEAR_CONNECTION, tokenStored: false, connected: false }
-          // `?mockLinearMember`: signed in as a workspace member, not an admin.
-          : { ...MOCK_LINEAR_CONNECTION, viewerIsAdmin: !browserMockFlag("mockLinearMember") },
-      ),
-      setLinearToken: resolvedArg({
-        ...MOCK_LINEAR_CONNECTION,
-        authMode: "manual" as const,
-        message: "Linear token accepted in browser preview.",
-      }),
       clearLinearToken: resolvedArg({
         tokenStored: false,
         connected: false,
@@ -13907,33 +13653,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         oauthAvailable: true,
         tokenExpiresAt: null,
         message: "Linear disconnected in browser preview.",
-      }),
-      setLinearOAuthClient: resolvedArg({
-        tokenStored: false,
-        connected: false,
-        viewerId: null,
-        viewerName: null,
-        checkedAt: now,
-        authMode: null,
-        oauthAvailable: true,
-        tokenExpiresAt: null,
-        message: "Linear OAuth configured.",
-      }),
-      clearLinearOAuthClient: resolvedArg({
-        tokenStored: false,
-        connected: false,
-        viewerId: null,
-        viewerName: null,
-        checkedAt: now,
-        authMode: null,
-        oauthAvailable: false,
-        tokenExpiresAt: null,
-        message: "Linear OAuth configuration cleared.",
-      }),
-      startLinearOAuth: resolvedArg({
-        sessionId: "linear-oauth-mock",
-        authUrl: "https://linear.app/oauth/authorize",
-        redirectUri: "http://127.0.0.1:3000/oauth/callback",
       }),
       getLinearOAuthSession: resolvedArg({
         status: "completed",
@@ -14150,39 +13869,35 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         mockProviderInstances.filter((instance) => !args?.provider || instance.provider === args.provider),
     },
     pty: {
-      create: resolvedArg({
-        ptyId: "mock",
-        sessionId: "mock-session",
-        pid: 1234,
+      ...stubReplies<Ade["pty"]>({
+        create: { ptyId: "mock", sessionId: "mock-session", pid: 1234 },
+        sendToSession: {
+          ptyId: "mock",
+          sessionId: "mock-session",
+          pid: 1234,
+          session: null,
+          resumed: false,
+          reusedExistingRuntime: true,
+        },
+        write: undefined, resize: undefined, dispose: undefined, releaseSignInHold: { released: false },
+        setDataSubscriptions: undefined,
       }),
-      sendToSession: resolvedArg({
-        ptyId: "mock",
-        sessionId: "mock-session",
-        pid: 1234,
-        session: null,
-        resumed: false,
-        reusedExistingRuntime: true,
-      }),
-      write: resolvedArg(undefined),
-      resize: resolvedArg(undefined),
-      dispose: resolvedArg(undefined),
+      ...stubEvents<Ade["pty"]>("onData", "onExit"),
       getShellSettings: async () => ({ ...MOCK_TERMINAL_SHELL_SETTINGS }),
       setDefaultShell: async (args: { shellId?: string | null } | null | undefined) => {
         MOCK_TERMINAL_SHELL_SETTINGS.defaultShellId = args?.shellId ?? null;
         return { ...MOCK_TERMINAL_SHELL_SETTINGS };
       },
-      releaseSignInHold: resolvedArg({ released: false }),
-      setDataSubscriptions: resolvedArg(undefined),
-      onData: noop,
-      onExit: noop,
     },
     diff: {
-      getChanges: resolvedArg({ unstaged: [], staged: [] }),
-      getFile: resolvedArg({
-        path: "",
-        mode: "unstaged" as const,
-        original: { exists: false, text: "" },
-        modified: { exists: false, text: "" },
+      ...stubReplies<Ade["diff"]>({
+        getChanges: { unstaged: [], staged: [] },
+        getFile: {
+          path: "",
+          mode: "unstaged",
+          original: { exists: false, text: "" },
+          modified: { exists: false, text: "" },
+        },
       }),
     },
     // Every real `files` method takes an optional trailing machine `pin`. The
@@ -14292,13 +14007,28 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       onChange: noop,
     },
     git: {
-      stageFile: resolvedArg({ ok: true }),
-      stageAll: resolvedArg({ ok: true }),
-      unstageFile: resolvedArg({ ok: true }),
-      unstageAll: resolvedArg({ ok: true }),
-      discardFile: resolvedArg({ ok: true }),
-      restoreStagedFile: resolvedArg({ ok: true }),
-      commit: resolvedArg({ ok: true }),
+      ...stubReplies<Ade["git"]>({
+        stageFile: { ok: true }, stageAll: { ok: true }, unstageFile: { ok: true }, unstageAll: { ok: true },
+        discardFile: { ok: true }, restoreStagedFile: { ok: true }, commit: { ok: true }, listCommitFiles: [], getCommit: null,
+        isCommitInLaneHistory: true, revertCommit: { ok: true }, cherryPickCommit: { ok: true }, createTag: { ok: true },
+        resetToCommit: { ok: true }, stashPush: { ok: true }, stashList: [], stashApply: { ok: true }, stashPop: { ok: true },
+        stashDrop: { ok: true }, fetch: { ok: true }, pull: { ok: true }, undoLastHeadChange: { ok: true },
+        redoLastHeadChange: { ok: true },
+        getSyncStatus: {
+          hasUpstream: true,
+          upstreamState: "tracking",
+          upstreamRef: "origin/main",
+          ahead: 0,
+          behind: 0,
+          diverged: false,
+          recommendedAction: "none",
+        },
+        getOriginRemote: { remoteUrl: "git@github.com:ade/browser-preview.git", branch: "main" },
+        getUserIdentity: { name: "Mock User", email: "mock@example.com" }, sync: { ok: true }, push: { ok: true },
+        rebaseContinue: { ok: true }, rebaseAbort: { ok: true }, mergeContinue: { ok: true }, mergeAbort: { ok: true },
+        mergeBaseIn: { operationId: "mock", preHeadSha: null, postHeadSha: null, baseBranch: "main", mergedRef: "origin/main", upToDate: false, fetched: true },
+        listBranches: [], checkoutBranch: { ok: true },
+      }),
       listRecentCommits: async (args: any = {}) =>
         mockLaneRecentCommits(args) ?? [
           {
@@ -14311,33 +14041,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             pushed: true,
           },
         ],
-      listCommitFiles: resolvedArg([]),
       getCommitMessage: async (args: any = {}) =>
         MOCK_COMMIT_MESSAGES.get(String(args?.commitSha ?? "")) ?? "",
-      getCommit: resolvedArg(null),
-      isCommitInLaneHistory: resolvedArg(true),
-      revertCommit: resolvedArg({ ok: true }),
-      cherryPickCommit: resolvedArg({ ok: true }),
-      createTag: resolvedArg({ ok: true }),
-      resetToCommit: resolvedArg({ ok: true }),
-      stashPush: resolvedArg({ ok: true }),
-      stashList: resolvedArg([]),
-      stashApply: resolvedArg({ ok: true }),
-      stashPop: resolvedArg({ ok: true }),
-      stashDrop: resolvedArg({ ok: true }),
-      fetch: resolvedArg({ ok: true }),
-      pull: resolvedArg({ ok: true }),
-      undoLastHeadChange: resolvedArg({ ok: true }),
-      redoLastHeadChange: resolvedArg({ ok: true }),
-      getSyncStatus: resolvedArg({
-        hasUpstream: true,
-        upstreamState: "tracking",
-        upstreamRef: "origin/main",
-        ahead: 0,
-        behind: 0,
-        diverged: false,
-        recommendedAction: "none",
-      }),
       getSyncStatuses: async (args: GitSyncStatusesArgs) => Object.fromEntries(
         (Array.isArray(args?.laneIds) ? args.laneIds : []).map((laneId: string) => [laneId, {
           hasUpstream: true,
@@ -14349,38 +14054,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           recommendedAction: "none",
         }]),
       ),
-      getOriginRemote: resolvedArg({
-        remoteUrl: "git@github.com:ade/browser-preview.git",
-        branch: "main",
-      }),
-      getUserIdentity: resolvedArg({ name: "Mock User", email: "mock@example.com" }),
-      sync: resolvedArg({ ok: true }),
-      push: resolvedArg({ ok: true }),
       getConflictState: resolvedArg({ hasConflicts: false }),
-      rebaseContinue: resolvedArg({ ok: true }),
-      rebaseAbort: resolvedArg({ ok: true }),
-      mergeContinue: resolvedArg({ ok: true }),
-      mergeAbort: resolvedArg({ ok: true }),
-      mergeBaseIn: resolvedArg({ operationId: "mock", preHeadSha: null, postHeadSha: null, baseBranch: "main", mergedRef: "origin/main", upToDate: false, fetched: true }),
-      listBranches: resolvedArg([]),
-      checkoutBranch: resolvedArg({ ok: true }),
     },
     conflicts: {
       getLaneStatus: resolvedArg({ status: "clean" }),
-      listOverlaps: resolvedArg([]),
-      getRiskMatrix: resolved([]),
+      ...stubReplies<Ade["conflicts"]>({
+        listOverlaps: [], getRiskMatrix: [], listProposals: [], prepareProposal: {}, requestProposal: {}, applyProposal: {},
+        undoProposal: {},
+      }),
+      ...stubEvents<Ade["conflicts"]>("onEvent"),
       runPrediction: resolved({ assessments: [] }),
-      listProposals: resolvedArg([]),
-      prepareProposal: resolvedArg({}),
-      requestProposal: resolvedArg({}),
-      applyProposal: resolvedArg({}),
-      undoProposal: resolvedArg({}),
-      onEvent: noop,
-    },
-    context: {
-      getStatus: resolved({ initialized: false }),
-      generateDocs: resolvedArg({}),
-      openDoc: resolvedArg(undefined),
     },
     github: {
       getStatus: async () => browserMockGithubStatus({
@@ -14444,10 +14127,46 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         repoAccessError: null,
         connected: true,
       }),
-      getRemoteStatus: resolved({
-        repo: { owner: "acme-labs", name: "acme-shop" },
-        hasOrigin: true,
+      ...stubReplies<Ade["github"]>({
+        getRemoteStatus: { repo: { owner: "acme-labs", name: "acme-shop" }, hasOrigin: true },
+        getAppUserAuthStatus: {
+          configured: true,
+          tokenStored: true,
+          userLogin: "ada",
+          expiresAt: new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+          refreshTokenExpiresAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
+          credentialState: "authorized",
+          refreshBlockedUntil: null,
+          lastRefreshError: null,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        },
+        startAppUserDeviceAuth: {
+          sessionId: "mock-github-device-session",
+          userCode: "ADE-MOCK",
+          verificationUri: "https://github.com/login/device",
+          verificationUriComplete: "https://github.com/login/device",
+          expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+          intervalSec: 5,
+        },
+        clearAppUserAuth: {
+          configured: true,
+          tokenStored: false,
+          userLogin: null,
+          expiresAt: null,
+          refreshTokenExpiresAt: null,
+          credentialState: "missing",
+          refreshBlockedUntil: null,
+          lastRefreshError: null,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        },
+        getRequestBudget: { pausedUntil: null, failureKind: null, retryAt: null }, isRepoStarred: "unknown",
+        detectRepo: { owner: "acme-labs", name: "acme-shop" }, listRepoAutolinks: [],
+        createRepoAutolink: { id: 1, keyPrefix: "ADEPR-", urlTemplate: "https://ade-app.dev/open?type=pr&repo=acme-labs%2Facme-shop&number=<num>", isAlphanumeric: false },
+        listRepoLabels: [], listRepoCollaborators: [],
       }),
+      ...stubEvents<Ade["github"]>("onStatusChanged"),
       setToken: resolvedArg({
         tokenStored: true,
         patTokenStored: true,
@@ -14484,26 +14203,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         repoAccessError: null,
         connected: false,
       }),
-      getAppUserAuthStatus: resolved({
-        configured: true,
-        tokenStored: true,
-        userLogin: "ada",
-        expiresAt: new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
-        refreshTokenExpiresAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
-        credentialState: "authorized",
-        refreshBlockedUntil: null,
-        lastRefreshError: null,
-        checkedAt: new Date().toISOString(),
-        error: null,
-      }),
-      startAppUserDeviceAuth: resolved({
-        sessionId: "mock-github-device-session",
-        userCode: "ADE-MOCK",
-        verificationUri: "https://github.com/login/device",
-        verificationUriComplete: "https://github.com/login/device",
-        expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-        intervalSec: 5,
-      }),
       pollAppUserDeviceAuth: resolved({
         status: "authorized",
         intervalSec: null,
@@ -14521,21 +14220,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           error: null,
         },
       }),
-      clearAppUserAuth: resolved({
-        configured: true,
-        tokenStored: false,
-        userLogin: null,
-        expiresAt: null,
-        refreshTokenExpiresAt: null,
-        credentialState: "missing",
-        refreshBlockedUntil: null,
-        lastRefreshError: null,
-        checkedAt: new Date().toISOString(),
-        error: null,
-      }),
-      getRequestBudget: resolved({ pausedUntil: null, failureKind: null, retryAt: null }),
-      isRepoStarred: resolved("unknown"),
-      detectRepo: resolved({ owner: "acme-labs", name: "acme-shop" }),
       getAppInstallationStatus: resolved({
         repo: { owner: "acme-labs", name: "acme-shop" },
         appName: BRAND.NAME,
@@ -14556,11 +14240,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         error: null,
         appUserAuthFailure: null,
       }),
-      listRepoAutolinks: resolved([]),
-      createRepoAutolink: resolvedArg({ id: 1, keyPrefix: "ADEPR-", urlTemplate: "https://ade-app.dev/open?type=pr&repo=acme-labs%2Facme-shop&number=<num>", isAlphanumeric: false }),
-      listRepoLabels: resolved([]),
-      listRepoCollaborators: resolved([]),
-      onStatusChanged: noop,
     },
     appStoreConnect: (() => {
       const off = emptyAppStoreConnectStatus({ canChooseComputers: true });
@@ -14742,8 +14421,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getConnectionStatus: async () => browserMockFlag("mockJiraOff")
         ? { connected: false, siteUrl: null, email: null, account: null, error: null, checkedAt: new Date().toISOString() }
         : { connected: true, siteUrl: "https://ade.atlassian.net", email: "morgan@example.com", account: MOCK_JIRA_ACCOUNT, error: null, checkedAt: new Date().toISOString() },
-      connect: resolvedArg({ connected: true, siteUrl: "https://ade.atlassian.net", email: "morgan@example.com", account: MOCK_JIRA_ACCOUNT, error: null, checkedAt: new Date().toISOString() }),
-      disconnect: resolved({ connected: false, siteUrl: null, email: null, account: null, error: null, checkedAt: new Date().toISOString() }),
+      ...stubReplies<Ade["jira"]>({
+        connect: { connected: true, siteUrl: "https://ade.atlassian.net", email: "morgan@example.com", account: MOCK_JIRA_ACCOUNT, error: null, checkedAt: new Date().toISOString() },
+        disconnect: { connected: false, siteUrl: null, email: null, account: null, error: null, checkedAt: new Date().toISOString() },
+        updateIssue: undefined, transitionIssue: undefined,
+        listAssignableUsers: [MOCK_JIRA_ACCOUNT, { accountId: "mock-jira-user-2", displayName: "Taylor Kim", avatarUrl: null, emailAddress: "taylor@example.com" }, { accountId: "mock-jira-user-3", displayName: "Casey Rivera", avatarUrl: null, emailAddress: "casey@example.com" }],
+      }),
       listProjects: async (args: any = {}) => MOCK_JIRA_PROJECTS.filter((project) => !args.query || `${project.key} ${project.name}`.toLowerCase().includes(String(args.query).toLowerCase())),
       listIssues: async (args: any = {}) => {
         const projectKeys = Array.isArray(args.projectKeys) ? args.projectKeys : [];
@@ -14766,14 +14449,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         return { comments: issue.comments, nextCursor: null };
       },
       addComment: async (args: any) => ({ id: `mock-jira-comment-${Date.now()}`, author: MOCK_JIRA_ACCOUNT, body: String(args.body ?? ""), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }),
-      updateIssue: resolved(undefined),
       listTransitions: async () => [
         { id: "11", name: "Start Progress", to: { id: "3", name: "In Progress", category: "indeterminate" } },
         { id: "21", name: "Resolve Issue", to: { id: "6", name: "Done", category: "done" } },
         { id: "31", name: "Reopen Issue", to: { id: "1", name: "To Do", category: "new" } },
       ],
-      transitionIssue: resolved(undefined),
-      listAssignableUsers: resolved([MOCK_JIRA_ACCOUNT, { accountId: "mock-jira-user-2", displayName: "Taylor Kim", avatarUrl: null, emailAddress: "taylor@example.com" }, { accountId: "mock-jira-user-3", displayName: "Casey Rivera", avatarUrl: null, emailAddress: "casey@example.com" }]),
       listLabels: async (args: any = {}) => ["api", "bug", "docs", "issues", "ui"].filter((label) => !args.query || label.includes(String(args.query).toLowerCase())),
       getCreateMeta: async (args: any) => ({
         projectKey: String(args.projectKey ?? "ADE").toUpperCase(),
@@ -14788,12 +14468,52 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       createIssue: async (args: any) => ({ id: `mock-jira-${Date.now()}`, key: `${String(args.projectKey ?? "ADE").toUpperCase()}-104`, url: `https://ade.atlassian.net/browse/${String(args.projectKey ?? "ADE").toUpperCase()}-104` }),
     },
     prs: {
-      createFromLane: resolvedArg(
-        USE_ADE_DB_SNAPSHOT ? null : (NORMAL_PRS[0] ?? null),
-      ),
-      linkToLane: resolvedArg(
-        USE_ADE_DB_SNAPSHOT ? null : (NORMAL_PRS[0] ?? null),
-      ),
+      ...stubReplies<Ade["prs"]>({
+        createFromLane: USE_ADE_DB_SNAPSHOT ? null : (NORMAL_PRS[0] ?? null),
+        linkToLane: USE_ADE_DB_SNAPSHOT ? null : (NORMAL_PRS[0] ?? null), updateDescription: undefined, retargetBase: undefined,
+        openInGitHub: undefined, getHealth: {}, getConflictAnalysis: {}, getGitHubSnapshot: MOCK_GITHUB_SNAPSHOT,
+        setChatWatch: null, getStackLinkOffer: null, getDeployments: [],
+        postReviewComment: {
+          id: "mock-review-comment",
+          author: "you",
+          body: "",
+          url: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        setReviewThreadResolved: undefined, reactToComment: undefined, getActionRuns: [], getActivity: [],
+        addComment: {
+          id: "mock",
+          author: "you",
+          body: "",
+          source: "issue",
+          url: null,
+          path: null,
+          line: null,
+          createdAt: null,
+          updatedAt: null,
+        },
+        replyToReviewThread: {
+          id: "thread-reply",
+          author: "you",
+          authorAvatarUrl: null,
+          body: "",
+          url: null,
+          createdAt: null,
+          updatedAt: null,
+        },
+        resolveReviewThread: undefined, updateTitle: undefined, updateBody: undefined, setLabels: undefined,
+        requestReviewers: undefined,
+        submitReview: {
+          id: "pr-review-1",
+          nodeId: "PRR_mock_1",
+          htmlUrl: "https://github.com/mock/repo/pull/1#pullrequestreview-1",
+          state: "COMMENTED",
+          submittedAt: now,
+        },
+        close: undefined, reopen: undefined, setDraft: undefined, setAutoMerge: undefined, rerunChecks: undefined,
+      }),
+      ...stubEvents<Ade["prs"]>("onEvent"),
       preflightCreateLaneFromPrBranch: async (args: any) => ({
         preflight: buildCreateLaneFromPrPreflight(args),
         lane: null,
@@ -14852,7 +14572,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             createdAt: now,
             updatedAt: now,
             creationStrategy: "pr_target",
-          } as any);
+          });
         return { preflight, lane, pr };
       },
       getForLane: async (laneId: string) => {
@@ -14949,7 +14669,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getReviewsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.reviews ?? [],
       getCommentsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.comments ?? [],
       getReviewThreadsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.reviewThreads ?? [],
-      updateDescription: resolvedArg(undefined),
       delete: resolvedArg({ deleted: true }),
       land: async (args: { prId?: string }) => {
         const pr = ALL_PRS.find((item: any) => item.id === args?.prId) ?? null;
@@ -14985,10 +14704,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ...(stack ? { mergeStatus: "merged", stackPrNumbers } : {}),
         };
       },
-      retargetBase: resolvedArg(undefined),
-      openInGitHub: resolvedArg(undefined),
-      getHealth: resolvedArg({}),
-      getConflictAnalysis: resolvedArg({}),
       // Fresh copies, so a refresh after a mock merge re-renders the rows.
       listWithConflicts: async () => ALL_PRS.map(browserMockPrSummaryWithStack),
       listSnapshots: async (args?: { prId?: string; prIds?: string[] }) => {
@@ -15002,7 +14717,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return snapshots;
       },
-      getGitHubSnapshot: resolvedArg(MOCK_GITHUB_SNAPSHOT),
       listGitHubStacks: async () => MOCK_GITHUB_SNAPSHOT.stacks,
       syncGitHubStacks: async () => MOCK_GITHUB_SNAPSHOT.stacks,
       createGitHubStack: async (args: {
@@ -15095,13 +14809,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       linkChatSession: async () => ({ ok: true }),
       unlinkChatSession: async () => ({ ok: true }),
-      setChatWatch: async () => null,
       getChatWatches: async () => [],
       resolveMedia: async () => ({ status: "unavailable" as const, reason: "github_error" as const }),
       linkChatStack: async () => ({ ok: true, linked: 0 }),
       listChatSessionsForPr: async () => [],
-      getStackLinkOffer: async () => null,
-      onEvent: noop,
       getDetail: async (prId: string) => withMockAssignees(prId,
         ADE_DB_PR_SNAPSHOT_BY_ID.get(prId)?.detail ?? {
           prId,
@@ -15118,65 +14829,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         ADE_DB_PR_SNAPSHOT_BY_ID.get(prId)?.files ?? MOCK_LIVE_PR_FILES[prId] ?? [],
       getCommits: async (prId: string) =>
         ADE_DB_PR_SNAPSHOT_BY_ID.get(prId)?.commits ?? [],
-      getDeployments: resolvedArg([]),
-      postReviewComment: resolvedArg({
-        id: "mock-review-comment",
-        author: "you",
-        body: "",
-        url: null,
-        createdAt: now,
-        updatedAt: now,
-      }),
-      setReviewThreadResolved: resolvedArg(undefined),
-      reactToComment: resolvedArg(undefined),
       cleanupBranch: resolvedArg({ deleted: false, reason: "browser-mock" }),
-      getActionRuns: resolvedArg([]),
-      getActivity: resolvedArg([]),
-      addComment: resolvedArg({
-        id: "mock",
-        author: "you",
-        body: "",
-        source: "issue",
-        url: null,
-        path: null,
-        line: null,
-        createdAt: null,
-        updatedAt: null,
-      }),
-      replyToReviewThread: resolvedArg({
-        id: "thread-reply",
-        author: "you",
-        authorAvatarUrl: null,
-        body: "",
-        url: null,
-        createdAt: null,
-        updatedAt: null,
-      }),
-      resolveReviewThread: resolvedArg(undefined),
-      updateTitle: resolvedArg(undefined),
-      updateBody: resolvedArg(undefined),
-      setLabels: resolvedArg(undefined),
       setAssignees: mockSetAssignees,
       listGitHubFilterOptions: mockListGitHubFilterOptions,
       searchGitHubPrs: mockSearchGitHubPrs,
-      requestReviewers: resolvedArg(undefined),
-      submitReview: resolvedArg({
-        id: "pr-review-1",
-        nodeId: "PRR_mock_1",
-        htmlUrl: "https://github.com/mock/repo/pull/1#pullrequestreview-1",
-        state: "COMMENTED",
-        submittedAt: now,
-      }),
-      close: resolvedArg(undefined),
-      reopen: resolvedArg(undefined),
-      setDraft: resolvedArg(undefined),
-      setAutoMerge: resolvedArg(undefined),
-      rerunChecks: resolvedArg(undefined),
     },
     rebase: {
-      scanNeeds: resolved(MOCK_REBASE_NEEDS),
-      getNeed: resolvedArg(null),
-      onEvent: noop,
+      ...stubReplies<Ade["rebase"]>({ scanNeeds: MOCK_REBASE_NEEDS, getNeed: null }),
+      ...stubEvents<Ade["rebase"]>("onEvent"),
     },
     history: {
       listOperations: async (args: any = {}) => {
@@ -15200,7 +14860,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         return rows.slice(0, limit);
       },
       exportOperations: async (args: any = {}) => ({
-        operations: await (window as any).ade.history.listOperations(args),
+        operations: await w.ade.history.listOperations(args),
       }),
     },
     layout: {
@@ -15212,16 +14872,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       set: resolvedArg2(undefined),
     },
     tests: {
-      listSuites: resolved([]),
-      run: resolvedArg({}),
-      stop: resolvedArg(undefined),
-      listRuns: resolved([]),
-      getLogTail: resolvedArg(""),
-      onEvent: noop,
+      ...stubReplies<Ade["tests"]>({ listSuites: [], run: {}, stop: undefined, listRuns: [], getLogTail: "" }),
+      ...stubEvents<Ade["tests"]>("onEvent"),
     },
     projectConfig: {
-      get: resolved(BROWSER_MOCK_PROJECT_CONFIG_SNAPSHOT),
-      validate: resolvedArg({ ok: true, issues: [] as any[] }),
+      ...stubReplies<Ade["projectConfig"]>({
+        get: BROWSER_MOCK_PROJECT_CONFIG_SNAPSHOT, validate: { ok: true, issues: [] },
+        resolveAccountSettingNotice: BROWSER_MOCK_PROJECT_CONFIG_SNAPSHOT,
+      }),
       // Keeps the lane cleanup rules and pull request settings a save writes,
       // so Settings shows them after its reload in the preview.
       save: async (args: any) => {
@@ -15233,8 +14891,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return BROWSER_MOCK_PROJECT_CONFIG_SNAPSHOT;
       },
-      diffAgainstDisk: resolved({ changed: false } as any),
-      resolveAccountSettingNotice: resolved(BROWSER_MOCK_PROJECT_CONFIG_SNAPSHOT),
+      diffAgainstDisk: resolved({ changed: false }),
     },
     adeCli: {
       getStatus: resolved({
@@ -15295,7 +14952,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     updateSwitchTrack: async (target: "stable" | "beta") => ({ ok: true as const, target }),
     updateGetState: resolved({
       status: "idle",
-      currentVersion: "0.0.0",
+      currentVersion: "1.2.152",
       latestKnownVersion: null,
       version: null,
       progressPercent: null,
@@ -15357,10 +15014,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       error: "Not available in the browser preview.",
       snapshot: MOCK_KEEP_AWAKE_SNAPSHOT,
     }),
-    updateGetPreferences: resolved({ ...DEFAULT_AUTO_UPDATE_PREFERENCES }),
-    updateSetPreferences: async (
-      preferences: AutoUpdatePreferences,
-    ): Promise<AutoUpdatePreferences> => preferences,
+    updateGetPreferences: async () => mockUpdatePreferences,
+    updateSetPreferences: async (patch: AutoUpdatePreferencesPatch): Promise<AutoUpdatePreferences> => {
+      const installTiming = installTimingFromPatch(patch, mockUpdatePreferences.installTiming);
+      mockUpdatePreferences = { ...mockUpdatePreferences, installTiming, ...switchesFromInstallTiming(installTiming) };
+      return mockUpdatePreferences;
+    },
     updateGetInstallImpact: resolved({ checked: true, chats: [], cliSessions: 0, terminals: 0, connectedPhones: [] }),
     updateQuitAndInstall: resolved(true),
     updateCancelAutoApply: resolved(false),
@@ -15369,9 +15028,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     onUpdateEvent: noop,
     // No minimum in the preview (`?mockUpdateGate=` sets one).
     clientUpdateGate: {
-      getState: resolved({ self: { required: false }, minimum: null, latest: { stable: null, beta: null }, downloadUrl: "https://daex.dev/download", install: "updater", packageManagerCommand: null, answeredAt: null }),
-      refresh: resolved({ self: { required: false }, minimum: null, latest: { stable: null, beta: null }, downloadUrl: "https://daex.dev/download", install: "updater", packageManagerCommand: null, answeredAt: null }),
-      onChange: noop,
+      ...stubReplies<Ade["clientUpdateGate"]>({
+        getState: { self: { required: false }, minimum: null, latest: { stable: null, beta: null }, downloadUrl: "https://daex.dev/download", install: "updater", packageManagerCommand: null, answeredAt: null },
+        refresh: { self: { required: false }, minimum: null, latest: { stable: null, beta: null }, downloadUrl: "https://daex.dev/download", install: "updater", packageManagerCommand: null, answeredAt: null },
+      }),
+      ...stubEvents<Ade["clientUpdateGate"]>("onChange"),
     },
     music: createBrowserMockMusic(),
     projects: (() => {
@@ -15434,7 +15095,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               projectId: "mock-project-copy",
               displayName: displayPath.split("/").filter(Boolean).pop() ?? "project",
               alreadyExisted: false,
-            } as any,
+            },
           };
         },
         copyStatus: async (jobId: string) => ({
@@ -15487,23 +15148,23 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     ...createBrowserMockRecoveryBridges(),
   };
   // Brain-down banner scenarios (`?adeBrainDown=<cause>`).
-  applyBrowserMockBrainDown((window as any).ade);
-  applyBrowserMockUpdateAndFallback((window as any).ade);
+  applyBrowserMockBrainDown(w.ade);
+  applyBrowserMockUpdateAndFallback(w.ade);
   // `?mockUpdateGate=`: this build, or Studio Mac, below the owner's minimum.
-  applyBrowserMockUpdateGate((window as any).ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS });
-  applyBrowserMockProviderLogins((window as any).ade); // `?mockSignIns=`: ADE Cloud sign-ins
-  applyBrowserMockComputerSignIns((window as any).ade); // `?mockWhere=`: sign-ins on each computer
-  applyBrowserMockCloud((window as any).ade); // `?mockCloud=`: the ADE Cloud dashboard
-  applyBrowserMockUpstream((window as any).ade); // `&mockUpstream=`: DAEX Upstream
-  applyBrowserMockGithubConnect((window as any).ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
-  applyBrowserMockRestingScoutChat((window as any).ade);
+  applyBrowserMockUpdateGate(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS });
+  applyBrowserMockProviderLogins(w.ade); // `?mockSignIns=`: ADE Cloud sign-ins
+  applyBrowserMockComputerSignIns(w.ade); // `?mockWhere=`: sign-ins on each computer
+  applyBrowserMockCloud(w.ade); // `?mockCloud=`: the ADE Cloud dashboard
+  applyBrowserMockUpstream(w.ade); // `&mockUpstream=`: DAEX Upstream
+  applyBrowserMockGithubConnect(w.ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
+  applyBrowserMockRestingScoutChat(w.ade);
   // `?mockProjectCopy=`, `?mockAccountProjects`, `?mockPublishCard`: the project flows.
-  applyBrowserMockProjectFlows((window as any).ade, { recents: BROWSER_MOCK_RECENT_PROJECTS, openProject: MOCK_PROJECT, sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
-  applyBrowserMockProjectMove((window as any).ade); // `?mockProjectMove=`: Rename folder… and Move project…
+  applyBrowserMockProjectFlows(w.ade, { recents: BROWSER_MOCK_RECENT_PROJECTS, openProject: MOCK_PROJECT, sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
+  applyBrowserMockProjectMove(w.ade); // `?mockProjectMove=`: Rename folder… and Move project…
   // `?mockToolsPane=`: the Work tools catalogue across machines.
-  applyBrowserMockToolsPane((window as any).ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
+  applyBrowserMockToolsPane(w.ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   // `?mockToolUse=`: the tools each session uses now (row, chat and CLI header marks).
-  applyBrowserMockToolUse((window as any).ade, { sessions: MOCK_SESSIONS });
+  applyBrowserMockToolUse(w.ade, { sessions: MOCK_SESSIONS });
   void attachBrowserRuntimeBridge();
   if (browserMockBrainDownScenario() === "updating") {
     // After the mock project has opened; that open clears transition errors.

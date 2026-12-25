@@ -1585,6 +1585,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           deviceId: null,
           machineKey: null,
           name: current.name ?? goneHome.name ?? BRAND.CLOUD_NAME,
+          ...(current.sizeId ? { sizeId: current.sizeId } : {}),
           chosenAt: new Date(now()).toISOString(),
         },
       }]);
@@ -1873,6 +1874,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
             launchId: id,
             kind: "bot",
             bot: { botId: bot.id, name: bot.name, projectOrigin: bot.project?.origin ?? null },
+            ...(bot.home?.kind === "cloud" && bot.home.sizeId ? { sizeId: bot.home.sizeId } : {}),
             ...(adProof ? { adProof: { ...adProof, chatId: id } } : {}),
           } as Parameters<CloudApiClient["startLaunch"]>[0]);
           let started = await startOne(launchId);

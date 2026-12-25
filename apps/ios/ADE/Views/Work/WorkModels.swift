@@ -1493,6 +1493,9 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   /// bottom on every progress emit. Stamped by `buildWorkAdeCards` from the
   /// envelope, so the decoders that have no envelope context can leave it.
   var timestamp: String = ""
+  /// Timestamp of the NEWEST envelope carrying this `cardId`, stamped beside
+  /// `timestamp`: when the card last heard from its computer.
+  var lastUpdateAt: String = ""
   /// PR Watch / Ship wake: the exact message ADE sent the agent. The wake is a
   /// `user_message` the user did not write, so it renders as this card with the
   /// text folded underneath. Nil for every ordinary card.
@@ -1552,6 +1555,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       fallbackText: incoming.fallbackText.isEmpty ? fallbackText : incoming.fallbackText,
       turnId: incoming.turnId ?? turnId,
       timestamp: timestamp,
+      lastUpdateAt: lastUpdateAt,
       wakeText: incoming.wakeText ?? wakeText,
       toolHold: incoming.toolHold ?? toolHold,
       phoneLink: incoming.phoneLink ?? phoneLink,
@@ -2074,8 +2078,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
     var isOpen: Bool { self == .running || self == .standby }
   }
 
-  let taskId: String
-  let agentId: String?
+  var taskId: String
+  var agentId: String?
   let agentType: String?
   var provider: String? = nil
   let parentToolUseId: String?

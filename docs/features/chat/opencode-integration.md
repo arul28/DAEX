@@ -110,6 +110,11 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   provider, strict MCP) gets a profile keyed by that content.
 - One `opencode serve --hostname=127.0.0.1` per profile. Idle shutdown: shared
   10 min, per-chat 1 min (`SHARED_SERVER_IDLE_MS`, `PROFILE_SERVER_IDLE_MS`).
+  A shared server only one-off work has used (`oneOff`: a synced sign-in, and
+  the inventory on a DAEX Cloud computer) stops after 30 s
+  (`ONE_OFF_SERVER_IDLE_MS`), so a booting cloud computer does not hold ~600 MB
+  for a chat that never comes. Never `stopIfUnused` there: OpenCode renews an
+  expiring login after it has answered, and a stop could lose the new token.
   Electron main and `daex serve` stop every server on exit.
 - A chat's own profile holds a DAEX Free Models relay key or the chat's DAEX
   tool-server addresses, which end with its runtime. No later turn can match

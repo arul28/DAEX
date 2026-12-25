@@ -15,6 +15,8 @@ import { handlePublicUpstream, tellOwnerAboutJoins } from "../src/cloud/upstream
 import { parseUpstreamRules } from "../src/cloud/upstreamRules";
 import { loadAccount, ownedComputer, settleStatements, statusGuard, type CloudEnv } from "../src/cloud/store";
 import { handleGithubAppRequest } from "../src/githubApp/routes";
+import { buildCloudHarness, HOUR as HARNESS_HOUR, NOW as HARNESS_NOW, OWNER as HARNESS_OWNER, seedAccount, seedComputer } from "./cloudAccountHarness";
+import { mintToken } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
 
 const NOW = Date.UTC(2026, 11, 22);
@@ -426,7 +428,102 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
     expect(ids).toContain("opencode/opencode-go/deepseek-v4.1-flash");
     expect(ids).toContain("opencode/opencode/claude-sonnet-5");
     expect(ids).not.toContain("opencode/opencode/deepseek-v4.1-flash-free");
+
+    // A snapshot that lists what OpenCode sells now: a model with only a price is gone, and the rows have OpenCode's own names and efforts.
+    const listings = {
+      "opencode-go": { "glm-5.3": { name: "GLM-5.3", efforts: ["low", "high", "max"] }, "glm-5.3-fast": { name: "GLM-5.3 Fast" }, "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true } },
+      opencode: { "claude-sonnet-5": { name: "Claude Sonnet 5" }, "iceman-free": { name: "Iceman Free" } },
+    };
+    sql.exec("update model_registry_snapshots set body = ?", JSON.stringify({ ...snapshot, listings }));
+    resetCloudModelCatalogCache();
+    const rows = (await cloudModelCatalog(env, "zen", NOW)).providers.find((provider) => provider.provider === "opencode")!;
+    expect(rows.models.map((model) => [model.id, model.displayName, model.reasoningTiers])).toEqual([
+      ["opencode/opencode-go/glm-5.3", "GLM-5.3", ["low", "high", "max"]],
+      ["opencode/opencode-go/glm-5.3-fast", "GLM-5.3 Fast", []],
+      ["opencode/opencode-go/subq-savant-1.5", "SubQ Savant 1.5", []],
+      ["opencode/opencode/claude-sonnet-5", "Claude Sonnet 5", []],
+      ["opencode/opencode/iceman-free", "Iceman Free", []],
+    ]);
+    expect(rows.defaultModelId).toBe("opencode/opencode/iceman-free");
   } finally {
     resetCloudModelCatalogCache();
+  }
+});
+
+// A sleeping computer is never woken to ask, so this answer is all a client has. The title is the person's: sealed only.
+it("gives each lane its pull requests from its Git summary, then its Upstream task, then the lane index, and a summary of an older computer still reads", async () => {
+  vi.unstubAllGlobals();
+  const ownerToken = await mintToken({ sub: HARNESS_OWNER });
+  vi.spyOn(Date, "now").mockImplementation(() => HARNESS_NOW);
+  const harness = buildCloudHarness({ getToken: () => ownerToken, getClock: () => HARNESS_NOW });
+  harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
+  seedAccount(harness, HARNESS_OWNER);
+  const ORIGIN = "https://github.com/acme/widgets";
+  const lanes = {
+    saved: "9e7d6c5b-4a3f-4321-8765-4321fedcba98",
+    fork: "8d7c6b5a-3e2f-4321-8765-4321fedcba97",
+    older: "7b6a5c4d-3e2f-4321-8765-4321fedcba96",
+    none: "6c5b4a3d-2e1f-4321-8765-4321fedcba95",
+  };
+  const project = { projectKey: "github.com/acme/widgets" };
+  const pr = (number: number, extra: object = {}) => ({
+    number, title: `Private title ${number}`, state: "open", repoOwner: "acme", repoName: "widgets", headBranch: "ade/fix", baseBranch: "main",
+    headRepoFullName: "acme/widgets", updatedAt: HARNESS_NOW - HARNESS_HOUR, ...extra,
+  });
+  const save = async (name: keyof typeof lanes, prs?: unknown) => {
+    expect((await harness.send(HARNESS_OWNER, "PUT", `/cloud/git/mk-${name}/${lanes[name]}`, {
+      instanceId: `box${name}`, ...project, summary: { branch: "ade/fix", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: HARNESS_NOW, ...(prs ? { prs } : {}) },
+    })).status).toBe(200);
+  };
+  for (const [name, laneId] of Object.entries(lanes)) {
+    seedComputer(harness, {
+      instance_id: `box${name}`, machine_key: `mk-${name}`, lane_id: laneId, lane_name: name, lane_project_origin: ORIGIN, status: "sleeping",
+      lane_work_json: JSON.stringify({ checkedAt: HARNESS_NOW, unpushed: false, prState: "draft" }),
+    });
+  }
+  const index = (name: keyof typeof lanes, prNumber: number, projectKey = project.projectKey) =>
+    harness.insert("account_lane_index", { user_id: HARNESS_OWNER, machine_key: `mk-${name}`, lane_id: lanes[name], name, project_key: projectKey, pr_number: prNumber, updated_at: HARNESS_NOW });
+  const task = (name: keyof typeof lanes, prNumber: number, state: string | null) =>
+    harness.insert("cloud_upstream_tasks", { user_id: HARNESS_OWNER, launch_id: lanes[name], repo: "acme/widgets", issue_number: 1, issue_title: "", created_at: HARNESS_NOW, branch: "fix-1", pr_number: prNumber, pr_state: state });
+
+  // More than the cap, with one entry nobody can read among them.
+  const links = { chatSessionIds: ["chat-1", "chat-2"], crossLaneChatSessionIds: ["chat-2"], dismissedChatSessionIds: ["chat-3"] };
+  await save("saved", [pr(30, links), { number: 0 }, ...Array.from({ length: 11 }, (_, at) => pr(29 - at))]);
+  task("saved", 30, "merged");
+  index("saved", 99);
+  // Its computer names no pull request; the server found the one from the fork.
+  await save("fork", []);
+  task("fork", 7, null);
+  index("fork", 98);
+  // Asleep since before computers saved pull requests.
+  await save("older");
+  index("older", 41);
+  await save("none");
+  index("none", 97, "github.com/acme/other");
+
+  const read = async () => {
+    const overview = (await (await harness.send(HARNESS_OWNER, "GET", `/cloud/projects/overview?origin=${encodeURIComponent(ORIGIN)}`)).json()) as { lanes: Array<{ laneId: string; prs: Array<{ number: number }> }> };
+    return new Map(overview.lanes.map((lane) => [lane.laneId, lane.prs]));
+  };
+  const prs = await read();
+  // The computer's own words and links, with the merge the server heard of later. The index adds nothing to them.
+  expect(prs.get(lanes.saved)).toHaveLength(10);
+  expect(prs.get(lanes.saved)![0]).toEqual(pr(30, { ...links, state: "merged" }));
+  expect(prs.get(lanes.saved)!.map((row) => row.number)).toEqual([30, 29, 28, 27, 26, 25, 24, 23, 22, 21]);
+  const bare = { title: null, repoOwner: "acme", repoName: "widgets", headBranch: null, baseBranch: null, headRepoFullName: null, updatedAt: null };
+  expect(prs.get(lanes.fork)).toEqual([{ ...bare, number: 7, state: "open", headBranch: "fix-1" }]);
+  expect(prs.get(lanes.older)).toEqual([{ ...bare, number: 41, state: "draft" }]);
+  expect(prs.get(lanes.none)).toEqual([]);
+
+  // A full saved list never costs the lane its Upstream task's own, and a save that names no list (a failed read) keeps the last one.
+  await save("fork", Array.from({ length: 10 }, (_, at) => pr(60 - at, { state: "merged" })));
+  await save("saved");
+  const later = await read();
+  expect(later.get(lanes.fork)!.map((row) => row.number)).toEqual([7, 60, 59, 58, 57, 56, 55, 54, 53, 52]);
+  expect(later.get(lanes.saved)).toEqual(prs.get(lanes.saved));
+
+  // Nothing the account keeps in plain text names the pull request.
+  for (const table of ["cloud_git_summaries", "cloud_computers", "account_lane_index"]) {
+    expect(JSON.stringify(harness.rows(`select * from ${table}`))).not.toContain("Private title");
   }
 });

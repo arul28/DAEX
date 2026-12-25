@@ -76,6 +76,10 @@ struct WorkModelPickerSheet: View {
   /// ADE Cloud's models, when the chat starts on ADE Cloud: the picker lists
   /// these instead of asking the connected machine, which may not exist.
   let cloudCatalog: CloudModelCatalog?
+  /// The chat whose DAEX Cloud computer is not awake (with `cloudCatalog`):
+  /// the picker prefers the models that computer saved before it rested
+  /// (`workRestingCloudCatalog`). Reading them never wakes it.
+  let restingCloudChatId: String?
   let freeModelsMachine: WorkFreeModelsMachine
   /// Where a `.project` catalog is read: `.automatic` is the primary
   /// connection; another machine's host reads that machine's models (the
@@ -116,6 +120,7 @@ struct WorkModelPickerSheet: View {
     copilotAutoTierPending: Bool = false,
     onSelectCopilotTiers: ((String, String?) -> Void)? = nil,
     cloudCatalog: CloudModelCatalog? = nil,
+    restingCloudChatId: String? = nil,
     freeModelsMachine: WorkFreeModelsMachine = .automatic,
     catalogMachine: WorkFreeModelsMachine = .automatic,
     adeFreeModelsBlockedInChat: Bool = false,
@@ -123,6 +128,7 @@ struct WorkModelPickerSheet: View {
   ) {
     self.messageActions = messageActions
     self.cloudCatalog = cloudCatalog
+    self.restingCloudChatId = restingCloudChatId
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
     self.catalogProject = catalogProject
@@ -182,6 +188,8 @@ struct WorkModelPickerSheet: View {
   @State private var isLoadingCatalog = false
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
+  /// When a resting chat's picker stops waiting for the models its computer saved (`loadCloudCatalog`).
+  @State private var savedModelsWaitEnds: ContinuousClock.Instant?
   /// Why the computer's model list didn't load: shown with a retry instead
   /// of an empty page that reads as "no favorites" or "connect a provider".
   @State private var machineCatalogError: String?
@@ -217,12 +225,15 @@ struct WorkModelPickerSheet: View {
   /// The main machine wins exact-ID duplicates from a separate Free machine.
   private struct PickerCatalog {
     let groups: [WorkModelCatalogGroup]
+    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`).
+    let railGroups: [WorkModelCatalogGroup]
     let freeGroups: [WorkFreeModelGroup]
     private(set) var models: [WorkModelOption] = []
     private var indices: [String: Int] = [:]
 
     init(groups: [WorkModelCatalogGroup], freeGroups: [WorkFreeModelGroup]) {
       self.groups = groups
+      railGroups = groups.compactMap(\.withoutAdeFreeModels)
       self.freeGroups = freeGroups
       for group in groups {
         for provider in group.providers { append(provider.models) }
@@ -243,6 +254,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private var catalog: [WorkModelCatalogGroup] { scoped.groups }
+  private var railGroups: [WorkModelCatalogGroup] { scoped.railGroups }
   private var scopedFreeGroups: [WorkFreeModelGroup] { scoped.freeGroups }
 
   /// The only writer of the catalog pair.
@@ -264,6 +276,7 @@ struct WorkModelPickerSheet: View {
     machineCatalogError = nil
     // The old list's read no longer ends this.
     isLoadingCatalog = false
+    savedModelsWaitEnds = nil
   }
 
   /// Re-scope in place when a scoping input changes without the host catalog changing.
@@ -428,7 +441,7 @@ struct WorkModelPickerSheet: View {
       entries.append(.custom)
     }
     entries.append(contentsOf: [.favorites, .recents])
-    for group in catalog {
+    for group in railGroups {
       entries.append(.providerGroup(key: group.key, label: groupLabel(group)))
     }
     return entries
@@ -601,9 +614,10 @@ struct WorkModelPickerSheet: View {
       // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
       // has read them. A group that is not listed has no tile to tap, so its
       // per-group refresh never runs: ask for each missing one here. One at a
-      // time, so the last catalog applied is the most complete.
+      // time, so the last catalog applied is the most complete. An OpenCode
+      // group with only the chat's own DAEX Free Model has no tile either.
       if cloudCatalog == nil {
-        for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key }) != true {
+        for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key && $0.withoutAdeFreeModels != nil }) != true {
           guard !Task.isCancelled else { return }
           await refreshCatalog(for: key)
         }
@@ -672,7 +686,7 @@ struct WorkModelPickerSheet: View {
     case .custom:
       return customHarnessesAvailable ? selection : (firstProviderSelection() ?? .favorites)
     case .providerGroup(let key, _):
-      if catalog.contains(where: { $0.key == key }) {
+      if railGroups.contains(where: { $0.key == key }) {
         return selection
       }
       return firstProviderSelection() ?? .favorites
@@ -680,7 +694,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func firstProviderSelection() -> ModelPickerRailSelection? {
-    guard let first = catalog.first else { return nil }
+    guard let first = railGroups.first else { return nil }
     return .providerGroup(key: first.key, label: groupLabel(first))
   }
 
@@ -759,7 +773,7 @@ struct WorkModelPickerSheet: View {
       return
     }
     if let activeGroupKey = catalogGroupContaining(modelId: currentModelId) {
-      let label = catalog.first(where: { $0.key == activeGroupKey }).map(groupLabel) ?? activeGroupKey
+      let label = railGroups.first(where: { $0.key == activeGroupKey }).map(groupLabel) ?? activeGroupKey
       selection = .providerGroup(key: activeGroupKey, label: label)
       return
     }
@@ -786,7 +800,7 @@ struct WorkModelPickerSheet: View {
         let lookup = scoped
         pool = picker.recents.compactMap { lookup[$0] }
       case .providerGroup(let key, _):
-        let group = catalog.first(where: { $0.key == key })
+        let group = railGroups.first(where: { $0.key == key })
         let providers = filteredProviders(for: group)
         pool = providers.flatMap { $0.models }
       case .free:
@@ -814,7 +828,7 @@ struct WorkModelPickerSheet: View {
       return scopedFreeGroups.map { WorkModelProvider(key: $0.source, displayName: $0.label, models: $0.models) }
     }
     guard case .providerGroup(let key, _) = effectiveSelection else { return [] }
-    return catalog.first(where: { $0.key == key })?.providers.filter { !$0.models.isEmpty } ?? []
+    return railGroups.first(where: { $0.key == key })?.providers.filter { !$0.models.isEmpty } ?? []
   }
 
   private func filteredProviders(for group: WorkModelCatalogGroup?) -> [WorkModelProvider] {
@@ -830,7 +844,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func catalogGroupContaining(modelId: String) -> String? {
-    for group in catalog {
+    for group in railGroups {
       for provider in group.providers {
         if provider.models.contains(where: { workModelIdsEquivalent($0.id, modelId) }) {
           return group.key
@@ -841,6 +855,9 @@ struct WorkModelPickerSheet: View {
   }
 
   private func runtimeProvider(for model: WorkModelOption) -> String {
+    if workIsAdeFreeModel(model.id) {
+      return "opencode"
+    }
     if let group = catalog.first(where: { group in
       group.providers.contains { provider in
         provider.models.contains { $0.id == model.id }
@@ -1061,23 +1078,8 @@ struct WorkModelPickerSheet: View {
 
   @MainActor
   private func loadLiveCatalog() async {
-    if var cloudCatalog {
-      if cloudCatalog.providers.isEmpty {
-        let launches = AccountCloudLaunchStore.shared
-        cloudCatalogError = nil
-        isLoadingCatalog = true
-        await launches.loadCatalogIfNeeded(using: syncService)
-        guard loadedCatalogMachineKey == "cloud" else { return }
-        isLoadingCatalog = false
-        guard !Task.isCancelled else { return }
-        if let loaded = launches.catalog {
-          cloudCatalog = loaded
-        } else {
-          cloudCatalogError = launches.catalogError ?? "Check your connection, then try again."
-        }
-      }
-      cloudFreeEntries = workCloudFreeEntries(cloudCatalog)
-      setHostGroups(workModelCatalogGroups(cloudCatalog: cloudCatalog))
+    if let cloudCatalog {
+      await loadCloudCatalog(cloudCatalog)
       return
     }
     let scope = catalogMachineKey
@@ -1106,6 +1108,126 @@ struct WorkModelPickerSheet: View {
       CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
       machineCatalogError = error.localizedDescription
     }
+  }
+
+  /// One thing `loadCloudCatalog` waits for.
+  private enum CloudListArrival {
+    /// The models the chat's computer saved; nil when it saved none.
+    case saved(CloudSavedModelsCompact?)
+    /// DAEX Cloud's own list.
+    case cloudList
+    /// That read ended, with the account's sign-ins.
+    case account
+    /// The saved models take too long: DAEX Cloud's list shows meanwhile.
+    case waitOver
+  }
+
+  /// DAEX Cloud's list, and for a chat whose computer is not awake the models
+  /// that computer saved: this phone's copy at once, then a newer one when the
+  /// account server has it. With no copy here, the saved list shows as soon as
+  /// it arrives; 0.8 s after the picker opened, DAEX Cloud's list shows until
+  /// then. Every read and the wait start together, and end with the page.
+  @MainActor
+  private func loadCloudCatalog(_ given: CloudModelCatalog) async {
+    let launches = AccountCloudLaunchStore.shared
+    let atRest = CloudAtRestStore.shared
+    let sync = syncService
+    let computer = restingCloudChatId.flatMap { sync.restingCloudMentionAddress(sessionId: $0) }
+    cloudCatalogError = nil
+    isLoadingCatalog = given.providers.isEmpty
+    guard computer != nil || given.providers.isEmpty else {
+      showCloudCatalog(saved: nil, cloud: given)
+      return
+    }
+
+    // DAEX Cloud's list can restart this load when it arrives. The wait does not start again with it.
+    let waitEnds = savedModelsWaitEnds ?? .now + .milliseconds(800)
+    savedModelsWaitEnds = waitEnds
+    var saved: CloudSavedModelsCompact?
+    if let computer {
+      // A key saved on another device since the last read adds its provider's other models.
+      launches.signInsMayHaveChanged()
+      saved = await atRest.heldSavedModels(machineKey: computer.machineKey, projectKey: computer.projectKey)
+      guard showsCloudCatalog else { return }
+    }
+    var waitsForSaved = computer != nil && saved == nil
+    func cloud() -> CloudModelCatalog? { given.providers.isEmpty ? launches.catalog : given }
+    func showWhatIsHere() {
+      guard saved != nil || (!waitsForSaved && cloud() != nil) else { return }
+      showCloudCatalog(saved: saved, cloud: cloud())
+    }
+    showWhatIsHere()
+
+    await withTaskGroup(of: CloudListArrival.self) { group in
+      var reads = 1
+      group.addTask {
+        await launches.loadCatalogIfNeeded(using: sync)
+        return .account
+      }
+      if cloud() == nil {
+        // On its own: the read above also waits for the sign-ins.
+        group.addTask {
+          await launches.catalogArrives()
+          return .cloudList
+        }
+      }
+      if let computer {
+        reads += 1
+        group.addTask {
+          .saved(await atRest.savedModels(machineKey: computer.machineKey, projectKey: computer.projectKey, using: sync))
+        }
+      }
+      if waitsForSaved {
+        group.addTask {
+          try? await Task.sleep(until: waitEnds, clock: .continuous)
+          return .waitOver
+        }
+      }
+      for await arrival in group {
+        guard showsCloudCatalog else { break }
+        switch arrival {
+        case .saved(let models):
+          saved = models
+          waitsForSaved = false
+          reads -= 1
+        case .account:
+          reads -= 1
+        case .waitOver:
+          waitsForSaved = false
+        case .cloudList:
+          break
+        }
+        showWhatIsHere()
+        if reads == 0 { break }
+      }
+      group.cancelAll()
+    }
+
+    guard showsCloudCatalog else { return }
+    isLoadingCatalog = false
+    if saved == nil, cloud() == nil {
+      cloudCatalogError = launches.catalogError ?? "Check your connection, then try again."
+    }
+  }
+
+  /// A read for this page still has a page to show in: it is open, and its computer did not wake meanwhile.
+  private var showsCloudCatalog: Bool {
+    !Task.isCancelled && loadedCatalogMachineKey == "cloud"
+  }
+
+  @MainActor
+  private func showCloudCatalog(saved: CloudSavedModelsCompact?, cloud: CloudModelCatalog?) {
+    let list = restingCloudChatId == nil ? cloud ?? .pending : workRestingCloudCatalog(
+      saved: saved,
+      cloud: cloud,
+      signIns: AccountCloudLaunchStore.shared.accountSignIns?.signIns ?? [],
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
+    let groups = workModelCatalogGroups(cloudCatalog: list)
+    cloudFreeEntries = workCloudFreeEntries(list)
+    if rawCatalogGroups != groups { setHostGroups(groups) }
+    pickInitialSelectionIfNeeded()
   }
 
   /// Reads the chat machine's free-models status. A machine with nothing

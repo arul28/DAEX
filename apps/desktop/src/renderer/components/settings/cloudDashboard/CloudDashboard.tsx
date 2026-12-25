@@ -94,7 +94,7 @@ import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel"
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
 import { BRAND } from "../../../../shared/brand";
-import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
+import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
 /** The dashboard's element id; also looked up by `PendingInviteRedeemer`, which must not load this page. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
@@ -156,7 +156,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     if (!element) return;
     element.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     element.classList.add("ade-settings-flash");
-    const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
+    const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), SETTINGS_FLASH_MS);
     // A link to one lane (`?lane=`) ends on its row (`selectRow`), not the card's top.
     const stopSettling = new URLSearchParams(search).has("lane")
       ? () => undefined
@@ -359,6 +359,9 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
           Lanes and computers
           <span className="kit-card-head-count">{lanes.length}</span>
           <span className="adecd-head-note">{`${computers.total} of ${computers.limit} computers`} · {account.computers.awake} awake</span>
+          {lanes.length > 0 ? (
+            <button type="button" className="ade-modern-btn" data-size="sm" style={{ marginLeft: "auto" }} onClick={() => setFreeing(true)}>Free up space</button>
+          ) : null}
         </header>
         <div className="kit-card-body" data-flush="true" ref={tableRef}>
           {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}

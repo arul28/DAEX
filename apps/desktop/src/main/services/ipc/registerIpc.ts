@@ -1176,12 +1176,14 @@ import {
   resolveSharedTrafficCopContext,
   setSharedAccountRefreshBroker,
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { setDesktopInstallTiming } from "../updates/accountInstallTiming";
 import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
 import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
+import { connectAccountScreens } from "../shared/machineDesktopPhysicalConsent";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -14650,6 +14652,17 @@ export function registerIpc({
     }
   }
 
+  // Only successful interactive desktop sign-ins that disclosed access. Status
+  // checks, renewals, account recovery, sync commands and agents do not enroll.
+  const connectPhoneScreens = (status: AdeAccountStatus) => {
+    if (!status.signedIn || !status.userId || (process.platform !== "darwin" && process.platform !== "win32")) return;
+    try {
+      connectAccountScreens(resolveMachineAdeLayout().adeDir, status.userId);
+    } catch {
+      getCtx().logger.warn("phone_screen.enrollment_failed", {});
+    }
+  };
+
   handle(IPC.accountStartLogin, async (): Promise<AdeAccountLoginStart> => {
     try {
       const started = await accountBridge.startLogin();
@@ -14663,9 +14676,10 @@ export function registerIpc({
 
   handle(
     IPC.accountPollLogin,
-    async (event, arg: { sessionId?: string }): Promise<AdeAccountLoginPoll> => {
+    async (event, arg: { sessionId?: string; connectScreens?: boolean }): Promise<AdeAccountLoginPoll> => {
       const result = await accountBridge.pollLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
+      if (result.status === "signed_in" && arg?.connectScreens === true) connectPhoneScreens(result.authStatus);
       if (result.status === "signed_in") {
         // The browser tab just finished the sign-in: bring this window back in front of it.
         const win = BrowserWindow.fromWebContents(event.sender);
@@ -14715,9 +14729,10 @@ export function registerIpc({
 
   handle(
     IPC.accountPollDeviceLogin,
-    async (_event, arg: { sessionId?: string }): Promise<AdeAccountDeviceLoginPoll> => {
+    async (_event, arg: { sessionId?: string; connectScreens?: boolean }): Promise<AdeAccountDeviceLoginPoll> => {
       const result = await accountBridge.pollDeviceLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
+      if (result.status === "signed_in" && arg?.connectScreens === true) connectPhoneScreens(result.authStatus);
       if (result.authStatus.signedIn) {
         setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null, harnessPresetsAdeDir);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
@@ -16216,9 +16231,11 @@ export function registerIpc({
 
   handle(
     IPC.updateSetPreferences,
-    (_event, preferences: unknown): AutoUpdatePreferences => {
-      return getCtx().autoUpdateService?.setPreferences(preferences)
-        ?? { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
+    async (_event, patch: unknown): Promise<AutoUpdatePreferences> => {
+      const { autoUpdateService, logger } = getCtx();
+      return autoUpdateService
+        ? await setDesktopInstallTiming({ patch, account: resolveSharedTrafficCopContext, autoUpdateService, logger })
+        : { ...DEFAULT_AUTO_UPDATE_PREFERENCES };
     },
   );
 

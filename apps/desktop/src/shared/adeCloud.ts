@@ -639,6 +639,11 @@ export function cloudStatusAwake(status: string): boolean {
   return CLOUD_AWAKE_STATUSES.has(status);
 }
 
+/** Whether it uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops. */
+export function cloudStatusCharged(status: string): boolean {
+  return status === "running" || status === "restarting" || status === "updating";
+}
+
 /**
  * Asleep or stopped, or on its way to or from that: the box can't answer by
  * design, and wakes when it is used.
@@ -725,6 +730,8 @@ export type CloudMachine = {
    * server's units; worded with `CloudUnitWords.milli`. Absent from an older server.
    */
   usedMilli?: number | null;
+  /** The scout this computer was made for (`CloudInstance.botId`). Absent for any other computer. */
+  botId?: string;
   /** The local chat borrowing this computer as a runner, or null. */
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */

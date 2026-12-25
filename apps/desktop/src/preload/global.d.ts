@@ -316,6 +316,7 @@ import type {
   AppMenuCommand,
   AppZoomCommand,
   AutoUpdatePreferences,
+  AutoUpdatePreferencesPatch,
   KeepAwakeFixResult,
   KeepAwakeLevel,
   KeepAwakeSnapshot,
@@ -914,6 +915,7 @@ import type {
   SearchGitHubPrsResult,
   RequestPrReviewersArgs,
   SubmitPrReviewArgs,
+  SubmitPrReviewResult,
   ClosePrArgs,
   ReopenPrArgs,
   SetPrAutoMergeArgs,
@@ -1608,6 +1610,8 @@ declare global {
         /** A link could not open: why, to show as a notice. */
         onNavigationFailed?: (cb: (copy: AppNavigationFailure) => void) => () => void;
         openExternal: (url: string) => Promise<void>;
+        screenSharingStatus?: () => Promise<"off" | "view" | "control">;
+        manageScreenSharing?: () => Promise<void>;
         openSystemSettingsPane: (
           paneId: SystemSettingsPaneId,
         ) => Promise<AppOpenSystemSettingsPaneResult>;
@@ -5731,7 +5735,7 @@ declare global {
       account: {
         status: () => Promise<AdeAccountStatus>;
         startLogin: () => Promise<AdeAccountLoginStart>;
-        pollLogin: (args: { sessionId: string }) => Promise<AdeAccountLoginPoll>;
+        pollLogin: (args: { sessionId: string; connectScreens?: boolean }) => Promise<AdeAccountLoginPoll>;
         cancelLogin: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
         /**
          * Device-authorization sign-in, run inside the brain so the account
@@ -5740,7 +5744,7 @@ declare global {
          * sign-in path.
          */
         startDeviceLogin: () => Promise<AdeAccountDeviceLoginStart>;
-        pollDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountDeviceLoginPoll>;
+        pollDeviceLogin: (args: { sessionId: string; connectScreens?: boolean }) => Promise<AdeAccountDeviceLoginPoll>;
         cancelDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
         /** What a promo code gives a new account, for the sign-in card: a public lookup, no sign-in. Never rejects for a bad answer. */
         promoOffer?: (code: string) => Promise<PromoOffer>;
@@ -6718,7 +6722,7 @@ declare global {
       updateSwitchTrack: (target: UpdateTrack) => Promise<UpdateTrackSwitchResult>;
       updateGetState: () => Promise<AutoUpdateSnapshot>;
       updateGetPreferences: () => Promise<AutoUpdatePreferences>;
-      updateSetPreferences: (preferences: AutoUpdatePreferences) => Promise<AutoUpdatePreferences>;
+      updateSetPreferences: (patch: AutoUpdatePreferencesPatch) => Promise<AutoUpdatePreferences>;
       updateGetInstallImpact: () => Promise<UpdateInstallImpact>;
       /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog, update-required screen). */
       updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => Promise<boolean>;

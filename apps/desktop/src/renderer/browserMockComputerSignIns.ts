@@ -175,7 +175,7 @@ function target(computer: MockComputer) {
     port: null,
     sshKeyPath: null,
     lastSeenArch: computer.arch,
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: computer.lastSeenAt,
   };
 }
@@ -185,7 +185,7 @@ function connection(computer: MockComputer, repo: { rootPath: string; displayNam
     target: target(computer),
     state: computer.online ? "connected" : "idle",
     arch: computer.arch,
-    version: "0.0.0-browser",
+    version: "1.2.152",
     route: computer.online ? { kind: "tailnet", endpoint: "100.64.0.9" } : null,
     capabilities: computer.online ? { projects: true } : null,
     projects: repo ? [{ projectId: `mock-project-${computer.id}`, addedAt: Date.now() - 30 * DAY, lastOpenedAt: Date.now() - DAY, ...repo }] : [],

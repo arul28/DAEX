@@ -508,6 +508,7 @@ public enum StreamRecord {
     public static let headerBytes = 12
     public static let typeConfig: UInt8 = 1
     public static let typeAccessUnit: UInt8 = 2
+    public static let typeSystemAudio: UInt8 = 3
     public static let flagKeyframe: UInt8 = 1
 
     public static func header(type: UInt8, flags: UInt8, payloadLength: Int) -> Data {

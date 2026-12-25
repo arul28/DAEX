@@ -4,6 +4,7 @@ import { ModernSection } from "../primitives";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { ProjectLocationSection } from "../ProjectLocationSection";
 import { ProjectNameSection } from "../ProjectNameSection";
+import { ProjectSection } from "../ProjectSection";
 import { ProjectCopiesSection } from "./ProjectCopiesSection";
 import { AgentLaunchSetup } from "../../shared/AgentLaunchSetup";
 import { Banner } from "../../ui/notice";
@@ -16,6 +17,7 @@ import { IgnoredList, useProjectIgnore } from "../health/ProjectIgnore";
 import { useHealthData } from "../health/useHealthData";
 import "../health/health.css";
 import "./location.css";
+import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { BRAND } from "../../../../shared/brand";
 
 /**
@@ -89,7 +91,7 @@ export function LocationPage() {
           ? `Checked ${relativeWhen(report.checkedAt)}.`
           : available
             ? `What is wrong with this project, and a fix for what ${BRAND.NAME} can fix.`
-            : `Project checks need a newer ${BRAND.NAME} on this machine.`}
+            : `Project checks need a newer ${BRAND.NAME} on this computer.`}
         actions={available ? (
           <>
             <button
@@ -180,6 +182,8 @@ export function LocationPage() {
           </details>
         ) : null}
       </ModernSection>
+
+      {isAdeAvailable(window.ade.project?.getSnapshot) ? <ProjectSection /> : null}
     </div>
   );
 }

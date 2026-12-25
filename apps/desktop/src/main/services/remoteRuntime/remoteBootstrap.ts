@@ -55,6 +55,7 @@ import {
   type RemoteSidecarDeps,
 } from "./remoteSidecarCache";
 import { BRAND } from "../../../shared/brand";
+import { readHostUpdateReady, type HostUpdateReady } from "../../../shared/updateInstallTiming";
 import { dataFolderNames } from "../../../shared/adeDirNames";
 import { stripCliNamePrefix } from "../../../shared/cliCommandNames";
 
@@ -170,6 +171,8 @@ type RemoteRuntimeInitializeInfo = {
   hostUpdateBlock: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   automaticInstall?: boolean;
+  /** See `RemoteRuntimeConnectResult.updateReadyVersion`. */
+  updateReady: HostUpdateReady;
   downloadUrl?: string | null;
   packageChannel: string | null;
   capabilities: RemoteRuntimeCapabilities;
@@ -244,6 +247,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
     hostUpdateBlock: readHostUpdateBlock(runtimeInfo.lastUpdateBlock),
     updateInstallMode,
     ...(automaticInstall !== undefined ? { automaticInstall } : {}),
+    updateReady: readHostUpdateReady(runtimeInfo),
     downloadUrl,
     packageChannel,
     capabilities: {
@@ -2758,6 +2762,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
       hostUpdateBlock: opened.initializeInfo.hostUpdateBlock,
       updateInstallMode: opened.initializeInfo.updateInstallMode,
       automaticInstall: opened.initializeInfo.automaticInstall,
+      ...opened.initializeInfo.updateReady,
       downloadUrl: opened.initializeInfo.downloadUrl,
       route: { kind: "ssh", endpoint: `${host}:${connectedRoute.port ?? request.target.port ?? 22}` },
       capabilities: opened.initializeInfo.capabilities,
@@ -3270,6 +3275,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         appVersion: initializeInfo.desktopAppVersion,
         updateInstallMode: initializeInfo.updateInstallMode,
         automaticInstall: initializeInfo.automaticInstall,
+        ...initializeInfo.updateReady,
         downloadUrl: initializeInfo.downloadUrl,
         route: {
           kind: "ssh",

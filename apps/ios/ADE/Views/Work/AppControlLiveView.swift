@@ -62,6 +62,8 @@ struct AppControlViewer: View {
   /// The session's slow-changing state, mirrored so a frame does not redraw
   /// the whole viewer (`AppControlSessionMirror`).
   @State private var mirror = AppControlSessionSnapshot()
+  /// An older host subscribed but sent no picture for a while: offer a retry.
+  @State private var waitingTooLong = false
   @ObservedObject private var turns = LiveStageTurns.shared
   /// Off each time the viewer opens, and after every stop of the stream.
   @StateObject private var control = AppControlInputController()
@@ -223,7 +225,12 @@ struct AppControlViewer: View {
 
   // MARK: - Lifecycle
 
+  // Two chains: as one, the compiler gives up on it (Xcode 26).
   private func lifecycle<Content: View>(_ content: Content) -> some View {
+    followsStream(followsControl(content))
+  }
+
+  private func followsControl<Content: View>(_ content: Content) -> some View {
     content
       .onChange(of: control.active) { _, active in
         if active { Task { await loadWindows() } }
@@ -266,6 +273,10 @@ struct AppControlViewer: View {
         live.endControl()
         control.end(notice: "Control ended.")
       }
+  }
+
+  private func followsStream<Content: View>(_ content: Content) -> some View {
+    content
       .task(id: laneId) {
         guard !isPreview else { return }
         await refresh()
@@ -278,6 +289,12 @@ struct AppControlViewer: View {
           // The app may open or close a window while it is driven.
           if tick % 2 == 0, control.active { await loadWindows() }
         }
+      }
+      .task(id: waitsForFirstPicture) {
+        waitingTooLong = false
+        guard waitsForFirstPicture else { return }
+        try? await Task.sleep(for: .seconds(8))
+        if !Task.isCancelled { waitingTooLong = true }
       }
       .onAppear {
         #if DEBUG
@@ -309,6 +326,7 @@ struct AppControlViewer: View {
       .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
         updateLifecycle()
       }
+      .onChange(of: syncService.isLaneMachineConnected(laneId: laneId)) { _, _ in updateLifecycle() }
       .onChange(of: isLiveCapable) { _, _ in updateLifecycle() }
       .dropsHeldPicture(using: syncService) {
         guard session?.phase == .paused || holdsOldPicture || scenePhase == .background else { return }
@@ -342,7 +360,7 @@ struct AppControlViewer: View {
         AppControlStageImage(session: session, live: isLive)
       }
     }
-    .liveSurfaceDims(holdsOldPicture || !isLive, note: holdsOldPicture, offline: !syncService.presentedLink.showsLive)
+    .liveSurfaceDims(holdsOldPicture || !isLive, note: holdsOldPicture, offline: !syncService.laneMachineShowsLive(laneId: laneId))
   }
 
   /// The picture on show is the last one from before a pause or a drop.
@@ -368,7 +386,7 @@ struct AppControlViewer: View {
 
   /// What stands in the picture's place, and whether trying again can help.
   private var placeholderState: (title: String, detail: String?, busy: Bool, reconnects: Bool) {
-    if !syncService.supportsAppControlStream, loaded {
+    if !syncService.supportsAppControlStream(laneId: laneId), loaded {
       return ("No live view", "Live App Control isn't available from this computer.", false, false)
     }
     guard appControl != nil else {
@@ -379,7 +397,7 @@ struct AppControlViewer: View {
     if !isLive || live.notRunning {
       return ("\(appName) isn't connected", "The picture appears when it runs again.", false, false)
     }
-    if !syncService.presentedLink.showsLive {
+    if !syncService.laneMachineShowsLive(laneId: laneId) {
       return ("Waiting for \(machineName)…", nil, true, false)
     }
     if live.needsFallback {
@@ -388,12 +406,17 @@ struct AppControlViewer: View {
       case .ended: return ("The picture stopped", nil, false, true)
       default: break
       }
+      if waitingTooLong { return ("Still waiting for \(appName)", "The first picture hasn't come yet.", false, true) }
     }
     return ("Connecting to \(appName)…", nil, true, false)
   }
 
   private var offersReconnect: Bool {
-    !isPreview && live.needsFallback && mirror.offersReconnect
+    !isPreview && live.needsFallback && (mirror.offersReconnect || waitingTooLong)
+  }
+
+  private var waitsForFirstPicture: Bool {
+    !isPreview && isLive && live.needsFallback && mirror.phase == .waitingForFrame
   }
 
   // MARK: - The orb
@@ -404,7 +427,7 @@ struct AppControlViewer: View {
     if live.showsLive {
       guard live.canControl else { return "This phone can only watch \(machineName)." }
     } else {
-      guard syncService.supportsAppControlInput else {
+      guard syncService.supportsAppControlInput(laneId: laneId) else {
         return "Update \(Brand.name) on \(machineName) to control this app from here."
       }
     }
@@ -588,15 +611,15 @@ struct AppControlViewer: View {
   }
 
   private var offersInspect: Bool {
-    isPreview || (appControl != nil && syncService.supportsViewerRemoteAction("appControl.inspectPoint"))
+    isPreview || (appControl != nil && syncService.laneCommandDescriptor("appControl.inspectPoint", laneId: laneId)?.policy.allowsPhone == true)
   }
 
-  private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows }
-  private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload }
+  private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows(laneId: laneId) }
+  private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload(laneId: laneId) }
   private var supportsResize: Bool {
-    (isPreview || syncService.supportsAppControlResize) && pageSize?.supported == true
+    (isPreview || syncService.supportsAppControlResize(laneId: laneId)) && pageSize?.supported == true
   }
-  private var supportsLogs: Bool { isPreview || syncService.supportsAppControlLogs }
+  private var supportsLogs: Bool { isPreview || syncService.supportsAppControlLogs(laneId: laneId) }
 
   /// The app session the log is of: the live picture's, else the last picture's.
   private var canReadLog: Bool {
@@ -723,7 +746,7 @@ struct AppControlViewer: View {
   }
 
   private func loadWindows() async {
-    guard !isPreview, syncService.supportsAppControlWindows, let target = controlTarget else { return }
+    guard !isPreview, syncService.supportsAppControlWindows(laneId: laneId), let target = controlTarget else { return }
     guard let result = try? await syncService.appControlWindows(
       laneId: target.session.laneId,
       subscriptionId: target.session.subscriptionId
@@ -777,12 +800,12 @@ struct AppControlViewer: View {
   // MARK: - Data
 
   private var isLiveCapable: Bool {
-    syncService.supportsAppControlStream && appControl != nil
+    syncService.supportsAppControlStream(laneId: laneId) && appControl != nil
   }
 
   /// Keeps the last good state on a failed read.
   private func refresh() async {
-    guard syncService.supportsWorkToolsState else {
+    guard syncService.supportsWorkToolsState(laneId: laneId) else {
       loaded = true
       return
     }
@@ -790,7 +813,7 @@ struct AppControlViewer: View {
     guard !Task.isCancelled else { return }
     appControl = next.appControl
     loaded = true
-    if hostPlatform == nil, syncService.supportsViewerRemoteAction("appControl.status"),
+    if hostPlatform == nil, syncService.laneCommandDescriptor("appControl.status", laneId: laneId)?.policy.allowsPhone == true,
        let status = try? await syncService.appControlStatus(laneId: laneId) {
       hostPlatform = status.platform
     }
@@ -810,9 +833,9 @@ struct AppControlViewer: View {
   /// itself for a host without video.
   private func updateLifecycle() {
     guard !isPreview else { return }
-    let connected = syncService.connectionState == .connected
+    let connected = syncService.isLaneMachineConnected(laneId: laneId)
     // What the computer can do is known only while it is connected.
-    guard appControl != nil, !connected || syncService.supportsAppControlStream else {
+    guard appControl != nil, !connected || syncService.supportsAppControlStream(laneId: laneId) else {
       live.stop()
       stopSession()
       return
@@ -835,16 +858,7 @@ struct AppControlViewer: View {
       Task { await session.start(using: syncService) }
       return
     }
-    // Distinct from the card's id so the two cannot unsubscribe each other,
-    // and from each other: the host answers a repeated id with the first reply.
-    let next = AppControlLiveSession(
-      laneId: laneId,
-      subscriptionId: workLiveStreamSubscriptionId(
-        deviceId: syncService.deviceId, kind: pictures ? "app-control-viewer" : "app-control-viewer-live", laneId: laneId
-      ),
-      viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
-      pictures: pictures
-    )
+    let next = AppControlLiveSession(laneId: laneId, pictures: pictures)
     session = next
     Task { await next.start(using: syncService) }
   }
@@ -852,7 +866,7 @@ struct AppControlViewer: View {
   /// Frames can arrive now. Control Center only covers the app, so the picture
   /// keeps running under it.
   private var canStream: Bool {
-    scenePhase != .background && inspect == nil && syncService.connectionState == .connected
+    scenePhase != .background && inspect == nil && syncService.isLaneMachineConnected(laneId: laneId)
   }
 
   /// Keeps an older computer's picture for the return. Live video keeps its
@@ -881,7 +895,7 @@ struct AppControlViewer: View {
 
   /// Asks for live video again, and subscribes again as the poll does.
   private func reconnect() {
-    guard isLiveCapable, syncService.connectionState == .connected else { return }
+    guard isLiveCapable, syncService.isLaneMachineConnected(laneId: laneId) else { return }
     stopSession()
     live.reconnect()
     updateLifecycle()
@@ -904,13 +918,7 @@ struct AppControlViewer: View {
     preparesInspect = true
     Task {
       defer { preparesInspect = false }
-      let still = AppControlLiveSession(
-        laneId: laneId,
-        subscriptionId: workLiveStreamSubscriptionId(
-          deviceId: syncService.deviceId, kind: "app-control-inspect", laneId: laneId
-        ),
-        viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
-      )
+      let still = AppControlLiveSession(laneId: laneId)
       await still.start(using: syncService)
       for _ in 0..<60 where still.image == nil {
         try? await Task.sleep(for: .milliseconds(50))

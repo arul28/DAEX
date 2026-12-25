@@ -21,7 +21,7 @@ func mountMacDesktopLiveSession(
   syncService.registerMacDesktopStream(
     laneId: laneId,
     subscriptionId: session.subscriptionId,
-    onRecord: { [weak session] record in session?.consume(record) },
+    onRecord: { [weak session] record in await session?.consume(record) },
     onEnded: { [weak session] ended in session?.noteEnded(ended) }
   )
   return session
@@ -46,7 +46,7 @@ func mountBotScreenLiveSession(
   syncService.registerMacDesktopStream(
     machineKey: screen.machineKey,
     subscriptionId: session.subscriptionId,
-    onRecord: { [weak session] record in session?.consume(record) },
+    onRecord: { [weak session] record in await session?.consume(record) },
     onEnded: { [weak session] ended in session?.noteEnded(ended) }
   )
   return session

@@ -1,11 +1,8 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode } from "react";
 import {
   DesktopTower,
-  DeviceMobile,
-  DeviceTablet,
   HourglassMedium,
   LockKey,
-  PencilSimple,
   SpeakerHigh,
 } from "@phosphor-icons/react";
 
@@ -13,51 +10,39 @@ import {
   ATTENTION_DEVICE_NAMES_FEATURE,
   ATTENTION_SCOPE_EVENT_POLICIES_FEATURE,
   DEFAULT_ATTENTION_PREFERENCES,
-  attentionDeviceDisplayName,
   upgradeAttentionEventPolicies,
   type AttentionAccountDevice,
   type AttentionPreferences,
   type AttentionScopePatch,
 } from "../../../shared/types";
 import { applyAttentionScopePatchLocally } from "../../../shared/attention/attentionScope";
-import { ipcErrorMessage, relativeWhen } from "../../lib/format";
+import { ipcErrorMessage } from "../../lib/format";
 import { captureError } from "../../../shared/sentry/capture";
 import { isMac } from "../../lib/platform";
 import { useAccountStatus } from "../../lib/account";
 import { useActivityStore } from "../../state/activityStore";
-import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "./primitives";
-import { PhoneNameField, attentionDeviceKindNoun } from "./PhoneNameField";
+import { attentionDeviceKindNoun } from "./PhoneNameField";
 import { BRAND } from "../../../shared/brand";
 
 /**
- * Every Activity setting, once.
- *
- * Two surfaces show these: the gear inside the Activity popover and pane, and
- * the Activity settings tab. Before this file they were two hand-maintained
- * lists that had already drifted — the popover saved with a Save button while
- * the settings page saved instantly, and only one of them knew about
- * hide-previews. Both now mount this component, so a row can only
- * exist in one place: here.
- *
- * The variants differ in chrome, not in content or behaviour. `popover` renders
- * the compact icon rows the header uses and includes the quick toggles whose
- * canonical card lives on another tab; `page` renders `SettingsCard`s carrying
- * the anchors the settings manifest promises.
+ * The Activity settings model, and the rows the gear in the Activity popover
+ * and pane shows. Settings › Notifications (`notifications/`) reads and saves
+ * through the same model, so what saving means has one answer.
  */
 
-const ESCALATION_OPTIONS = [
+export const ESCALATION_OPTIONS = [
   { value: "0", label: "Immediately" },
   { value: "30", label: "After 30 seconds" },
   { value: "120", label: "After 2 minutes" },
   { value: "300", label: "After 5 minutes" },
 ];
 
-const DOCK_BADGE_SCOPE_OPTIONS: {
+export const DOCK_BADGE_SCOPE_OPTIONS: {
   value: AttentionPreferences["account"]["dockBadgeScope"];
   label: string;
 }[] = [
   { value: "local", label: "This computer" },
-  { value: "account", label: "All machines" },
+  { value: "account", label: "All my computers" },
 ];
 
 export type ActivityMachineOption = {
@@ -471,12 +456,12 @@ function PopoverRow({
   disabled,
   control,
 }: {
-  icon: React.ElementType;
+  icon: ElementType;
   label: string;
   description: string;
   badge?: string;
   disabled?: boolean;
-  control: React.ReactNode;
+  control: ReactNode;
 }) {
   return (
     <div className="activity-settings-row" data-disabled={disabled || undefined}>
@@ -521,17 +506,8 @@ function PopoverSwitch({
   );
 }
 
-/**
- * The rows themselves. `variant` picks the chrome; the copy, the ordering, and
- * every `onChange` come from the one model above.
- */
-export function ActivitySettingsControls({
-  variant,
-  model,
-}: {
-  variant: "popover" | "page";
-  model: ActivitySettingsModel;
-}) {
+/** The compact rows of the Activity popover. */
+export function ActivitySettingsControls({ model }: { model: ActivitySettingsModel }) {
   const {
     account,
     accountBusy: busy,
@@ -541,184 +517,51 @@ export function ActivitySettingsControls({
     machineMuted,
   } = model;
 
-  if (variant === "popover") {
-    return (
-      <>
-        <section>
-          <h3>Account</h3>
-          <PopoverRow
-            icon={DesktopTower}
-            label={isMac ? "Dock badge counts" : "App badge counts"}
-            description="Choose whether the app badge counts this computer or your whole account."
-            disabled={busy}
-            control={
-              <select
-                aria-label={isMac ? "Dock badge counts" : "App badge counts"}
-                value={account.dockBadgeScope}
-                disabled={busy}
-                onChange={(event) => updateAccount({
-                  dockBadgeScope: event.target.value as AttentionPreferences["account"]["dockBadgeScope"],
-                })}
-              >
-                {DOCK_BADGE_SCOPE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
-            }
-          />
-          <PopoverRow
-            icon={SpeakerHigh}
-            label="Activity sounds"
-            description="Restrained cues for events that need you."
-            disabled={busy}
-            control={
-              <PopoverSwitch
-                label="Activity sounds"
-                checked={account.soundsEnabled}
-                disabled={busy}
-                onChange={(soundsEnabled) => updateAccount({ soundsEnabled })}
-              />
-            }
-          />
-          <PopoverRow
-            icon={LockKey}
-            label="Hide previews"
-            description="Use private summaries instead of agent text on ambient surfaces."
-            disabled={busy}
-            control={
-              <PopoverSwitch
-                label="Hide previews"
-                checked={account.hideDetails}
-                disabled={busy}
-                onChange={(hideDetails) => updateAccount({ hideDetails })}
-              />
-            }
-          />
-          <PopoverRow
-            icon={HourglassMedium}
-            label="Escalate to phone"
-            description="How long an event waits on the desktop before your phone is used too."
-            disabled={busy || !account.desktopFirstEnabled}
-            control={
-              <select
-                aria-label="Escalate to phone"
-                value={String(account.desktopFirstDelaySeconds)}
-                disabled={busy || !account.desktopFirstEnabled}
-                onChange={(event) => updateAccount({
-                  desktopFirstDelaySeconds: Number(event.target.value),
-                })}
-              >
-                {ESCALATION_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
-            }
-          />
-        </section>
-
-        {machines.length > 0 ? (
-          <section>
-            <h3>Machines</h3>
-            <div className="activity-settings-machines">
-              {machines.map((machine) => (
-                <PopoverRow
-                  key={machine.machineKey}
-                  icon={DesktopTower}
-                  label={machine.name}
-                  description={
-                    model.loadFailed
-                      ? "Notification setting didn’t load."
-                      : machineMuted(machine.machineKey)
-                      ? "Visible in Activity; never notifies."
-                      : machine.online
-                        ? "Online · notifies normally."
-                        : "Offline · notifies when it reconnects."
-                  }
-                  control={
-                    <PopoverSwitch
-                      label={`Notify me about ${machine.name}`}
-                      checked={!machineMuted(machine.machineKey)}
-                      disabled={model.busy || model.savingTargets.has(`machines:${machine.machineKey}`)}
-                      onChange={(enabled) =>
-                        void setMachineMuted(machine.machineKey, !enabled)}
-                    />
-                  }
-                />
-              ))}
-            </div>
-          </section>
-        ) : null}
-      </>
-    );
-  }
-
-  // The settings page composes the row sections below in its own layout.
   return (
     <>
-      <ActivityPrivacySection model={model} />
-      <ActivityMachinesSection model={model} />
-    </>
-  );
-}
-
-/**
- * A two-or-three-way choice as a segmented control (`.kit-seg`), exposed as a
- * radio group under the same accessible name the old select carried.
- */
-export function SegmentedChoice<T extends string>({
-  ariaLabel,
-  value,
-  options,
-  disabled,
-  onChange,
-}: {
-  ariaLabel: string;
-  value: T;
-  options: readonly { value: T; label: string }[];
-  disabled?: boolean;
-  onChange: (value: T) => void;
-}) {
-  return (
-    <div
-      className="kit-seg"
-      data-case="sentence"
-      role="radiogroup"
-      aria-label={ariaLabel}
-      aria-disabled={disabled || undefined}
-      style={disabled ? { opacity: 0.5 } : undefined}
-    >
-      {options.map((option) => {
-        const active = option.value === value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            disabled={disabled}
-            style={disabled ? { cursor: "not-allowed" } : undefined}
-            onClick={() => { if (!active) onChange(option.value); }}
-          >
-            {option.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-/** What Activity reveals, and what the Dock badge counts. */
-export function ActivityPrivacySection({ model }: { model: ActivitySettingsModel }) {
-  const { account, accountBusy: busy, updateAccount } = model;
-  return (
-    <ModernSection group="Privacy" title="Privacy and badges" hint="What ambient surfaces reveal, and what the badge counts.">
-      <ModernRows>
-        <ModernRow
-          anchor="activity-hide-details"
-          title="Hide previews"
-          hint="Show private summaries, not agent text, on the phone and the lock screen."
+      <section>
+        <h3>Account</h3>
+        <PopoverRow
+          icon={DesktopTower}
+          label={isMac ? "Dock badge counts" : "App badge counts"}
+          description="Choose whether the app badge counts this computer or your whole account."
+          disabled={busy}
           control={
-            <SettingsToggle
+            <select
+              aria-label={isMac ? "Dock badge counts" : "App badge counts"}
+              value={account.dockBadgeScope}
+              disabled={busy}
+              onChange={(event) => updateAccount({
+                dockBadgeScope: event.target.value as AttentionPreferences["account"]["dockBadgeScope"],
+              })}
+            >
+              {DOCK_BADGE_SCOPE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          }
+        />
+        <PopoverRow
+          icon={SpeakerHigh}
+          label="Activity sounds"
+          description="Restrained cues for events that need you."
+          disabled={busy}
+          control={
+            <PopoverSwitch
+              label="Activity sounds"
+              checked={account.soundsEnabled}
+              disabled={busy}
+              onChange={(soundsEnabled) => updateAccount({ soundsEnabled })}
+            />
+          }
+        />
+        <PopoverRow
+          icon={LockKey}
+          label="Hide previews"
+          description="Use private summaries instead of agent text on ambient surfaces."
+          disabled={busy}
+          control={
+            <PopoverSwitch
               label="Hide previews"
               checked={account.hideDetails}
               disabled={busy}
@@ -726,256 +569,60 @@ export function ActivityPrivacySection({ model }: { model: ActivitySettingsModel
             />
           }
         />
-        <ModernRow
-          anchor="activity-dock-badge"
-          title={isMac ? "Dock badge counts" : "App badge counts"}
-          hint="Work waiting on this computer, or on every machine."
+        <PopoverRow
+          icon={HourglassMedium}
+          label="Escalate to phone"
+          description="How long an event waits on the desktop before your phone is used too."
+          disabled={busy || !account.desktopFirstEnabled}
           control={
-            <SegmentedChoice
-              ariaLabel={isMac ? "Dock badge counts" : "App badge counts"}
-              value={account.dockBadgeScope}
-              options={DOCK_BADGE_SCOPE_OPTIONS}
-              disabled={busy}
-              onChange={(dockBadgeScope) => updateAccount({ dockBadgeScope })}
-            />
+            <select
+              aria-label="Escalate to phone"
+              value={String(account.desktopFirstDelaySeconds)}
+              disabled={busy || !account.desktopFirstEnabled}
+              onChange={(event) => updateAccount({
+                desktopFirstDelaySeconds: Number(event.target.value),
+              })}
+            >
+              {ESCALATION_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
           }
         />
-      </ModernRows>
-    </ModernSection>
-  );
-}
+      </section>
 
-/** One computer or phone in the Machines list: its icon and name, a status line, and its switch. */
-function NotificationTargetRow({
-  icon: Icon,
-  name,
-  nameAction,
-  editor,
-  lit,
-  hint,
-  toggleLabel,
-  checked,
-  disabled,
-  onChange,
-  onChooseEvents,
-}: {
-  /** Opens the Events matrix for this computer or phone. */
-  onChooseEvents?: () => void;
-  icon: React.ElementType;
-  name: string;
-  /** Beside the name: the phone's rename button. */
-  nameAction?: React.ReactNode;
-  /** In place of the name while it is being edited. */
-  editor?: React.ReactNode;
-  /** The status dot is lit: online and getting notifications. */
-  lit: boolean;
-  hint: string;
-  toggleLabel: string;
-  checked: boolean;
-  disabled: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <ModernRow
-      title={(
-        // Kept to the row's width, so a long name or the rename field
-        // shrinks instead of running under the controls on the right.
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, maxWidth: "100%", minWidth: 0 }}>
-          <Icon size={14} style={{ color: "var(--kit-text-3)", flex: "none" }} />
-          {editor ?? (
-            <>
-              {/* A name with a rename button beside it keeps to one line, so
-                  the button stays next to it; any other name wraps as before. */}
-              {nameAction ? (
-                <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={name}>
-                  {name}
-                </span>
-              ) : name}
-              {nameAction}
-            </>
-          )}
-        </span>
-      )}
-      hint={(
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-          <span className="kit-dot" data-state={lit ? "ok" : undefined} aria-hidden />
-          {hint}
-        </span>
-      )}
-      control={(
-        <>
-          {onChooseEvents ? (
-            <button
-              type="button"
-              className="ade-modern-btn"
-              aria-label={`Choose events for ${name}`}
-              onClick={onChooseEvents}
-            >
-              Choose events
-            </button>
-          ) : null}
-          <SettingsToggle label={toggleLabel} checked={checked} disabled={disabled} onChange={onChange} />
-        </>
-      )}
-    />
-  );
-}
-
-/** One phone in the Machines list, with its name editable when the account service stores one. */
-function PhoneTargetRow({
-  model,
-  phone,
-  onChooseEvents,
-}: {
-  model: ActivitySettingsModel;
-  phone: AttentionAccountDevice;
-  onChooseEvents?: (collection: "machines" | "devices", id: string) => void;
-}) {
-  const { busy, account, signedOut, savingTargets } = model;
-  const name = attentionDeviceDisplayName(phone);
-  const phonesOff = !account.notificationsEnabled;
-  const enabled = model.phoneNotificationsEnabled(phone.deviceId);
-  const deviceEnabled = model.phoneHasNotificationsEnabled(phone.deviceId);
-  const lastSeen = phone.lastSeenAt ? ` · seen ${relativeWhen(phone.lastSeenAt)}` : "";
-  const renameBusy = busy || signedOut || savingTargets.has(`devices:${phone.deviceId}:name`);
-  const [renaming, setRenaming] = useState(false);
-  const pencil = useRef<HTMLButtonElement>(null);
-  const focusPencil = useRef(false);
-  useEffect(() => {
-    if (renaming || !focusPencil.current) return;
-    focusPencil.current = false;
-    pencil.current?.focus();
-  }, [renaming]);
-  const closeRename = () => {
-    focusPencil.current = true;
-    setRenaming(false);
-  };
-  const editorBox = useRef<HTMLSpanElement>(null);
-  const saveName = (customName: string | null) => {
-    void model.renameDevice(phone, customName).then((saved) => {
-      if (!saved) return;
-      // Each phone saves on its own, so the person may be in another phone's
-      // field by now: the pencil gets the focus back only from this field, or
-      // when it fell to nothing while the field was locked.
-      const active = document.activeElement;
-      focusPencil.current = !active || active === document.body || Boolean(editorBox.current?.contains(active));
-      setRenaming(false);
-    });
-  };
-  const canRename = model.deviceNamesAvailable;
-  return (
-    <NotificationTargetRow
-      icon={phone.kind === "tablet" ? DeviceTablet : DeviceMobile}
-      name={name}
-      nameAction={canRename ? (
-        <button
-          ref={pencil}
-          type="button"
-          className="ade-modern-btn"
-          data-size="sm"
-          data-icon="true"
-          data-variant="ghost"
-          aria-label={`Rename ${name}`}
-          title={`Rename ${name}`}
-          disabled={renameBusy}
-          onClick={() => setRenaming(true)}
-          // 22px square like the computer's pencil (`MachineNameRow`); the
-          // negative margin keeps it from making the title line, and so the
-          // row, taller than the rows around it.
-          style={{ width: 22, height: 22, marginBlock: -3, flex: "none" }}
-        >
-          <PencilSimple size={13} weight="bold" />
-        </button>
-      ) : undefined}
-      editor={canRename && renaming ? (
-        <span ref={editorBox} style={{ display: "contents" }}>
-          <PhoneNameField phone={phone} busy={renameBusy} onSave={saveName} onCancel={closeRename} />
-        </span>
-      ) : undefined}
-      lit={enabled && deviceEnabled && !phonesOff}
-      hint={model.loadFailed
-        ? "Notification setting didn’t load"
-        : phonesOff
-          ? "Off · Phone notifications is off"
-          : !enabled
-            ? "Delivery muted for this device"
-            : deviceEnabled
-              ? `Delivery allowed${lastSeen}`
-              : `Notifications are off in ${BRAND.NAME} on this device`}
-      toggleLabel={`Send notifications to ${name}`}
-      checked={enabled && !phonesOff}
-      disabled={busy || phonesOff || savingTargets.has(`devices:${phone.deviceId}`)}
-      onChange={(next) => void model.setPhoneNotificationsEnabled(phone.deviceId, next)}
-      onChooseEvents={onChooseEvents ? () => onChooseEvents("devices", phone.deviceId) : undefined}
-    />
-  );
-}
-
-/**
- * One switch per computer, then one per phone. A computer's switch is about
- * notifications that come from it; a phone's is about notifications sent to it.
- * Muted computers still show in Activity.
- */
-export function ActivityMachinesSection({
-  model,
-  onChooseEvents,
-}: {
-  model: ActivitySettingsModel;
-  /** Show the Events matrix for one computer or phone; absent where no matrix is on the page. */
-  onChooseEvents?: (collection: "machines" | "devices", id: string) => void;
-}) {
-  const {
-    machines,
-    phones,
-    phonesFailed,
-    phonesLoading,
-    busy,
-    setMachineMuted,
-    machineMuted,
-  } = model;
-  return (
-    <ModernSection
-      group="Machines"
-      anchor="activity-machines"
-      title="Machines"
-      hint="Mute a computer to stop notifications about it. Turn off a phone to stop sending notifications to it. Choose events to pick what each one gets."
-    >
-      <ModernRows>
-        {phonesLoading ? <ModernRow title="Loading notification devices…" /> : null}
-        {!phonesLoading && !phonesFailed && machines.length === 0 && phones.length === 0 ? (
-          <ModernRow title="No machines yet" hint="Machines appear here once they report Activity." />
-        ) : null}
-        {machines.map((machine) => {
-          const muted = machineMuted(machine.machineKey);
-          return (
-            <NotificationTargetRow
-              key={machine.machineKey}
-              icon={DesktopTower}
-              name={machine.name}
-              lit={machine.online && !muted}
-              hint={model.loadFailed
-                ? "Notification setting didn’t load"
-                : muted ? "Muted · still shown in Activity" : machine.online ? "Online" : "Offline"}
-              toggleLabel={`Notify me about ${machine.name}`}
-              checked={!muted}
-              disabled={busy || model.savingTargets.has(`machines:${machine.machineKey}`)}
-              onChange={(enabled) => void setMachineMuted(machine.machineKey, !enabled)}
-              onChooseEvents={onChooseEvents ? () => onChooseEvents("machines", machine.machineKey) : undefined}
-            />
-          );
-        })}
-        {phones.map((phone) => (
-          <PhoneTargetRow key={phone.deviceId} model={model} phone={phone} onChooseEvents={onChooseEvents} />
-        ))}
-        {phonesFailed ? (
-          <ModernRow
-            icon={<DeviceMobile size={14} />}
-            title="Couldn’t load your phones"
-            hint={machines.length > 0 ? "Your computers above still work. Try again in a moment." : "Try again in a moment."}
-            control={<button type="button" className="ade-modern-btn" onClick={model.retryPhones}>Retry</button>}
-          />
-        ) : null}
-      </ModernRows>
-    </ModernSection>
+      {machines.length > 0 ? (
+        <section>
+          <h3>Machines</h3>
+          <div className="activity-settings-machines">
+            {machines.map((machine) => (
+              <PopoverRow
+                key={machine.machineKey}
+                icon={DesktopTower}
+                label={machine.name}
+                description={
+                  model.loadFailed
+                    ? "Notification setting didn’t load."
+                    : machineMuted(machine.machineKey)
+                    ? "Visible in Activity; never notifies."
+                    : machine.online
+                      ? "Online · notifies normally."
+                      : "Offline · notifies when it reconnects."
+                }
+                control={
+                  <PopoverSwitch
+                    label={`Notify me about ${machine.name}`}
+                    checked={!machineMuted(machine.machineKey)}
+                    disabled={model.busy || model.savingTargets.has(`machines:${machine.machineKey}`)}
+                    onChange={(enabled) =>
+                      void setMachineMuted(machine.machineKey, !enabled)}
+                  />
+                }
+              />
+            ))}
+          </div>
+        </section>
+      ) : null}
+    </>
   );
 }

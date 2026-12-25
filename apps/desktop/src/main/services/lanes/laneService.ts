@@ -2188,65 +2188,75 @@ export function createLaneService({
     return [...touched];
   };
 
+  const readIssueLinks = <T,>(
+    event: string,
+    meta: Record<string, string>,
+    read: () => T[],
+  ): T[] => {
+    try {
+      return read();
+    } catch (error) {
+      logger.warn(event, {
+        ...meta,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  };
+
   /**
    * GitHub issues the lane is linked to: its own link (a lane made for an
    * issue, stored under the session id `lane:<laneId>`) and every chat in it
    * that was handed one.
    */
-  const getLaneGitHubIssueLinks = (laneId: string): LaneGitHubIssueLink[] => {
-    try {
-      return db.all<SessionGitHubIssueLinkRow>(
-        `
-          select *
-          from session_github_issues
-          where project_id = ?
-            and lane_id = ?
-          order by updated_at desc
-        `,
-        [projectId, laneId],
-      ).map((row) => laneGitHubIssueLinkFromSession(parseSessionGitHubIssueLink(row)))
-        .filter((link): link is LaneGitHubIssueLink => Boolean(link));
-    } catch {
-      return [];
-    }
-  };
+  const getLaneGitHubIssueLinks = (laneId: string): LaneGitHubIssueLink[] => readIssueLinks(
+    "laneService.lane_github_issue_links_read_failed",
+    { laneId },
+    () => db.all<SessionGitHubIssueLinkRow>(
+      `
+        select *
+        from session_github_issues
+        where project_id = ?
+          and lane_id = ?
+        order by updated_at desc
+      `,
+      [projectId, laneId],
+    ).map((row) => laneGitHubIssueLinkFromSession(parseSessionGitHubIssueLink(row)))
+      .filter((link): link is LaneGitHubIssueLink => Boolean(link)),
+  );
 
-  const getLaneJiraIssueLinks = (laneId: string): LaneJiraIssueLink[] => {
-    try {
-      return db.all<SessionJiraIssueLinkRow>(
-        `
-          select *
-          from session_jira_issues
-          where project_id = ?
-            and lane_id = ?
-          order by updated_at desc
-        `,
-        [projectId, laneId],
-      ).map((row) => laneJiraIssueLinkFromSession(parseSessionJiraIssueLink(row)))
-        .filter((link): link is LaneJiraIssueLink => Boolean(link));
-    } catch {
-      return [];
-    }
-  };
+  const getLaneJiraIssueLinks = (laneId: string): LaneJiraIssueLink[] => readIssueLinks(
+    "laneService.lane_jira_issue_links_read_failed",
+    { laneId },
+    () => db.all<SessionJiraIssueLinkRow>(
+      `
+        select *
+        from session_jira_issues
+        where project_id = ?
+          and lane_id = ?
+        order by updated_at desc
+      `,
+      [projectId, laneId],
+    ).map((row) => laneJiraIssueLinkFromSession(parseSessionJiraIssueLink(row)))
+      .filter((link): link is LaneJiraIssueLink => Boolean(link)),
+  );
 
-  const getLaneLinearIssueLinks = (laneId: string): LaneLinearIssueLink[] => {
-    try {
-      return db.all<LaneLinearIssueLinkRow>(
-        `
-          select *
-          from lane_linear_issue_links
-          where project_id = ?
-            and lane_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, laneId],
-      ).map(parseLaneLinearIssueLink).filter((link): link is LaneLinearIssueLink => Boolean(link));
-    } catch {
-      return [];
-    }
-  };
+  const getLaneLinearIssueLinks = (laneId: string): LaneLinearIssueLink[] => readIssueLinks(
+    "laneService.lane_linear_issue_links_read_failed",
+    { laneId },
+    () => db.all<LaneLinearIssueLinkRow>(
+      `
+        select *
+        from lane_linear_issue_links
+        where project_id = ?
+          and lane_id = ?
+        order by
+          case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+          updated_at desc
+      `,
+      [projectId, laneId],
+    ).map(parseLaneLinearIssueLink).filter((link): link is LaneLinearIssueLink => Boolean(link)),
+  );
 
   const upsertLaneLinearIssueLink = (args: {
     laneId: string;
@@ -2356,22 +2366,18 @@ export function createLaneService({
   const getSessionLinearIssueLinks = (sessionId: string): SessionLinearIssueLink[] => {
     const id = sessionId.trim();
     if (!id) return [];
-    try {
-      return db.all<SessionLinearIssueLinkRow>(
-        `
-          select *
-          from session_linear_issues
-          where project_id = ?
-            and session_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, id],
-      ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link));
-    } catch {
-      return [];
-    }
+    return readIssueLinks("laneService.session_linear_issue_links_read_failed", { sessionId: id }, () => db.all<SessionLinearIssueLinkRow>(
+      `
+        select *
+        from session_linear_issues
+        where project_id = ?
+          and session_id = ?
+        order by
+          case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+          updated_at desc
+      `,
+      [projectId, id],
+    ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link)));
   };
 
   const upsertSessionLinearIssueLink = (args: {
@@ -2449,43 +2455,35 @@ export function createLaneService({
   const getSessionGitHubIssueLinks = (sessionId: string): SessionGitHubIssueLink[] => {
     const id = sessionId.trim();
     if (!id) return [];
-    try {
-      return db.all<SessionGitHubIssueLinkRow>(
-        `
-          select *
-          from session_github_issues
-          where project_id = ?
-            and session_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, id],
-      ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link));
-    } catch {
-      return [];
-    }
+    return readIssueLinks("laneService.session_github_issue_links_read_failed", { sessionId: id }, () => db.all<SessionGitHubIssueLinkRow>(
+      `
+        select *
+        from session_github_issues
+        where project_id = ?
+          and session_id = ?
+        order by
+          case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+          updated_at desc
+      `,
+      [projectId, id],
+    ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link)));
   };
 
   const getSessionJiraIssueLinks = (sessionId: string): SessionJiraIssueLink[] => {
     const id = sessionId.trim();
     if (!id) return [];
-    try {
-      return db.all<SessionJiraIssueLinkRow>(
-        `
-          select *
-          from session_jira_issues
-          where project_id = ?
-            and session_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, id],
-      ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link));
-    } catch {
-      return [];
-    }
+    return readIssueLinks("laneService.session_jira_issue_links_read_failed", { sessionId: id }, () => db.all<SessionJiraIssueLinkRow>(
+      `
+        select *
+        from session_jira_issues
+        where project_id = ?
+          and session_id = ?
+        order by
+          case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+          updated_at desc
+      `,
+      [projectId, id],
+    ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link)));
   };
 
   const upsertSessionGitHubIssueLink = (args: {
@@ -7643,22 +7641,18 @@ export function createLaneService({
     listLinearIssuesForLaneSessions(args: { laneId: string }): SessionLinearIssueLink[] {
       const id = args.laneId.trim();
       if (!id) return [];
-      try {
-        return db.all<SessionLinearIssueLinkRow>(
-          `
-            select *
-            from session_linear_issues
-            where project_id = ?
-              and lane_id = ?
-            order by
-              case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-              updated_at desc
-          `,
-          [projectId, id],
-        ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link));
-      } catch {
-        return [];
-      }
+      return readIssueLinks("laneService.lane_sessions_linear_issue_links_read_failed", { laneId: id }, () => db.all<SessionLinearIssueLinkRow>(
+        `
+          select *
+          from session_linear_issues
+          where project_id = ?
+            and lane_id = ?
+          order by
+            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+            updated_at desc
+        `,
+        [projectId, id],
+      ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link)));
     },
 
     /**
@@ -7747,22 +7741,18 @@ export function createLaneService({
     listGitHubIssuesForLaneSessions(args: { laneId: string }): SessionGitHubIssueLink[] {
       const id = args.laneId.trim();
       if (!id) return [];
-      try {
-        return db.all<SessionGitHubIssueLinkRow>(
-          `
-            select *
-            from session_github_issues
-            where project_id = ?
-              and lane_id = ?
-            order by
-              case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-              updated_at desc
-          `,
-          [projectId, id],
-        ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link));
-      } catch {
-        return [];
-      }
+      return readIssueLinks("laneService.lane_sessions_github_issue_links_read_failed", { laneId: id }, () => db.all<SessionGitHubIssueLinkRow>(
+        `
+          select *
+          from session_github_issues
+          where project_id = ?
+            and lane_id = ?
+          order by
+            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+            updated_at desc
+        `,
+        [projectId, id],
+      ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link)));
     },
 
     /** Attach Jira issues to a chat or CLI session, and mirror them onto its lane. */
@@ -7902,22 +7892,18 @@ export function createLaneService({
     listJiraIssuesForLaneSessions(args: { laneId: string }): SessionJiraIssueLink[] {
       const id = args.laneId.trim();
       if (!id) return [];
-      try {
-        return db.all<SessionJiraIssueLinkRow>(
-          `
-            select *
-            from session_jira_issues
-            where project_id = ?
-              and lane_id = ?
-            order by
-              case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-              updated_at desc
-          `,
-          [projectId, id],
-        ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link));
-      } catch {
-        return [];
-      }
+      return readIssueLinks("laneService.lane_sessions_jira_issue_links_read_failed", { laneId: id }, () => db.all<SessionJiraIssueLinkRow>(
+        `
+          select *
+          from session_jira_issues
+          where project_id = ?
+            and lane_id = ?
+          order by
+            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
+            updated_at desc
+        `,
+        [projectId, id],
+      ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link)));
     },
 
     /**
@@ -8061,7 +8047,7 @@ export function createLaneService({
           effectiveStart = { from: "default", on: effectiveStart.on };
           resolved = await resolveStart(effectiveStart);
           fallbackNotes.push(
-            `The saved start branch ${savedBranch} no longer exists, so the lane started from ${resolved.sourceBranch}. Pick another in Settings › Lanes › New lanes.`,
+            `The saved start branch ${savedBranch} no longer exists, so the lane started from ${resolved.sourceBranch}. Pick another in Settings › Lanes & pull requests.`,
           );
         }
 

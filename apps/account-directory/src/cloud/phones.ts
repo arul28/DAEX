@@ -86,7 +86,8 @@ import {
   type CloudPhoneUse,
   type CloudPhoneView,
 } from "./contract";
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";

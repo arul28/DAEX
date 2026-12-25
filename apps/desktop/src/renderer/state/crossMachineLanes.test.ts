@@ -791,3 +791,51 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
     feeds.disposeSessionFeeds();
   });
 });
+
+describe("the lists kept on disk for the next launch", () => {
+  const REPO = "repo:github.com/up/stream";
+  /** The app starts: fresh modules over the same localStorage, then the account is known. */
+  const launch = async (userId: string | null) => {
+    vi.resetModules();
+    const memory = await import("./crossMachineLaneMemory");
+    const account = await import("../lib/account");
+    const signIn = (id: string | null) => account.publishAccountStatus({
+      signedIn: id != null, userId: id, email: null, name: null, expiresAt: null, provider: null, imageUrl: null,
+    } as never);
+    signIn(userId);
+    return { ...memory, signIn, prs: () => memory.keptSeedForScope(REPO, { boundTargetId: null } as never, { savedOnly: true }).flatMap((slice) => slice.prs) };
+  };
+
+  it("brings a lane's pull request back as a bookmark, for the same account only", async () => {
+    vi.useFakeTimers();
+    window.localStorage.clear();
+    const row = {
+      id: "row-1", laneId: "lane-1", projectId: "proj", repoOwner: "up", repoName: "stream", githubPrNumber: 7,
+      githubUrl: "https://github.com/up/stream/pull/7", githubNodeId: "node", title: "Fix it", state: "open",
+      baseBranch: "main", headBranch: "daex/fix", checksStatus: "pending", reviewStatus: "approved", additions: 3, deletions: 1,
+      lastSyncedAt: "2026-12-24T10:00:00.000Z", createdAt: "2026-12-23T10:00:00.000Z", updatedAt: "2026-12-24T09:00:00.000Z",
+      chatSessionIds: ["chat-1"],
+    };
+    const slice = {
+      machineId: "cloud-saved:key-1", machineName: "DAEX Cloud", targetId: null, projectId: "proj", binding: null, online: false,
+      lanes: [makeLane()], sessions: [], prs: [row, { ...row, id: "row-2", githubPrNumber: 8, laneId: "lane-not-listed" }],
+      lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+    };
+    const first = await launch("user-a");
+    first.rememberRepoSlices(REPO, [slice as never], () => true);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    const second = await launch("user-a");
+    expect(second.prs()).toMatchObject([{
+      id: "gh:up/stream#7", unmapped: true, laneId: "lane-1", title: "Fix it", state: "open", headBranch: "daex/fix",
+      checksStatus: "none", reviewStatus: "none", chatSessionIds: ["chat-1"],
+    }]);
+    second.signIn(null);
+    expect(second.prs()).toEqual([]);
+    expect((await launch("user-a")).prs(), "a sign-out removes it from the disk").toEqual([]);
+
+    first.rememberRepoSlices(REPO, [{ ...slice, lanes: [makeLane()] } as never], () => true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await launch("user-b")).prs()).toEqual([]);
+  });
+});

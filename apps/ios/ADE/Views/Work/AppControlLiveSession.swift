@@ -7,7 +7,7 @@ import UIKit
 /// (`appControl.streamSubscribe`, `macDesktop.streamSubscribe`).
 let workLiveStreamSubscriptionIdMaxLength = 128
 
-/// This phone's id for one live stream (App Control, Mac Desktop) of one lane.
+/// This phone's id for one desktop stream of one lane.
 /// The readable `ios-<device>-<kind>-<lane>` when it fits; a lane id that
 /// makes it too long (a lane on another machine) gets a fixed-length hash of
 /// it instead. Either way it is the same for a subscribe and its unsubscribe,
@@ -81,7 +81,9 @@ final class AppControlLiveSession: ObservableObject {
   }
 
   let laneId: String
-  let subscriptionId: String
+  /// This run's own id, new on every start. A late unsubscribe from an earlier
+  /// run, card or viewer can then never end the one that shows now.
+  private(set) var subscriptionId = AppControlLiveSession.newSubscriptionId()
   let viewerLabel: String?
   /// False while live video shows the app: this subscription then only backs
   /// the app's commands and its log, and never gets a frame.
@@ -107,15 +109,16 @@ final class AppControlLiveSession: ObservableObject {
 
   private var lastSeq = -1
   private var isStarting = false
+  /// Set by `stop` for good: a start still on its way must not subscribe.
+  private var stopped = false
   /// Bumped by every stop so a subscribe in flight cannot land on a session
   /// that was torn down while it waited.
   private var generation = 0
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?, pictures: Bool = true) {
+  init(laneId: String, pictures: Bool = true) {
     self.laneId = laneId
-    self.subscriptionId = subscriptionId
-    self.viewerLabel = viewerLabel
     self.pictures = pictures
+    viewerLabel = MacDesktopLiveSession.defaultViewerLabel()
   }
 
   /// The picture's shape. A desktop app window is usually wider than tall, so
@@ -134,37 +137,36 @@ final class AppControlLiveSession: ObservableObject {
   var holdsOldPicture: Bool { appControlHoldsOldPicture(phase: phase, hasFrame: hasFrame) }
 
   func start(using service: SyncService) async {
-    guard !isStarting else { return }
+    guard !isStarting, !stopped else { return }
     isStarting = true
-    defer { isStarting = false }
+    generation += 1
+    let token = generation
+    // A start that a pause overtook must not clear the flag of the next one.
+    defer { if token == generation { isStarting = false } }
+    service.unregisterAppControlStream(subscriptionId: subscriptionId)
+    let id = Self.newSubscriptionId()
+    subscriptionId = id
     // Every start: a closed connection took the handlers with it.
     service.registerAppControlStream(
-      subscriptionId: subscriptionId,
+      laneId: laneId,
+      subscriptionId: id,
       onFrame: { [weak self] frame in self?.consume(frame) },
       onEnded: { [weak self] ended in self?.noteEnded(ended) }
     )
-    generation += 1
-    let token = generation
     lastSeq = -1
     shownFrame = nil
     phase = .connecting
     do {
       let reply = try await service.appControlStreamSubscribe(
         laneId: laneId,
-        subscriptionId: subscriptionId,
+        subscriptionId: id,
         viewerLabel: viewerLabel,
         pictures: pictures
       )
       guard token == generation else {
-        // Stopped while the subscribe was in flight. The unsubscribe sent then
-        // reached the host before this subscription existed there, so it
-        // would stream to nobody. Release it, unless a newer view already
-        // registered the same id and now shares it.
-        if !service.isAppControlStreamRegistered(subscriptionId: subscriptionId),
-           service.connectionState == .connected {
-          let id = subscriptionId
-          Task { try? await service.appControlStreamUnsubscribe(subscriptionId: id) }
-        }
+        // Stop may have reached the host before this subscription existed.
+        // Each run has its own id, so releasing it twice is safe.
+        unsubscribe(id, using: service)
         return
       }
       if let width = reply.width, let height = reply.height, width > 0, height > 0 {
@@ -172,8 +174,10 @@ final class AppControlLiveSession: ObservableObject {
         pictureHeight = height
       }
       controlCapabilities = reply.control
-      if phase != .live { phase = .waitingForFrame }
+      if phase == .connecting { phase = .waitingForFrame }
     } catch {
+      // The host may have it all the same, when only the reply was lost.
+      unsubscribe(id, using: service)
       guard token == generation else { return }
       phase = .failed(Self.message(for: error))
     }
@@ -181,6 +185,8 @@ final class AppControlLiveSession: ObservableObject {
 
   /// Safe to call twice and before a start completed.
   func stop(using service: SyncService) {
+    guard !stopped else { return }
+    stopped = true
     release(using: service)
     phase = .idle
     image = nil
@@ -188,7 +194,7 @@ final class AppControlLiveSession: ObservableObject {
 
   /// Ends the subscription and keeps the picture, for a return that is coming.
   func pause(using service: SyncService) {
-    guard phase != .paused else { return }
+    guard phase != .paused, !stopped else { return }
     release(using: service)
     phase = .paused
   }
@@ -197,13 +203,17 @@ final class AppControlLiveSession: ObservableObject {
     generation += 1
     isStarting = false
     service.unregisterAppControlStream(subscriptionId: subscriptionId)
-    if service.connectionState == .connected, service.supportsAppControlStream {
-      let id = subscriptionId
-      Task { try? await service.appControlStreamUnsubscribe(subscriptionId: id) }
-    }
+    unsubscribe(subscriptionId, using: service)
     lastSeq = -1
     shownFrame = nil
   }
+
+  private func unsubscribe(_ id: String, using service: SyncService) {
+    guard service.isLaneMachineConnected(laneId: laneId), service.supportsAppControlStream(laneId: laneId) else { return }
+    Task { [laneId] in try? await service.appControlStreamUnsubscribe(laneId: laneId, subscriptionId: id) }
+  }
+
+  private static func newSubscriptionId() -> String { "ios-app-control-\(UUID().uuidString)" }
 
   /// Drops a picture kept over a pause once the app it shows is no longer
   /// attached: no frame is coming to replace it.
@@ -245,7 +255,7 @@ final class AppControlLiveSession: ObservableObject {
       return "Live App Control isn't available from this machine."
     }
     return macDesktopVisibleMessage(nsError.localizedDescription, code: nsError.userInfo["ADEErrorCode"] as? String)
-      ?? "Couldn't reach App Control on your Mac. Try again."
+      ?? "Couldn't reach App Control on this computer. Try again."
   }
 }
 
@@ -328,7 +338,7 @@ struct AppControlWaitingLine: View {
       case .waitingForFrame:
         if live {
           ProgressView()
-          Text("Waiting for the app to draw…")
+          Text("Waiting for the first picture…")
         } else {
           Image(systemName: "macwindow").foregroundStyle(ADEColor.textMuted)
           Text("The app isn't attached.")

@@ -66,6 +66,14 @@ export type CtoQuietTurnState = {
   replyTarget: AgentChatReplyTo | null;
   /** Explicitly chosen by the scout via `replyTo` tool for its next reply; cleared once attached. */
   explicitReplyTo: AgentChatReplyTo | null;
+  /**
+   * The person wrote again since the model's last step began, as far as the
+   * events tell: no tool result has come after it. A reaction the model was
+   * already making can't be its answer to that message (`reactToCtoMessage`).
+   */
+  personWroteSinceStep: boolean;
+  /** The running turn already read a message: the person's, or the report or wake that started it. */
+  readInTurn: boolean;
   /** Mid-task person messages received during the running turn (used by `replyNow` to auto-link). */
   midTaskTargets: AgentChatReplyTo[];
   /** Mid-task target keys already answered via `replyNow` in this turn. */
@@ -92,6 +100,8 @@ export function newCtoQuietTurnState(): CtoQuietTurnState {
     silentWakePending: false,
     replyTarget: null,
     explicitReplyTo: null,
+    personWroteSinceStep: false,
+    readInTurn: false,
     midTaskTargets: [],
     answeredMidTaskKeys: new Set(),
     personWroteInTurn: false,
@@ -117,6 +127,12 @@ export function resolveCtoFinalReplyTarget(state: CtoQuietTurnState): AgentChatR
     }
   }
   return state.replyTarget;
+}
+
+/** What the person wrote to the running turn that no quick reply answered yet, oldest first. */
+export function ctoUnansweredPreviews(state: CtoQuietTurnState): string[] {
+  return [state.replyTarget, ...state.midTaskTargets].flatMap((target) =>
+    target && !state.answeredMidTaskKeys.has(target.targetKey) ? [target.preview] : []);
 }
 
 /** The host-continuation reason of the hidden review turn after a correction. */
@@ -392,6 +408,10 @@ export function ctoTurnEndsQuiet(state: CtoQuietTurnState | undefined, turnId: s
  */
 export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent, provider: AgentChatProvider): boolean {
   noteCtoRunningWork(state, event);
+  // The model reads what waited together with a tool's result.
+  if ((event.type === "tool_result" && !event.parentItemId) || (event.type === "command" && event.status !== "running")) {
+    state.personWroteSinceStep = false;
+  }
   if (event.type === "done") {
     state.reactTarget = null;
     state.reviewPending = false;
@@ -401,6 +421,8 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     // a person writing, or a failed steer) clears the staged flag.
     state.replyTarget = null;
     state.explicitReplyTo = null;
+    state.personWroteSinceStep = false;
+    state.readInTurn = false;
     state.midTaskTargets = [];
     state.answeredMidTaskKeys.clear();
     state.personWroteInTurn = false;
@@ -417,6 +439,8 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   if (event.type === "user_message") {
     const key = userMessageReactionKey(event);
     if (ctoTurnReadsPersonMessage(event, provider)) {
+      // What starts a turn is what the model reads first. A message can also be reported twice.
+      if (key !== state.reactTarget) state.personWroteSinceStep = state.readInTurn;
       state.reactTarget = key;
       state.reviewPending = false;
       state.silentWake = false;
@@ -450,6 +474,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     // The turn read something new (the person, or a child reporting with its
     // proof mid-turn): what comes next may answer it.
     if (ctoTurnReadsNewMessage(event, provider)) {
+      state.readInTurn = true;
       // A non-person wake (child report, schedule, follow, stall nudge) arriving
       // after the previous person message was already answered — or on a fresh
       // wake turn after a turn that ended without `done` — must not inherit an

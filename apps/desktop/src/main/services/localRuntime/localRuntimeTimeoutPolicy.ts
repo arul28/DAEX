@@ -351,7 +351,7 @@ export const CLOUD_APPROVAL_ACTION_TIMEOUT_MS = 7 * 60_000;
  */
 export const CLOUD_RUNNER_ENSURE_TIMEOUT_MS = 30 * 60_000;
 
-const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
+export const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
   ...[...CLOUD_SELF_APPROVED_ACTIONS, "tier_request", "grow_disk", "lane_launch_cancel"].map(
     (action): [string, number] => [`cloud.${action}`, CLOUD_APPROVAL_ACTION_TIMEOUT_MS],
   ),

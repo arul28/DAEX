@@ -90,8 +90,11 @@ export function summarizeRuntimeActivity(runtime: AdeRuntime): RuntimeActivityCo
     ? runtime.agentChatService.hasKeepAwakeWorkloads()
     : hasActive;
   const waitingOnPersonTurns = hasActive && !hasKeepAwake ? 1 : 0;
+  const busyChats = hasActive ? Math.max(1, runtime.agentChatService?.listBusyFacts?.().length ?? 1) : 0;
+  const runningAgents = busyChats + activeAgentCliSessions;
   return {
     activeAgentTurns: hasKeepAwake ? 1 : 0,
+    ...(runningAgents > 0 ? { runningAgents } : {}),
     ...(waitingOnPersonTurns > 0 ? { waitingOnPersonTurns } : {}),
     activeWorkSessions: activeWorkSessions.length,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),

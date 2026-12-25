@@ -50,6 +50,7 @@ describe("createBrainQuietAutoUpdater", () => {
       track: "beta" as const,
       trackSource: "account" as const,
       trackUpdatedAt: 1,
+      installTiming: null,
       ring: "default",
       halted: false,
       haltReason: null,
@@ -400,6 +401,7 @@ describe("createBrainQuietAutoUpdater fast layers (closed app, macOS & Windows)"
         track: "stable",
         trackSource: "account",
         trackUpdatedAt: 1,
+        installTiming: null,
         ring: "founder",
         halted: false,
         haltReason: null,
@@ -427,6 +429,46 @@ describe("createBrainQuietAutoUpdater fast layers (closed app, macOS & Windows)"
     expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145-beta.1" });
     expect(await updater.checkNow()).toEqual({ status: "applied", version: "1.2.145-beta.1" });
     expect(restartBrain).toHaveBeenCalledTimes(1);
+    updater.stop();
+  });
+
+  it("skips when the fetched account policy sets installTiming to manual even if local read stays enabled", async () => {
+    const adeHome = makeTempHome();
+    const applyUpdate = vi.fn(async () => ({ ok: true }));
+    const updater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.144",
+      env: { ADE_HOME: adeHome },
+      platform: "darwin",
+      quietGraceMs: 0,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle: true }),
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
+      fetchTrafficCopPolicyImpl: async () => ({
+        appId: "daex-desktop",
+        userId: "user-1",
+        track: "stable",
+        trackSource: "account",
+        trackUpdatedAt: 1,
+        installTiming: "manual",
+        ring: "founder",
+        halted: false,
+        haltReason: null,
+        halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+        revokedVersions: [],
+        effectiveTargets: {
+          stable: { version: "1.2.145", source: "ring", ring: "founder", halted: false, haltReason: null, revoked: false, revokedReason: null },
+          beta: { version: null, source: "none", ring: "founder", halted: false, haltReason: null, revoked: false, revokedReason: null },
+        },
+      }),
+      fetchTrafficCopManifestImpl: async () => ({ kind: "not_found" }),
+      fetchGithubManifestImpl: async () => null,
+      applyUpdate,
+    });
+    expect(await updater.checkNow()).toEqual({ status: "skipped", reason: "automatic_install_disabled" });
+    expect(applyUpdate).not.toHaveBeenCalled();
     updater.stop();
   });
 

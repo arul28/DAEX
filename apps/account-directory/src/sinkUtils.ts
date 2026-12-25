@@ -4,6 +4,7 @@
  * the caller is for a quota, how much of a body to read, which UTC day a budget
  * belongs to, and how a limit var is read.
  */
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 export function discardBody(response: Pick<Response, "body">) {
   if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
@@ -64,13 +65,6 @@ export function quotaAddress(address: string): string {
   const groups = ipv6Groups(address);
   if (!groups) return address;
   return `${groups.slice(0, 4).map((group) => group.toString(16)).join(":")}::/64`;
-}
-
-export async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 /**

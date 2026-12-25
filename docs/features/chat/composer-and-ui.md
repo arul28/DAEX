@@ -165,7 +165,7 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
   branch pattern's custom `{variables}`, typed or filled by **Auto-fill**,
   which runs `agentChat.resolveBranchVars` on the lane's machine). An agent
   variable left empty stays the lane agent's to fill. The dialog's quiet
-  **Change naming pattern…** link closes it and opens Settings › Lanes › New
+  **Change naming pattern…** link closes it and opens Settings › Lanes & pull requests › New
   lanes › Branch names (`lanes-git.new-lane-branch-pattern`).
 - Shelf chrome is `.ade-chat-launch-shelf` in `renderer/index.css`. Keep its
   margin and padding in that CSS rule (Tailwind arbitrary values with CSS vars
@@ -700,11 +700,14 @@ it.
   ids `opencode/ade-free/<alias>`), free because their chats show sponsored
   ads, on any plan. They come from the account (`CloudAccountState.freeModels`),
   not the machine, so every machine, DAEX Cloud and the web list them under
-  **DAEX Free Models** with the **Ad-supported** badge while `available`.
+  **DAEX Free Models** with the **Ad-supported** badge while `available`:
+  on the picker's Free page and in Search, Favorites and Recents, never on
+  the OpenCode page, which keeps OpenCode's own free models.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
-  composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
-  the chat's machine. Outside the US, Canada, the UK and Australia they are not listed.
+  composer, a parallel set, Cursor Cloud, the CTO or an Upstream chat. They
+  run in OpenCode on the chat's machine. Outside the US, Canada, the UK and
+  Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
     isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
@@ -749,7 +752,7 @@ it.
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
-  `openCodeAssumed`, so the tab's machine is never probed, and the sign-in
+  `modelsFromAccount`, so the tab's machine is never probed, and the sign-in
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
@@ -1129,6 +1132,11 @@ what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
   navigation after its own first load.
 - **The real thing it names:** a color code becomes a swatch, a model or its
   maker that provider's logo, a known tool its own logo. Nothing is guessed.
+  Where every choice is something to do (Delete, Keep, Retry), each wears its
+  action's icon.
+- **On the iPhone** a tap on one answer sends it, except where there is more to
+  do first: several questions or picks, a preview to look at, or a choice that
+  deletes. There a tap marks and **Send** sends, as always on desktop.
 - **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
   `recommended` and shown as "Claude's pick".
 

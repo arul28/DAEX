@@ -421,7 +421,7 @@ function PRsPageInner({ active }: { active: boolean }) {
         className="mt-4"
         onClick={() => void navigate(settingsRouteFor("machines.list"))}
       >
-        Machines
+        Your computers
       </Button>
     </EmptyState>
   ) : null;

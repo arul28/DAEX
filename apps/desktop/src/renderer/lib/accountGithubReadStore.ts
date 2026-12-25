@@ -8,6 +8,7 @@ import type {
 } from "../../shared/types";
 import { GITHUB_DIRECT_ACCOUNT_CHANGED } from "../../shared/types";
 import { isGithubDirectUserState } from "../../shared/github/directClient";
+import { reuseStructurallyEqualValue } from "./stableIdentity";
 
 /**
  * Reads of one repository's pull requests and issues, straight from GitHub
@@ -21,9 +22,13 @@ import { isGithubDirectUserState } from "../../shared/github/directClient";
  *   window is visible. Hidden: no timer at all. Visible again after 60 s or
  *   more: one read at once.
  * - Every read is ETag'd by the client: an unchanged answer is a `304`, which
- *   GitHub does not count against the rate limit.
+ *   GitHub does not count against the rate limit. It keeps the stored data's
+ *   identity, so nothing that depends on it runs again.
  * - A timed refresh is a background read: the client skips it while the rate
  *   limit is below 10 %.
+ * - One pull request (`getPull`) that is merged or closed is read once: no
+ *   timer and no read on a return to the window. A component that shows it
+ *   again later reads it once more, so a reopened one is found.
  * - A state only a person can fix (not connected, App not installed, ...)
  *   waits 5 minutes between reads; a rate limit or an outage waits until the
  *   time GitHub gives, at least 60 s.
@@ -87,6 +92,12 @@ export function accountGithubReadKey(request: GithubDirectRequest): string {
   return `${request.op}:${JSON.stringify(Object.keys(params).sort().map((key) => [key, params[key]]))}`;
 }
 
+/** A merged or closed pull request: nothing to wait for. */
+function isSettledPull(entry: Entry): boolean {
+  if (entry.request.op !== "getPull" || entry.snapshot.error) return false;
+  return (entry.snapshot.data as GithubDirectData["getPull"] | null)?.state === "closed";
+}
+
 export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
   const now = deps.now ?? (() => Date.now());
   const setTimer = deps.setTimer ?? ((callback: () => void, ms: number) => setTimeout(callback, ms));
@@ -109,7 +120,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
 
   const schedule = (entry: Entry): void => {
     unschedule(entry);
-    if (entry.listeners.size === 0 || !deps.isVisible()) return;
+    if (entry.listeners.size === 0 || !deps.isVisible() || isSettledPull(entry)) return;
     const wait = Math.max(0, entry.nextAt - now());
     entry.timer = setTimer(() => {
       entry.timer = null;
@@ -136,7 +147,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
         }
         entry.scope = scope;
         entry.nextAt = now() + refreshMs;
-        emit(entry, { data: result.data, error: null, loading: false, refreshing: false, fetchedAt: result.meta.fetchedAt, truncated: result.meta.truncated });
+        emit(entry, { data: reuseStructurallyEqualValue(result.data, entry.snapshot.data), error: null, loading: false, refreshing: false, fetchedAt: result.meta.fetchedAt, truncated: result.meta.truncated });
         return;
       }
       const error = result.error;
@@ -177,7 +188,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
         unschedule(entry);
         continue;
       }
-      if (entry.listeners.size === 0) continue;
+      if (entry.listeners.size === 0 || isSettledPull(entry)) continue;
       if (now() >= entry.nextAt) void read(entry, true);
       else schedule(entry);
     }

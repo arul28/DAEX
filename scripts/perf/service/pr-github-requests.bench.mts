@@ -2,7 +2,7 @@
 // What the PR service sends to GitHub when the PRs page reads one PR's detail,
 // counted the way the brain counts it (`githubRequestAccounting`), against a
 // fake GitHub that answers ETags like GitHub does. It drives the real
-// `createPrService` + `createGithubService` (credential inventory, ETag cache,
+// `createPrService` + `createDesktopGithubService` (credential inventory, ETag cache,
 // cooldowns, the 6-slot gate); only `fetch` is replaced. Nothing goes to the
 // network: any request that is not to the fake api.github.com, and any socket,
 // throws. ADE_HOME points at a temp folder, so no log lands in ~/.ade.
@@ -211,7 +211,7 @@ globalThis.fetch = fakeFetch as typeof fetch;
 
 // ── The real services ────────────────────────────────────────────────────────
 
-const { createGithubService } = await import("../../../apps/desktop/src/main/services/github/githubService");
+const { createDesktopGithubService } = await import("../../../apps/desktop/src/main/services/github/desktopGithubService");
 const { createPrService } = await import("../../../apps/desktop/src/main/services/prs/prService");
 const accounting = await import("../../../apps/desktop/src/main/services/github/githubRequestAccounting");
 const { clearGithubCredentialHealth } = await import("../../../apps/desktop/src/main/services/github/githubCredentialHealth");
@@ -258,7 +258,7 @@ function startBrain(options: { restart?: boolean } = {}) {
     if (!options.restart) etagStore.keepGithubConditionalRequestsIn(path.join(home, `etag-store-${storeDirs++}`));
     etagStore.forgetGithubConditionalRequestMemory();
   }
-  const githubService = createGithubService({
+  const githubService = createDesktopGithubService({
     logger: quiet,
     projectRoot,
     appDataDir: path.join(home, "appdata"),
@@ -286,7 +286,7 @@ function startBrain(options: { restart?: boolean } = {}) {
 }
 
 type PrService = ReturnType<typeof startBrain>;
-let lastGithubService: ReturnType<typeof createGithubService> | null = null;
+let lastGithubService: ReturnType<typeof createDesktopGithubService> | null = null;
 const coords = (number: number) => ({ repoOwner: OWNER, repoName: NAME, githubPrNumber: number });
 
 /** What one detail-pane load asks the brain for (PrDetailPane.tsx loadDetail + refreshReviewThreads). */

@@ -15,10 +15,7 @@ import type {
 import { isLinearIssueOrdering } from "./types/cto";
 import { linearPriorityLabel } from "./laneLinearIssue";
 import { LINEAR_ORDERING_NATURAL_DIRECTION } from "./linearDisplayPreferences";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
+import { isRecord } from "./guards";
 
 /** A trimmed string, or null for an empty or missing one. */
 function asString(value: unknown): string | null {

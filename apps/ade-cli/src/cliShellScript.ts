@@ -1,8 +1,48 @@
 import fs from "node:fs";
+import { commandArrayToLine, resolveCanonicalCommandLineLaunch } from "../../desktop/src/shared/shell";
 import { CliUsageError, readAllStdinSync, readFlag, readValue } from "./cli";
 import { resolveCliPathArg } from "./lib/cliRequest";
 
 const SHELL_SCRIPT_MAX_BYTES = 1_000_000;
+
+export function shellEscapeToken(value: string): string {
+  if (!value.length) return "''";
+  if (/^[a-zA-Z0-9_./:=@%+-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+/**
+ * The line is typed, and a terminal acts on a control character even inside
+ * quotes: Ctrl-U clears what came before it, and Ctrl-C ends the line. Tab and
+ * line breaks are text the shells take.
+ */
+export function refuseTypedControlCharacters(argv: readonly string[]): void {
+  if (!argv.some((word) => /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(word))) return;
+  throw new CliUsageError("A word after -- holds a control character, and a terminal would act on it. Put the command in a script and pass --script-file <path>.");
+}
+
+/**
+ * The words after `shell start --` as the line the brain types in a terminal.
+ *
+ * PowerShell, cmd and Git Bash quote differently, and only the brain knows
+ * which one opened, so a Windows brain quotes the words again for that shell.
+ * It can do so only for a line it can read back, which is `commandArrayToLine`'s
+ * exact form: it typed any other line as it came, single quotes and all, which
+ * PowerShell and cmd misread. A line it could not read back (`NAME=value cmd`)
+ * keeps single quotes: `"\$(x)"` is inert in sh and runs `x` in PowerShell. A
+ * curly quote ends single quotes there, so such a line does not take one.
+ */
+export function shellStartLine(argv: readonly string[], options: { windows: boolean }): string {
+  if (options.windows) {
+    const line = commandArrayToLine([...argv], { platform: "linux" });
+    const launch = resolveCanonicalCommandLineLaunch(line);
+    if (launch && !launch.env) return line;
+    if (argv.some((word) => /[\u2018-\u201b]/u.test(word))) {
+      throw new CliUsageError("On Windows, a command that starts with NAME=value cannot hold a curly quote (’): PowerShell reads it as a quote. Set the variable in a script and pass --script-file <path>.");
+    }
+  }
+  return argv.map(shellEscapeToken).join(" ");
+}
 
 /**
  * The script `shell start` runs: `-c "<text>"`, `--script-file <path>`, or

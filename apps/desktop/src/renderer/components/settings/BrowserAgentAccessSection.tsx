@@ -1,5 +1,4 @@
-import { ChatCircle, Check, GitBranch, UsersThree, type Icon } from "@phosphor-icons/react";
-import type { BuiltInBrowserAgentAccessMode } from "../../../shared/types/builtInBrowser";
+import type { ReactNode } from "react";
 import {
   BROWSER_AGENT_ACCESS_MODES,
   BROWSER_AGENT_ACCESS_MODE_COPY,
@@ -9,7 +8,7 @@ import {
   shortAgentId,
   useBrowserAgentAccess,
 } from "../chat/browser/browserAgentAccess";
-import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "./primitives";
+import { ModernRow, ModernRows, ModernSection, SettingsSelect, SettingsToggle } from "./primitives";
 import { Banner } from "../ui/notice";
 import { useSettingsAction } from "./useSettingsAction";
 import "./machineSettings.css";
@@ -21,9 +20,9 @@ import { BRAND } from "../../../shared/brand";
  * Machine-wide (the desktop's global state): the browser's signed-in profile is
  * one per ADE install, so who may drive it is a fact about this machine. The
  * lanes and chats the user allowed are listed under the choice, each with its
- * own Remove.
+ * own Remove. `children`: more rows about what agents may do there.
  */
-export function BrowserAgentAccessSection() {
+export function BrowserAgentAccessSection({ children }: { children?: ReactNode }) {
   const snapshot = useBrowserAgentAccess();
   const { busy, error, run } = useSettingsAction();
   // One row's save at a time; a string key keeps the shared hook's shape.
@@ -58,62 +57,45 @@ export function BrowserAgentAccessSection() {
     <ModernSection
       group={`${BRAND.NAME} browser`}
       anchor="browser-agent-access"
-      title={BROWSER_AGENT_ACCESS_TITLE}
-      hint="An agent using it can act as you on any site you are signed in to."
+      title="Agents"
+      hint="An agent that uses it can act as you on any site you are signed in to."
     >
       <ModernRows>
         <ModernRow
           anchor="browser-agent-access-switch"
-          title="Allow agents to use the browser"
-          hint={enabled
-            ? "On. The choice below decides which agents, when. Turning this off blocks every agent; you can still use the browser yourself."
-            : "Agents are blocked. The browser works normally for you."}
+          title={BROWSER_AGENT_ACCESS_TITLE}
+          hint={enabled ? undefined : "Agents are blocked. The browser still works for you."}
           control={(
             <SettingsToggle
-              label="Allow agents to use the browser"
+              label={BROWSER_AGENT_ACCESS_TITLE}
               checked={enabled}
               disabled={busy != null || !snapshot}
               onChange={(next) => void act(() => browserAgentAccessActions.setEnabled(next))}
             />
           )}
         />
-      </ModernRows>
-
-      {enabled ? (
-        <div role="radiogroup" aria-label={BROWSER_AGENT_ACCESS_TITLE} className="ade-ap-grid3">
-          {BROWSER_AGENT_ACCESS_MODES.map((value: BuiltInBrowserAgentAccessMode) => {
-            const selected = mode === value;
-            const copy = BROWSER_AGENT_ACCESS_MODE_COPY[value];
-            const ModeIcon = MODE_ICON[value];
-            return (
-              <button
-                key={value}
-                type="button"
-                role="radio"
-                aria-checked={selected}
+        {enabled ? (
+          <ModernRow
+            title="Which agents"
+            hint={BROWSER_AGENT_ACCESS_MODE_COPY[mode].hint}
+            control={(
+              <SettingsSelect
+                ariaLabel="Which agents can use the browser"
+                value={mode}
+                options={BROWSER_AGENT_ACCESS_MODES.map((value) => ({ value, label: BROWSER_AGENT_ACCESS_MODE_COPY[value].label }))}
                 disabled={busy != null || !snapshot}
-                onClick={() => void act(() => browserAgentAccessActions.setMode(value))}
-                className="ade-ap-choice"
-                data-active={selected}
-              >
-                <span className="ade-modern-choice-body">
-                  <span className="ade-modern-choice-title">
-                    <ModeIcon size={14} />
-                    <span style={{ minWidth: 0 }}>{copy.label}</span>
-                    {selected ? <Check size={12} weight="bold" className="ade-ap-check" /> : null}
-                  </span>
-                  <span className="ade-modern-choice-hint">{copy.hint}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+                onChange={(next) => void act(() => browserAgentAccessActions.setMode(next))}
+              />
+            )}
+          />
+        ) : null}
+        {children}
+      </ModernRows>
 
       {grants.length > 0 ? (
         <div className="ade-modern-rows">
           <div className="ade-ms-grant" style={{ paddingTop: 10, paddingBottom: 10 }}>
-            <span className="kit-eyebrow" style={{ flex: "none" }}>Allowed</span>
+            <span className="ade-ap-rowtitle" style={{ flex: "none" }}>Allowed</span>
             <span className="ade-modern-muted" style={{ flex: 1, minWidth: 0 }}>
               {mode === "all" ? "Not needed while all agents can use it." : null}
             </span>
@@ -122,7 +104,6 @@ export function BrowserAgentAccessSection() {
               disabled={busy != null}
               onClick={() => void act(() => browserAgentAccessActions.revoke({ kind: "all" }))}
               className="ade-modern-btn"
-              data-size="sm"
               data-variant="ghost"
             >
               Remove all
@@ -144,7 +125,6 @@ export function BrowserAgentAccessSection() {
                 aria-label={`Remove ${grant.kind.toLowerCase()} ${grant.name}`}
                 onClick={() => void act(grant.revoke)}
                 className="ade-modern-btn"
-                data-size="sm"
               >
                 Remove
               </button>
@@ -167,9 +147,3 @@ export function BrowserAgentAccessSection() {
     </ModernSection>
   );
 }
-
-const MODE_ICON: Record<BuiltInBrowserAgentAccessMode, Icon> = {
-  all: UsersThree,
-  lanes: GitBranch,
-  chats: ChatCircle,
-};

@@ -1,7 +1,7 @@
 # Project health
 
-Project health checks show in Settings → General (Needs attention) and Settings
-→ Project → Location; `daex health --text` prints the same report. Checks only
+Project health checks show at the top of Settings (Needs attention) and in Settings
+→ This project; `daex health --text` prints the same report. Checks only
 read; a fix runs when the person presses it. `project_health.fix` is CTO-only at
 the action bridge, so agents can read the report and offer fixes but not apply
 them. `daex health --fix <id>` exits non-zero when the fix fails.
@@ -42,10 +42,10 @@ Most checks matter after a project moves ([project-move.md](./project-move.md)).
 | `agent-history` | Other tools' history filed under the old path | `move-history` (renames, never overwrites) |
 | `simulators` | Lane simulators recording the old folder | `repoint-simulators` |
 | `mentions` | Files naming the old folder | — (go through them with an agent) |
-| `old-copy` | The parked original still on disk | delete from Settings → Location |
+| `old-copy` | The parked original still on disk | delete from Settings → This project |
 | `drive` | A different drive under the project's drive name; no Time Machine backup | — |
 | `network-share` | Windows project on a WSL or network share, where SQLite can lock | — (keep projects on a local drive) |
-| `stale-lanes` | Lanes with a merged/closed PR, or 14 days idle with no open PR | archive from Settings → Lanes |
+| `stale-lanes` | Lanes with a merged/closed PR, or 14 days idle with no open PR | archive from Settings → Lanes & pull requests |
 | `stuck-sessions` | Chats or terminals marked running whose process is gone | — |
 | `git-leftovers` | Lock files older than 10 minutes; a stopped rebase, merge or cherry-pick | — |
 

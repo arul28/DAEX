@@ -69,7 +69,6 @@
 }
 .ade-music-empty-title { color: var(--color-fg); font-size: 14px; font-weight: 620; }
 .ade-music-empty-hint { max-width: 420px; color: var(--kit-text-3); font-size: 12px; }
-
 .ade-music-connect-glyph,
 .ade-music-gate-glyph {
   display: inline-flex;

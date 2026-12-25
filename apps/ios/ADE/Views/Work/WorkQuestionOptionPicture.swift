@@ -81,7 +81,8 @@ struct WorkOptionPictureView: View {
           // A page loads once, so another one is another view.
           .id(html)
           .frame(width: width, height: height)
-          .background(ADEColor.pageBackground, in: paper)
+          // Until it has loaded: light, as nearly every page is.
+          .background(settingsProviderHexColor(0xF1EFF6), in: paper)
       } else {
         drawn
           .frame(width: width, height: height, alignment: startsAtLeft ? .topLeading : .top)

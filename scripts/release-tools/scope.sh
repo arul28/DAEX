@@ -82,8 +82,17 @@ for s in $surfaces; do
   elif [ "$s" = webclient ]; then
     paths="apps/desktop/src/renderer apps/desktop/src/shared apps/desktop/vite.webclient.config.ts"
   else
-    # The root package-lock.json is the Workers' one workspace lockfile.
+    # The root package-lock.json is the Workers' one workspace lockfile, and
+    # apps/worker-common is the code they share. Keep these inputs aligned with
+    # each Worker's filter in deploy-web.yml.
     paths="apps/$s package-lock.json"
+    shared=apps/desktop/src/shared
+    case "$s" in
+      account-directory) paths="$paths apps/worker-common $shared/routerRegistry.ts $shared/routineEventFilter.ts $shared/automationWebhooks.ts" ;;
+      webhook-relay) paths="$paths apps/worker-common $shared/chatEventWait.ts $shared/routineEventFilter.ts $shared/automationWebhooks.ts apps/desktop/src/main/services/automations/linearAutomationDispatch.ts" ;;
+      push-relay) paths="$paths apps/worker-common apps/account-directory/src/whereScope.ts" ;;
+      tunnel-relay) paths="$paths apps/worker-common" ;;
+    esac
   fi
   b="$(base_of "$s")"
   if [ -z "$b" ]; then

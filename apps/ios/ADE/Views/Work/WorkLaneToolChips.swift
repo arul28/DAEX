@@ -18,7 +18,7 @@ enum WorkToolChipKind: Equatable {
   /// streams its frames, otherwise the App Control sheet. `live`: the app is
   /// attached over CDP, so frames flow. The chip reads "App": the host's
   /// `appName` is often the launch command ("npm start"), which is not a name.
-  case appControl(appName: String, live: Bool = false)
+  case appControl(live: Bool = false)
   /// The lane's private macOS screen, while it has one. Opens
   /// `MacDesktopViewer`. `streamLive`: frames flow at full rate.
   /// `agentDriving`: an agent holds the screen's input lease.
@@ -117,18 +117,18 @@ struct WorkRemoteWorkDevice: Equatable, Hashable {
   let simulator: Bool
   let android: Bool
   let desktop: Bool
+  let appControl: Bool
 }
 
 /// The chat's work copies elsewhere that drive a device the phone can show,
 /// newest use first. Only those whose machine named the copy's lane and its
-/// project (current ADE there). App Control is left out: its frames reach the
-/// phone only from the focused machine.
+/// project, so commands and pictures stay with the right work copy.
 func workRemoteWorkDevices(_ uses: [AgentChatRemoteWorkUse]?) -> [WorkRemoteWorkDevice] {
   var seen: Set<String> = []
   return (uses ?? [])
     .sorted { ($0.lastStartedAt ?? "") > ($1.lastStartedAt ?? "") }
     .compactMap { use -> WorkRemoteWorkDevice? in
-      guard use.usesSimulator || use.usesAndroidEmulator || use.usesDesktop,
+      guard use.usesSimulator || use.usesAndroidEmulator || use.usesDesktop || use.usesAppControl,
             !use.machineKey.isEmpty,
             let lane = nonEmptyTrimmed(use.workCopyLaneId),
             let projectId = nonEmptyTrimmed(use.projectId),
@@ -142,7 +142,8 @@ func workRemoteWorkDevices(_ uses: [AgentChatRemoteWorkUse]?) -> [WorkRemoteWork
         workCopyLaneId: lane,
         simulator: use.usesSimulator,
         android: use.usesAndroidEmulator,
-        desktop: use.usesDesktop
+        desktop: use.usesDesktop,
+        appControl: use.usesAppControl
       )
     }
 }
@@ -187,9 +188,8 @@ func workToolChips(
   if tabCount > 0 || agentUsingBrowser || hasDevServer {
     chips.append(WorkToolChip(kind: .browser(tabCount: tabCount, agentUsing: agentUsingBrowser)))
   }
-  if let appName = state?.appControl?.appName.trimmingCharacters(in: .whitespacesAndNewlines),
-     !appName.isEmpty {
-    chips.append(WorkToolChip(kind: .appControl(appName: appName, live: appControlIsLive(state?.appControl))))
+  if let app = state?.appControl {
+    chips.append(WorkToolChip(kind: .appControl(live: appControlIsLive(app))))
   }
   return chips
 }
@@ -212,6 +212,9 @@ func workRemoteToolChips(_ reads: [WorkLaneToolsModel.RemoteRead]) -> [WorkToolC
     if var chip = macDesktopToolChip(read.macDesktop) {
       chip.remote = read.remote
       chips.append(chip)
+    }
+    if let app = read.appControl {
+      chips.append(WorkToolChip(kind: .appControl(live: appControlIsLive(app)), remote: read.remote))
     }
   }
   return chips
@@ -387,6 +390,7 @@ final class WorkLaneToolsModel: ObservableObject {
     var apple: AppleDeviceStatus?
     var android: AndroidDeviceStatus?
     var macDesktop: WorkToolsMacDesktopState?
+    var appControl: WorkToolsAppControlState?
   }
 
   @Published private(set) var chips: [WorkToolChip] = []
@@ -458,7 +462,8 @@ final class WorkLaneToolsModel: ObservableObject {
     case .simulator: return .simulator(read?.apple)
     case .android: return .android(read?.android)
     case .macDesktop: return .macDesktop(read?.macDesktop)
-    case .browser, .appControl: return nil
+    case .appControl: return .appControl(read?.appControl)
+    case .browser: return nil
     }
   }
 
@@ -524,7 +529,7 @@ final class WorkLaneToolsModel: ObservableObject {
       androidStatus = shownAndroid
       macDesktopState = tools?.macDesktop
       appControlState = tools?.appControl
-      appControlStream = syncService.supportsAppControlStream
+      appControlStream = syncService.supportsAppControlStream(laneId: laneId)
       browserStream = syncService.supportsWorkToolsBrowserTabFrame(laneId: laneId)
       localChips = workToolChips(
         state: tools,
@@ -590,20 +595,23 @@ final class WorkLaneToolsModel: ObservableObject {
     // The screen opens only on the live stage, so it needs the stream there.
     let readDesktop = device.desktop && syncService.supportsWorkToolsState(laneId: laneId)
       && syncService.supportsMacDesktopStream(laneId: laneId)
+    let readApp = device.appControl && syncService.supportsWorkToolsState(laneId: laneId)
+      && syncService.supportsAppControlStream(laneId: laneId)
     async let apple: AppleDeviceStatus? = readApple
       ? await boundedRemoteRead({ try? await syncService.fetchAppleDeviceStatus(laneId: laneId) })
       : nil
     async let android: AndroidDeviceStatus? = readAndroid
       ? await boundedRemoteRead({ try? await syncService.fetchAndroidDeviceStatus(laneId: laneId) })
       : nil
-    async let desktop: WorkToolsMacDesktopState? = readDesktop
-      ? await boundedRemoteRead({ (try? await syncService.fetchWorkToolsLaneState(laneId: laneId))?.macDesktop })
+    async let tools: WorkToolsLaneState? = (readDesktop || readApp)
+      ? await boundedRemoteRead({ try? await syncService.fetchWorkToolsLaneState(laneId: laneId) })
       : nil
     var read = RemoteRead(remote: WorkToolChipRemote(laneId: laneId, machineName: device.machineName))
-    let (appleRead, androidRead, desktopRead) = await (apple, android, desktop)
+    let (appleRead, androidRead, toolsRead) = await (apple, android, tools)
     if readApple { read.apple = appleRead ?? previous?.apple }
     if readAndroid { read.android = androidRead ?? previous?.android }
-    if readDesktop { read.macDesktop = desktopRead ?? previous?.macDesktop }
+    if readDesktop { read.macDesktop = toolsRead?.macDesktop ?? previous?.macDesktop }
+    if readApp { read.appControl = toolsRead == nil ? previous?.appControl : toolsRead?.appControl }
     return read
   }
 
@@ -863,7 +871,7 @@ struct WorkLaneToolChipView: View {
     switch chip.kind {
     case .simulator: return true
     case .macDesktop(let streamLive, _): return streamLive
-    case .appControl(_, let live): return live
+    case .appControl(let live): return live
     case .android(_, let live): return live
     case .browser: return false
     }
@@ -901,7 +909,7 @@ func workToolChipAccessibilityText(_ chip: WorkToolChip) -> String {
     return agentUsing
       ? "\(base). An agent is using the browser. Tap for details."
       : "\(base). Tap for details."
-  case .appControl(_, let live):
+  case .appControl(let live):
     return live
       ? "\(chip.label) on your computer, live. Tap to watch."
       : "\(chip.label) on your computer. Tap for details."

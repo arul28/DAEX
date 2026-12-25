@@ -1,4 +1,4 @@
-import type { ProjectIcon } from "./core";
+import type { ProjectIcon, UpdateWaitingFor } from "./core";
 import type { SyncPairingHostIdentity, UpdateBlockHolder } from "./sync";
 
 import type { SlowLinkPreference, SlowLinkStatus } from "../slowLinkMode";
@@ -159,6 +159,10 @@ export type RemoteRuntimeConnectResult = {
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** The update that machine downloaded and has not installed yet. Null when none, or its brain is older. */
+  updateReadyVersion?: string | null;
+  /** Why it has not. */
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
@@ -299,21 +303,20 @@ export type RemoteRuntimeConnectionAttemptFailure =
   /** The machine has no usable pairing for this device. Pair it again. */
   | "pairing"
   | "identity"
+  | "clock_skew"
   /** Another route won the same connection attempt; nothing is wrong. */
   | "superseded"
   | "capability"
   | "protocol"
   | "unknown";
 
-/**
- * A connect failure no redial fixes: the machine rejected this device's
- * pairing or identity (pair it again), or the account would not vouch for
- * this device (sign in). ADE stops redialing and shows it with its action.
- */
+export type PersonFixConnectionFailure = "pairing" | "authentication" | "identity" | "clock_skew";
+
+/** Stop redialing until the person fixes pairing, sign-in or the clock. */
 export function isPersonFixConnectionFailure(
   failure: RemoteRuntimeConnectionAttemptFailure | null | undefined,
-): failure is "pairing" | "authentication" | "identity" {
-  return failure === "pairing" || failure === "authentication" || failure === "identity";
+): failure is PersonFixConnectionFailure {
+  return failure === "pairing" || failure === "authentication" || failure === "identity" || failure === "clock_skew";
 }
 
 export type RemoteRuntimeConnectionAttempt = {
@@ -431,6 +434,10 @@ export type RemoteRuntimeConnectionStatus = {
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** The update that machine downloaded and has not installed yet. Null when none, or its brain is older. */
+  updateReadyVersion?: string | null;
+  /** Why it has not. */
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;

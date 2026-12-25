@@ -111,6 +111,21 @@ export function agentWorkOf(stdout: string): "idle" | "busy" | "unknown" {
   }
 }
 
+/**
+ * Whether only a chat's timer keeps the computer awake: no agent, command,
+ * setup or person, and no question open to its person (older versions of DAEX
+ * don't write that one).
+ */
+export function onlyTimerKeepsAwake(stdout: string): boolean {
+  try {
+    const state = JSON.parse(stdout.trim()) as { busy?: unknown; reasons?: unknown; waitingOnPerson?: unknown };
+    return state.busy === true && Array.isArray(state.reasons) && state.reasons.length > 0
+      && state.reasons.every((reason) => reason === "schedule") && state.waitingOnPerson !== true;
+  } catch {
+    return false;
+  }
+}
+
 /** A job id as a shell word: ids are ADE's own UUIDs; anything else is dropped to letters, digits, `-` and `_`. */
 export const shellJobId = (jobId: string): string => jobId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "job";
 
@@ -636,7 +651,7 @@ export function pushWorkGithubProblem(lanes: ReadonlyArray<{ state: string; reas
 export function pushWorkGithubMessage(problem: "refused" | "unreachable", outcome: "kept" | "unknown"): string {
   if (problem === "refused") {
     return outcome === "kept"
-      ? "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › GitHub) can't reach it. Fix that, then try again."
+      ? "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › Integrations › GitHub) can't reach it. Fix that, then try again."
       : "GitHub refused this computer access to the lane's repository, so DAEX can't tell what isn't on GitHub.";
   }
   return outcome === "kept"

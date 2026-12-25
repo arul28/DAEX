@@ -331,7 +331,7 @@ another surface.
 
 ## Appearance page
 
-Settings → This computer → Appearance is the model for a modern settings page:
+Settings → Appearance is the model for a modern settings page:
 mode cards (Light, Dark, Auto) with a live preview, a compact gallery of
 theme circles (`<ThemeGallery compact />`), the backdrop picker with
 shuffle options (when it changes, which pictures are in), and App colours
@@ -410,7 +410,7 @@ Cancel. `check-repo-invariants.mjs` refuses it.
 | `ADEKitSegmented`, `ADEKitSegmentThumb` + `adeKitSegmentTrack()` | `.kit-seg` (every segmented control on iOS draws its thumb and track with these) |
 | `adeKitPill()` | a menu or picker button's pill (surface, edge, capsule hit area); `adeKitPill(in:)` for another shape |
 | `ADEKitButtonStyle`, `ADEKitRowButtonStyle` | buttons and `.kit-row`; both dim when disabled (`dimsWhenDisabled: false` for a row that draws its own unavailable state) |
-| `ADEKitChip`, `ADEKitActionButton`, `ADEKitHoldButton` | small chips and capsule actions with a glyph |
+| `ADEKitChip`, `ADEKitActionButton` | small chips and capsule actions with a glyph |
 | `ADEKit.chromeFill` / `chromeEdge`, `adeKitChrome(in:)` | the quiet top-bar surface shared by every round and capsule header control |
 | `ADEKitCountSegments` | `.kit-seg` with glyph + count per option: a summary that is also a filter (Hub status counts, Activity state strip) |
 | `ADEKitCircleIcon` | `.kit-icon-btn`: the quiet round top-bar button (Hub bell, add, settings, chats) |

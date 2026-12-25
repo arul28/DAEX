@@ -18,6 +18,7 @@ import { displayLegacyDefaultName } from "./legacyDefaultNames";
 import { appPackageChannelDisplayName, packageChannelNameSuffix } from "./packageChannel";
 import { BRAND } from "./brand";
 import { ConditionalEtagCache, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
+import { isRecord } from "./guards";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const MAX_MACHINES = 500;
@@ -107,10 +108,6 @@ export function shouldIgnoreDevelopmentAccountDirectoryUrl(
 ): boolean {
   return shouldIgnoreDevelopmentClerkConfiguration(env)
     && isDevelopmentAccountDirectoryUrl(url);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function boundedString(value: unknown, maxChars: number): string | null {

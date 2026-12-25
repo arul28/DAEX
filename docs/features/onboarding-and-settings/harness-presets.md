@@ -51,7 +51,7 @@ permission mode (chosen at launch, like every provider) and never a credential.
   `renderer/components/shared/HarnessLogo.tsx`.
 - `apps/ade-cli/src/services/proxy/`: the local CLIProxyAPI (download,
   config, supervisor, `cliProxyApiUpstreams.ts`, `borrowedLogins.ts`,
-  `proxyEnv.ts`; desktop mirror `main/services/proxy/proxyEnv.ts`).
+  `proxyEnv.ts`).
 - `apps/desktop/resources/agent-skills/daex-harnesses/SKILL.md`: how agents use
   presets.
 

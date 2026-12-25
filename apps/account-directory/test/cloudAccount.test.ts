@@ -6250,14 +6250,28 @@ describe("ADE Cloud without a computer", () => {
     });
     // The client holds that copy: the next read downloads nothing.
     expect((await read(`&lane=${LANE}&since=${NOW}`)).body).toEqual({ unchanged: true, savedAt: NOW });
+    // Only the models of a copy that has none (an older DAEX saved it).
+    expect((await read("&part=models")).body).toEqual({ savedAt: NOW, models: null });
 
     // A deleted saved chat leaves the menu, and a client holding the old copy downloads it again.
-    const withChat = { ...menu(NOW + 10, "upload-fix"), rows: [{ kind: "chat", id: "c1", title: "Deploy notes" }, { kind: "lane", id: LANE, title: "upload-fix" }] };
+    const goModel = { id: "opencode/opencode-go/glm-5.4", displayName: "GLM-5.4", isAvailable: true, reasoningEfforts: [{ effort: "low" }, { effort: "max" }] };
+    const models = {
+      groups: [{ key: "opencode", displayName: "OpenCode", providers: [{ key: "opencode-go", displayName: "OpenCode Go", badgeColor: "", modelCount: 1, subsections: [{ key: "all", label: "All", models: [goModel] }] }] }],
+      truncated: false,
+      asked: ["opencode"],
+    };
+    const withChat = { ...menu(NOW + 10, "upload-fix"), models, rows: [{ kind: "chat", id: "c1", title: "Deploy notes" }, { kind: "lane", id: LANE, title: "upload-fix" }] };
     await harness.send(OWNER, "PUT", "/cloud/mentions/key-a", { instanceId: INSTANCE, projectKey: project, snapshot: withChat });
     expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
     expect((await harness.send(OWNER, "DELETE", "/cloud/chats/key-a/c1")).status).toBe(200);
     const afterDelete = await read(`&lane=${LANE}&since=${NOW + 10}`);
     expect(afterDelete.body).toMatchObject({ snapshot: { savedAt: NOW + 11, rows: [{ kind: "lane", id: LANE, title: "upload-fix" }] } });
+    // The model picker reads only that copy's models, compact, once per sleep too.
+    expect((await read(`&part=models&since=${NOW + 10}`)).body).toEqual({
+      savedAt: NOW + 11,
+      models: { v: 1, savedAt: NOW + 11, truncated: false, asked: ["opencode"], p: { opencode: { "opencode-go": [["glm-5.4", "GLM-5.4", "low,max"]] } } },
+    });
+    expect((await read(`&part=models&since=${NOW + 11}`)).body).toEqual({ unchanged: true, savedAt: NOW + 11 });
     // Two chats deleted at once both leave it: a write that lost the race reads the copy again.
     const twoChats = { ...menu(NOW + 20, "upload-fix"), rows: [{ kind: "chat", id: "c2", title: "Two" }, { kind: "chat", id: "c3", title: "Three" }, { kind: "lane", id: LANE, title: "upload-fix" }] };
     expect(await (await harness.send(OWNER, "PUT", "/cloud/mentions/key-a", { instanceId: INSTANCE, projectKey: project, snapshot: twoChats })).json()).toEqual({ ok: true, kept: false });
@@ -10528,7 +10542,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
         lane("failed", { dirty: false, ahead: 0, reason: "github_refused" }),
         lane("failed", { laneId: "main", laneName: "Primary", branchRef: "main", primary: true, dirty: false, ahead: 0, reason: "github_refused" }),
       ] });
-    }, "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › GitHub) can't reach it. Fix that, then try again."],
+    }, "GitHub refused this computer access to the lane's repository, so nothing was deleted. The repository may have moved, or your GitHub connection (Settings › Integrations › GitHub) can't reach it. Fix that, then try again."],
     ["the computer found what looks like a secret in what it would push", () => {
       shell.push = JSON.stringify({ pushed: 0, failed: 1, skipped: 0, lanes: [lane("failed", { dirty: true, ahead: 0, reason: "secret_found", secretFiles: ["config.ts", ".env.local"] })] });
     }, "DAEX found what looks like a key or a password in config.ts, .env.local (Fix login), so it didn't push that work and the computer stays. Open the lane, take it out (from its commits too, if one has it), then try again."],

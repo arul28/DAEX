@@ -19,12 +19,42 @@ there yourself.
 ## Find a device, pick it once
 
 ```bash
-daex devices --text                   # every device you can use, on every machine
-daex devices --kind ios --text        # only iPhones
-daex devices use "ios@MacBook Pro"    # this chat's iPhone is on the MacBook from now on
-daex devices current --text           # what this chat picked
-daex devices use ios@here             # back to this machine
+daex devices --text                           # every device you can use, plus per-machine desktop capabilities
+daex devices --kind screen --text             # desktop screens + read-only viewing, input and streaming summary
+daex machines list --capabilities --text      # read-only per-machine capability summary (--json for structured fields)
+daex devices --kind ios --text                # only iPhones
+daex devices use "ios@MacBook Pro"            # this chat's iPhone is on the MacBook from now on
+daex devices current --text                   # what this chat picked
+daex devices use ios@here                     # back to this machine
 ```
+
+### Check desktop capabilities before acting (read-only)
+
+Before starting a screen, asking the user to switch machines, or assuming a
+machine supports viewing, input or live streaming, run `daex devices --kind
+screen --text` (or `daex devices --json`) or `daex machines list --capabilities
+--text` (add `--projects` to include projects).
+
+- **Strictly read-only:** never prompts the user, starts a screen, wakes a
+  sleeping/cloud machine, grants permissions, or exposes personal contents
+  (window titles, apps, screenshots).
+- **Agent lane vs personal screen:** every machine reports `agentLane`
+  (`daex screen` — isolated Mac virtual display, Windows private child seat,
+  Linux Xvfb, or dedicated Cloud Mac/Linux) separately from `personalScreen`
+  (owner's physical screen sharing to paired iPhone/iPad, local Scout
+  `daex screen-control`, or local Windows `--shared`). Ordinary agents never
+  have access to personal screen sharing.
+- **Per-machine states (`available`, `blocked`, `unsupported`, `unknown`):**
+  covers **screen viewing**, **input/control** (including whether `--real`
+  input is `direct`, `lease_required`, or `refused_remote`), and **desktop
+  streaming** on Mac, Windows and Linux. DAEX Cloud computers report their
+  own screen capabilities only within their lane. From elsewhere, `devices`
+  omits them and `machines list --capabilities` shows `capabilities: null` for them.
+- **Treat `unknown` honestly:** offline/sleeping machines, online machines with
+  no open DAEX project, older runtimes missing a status field, and remote
+  Mac/Windows personal screen-sharing consent (readable only locally on that
+  computer today) report `unknown`. Do not guess or assume support when a
+  capability is `unknown`.
 
 A device id is `<kind>@<source>`. Kinds: `ios`, `android`, `screen`, `app`.
 The source is `here`, another machine's name or key, or `cloud` (DAEX Cloud iPhone for `ios@cloud`, or a private per-chat borrowed DAEX Cloud runner for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac`; optional `--os linux|mac` and `--size small|medium|large|xlarge` — never target individual cloud-lane VMs, and never auto-start paid cloud compute without the person's ask or `@DAEX Cloud` tag). Each row says what the

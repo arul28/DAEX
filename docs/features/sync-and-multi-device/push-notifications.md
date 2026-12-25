@@ -163,7 +163,7 @@ answer: roll back, report the transport failure).
 
 ## Phones on the account
 
-Settings › Notifications › Machines lists the account's phones and tablets
+Settings › Notifications › One project, computer or phone lists the account's phones and tablets
 (`GET /attention/account/devices`): each one with a current registration, by
 its `deviceId` (the install's keychain id, the same id its sync pairing uses).
 The list is account data, so it takes no pin and every machine and the web

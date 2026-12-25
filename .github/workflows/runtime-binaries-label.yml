@@ -1,0 +1,57 @@
+name: Runtime binaries label
+
+# Runs the full five-target runtime binary matrix (runtime-binaries.yml) when
+# the `runtime-binaries` label is added to an open pull request targeting `main`.
+# ci.yml reads labels only from the event that started its run, and
+# `daex prs create --label runtime-binaries` adds the label after the PR opens,
+# so without this the label waited for the next push. This run is not part of
+# ci-pass; see the windows-foundation comment in ci.yml for why ci.yml does not
+# trigger on `labeled`.
+#
+# Also subscribes to `synchronize` solely so a new push cancels an in-flight
+# label run on the obsolete commit via the shared concurrency group; the jobs
+# skip on `synchronize` because ci.yml runs all five targets for that push.
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One group per pull request and label: another label added during a run does
+# not cancel it, adding `runtime-binaries` again restarts it, and a new push
+# (`synchronize`, where `label.name` is empty) cancels an obsolete label run.
+concurrency:
+  group: runtime-binaries-label-${{ github.event.pull_request.number }}-${{ github.event.label.name || 'runtime-binaries' }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: github.event.action == 'labeled' && github.event.label.name == 'runtime-binaries' && github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      matrix: ${{ steps.gate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check whether ci.yml already builds all five targets
+        id: gate
+        run: bash scripts/ci/runtime-binaries-matrix.sh --label-run
+
+  runtime-binaries-label:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # The called workflow asks for actions: write (its cache prune, which runs
+    # only on main); a caller must grant at least that or the call fails.
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/runtime-binaries.yml
+    with:
+      matrix: ${{ needs.gate.outputs.matrix }}

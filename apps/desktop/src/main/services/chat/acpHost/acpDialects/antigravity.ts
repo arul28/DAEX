@@ -115,6 +115,7 @@
  *     the logs (`antigravityChildWork.ts`, `antigravitySubagentTranscript.ts`).
  */
 
+import path from "node:path";
 import {
   capability,
   capabilityAbsent,
@@ -144,6 +145,8 @@ import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
 import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
+import { gitCommonDirOf } from "../../../projects/worktreeParent";
+import { pathsEqual } from "../../../shared/pathCompare";
 
 /** Config option ids the agent implements (`set_config_option`). */
 export const ANTIGRAVITY_CONFIG_OPTION_IDS = ["mode", "model", "thought_level"] as const;
@@ -268,6 +271,38 @@ export function takeAntigravityGoalMarkers(
  * answers with `<!-- GOAL_CANCELLED -->`.
  */
 export const ANTIGRAVITY_GOAL_STOP_MESSAGE = "Stop the current goal. I'll take it from here.";
+
+/**
+ * How git runs in a lane that is a linked worktree. In Auto, agy runs commands
+ * in its terminal sandbox, which opens only the workspace folders; the lane's
+ * Git data is in the main checkout, so git there fails with "not a git
+ * repository" and agy runs it again outside, through Auto's own review. With
+ * this it goes outside on the first try. agy gives `run_command` the
+ * `BypassSandbox` option in Auto only (all four checked live, 1.5.32), so the
+ * text names that condition and stays true when the chat changes its mode or
+ * the account refuses Auto.
+ *
+ * Keep the part about settings and hooks. Auto's review lets `git config` run
+ * outside the sandbox without a question, and the lane shares its config with
+ * the main checkout: a `core.hooksPath` or `core.fsmonitor` set there makes the
+ * next git command in any lane run a file that a sandboxed command can write.
+ * Without that part (or this note) agy set it; with it, agy asked first in
+ * all of 6 live runs.
+ *
+ * Never pass the shared `.git` as an `additionalDirectories` folder instead.
+ * agy keeps `hooks`, `config` and `info` read-only only in a workspace folder's
+ * own `.git`: with the shared one added, a sandboxed command could write all
+ * three, and the next git command runs what they name outside the sandbox. agy
+ * also loads the main checkout's `AGENTS.md` and skills for that folder.
+ *
+ * Null for a main checkout, whose `.git` is in the workspace, and outside a
+ * repository.
+ */
+export function antigravityWorktreeGitGuidance(laneWorktreePath: string): string | null {
+  const commonGitDir = gitCommonDirOf(laneWorktreePath);
+  if (!commonGitDir || pathsEqual(commonGitDir, path.join(laneWorktreePath, ".git"))) return null;
+  return "This folder is a linked Git worktree: its Git data is outside the folders the terminal sandbox can open, so git in the sandbox fails with `not a git repository`. If your `run_command` tool has a `BypassSandbox` option now, run everyday git commands (status, diff, log, add, commit, fetch, push) with it set to true on the first try, in a command of their own, and keep every other command in the sandbox. Never do that for a git command that changes Git settings or hooks (`git config`, `git -c`): the change applies to the main checkout and every other lane, so ask the person first and wait for the answer. If the tool has no such option, there is no sandbox: ignore this and run commands as usual.";
+}
 
 /** The flags every `agy acp` launch takes. */
 export const ANTIGRAVITY_ACP_ARGS: readonly string[] = ["acp", "--disable-telemetry"];

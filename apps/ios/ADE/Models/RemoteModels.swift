@@ -7865,11 +7865,6 @@ struct AgentChatDismissPendingInputRequest: Codable, Equatable {
   var itemId: String
 }
 
-/// Spend one banked provider reset credit.
-struct UsageConsumeResetCreditRequest: Codable, Equatable {
-  var accountId: String
-}
-
 struct UsageConsumeResetCreditResponse: Codable, Equatable {
   var ok: Bool?
   var status: String?
@@ -8078,6 +8073,8 @@ struct AgentChatModelCatalogModel: Codable, Equatable, Identifiable {
   var retiringNote: String? = nil
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
+  /// The key saved in DAEX that this model runs with.
+  var credentialId: String? = nil
 }
 
 struct AgentChatModelCatalogSubsection: Codable, Equatable, Identifiable {
@@ -11600,9 +11597,10 @@ struct WorkToolsMacDesktopRecording: Codable, Equatable {
 
 /// The newest frame captured on the lane's screen. `screenshotPath` is opaque
 /// and goes straight back to `workTools.readObservationPreview`, exactly like a
-/// `WorkToolsObservation.path`.
+/// `WorkToolsObservation.path`. Optional for safety only: a host leaves out an
+/// observation with no picture, and one null must not fail the whole state.
 struct WorkToolsMacDesktopObservation: Codable, Equatable {
-  var screenshotPath: String
+  var screenshotPath: String?
   var caption: String?
   /// Optional on newer hosts; the phone can still show the frame when the
   /// accessibility walk reports that it stopped early.
@@ -11717,6 +11715,12 @@ struct MacDesktopStopResult: Codable, Equatable {
 
 /// `macDesktop.streamSubscribe` reply: the picture's shape, then records flow.
 struct MacDesktopStreamSubscribeResult: Codable, Equatable {
+  var systemAudioAvailable: Bool?
+  var orderedInput: Bool?
+  var liveDrag: Bool?
+  var displayMode: String?
+  var canSetCursor: Bool?
+  var systemAudioEnabled: Bool?
   var ok: Bool
   var width: Int?
   var height: Int?
@@ -11740,6 +11744,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   enum Kind: String {
     case config
     case frame
+    case audio
   }
 
   var subscriptionId: String
@@ -11753,6 +11758,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   var kind: Kind
   var keyframe: Bool
   var timestampUs: Int
+  let hostSentMs: Double?
   var base64Data: String
 
   init?(_ payload: [String: Any]) {
@@ -11767,27 +11773,32 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
     self.kind = kind
     self.keyframe = (payload["keyframe"] as? Bool) ?? false
     self.timestampUs = (payload["timestampUs"] as? NSNumber)?.intValue ?? 0
+    self.hostSentMs = (payload["hostSentMs"] as? NSNumber)?.doubleValue
     self.base64Data = encoded
   }
 }
 
 /// One pushed stream record, its access unit decoded.
 struct MacDesktopStreamRecord: Equatable {
+  var receivedAt: TimeInterval
   var subscriptionId: String
   var seq: Int
   var kind: MacDesktopStreamRecordEnvelope.Kind
   var keyframe: Bool
   var timestampUs: Int
+  let hostSentMs: Double?
   /// `frame`: one Annex-B access unit. `config`: the `MacDesktopStreamConfig`
   /// JSON object's bytes.
   var data: Data
 
-  init(envelope: MacDesktopStreamRecordEnvelope, data: Data) {
+  init(envelope: MacDesktopStreamRecordEnvelope, data: Data, receivedAt: TimeInterval = 0) {
+    self.receivedAt = receivedAt
     self.subscriptionId = envelope.subscriptionId
     self.seq = envelope.seq
     self.kind = envelope.kind
     self.keyframe = envelope.keyframe
     self.timestampUs = envelope.timestampUs
+    self.hostSentMs = envelope.hostSentMs
     self.data = data
   }
 }

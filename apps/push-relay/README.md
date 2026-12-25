@@ -290,7 +290,7 @@ Logs are single-line JSON in Workers Logs (**ade-push-relay** → Logs) and in
 - `cloudflare_transient` (the D1 outage kind).
 
 D1 has short outages. The relay retries every read statement through them
-(three tries, about 1 s, `src/cloudflareTransient.ts`), and the few writes
+(three tries, about 1 s, `apps/worker-common/src/cloudflareTransient.ts`), and the few writes
 that are safe twice. A request that still fails gets `503` with
 `Retry-After: 5`, not Sentry.
 
@@ -402,8 +402,9 @@ snapshot for each issuer.
 | `src/accountVault.ts` | The account vault, `vault/item`, `vault/keys` and the Linear lease publish. |
 | `src/passwords.ts` | Passwords items, the wrapped key and key releases. |
 | `src/apns.ts`, `liveActivity.ts` | APNs sends and the account Live Activity. |
-| `src/spendGuards.ts`, `cloudflareTransient.ts` | Spend limits and D1 retries. |
-| `src/sentry.ts`, `sentryScrub.ts`, `posthogLogs.ts` | Error reports and logs, scrubbed. |
+| `src/spendGuards.ts` | Spend limits. |
+| `src/sentry.ts` | This Worker's Sentry name and sampling. |
+| `apps/worker-common/src/` | Shared by the Workers: D1 retries, Sentry options and scrubbing, logs, hashing. |
 | `test/relay.test.ts` | The browser gate table, among others. |
 | `test/accountVault.test.ts` | Vault reads, revisions and the Linear lease publish. |
 

@@ -23,72 +23,65 @@ import { PROVIDER_DISPLAY_NAME } from "./providers";
  */
 import { type SettingScope, type SettingWebScope } from "./types/settingsScope";
 import { BRAND } from "./brand";
-import { brandSearchQueries } from "./brandSearch";
+import { THIS_MACHINE_ID } from "./machineIdentity";
 export type { SettingScope, SettingWebScope } from "./types/settingsScope";
 
 export const SETTINGS_TAB_IDS = [
-  // Settings opens here: you, this machine, ADE and its updates on every
-  // machine, and anything that needs attention. Replaces Overview.
+  // Settings opens here: the account, what needs attention, and updates. It
+  // took in the Account page; `?tab=account` aliases here.
   "general",
-  "account",
+  // The one list of computers; a computer opens its own settings.
+  "machines",
+  // The account's plan, hours, disk, cloud lanes and the sign-ins they use.
+  // Its entries keep their `integrations.ade-cloud*` ids for old links.
+  "ade-cloud",
+  "appearance",
+  "notifications",
+  "keyboard",
   "stats",
-  // Lanes you shared with other accounts, lanes shared with you, and the
-  // rights a new share starts from.
-  "sharing",
-  // Every project on the account and its copies on each computer.
-  "projects",
   "chat",
   "voice",
   "agents",
-  // GitHub, Linear, Jira and the MCP servers, on one page. It took in the
-  // MCP servers tab; that id aliases here.
+  // GitHub, Linear, Jira, connected apps and the MCP servers.
   "integrations",
-  // ADE Cloud: the account's plan, hours, disk, cloud lanes and the sign-ins
-  // they use. Its entries keep their `integrations.ade-cloud*` ids, so every
-  // link made while it was an Integrations page still lands.
-  "ade-cloud",
   "ade-mcp",
-  "notifications",
-  "appearance",
-  // What opens links, and how agents may use the built-in browser.
-  "browser",
-  "apple",
-  // The Android SDK belongs to one machine, so the page follows `?machine=`.
-  "android",
-  "keyboard",
-  // Passwords & Secrets: the account's logins, codes, passkeys and secrets
-  // (a project's secrets too), read on this computer.
+  // The account's vault: logins, codes, passkeys and secrets.
   "passwords",
-  // Project → Lanes keeps the id `lanes-git` so every link ever shipped to it
-  // still lands.
-  "lanes-git",
-  // Project → Deleted & Archived: what you deleted or archived, from every
-  // computer at once (no copy picker), to bring back.
-  "deleted",
-  // Project → Disk space (was Storage & cleanup): the space and the cleanup
-  // rules. `?tab=storage` was Health's id; it lands here.
-  "storage",
+  "browser",
+  // Every project on the account. The open one opens `location`, its own page.
+  "projects",
   "location",
-  // Every machine on one page; a machine opens the sections that work for it.
-  "machines",
-  // The background service, the ade command, reports and reset.
+  // The id `lanes-git` stays, so every link ever shipped to it still lands.
+  "lanes-git",
+  "sharing",
+  "deleted",
+  // `?tab=storage` was Health's id; it lands here.
+  "storage",
+  // What recordings and the phone panes show, for both kinds at once. The
+  // devices themselves are its two sub-pages.
+  "simulators",
+  "apple",
+  "android",
   "advanced",
 ] as const;
 
 export type SettingsTabId = (typeof SETTINGS_TAB_IDS)[number];
 
 /**
- * The sidebar, top to bottom. Pages are grouped by what they are about, never
- * by where a value is stored: one page can hold settings that apply everywhere,
- * on one computer or in one project, and each setting says so itself.
+ * The sidebar, top to bottom. A setting goes on the page about the THING it
+ * changes, never on a page chosen by where its value is stored:
  *
- *  - **General**, DAEX Cloud and DAEX MCP on their own: Settings opens here.
- *  - **You**: the account, and how DAEX looks and reaches you.
- *  - **Agents**: what agents run on and what they may use.
- *  - **Projects**: your projects and their lanes.
- *  - **Computers**: your computers and what is on them.
+ *  - your name on top: the account and updates for every computer
+ *  - **Your computers**: anything that belongs to one computer
+ *  - **You**: how DAEX looks and reaches you
+ *  - **Agents**: how agents talk, what runs them and what they may use
+ *  - **Projects**: your projects, their lanes and their disk space
+ *  - **More**: rarely opened
+ *
+ * `docs/features/onboarding-and-settings/settings-map.md` has the one-line
+ * rule for each page. Read it before you add a setting.
  */
-export type SettingsGroupId = "overview" | "you" | "agents" | "projects" | "computers";
+export type SettingsGroupId = "top" | "you" | "agents" | "projects" | "more";
 
 export type SettingsTab = {
   id: SettingsTabId;
@@ -101,10 +94,10 @@ export type SettingsTab = {
   description?: string;
   group: SettingsGroupId;
   /**
-   * Pages that share one sidebar row, under this name. The page's title line
-   * switches between them. Each stays a real tab, so its links never change.
+   * The page this one opens from. It has no sidebar row of its own, Back goes
+   * to the parent, and it stays a real tab, so its links never change.
    */
-  family?: string;
+  parent?: SettingsTabId;
 };
 
 export type SettingsGroup = {
@@ -115,20 +108,20 @@ export type SettingsGroup = {
 
 /** Render order. */
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
-  { id: "overview", label: null },
+  { id: "top", label: null },
   { id: "you", label: "You" },
   { id: "agents", label: "Agents" },
   { id: "projects", label: "Projects" },
-  { id: "computers", label: "Computers" },
+  { id: "more", label: "More" },
 ] as const;
 
 /**
  * Pages about one machine that another machine can be picked for, with
- * `?machine=<id>`: Providers and Android devices (their pickers) and Machines
- * (a machine's own page).
+ * `?machine=<id>`: Providers and the simulator pages (their pickers) and Your
+ * computers (a computer's own page).
  * Absent means This computer.
  */
-export const MACHINE_SETTINGS_TAB_IDS: readonly SettingsTabId[] = ["agents", "android", "apple", "machines"];
+export const MACHINE_SETTINGS_TAB_IDS: readonly SettingsTabId[] = ["agents", "simulators", "android", "apple", "machines"];
 
 export function isMachineSettingsTab(tab: SettingsTabId): boolean {
   return MACHINE_SETTINGS_TAB_IDS.includes(tab);
@@ -156,10 +149,11 @@ export function isEveryCopySettingsTab(tab: SettingsTabId): boolean {
 }
 
 /**
- * Pages about This computer and only it: its screen (Appearance), its browser,
- * its keys, its service (Advanced) and its overview (General). Another machine's own settings are on its Machines page.
+ * Pages read on This computer and only it: its screen (Appearance), its
+ * browser, its keys, its service (Repair & reset) and the top page. Another
+ * computer's own settings are on its page under Your computers.
  */
-export const THIS_COMPUTER_ONLY_TAB_IDS: readonly SettingsTabId[] = ["general", "appearance", "browser", "keyboard", "passwords", "advanced"];
+export const THIS_COMPUTER_ONLY_TAB_IDS: readonly SettingsTabId[] = ["general", "appearance", "browser", "keyboard", "advanced"];
 
 export function isThisComputerOnlyTab(tab: SettingsTabId): boolean {
   return THIS_COMPUTER_ONLY_TAB_IDS.includes(tab);
@@ -169,7 +163,7 @@ export function isThisComputerOnlyTab(tab: SettingsTabId): boolean {
  * You pages that follow no machine at all: the account's own data, read
  * through this desktop's brain. They show no "settings for <remote>" banner.
  */
-export const ACCOUNT_ONLY_TAB_IDS: readonly SettingsTabId[] = ["ade-mcp", "ade-cloud", "sharing", "projects", "integrations"];
+export const ACCOUNT_ONLY_TAB_IDS: readonly SettingsTabId[] = ["ade-mcp", "ade-cloud", "sharing", "projects", "integrations", "passwords"];
 
 export function isAccountOnlyTab(tab: SettingsTabId): boolean {
   return ACCOUNT_ONLY_TAB_IDS.includes(tab);
@@ -197,45 +191,39 @@ export function isMachineSelectableSettingsTab(tab: SettingsTabId): boolean {
 }
 
 export const SETTINGS_TABS: readonly SettingsTab[] = [
-  // No description on General, Account, Providers and Computers: the page's own
-  // contents say what it is.
-  { id: "general", label: "General", group: "overview" },
+  // The sidebar draws this row as the person's picture and name.
+  { id: "general", label: "Account & updates", group: "top" },
+  { id: "machines", label: "Your computers", group: "top" },
   // Shown only to an account DAEX Cloud lets in: every entry on it is a DAEX
   // Cloud entry, and those exist only with access (`isSettingAvailable`).
-  { id: "ade-cloud", label: `${BRAND.CLOUD_NAME}`, description: "Your plan, cloud computers and lanes, and the sign-ins they use.", group: "overview" },
+  { id: "ade-cloud", label: `${BRAND.CLOUD_NAME}`, description: "Your plan, cloud computers and lanes, and the sign-ins they use.", group: "top" },
+
+  { id: "appearance", label: "Appearance", description: `How ${BRAND.NAME} looks.`, group: "you" },
+  { id: "notifications", label: "Notifications", description: `What ${BRAND.NAME} tells you, where, and when it stays quiet.`, group: "you" },
+  { id: "keyboard", label: "Keyboard", description: "Shortcuts, Quick slots and screen capture.", group: "you" },
+  { id: "stats", label: "Usage", description: "What you use and spend, and the most agents may spend.", group: "you" },
+
+  { id: "chat", label: "Chat", description: "How chats look, and what helps while you type.", group: "agents" },
+  { id: "voice", label: "Voice", description: "Talk to agents, or type with your voice.", group: "agents" },
+  { id: "agents", label: "Providers", group: "agents" },
+  { id: "integrations", label: "Integrations", description: `Apps and services your ${BRAND.NAME} agents can use.`, group: "agents" },
   // One MCP server for the account: one URL reaches every computer you
   // include. The id stays `ade-mcp`, so old links still land here.
-  { id: "ade-mcp", label: `${BRAND.NAME} MCP`, description: `Let AI apps like claude.ai, ChatGPT and Cursor use ${BRAND.NAME} on your computers.`, group: "overview" },
-
-  { id: "account", label: "Account", group: "you" },
-  { id: "stats", label: "Usage", description: "What you use and spend, and the most agents may spend.", group: "you" },
-  { id: "notifications", label: "Notifications", description: `What ${BRAND.NAME} tells you about running work, and where.`, group: "you" },
-  { id: "appearance", label: "Appearance", description: `How ${BRAND.NAME} looks.`, group: "you" },
-  { id: "keyboard", label: "Keyboard", description: "Shortcuts, Quick slots and screen capture.", group: "you" },
-
-  { id: "chat", label: "Chat", description: "How chats read, and what the composer does.", group: "agents" },
-  { id: "voice", label: "Voice", description: "Live voice calls and on-device dictation.", group: "agents" },
-  { id: "agents", label: "Providers", group: "agents" },
-  { id: "integrations", label: "Integrations", description: `Connect apps and services your ${BRAND.NAME} chats, bots, and devices use.`, group: "agents" },
-  // The account's vault, synced to every computer, read on this one (where
-  // "this computer only" secrets also show).
-  { id: "passwords", label: "Passwords & Secrets", description: "Agents use these but never see them.", group: "agents" },
+  { id: "ade-mcp", label: `${BRAND.NAME} MCP`, description: `Let AI apps like claude.ai, ChatGPT and Cursor use ${BRAND.NAME} on your computers.`, group: "agents" },
+  { id: "passwords", label: "Passwords & Secrets", description: "Agents use these but never see them. They follow your account.", group: "agents" },
   { id: "browser", label: "Browser", description: `Where links open, and how agents use the ${BRAND.NAME} browser.`, group: "agents" },
 
-  { id: "projects", label: "Projects", description: "Every project on your account, and its copy on each computer.", group: "projects", family: "Your projects" },
-  { id: "location", label: "Location", description: "Where this project lives, and anything that needs fixing there.", group: "projects", family: "Your projects" },
-  { id: "lanes-git", label: "Lanes", description: "How new lanes start, and every lane in this project.", group: "projects" },
-  { id: "sharing", label: "Sharing", description: "Manage lanes you share and lanes shared with you.", group: "projects" },
-  { id: "deleted", label: "Deleted & Archived", description: "Lanes and chats you deleted or archived, on every computer.", group: "projects" },
+  { id: "projects", label: "Your projects", description: "Every project on your account, and its copy on each computer.", group: "projects" },
+  { id: "location", label: "This project", description: "Its name, where it lives, and anything that needs fixing there.", group: "projects", parent: "projects" },
+  { id: "lanes-git", label: "Lanes & pull requests", description: "How new lanes start, what goes on a pull request, and your lanes.", group: "projects" },
+  { id: "sharing", label: "Sharing", description: "Who can open your lanes, and lanes shared with you.", group: "projects" },
+  { id: "deleted", label: "Deleted & Archived", description: "Lanes and chats to bring back, from every computer.", group: "projects" },
+  { id: "storage", label: "Disk space", group: "projects" },
 
-  { id: "machines", label: "Your computers", group: "computers" },
-  { id: "storage", label: "Disk space", description: `The space this project takes, and what ${BRAND.NAME} cleans up on its own.`, group: "computers" },
-  // Each Mac has its own simulators. Values are filed under this device's
-  // account scope so its brain can read them (see accountSettingsSync).
-  { id: "apple", label: "Apple devices", description: "Xcode, simulators and their disk space on each Mac.", group: "computers", family: "Simulators" },
-  // The Android SDK belongs to one machine, so the page follows the picked one.
-  { id: "android", label: "Android devices", description: "The Android SDK and emulators on each computer.", group: "computers", family: "Simulators" },
-  { id: "advanced", label: "Advanced", description: `Sleep, terminal, the background service, the ${BRAND.CLI} command, reports and reset.`, group: "computers" },
+  { id: "simulators", label: "Simulators", description: "What recordings and the phone panes show.", group: "more" },
+  { id: "apple", label: "iPhone simulators", description: "Xcode, simulators and their disk space on each Mac.", group: "more", parent: "simulators" },
+  { id: "android", label: "Android emulators", description: "The Android SDK and emulators on each computer.", group: "more", parent: "simulators" },
+  { id: "advanced", label: "Repair & reset", description: `The service behind ${BRAND.NAME}, the ${BRAND.CLI} command, reports and reset.`, group: "more" },
 ] as const;
 
 /**
@@ -251,7 +239,7 @@ export const DEFAULT_SETTINGS_TAB: SettingsTabId = "general";
  * Where `/account` lands inside a project. The standalone account page is
  * kept for surfaces with no project (welcome, projectless chats).
  */
-export const ACCOUNT_SETTINGS_ROUTE = "/settings?tab=account";
+export const ACCOUNT_SETTINGS_ROUTE = "/settings?tab=general";
 
 export type SettingEntry = {
   /** Stable dotted id, `<tab>.<slug>`. Used by tests and telemetry, not URLs. */
@@ -278,6 +266,8 @@ export type SettingEntry = {
   needsProject?: true;
   /** Only macOS has this capability; elsewhere nav, search and the palette never offer it. */
   macOnly?: true;
+  /** On a computer's own page (Your computers › one computer), so a link needs a computer: this one unless it names another. */
+  onMachinePage?: true;
 };
 
 /** A catalogue tile's anchor on the Integrations home: `#add-mcp-<entry id>`. */
@@ -305,10 +295,30 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // ── Account ──────────────────────────────────────────────────────────────
   {
     id: "account.profile",
-    label: "Account",
-    keywords: ["profile", "sign in", "sign out", "log out", "email", "avatar", "macs", "computers", "identity"],
-    tab: "account",
+    label: "Your account",
+    keywords: ["profile", "sign in", "sign out", "log out", "email", "avatar", "identity", "account", "google", "apple", "which account"],
+    tab: "general",
     anchor: "account-profile",
+    scope: "account",
+    web: "account",
+    group: "Account",
+  },
+  {
+    id: "account.sign-out",
+    label: "Sign out of this computer",
+    keywords: ["log out", "sign out", "leave", "switch account", "delete account", "remove account", "delete my account", "close account"],
+    tab: "general",
+    anchor: "account-sign-out",
+    scope: "account",
+    web: "account",
+    group: "Account",
+  },
+  {
+    id: "account.promo-code",
+    label: "Promo code",
+    keywords: ["promo", "coupon", "code", "gift", "invite code", "redeem", "credits", "invite a friend code"],
+    tab: "general",
+    anchor: "account-invite",
     scope: "account",
     web: "account",
     group: "Account",
@@ -316,24 +326,15 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // Desktop only: a browser can't read a computer's Tailscale or change its relay.
   {
     id: "account.privateNetwork",
-    label: "Connections",
-    keywords: ["tailscale", "tailnet", "magicdns", "https", "certificates", "relay", "ade relay", "turn off relay", "private", "network", "routes", "connection"],
-    tab: "account",
+    label: "Private network",
+    keywords: ["tailscale", "tailnet", "magicdns", "https", "certificates", "relay", "ade relay", "turn off relay", "private", "network", "routes", "connection", "connect", "reach my computer", "vpn"],
+    tab: "machines",
     anchor: "account-private-network",
     scope: "account",
     web: "hidden",
-    group: "Account",
+    group: "Connections",
   },
-  {
-    id: "account.computers",
-    label: "Your computers",
-    keywords: ["computers", "machines", "macs", "reconnect", "this computer", "account directory"],
-    tab: "account",
-    anchor: "account-computers",
-    scope: "account",
-    web: "account",
-    group: "Account",
-  },
+
 
   // ── Sharing ──────────────────────────────────────────────────────────────
   // Desktop only: the owner's share actions are user-only runtime actions the
@@ -341,7 +342,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "sharing.by-me",
     label: "Lanes you shared",
-    keywords: ["share", "sharing", "guest", "invite", "revoke", "remove access", "stop sharing", "collaborate", "access", "people with access", "shared by me"],
+    keywords: ["share", "sharing", "guest", "invite", "revoke", "remove access", "stop sharing", "collaborate", "access", "people with access", "shared by me", "share a lane", "share my lane"],
     tab: "sharing",
     anchor: "sharing-by-me",
     scope: "account",
@@ -374,7 +375,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "projects.list",
     label: "Your projects",
-    keywords: ["projects", "repositories", "repos", "copies", "computers", "folders", "where", "disk", "size", "space", "remove", "main copy", "last used"],
+    keywords: ["projects", "repositories", "repos", "copies", "computers", "folders", "where", "disk", "size", "space", "remove", "main copy", "last used", "project list", "remove project"],
     tab: "projects",
     anchor: "projects-list",
     scope: "account",
@@ -391,6 +392,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
       "instagram", "linkedin", "youtube", "outlook", "microsoft", "zoom", "hubspot",
       "salesforce", "trello", "messages", "contacts", "notes", "reminders", "mail", "location",
       "permissions", "read", "write", "delete", "where", "connector",
+      "connect gmail",
     ],
     tab: "integrations",
     anchor: "connect-apps",
@@ -454,7 +456,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "overview.glance",
-    label: "You and this machine",
+    label: "At a glance",
     keywords: ["summary", "status", "version", "disk", "free space", "lanes", "usage", "sign in", "dashboard"],
     tab: "general",
     anchor: "at-a-glance",
@@ -478,13 +480,14 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "general.quit-confirmation",
     label: "Ask before quitting",
-    keywords: ["quit", "close", "exit", "confirm", "background", "agents", "don't ask again"],
-    tab: "advanced",
+    keywords: ["quit", "close", "exit", "confirm", "background", "agents", "don't ask again", "stop asking to quit", "close app"],
+    tab: "machines",
+    onMachinePage: true,
     anchor: "quit-confirmation",
     scope: "machine",
     // The question is asked by the desktop app when it quits.
     web: "hidden",
-    group: "Background service",
+    group: "This computer",
   },
   {
     id: "storage.diagnostics",
@@ -499,7 +502,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "general.about",
     label: `${BRAND.NAME} version`,
-    keywords: ["version", "build", "license", "logs", "support", "about", "about ade", "update", "restart"],
+    keywords: ["version", "build", "license", "logs", "support", "about", "about ade", "check for updates", "new version", "what version", "latest version", "up to date"],
     tab: "general",
     anchor: "about",
     scope: "machine",
@@ -509,34 +512,34 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "general.update-track",
     label: "Update track",
-    keywords: ["stable", "beta", "track", "channel", "prerelease", "switch", "builds"],
+    keywords: ["stable", "beta", "track", "channel", "prerelease", "switch", "builds", "switch to beta", "get beta", "leave beta", "early access", "nightly"],
     tab: "general",
     anchor: "update-track",
-    scope: "machine",
+    scope: "account",
     // Switching installs a build on this computer.
     web: "hidden",
     group: "Version and updates",
   },
   {
     id: "general.auto-updates",
-    label: "Automatic updates",
-    keywords: ["update", "upgrade", "release", "channel", "version", "track", "stable", "beta", "update track"],
+    label: "Install updates",
+    keywords: ["update", "upgrade", "release", "channel", "version", "track", "stable", "beta", "update track", "auto update", "automatic updates", "update by itself", "when to update", "restart to update", "update now"],
     tab: "general",
     anchor: "auto-updates",
-    scope: "machine",
+    scope: "account",
     web: "hidden",
     group: "Version and updates",
   },
   {
     id: "general.update-other-machines",
-    label: "Updates on every machine",
-    keywords: ["update", "upgrade", "version", "machines", "computers", "remote", "update all", "restart"],
-    tab: "general",
+    label: "Updates on your computers",
+    keywords: ["update", "upgrade", "version", "machines", "computers", "remote", "update all", "restart", "update all computers", "update my other computer", "update remotely"],
+    tab: "machines",
     anchor: "update-other-machines",
     scope: "machine",
     // A browser cannot ask a machine to update itself.
     web: "hidden",
-    group: "Version and updates",
+    group: "Your computers",
   },
   {
     id: "general.ade-cli",
@@ -566,12 +569,12 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     id: "advanced.import-apps",
     label: "Import from another app",
     keywords: ["import", "migrate", "switch", "move", "transfer", "t3", "t3 code", "chats", "projects", "history"],
-    tab: "advanced",
+    tab: "projects",
     anchor: "import-apps",
     scope: "machine",
     // Reads another desktop app's files on this computer.
     web: "hidden",
-    group: "Import from another app",
+    group: "Your projects",
   },
   {
     id: "advanced.database-copies",
@@ -587,7 +590,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "general.reset",
     label: `Reset or uninstall ${BRAND.NAME}`,
-    keywords: ["reset", "uninstall", "remove", "wipe", "start over", "fresh install", "broken"],
+    keywords: ["reset", "uninstall", "remove", "wipe", "start over", "fresh install", "broken", "delete app", "remove app", "start again"],
     tab: "advanced",
     anchor: "reset-ade",
     scope: "machine",
@@ -598,44 +601,56 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // ── System → Machines ────────────────────────────────────────────────────
   {
     id: "machines.list",
-    label: "Machines",
-    keywords: ["computers", "machines", "remote", "status", "version", "track", "disk", "service", "online", "offline", "mac studio", "windows"],
+    label: "Your computers",
+    keywords: ["computers", "machines", "remote", "status", "version", "track", "disk", "service", "online", "offline", "mac studio", "windows", "rename computer", "forget computer", "remove computer", "add a computer", "pair", "reconnect", "lost laptop"],
     tab: "machines",
     anchor: "machines-list",
-    scope: "machine",
+    scope: "account",
     // A browser has no list of machines of its own to show.
+    web: "account",
+    group: "Your computers",
+  },
+  {
+    id: "machines.memory",
+    label: "Memory",
+    keywords: ["ram", "memory", "slow", "busy", "cpu", "what uses memory", "swap", "mac slow", "computer slow", "slow computer"],
+    tab: "advanced",
+    anchor: "memory",
+    scope: "machine",
     web: "hidden",
-    group: "Machines",
+    group: "Repair",
   },
 
   // ── Browser, Advanced, Keyboard ──────────────────────────────────────────────────────
   {
     id: "general.keep-awake",
-    label: "Keep this computer awake",
-    keywords: ["sleep", "awake", "lid", "idle", "power", "battery", "caffeinate", "pmset"],
-    tab: "advanced",
+    label: "Keep awake while agents work",
+    keywords: ["sleep", "awake", "lid", "idle", "power", "battery", "caffeinate", "pmset", "asleep", "falls asleep", "stay awake", "goes to sleep", "screen off", "clamshell"],
+    tab: "machines",
+    onMachinePage: true,
     anchor: "keep-awake",
     scope: "machine",
     // A browser holds no power lock and cannot read the machine's sleep
     // settings, so the write would resolve against nothing.
     web: "hidden",
-    group: "Sleep",
+    group: "This computer",
   },
   {
     id: "behaviour.terminal-shell",
-    label: "Default terminal shell",
-    keywords: ["shell", "terminal", "zsh", "bash", "fish", "powershell", "pwsh", "cmd", "git bash", "default shell"],
-    tab: "advanced",
+    label: "Terminal shell",
+    keywords: ["shell", "terminal", "zsh", "bash", "fish", "powershell", "pwsh", "cmd", "git bash", "default shell", "default terminal shell"],
+    tab: "machines",
+    onMachinePage: true,
     anchor: "terminal-shell",
     scope: "machine",
     // Read and saved through the machine's runtime, which a hosted tab drives too.
     web: "machine",
-    group: "Terminal",
+    group: "This computer",
   },
   {
     id: "general.capture-gesture",
-    label: "Capture with a key gesture",
-    keywords: ["screenshot", "capture", "screen", "gesture", "command", "ctrl", "window", "cto", "shortcut"],
+    label: "Screen capture",
+    keywords: ["screenshot", "capture", "screen", "gesture", "command", "ctrl", "window", "cto", "shortcut", "capture with a key gesture"],
     tab: "keyboard",
     anchor: "capture-gesture",
     scope: "machine",
@@ -670,25 +685,49 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: `${BRAND.NAME} browser`,
   },
   {
-    id: "general.browser-settings",
-    label: "Tabs, downloads and search",
-    // No "browser" here on purpose: the access entry already owns that word in
-    // search, and a second match reordered the command palette's thread results.
-    keywords: [
-      "tabs", "tab limit", "downloads", "download folder", "save", "directory",
-      "search engine", "address bar", "google", "duckduckgo", "bing", "kagi",
-      "certificate", "https", "self-signed", "trusted",
-    ],
+    id: "general.browser-downloads",
+    label: "Downloads go to",
+    keywords: ["downloads", "save files", "folder", "directory", "download folder"],
     tab: "browser",
-    anchor: "browser-settings",
+    anchor: "browser-download-folder",
     scope: "machine",
     web: "hidden",
-    group: `${BRAND.NAME} browser`,
+    group: "Browser",
+  },
+  {
+    id: "general.browser-search",
+    label: "Search engine",
+    keywords: ["google", "duckduckgo", "bing", "address bar", "search with"],
+    tab: "browser",
+    anchor: "browser-search-engine",
+    scope: "machine",
+    web: "hidden",
+    group: "Browser",
+  },
+  {
+    id: "general.browser-certificates",
+    label: "Certificates you trust",
+    keywords: ["certificate", "https", "self-signed", "ssl", "tls", "local site", "warning", "trusted certificates"],
+    tab: "browser",
+    anchor: "browser-trusted-certificates",
+    scope: "machine",
+    web: "hidden",
+    group: "Browser",
+  },
+  {
+    id: "general.browser-settings",
+    label: "Tabs for each project",
+    keywords: ["tabs", "tab limit", "how many tabs", "max tabs", "open tabs"],
+    tab: "browser",
+    anchor: "browser-tab-limit",
+    scope: "machine",
+    web: "hidden",
+    group: "Browser",
   },
   {
     id: "general.browser-auto-grant",
-    label: "Agents and site permissions",
-    keywords: ["camera", "microphone", "location", "geolocation", "permission", "auto", "approve"],
+    label: "Camera, microphone and location",
+    keywords: ["camera", "microphone", "location", "geolocation", "permission", "auto", "approve", "site permissions", "agents and site permissions"],
     tab: "browser",
     anchor: "browser-auto-grant",
     scope: "machine",
@@ -706,6 +745,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     scope: "account-repo",
     web: "hidden",
     group: "Project",
+  },
+  {
+    id: "location.copies",
+    label: "Copies of this project",
+    keywords: ["copies", "copy", "computers", "main copy", "remove copy", "folder"],
+    tab: "location",
+    anchor: "project-copies",
+    scope: "account-repo",
+    web: "hidden",
+    group: "This project",
   },
   {
     id: "general.project-location",
@@ -735,7 +784,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "appearance.theme",
     label: "Theme",
-    keywords: ["dark", "light", "dark mode", "light mode", "color", "accent", "import", "export", "vscode", "palette", "corners", "shadow", "backdrop", "scanlines", "serif", "monospace"],
+    keywords: ["dark", "light", "dark mode", "light mode", "color", "accent", "import", "export", "vscode", "palette", "corners", "shadow", "backdrop", "scanlines", "serif", "monospace", "black", "night mode", "colors"],
     tab: "appearance",
     anchor: "theme",
     scope: "machine",
@@ -764,8 +813,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.chat-font-size",
-    label: "Chat font size",
-    keywords: ["text size", "typography", "zoom", "bigger", "smaller"],
+    label: "Text size",
+    keywords: ["text size", "typography", "zoom", "bigger", "smaller", "chat font size", "chat text size", "font size"],
     tab: "chat",
     anchor: "chat-font-size",
     scope: "account",
@@ -774,8 +823,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.transcript-density",
-    label: "Transcript density",
-    keywords: ["compact", "comfortable", "spacious", "spacing"],
+    label: "Space between messages",
+    keywords: ["compact", "comfortable", "spacious", "spacing", "transcript density", "density"],
     tab: "chat",
     anchor: "transcript-density",
     scope: "account",
@@ -784,7 +833,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.chat-tint",
-    label: "Runtime color",
+    label: "Color of each agent",
     keywords: ["chat tint", "tint", "color", "colored mode", "runtime color"],
     tab: "chat",
     anchor: "chat-tint",
@@ -793,9 +842,19 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Transcript",
   },
   {
+    id: "appearance.chat-bubble",
+    label: "Your messages",
+    keywords: ["bubble", "gradient", "solid", "color", "colour", "my messages", "message bubble", "my bubble"],
+    tab: "chat",
+    anchor: "chat-bubble-fill",
+    scope: "account",
+    web: "browser",
+    group: "How chats look",
+  },
+  {
     id: "appearance.chat-corners",
-    label: "Chat corners",
-    keywords: ["radius", "rounded", "sharp", "soft", "geometry"],
+    label: "Corners",
+    keywords: ["radius", "rounded", "sharp", "soft", "geometry", "chat corners", "round corners"],
     tab: "chat",
     anchor: "chat-corners",
     scope: "account",
@@ -804,8 +863,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.code-block-copy",
-    label: "Code block copy button",
-    keywords: ["copy", "snippet", "float", "top", "bottom"],
+    label: "Copy button on code",
+    keywords: ["copy", "snippet", "float", "top", "bottom", "code block copy button"],
     tab: "chat",
     anchor: "code-block-copy-position",
     scope: "account",
@@ -834,13 +893,33 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.launch-prompt",
-    label: "Copy prompts to clipboard",
-    keywords: ["clipboard", "launch", "prompt", "new chat"],
+    label: "Copy each prompt I send",
+    keywords: ["clipboard", "launch", "prompt", "new chat", "copy prompts to clipboard"],
     tab: "chat",
     anchor: "chat-launch-clipboard",
     scope: "account",
     web: "browser",
     group: "Composer",
+  },
+  {
+    id: "appearance.prompt-history",
+    label: "Remind me about a copied prompt",
+    keywords: ["clipboard", "reminder", "copy reminder", "prompt history", "copied"],
+    tab: "chat",
+    anchor: "prompt-history",
+    scope: "account",
+    web: "browser",
+    group: "How chats look",
+  },
+  {
+    id: "appearance.new-chat-page",
+    label: "New chat page",
+    keywords: ["home", "empty chat", "greeting", "widgets", "start page", "prompt box", "layout", "blank page"],
+    tab: "chat",
+    anchor: "new-chat-page",
+    scope: "machine",
+    web: "browser",
+    group: "New chats and the grid",
   },
   {
     id: "chat.fast-mode",
@@ -859,8 +938,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.send-with-enter",
-    label: "Send with Enter",
-    keywords: ["enter", "return", "send", "new line", "composer", "shift enter"],
+    label: "Send with",
+    keywords: ["enter", "return", "send", "new line", "composer", "shift enter", "send with enter", "cmd enter", "command enter", "ctrl enter"],
     tab: "chat",
     anchor: "send-with-enter",
     scope: "account",
@@ -870,8 +949,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.prompt-suggestions",
-    label: "Next prompt suggestions",
-    keywords: ["suggest", "suggestion", "next prompt", "autocomplete", "tab", "follow up", "placeholder", "composer", "codex", "claude"],
+    label: "Suggest my next message",
+    keywords: ["suggest", "suggestion", "next prompt", "autocomplete", "tab", "follow up", "placeholder", "composer", "codex", "claude", "next prompt suggestions"],
     tab: "chat",
     anchor: "prompt-suggestions-codex",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -880,6 +959,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     // The setting is the host's project configuration, which the hosted client cannot write.
     web: "hidden",
     group: "Composer",
+  },
+  {
+    id: "chat.prompt-suggestions-claude",
+    label: "Suggest my next message in Claude chats",
+    keywords: ["suggest", "ghost text", "autocomplete", "claude", "next message", "next prompt suggestions in claude chats"],
+    tab: "chat",
+    anchor: "prompt-suggestions",
+    scope: "account",
+    web: "hidden",
+    group: "While you type",
+    needsProject: true,
   },
   {
     id: "keyboard.shortcuts",
@@ -927,8 +1017,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.smart-decisions",
-    label: "Smart decisions (Jev)",
-    keywords: ["jev", "opencode", "turn end", "question", "classifier", "bonus"],
+    label: "Smart helper",
+    keywords: ["jev", "opencode", "turn end", "question", "classifier", "bonus", "smart decisions", "ai helper"],
     tab: "chat",
     anchor: "smart-decisions",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -939,8 +1029,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.smart-chat-status",
-    label: "Waiting on you",
-    keywords: ["jev", "needs you", "question", "waiting", "cli", "status line", "turn end"],
+    label: "Tell when a chat waits on you",
+    keywords: ["jev", "needs you", "question", "waiting", "cli", "status line", "turn end", "waiting on you"],
     tab: "chat",
     anchor: "smart-chat-status",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -951,8 +1041,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.smart-plain-terminals",
-    label: "Also check plain terminals",
-    keywords: ["jev", "terminal", "shell", "waiting", "prompt", "privacy"],
+    label: "Check plain terminals too",
+    keywords: ["jev", "terminal", "shell", "waiting", "prompt", "privacy", "also check plain terminals"],
     tab: "chat",
     anchor: "smart-plain-terminals",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -963,8 +1053,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.smart-settle-nudge",
-    label: "Settle finished chats",
-    keywords: ["jev", "settle", "done", "finished", "idle"],
+    label: "Suggest settling finished chats",
+    keywords: ["jev", "settle", "done", "finished", "idle", "settle finished chats"],
     tab: "chat",
     anchor: "smart-settle-nudge",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -975,8 +1065,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.model-hint",
-    label: "Model and effort hint",
-    keywords: ["jev", "model hint", "effort", "suggest", "model", "opencode", "composer"],
+    label: "Suggest a model for a new chat",
+    keywords: ["jev", "model hint", "effort", "suggest", "model", "opencode", "composer", "model and effort hint"],
     tab: "chat",
     anchor: "model-hint",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -987,8 +1077,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.smart-palette",
-    label: "⌘K suggestions",
-    keywords: ["jev", "command palette", "cmd k", "suggested", "commands"],
+    label: "Suggest a command in ⌘K",
+    keywords: ["jev", "command palette", "cmd k", "suggested", "commands", "⌘k suggestions"],
     tab: "chat",
     anchor: "smart-palette",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -999,8 +1089,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.smart-lane-emoji",
-    label: "Lane emoji",
-    keywords: ["jev", "emoji", "lane", "icon"],
+    label: "Pick an emoji for a new lane",
+    keywords: ["jev", "emoji", "lane", "icon", "lane emoji"],
     tab: "chat",
     anchor: "smart-lane-emoji",
     // The same in every project on every computer (an `ai.chat.*` row).
@@ -1088,7 +1178,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "appearance.zoom",
     label: "Zoom",
-    keywords: ["bigger", "smaller", "scale", "size", "text size", "ui size"],
+    keywords: ["bigger", "smaller", "scale", "size", "text size", "ui size", "font size", "bigger font", "text too small", "everything bigger", "larger text"],
     tab: "appearance",
     anchor: "zoom",
     scope: "machine",
@@ -1117,13 +1207,13 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.focus-grid-chats",
-    label: "Focus grid chats per page",
-    keywords: ["focus", "grid", "tiles", "columns", "layout", "work", "screen size"],
-    tab: "appearance",
+    label: "Focus grid",
+    keywords: ["focus", "grid", "tiles", "columns", "layout", "work", "screen size", "focus grid chats per page", "chats per page"],
+    tab: "chat",
     anchor: "focus-grid-chats",
     scope: "machine",
     web: "browser",
-    group: "Interface",
+    group: "New chats and the grid",
   },
   {
     id: "appearance.terminal",
@@ -1137,9 +1227,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.apple-realistic-body",
-    label: "Realistic body",
-    keywords: ["apple", "simulator", "ios", "3d", "body", "mesh", "apple.realisticBody"],
-    tab: "apple",
+    label: "Draw the phone around the screen (iPhone)",
+    keywords: ["apple", "simulator", "ios", "3d", "body", "mesh", "apple.realisticBody", "realistic body"],
+    tab: "simulators",
     anchor: "apple-realistic-body",
     scope: "machine",
     web: "browser",
@@ -1147,9 +1237,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.apple-tap-rings",
-    label: "Tap rings in recordings",
-    keywords: ["apple", "simulator", "ios", "recording", "overlay", "tap", "apple.recordingOverlays.tapRings"],
-    tab: "apple",
+    label: "Show taps (iPhone)",
+    keywords: ["apple", "simulator", "ios", "recording", "overlay", "tap", "apple.recordingOverlays.tapRings", "tap rings in recordings"],
+    tab: "simulators",
     anchor: "apple-tap-rings",
     scope: "machine",
     web: "browser",
@@ -1157,9 +1247,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.apple-typed-badges",
-    label: "Typed text in recordings",
-    keywords: ["apple", "simulator", "ios", "recording", "overlay", "badge", "keyboard", "apple.recordingOverlays.keyBadges"],
-    tab: "apple",
+    label: "Show typed text (iPhone)",
+    keywords: ["apple", "simulator", "ios", "recording", "overlay", "badge", "keyboard", "apple.recordingOverlays.keyBadges", "typed text in recordings"],
+    tab: "simulators",
     anchor: "apple-typed-badges",
     scope: "machine",
     web: "browser",
@@ -1167,9 +1257,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "apple.auto-record",
-    label: "Record agent input",
-    keywords: ["apple", "simulator", "ios", "recording", "auto", "proof", "agent", "apple.autoRecordAgentInput"],
-    tab: "apple",
+    label: "Record when an agent drives (iPhone)",
+    keywords: ["apple", "simulator", "ios", "recording", "auto", "proof", "agent", "apple.autoRecordAgentInput", "record agent input"],
+    tab: "simulators",
     anchor: "apple-auto-record",
     scope: "machine",
     web: "browser",
@@ -1177,9 +1267,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.apple-remote-bitrate",
-    label: "Remote viewer bitrate cap",
-    keywords: ["apple", "simulator", "ios", "stream", "bitrate", "kbit", "remote", "apple.remoteBitrateKbpsCap"],
-    tab: "apple",
+    label: "Picture quality from another device (iPhone)",
+    keywords: ["apple", "simulator", "ios", "stream", "bitrate", "kbit", "remote", "apple.remoteBitrateKbpsCap", "remote viewer bitrate cap", "quality"],
+    tab: "simulators",
     anchor: "apple-remote-bitrate",
     scope: "machine",
     web: "browser",
@@ -1187,9 +1277,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "appearance.apple-recordings-warn",
-    label: "Recordings storage warning",
-    keywords: ["apple", "simulator", "ios", "recording", "storage", "disk", "warn", "apple.recordingsWarnBytes"],
-    tab: "apple",
+    label: "Warn about big recordings (iPhone)",
+    keywords: ["apple", "simulator", "ios", "recording", "storage", "disk", "warn", "apple.recordingsWarnBytes", "recordings storage warning"],
+    tab: "simulators",
     anchor: "apple-recordings-warn",
     scope: "machine",
     web: "browser",
@@ -1279,9 +1369,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "android.realistic-body",
-    label: "Realistic body",
-    keywords: ["android", "emulator", "3d", "body", "bare screen", "android.realisticBody"],
-    tab: "android",
+    label: "Draw the phone around the screen (Android)",
+    keywords: ["android", "emulator", "3d", "body", "bare screen", "android.realisticBody", "realistic body"],
+    tab: "simulators",
     anchor: "android-realistic-body",
     scope: "machine",
     // How the Android pane draws the device in this window, like Apple's.
@@ -1290,9 +1380,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "android.tap-rings",
-    label: "Tap rings in recordings",
-    keywords: ["android", "emulator", "recording", "overlay", "tap", "tapRings"],
-    tab: "android",
+    label: "Show taps (Android)",
+    keywords: ["android", "emulator", "recording", "overlay", "tap", "tapRings", "tap rings in recordings"],
+    tab: "simulators",
     anchor: "android-tap-rings",
     scope: "machine",
     // Kept by the machine that runs the emulator, written through the runtime.
@@ -1301,9 +1391,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "android.typed-badges",
-    label: "Typed text in recordings",
-    keywords: ["android", "emulator", "recording", "overlay", "badge", "keyboard", "keyBadges"],
-    tab: "android",
+    label: "Show typed text (Android)",
+    keywords: ["android", "emulator", "recording", "overlay", "badge", "keyboard", "keyBadges", "typed text in recordings"],
+    tab: "simulators",
     anchor: "android-typed-badges",
     scope: "machine",
     // Kept by the machine that runs the emulator, written through the runtime.
@@ -1312,9 +1402,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "android.auto-record",
-    label: "Record agent input",
-    keywords: ["android", "emulator", "recording", "auto", "auto-record", "no-record", "proof", "agent", "autoRecordAgentInput"],
-    tab: "android",
+    label: "Record when an agent drives (Android)",
+    keywords: ["android", "emulator", "recording", "auto", "auto-record", "no-record", "proof", "agent", "autoRecordAgentInput", "record agent input"],
+    tab: "simulators",
     anchor: "android-auto-record",
     scope: "machine",
     // Kept by the machine that runs the emulator, written through the runtime.
@@ -1323,9 +1413,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "android.remote-bitrate",
-    label: "Remote viewer bitrate cap",
-    keywords: ["android", "emulator", "stream", "bitrate", "kbit", "remote", "remoteBitrateKbpsCap"],
-    tab: "android",
+    label: "Picture quality from another device (Android)",
+    keywords: ["android", "emulator", "stream", "bitrate", "kbit", "remote", "remoteBitrateKbpsCap", "remote viewer bitrate cap", "quality"],
+    tab: "simulators",
     anchor: "android-remote-bitrate",
     scope: "machine",
     // Kept by the machine that runs the emulator, written through the runtime.
@@ -1334,9 +1424,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "android.recordings-warn",
-    label: "Recordings storage warning",
-    keywords: ["android", "emulator", "recording", "storage", "disk", "warn", "recordingsWarnBytes"],
-    tab: "android",
+    label: "Warn about big recordings (Android)",
+    keywords: ["android", "emulator", "recording", "storage", "disk", "warn", "recordingsWarnBytes", "recordings storage warning"],
+    tab: "simulators",
     anchor: "android-recordings-warn",
     scope: "machine",
     // Kept by the machine that runs the emulator, written through the runtime.
@@ -1354,11 +1444,12 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     // to both, because before this "accounts" and "api keys" matched nothing in
     // ⌘K and the only way in was already knowing which provider to open.
     keywords: [
-      "provider", "api key", "api keys", "keys", "byok", "stored key", "token", "openrouter",
+      "providers", "provider", "api key", "api keys", "keys", "byok", "stored key", "token", "openrouter",
       "anthropic", "openai", "claude", "codex", "auth", "model",
       "account", "accounts", "provider accounts", "second account", "another account",
       "multiple accounts", "instance", "switch account", "default account", "smart balance",
       "endpoint", "base url", "custom provider",
+      "default model", "add api key", "change model", "ai provider", "log in to claude", "subscription",
     ],
     tab: "agents",
     anchor: "ai-providers",
@@ -1547,7 +1638,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     id: "agents.scheduled-work",
     label: "Pause all scheduled work",
     keywords: ["background work", "jobs", "cron", "wakeup", "loop", "schedule", "pause"],
-    tab: "notifications",
+    tab: "chat",
     anchor: "scheduled-work",
     // Pauses every project on every computer.
     scope: "account",
@@ -1558,7 +1649,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "agents.budget",
     label: "Spend cap",
-    keywords: ["budget", "cost", "limit", "dollars", "spend", "cap", "block", "warn"],
+    keywords: ["budget", "cost", "limit", "dollars", "spend", "cap", "block", "warn", "spending limit", "spend limit", "limit spending", "max spend", "daily limit"],
     tab: "stats",
     anchor: "budget-cap",
     // The account's, per repository (`shared/spendCap.ts`); a folder with no
@@ -1579,9 +1670,10 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.continue-after-restart",
-    label: "Continue chats after restarts",
-    keywords: ["resume", "restart", "update", "crash", "reboot", "pick up", "continue", "auto resume"],
-    tab: "chat",
+    label: "Continue chats after a restart",
+    keywords: ["resume", "restart", "update", "crash", "reboot", "pick up", "continue", "auto resume", "chats after update"],
+    tab: "machines",
+    onMachinePage: true,
     // The same anchor it had under Notifications › Scheduled work, so links
     // made then still land: a `#hash` names the card and wins over `?tab=`.
     anchor: "continue-after-restart",
@@ -1589,7 +1681,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     // that machine's brain when it decides a resume.
     scope: "machine",
     web: "hidden",
-    group: "Restarts",
+    group: "This computer",
   },
   {
     id: "chat.voice-conversations",
@@ -1610,8 +1702,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // hold them.
   {
     id: "lanes-git.lanes",
-    label: "Your lanes",
-    keywords: ["lanes", "stale", "merged", "done", "archive", "bulk", "clean up", "worktree", "dirty", "unpushed", "running"],
+    label: "Every lane",
+    keywords: ["lanes", "stale", "merged", "done", "archive", "bulk", "clean up", "worktree", "dirty", "unpushed", "running", "your lanes", "lane list", "old lanes", "delete lanes", "archive lanes"],
     tab: "lanes-git",
     anchor: "lane-list",
     scope: "machine-repo",
@@ -1620,8 +1712,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.usage",
-    label: "Storage",
-    keywords: ["space", "size", "clean", "reclaim", "gb", "free", "disk", "storage", "usage", "clean up safely"],
+    label: "What takes room",
+    keywords: ["space", "size", "clean", "reclaim", "gb", "free", "disk", "storage", "usage", "clean up safely", "disk full", "free up space", "disk space", "running out of space", "storage full", "what takes space", "folder size", "clear cache", "clear caches", "whole computer", "all projects"],
     tab: "storage",
     anchor: "storage",
     scope: "machine-repo",
@@ -1630,8 +1722,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.chat-history",
-    label: "Chat & terminal history",
-    keywords: ["compress", "gzip", "transcripts", "old chats", "archived chats", "settled chats", "cold storage", "shrink", "db compression", "history size"],
+    label: "Chats and terminals on disk",
+    keywords: ["compress", "gzip", "transcripts", "old chats", "archived chats", "settled chats", "cold storage", "shrink", "db compression", "history size", "chat history size", "compress chats", "chat & terminal history"],
     tab: "storage",
     anchor: "storage-chat-history",
     scope: "machine-repo",
@@ -1650,8 +1742,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.provider-history",
-    label: "Provider history on this machine",
-    keywords: ["claude sessions", "codex sessions", ".claude", ".codex", "opencode", "droid", "cursor", "copilot", "grok", "session files", "cleanupPeriodDays", "provider storage", "agent history size"],
+    label: "History of your AI tools",
+    keywords: ["claude sessions", "codex sessions", ".claude", ".codex", "opencode", "droid", "cursor", "copilot", "grok", "session files", "cleanupPeriodDays", "provider storage", "agent history size", "provider history"],
     tab: "storage",
     anchor: "storage-provider-history",
     scope: "machine-repo",
@@ -1660,8 +1752,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "archive.items",
-    label: "Archived lanes, chats, and shells",
-    keywords: ["archive", "archived", "restore", "unarchive", "delete", "cleanup", "old", "lanes", "chats", "shells"],
+    label: "Archived lanes and chats",
+    keywords: ["archive", "archived", "restore", "unarchive", "delete", "cleanup", "old", "lanes", "chats", "shells", "archived chats"],
     tab: "deleted",
     anchor: "archive",
     scope: "machine-repo",
@@ -1675,6 +1767,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
       "recently deleted chats", "deleted lanes", "restore lane", "saved work", "uncommitted",
       "deleted chats", "recently deleted", "recover chat", "restore chat", "undo delete", "undelete",
       "reopen chat", "trash", "bin", "recycle", "deleted", "lost chat", "chat history", "bring back",
+      "undelete chat", "deleted by mistake", "get back",
     ],
     tab: "deleted",
     anchor: "recently-deleted",
@@ -1684,8 +1777,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.cleanups",
-    label: "Cleanup history",
-    keywords: ["cleanup", "freed", "maintenance", "journal", "reclaimed", "storage doctor", "search index", "vacuum", "duplicate transcripts", "database size"],
+    label: "Past cleanups",
+    keywords: ["cleanup", "freed", "maintenance", "journal", "reclaimed", "storage doctor", "search index", "vacuum", "duplicate transcripts", "database size", "cleanup history"],
     tab: "storage",
     anchor: "storage-cleanups",
     scope: "machine-repo",
@@ -1694,8 +1787,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.dev-tools",
-    label: "Outside this project",
-    keywords: ["xcode", "deriveddata", "simulator", "runtime", "emulator", "avd", "android", "disk", "space", "developer tools"],
+    label: "Xcode, simulators and emulators on disk",
+    keywords: ["xcode", "deriveddata", "simulator", "runtime", "emulator", "avd", "android", "disk", "space", "developer tools", "outside this project", "whole computer"],
     tab: "storage",
     anchor: "storage-dev-tools",
     scope: "machine-repo",
@@ -1714,8 +1807,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.archived-lanes",
-    label: "Free up space and delete archived lanes",
-    keywords: ["archived lanes", "archived", "free up space", "reclaim", "remove folder", "worktree", "delete after", "delete archived lanes", "auto delete", "local branch", "ask me", "automatically", "retention", "days"],
+    label: "Clean up archived lanes",
+    keywords: ["archived lanes", "archived", "reclaim", "remove folder", "worktree", "delete after", "delete archived lanes", "auto delete", "local branch", "ask me", "automatically", "retention", "days", "free up space and delete archived lanes", "remove archived lanes"],
     tab: "storage",
     anchor: "archived-lanes",
     scope: "machine-repo",
@@ -1734,32 +1827,43 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "storage.session-lifecycle",
-    label: "Settle chats when the lane's PR merges",
+    label: "Settle chats when a pull request merges",
     keywords: ["session lifecycle", "auto-settle", "auto settle", "settle", "settled", "chats", "session", "pr merges", "merged", "cleanup"],
-    tab: "storage",
+    tab: "lanes-git",
     anchor: "session-lifecycle",
     scope: "machine",
     web: "hidden",
-    group: "Cleanups",
+    group: "Pull requests",
+  },
+  {
+    id: "lanes-git.release-settled",
+    label: "Turn off what settled chats used",
+    keywords: ["settle", "settled", "stop servers", "stop shells", "release", "memory", "simulators", "terminals", "finished chats"],
+    tab: "lanes-git",
+    anchor: "release-settled-chats",
+    scope: "machine",
+    web: "hidden",
+    group: "Pull requests",
   },
   {
     id: "storage.project-files",
     label: "Project files",
     // DAEX-TRACKED-ADE: the `.ade` words find the page for a project that keeps `.ade/`.
     keywords: [".daex", ".daex folder", "daex folder", "fix .daex folder", ".ade", ".ade folder", "ade folder", "fix .ade folder", "folder", "repair", "session logs", "config", "local.yaml", "icon", "name", "repository", "root"],
-    tab: "storage",
+    tab: "location",
     anchor: "project",
     scope: "machine-repo",
     web: "hidden",
-    group: "Storage",
+    group: "Project files",
   },
   {
     id: "lanes-git.new-lane-start",
-    label: "New lanes start from",
+    label: "Start new lanes from",
     keywords: [
       "auto-create", "auto create", "new lane", "start", "base", "branch", "default branch", "main",
       "primary", "another branch", "develop", "on", "remote", "local", "fetch", "latest", "local copy",
       "uncommitted", "changes", "copy",
+      "new lanes start from", "base branch",
     ],
     tab: "lanes-git",
     anchor: "new-lane-start",
@@ -1773,6 +1877,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: [
       "branch name", "branch naming", "branch prefix", "prefix", "daex/", "ade/", "pattern", "naming scheme",
       "naming convention", "user", "username", "slug", "feature/", "rename branch",
+      "name of the branch", "name branches",
     ],
     tab: "lanes-git",
     anchor: "new-lane-branch-pattern",
@@ -1792,8 +1897,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "lanes-git.pr-chat-transcripts",
-    label: "PR chat transcripts",
-    keywords: ["pull request", "transcript", "attach", "review"],
+    label: "Attach the chat to pull requests",
+    keywords: ["pull request", "transcript", "attach", "review", "pr chat transcripts", "share chat on pr"],
     tab: "lanes-git",
     anchor: "pr-chat-transcripts",
     // Follows the account per repository (`projectConfigAccountLayer.ts`).
@@ -1803,8 +1908,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "lanes-git.pr-deeplink-footer",
-    label: `Open in ${BRAND.NAME} links on PRs`,
-    keywords: ["pull request", "pr", "open in daex", "open in ade", "footer", "deeplink", "link", "badge"],
+    label: `${BRAND.NAME} link on pull requests`,
+    keywords: ["pull request", "pr", "open in daex", "open in ade", "footer", "deeplink", "link", "badge", "open in daex links on prs"],
     tab: "lanes-git",
     anchor: "pr-deeplink-footer",
     scope: "account",
@@ -1837,7 +1942,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "integrations.github",
     label: "GitHub",
-    keywords: ["git", "gh", "pr", "pull request", "push", "commit", "cloud", "daex cloud", "token", "pat", "app", "auth", "webhook"],
+    keywords: ["git", "gh", "pr", "pull request", "push", "commit", "cloud", "daex cloud", "token", "pat", "app", "auth", "webhook", "github login", "sign in", "login", "connect", "connect github", "account"],
     tab: "integrations",
     anchor: "github-connection",
     scope: "machine",
@@ -1845,9 +1950,19 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "GitHub",
   },
   {
+    id: "integrations.github-mode",
+    label: `How ${BRAND.NAME} connects to GitHub`,
+    keywords: ["github app", "token", "cli", "gh", "connect mode", "personal access token"],
+    tab: "integrations",
+    anchor: "github-connect-mode",
+    scope: "machine",
+    web: "hidden",
+    group: "GitHub",
+  },
+  {
     id: "integrations.linear",
     label: "Linear",
-    keywords: ["issue", "ticket", "oauth", "sync", "workflow"],
+    keywords: ["issue", "ticket", "oauth", "sync", "workflow", "sign in", "connect"],
     tab: "integrations",
     anchor: "linear-connection",
     scope: "machine",
@@ -1857,7 +1972,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "integrations.jira",
     label: "Jira",
-    keywords: ["issue", "ticket", "atlassian", "api token", "jira cloud"],
+    keywords: ["issue", "ticket", "atlassian", "api token", "jira cloud", "sign in", "connect"],
     tab: "integrations",
     anchor: "jira-connection",
     scope: "machine",
@@ -1904,6 +2019,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: `${BRAND.CLOUD_NAME}`,
   },
   {
+    id: "ade-cloud.own-provider",
+    label: "Use your own cloud account",
+    keywords: ["bring your own", "byo", "aws", "own provider", "api key", "fly", "e2b", "modal"],
+    tab: "ade-cloud",
+    anchor: "cloud-own-provider",
+    scope: "account",
+    web: "account",
+    group: `${BRAND.CLOUD_NAME}`,
+  },
+  {
     id: "integrations.ade-cloud-spending",
     label: `${BRAND.CLOUD_NAME} lanes and computers`,
     keywords: ["machines", "computers", "cloud lanes", "disk", "free up space", "clear caches", "delete lane", "change size", "sleep", "awake", "idle"],
@@ -1928,7 +2053,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "ade-cloud.invite",
     label: `Invite friends to ${BRAND.CLOUD_NAME}`,
-    keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "earn hours", "earn credits"],
+    keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "earn hours", "earn credits", "invite a friend", "invite someone"],
     tab: "ade-cloud",
     anchor: "cloud-invite",
     // The account's invite link; the Work sidebar's invite pill lands here.
@@ -2001,12 +2126,13 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // ── Notifications ───────────────────────────────────────────────────────
   {
     id: "notifications.events",
-    label: "Events",
+    label: "What notifies you",
     keywords: ["activity", "policy",
       "notification", "alert", "turn complete", "question", "ci", "check",
       "review", "conflict", "desktop", "phone", "push", "silent", "matrix",
       "per project", "per machine", "per phone", "project", "computer", "iphone",
       "message", "daex notify", "ade notify", "automation", "goal", "background service",
+      "events", "which notifications", "too many notifications",
     ],
     tab: "notifications",
     anchor: "notification-events",
@@ -2026,8 +2152,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "notifications.focus-suppression",
-    label: `Quiet while ${BRAND.NAME} is focused`,
-    keywords: ["focus", "quiet", "suppress", "do not disturb", "dnd", "mute"],
+    label: `Quiet while you look at ${BRAND.NAME}`,
+    keywords: ["focus", "quiet", "suppress", "do not disturb", "dnd", "mute", "quiet while focused"],
     tab: "notifications",
     anchor: "focus-suppression",
     scope: "account",
@@ -2037,7 +2163,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "notifications.quiet-hours",
     label: "Quiet hours",
-    keywords: ["schedule", "night", "silent", "window", "sleep"],
+    keywords: ["schedule", "night", "silent", "window", "sleep", "do not disturb", "dnd", "at night", "stop notifications at night", "evening", "weekend", "mute at night"],
     tab: "notifications",
     anchor: "quiet-hours",
     scope: "account",
@@ -2046,8 +2172,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "notifications.phone",
-    label: "Phone notifications",
-    keywords: ["ios", "mobile", "push", "apns", "device"],
+    label: "Send to my phone",
+    keywords: ["ios", "mobile", "push", "apns", "device", "phone alerts", "phone notifications", "notify my phone", "iphone"],
     tab: "notifications",
     anchor: "phone-notifications",
     scope: "account",
@@ -2056,8 +2182,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "notifications.live-activities",
-    label: "Live Activities",
-    keywords: ["lock screen", "dynamic island", "ios", "widget"],
+    label: "Running agents on my lock screen",
+    keywords: ["lock screen", "dynamic island", "ios", "widget", "live activities"],
     tab: "notifications",
     anchor: "live-activities",
     scope: "account",
@@ -2066,8 +2192,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "notifications.escalation",
-    label: "Escalate to phone",
-    keywords: ["delay", "desktop first", "handoff", "escalation"],
+    label: "My phone gets it",
+    keywords: ["delay", "desktop first", "handoff", "escalation", "escalate to phone", "phone delay"],
     tab: "notifications",
     anchor: "phone-escalation",
     scope: "account",
@@ -2076,8 +2202,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "notifications.completion-sound",
-    label: "Completion chime",
-    keywords: ["sound", "audio", "chime", "bell", "volume", "done"],
+    label: "Sound when an agent finishes",
+    keywords: ["sound", "audio", "chime", "bell", "volume", "done", "completion chime", "too loud", "quieter", "mute sound", "turn off sound", "noise"],
     tab: "notifications",
     anchor: "agent-completion-sound",
     scope: "account",
@@ -2099,8 +2225,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   // ── Activity ─────────────────────────────────────────────────────────────
   {
     id: "activity.sounds",
-    label: "Activity sounds",
-    keywords: ["sound", "audio", "cue", "chime", "attention"],
+    label: "Sound when something needs you",
+    keywords: ["sound", "audio", "cue", "chime", "attention", "activity sounds"],
     tab: "notifications",
     anchor: "activity-sounds",
     scope: "account",
@@ -2109,8 +2235,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "activity.hide-details",
-    label: "Hide previews",
-    keywords: ["privacy", "redact", "private", "content", "summary", "preview"],
+    label: "Hide what agents say",
+    keywords: ["privacy", "redact", "private", "content", "summary", "preview", "hide previews"],
     tab: "notifications",
     anchor: "activity-hide-details",
     scope: "account",
@@ -2129,8 +2255,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "activity.machines",
-    label: "Machines",
-    keywords: ["activity", "notify", "machine", "mute", "silence", "mac", "device", "per-machine"],
+    label: "One project, computer or phone",
+    keywords: ["activity", "notify", "machine", "mute", "silence", "mac", "device", "per-machine", "machines", "mute one computer"],
     tab: "notifications",
     anchor: "activity-machines",
     scope: "account",
@@ -2153,7 +2279,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "passwords.secrets",
     label: "Saved secrets",
-    keywords: ["secret", "secrets", "api key", "token", "env", ".env", "environment", "variable", "project", "vault", "credential", "keychain"],
+    keywords: ["secret", "secrets", "api key", "token", "env", ".env", "environment", "variable", "project", "vault", "credential", "keychain", "add secret", "env file"],
     tab: "passwords",
     anchor: "passwords-secrets",
     scope: "account",
@@ -2166,6 +2292,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["activity", "history", "used", "filled", "sign in", "audit"],
     tab: "passwords",
     anchor: "passwords-activity",
+    scope: "account",
+    web: "hidden",
+    group: "Passwords & Secrets",
+  },
+  {
+    id: "passwords.settings",
+    label: "Vault settings",
+    keywords: ["cloud", "turn off", "reset vault", "delete all", "stop using", "this computer"],
+    tab: "passwords",
+    anchor: "passwords-settings",
     scope: "account",
     web: "hidden",
     group: "Passwords & Secrets",
@@ -2189,7 +2325,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "stats.usage",
     label: "Usage & spend",
-    keywords: ["cost", "tokens", "pacing", "budget", "stats", "usage"],
+    keywords: ["cost", "tokens", "pacing", "budget", "stats", "usage", "how much did i spend", "spent", "how much", "money", "weekly limit", "limits", "charts"],
     tab: "stats",
     anchor: "ade-usage",
     scope: "account",
@@ -2221,13 +2357,14 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "ade-mcp.computers",
-    label: "Computers AI apps can reach",
+    label: "AI apps can use it",
     keywords: ["mcp", "machines", "computers", "include", "leave out", "exclude", "online", "answering", "not answering", "offline"],
-    tab: "ade-mcp",
+    tab: "machines",
+    onMachinePage: true,
     anchor: "ade-mcp-computers",
     scope: "account",
     web: "hidden",
-    group: `${BRAND.NAME} MCP`,
+    group: "This computer",
   },
   {
     id: "ade-mcp.connections",
@@ -2236,6 +2373,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "ade-mcp",
     anchor: "ade-mcp-connections",
     scope: "account",
+    web: "hidden",
+    group: `${BRAND.NAME} MCP`,
+  },
+  {
+    id: "ade-mcp.activity",
+    label: "What AI apps did",
+    keywords: ["activity", "log", "history", "calls", "audit", "used"],
+    tab: "ade-mcp",
+    anchor: "ade-mcp-activity",
+    scope: "machine",
     web: "hidden",
     group: `${BRAND.NAME} MCP`,
   },
@@ -2284,12 +2431,19 @@ export const LEGACY_TAB_ALIASES: Readonly<Record<string, SettingsTabId>> = {
   project: "location",
   "project-location": "location",
   context: "advanced",
+  repair: "advanced",
+  reset: "advanced",
+  simulator: "simulators",
+  emulators: "simulators",
   // MCP servers moved into Integrations.
   mcp: "integrations",
   "mcp-servers": "integrations",
-  sync: "account",
-  devices: "account",
-  "multi-device": "account",
+  // Account became the top page; the computers have their own page.
+  account: "general",
+  profile: "general",
+  sync: "machines",
+  devices: "machines",
+  "multi-device": "machines",
   github: "integrations",
   linear: "integrations",
   jira: "integrations",
@@ -2363,10 +2517,14 @@ export const LEGACY_HASH_ALIASES: Readonly<Record<string, string>> = {
   "github-connection": "integrations.github",
   "linear-connection": "integrations.linear",
   "pr-chat-transcripts": "lanes-git.pr-chat-transcripts",
-  // `session-lifecycle` is still a live anchor (Project → Disk space → Rules → Chats).
+  // `session-lifecycle` is still a live anchor (Lanes & pull requests).
   // Reset ADE lived inside the About card (#1410) before it got its own section.
   "about.reset": "general.reset",
-  "auto-updates": "general.auto-updates",
+  // The two install switches became one choice.
+  "auto-updates-only-when-idle": "general.auto-updates",
+  // The computers left the Account page for Your computers.
+  "account-computers": "machines.list",
+  "your-computers": "machines.list",
   // Overview's two cards became General.
   overview: "overview.attention",
   // Moved out of Notifications when Activity got its own tab.
@@ -2374,6 +2532,8 @@ export const LEGACY_HASH_ALIASES: Readonly<Record<string, string>> = {
   "hide-previews": "activity.hide-details",
   // Ready machines were removed (Cloud 5): a new lane gets its own computer. Their old link opens the lanes and computers.
   "cloud-ready": "integrations.ade-cloud-spending",
+  // Legacy Browser settings anchor.
+  "browser-settings": "general.browser-settings",
 };
 
 /** ADE Cloud's settings: they do not exist for an account not on its access list. */
@@ -2383,6 +2543,11 @@ export function isAdeCloudSettingEntry(entry: Pick<SettingEntry, "group">): bool
   return entry.group === ADE_CLOUD_SETTINGS_GROUP;
 }
 
+/** Entry ids in chips and `ade://settings/<id>` links that another entry took over. */
+const LEGACY_ENTRY_ALIASES: Readonly<Record<string, string>> = {
+  "account.computers": "machines.list",
+};
+
 const ENTRIES_BY_ID = new Map(SETTINGS_ENTRIES.map((entry) => [entry.id, entry]));
 const ENTRIES_BY_ANCHOR = new Map(SETTINGS_ENTRIES.map((entry) => [entry.anchor, entry]));
 
@@ -2391,7 +2556,7 @@ export function isSettingsTabId(value: string): value is SettingsTabId {
 }
 
 export function settingsEntryById(id: string): SettingEntry | null {
-  return ENTRIES_BY_ID.get(id) ?? null;
+  return ENTRIES_BY_ID.get(id) ?? ENTRIES_BY_ID.get(LEGACY_ENTRY_ALIASES[id] ?? "") ?? null;
 }
 
 /**
@@ -2452,7 +2617,9 @@ export function settingsScopeForAnchor(anchor: string): SettingScope | null {
 }
 
 export function settingsEntryPath(entry: SettingEntry, machineId?: string): `/${string}` {
-  const machine = machineId && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(machineId)}` : "";
+  // A card on a computer's own page needs a computer; the list has no such card.
+  const id = machineId ?? (entry.onMachinePage ? THIS_MACHINE_ID : null);
+  const machine = id && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(id)}` : "";
   return `/settings?tab=${entry.tab}${machine}#${entry.anchor}`;
 }
 
@@ -2470,39 +2637,13 @@ export function settingsEntryPath(entry: SettingEntry, machineId?: string): `/${
  * `machineId`: the computer a Computer page is about.
  */
 export function settingsRouteFor(entryId: string, machineId?: string): `/${string}` {
-  const entry = ENTRIES_BY_ID.get(entryId);
+  const entry = settingsEntryById(entryId);
   return entry ? settingsEntryPath(entry, machineId) : "/settings";
 }
 
 export function settingsTabLabel(tab: SettingsTabId): string {
   return SETTINGS_TABS.find((candidate) => candidate.id === tab)?.label ?? tab;
 }
-
-/**
- * Score an entry against a search query. Returns null when it doesn't match.
- * Lower is better: label prefix beats label substring beats keyword hit.
- * The word "ade" also searches as "daex" (`brandSearchQueries`).
- */
-export function scoreSettingsEntry(entry: SettingEntry, query: string): number | null {
-  const q = query.trim().toLowerCase();
-  if (!q) return 0;
-  let best: number | null = null;
-  for (const variant of brandSearchQueries(q)) {
-    const score = scoreSettingsEntryFor(entry, variant);
-    if (score !== null && (best === null || score < best)) best = score;
-  }
-  return best;
-}
-
-function scoreSettingsEntryFor(entry: SettingEntry, q: string): number | null {
-  const label = entry.label.toLowerCase();
-  if (label.startsWith(q)) return 0;
-  if (label.includes(q)) return 1;
-  if (entry.group.toLowerCase().includes(q)) return 2;
-  if (entry.keywords.some((keyword) => keyword.toLowerCase().includes(q))) return 3;
-  return null;
-}
-
 
 /**
  * Where a setting sits, as the sidebar names it: `Providers › Studio › AI
@@ -2534,117 +2675,4 @@ export function settingsEntryLabel(entry: SettingEntry, machineName?: string | n
  */
 export function isComputerSettingsEntry(entry: SettingEntry): boolean {
   return isMachineSelectableSettingsTab(entry.tab);
-}
-
-// Words a question carries that say nothing about which setting: "how do I
-// change my provider settings" is a search for "provider".
-const FIND_STOP_WORDS = new Set([
-  "a", "an", "and", "are", "can", "change", "do", "does", "edit", "for", "find", "how", "i", "in", "is", "it",
-  "manage", "me", "my", "of", "on", "or", "set", "setting", "settings", "the", "to", "turn", "up", "where",
-  "which", "with", "you", "your", "off", "configure", "ade", "daex", "page", "option", "options",
-]);
-
-// The words people use for what the manifest calls something else.
-const FIND_SYNONYMS: Record<string, string> = {
-  login: "sign in",
-  logins: "sign in",
-  signin: "sign in",
-  logout: "sign out",
-  key: "api key",
-  keys: "api key",
-  sleep: "awake",
-  // "DAEX Cloud" (or the old "ADE Cloud") is a product, not the stop word
-  // "ade" plus "cloud": alone, "cloud" is a fragment of Cloudflare and
-  // Cloudinary and finds them first.
-  "daex-cloud": "daex cloud",
-};
-
-function findWords(query: string): string[] {
-  return query
-    .toLowerCase()
-    .replace(/\b(?:ade|daex)[\s-]+cloud\b/g, "daex-cloud")
-    .split(/[^a-z0-9.+-]+/)
-    .map((word) => word.replace(/^[.+-]+|[.+-]+$/g, ""))
-    .filter((word) => word.length > 1 && !FIND_STOP_WORDS.has(word))
-    .map((word) => FIND_SYNONYMS[word] ?? word);
-}
-
-/** `providers` finds `provider`, `notifications` finds `notification`. */
-function wordHits(haystack: string, word: string): boolean {
-  // "pr" and "ui" are words, not fragments: inside "provider" they mean nothing.
-  if (word.length <= 3) return wholeWordHits(haystack, word);
-  if (haystack.includes(word)) return true;
-  return word.length > 3 && word.endsWith("s") && haystack.includes(word.slice(0, -1));
-}
-
-function wholeWordHits(haystack: string, word: string): boolean {
-  return ` ${haystack.replace(/[^a-z0-9]+/g, " ")} `.includes(` ${word.replace(/[^a-z0-9]+/g, " ")} `);
-}
-
-type FindRow = { entry: SettingEntry; label: string; tab: string; group: string; keywords: string };
-
-let findRows: FindRow[] | null = null;
-
-function findIndex(): FindRow[] {
-  findRows ??= SETTINGS_ENTRIES.map((entry) => ({
-    entry,
-    label: entry.label.toLowerCase(),
-    tab: settingsTabLabel(entry.tab).toLowerCase(),
-    group: entry.group.toLowerCase(),
-    keywords: entry.keywords.join(" ").toLowerCase(),
-  }));
-  return findRows;
-}
-
-/**
- * Settings for a question in plain words, best first — what `ade settings
- * find` prints. Unlike `scoreSettingsEntry` (one phrase, for the palette), each
- * word is matched on its own and filler words are dropped, so "how do I manage
- * my providers" finds Providers. A word few settings mention ("dark") counts
- * for more than one many do ("mode"). Every entry is searched: whether a
- * client can show it is that client's call, and its chip says so.
- */
-export function findSettingsEntries(
-  query: string,
-  limit = 3,
-  excluded?: (entry: SettingEntry) => boolean,
-): SettingEntry[] {
-  const words = findWords(query);
-  if (words.length === 0) return [];
-  const rows = excluded ? findIndex().filter((row) => !excluded(row.entry)) : findIndex();
-  const rarity = new Map<string, number>();
-  for (const word of words) {
-    const count = rows.filter((row) => wordHits(`${row.label} ${row.tab} ${row.group} ${row.keywords}`, word)).length;
-    rarity.set(word, count === 0 ? 0 : 1 + Math.log(rows.length / count));
-  }
-  const scored: Array<{ entry: SettingEntry; matched: number; score: number; index: number }> = [];
-  rows.forEach((row, index) => {
-    let score = 0;
-    let matched = 0;
-    for (const word of words) {
-      // A word that IS the page's name ("providers") names the page; then a
-      // word in the card's own title, its page, its section, its search terms.
-      const hit = row.tab === word || row.tab === `${word}s` ? 10
-        // The whole word in the title beats it inside another word: "cloud"
-        // is ADE Cloud's before it is Cloudflare's.
-        : wholeWordHits(row.label, word) ? 9
-          : wordHits(row.label, word) ? 8
-            : wordHits(row.tab, word) ? 5
-              : wordHits(row.group, word) ? 3
-                : wordHits(row.keywords, word) ? 2
-                  : 0;
-      if (hit > 0) matched += 1;
-      score += hit * (rarity.get(word) ?? 0);
-    }
-    // Most of the question has to land on the card, not one stray word.
-    if (matched === 0 || matched * 2 < words.length) return;
-    scored.push({ entry: row.entry, matched, score, index });
-  });
-  // More of the question beats a louder part of it; within a page, the
-  // manifest's order is the page's order, so its first card leads.
-  scored.sort((left, right) => right.matched - left.matched || right.score - left.score || left.index - right.index);
-  // A card that answers fewer of the words than the best one is noise: "pr
-  // chat transcripts" is one card, not three.
-  const best = scored[0]?.matched ?? 0;
-  return scored.filter((row) => row.matched === best).slice(0, Math.max(1, limit)).map((row) => row.entry);
 }

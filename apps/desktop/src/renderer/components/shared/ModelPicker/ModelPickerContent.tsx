@@ -293,11 +293,22 @@ export type ModelPickerContentProps = {
   /** The account's day of DAEX Free Models, for the bar on their list. Null: an older server, or none to show. */
   adeFreeUsage?: CloudFreeModelsUsage | null;
   /**
-   * The chat runs where OpenCode is always there (a new chat on ADE Cloud):
-   * never "OpenCode needed", and no probe of the picker's machine for free
-   * models.
+   * `ModelPicker`'s own: the models come from the account, so nothing here
+   * asks the picker's machine (which may be asleep), and no page offers a
+   * download or a refresh there. OpenCode is always there on DAEX Cloud.
    */
-  openCodeAssumed?: boolean;
+  modelsFromAccount?: boolean;
+  accountModels?: AccountModelsSource | null;
+};
+
+/** What a resting DAEX Cloud computer's picker needs beside its model ids. */
+export type AccountModelsSource = {
+  /** Reads the computer's saved list from the account. The picker calls it when it opens. Answers whether that list is whole. */
+  read: () => Promise<boolean>;
+  /** The first read is on its way, for a moment only: the rows below are not the computer's yet. */
+  loading: boolean;
+  /** The account got an OpenRouter key after the computer saved its list. */
+  openRouterAfterStart: boolean;
 };
 
 /** How the ADE Free Models rows are held in the list (`ModelPickerContentProps.adeFreeLock`). */
@@ -359,7 +370,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   adeFreeModelIds = NO_ADE_FREE_MODELS,
   adeFreeLock = null,
   adeFreeUsage = null,
-  openCodeAssumed = false,
+  modelsFromAccount = false,
+  accountModels = null,
 }: ModelPickerContentProps) {
   // hidePermissionRail is currently a forward-compat hook (see prop docs).
   // Reference it so unused-var lint stays quiet, and so future code paths
@@ -374,12 +386,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const { authOnly, toggleAuthOnly } = useAuthOnlyFilter();
   const hasExternalAuthStatus = Boolean(providerAuthStatus && Object.keys(providerAuthStatus).length > 0);
   const internalAuth = useProviderAuthStatus({
+    enabled: !modelsFromAccount,
     loadStatus: !hasExternalAuthStatus,
     ...(allowCliOnlyModels ? { allowCliOnlyModels: true } : {}),
     ...(runtimePin ? { runtimePin } : {}),
   });
 
-  const { status: freeModels, refresh: refreshFreeModelsMachine } = useFreeModelsStatus(runtimePin, !openCodeAssumed);
+  const { status: freeModels, refresh: refreshFreeModelsMachine } = useFreeModelsStatus(runtimePin, !modelsFromAccount);
   const recentSet = useMemo(() => new Set(recents), [recents]);
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
 
@@ -397,8 +410,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // window.
   const opencodeBinaryInstalled = internalAuth.opencodeBinaryInstalled;
   const opencodeBinaryKnown = internalAuth.binaryProbed;
-  /** The probe answered and OpenCode is not on the machine (never where OpenCode is assumed). */
-  const opencodeMissing = !openCodeAssumed && opencodeBinaryKnown && !opencodeBinaryInstalled;
+  /** The probe answered and OpenCode is not on the machine. */
+  const opencodeMissing = !modelsFromAccount && opencodeBinaryKnown && !opencodeBinaryInstalled;
   const isOpencodeRequiredFamily = useCallback(
     (family: ProviderFamily): family is "opencode" | "ollama" | "lmstudio" =>
       family === "opencode" || family === "ollama" || family === "lmstudio",
@@ -666,7 +679,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       pool = opencodeMissing ? [] : expandedModels.filter(isFreeModel);
     } else {
       const family = railSelectionFamily(selection);
-      pool = expandedModels.filter((m) => pickerFamilyForModel(m) === family).filter(filterAvailable);
+      // DAEX Free Models run in OpenCode, but they are not OpenCode's own: their page is Free.
+      pool = expandedModels
+        .filter((m) => pickerFamilyForModel(m) === family && !isAdeFreeModelId(m.id))
+        .filter(filterAvailable);
     }
 
     if (searchActive) {
@@ -991,6 +1007,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         onRequestClose();
         return;
       }
+      if (accountModels?.loading && !searchActive) return;
       if (harnessesActive) {
         if (handleHarnessListKeyDown(event)) return;
         // Enter on a focused Custom row is that button's own activation; the
@@ -1044,6 +1061,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       visibleModels,
       harnessesActive,
       handleHarnessListKeyDown,
+      accountModels?.loading,
+      searchActive,
     ],
   );
 
@@ -1226,6 +1245,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // the download, before any sign-in prompt. Not mounted for a ready provider.
   const showToolGateBanner =
     activeProviderFamily != null
+    && !modelsFromAccount
     && !activeUnsupportedReason
     && !isEmpty
     && !familyIsReady(activeProviderFamily)
@@ -1241,12 +1261,15 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // Which providers are spreading new chats across their accounts. Read once
   // per mount; the setting only changes from Settings, which is not open at the
   // same time as the picker.
-  const smartBalanceProviders = useSmartBalanceProviders();
+  const smartBalanceProviders = useSmartBalanceProviders(!modelsFromAccount);
   const smartBalanceFamily = activeProviderFamily ? SMART_BALANCE_FAMILIES[activeProviderFamily] : undefined;
   const smartBalanceNote =
     smartBalanceFamily && smartBalanceProviders.has(smartBalanceFamily.provider)
       ? `Smart balance is on for ${smartBalanceFamily.label}`
       : null;
+  const panelNote = accountModels?.openRouterAfterStart && activeProviderFamily === "opencode"
+    ? "OpenRouter models appear after the computer starts"
+    : smartBalanceNote;
 
   // Sticky "Currently using" detection — show when active row is not in the visible window.
   const activeRowVisibleRef = useRef(true);
@@ -1441,9 +1464,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
           {/* One muted line, and nothing else: the picker still lists every
               model and still honours an explicit pick. This only says which
               account a new chat would start on. */}
-          {smartBalanceNote ? (
+          {panelNote ? (
             <div className="shrink-0 px-3.5 pb-1 text-[10px] leading-tight text-muted-fg/60">
-              {smartBalanceNote}
+              {panelNote}
             </div>
           ) : null}
 
@@ -1505,17 +1528,21 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               />
             ) : null}
 
-            {isEmpty && freeActive ? (
+            {accountModels?.loading && !searchActive ? (
+              <div role="status" className="flex h-full min-h-[120px] items-center justify-center text-[11px] text-muted-fg/60">
+                Loading models…
+              </div>
+            ) : isEmpty && freeActive ? (
               <FreeModelsEmptyState
                 // One instance per machine: its re-read belongs to one machine.
                 key={runtimePin?.key ?? "tab"}
                 runtimePin={runtimePin}
-                // Where OpenCode is assumed (ADE Cloud), no download and no reload of this machine's list.
-                opencodeInstalled={openCodeAssumed ? true : opencodeBinaryKnown ? opencodeBinaryInstalled : null}
-                catalogRefreshing={openCodeAssumed ? false : activeProviderRefreshing}
-                catalogRefreshFailed={openCodeAssumed ? false : activeProviderRefreshFailed}
+                // With the account's models, no download and no reload of this machine's list.
+                opencodeInstalled={modelsFromAccount ? true : opencodeBinaryKnown ? opencodeBinaryInstalled : null}
+                catalogRefreshing={activeProviderRefreshing}
+                catalogRefreshFailed={activeProviderRefreshFailed}
                 onReady={refreshFreeModelsMachine}
-                {...(onProviderRailSelect && !openCodeAssumed ? { onRefresh: () => onProviderRailSelect("opencode", { force: true }) } : {})}
+                {...(onProviderRailSelect ? { onRefresh: () => onProviderRailSelect("opencode", { force: true }) } : {})}
               />
             ) : isEmpty ? (
               <ModelPickerEmptyState
@@ -1523,6 +1550,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 searchActive={searchActive}
                 opencodeBinaryInstalled={opencodeBinaryInstalled}
                 opencodeBinaryKnown={opencodeBinaryKnown}
+                modelsFromAccount={modelsFromAccount}
                 refreshingProvider={activeProviderRefreshing ? activeRefreshProvider : null}
                 refreshErrorProvider={activeProviderRefreshFailed ? activeRefreshProvider : null}
                 onRetryRefresh={activeProviderFamily && onProviderRailSelect

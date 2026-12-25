@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { GithubLogo } from "@phosphor-icons/react";
 import { Banner } from "../ui/notice";
-import { ModernRow, ModernRows, ModernSection, SettingsSelect, SettingsToggle } from "./primitives";
+import { ModernRow, SettingsSelect, SettingsToggle } from "./primitives";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { captureError } from "../../../shared/sentry/capture";
 import { saveProjectLocalConfig } from "../../lib/projectLocalConfig";
@@ -26,7 +26,11 @@ const CHECK_INTERVALS = [
 /** What `prPollingService` uses when nothing is set. */
 const DEFAULT_CHECK_SECONDS = 60;
 
-export function PrChatTranscriptsSection() {
+/**
+ * What pull requests carry and how often they are checked: read once here,
+ * drawn by `PullRequestRows` and `PullRequestCheckRow`.
+ */
+export function usePullRequestSettings() {
   // Follows the ADE account for this repository; read and saved through the
   // machine the page shows.
   const { pin } = useSettingsMachineScope();
@@ -41,6 +45,7 @@ export function PrChatTranscriptsSection() {
   const [deeplinkFooterDefaultSaved, setDeeplinkFooterDefaultSaved] = useState(false);
   const [deeplinkFooterByComputer, setDeeplinkFooterByComputer] = useState<Record<string, boolean>>({});
   const [checkSeconds, setCheckSeconds] = useState(DEFAULT_CHECK_SECONDS);
+  const [checkSecondsRead, setCheckSecondsRead] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const pinKey = pin?.key ?? null;
@@ -50,6 +55,7 @@ export function PrChatTranscriptsSection() {
     let cancelled = false;
     setTranscriptGistsEnabled(null);
     setDeeplinkFooterEnabled(null);
+    setCheckSecondsRead(false);
     setLoadFailed(false);
     Promise.resolve()
       .then(() => window.ade.projectConfig.get(requirePin(pin)))
@@ -58,6 +64,7 @@ export function PrChatTranscriptsSection() {
         setTranscriptGistsEnabled(snapshot.effective.github?.prTranscriptGists?.enabled === true);
         setDeeplinkFooterEnabled(snapshot.effective.github?.prDeeplinkFooter !== false);
         setCheckSeconds(snapshot.effective.github?.prPollingIntervalSeconds ?? DEFAULT_CHECK_SECONDS);
+        setCheckSecondsRead(true);
       })
       .catch((error: unknown) => {
         captureError(error, {
@@ -252,98 +259,112 @@ export function PrChatTranscriptsSection() {
     ? CHECK_INTERVALS
     : [{ value: String(checkSeconds), label: `${checkSeconds} seconds` }, ...CHECK_INTERVALS];
 
+  const reload = () => setAttempt((value) => value + 1);
+  return {
+    pin,
+    reload,
+    loadFailed,
+    actionError,
+    busy: configBusy,
+    computers,
+    accountUserId,
+    deeplinkFooterEnabled,
+    footerOn: (computerId: string) => deeplinkFooterByComputer[computerId] ?? deeplinkFooterDefault,
+    setDeeplinkFooter: handleToggleDeeplinkFooter,
+    setDeeplinkFooterOn: handleToggleDeeplinkFooterComputer,
+    transcriptGistsEnabled,
+    setTranscriptGists: handleToggleTranscriptGists,
+    checkSeconds: checkSecondsRead ? checkSeconds : null,
+    checkOptions,
+    setCheckSeconds: handleCheckSeconds,
+  };
+}
+
+export type PullRequestSettings = ReturnType<typeof usePullRequestSettings>;
+
+/** What a pull request carries: the link back to DAEX, and the chats behind it. */
+export function PullRequestRows({ settings }: { settings: PullRequestSettings }) {
+  const { pin, busy, computers, accountUserId, deeplinkFooterEnabled, footerOn, transcriptGistsEnabled } = settings;
   return (
-    <ModernSection
-      group="Pull requests"
-      title="Pull requests"
-      hint={`Chat links on pull requests, and how often ${BRAND.NAME} checks them.`}
-    >
-      <AccountSettingNotices pin={pin} keys={PR_ACCOUNT_KEYS} onResolved={() => setAttempt((value) => value + 1)} />
-      {actionError ? (
-        <Banner layout="inline" model={{ id: "pr-settings-error", tone: "error", title: actionError }} />
+    <>
+      <AccountSettingNotices pin={pin} keys={PR_ACCOUNT_KEYS} onResolved={settings.reload} />
+      {settings.actionError ? (
+        <Banner layout="inline" model={{ id: "pr-settings-error", tone: "error", title: settings.actionError }} />
       ) : null}
-      <ModernRows>
-        {loadFailed ? (
+      {settings.loadFailed ? (
+        <ModernRow
+          title="Couldn't read the pull request settings"
+          control={<button type="button" className="ade-modern-btn" data-size="sm" onClick={settings.reload}>Try again</button>}
+        />
+      ) : (
+        <>
           <ModernRow
-            title="Couldn't load this setting"
+            anchor="pr-deeplink-footer"
+            title={`${BRAND.NAME} link on pull requests`}
+            hint={`Adds "Open in ${BRAND.NAME}" to pull requests made or linked here.`}
             control={(
-              <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => setAttempt((value) => value + 1)}>
-                Try again
-              </button>
+              <>
+                {accountUserId && computers.length > 1 ? (
+                  <WhereButton
+                    setting={`${BRAND.NAME} link on pull requests`}
+                    computers={computers}
+                    on={computers.filter((c) => footerOn(c.id)).map((c) => c.id)}
+                    notes={Object.fromEntries(computers.filter((c) => !footerOn(c.id)).map((c) => [c.id, "Off"]))}
+                    onToggle={(id, on) => { void settings.setDeeplinkFooterOn(id, on); }}
+                    disabled={busy || deeplinkFooterEnabled === null}
+                  />
+                ) : null}
+                <SettingsToggle
+                  label={`${BRAND.NAME} link on pull requests`}
+                  checked={deeplinkFooterEnabled !== false}
+                  disabled={busy || deeplinkFooterEnabled === null}
+                  onChange={(enabled) => { void settings.setDeeplinkFooter(enabled); }}
+                />
+              </>
             )}
           />
-        ) : (
-          <>
-            <ModernRow
-              anchor="pr-deeplink-footer"
-              title={`Open in ${BRAND.NAME} links on PRs`}
-              hint={`Adds an "Open in ${BRAND.NAME}" footer to pull requests created or linked from ${BRAND.NAME}.`}
-              control={(
-                <div className="flex items-center gap-2">
-                  {accountUserId && computers.length > 1 ? (
-                    <WhereButton
-                      setting={`Open in ${BRAND.NAME} links on PRs`}
-                      computers={computers}
-                      on={computers.filter((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) !== false).map((c) => c.id)}
-                      notes={Object.fromEntries(
-                        computers
-                          .filter((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) === false)
-                          .map((c) => [c.id, "Off"]),
-                      )}
-                      onToggle={(id, on) => { void handleToggleDeeplinkFooterComputer(id, on); }}
-                      disabled={configBusy || deeplinkFooterEnabled === null}
-                    />
-                  ) : null}
-                  <SettingsToggle
-                    label={`Include "Open in ${BRAND.NAME}" footer links when creating or linking PRs.`}
-                    checked={deeplinkFooterEnabled !== false}
-                    disabled={configBusy || deeplinkFooterEnabled === null}
-                    onChange={(enabled) => { void handleToggleDeeplinkFooter(enabled); }}
-                  />
-                </div>
-              )}
-            />
-            <ModernRow
-              anchor="pr-chat-transcripts"
-              title="Transcript links on PRs"
-              hint="Published as secret gists: anyone with the link can read them. Chat turns only, never terminal logs."
-              control={
-                <SettingsToggle
-                  label={`Attach ${BRAND.NAME} chat transcript links when creating or linking PRs.`}
-                  checked={transcriptGistsEnabled === true}
-                  disabled={configBusy || transcriptGistsEnabled === null}
-                  onChange={(enabled) => { void handleToggleTranscriptGists(enabled); }}
-                />
-              }
-            >
-              {/* Only mount the detail block when it has something to say, so the
-                  row doesn't grow an empty band under it. */}
-              {transcriptGistsEnabled ? (
-                <div className="ade-modern-note">
-                  <GithubLogo size={14} weight="fill" />
-                  <span>Needs the gist scope on your GitHub sign-in (Gists read and write for fine-grained tokens).</span>
-                </div>
-              ) : null}
-            </ModernRow>
-          </>
-        )}
-        {loadFailed ? null : (
           <ModernRow
-            anchor="pr-check-interval"
-            title="Check pull requests every"
-            hint="Used while GitHub isn't sending live updates."
+            anchor="pr-chat-transcripts"
+            title="Attach the chat to pull requests"
+            hint="A link to a secret gist: anyone with the link can read the chat. Terminal output is never in it."
             control={(
-              <SettingsSelect
-                ariaLabel="Check pull requests every"
-                value={String(checkSeconds)}
-                options={checkOptions}
-                disabled={configBusy || transcriptGistsEnabled === null}
-                onChange={(value) => void handleCheckSeconds(Number(value))}
+              <SettingsToggle
+                label="Attach the chat to pull requests"
+                checked={transcriptGistsEnabled === true}
+                disabled={busy || transcriptGistsEnabled === null}
+                onChange={(enabled) => { void settings.setTranscriptGists(enabled); }}
               />
             )}
-          />
-        )}
-      </ModernRows>
-    </ModernSection>
+          >
+            {transcriptGistsEnabled ? (
+              <div className="ade-modern-note">
+                <GithubLogo size={14} weight="fill" />
+                <span>Your GitHub sign-in needs the gist scope (Gists: read and write, on a fine-grained token).</span>
+              </div>
+            ) : null}
+          </ModernRow>
+        </>
+      )}
+    </>
+  );
+}
+
+export function PullRequestCheckRow({ settings }: { settings: PullRequestSettings }) {
+  if (settings.loadFailed) return null;
+  return (
+    <ModernRow
+      anchor="pr-check-interval"
+      title="Check pull requests every"
+      hint="Used while GitHub isn't sending live updates."
+      control={(
+        <SettingsSelect
+          ariaLabel="Check pull requests every"
+          value={String(settings.checkSeconds ?? DEFAULT_CHECK_SECONDS)}
+          options={settings.checkOptions}
+          disabled={settings.busy || settings.checkSeconds === null}
+          onChange={(value) => void settings.setCheckSeconds(Number(value))}
+        />
+      )}
+    />
   );
 }

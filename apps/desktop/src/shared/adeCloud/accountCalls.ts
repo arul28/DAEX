@@ -12,8 +12,8 @@
  * - No call returns a secret value: `accountSecrets` lists names only.
  */
 
-import { CloudApiError, type CloudApiClient } from "../cloudApiClient";
-import type { CloudMentionSnapshot } from "../cloudMentionSnapshot";
+import { CloudApiError, type CloudApiClient, type CloudMentionAnswer } from "../cloudApiClient";
+import { isCloudTierId, type CloudTierId } from "../cloudTiers";
 import {
   ACCOUNT_MODEL_FAVORITE_ID_MAX,
   ACCOUNT_MODEL_FAVORITES_MAX,
@@ -79,8 +79,8 @@ export type AdeCloudAccountCall =
   | { call: "savedSession"; machineKey: string; sessionId: string }
   /** A resting lane's saved Git summary and changed file list (`GET /cloud/git/:m/:lane`). Wakes nothing. */
   | { call: "gitSummary"; machineKey: string; laneId: string }
-  /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`). */
-  | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null }
+  /** The `@` menu a resting computer saved for one project (`cloudMentionSnapshot.ts`), or with `part` only its models. */
+  | { call: "mentionSnapshot"; machineKey: string; projectKey: string; laneId?: string | null; since?: number | null; part?: "models" }
   | { call: "linearQuery"; origin: string; op: CloudLinearOp; vars?: Record<string, unknown> }
   | { call: "jiraSearch"; origin: string; jql: string; fields?: string[]; maxResults?: number; nextPageToken?: string | null }
   | { call: "jiraIssue"; origin: string; key: string }
@@ -91,7 +91,7 @@ export type AdeCloudAccountCall =
   | { call: "macView"; instanceId: string; control?: boolean }
   /** Starts a scout's DAEX Cloud computer (`POST /cloud/launches`, `kind: "bot"`). Works on web with no local brain. */
   /** `messageId`: the id of the first message it starts for, when the person wrote one. */
-  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null }
+  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null; /** The size picked for it; left out: Small. */ sizeId?: CloudTierId | null }
   /** Reads a launch's live stage progress (`GET /cloud/launches/:id`). */
   | { call: "botLaunchStatus"; launchId: string }
   /** A scout's launch in progress or just failed (`GET /cloud/launches?botId=`), so a reopened page shows it again. */
@@ -134,7 +134,7 @@ export type AdeCloudAccountResults = {
   changeModelFavorites: AccountModelFavorites | null;
   savedSession: CloudSessionCopy | null;
   gitSummary: CloudGitSummary | null;
-  mentionSnapshot: { unchanged: true; savedAt: number } | { unchanged?: false; snapshot: CloudMentionSnapshot } | null;
+  mentionSnapshot: CloudMentionAnswer | null;
   linearQuery: CloudLinearQueryResult | null;
   jiraSearch: CloudJiraSearchResult | null;
   jiraIssue: CloudJiraIssueResult | null;
@@ -342,6 +342,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
         projectKey: required(call.projectKey, ORIGIN_MAX, "repository"),
         laneId: call.laneId ? id(call.laneId, "lane") : null,
         since: typeof call.since === "number" && Number.isFinite(call.since) ? call.since : null,
+        ...(call.part === "models" ? { part: call.part } : {}),
       });
     case "linearQuery": {
       const op = typeof call.op === "string" && (CLOUD_LINEAR_OPS as readonly string[]).includes(call.op) ? call.op as CloudLinearOp : null;
@@ -380,6 +381,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
         launchId,
         kind: "bot",
         bot: { botId: call.botId, name, projectOrigin: projectOrigin ?? null },
+        ...(isCloudTierId(call.sizeId) ? { sizeId: call.sizeId } : {}),
         ...(messageId ? { adProof: { chatId: launchId, messageId } } : {}),
       });
     }

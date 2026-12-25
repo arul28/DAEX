@@ -505,6 +505,7 @@ import type {
   AppMenuCommand,
   AppZoomCommand,
   AutoUpdatePreferences,
+  AutoUpdatePreferencesPatch,
   KeepAwakeFixResult,
   KeepAwakeLevel,
   KeepAwakeSnapshot,
@@ -6713,6 +6714,8 @@ const adeBridge = {
     // Which desktop this is, for requests addressed to the screen that sent
     // the chat's last message. Synchronous: event handlers compare against it.
     desktopClientId,
+    screenSharingStatus: bindInvoke<"off" | "view" | "control">(IPC.appScreenSharingStatus),
+    manageScreenSharing: bindInvoke<void>(IPC.appManageScreenSharing),
     // Also synchronous, and for the same reason: the shell header decides
     // whether to draw a channel badge (and whether to raise the early-build
     // notice) at first paint. Stable is the overwhelmingly common answer and
@@ -15344,13 +15347,13 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.accountStatus),
     startLogin: (): Promise<AdeAccountLoginStart> =>
       ipcRenderer.invoke(IPC.accountStartLogin),
-    pollLogin: (args: { sessionId: string }): Promise<AdeAccountLoginPoll> =>
+    pollLogin: (args: { sessionId: string; connectScreens?: boolean }): Promise<AdeAccountLoginPoll> =>
       ipcRenderer.invoke(IPC.accountPollLogin, args),
     cancelLogin: (args: { sessionId: string }): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountCancelLogin, args),
     startDeviceLogin: (): Promise<AdeAccountDeviceLoginStart> =>
       ipcRenderer.invoke(IPC.accountStartDeviceLogin),
-    pollDeviceLogin: (args: { sessionId: string }): Promise<AdeAccountDeviceLoginPoll> =>
+    pollDeviceLogin: (args: { sessionId: string; connectScreens?: boolean }): Promise<AdeAccountDeviceLoginPoll> =>
       ipcRenderer.invoke(IPC.accountPollDeviceLogin, args),
     cancelDeviceLogin: (args: { sessionId: string }): Promise<AdeAccountStatus> =>
       ipcRenderer.invoke(IPC.accountCancelDeviceLogin, args),
@@ -17099,8 +17102,8 @@ const adeBridge = {
     ipcRenderer.invoke(IPC.updateGetState),
   updateGetPreferences: (): Promise<AutoUpdatePreferences> =>
     ipcRenderer.invoke(IPC.updateGetPreferences),
-  updateSetPreferences: (preferences: AutoUpdatePreferences): Promise<AutoUpdatePreferences> =>
-    ipcRenderer.invoke(IPC.updateSetPreferences, preferences),
+  updateSetPreferences: (patch: AutoUpdatePreferencesPatch): Promise<AutoUpdatePreferences> =>
+    ipcRenderer.invoke(IPC.updateSetPreferences, patch),
   updateGetInstallImpact: (): Promise<UpdateInstallImpact> =>
     ipcRenderer.invoke(IPC.updateGetInstallImpact),
   updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }): Promise<boolean> =>

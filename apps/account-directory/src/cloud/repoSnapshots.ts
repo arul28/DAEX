@@ -1,6 +1,6 @@
 import { GIT_ORIGIN } from "../artifacts/contract";
 import { hostedRepoGuard } from "./repositoryAddresses";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,

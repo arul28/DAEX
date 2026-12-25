@@ -3,6 +3,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { handleLinearAgentRequest, routeLinearAgentSessionEvent } from "../src/linearAgent";
 import { encryptLinearAgentToken, importLinearAgentTokenKey, linearAgentGraphql } from "../src/linearAgentCore";
 import type { RelayEnv } from "../src/relay";
+import { sqliteD1 } from "./sqliteD1";
 
 const ACCOUNT_ISSUER = "https://clerk.linear-agent.test";
 const ACCOUNT_CLIENT = "linear-agent-desktop";
@@ -27,134 +28,7 @@ async function accountToken(accountId: string): Promise<string> {
     .sign(signingKey);
 }
 
-type AgentSession = {
-  session_id: string;
-  org_id: string;
-  issue_id: string | null;
-  issue_identifier: string | null;
-  creator_linear_user_id: string | null;
-  routed_account_id: string | null;
-  claimed_by_machine_id: string | null;
-  claimed_at: string | null;
-  route_reason: string;
-  created_at: string;
-  updated_at: string;
-};
-
-class AgentStatement {
-  private values: unknown[] = [];
-
-  constructor(private readonly sql: string, private readonly db: AgentDatabase) {}
-
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
-  }
-
-  async first<T>(): Promise<T | null> {
-    return this.db.first<T>(this.sql, this.values);
-  }
-
-  async run(): Promise<{ success: boolean; meta: { changes: number } }> {
-    return { success: true, meta: { changes: this.db.run(this.sql, this.values) } };
-  }
-}
-
-class AgentDatabase {
-  install: Record<string, unknown> | null = null;
-  members: Array<{ org_id: string; linear_user_id: string; account_id: string }> = [];
-  sessions = new Map<string, AgentSession>();
-  holdInstallReads = false;
-  installReadCount = 0;
-  private releaseInstallReads!: () => void;
-  readonly bothInstallReads = new Promise<void>((resolve) => { this.releaseInstallReads = resolve; });
-
-  prepare(sql: string): AgentStatement {
-    return new AgentStatement(sql, this);
-  }
-
-  async first<T>(sql: string, values: unknown[]): Promise<T | null> {
-    if (sql.includes("from linear_agent_installs")) {
-      const install = this.install ? { ...this.install } : null;
-      if (this.holdInstallReads) {
-        this.installReadCount += 1;
-        if (this.installReadCount === 2) this.releaseInstallReads();
-        await this.bothInstallReads;
-      }
-      return install as T | null;
-    }
-    if (sql.includes("from linear_agent_members")) {
-      const member = this.members.find((row) => row.org_id === values[0] && row.linear_user_id === values[1]);
-      return member ? ({ account_id: member.account_id } as T) : null;
-    }
-    if (sql.includes("from linear_agent_sessions")) {
-      const session = this.sessions.get(String(values[0]));
-      return session ? ({ ...session } as T) : null;
-    }
-    return null;
-  }
-
-  run(sql: string, values: unknown[]): number {
-    if (sql.includes("update linear_agent_sessions")) {
-      this.applyClaim(values);
-      return 1;
-    }
-    if (sql.includes("update linear_agent_installs")) {
-      const install = this.install;
-      if (!install) return 0;
-      if (sql.includes("set updated_at = ?")) {
-        const [updatedAt, orgId, accessToken, refreshToken, previousUpdatedAt] = values;
-        if (install.org_id !== orgId || install.access_token_enc !== accessToken
-          || install.refresh_token_enc !== refreshToken || install.updated_at !== previousUpdatedAt) return 0;
-        install.updated_at = updatedAt;
-        return 1;
-      }
-      if (sql.includes("set access_token_enc = null")) {
-        const [updatedAt, orgId, accessToken, refreshToken, originalUpdatedAt] = values;
-        if (install.org_id !== orgId || install.access_token_enc !== accessToken
-          || install.refresh_token_enc !== refreshToken || install.updated_at !== originalUpdatedAt) return 0;
-        Object.assign(install, { access_token_enc: null, refresh_token_enc: null, expires_at: null, updated_at: updatedAt });
-        return 1;
-      }
-      const [accessToken, refreshToken, expiresAt, updatedAt, orgId, previousAccess, previousRefresh, previousUpdatedAt] = values;
-      if (install.org_id !== orgId || install.access_token_enc !== previousAccess
-        || install.refresh_token_enc !== previousRefresh || install.updated_at !== previousUpdatedAt) return 0;
-      Object.assign(install, { access_token_enc: accessToken, refresh_token_enc: refreshToken, expires_at: expiresAt, updated_at: updatedAt });
-      return 1;
-    }
-    if (!sql.includes("insert or ignore into linear_agent_sessions")) return 0;
-    const [sessionId, orgId, issueId, issueIdentifier, creatorId, accountId, reason, at] = values;
-    if (this.sessions.has(String(sessionId))) return 0;
-    this.sessions.set(String(sessionId), {
-      session_id: String(sessionId),
-      org_id: String(orgId),
-      issue_id: issueId == null ? null : String(issueId),
-      issue_identifier: issueIdentifier == null ? null : String(issueIdentifier),
-      creator_linear_user_id: creatorId == null ? null : String(creatorId),
-      routed_account_id: accountId == null ? null : String(accountId),
-      claimed_by_machine_id: null,
-      claimed_at: null,
-      route_reason: String(reason),
-      created_at: String(at),
-      updated_at: String(at),
-    });
-    return 1;
-  }
-
-  applyClaim(values: unknown[]): void {
-    const [machineId, now, updatedAt, sessionId, accountId, holder, staleBefore] = values.map(String);
-    const session = this.sessions.get(sessionId!);
-    if (!session || session.routed_account_id !== accountId) return;
-    const mayClaim = !session.claimed_by_machine_id
-      || session.claimed_by_machine_id === holder
-      || !session.claimed_at
-      || session.claimed_at < staleBefore!;
-    if (!mayClaim) return;
-    session.claimed_by_machine_id = machineId!;
-    session.claimed_at = now!;
-    session.updated_at = updatedAt!;
-  }
-}
+const SEEDED_AT = "2026-09-29T12:00:00.000Z";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -166,17 +40,28 @@ describe("Linear agent session routing", () => {
     { name: "configured runner", memberAccountId: null, fallbackMode: "runner", runnerAccountId: "account-runner", expectedAccountId: "account-runner", expectedReason: "runner" },
     { name: "unrouted creator", memberAccountId: null, fallbackMode: "reply", runnerAccountId: null, expectedAccountId: null, expectedReason: "unrouted" },
   ])("routes a created session to the $name", async ({ memberAccountId, fallbackMode, runnerAccountId, expectedAccountId, expectedReason }) => {
-    const db = new AgentDatabase();
-    db.install = {
+    const db = sqliteD1();
+    db.insert("linear_agent_installs", {
       org_id: "org-1",
+      app_user_id: "linear-agent-app",
       access_token_enc: "encrypted-token",
       fallback_mode: fallbackMode,
       runner_account_id: runnerAccountId,
-    };
-    if (memberAccountId) db.members.push({ org_id: "org-1", linear_user_id: "linear-user-1", account_id: memberAccountId });
+      installed_at: SEEDED_AT,
+      updated_at: SEEDED_AT,
+    });
+    if (memberAccountId) {
+      db.insert("linear_agent_members", {
+        org_id: "org-1",
+        linear_user_id: "linear-user-1",
+        account_id: memberAccountId,
+        registered_at: SEEDED_AT,
+        last_seen_at: SEEDED_AT,
+      });
+    }
 
     const result = await routeLinearAgentSessionEvent(
-      { DB: db } as unknown as RelayEnv,
+      { DB: db.DB } as unknown as RelayEnv,
       "org-1",
       "created",
       {
@@ -186,11 +71,12 @@ describe("Linear agent session routing", () => {
           issue: { id: "issue-1", identifier: "ADE-123" },
         },
       },
-      "2026-09-29T12:00:00.000Z",
+      // The route also deletes sessions older than 90 days, so a fixed date would delete this one.
+      new Date().toISOString(),
     );
 
     expect(result).toMatchObject({ routed: expectedAccountId != null, ...(expectedAccountId ? { accountId: expectedAccountId } : {}) });
-    expect(db.sessions.get("session-1")).toMatchObject({
+    expect(db.row("select * from linear_agent_sessions where session_id = 'session-1'")).toMatchObject({
       routed_account_id: expectedAccountId,
       route_reason: expectedReason,
       issue_identifier: "ADE-123",
@@ -203,8 +89,9 @@ describe("Linear agent session routing", () => {
     { name: "a stale claim", claimedBy: "machine-old", claimedAt: new Date(Date.now() - 20 * 60_000).toISOString(), machineId: "machine-new", expectedClaimed: true },
     { name: "another machine's active claim", claimedBy: "machine-a", claimedAt: new Date().toISOString(), machineId: "machine-b", expectedClaimed: false },
   ])("protects session ownership when claiming $name", async ({ claimedBy, claimedAt, machineId, expectedClaimed }) => {
-    const db = new AgentDatabase();
-    db.sessions.set("session-1", {
+    const db = sqliteD1();
+    const claimedByMachine = () => db.row("select claimed_by_machine_id from linear_agent_sessions where session_id = 'session-1'").claimed_by_machine_id;
+    db.insert("linear_agent_sessions", {
       session_id: "session-1",
       org_id: "org-1",
       issue_id: "issue-1",
@@ -214,11 +101,11 @@ describe("Linear agent session routing", () => {
       claimed_by_machine_id: claimedBy,
       claimed_at: claimedAt,
       route_reason: "member",
-      created_at: "2026-09-29T12:00:00.000Z",
-      updated_at: "2026-09-29T12:00:00.000Z",
+      created_at: SEEDED_AT,
+      updated_at: SEEDED_AT,
     });
     const env = {
-      DB: db,
+      DB: db.DB,
       CLERK_ISSUER: ACCOUNT_ISSUER,
       CLERK_JWKS_URL: jwksUrl,
       CLERK_OAUTH_CLIENT_ID: ACCOUNT_CLIENT,
@@ -237,21 +124,21 @@ describe("Linear agent session routing", () => {
 
     const forbidden = await handleLinearAgentRequest(await makeClaimRequest("account-other"), env, "/linear/agent/sessions/session-1/claim");
     expect(forbidden.status).toBe(403);
-    expect(db.sessions.get("session-1")?.claimed_by_machine_id).toBe(claimedBy);
+    expect(claimedByMachine()).toBe(claimedBy);
 
     const response = await handleLinearAgentRequest(await makeClaimRequest("account-owner"), env, "/linear/agent/sessions/session-1/claim");
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({ claimed: expectedClaimed });
-    expect(db.sessions.get("session-1")?.claimed_by_machine_id).toBe(expectedClaimed ? machineId : claimedBy);
+    expect(claimedByMachine()).toBe(expectedClaimed ? machineId : claimedBy);
   });
 });
 
 describe("Linear agent token refresh", () => {
   it("shares one refresh across concurrent requests so an invalid_grant cannot erase a rotation", async () => {
-    const db = new AgentDatabase();
+    const db = sqliteD1();
     const keyBytes = Buffer.alloc(32, 7);
     const env = {
-      DB: db,
+      DB: db.DB,
       LINEAR_API_BASE_URL: "https://linear.test/graphql",
       LINEAR_APP_CLIENT_ID: "linear-agent-test-client",
       LINEAR_AGENT_TOKEN_KEY: keyBytes.toString("base64"),
@@ -260,7 +147,7 @@ describe("Linear agent token refresh", () => {
     if (!encryptionKey) throw new Error("test encryption key is invalid");
     const priorAccess = await encryptLinearAgentToken(encryptionKey, "org-1", "old-access");
     const priorRefresh = await encryptLinearAgentToken(encryptionKey, "org-1", "old-refresh");
-    db.install = {
+    db.insert("linear_agent_installs", {
       org_id: "org-1",
       org_name: "ADE",
       app_user_id: "linear-agent-app",
@@ -273,8 +160,8 @@ describe("Linear agent token refresh", () => {
       runner_account_id: null,
       installed_at: "2026-09-01T00:00:00.000Z",
       updated_at: "2026-09-01T00:00:00.000Z",
-    };
-    db.holdInstallReads = true;
+    });
+    const bothInstallReads = db.holdReads(/from linear_agent_installs/, 2);
 
     let releaseRefresh!: () => void;
     const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
@@ -298,7 +185,7 @@ describe("Linear agent token refresh", () => {
 
     const first = linearAgentGraphql(env, "org-1", "query { viewer { id } }", {});
     const second = linearAgentGraphql(env, "org-1", "query { viewer { id } }", {});
-    await db.bothInstallReads;
+    await bothInstallReads;
     await refreshStarted;
     await new Promise<void>((resolve) => setImmediate(resolve));
     releaseRefresh();
@@ -306,8 +193,9 @@ describe("Linear agent token refresh", () => {
     const results = await Promise.all([first, second]);
     expect(results.every((result) => result.ok)).toBe(true);
     expect(refreshCount).toBe(1);
-    expect(db.install?.access_token_enc).not.toBe(priorAccess);
-    expect(db.install?.refresh_token_enc).not.toBe(priorRefresh);
-    expect(Date.parse(String(db.install?.expires_at))).toBeGreaterThan(Date.now());
+    const install = db.row("select access_token_enc, refresh_token_enc, expires_at from linear_agent_installs");
+    expect(install.access_token_enc).not.toBe(priorAccess);
+    expect(install.refresh_token_enc).not.toBe(priorRefresh);
+    expect(Date.parse(String(install.expires_at))).toBeGreaterThan(Date.now());
   });
 });

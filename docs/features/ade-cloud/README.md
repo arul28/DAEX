@@ -160,7 +160,7 @@ Image: `infra/ade-cloud/` (see its README).
 ## Gotchas / fragile areas
 
 - **Every provider call goes through `CloudProvider`.** A lint rule
-  (`apps/desktop/eslint.config.mjs`) stops main-process code other than
+  (`apps/desktop/lint.config.mjs`) stops main-process code other than
   `cloudAccess.ts` from importing the server provider.
 - User-facing text says DAEX Cloud, not its providers. The privacy policy
   (`apps/web/src/app/pages/PrivacyPage.tsx`) names each one: change it when a
@@ -2094,7 +2094,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
     code still pays.
   - Typing a code (`AccountCode`, `CloudAccountCode` on iPhone) starts as one
     quiet line, "Have a promo code?", under the DAEX Cloud plan card and in
-    Settings > Account; it opens a small field in place. It shows only while
+    on the first page of Settings; it opens a small field in place. It shows only while
     `canEnterCode` is true: no code of either kind yet, under 30 days old by a
     sign-up date that could be read, and on no computer that already gave
     another account credits. A refusal no other code can get past takes the
@@ -2122,7 +2122,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
   sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No
   answer or `rate_limited` keeps it for later. Opened signed in, a link only
-  fills Settings > Account's box, which asks first.
+  fills the box on the first page of Settings, which asks first.
 - Abuse lines in the owner's daily report (`abuseSignals.ts`).
 
 ## Safety
@@ -2386,7 +2386,7 @@ A local chat can keep its agent running on the person's own machine while offloa
 
 - **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
 - **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
-- **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
+- **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **UI & Pricing v3 ads:** The borrowing local chat renders one chat-header DAEX Cloud pill + `CloudMachineCard` per live runner (`CloudLaneHeaderButton` via `useCloudRunnersForChat`), streams live tools inside the Work tools pane (`workToolCatalog.ts`), and receives Pricing v3 in-chat ad proofs (`adProof.ts` + `useActiveCloudRunnerForChat`) and bottom-left sidebar renewals (`sponsoredCards.ts`) only while a runner is awake/starting.
 
 ### A new lane
@@ -2644,8 +2644,9 @@ email a day per rule). See [automations](../automations/README.md).
 
 ### A scout's computer
 
-A [scout](../bots/README.md) whose home is DAEX Cloud has its own Small
-computer, on every plan including Free (Free pays for unattended time from its
+A [scout](../bots/README.md) whose home is DAEX Cloud has its own
+computer, Small unless the person picked another size (`sizeId`), on every plan
+including Free (Free pays for unattended time from its
 credits by the normal price rules). `POST /cloud/launches` with
 `kind: "bot"`, `bot: { botId }` makes it: no repository, lane or chat. One
 live computer per scout (409 `bot_has_computer`, `botComputers.ts`); it counts
@@ -2801,6 +2802,13 @@ Cloud computers update themselves (image and DAEX) on wake when resting
 (`reason: "idle"`, `GET /cloud/instances/:id/update-check` before sleeping in
 the keep-awake loop). Only a tested image (`auto_update_<channel>`) is used
 automatically; a computer follows the track of the app that made it.
+A computer that a chat's timer always keeps awake reaches neither of the two, so
+the server gives it the idle update (`updateKeptAwakeByTimer` in `cron.ts`): after
+6 hours awake with no agent at work, when the computer itself says that only a
+timer keeps it awake and no question waits for the person. A person's use, a queued
+message, a move or a disk that grows puts it off. The update's free minutes of a day
+are written before that day's reconcile (`recordEndedFreeWindow`), also while the
+computer stays awake.
 While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
 Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
@@ -3098,6 +3106,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   stay staged on the device (`heldChatAttachments.ts`) whenever a remote chat is
   resting or disconnected until a send carries them (avoiding both unintended
   wakes and 30 s temp-attachment RPC hangs).
+- **A resting lane keeps its pull request** in the Work row, the chat header and
+  the PR tool, from the overview's `prs` and the disk copy; GitHub is asked
+  directly for an open one. See
+  [pull requests](../pull-requests/README.md#with-no-computer-awake).
 - **The @ menu reads the same asleep as awake.** The rest save asks each project
   for its mention rows but machines (`listMentionSnapshotRows`) and each lane's
   file and folder names (`listQuickOpenPaths`, ignored files left out), builds
@@ -3109,15 +3121,47 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   `mentionSnapshot` (`cloudMentionSnapshotCache.ts`), the phone through
   `CloudAtRestStore.mentionSnapshot` with Swift rankers. The copy also holds the
   models the computer can run (`models`, <=250 KB, from the model list it last
-  built): opening the menu puts them where the computer's live list would go
-  (`useRestingMentionModels.ts`), so `@neon` works on a device that never saw
-  the computer awake. With no saved models the menu offers DAEX Cloud's own
-  list. It says that some may be missing then, and when the saved list says so
-  (`truncated`: it was cut to fit, or built before any agent was asked). The phone does not read `models` yet. A client downloads it
-  once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
+  built): the menu puts them where the computer's live list would go, so
+  `@neon` works on a device that never saw the computer awake. With no saved
+  models the menu offers DAEX Cloud's own list. It says that some may be missing then, and when the saved list says so
+  (`truncated`: it was cut to fit, or built before any agent was asked). `asked`
+  names the providers the computer asked for their models: only their rows are
+  whole. `GET /cloud/mentions/:machine?part=models` answers only the models, in
+  a compact form, and `mergeCloudRestingModels` (`shared/cloudSavedModels.ts`)
+  has the rules that join them with `GET /cloud/models`. Desktop, DAEX Web and
+  iPhone all read `part=models` (see the next item; the phone uses it for the
+  resting model picker and keeps one small file per account in Caches, cleared
+  on sign-out, while its "@" menu still skips `models`). A
+  client downloads the copy once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
+- **The model picker at rest** (desktop and DAEX Web) shows the computer's own
+  list, joined with `GET /cloud/models`, and never asks or wakes the computer.
+  The composer, the "@" menu, Hand off and Fork all read
+  `useRestingChatModels.ts`; a deleted computer's chat does the same.
+  - `state/cloudComputerModels.ts` keeps one list per computer and project:
+    what `part=models` answered, or the live catalog from while it was awake.
+    It never keeps a joined list. A live catalog that did not ask every agent
+    counts as cut (`truncated`): it never replaces a list that the computer
+    saved. The desktop keeps up to 20 lists of up to 48 KB each on disk for the
+    signed-in account; DAEX Web keeps them in memory. A list that arrives before
+    the account is known joins the ones on disk after it is. A `404` (a deleted
+    computer) drops the list.
+  - An open asks for the list at most every 30 s, with `since`, so the list
+    downloads once per sleep. It asks for the account's sign-ins on their own
+    30 s. A failed read does not count: the next open asks again. When there is
+    no list yet, the picker waits <=800 ms, then shows DAEX Cloud's own list
+    until the answer comes.
+  - A model of a saved key, or one the registry lacks, carries its route on the
+    wire (`[id, name, efforts, { c, r, m }]`: the key's id, the provider, the
+    provider's own model id). Without it the pick would run in OpenCode.
+  - `ModelPicker`'s `modelsFromAccount` turns off every read of the machine: the
+    catalog, the provider status, the OpenCode check, the tool gate and the
+    refresh. A pin that the account answers (`isAccountAnsweredPin`) turns it on
+    too. Cursor Cloud's picker does not use it.
+  - Pi's models, and OpenRouter's after a new key, appear after the computer
+    starts, and the picker says so.
 - **The right-click menu at rest** (desktop, web and the phone's long-press)
   is the full menu, headed by what the computer is doing. Settle, Delete lane,
   Copy and Open in web happen at once; Delete, Rename, Pin and Snooze go through
@@ -3151,9 +3195,17 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   at boot (`50%` of `MemTotal`, `zstd`/`lz4`, zero persistent disk used,
   best-effort in containers without `/dev/zram0`) and exports a default
   RAM-scaled `NODE_OPTIONS="--max-old-space-size=<safeMb>"` (reserving ~2 GB
-  for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
-  own `typecheck` / `lint` / `lint:ci` scripts launch via
-  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
+  for the brain/OS/CLI when `--max-old-space-size` is not already set). The
+  brain runs with that value too, because its terminals, agents and lane setup
+  inherit it. `brainHeapGrowth.ts` keeps the brain's own heap small without
+  lowering the limit or changing what they inherit.
+- **Native typechecking** in desktop and CLI uses TypeScript 7 via
+  `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
+  swap within container limits. Set `GOMEMLIMIT` to override the target.
+  Peak memory can exceed it.
+- **Node heap sizing** for desktop lint (`lint`, `lint:ci`) and the CLI's
+  tsup build comes from `scripts/run-node-sized.mjs`. On macOS and Linux,
+  the tool replaces the launcher process.
   `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
   and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`

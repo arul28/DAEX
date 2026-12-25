@@ -38,4 +38,4 @@ export type CloudGitPreflight =
   | { ok: false; reason: "none"; message: string };
 
 /** The way out a refusal names. */
-export const CONNECT_GITHUB_HINT = `Connect GitHub in Settings › GitHub so your sign-in follows your ${BRAND.NAME} account, then send again.`;
+export const CONNECT_GITHUB_HINT = `Connect GitHub in Settings › Integrations › GitHub so your sign-in follows your ${BRAND.NAME} account, then send again.`;

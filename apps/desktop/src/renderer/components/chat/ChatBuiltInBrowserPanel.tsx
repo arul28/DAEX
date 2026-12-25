@@ -425,7 +425,7 @@ export function ChatBuiltInBrowserPanel({
     tab's binding on purpose. An unpinned pane in a remote project tab has no
     chat scope to ask, and answering "this computer" is the bug being fixed.
   */
-  // eslint-disable-next-line no-restricted-syntax -- see the paragraph above: the project tab's machine IS this pane's machine when the pane has no pin.
+  // eslint-disable-next-line chat-scope/no-tab-store-read -- see the paragraph above: the project tab's machine IS this pane's machine when the pane has no pin.
   const activeProjectBinding = useAppStore((state) => state.projectBinding);
   const remotePin = runtimePin
     ? (runtimePin.kind === "remote" ? runtimePin : null)

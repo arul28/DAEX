@@ -118,6 +118,8 @@ export const IPC = {
   appProjectBindingChanged: "ade.app.projectBindingChanged",
   appOpenExternal: "ade.app.openExternal",
   appOpenSystemSettingsPane: "ade.app.openSystemSettingsPane",
+  appScreenSharingStatus: "ade.app.screenSharingStatus",
+  appManageScreenSharing: "ade.app.manageScreenSharing",
   appOpenTailscale: "ade.app.openTailscale",
   appRevealPath: "ade.app.revealPath",
   appOpenPath: "ade.app.openPath",
@@ -895,7 +897,7 @@ export const IPC = {
   androidEmulatorCancelSdkInstall: "ade.androidEmulator.cancelSdkInstall",
   androidEmulatorGetSdkInstallState: "ade.androidEmulator.getSdkInstallState",
   androidEmulatorSetSdkPath: "ade.androidEmulator.setSdkPath",
-  // Rec: the machine's Android preferences (Settings › Android devices).
+  // Rec: the machine's Android preferences (Settings › Simulators › Android emulators).
   androidEmulatorGetMachinePreferences: "ade.androidEmulator.getMachinePreferences",
   androidEmulatorSetMachinePreferences: "ade.androidEmulator.setMachinePreferences",
   androidEmulatorEvent: "ade.androidEmulator.event",

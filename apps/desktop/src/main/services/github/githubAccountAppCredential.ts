@@ -22,9 +22,8 @@ import type { GitHubRelayAuthAuditLog } from "./githubRelayConfig";
  * The `account_app` credential for one GitHub service: the ADE account's
  * GitHub App sign-in, served by the account directory.
  *
- * The desktop GitHub service and its headless twin (the brain, also on a cloud
- * computer) each build one of these and call it from a few small blocks, so
- * the two stay the same:
+ * `githubService.ts` builds one of these for each app (the desktop, and the
+ * brain, also on a cloud computer) and calls it from a few small blocks:
  *
  * - the credential inventory asks `readToken()` (a cache read; a request only
  *   when the cached token reached its stop time);

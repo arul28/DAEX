@@ -3,7 +3,6 @@ import {
   buildPipeSignatureBase,
   CONNECTION_ID_PATTERN,
   CONTROL_EPOCH_PATTERN,
-  constantTimeEqual,
   DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE,
   DEFAULT_MAX_TUNNELS_PER_MACHINE,
   generateConnectionId,
@@ -22,6 +21,7 @@ import {
   verifySignedQuery,
   type TunnelRelayEnv,
 } from "./relayShared";
+import { constantTimeEqual } from "../../worker-common/src/crypto";
 import { desiredMcpAccount, handleMcpAccount, reconcileMcpAccount } from "./mcpAccountObject";
 import {
   answerMcp,

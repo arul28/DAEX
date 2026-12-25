@@ -420,7 +420,7 @@ function CostComposition({
           <hr className="kit-rule" />
           <div
             className="flex flex-col gap-2"
-            title={`From ${BRAND.NAME}'s per-turn ledger: chats ${BRAND.NAME} ran on this machine. Billed is what API keys and routed accounts were charged; plan value is what subscription turns would have cost at list prices.`}
+            title={`From ${BRAND.NAME}'s per-turn ledger: chats ${BRAND.NAME} ran on this computer. Billed is what API keys and routed accounts were charged; plan value is what subscription turns would have cost at list prices.`}
           >
             <span className="kit-eyebrow">{BRAND.NAME} chats</span>
             <div className="usage-split-legend">
@@ -586,7 +586,7 @@ function ChartCostUnavailable({
       <span className="usage-card-sub flex items-center gap-2">
         Cost isn&apos;t tracked per project
         <button type="button" onClick={onShowMachine} className="kit-card-head-action" style={{ marginLeft: 0, marginRight: 0 }}>
-          Show this machine
+          Show this computer
         </button>
       </span>
     );
@@ -1248,7 +1248,7 @@ export function AdeUsageSection() {
         <header className="usage-toolbar">
           <div className="usage-toolbar-meta">
             <span className="kit-eyebrow">
-              {scope === "account" ? "All machines" : scope === "machine" ? "This machine" : "This project"}
+              {scope === "account" ? "All computers" : scope === "machine" ? "This computer" : "This project"}
             </span>
             <p className="usage-toolbar-range">
               {formatRangeLabel(stats)}
@@ -1260,8 +1260,8 @@ export function AdeUsageSection() {
               ariaLabel="Usage scope"
               labelCase="sentence"
               options={[
-                { value: "account", label: "All machines" },
-                { value: "machine", label: "This machine" },
+                { value: "account", label: "All computers" },
+                { value: "machine", label: "This computer" },
                 { value: "project", label: "This project" },
               ]}
               value={scope}
@@ -1395,7 +1395,7 @@ export function AdeUsageSection() {
               <section className="kit-card" aria-label="Rate limits">
                 <div className="kit-card-head">
                   <span>Rate limits</span>
-                  <span className="usage-card-sub">Live on this machine · % left, tick = steady pace</span>
+                  <span className="usage-card-sub">Live on this computer · % left, tick = steady pace</span>
                 </div>
                 <div className="kit-card-body">
                   <UsageLimitGauges />
@@ -1522,7 +1522,7 @@ export function AdeUsageSection() {
 
         {/* Pooled live limits belong to the account scope only: "This machine"
             and "This project" are single-environment views, and the top-bar
-            popover already carries this machine's limits. Rendered outside the
+            popover already carries this computer's limits. Rendered outside the
             historical empty state: live quota is a current reading, so an empty
             date range must not hide a working account's limits. */}
         {scope === "account" && stats?.liveQuota ? (

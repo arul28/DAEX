@@ -151,7 +151,7 @@ export function JiraSection() {
     setProjectError(null);
     try {
       // The shared layer is never written (`.ade/ade.yaml` is not config
-      // input any more), so the binding lives in this checkout's local.yaml.
+      // input any more), so the binding lives in this computer's `local.yaml`.
       await saveProjectLocalConfig(({ local }) => ({
         ...local,
         issueTrackers: {
@@ -288,7 +288,7 @@ export function JiraSection() {
             anchor="jira-connection"
             icon={<JiraMark size={15} />}
             title="Connect Jira Cloud"
-            hint="Sign in with your Atlassian email and an API token. The token stays in this machine's encrypted credential store."
+            hint="Sign in with your Atlassian email and an API token. The token stays in this computer's encrypted credential store."
             actions={loading ? <CircleNotch size={14} className="animate-spin" /> : null}
           >
             <ol className="ade-ig-steps">

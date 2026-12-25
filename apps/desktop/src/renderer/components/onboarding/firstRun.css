@@ -1,9 +1,9 @@
 /*
- * First run: what the welcome card, "Connect your agents" and "Bring your
- * projects in" share, on the launch gate's glass (the card frame, its header,
- * list and footer, the step widths, the motion). Each step's own styles sit
- * beside it: `firstRunWelcome.css`, `firstRunAgents.css`,
- * `firstRunProjects.css` (with the chat picker) and `firstRunGithub.css`.
+ * First run: what the welcome card and "Bring your projects in" share, on the
+ * launch gate's glass (the card frame, its header, list and footer, the step
+ * widths, the motion). Each step's own styles sit beside it:
+ * `firstRunWelcome.css`, `firstRunProjects.css` (with the chat picker) and
+ * `firstRunGithub.css`.
  * Every colour comes from the `.ade-gate` tokens in `launchGateGlass.css` (the theme's fg/bg at fixed steps), so dark,
  * light and custom themes all read. Motion is one-shot entrance only and yields to both
  * reduce-motion switches.
@@ -13,7 +13,6 @@
    picture the scene shows, so their glass is a little denser. */
 .ade-fr-welcome,
 .ade-fr-projects {
-  /* .ade-fr-agents reuses the projects card's frame. */
   --gate-glass-fill: color-mix(in srgb, var(--color-bg) 66%, #130d32 14%);
 }
 
@@ -40,12 +39,6 @@
 
 .ade-fr-head {
   padding: 0 4px;
-}
-
-.ade-fr-eyebrow {
-  display: block;
-  font-size: 12.5px;
-  color: var(--gate-text-3);
 }
 
 .ade-fr-title {
@@ -120,11 +113,6 @@
 
 .ade-gate-stack[data-step="projects"] {
   width: min(640px, 100%);
-}
-
-/* The agents rail needs the room: thirteen logos hang on it. */
-.ade-gate-stack[data-step="agents"] {
-  width: min(980px, 100%);
 }
 
 /* Kimi's colour mark draws its "K" in hard-coded white, which vanishes on the

@@ -887,33 +887,6 @@ struct CloudAlwaysAllowed: Decodable, Equatable {
   }
 }
 
-/// A make, copy or move the phone started in the background (`make_status`).
-struct CloudPhoneMakeJob: Decodable, Equatable {
-  let requestId: String
-  let kind: String
-  let stage: String
-  let message: String
-  let instanceId: String?
-  /// While the new machine waits for the person: the sign-in link to approve.
-  let approvalUrl: String?
-  let done: Bool
-  let error: String?
-
-  /// The approval as the phone's own sign-in sheet takes it: the custom-scheme
-  /// form, which works whatever host the account service answers from.
-  var approvalRequest: DeviceSignInRequest? {
-    guard let raw = approvalUrl,
-          let components = URLComponents(string: raw),
-          let code = components.queryItems?.first(where: { $0.name == "user_code" })?.value,
-          let url = URL(string: "ade://device?user_code=\(code)") else { return nil }
-    return DeviceSignInRequest(url: url)
-  }
-}
-
-struct CloudPhoneMakeStarted: Decodable {
-  let requestId: String
-}
-
 /// Any answer: the write's own result isn't read, only that it worked.
 struct CloudPhoneAck: Decodable {
   init(from decoder: Decoder) throws {}
@@ -1333,6 +1306,7 @@ extension SyncService {
     cloudJoinedKeysAsked = []
     cloudServerReadFinished = false
     cloudServerLastReadFailed = false
+    cloudComputersKnown = false
     cloudServerInstances = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
@@ -1623,12 +1597,21 @@ extension SyncService {
     }
   }
 
+  private func noteCloudComputersKnown(_ known: Bool) {
+    guard cloudComputersKnown != known else { return }
+    objectWillChange.send()
+    cloudComputersKnown = known
+  }
+
   private func readCloudServer(force: Bool) async {
     guard let owner = AccountService.shared.currentPairingAuthorization,
           let client = await cloudServerClient() else {
       // Signed out there is nothing to read; signed in, the list was not read.
       // An account change cancels this read: it says nothing about the next account.
-      if !Task.isCancelled, AccountService.shared.isSignedIn { cloudServerLastReadFailed = true }
+      if !Task.isCancelled, AccountService.shared.isSignedIn {
+        cloudServerLastReadFailed = true
+        noteCloudComputersKnown(false)
+      }
       return
     }
     // Lanes deleted and chats changed after this tick are newer than this read's answer.
@@ -1687,6 +1670,7 @@ extension SyncService {
     let previousReadFailed = cloudServerLastReadFailed
     let nextReadFailed = instances == nil
     cloudServerLastReadFailed = nextReadFailed
+    if nextReadFailed { noteCloudComputersKnown(false) }
     if instances != nil, !cloudServerReadFinished {
       // Views that tell own computers from cloud ones read again now. A
       // failed read leaves it unset: an unknown computer is not yet the
@@ -1702,6 +1686,7 @@ extension SyncService {
       }
       guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
       cloudServerInstances = kept
+      noteCloudComputersKnown(true)
       // Note these computers as ADE Cloud: every machine row names them "ADE Cloud".
       CloudLaneComputerLabels.noteServerInstances(cloudServerInstances)
       // The focused cloud computer is no longer on the account server (not
@@ -2595,9 +2580,13 @@ extension SyncService {
       }
       let rowId = cloudSessionCopyRowId(machineKey: copy.machineKey, sessionId: copy.sessionId)
       if listedIds[entry].insert(rowId).inserted {
+        let parent = nonEmptyTrimmed(copy.parentChatId)
         projects[entry].chats.append(RemoteRosterChat(
           id: rowId,
           laneId: laneId,
+          chatSessionId: nonEmptyTrimmed(copy.chatSessionId),
+          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? ""),
+          orchestrationParentSessionId: parent,
           title: nonEmptyTrimmed(copy.title) ?? (copy.isShell ? "Shell" : "CLI session"),
           provider: nil,
           model: nil,

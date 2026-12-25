@@ -358,7 +358,8 @@ import { CodexVoiceBar, CodexVoiceButton, confirmVoiceCallSwitch, useCodexVoice,
 import { subscribePendingVoiceCall, takePendingVoiceCall, type PendingVoiceCallTarget } from "./pendingVoiceCallRequests";
 import { endScoutCallWake, useScoutCallWakes, wakeScoutForCall } from "./scoutCallWake";
 import { useLiveVoiceCall } from "./voiceCallConnection";
-import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
+import { familiesFromStatus, useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
+import { peekAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
 import {
@@ -376,7 +377,7 @@ import {
 } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
-import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { AccountModelsSource, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
@@ -2614,7 +2615,6 @@ function AgentChatComposerImpl({
   onLaunchAccountChange,
   availableModelIds,
   mentionModelIds,
-  readSavedMentionModels,
   constrainModelSelection = false,
   skipRuntimeCatalogFilter = false,
   cursorAvailabilityMode,
@@ -2624,7 +2624,8 @@ function AgentChatComposerImpl({
   allowCliOnlyModels = false,
   offersAdeFreeModels = false,
   adeFreeModelsBlockedInChat = false,
-  openCodeAssumed = false,
+  modelsFromAccount = false,
+  accountModels = null,
   listsHarnessPresets = true,
   onOpenHarnessSettings,
   reasoningEffort,
@@ -2877,11 +2878,6 @@ function AgentChatComposerImpl({
    * `availableModelIds`, which a running chat narrows to what it can switch to.
    */
   mentionModelIds?: string[];
-  /**
-   * Set while the chat's DAEX Cloud computer can't be asked (asleep, deleted):
-   * reads the models it saved. Answers whether the list is whole.
-   */
-  readSavedMentionModels?: () => Promise<boolean>;
   constrainModelSelection?: boolean;
   /** Passed to ModelPicker when the constrained allow-list belongs to a cloud catalog. */
   skipRuntimeCatalogFilter?: boolean;
@@ -2896,8 +2892,10 @@ function AgentChatComposerImpl({
   offersAdeFreeModels?: boolean;
   /** The chat reports to its parent: its picker shows ADE Free Models as unavailable (see ModelPicker). */
   adeFreeModelsBlockedInChat?: boolean;
-  /** The chat runs where OpenCode is always there (a new chat on ADE Cloud; see ModelPicker). */
-  openCodeAssumed?: boolean;
+  /** The models come from the account, and this composer asks its machine for none (see ModelPicker). */
+  modelsFromAccount?: boolean;
+  /** For a chat whose DAEX Cloud computer is asleep or deleted: how to read the models it saved. */
+  accountModels?: AccountModelsSource | null;
   /** False on a tracked-CLI launch, where a preset would be dropped anyway. */
   listsHarnessPresets?: boolean;
   /** Opens Settings › Providers › Custom from the Custom empty state. */
@@ -3811,14 +3809,14 @@ function AgentChatComposerImpl({
   const modelRuntimePinRef = useRef(modelRuntimePin);
   modelRuntimePinRef.current = modelRuntimePin;
   useEffect(() => {
-    if (getSharedRuntimeCatalog(modelCatalogScopeKey)) return;
+    if (modelsFromAccount || getSharedRuntimeCatalog(modelCatalogScopeKey)) return;
     const pin = modelRuntimePinRef.current;
     void fetchSharedRuntimeCatalog({
       scopeKey: modelCatalogScopeKey,
       mode: "cached",
       ...(pin ? { pin } : {}),
     });
-  }, [modelCatalogScopeKey]);
+  }, [modelCatalogScopeKey, modelsFromAccount]);
   // DOM callbacks (chip hydration) read the latest lookup without re-binding.
   const describeChipModelRef = useRef(describeChipModel);
   describeChipModelRef.current = describeChipModel;
@@ -3839,16 +3837,18 @@ function AgentChatComposerImpl({
   const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
   const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
+  const readAccountModels = accountModels?.read;
   useEffect(() => {
     if (!modelMentionMenuOpen) return;
-    if (!readSavedMentionModels && !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) {
+    // The account's models with nothing to read (a new chat on DAEX Cloud): no machine is asked for its own.
+    if (!readAccountModels && (modelsFromAccount || !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey))) {
       setModelMentionsPartial(false);
       return;
     }
     let cancelled = false;
     const pin = modelRuntimePinRef.current;
-    const read = readSavedMentionModels
-      ? readSavedMentionModels()
+    const read = readAccountModels
+      ? readAccountModels()
       : refreshRuntimeCatalogScope({
         scopeKey: modelCatalogScopeKey,
         ...(pin ? { pin } : {}),
@@ -3864,7 +3864,7 @@ function AgentChatComposerImpl({
       cancelled = true;
       setModelMentionsLoading(false);
     };
-  }, [modelCatalogScopeKey, modelMentionMenuOpen, readSavedMentionModels]);
+  }, [modelCatalogScopeKey, modelMentionMenuOpen, modelsFromAccount, readAccountModels]);
   // A model chip being edited: which chip, which part, which option is lit.
   // `engaged` becomes true once the user clicks, Tabs, or uses Arrow keys in
   // the popover; before that (auto-opened right after picking the chip), typing
@@ -4142,8 +4142,13 @@ function AgentChatComposerImpl({
   const managedHost = !webVoice || (webHostVoice.length > 0 && webHostVoice.every((supported) => supported === true));
   // A Scout whose DAEX Cloud computer sleeps: a call wakes it first.
   const scoutAsleep = chatPaneScope?.kind === "bot" && chatPaneScope.resting === true;
-  const codexAuthStatus = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !webVoice && !!voicePin && codexVoicePreferences.enabled });
-  const codexAuth = codexAuthStatus.status.openai;
+  const codexAuthStatus = useProviderAuthStatus({ enabled: !modelsFromAccount, runtimePin: voicePin, loadStatus: !webVoice && !!voicePin && codexVoicePreferences.enabled });
+  // A resting computer is not asked again; what it said while it was awake stands.
+  const restingCodexAuth = useMemo(() => {
+    const held = modelsFromAccount && voicePin ? peekAiStatusCached(voicePin.rootPath, voicePin) : null;
+    return held ? familiesFromStatus(held).openai : undefined;
+  }, [modelsFromAccount, voicePin]);
+  const codexAuth = codexAuthStatus.status.openai ?? restingCodexAuth;
   const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && (managedHost || scoutAsleep)));
   const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
   const activeProjectStateKey = useAppStore(selectActiveProjectStateKey);
@@ -4258,7 +4263,7 @@ function AgentChatComposerImpl({
     if (chatPaneScope && chatPaneScope.kind !== "bot") return `Voice calls work in project chats and with ${BRAND.BOTS_TAB_LABEL}, not in this chat.`;
     if (webHostVoice.includes(false)) return `This chat's computer has an older ${BRAND.NAME}. Update it to call from the web.`;
     if (codexVoice.canStart || canWakeScoutCall || !daexVoiceStatus || daexVoiceStatus.unknown) return null;
-    if (!webVoice && !scoutAsleep && !codexAuthStatus.loaded) return null;
+    if (!webVoice && !scoutAsleep && !codexAuthStatus.loaded && restingCodexAuth === undefined) return null;
     // Ready, but not in this layout (a grid, a parallel launch).
     if (daexVoiceReady || (codexAuth === "ok" && !voiceHostEligible)) return null;
     if (!daexVoiceStatus.signedIn) return `Sign in to ${BRAND.NAME} to use voice calls.`;
@@ -4685,6 +4690,12 @@ function AgentChatComposerImpl({
     segments.push("​");
     return segments;
   }, [draft, mentionLabels, plainComposerTokens, plainOverlayTokenCount, plainUltrathinkTokens, plainUserShellChipRange]);
+
+  const plainOverlayShown = plainOverlayContent != null;
+  const plainTextareaStyle = useMemo<React.CSSProperties>(
+    () => ({ maxHeight: textareaMaxHeightPx, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
+    [plainOverlayShown, textareaMaxHeightPx],
+  );
 
   // Pre-warm the lane's quick-open file index as soon as the composer is
   // bound to a session so the first "@" query is served from a warm index.
@@ -10086,6 +10097,7 @@ function AgentChatComposerImpl({
             {...(providerAuthStatus ? { providerAuthStatus } : {})}
             {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
             {...(onOpenAiSettings ? { onOpenSignIn: onOpenAiSettings } : {})}
+            {...(modelsFromAccount ? { modelsFromAccount, accountModels } : {})}
             runtimePin={modelRuntimePin}
             catalogScopeKey={modelCatalogScopeKey}
             allowCliOnlyModels={allowCliOnlyModels}
@@ -10162,7 +10174,7 @@ function AgentChatComposerImpl({
             allowCliOnlyModels={allowCliOnlyModels}
             offersAdeFreeModels={offersAdeFreeModels}
             adeFreeModelsBlockedInChat={adeFreeModelsBlockedInChat}
-            openCodeAssumed={openCodeAssumed}
+            {...(modelsFromAccount ? { modelsFromAccount, accountModels } : {})}
             listsHarnessPresets={listsHarnessPresets}
             {...(onOpenHarnessSettings ? { onOpenHarnessSettings } : {})}
             disabled={modelSelectionLocked}
@@ -10253,7 +10265,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -11587,7 +11599,7 @@ function AgentChatComposerImpl({
                     dragActive ? "opacity-30" : "",
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                   )}
-                  style={{ maxHeight: textareaMaxHeightPx, ...(plainOverlayContent ? { caretColor: "var(--color-fg)" } : {}) }}
+                  style={plainTextareaStyle}
                   layoutVariant={layoutVariant}
                   placeholder={dictating || offeredPromptSuggestion ? "" : composerInputLockMessage ?? pendingRedirectPlaceholder ?? (turnActive ? activeTurnPlaceholder : (messagePlaceholder || "Type to vibecode..."))}
                   onKeyDown={handleKeyDown}
@@ -12109,9 +12121,10 @@ const NOOP_DRAFT_SUBSCRIBE = () => () => {};
 /**
  * Leaf `<textarea>` that subscribes directly to `draftStore` so plain typing
  * updates only this single DOM input instead of re-rendering the 205-hook
- * `AgentChatComposerImpl` tree on every keystroke.
+ * `AgentChatComposerImpl` tree on every keystroke. The composer's event
+ * handlers are new on every render, so the memo below keeps them stable.
  */
-const PlainComposerTextarea = React.memo(function PlainComposerTextarea({
+function PlainComposerTextareaField({
   textareaRef,
   draft,
   draftStore,
@@ -12186,7 +12199,9 @@ const PlainComposerTextarea = React.memo(function PlainComposerTextarea({
       onCut={onCut}
     />
   );
-});
+}
+
+const PlainComposerTextarea = memoWithLatestHandlers(PlainComposerTextareaField);
 
 /**
  * True when `text` is non-empty plain text with no composer triggers, chip

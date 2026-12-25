@@ -1,0 +1,136 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildCliPlan, CliUsageError, parseCliArgs } from "./cli";
+import { chatIdForLookup } from "./cliChatLocate";
+import { runBrainUpdateCommand } from "./commands/brainUpdate";
+
+/**
+ * A flag a command does not read must never change what a write does: install
+ * an update, reach another agent as the message, or become a group's name.
+ */
+
+let dir: string;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-flag-safety-"));
+  for (const name of ["ADE_LANE_ID", "ADE_CHAT_SESSION_ID", "DAEX_CHAT_SESSION_ID", "ADE_CHAT_SCOPE"]) vi.stubEnv(name, "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const plan = (...argv: string[]) => buildCliPlan(parseCliArgs(argv).command);
+
+/** The arguments of a plan's first call, whichever envelope the family uses. */
+function firstCall(...argv: string[]): Record<string, unknown> {
+  const built = plan(...argv);
+  if (built.kind !== "execute") throw new Error(`expected a call, got ${built.kind}`);
+  const params = built.steps[0]!.params as { args?: Record<string, unknown>; arguments?: { args?: Record<string, unknown> } };
+  return params.arguments?.args ?? params.args ?? {};
+}
+
+describe("daex update", () => {
+  it.each([
+    [["update", "--status"], ["update", "status"]],
+    [["update", "--status", "--version", "v1.2.140"], ["update", "status"]],
+    [["update", "--text", "status"], ["update", "status"]],
+    [["update", "--check"], ["update", "check"]],
+    [["update", "--check", "--version", "v1.2.140"], ["update", "check", "--version", "v1.2.140"]],
+  ])("%j only reads", (argv, rest) => {
+    expect(plan(...argv)).toEqual({ kind: "brain", rest });
+  });
+
+  it.each([
+    [["update", "now", "--status"]],
+    [["update", "--status", "--check"]],
+    [["update", "--dry-run"]],
+    [["update", "--track"]],
+    [["update", "now", "please"]],
+    [["update", "status", "now"]],
+  ])("refuses %j instead of installing", (argv) => {
+    expect(() => plan(...argv)).toThrow(CliUsageError);
+  });
+
+  it("a read with a second action changes nothing: no track switch, no version change", async () => {
+    for (const rest of [["check", "track", "beta"], ["track", "--go-back"], ["check", "--apply-staged", "manifest.json"], ["track", "beta", "--dry-run"]]) {
+      await expect(runBrainUpdateCommand(["update", ...rest], { env: { HOME: dir, ADE_HOME: dir } })).rejects.toThrow(/not both|does not take/);
+      if (rest[0] === "check") expect(() => plan("update", ...rest)).toThrow(CliUsageError);
+    }
+  });
+
+  it("still installs with no verb, with `now`, and with a version", () => {
+    for (const argv of [["update"], ["update", "now"], ["update", "--text", "now"], ["update", "--version", "v1.2.140"]]) {
+      expect(plan(...argv)).toMatchObject({ kind: "execute", steps: [{ method: "machine.updateAndRestart" }] });
+    }
+    expect(plan("update", "--to=v1.2.140")).toMatchObject({ steps: [{ params: { updateOnly: true, targetVersion: "v1.2.140" } }] });
+  });
+});
+
+describe("chat text from a file", () => {
+  const verbs = [["send"], ["message"], ["steer"], ["side"], ["send", "--personal"], ["steer", "--personal"]];
+  it.each(verbs.flatMap((verb) => ["--prompt-file", "--text-file"].map((flag) => [verb.join(" "), flag] as const)))(
+    "chat %s %s sends the file's text",
+    (verb, flag) => {
+      const file = path.join(dir, "brief.md");
+      fs.writeFileSync(file, "\uFEFFline one\nline two");
+      const [sub, ...personal] = verb.split(" ");
+      expect(firstCall("chat", sub!, "session-1", ...personal, flag, file)).toMatchObject({ sessionId: "session-1", text: "line one\nline two" });
+      expect(() => plan("chat", sub!, "session-1", ...personal, flag, path.join(dir, "missing.md"))).toThrow(/could not read/);
+      expect(() => plan("chat", sub!, "session-1", ...personal, flag, file, "--text", "x")).toThrow(/not both/);
+      expect(() => plan("chat", sub!, "session-1", ...personal, "--text-file", file, "--prompt-file", file)).toThrow(/same flag/);
+    },
+  );
+
+  it.each([
+    [["Only review", "--text-file", "missing.md"]],
+    [["Use", "the", "--prompt", "flag", "here"]],
+    [["--text", "fix", "the", "bug"]],
+    [["--text-file", "missing.md", "--", "Only review"]],
+  ])("refuses words that would be dropped: %j", (words) => {
+    expect(() => plan("chat", "send", "session-1", ...words)).toThrow(/or words in the command, not both/);
+  });
+
+  it.each([
+    [["--", "Fix", "the", "--prompt", "flag"], "Fix the --prompt flag"],
+    [["run", "git", "checkout", "--", "a.txt"], "run git checkout -- a.txt"],
+    [["Run", "git", "diff", "--"], "Run git diff --"],
+    [["--", "Use", "--personal", "--session", "session-2"], "Use --personal --session session-2"],
+  ])("sends words after -- as typed: %j", (words, text) => {
+    for (const personal of [[], ["--personal"]]) {
+      const argv = ["chat", "send", "session-1", ...personal, ...words];
+      expect(firstCall(...argv)).toMatchObject({ sessionId: "session-1", text });
+      // The search on other machines looks for the same chat.
+      expect(chatIdForLookup(parseCliArgs(argv))).toBe("session-1");
+    }
+  });
+});
+
+describe("a group's name", () => {
+  it.each([
+    [["groups", "rename", "grp_a", "New", "name"], "New name"],
+    [["groups", "rename", "grp_a", "Foo", "-", "Bar", "--text"], "Foo - Bar"],
+    [["groups", "rename", "--text", "grp_a", "New name"], "New name"],
+    [["groups", "rename", "grp_a", "--", "--icon", "rocket"], "--icon rocket"],
+  ])("%j", (argv, name) => {
+    expect(firstCall(...argv)).toEqual({ groupId: "grp_a", name });
+  });
+
+  it("after -- is a name, not a flag that takes the chat out of its group", () => {
+    expect(firstCall("chat", "group", "--session", "session-1", "--", "--clear")).toEqual({ sessionId: "session-1", group: { name: "--clear" } });
+    expect(firstCall("chat", "group", "--session", "session-1", "--clear")).toEqual({ sessionId: "session-1", group: null });
+  });
+
+  it.each([
+    [["groups", "rename", "grp_a", "New", "--project", "project-1"], "--project"],
+    [["groups", "rename", "grp_a", "--name", "New", "--project=project-1"], "--project"],
+    [["groups", "update", "grp_a", "--icon", "rocket", "--project-id", "project-1"], "--project-id"],
+    [["chat", "group", "New", "--session", "session-1", "--tag", "x"], "--tag"],
+    [["groups", "rename", "grp_a", "New", "-p", "project-1"], "-p"],
+  ])("refuses the flag in %j", (argv, flag) => {
+    expect(() => plan(...argv)).toThrow(`does not take ${flag}.`);
+  });
+});

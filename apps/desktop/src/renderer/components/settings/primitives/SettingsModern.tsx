@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Children, type ReactNode } from "react";
 import { SettingsRowIcon, type SettingsTone } from "./SettingsRows";
 import "./settingsModern.css";
 
@@ -89,8 +89,10 @@ export function ModernRow({
   control?: ReactNode;
   children?: ReactNode;
 }) {
+  // Several conditional parts that are all empty are still an array: they must not add a blank line.
+  const below = Children.toArray(children);
   return (
-    <div className="ade-ap-rowcard" id={anchor} data-settings-anchor={anchor} style={children ? { flexWrap: "wrap" } : undefined}>
+    <div className="ade-ap-rowcard" id={anchor} data-settings-anchor={anchor} style={below.length > 0 ? { flexWrap: "wrap" } : undefined}>
       <div style={{ minWidth: 0, flex: "1 1 240px", display: "flex", alignItems: leading ? "center" : "flex-start", gap: 10 }}>
         {leading ?? (icon ? <SettingsRowIcon icon={icon} tone={tone} /> : null)}
         <div style={{ minWidth: 0 }}>
@@ -99,7 +101,7 @@ export function ModernRow({
         </div>
       </div>
       {control ? <div className="ade-ap-rowcontrol" style={{ display: "flex", alignItems: "center", gap: 8, flex: "none" }}>{control}</div> : null}
-      {children ? <div style={{ flex: "1 0 100%", minWidth: 0 }}>{children}</div> : null}
+      {below.length > 0 ? <div style={{ flex: "1 0 100%", minWidth: 0 }}>{children}</div> : null}
     </div>
   );
 }

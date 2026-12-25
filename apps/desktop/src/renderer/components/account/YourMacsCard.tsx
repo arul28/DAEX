@@ -1,12 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import {
-  ArrowRight,
-  CaretRight,
-  DeviceMobile,
-  Desktop,
-  DotsThreeVertical,
-} from "@phosphor-icons/react";
+import { DeviceMobile, DotsThreeVertical, Plus } from "@phosphor-icons/react";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../remoteTargets/MachineIdentity";
 import type {
   AdeAccountForgottenMachine,
@@ -16,7 +10,6 @@ import type {
   AdeAccountMachineRemovalResult,
   AdeAccountMachineUnforgetResult,
   AdeAccountThisComputerRemovalResult,
-  MachineInventoryDetail,
 } from "../../../shared/types";
 import type { MachinePresence } from "../../../shared/types/power";
 import {
@@ -35,7 +28,6 @@ import {
   accountMachineRowLabel,
   accountMachineSpokenName,
   accountMachineShownAgainToast,
-  forgottenAccountMachinesHeading,
   forgottenThisComputerNotice,
   SHOW_IN_MY_MACHINES_LABEL,
 } from "../../../shared/accountDirectory";
@@ -74,128 +66,50 @@ import { useThisComputerRefusal } from "../../hooks/useThisComputerRefusal";
 import { readReconnectFlow, subscribeReconnectFlow } from "../../lib/reconnectThisComputer";
 import {
   formatMachineEndpoint,
-  formatThisComputerVersion,
   relativeLastSeenPhrase,
 } from "../remoteTargets/remoteMachineModel";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
-import { CustomToolMark } from "../shared/CustomToolMark";
-import { ProviderLogo } from "../shared/ProviderLogos";
-import { providerGroupLabel, type ProviderGroupKey } from "../../../shared/modelCatalog";
 import { Banner } from "../ui/notice/Banner";
-import { ModernRows, ModernSection } from "../settings/primitives";
-import { RoutePills } from "./MachineRoutes";
-import { routesAvailable, useMachineRoutesControl } from "./useMachineRoutes";
+import { SettingsLead, SettingsMore, SettingsMoreRow } from "../settings/primitives";
+import { CloudComputersRow, ComputerRow, KnownComputerRow } from "../settings/machines/ComputerRows";
+import { UpdateAllButton } from "../settings/machines/computerUpdate";
+import { knownMachineForAccount } from "../settings/machines/accountComputers";
+import { useMachineFacts } from "../settings/machines/machineFacts";
+import { useSettingsMachines } from "../settings/machines/settingsMachinesContext";
+import { useComputersWithUpdate } from "../settings/general/useComputersWithUpdate";
+import { useAutoUpdateSnapshot } from "../app/useAutoUpdateSnapshot";
+import type { ProjectMachine } from "../../state/projectMachines";
+import { routesAvailable, useMachineRoutesControl, type RoutesRow } from "./useMachineRoutes";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
-import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import "./accountPage.css";
-import { MachineNeedsUpdate } from "../remoteTargets/MachineNeedsUpdate";
-import { isMachineNeedsUpdateError } from "../../../shared/codedError";
 import { ipcErrorMessage } from "../../lib/format";
 import { machineWipeConfirmBody } from "../../../shared/machineWipe";
 import { MachineWipeRows } from "./MachineWipeRows";
-
-/** The quiet heading over one column of a machine's expanded inventory. */
-function InventoryGroupLabel({ children }: { children: React.ReactNode }) {
-  return <div className="kit-eyebrow ade-acct-inventory-label">{children}</div>;
-}
-
-function InventoryEmpty({ children }: { children: React.ReactNode }) {
-  return <div className="ade-acct-inventory-empty">{children}</div>;
-}
-
-/** "Droid", "GitHub Copilot"; a provider this build has no group for keeps its id, capitalised. */
-function providerLabel(provider: string): string {
-  const label = providerGroupLabel(provider as ProviderGroupKey) as string | undefined;
-  if (label) return label;
-  return provider.length > 0 ? provider[0].toUpperCase() + provider.slice(1) : provider;
-}
-
-function modelCountLabel(count: number): string | null {
-  return count > 0 ? `${count} ${count === 1 ? "model" : "models"}` : null;
-}
-
-/**
- * Everything signed in on one computer, as one list: each provider with the
- * accounts it holds, then the Custom presets saved on the account. A provider
- * signed in through its own CLI or OpenCode is listed too, not only the ones
- * with an account saved in ADE.
- */
-function SignedInList({ detail }: { detail: MachineInventoryDetail }) {
-  if (detail.providers.length === 0 && detail.presets.length === 0) {
-    return <InventoryEmpty>Nothing signed in on this computer yet.</InventoryEmpty>;
-  }
-  return (
-    <ul className="ade-acct-signed">
-      {detail.providers.map((provider) => {
-        const accounts = provider.accounts.map((account) => ({
-          key: account.instanceId,
-          who: account.email || account.label,
-          meta: [account.plan, account.isDefault && provider.accounts.length > 1 ? "Default" : null].filter(Boolean).join(" · "),
-        }));
-        return (
-          <li key={provider.provider} className="ade-acct-signed-row" data-machine-inventory-provider={provider.provider}>
-            <span className="ade-acct-signed-mark"><ProviderLogo family={provider.provider} size={15} /></span>
-            <span className="ade-acct-signed-name">{providerLabel(provider.provider)}</span>
-            <span className="ade-acct-signed-who">
-              {accounts.length === 0 ? <span className="ade-acct-signed-dim">Signed in</span> : accounts.map((account) => (
-                <span key={account.key} className="ade-acct-signed-account">
-                  {account.who}
-                  {account.meta ? <span className="ade-acct-signed-dim"> · {account.meta}</span> : null}
-                </span>
-              ))}
-            </span>
-            <span className="ade-acct-signed-count kit-num">{modelCountLabel(provider.modelCount)}</span>
-          </li>
-        );
-      })}
-      {detail.presets.map((preset) => (
-        <li key={preset.id} className="ade-acct-signed-row" data-custom>
-          <span className="ade-acct-signed-mark"><CustomToolMark size={15} /></span>
-          <span className="ade-acct-signed-name">{preset.name}</span>
-          <span className="ade-acct-signed-who">
-            <span className="ade-acct-signed-account">
-              <ProviderLogo family={preset.harness} size={11} />
-              {providerLabel(preset.harness)} · {preset.model}
-            </span>
-          </span>
-          <span className="ade-acct-signed-count">
-            {preset.bound ? <span className="kit-tag">Custom</span> : <span className="kit-tag" data-tone="warn">Not set up here</span>}
-          </span>
-        </li>
-      ))}
-    </ul>
-  );
-}
 import { useBrainRepair } from "../../hooks/useBrainRepair";
 import { BrainRepairButton } from "../settings/BrainRepairButton";
 import { Dialog } from "../ui/dialog";
 import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
-import {
-  useOptionalWebWorkspace,
-  useWebMachines,
-} from "../../webclient/workspace/WebWorkspaceContext";
+import { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import {
   WEB_MACHINE_DOT_COLOR,
   webMachineCatalogKeys,
-  webMachineRosterSummary,
-  webMachineRowStatusLine,
   webMachineRowLabel,
+  webMachineRowStatusLine,
   type WebMachineEntry,
 } from "../../webclient/workspace/webWorkspaceModel";
 import { BRAND } from "../../../shared/brand";
 
 const MACHINES_REFRESH_MS = 30_000;
-/** Settings anchor for this card; the manifest entry `account.computers` points here. */
-const YOUR_COMPUTERS_SETTINGS_ANCHOR = "account-computers";
 /**
  * The ADE iPhone app holds live connections to at most this many computers at
  * once. Keep in step with the iOS fleet limit (`MachineFleet.liveMachineLimit`).
  */
 const MOBILE_LIVE_MACHINE_LIMIT = 8;
 const ACCOUNT_MENU_WIDTH = 200;
+const NO_ROUTE_ROWS: RoutesRow[] = [];
 
 type AccountBridge = {
   listMachines: () => Promise<AdeAccountMachinesResult>;
@@ -210,7 +124,6 @@ type AccountBridge = {
     machineKey: string,
     customName: string | null,
   ) => Promise<AdeAccountMachine>;
-  getMachineInventory?: (machineKey?: string) => Promise<MachineInventoryDetail>;
   signOut: () => Promise<AdeAccountStatus>;
 };
 
@@ -269,7 +182,7 @@ export function ConfirmSheet({
  * own refusal, read from this machine's publisher health, lets the card say
  * "removed" and name the date.
  */
-export function describeThisComputerMissing(
+function describeThisComputerMissing(
   sessionState: AdeAccountSessionState,
   refusal: ThisMachineRefusal | null = null,
 ): {
@@ -348,11 +261,6 @@ type ComputerDisplayRow = {
   environmentEnvId: string | null;
   catalogKeys: string[];
 };
-
-type MachineInventoryViewState =
-  | { status: "loading" }
-  | { status: "ready"; detail: MachineInventoryDetail }
-  | { status: "error"; message: string; needsUpdate?: boolean };
 
 /**
  * The row's second line, and the ONE place this list decides it.
@@ -460,12 +368,13 @@ function SignInLinkFallback({ url }: { url: string }) {
   );
 }
 
-export function YourMacsCard({
-  between,
-}: {
-  /** Placed between Your computers and Connections (the update section). */
-  between?: ReactNode;
-} = {}) {
+/**
+ * The one list of your computers: every computer signed in to the account, the
+ * ones only this window knows, and DAEX Cloud. A computer this window can
+ * reach opens its own page; the rest can be renamed, removed or connected from
+ * their menu. Used on Settings › Your computers and on `/account`.
+ */
+export function YourMacsCard() {
   const webMode = isWebClientMode();
   const workspace = useOptionalWebWorkspace();
   const webMachines = useWebMachines();
@@ -496,7 +405,6 @@ export function YourMacsCard({
   // and "Sign out and remove…" on this computer.
   const [pendingAccountForget, setPendingAccountForget] = useState<AdeAccountMachine | null>(null);
   const [pendingThisRemoval, setPendingThisRemoval] = useState(false);
-  const [forgottenOpen, setForgottenOpen] = useState(false);
   const [showingAgainKey, setShowingAgainKey] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -504,15 +412,8 @@ export function YourMacsCard({
   const [renameValue, setRenameValue] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
-  // This computer's own ADE version facts, from `app.getInfo` — the same source
-  // the Connections pane reads, so the two surfaces cannot name it differently.
-  const [localAppInfo, setLocalAppInfo] = useState<{
-    packageVersion: string | null;
-    channel: string | null;
-    brainVersion: string | null;
-  } | null>(null);
-  const [expandedMachineKey, setExpandedMachineKey] = useState<string | null>(null);
-  const [inventoryByMachine, setInventoryByMachine] = useState<Record<string, MachineInventoryViewState>>({});
+  const { machines: knownMachines, machineNames, openMachine, openTab } = useSettingsMachines();
+  const facts = useMachineFacts(knownMachines, useAutoUpdateSnapshot().currentVersion || null);
   // Returns what it loaded as well as storing it: the reconnect flow reports
   // its outcome from the directory's own answer, and reading it back out of
   // state would race the render that has not happened yet.
@@ -561,32 +462,6 @@ export function YourMacsCard({
       .catch(() => {});
     return () => {
       cancelled = true;
-    };
-  }, []);
-
-  // This computer's ADE version, refreshed on focus: an update or a brain
-  // restart can change it while the page is open.
-  useEffect(() => {
-    let cancelled = false;
-    const read = () => {
-      const infoPromise = window.ade?.app?.getInfo?.();
-      if (!infoPromise) return;
-      void infoPromise
-        .then((info) => {
-          if (cancelled || !info) return;
-          setLocalAppInfo({
-            packageVersion: info.appVersion ?? null,
-            channel: info.packageChannel ?? null,
-            brainVersion: info.localRuntime?.versionSkew?.runtimeVersion ?? null,
-          });
-        })
-        .catch(() => {});
-    };
-    read();
-    window.addEventListener("focus", read);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", read);
     };
   }, []);
 
@@ -701,77 +576,37 @@ export function YourMacsCard({
   }, [load]);
   const routes = useMachineRoutesControl({
     enabled: !webMode && routesAvailable(),
-    rows,
+    // Each computer's own routes are on its page.
+    rows: NO_ROUTE_ROWS,
     machines,
     relayRoutedKeys,
     reloadMachines,
   });
 
-  const onExpandRoutes = routes.onExpand;
+  /** The computer this window knows behind an account row: the one with a page of its own. */
+  const knownFor = useCallback((row: ComputerDisplayRow): ProjectMachine | null => {
+    if (row.thisMac) return knownMachines.find((machine) => machine.isThisMachine) ?? null;
+    const account = row.accountMachine;
+    if (!account) return null;
+    return knownMachineForAccount(account, knownMachines.filter((machine) => !machine.isThisMachine), facts);
+  }, [facts, knownMachines]);
 
-  // Counted off the rows' own resolved presence, never the raw directory flag:
-  // a machine that announced a suspend is still inside the 150-second online
-  // window, so counting it here would put "2 online" above a row saying Asleep.
-  const onlineCount = rows.filter((row) => row.awake).length;
-
-  const toggleMachineInventory = useCallback(async (row: ComputerDisplayRow) => {
-    const machine = row.accountMachine;
-    if (!machine) return;
-    if (expandedMachineKey === machine.machineKey) {
-      setExpandedMachineKey(null);
-      return;
-    }
-    setExpandedMachineKey(machine.machineKey);
-    onExpandRoutes(row);
-    const existing = inventoryByMachine[machine.machineKey];
-    if (existing?.status === "ready" || existing?.status === "loading") return;
-    // Two different reasons, two different sentences. A machine that is awake
-    // and simply not connected FROM HERE was being told it was offline, one
-    // line under its own green "Online" — and the honest sentence also names
-    // the fix, which the offline one cannot.
-    if (!machine.online || row.presence === "offline") {
-      setInventoryByMachine((previous) => ({
-        ...previous,
-        [machine.machineKey]: { status: "error", message: "Details unavailable while offline." },
-      }));
-      return;
-    }
-    if (!row.thisMac && !row.connected) {
-      setInventoryByMachine((previous) => ({
-        ...previous,
-        [machine.machineKey]: { status: "error", message: "Connect to this computer to see what it has installed." },
-      }));
-      return;
-    }
-    const api = accountBridge();
-    if (!api?.getMachineInventory) {
-      setInventoryByMachine((previous) => ({
-        ...previous,
-        [machine.machineKey]: { status: "error", message: "Details unavailable right now." },
-      }));
-      return;
-    }
-    setInventoryByMachine((previous) => ({
-      ...previous,
-      [machine.machineKey]: { status: "loading" },
-    }));
-    try {
-      const detail = await api.getMachineInventory(row.thisMac ? undefined : machine.machineKey);
-      setInventoryByMachine((previous) => ({
-        ...previous,
-        [machine.machineKey]: { status: "ready", detail },
-      }));
-    } catch (error) {
-      setInventoryByMachine((previous) => ({
-        ...previous,
-        [machine.machineKey]: {
-          status: "error",
-          message: ipcErrorMessage(error) || "Details unavailable right now.",
-          needsUpdate: isMachineNeedsUpdateError(error),
-        },
-      }));
-    }
-  }, [expandedMachineKey, inventoryByMachine, onExpandRoutes]);
+  // One list: the account's computers, then the ones only this window knows
+  // (added by hand, or while the account can't be read). This one first, then
+  // the ones that are on.
+  const list = useMemo(() => {
+    const fromAccount = rows.map((row) => ({ key: row.key, row: row as ComputerDisplayRow | null, known: knownFor(row) }));
+    const taken = new Set(fromAccount.flatMap((entry) => (entry.known ? [entry.known.machineId] : [])));
+    const rest = knownMachines
+      .filter((machine) => !taken.has(machine.machineId))
+      .map((machine) => ({ key: machine.machineId, row: null, known: machine as ProjectMachine | null }));
+    const rank = (entry: { row: ComputerDisplayRow | null; known: ProjectMachine | null }) =>
+      entry.row?.thisMac || entry.known?.isThisMachine ? 0 : entry.known?.online || entry.row?.awake ? 1 : 2;
+    return [...fromAccount, ...rest].sort((a, b) => rank(a) - rank(b));
+  }, [knownFor, knownMachines, rows]);
+  // Counted off the same presence each row shows, so the line above never
+  // disagrees with a row.
+  const onlineCount = list.filter((entry) => entry.known?.isThisMachine || entry.known?.online || entry.row?.awake).length;
 
   /**
    * Is THIS computer missing from its own account directory?
@@ -807,16 +642,6 @@ export function YourMacsCard({
     detail: missingCopy.body || undefined,
   });
   const signInLinkUrl = useSignInLinkFallbackUrl();
-  const thisComputerVersion = useMemo(
-    () =>
-      formatThisComputerVersion({
-        brainVersion: localAppInfo?.brainVersion,
-        packageVersion: localAppInfo?.packageVersion,
-        channel: localAppInfo?.channel,
-      }),
-    [localAppInfo],
-  );
-
   // The ⋮ menu is rendered in a fixed portal so it can never be clipped by, or
   // stack behind, the cards that follow this one (same approach as `ui/AnchoredMenu`).
   const { ref: menuRef, position: menuPosition } = useClampedFixedPosition(menuAnchor, openMenuKey);
@@ -827,6 +652,8 @@ export function YourMacsCard({
     [openMenuKey, rows],
   );
   const openMenuMachine = openMenuRow?.accountMachine ?? null;
+  /** The computer behind the open menu that has a page of its own. */
+  const openMenuKnown = openMenuKey ? list.find((entry) => entry.key === openMenuKey)?.known ?? null : null;
   const closeMenu = useCallback(() => {
     const trigger = menuTriggerRef.current;
     setOpenMenuKey(null);
@@ -888,27 +715,13 @@ export function YourMacsCard({
     [load, renameValue, workspace],
   );
 
-  let summary: string;
-  if (usingWorkspaceRoster) {
-    if (workspace.directoryLoading && webMachines.length === 0) summary = "Checking your computers…";
-    else if (workspace.account.state === "signed_in") summary = webMachineRosterSummary(ownWebMachines);
-    else if (workspace.account.state === "unconfigured") summary = "The account directory isn't set up yet";
-    else if (workspace.account.state === "signed_out" || workspace.account.state === "auth_expired") {
-      summary = "Sign in to see your computers";
-    } else summary = "Can't reach the account directory";
-  } else if (loading && !result) summary = "Checking your computers…";
-  else if (result?.state === "ok") {
-    summary =
-      machines.length === 0
-        ? "No computers connected yet"
-        : `${onlineCount} of ${machines.length} online.`;
-  } else if (result?.state === "not_configured") {
-    summary = "The account directory isn't set up yet";
-  } else if (result?.state === "signed_out") {
-    summary = "Sign in to see your computers";
-  } else {
-    summary = "Can't reach the account directory";
-  }
+  let fact: string;
+  if (list.length > 0) fact = `${onlineCount} of ${list.length} online`;
+  else if (usingWorkspaceRoster ? workspace.directoryLoading : loading && !result) fact = "Checking your computers…";
+  else if (usingWorkspaceRoster ? ["signed_out", "auth_expired"].includes(workspace.account.state) : result?.state === "signed_out") fact = "Sign in to see your computers";
+  else if (usingWorkspaceRoster ? workspace.account.state === "signed_in" : result?.state === "ok") fact = "No computers yet";
+  else fact = "Can't reach your account right now";
+  const waiting = useComputersWithUpdate();
 
   const confirmRemoval = useCallback(async () => {
     const target = pendingRemoval;
@@ -1069,46 +882,28 @@ export function YourMacsCard({
     }
   }, [pendingForget, workspace]);
 
-  /**
-   * This computer's row line, the one home of its facts: "DAEX 1.4.2 · Reachable over your local network
-   * and Tailscale". Its name, presence and route pills sit on the row; "not on your account" is the banner.
-   */
-  const reachLine = (row: ComputerDisplayRow): string | null => {
-    if (!row.thisMac) return null;
-    const names = row.accountMachine
-      ? routes.routeItemsFor(row)
-        .filter((item) => item.tone === "on")
-        .map((item) => (item.kind === "lan" ? "your local network" : item.label))
-      : [];
-    const list = names.length === 0 ? null : names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
-    return [thisComputerVersion?.text ?? null, list ? `Reachable over ${list}` : null].filter(Boolean).join(" · ") || null;
-  };
-
+  const tailscale = routes.localRoutes?.tailscale.state ?? null;
+  const privateNetworkWord = tailscale == null ? undefined : tailscale === "running" ? "Tailscale is on" : tailscale === "not_installed" ? "Not set up" : "Tailscale is off";
 
   const directoryOffline =
     (!usingWorkspaceRoster && (result?.state === "unavailable" || result?.state === "not_configured"))
     || (usingWorkspaceRoster && (workspace.account.state === "directory_unavailable" || workspace.account.state === "unconfigured"));
 
   return (
-    <>
-    <ModernSection
-      group="Computers"
-      anchor={YOUR_COMPUTERS_SETTINGS_ANCHOR}
-      title="Your computers"
-      icon={<Desktop size={15} weight="bold" />}
-      tone="blue"
-      hint={(
-        <>
-          Every computer signed in to this account. Open one to see how it connects and what's signed in on it. {summary}
-        </>
-      )}
-      actions={!webMode ? (
-        <button type="button" className="ade-acct-btn" onClick={() => openConnectionsPanel("machines")}>
-          Manage connections
-          <ArrowRight size={12} weight="bold" />
-        </button>
-      ) : null}
-    >
+    <div className="ade-computers" id="machines-list" data-settings-anchor="machines-list">
+      <SettingsLead
+        fact={fact}
+        sub={webMode ? undefined : waiting > 0 ? `${waiting} ${waiting === 1 ? "has" : "have"} an update ready` : list.length > 1 ? (onlineCount < list.length ? "The ones online are up to date" : "All up to date") : undefined}
+        action={webMode ? undefined : (
+          <>
+            <UpdateAllButton />
+            <button type="button" className="ade-modern-btn" onClick={() => openConnectionsPanel("machines")}>
+              <Plus size={13} aria-hidden />
+              Add a computer
+            </button>
+          </>
+        )}
+      />
       <div className="ade-acct-banners">
       {/*
         A missing directory row used to be treated as a one-way removal. Restart,
@@ -1221,260 +1016,163 @@ export function YourMacsCard({
       ) : null}
       </div>
 
-      {rows.length > 0 || directoryOffline || adeCloudShown || wipes.length > 0 || forgottenMachines.length > 0 ? (
-        <ModernRows>
-          {rows.map((row) => {
-            const machine = row.accountMachine;
-            const menuOpen = openMenuKey === row.key;
+      {list.length > 0 || adeCloudShown || wipes.length > 0 ? (
+        <div className="ade-mx-list" role="list" id="update-other-machines" data-settings-anchor="update-other-machines">
+          {list.map(({ key, row, known }) => {
+            const machine = row?.accountMachine ?? null;
+            const menuOpen = openMenuKey === key;
             const renaming = Boolean(machine && renamingKey === machine.machineKey);
-            const inventoryState = machine ? inventoryByMachine[machine.machineKey] : undefined;
-            const expanded = Boolean(machine && expandedMachineKey === machine.machineKey);
-            const routesPanel = expanded ? routes.routesPanelFor(row) : null;
-            return (
-              <div key={row.key} className="ade-acct-machine">
-                <div className="ade-acct-machine-row">
-                  {machine ? (
-                    <button
-                      type="button"
-                      className="ade-acct-caret"
-                      aria-label={`${expanded ? "Hide" : "Show"} details for ${row.name}`}
-                      aria-expanded={expanded}
-                      onClick={() => void toggleMachineInventory(row)}
-                    >
-                      <CaretRight size={12} weight="bold" />
-                    </button>
-                  ) : <span className="ade-acct-caret-spacer" />}
-                  <span className="ade-acct-glyph" aria-hidden>
-                    <MachineAvatar
-                      colorKey={row.key}
-                      name={row.name}
-                      platform={machinePlatform(machine?.platform)}
-                      formFactor={machineFormFactor({ name: row.name, power: machine?.power })}
-                      size={32}
-                      dimmed={!row.awake}
-                    />
-                    {/* The dot states the SAME presence as the line beside it. */}
-                    <span
-                      className="ade-acct-presence"
-                      data-machine-presence={row.presence ?? undefined}
-                      style={{
-                        background: row.statusColor,
-                        boxShadow: row.awake
-                          ? `0 0 0 2px var(--color-bg), 0 0 0 4px color-mix(in srgb, ${row.statusColor} 25%, transparent)`
-                          : undefined,
-                      }}
-                    />
-                  </span>
-                  <div className="ade-acct-machine-body" data-machine-presence={row.presence ?? undefined}>
-                    {renaming && machine ? (
-                      <form
-                        className="ade-acct-rename"
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          void saveRename(machine);
-                        }}
-                      >
-                        <input
-                          aria-label={`Name for ${row.name}`}
-                          autoFocus
-                          maxLength={80}
-                          value={renameValue}
-                          disabled={renameBusy}
-                          onChange={(event) => setRenameValue(event.target.value)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Escape") {
-                              event.preventDefault();
-                              cancelRename();
-                            }
-                          }}
-                        />
-                        <button type="submit" className="ade-acct-btn" data-tone="primary" disabled={renameBusy || !renameValue.trim()}>
-                          {renameBusy ? "Saving…" : "Save"}
-                        </button>
-                        {machine.customName ? (
-                          <button type="button" className="ade-acct-btn" disabled={renameBusy} onClick={() => void saveRename(machine, null)}>
-                            Use hostname
-                          </button>
-                        ) : null}
-                        <button type="button" className="ade-acct-btn" data-variant="ghost" disabled={renameBusy} onClick={cancelRename}>
-                          Cancel
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        <div className="ade-acct-machine-title">
-                          <span
-                            className="ade-acct-machine-name"
-                            data-machine-presence={row.presence ?? undefined}
-                            title={row.adeHome ?? undefined}
-                          >
-                            {row.label}
-                          </span>
-                          {row.thisMac ? <span className="kit-tag">{THIS_MACHINE_NAME}</span> : null}
-                          {row.rememberedOnly ? <span className="kit-tag">This browser</span> : null}
-                          {row.connected ? <span className="kit-tag" data-tone="ok">Connected</span> : null}
-                        </div>
-                        {row.statusLine ?? reachLine(row) ? (
-                          <div className="ade-acct-machine-status" data-awake={row.awake ? "true" : undefined}>
-                            {row.statusLine ?? reachLine(row)}
-                          </div>
-                        ) : null}
-                        {/* No inventory chips here. A collapsed machine row is
-                            "which computer, is it up" — a second line of
-                            "Claude · 2 accounts · 6 models" chips made every
-                            row two lines tall to say something nobody reads at
-                            a glance. It is all in the expanded details now,
-                            grouped and with the provider marks on it. */}
-                      </>
-                    )}
-                  </div>
-                  {!renaming && machine ? (
-                    <RoutePills items={routes.routeItemsFor(row)} dimmed={!row.awake} />
-                  ) : null}
-                  {renaming ? (
-                    <span style={{ width: 28, flexShrink: 0 }} />
-                  ) : (
-                    <button
-                      type="button"
-                      className="ade-acct-btn ade-acct-icon-btn ade-acct-kebab"
-                      data-variant="ghost"
-                      aria-label={`Options for ${row.name}`}
-                      aria-haspopup="menu"
-                      aria-expanded={menuOpen}
-                      onClick={(event) =>
-                        menuOpen ? closeMenu() : openMenu(row.key, event.currentTarget)
-                      }
-                    >
-                      <DotsThreeVertical size={16} weight="bold" />
-                    </button>
-                  )}
-                </div>
-                {expanded && machine ? (
-                  <div data-machine-inventory-detail className="ade-acct-inventory">
-                    {routesPanel ? (
-                      <>
-                        <InventoryGroupLabel>Connection</InventoryGroupLabel>
-                        {routesPanel}
-                      </>
-                    ) : null}
-                    {inventoryState?.status === "loading" ? (
-                      <div role="status" className="ade-acct-inventory-empty">
-                        Loading provider inventory…
-                      </div>
-                    ) : inventoryState?.status === "error" && inventoryState.needsUpdate ? (
-                      // One ask per computer: the routes panel above may already make it.
-                      routes.asksForUpdate(row) ? null : (
-                        <MachineNeedsUpdate
-                          machineKey={machine.machineKey}
-                          machineName={row.name}
-                          unlocks="to see what it has installed here."
-                        />
-                      )
-                    ) : inventoryState?.status === "error" ? (
-                      <div role="status" className="ade-acct-inventory-empty">
-                        {inventoryState.message}
-                      </div>
-                    ) : inventoryState?.status === "ready" ? (
-                      <>
-                        <InventoryGroupLabel>Signed in here</InventoryGroupLabel>
-                        <SignedInList detail={inventoryState.detail} />
-                      </>
-                    ) : null}
-                  </div>
+            const name = row?.label ?? (known ? machineNames.get(known.machineId) ?? known.machineName : "Unnamed computer");
+            const editor = renaming && machine ? (
+              <form
+                className="ade-acct-rename"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void saveRename(machine);
+                }}
+              >
+                <input
+                  aria-label={`Name for ${name}`}
+                  autoFocus
+                  maxLength={80}
+                  value={renameValue}
+                  disabled={renameBusy}
+                  onChange={(event) => setRenameValue(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      cancelRename();
+                    }
+                  }}
+                />
+                <button type="submit" className="ade-modern-btn" data-tone="primary" disabled={renameBusy || !renameValue.trim()}>
+                  {renameBusy ? "Saving…" : "Save"}
+                </button>
+                {machine.customName ? (
+                  <button type="button" className="ade-modern-btn" disabled={renameBusy} onClick={() => void saveRename(machine, null)}>
+                    Use its own name
+                  </button>
                 ) : null}
-              </div>
-            );
-          })}
-
-          <MachineWipeRows wipes={wipes} />
-
-          {adeCloudShown ? (
-            // One row for all of ADE Cloud: its computers, plan and hours live in ADE Cloud settings.
-            <div className="ade-acct-machine">
-              <div className="ade-acct-machine-row">
-                <span className="ade-acct-caret-spacer" />
-                <span className="ade-acct-glyph" aria-hidden>
-                  <MachineAvatar
-                    colorKey={ADE_CLOUD_MACHINE_ID}
-                    name={ADE_CLOUD_NAME}
-                    platform={machinePlatform(null, "linux")}
-                    formFactor={machineFormFactor({ name: ADE_CLOUD_NAME })}
-                    size={32}
-                  />
-                </span>
-                <div className="ade-acct-machine-body">
-                  <div className="ade-acct-machine-title">
-                    <span className="ade-acct-machine-name">{ADE_CLOUD_NAME}</span>
-                  </div>
-                  <div className="ade-acct-machine-status">Its computers start when a lane needs one. Manage it in {BRAND.CLOUD_NAME} settings.</div>
-                </div>
-              </div>
-            </div>
-          ) : null}
-
-          {forgottenMachines.length > 0 ? (
-            // Hidden with "Forget": still signed in, off the list everywhere.
-            <div className="ade-acct-forgotten" data-forgotten-machines>
+                <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={renameBusy} onClick={cancelRename}>
+                  Cancel
+                </button>
+              </form>
+            ) : null;
+            const menu = (
               <button
                 type="button"
-                className="ade-acct-caret-row"
-                aria-expanded={forgottenOpen}
-                onClick={() => setForgottenOpen((open) => !open)}
+                className="kit-icon-btn"
+                aria-label={`Options for ${name}`}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={(event) => (menuOpen ? closeMenu() : openMenu(key, event.currentTarget))}
               >
-                <CaretRight
-                  size={12}
-                  weight="bold"
-                  style={{ transform: forgottenOpen ? "rotate(90deg)" : undefined, transition: "transform 120ms" }}
-                />
-                {forgottenAccountMachinesHeading(forgottenMachines.length)}
+                <DotsThreeVertical size={16} weight="bold" />
               </button>
-              {forgottenOpen ? (
-                <ul className="ade-acct-forgotten-list">
-                  {forgottenMachines.map((forgotten) => (
-                    <li key={forgotten.machineKey} className="ade-acct-forgotten-row">
-                      <span className="ade-acct-forgotten-name">{forgotten.name ?? "Unnamed computer"}</span>
-                      <button
-                        type="button"
-                        className="ade-acct-btn"
-                        disabled={showingAgainKey != null}
-                        onClick={() => void showForgottenAgain(forgotten)}
-                      >
-                        {showingAgainKey === forgotten.machineKey ? "Showing…" : ACCOUNT_MACHINE_SHOW_AGAIN_LABEL}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
-
-          {directoryOffline ? (
-            <div className="ade-acct-footnote" style={rows.length === 0 && !adeCloudShown ? { borderTop: 0 } : undefined}>
-              <span>
-                {webMode
-                  ? "Use the machine menu above to switch computers."
-                  : result?.state === "not_configured" || workspace?.account.state === "unconfigured"
-                  ? "Your computers still connect from Connections — the shared directory just isn't live yet."
-                  : "Your computers still connect from Connections while the directory reconnects."}
-              </span>
-              {result?.state === "unavailable" || workspace?.account.state === "directory_unavailable" ? (
-                <button
-                  type="button"
-                  className="ade-acct-btn"
-                  onClick={() => {
-                    if (workspace) void workspace.retryDirectory();
-                    else void load();
-                  }}
-                >
-                  Retry
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </ModernRows>
+            );
+            if (known) {
+              return (
+                <KnownComputerRow
+                  key={key}
+                  machine={known}
+                  name={name}
+                  fact={facts.get(known.machineId)}
+                  offlineLine={row && !row.awake ? row.statusLine : null}
+                  menu={menu}
+                  editor={editor}
+                  onOpen={() => openMachine(known.machineId)}
+                />
+              );
+            }
+            if (!row) return null;
+            return (
+              <ComputerRow
+                key={key}
+                avatar={(
+                  <MachineAvatar colorKey={row.key} name={row.name} platform={machinePlatform(machine?.platform)} formFactor={machineFormFactor({ name: row.name, power: machine?.power })} size={44} dimmed={!row.awake} />
+                )}
+                name={name}
+                nameTitle={row.adeHome ?? undefined}
+                tags={(
+                  <>
+                    {row.thisMac ? <span className="kit-tag">{THIS_MACHINE_NAME}</span> : null}
+                    {row.rememberedOnly ? <span className="kit-tag">This browser</span> : null}
+                  </>
+                )}
+                line={row.statusLine}
+                dot={row.awake ? "ok" : undefined}
+                offline={!row.awake}
+                // Signed in, but this window never talked to it: it has no page until it does.
+                aside={!webMode && !row.thisMac && row.awake ? (
+                  <button type="button" className="ade-modern-btn" onClick={() => openConnectionsPanel("machines")}>Connect</button>
+                ) : null}
+                menu={menu}
+                editor={editor}
+              />
+            );
+          })}
+          {adeCloudShown ? <CloudComputersRow onOpen={() => openTab("ade-cloud")} /> : null}
+          <MachineWipeRows wipes={wipes} />
+        </div>
       ) : null}
 
-      {openMenuKey && openMenuRow && menuAnchor
+      {directoryOffline ? (
+        <div className="ade-acct-footnote">
+          <span>
+            {webMode
+              ? "Use the computer menu at the top to switch computers."
+              : result?.state === "not_configured" || workspace?.account.state === "unconfigured"
+              ? "Your computers still connect. The shared list isn't set up yet."
+              : "Your computers still connect while the shared list is unavailable."}
+          </span>
+          {result?.state === "unavailable" || workspace?.account.state === "directory_unavailable" ? (
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-size="sm"
+              onClick={() => {
+                if (workspace) void workspace.retryDirectory();
+                else void load();
+              }}
+            >
+              Try again
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {routes.privateNetwork || forgottenMachines.length > 0 ? (
+        <SettingsMore>
+          {routes.privateNetwork ? (
+            <SettingsMoreRow title="Private network" value={privateNetworkWord} entryIds={["account.privateNetwork"]}>
+              {routes.privateNetwork}
+            </SettingsMoreRow>
+          ) : null}
+          {forgottenMachines.length > 0 ? (
+            // Hidden with "Forget": still signed in, off the list everywhere.
+            <SettingsMoreRow title="Forgotten computers" value={String(forgottenMachines.length)}>
+              <ul className="ade-acct-forgotten-list" data-forgotten-machines>
+                {forgottenMachines.map((forgotten) => (
+                  <li key={forgotten.machineKey} className="ade-acct-forgotten-row">
+                    <span className="ade-acct-forgotten-name">{forgotten.name ?? "Unnamed computer"}</span>
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      disabled={showingAgainKey != null}
+                      onClick={() => void showForgottenAgain(forgotten)}
+                    >
+                      {showingAgainKey === forgotten.machineKey ? "Showing…" : ACCOUNT_MACHINE_SHOW_AGAIN_LABEL}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </SettingsMoreRow>
+          ) : null}
+        </SettingsMore>
+      ) : null}
+
+      {openMenuKey && (openMenuRow || openMenuKnown) && menuAnchor
         ? createPortal(
             <ViewportOverlayHost layer="contextMenu">
               <>
@@ -1500,9 +1198,24 @@ export function YourMacsCard({
                     width: ACCOUNT_MENU_WIDTH,
                   }}
                 >
+                {openMenuKnown ? (
+                  <button
+                    ref={menuItemRef}
+                    type="button"
+                    role="menuitem"
+                    className="ade-acct-menu-item"
+                    onClick={() => {
+                      const { machineId } = openMenuKnown;
+                      closeMenu();
+                      openMachine(machineId);
+                    }}
+                  >
+                    Open its settings
+                  </button>
+                ) : null}
                 {openMenuMachine ? (
                 <button
-                  ref={menuItemRef}
+                  ref={openMenuKnown ? undefined : menuItemRef}
                   type="button"
                   role="menuitem"
                   className="ade-acct-menu-item"
@@ -1607,9 +1320,9 @@ export function YourMacsCard({
                   </button>
                 ) : null}
                 {/* Only a computer this browser remembers with no account row: an account row has Forget above. */}
-                {openMenuRow.rememberedOnly || (openMenuRow.environmentEnvId && !openMenuMachine) ? (
+                {openMenuRow && (openMenuRow.rememberedOnly || (openMenuRow.environmentEnvId && !openMenuMachine)) ? (
                   <button
-                    ref={openMenuMachine ? undefined : menuItemRef}
+                    ref={openMenuMachine || openMenuKnown ? undefined : menuItemRef}
                     type="button"
                     role="menuitem"
                     className="ade-acct-menu-item"
@@ -1710,9 +1423,6 @@ export function YourMacsCard({
           }}
         />
       ) : null}
-    </ModernSection>
-    {between}
-    {routes.privateNetwork}
-    </>
+    </div>
   );
 }

@@ -17,6 +17,8 @@ export type ModelPickerEmptyStateProps = {
   searchActive: boolean;
   opencodeBinaryInstalled: boolean;
   opencodeBinaryKnown: boolean;
+  /** The models come from the account (`ModelPicker`): no page offers a download on the picker's machine. */
+  modelsFromAccount?: boolean;
   refreshingProvider?: AgentChatModelCatalogRefreshProvider | null;
   refreshErrorProvider?: AgentChatModelCatalogRefreshProvider | null;
   onRetryRefresh?: () => void;
@@ -39,6 +41,7 @@ export function ModelPickerEmptyState({
   searchActive,
   opencodeBinaryInstalled,
   opencodeBinaryKnown,
+  modelsFromAccount = false,
   refreshingProvider,
   refreshErrorProvider,
   onRetryRefresh,
@@ -68,6 +71,17 @@ export function ModelPickerEmptyState({
         />
       );
     }
+    // Pi reads its models from its own sign-ins, so only a running computer can name them.
+    if (modelsFromAccount && family === "pi") {
+      return (
+        <PickerEmptyMessage
+          icon={<ProviderLogo family={family} size={22} />}
+          title="Pi's models appear after the computer starts"
+          body="Pi lists them from its own sign-ins on that computer."
+          dataAttributes={{ "data-empty-state-mode": "after-start" }}
+        />
+      );
+    }
     if (refreshErrorProvider) {
       return (
         <ProviderRefreshError
@@ -77,9 +91,10 @@ export function ModelPickerEmptyState({
         />
       );
     }
+    const runsInOpenCode = family === "opencode" || family === "ollama" || family === "lmstudio";
     // An empty provider page may only lack its agent on this machine: the
     // page offers the download first, and its usual words otherwise.
-    const toolGate = (fallback: ReactNode) => (
+    const toolGate = (fallback: ReactNode) => (modelsFromAccount ? fallback : (
       <ProviderToolGate
         key={`${family}:${runtimePin?.key ?? "tab"}`}
         family={family}
@@ -90,12 +105,8 @@ export function ModelPickerEmptyState({
       >
         {fallback}
       </ProviderToolGate>
-    );
-    if (
-      opencodeBinaryKnown
-      && !opencodeBinaryInstalled
-      && (family === "opencode" || family === "ollama" || family === "lmstudio")
-    ) {
+    ));
+    if (runsInOpenCode && !modelsFromAccount && opencodeBinaryKnown && !opencodeBinaryInstalled) {
       return toolGate(
         <ProviderEmptyState
           mode="opencode-required"

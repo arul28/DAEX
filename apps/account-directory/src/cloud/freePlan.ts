@@ -9,6 +9,7 @@ import {
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
 import { keepPaidPromoComputer } from "./promoCodes";
 import { PAID_RULES_SQL, accountRules, isProduction, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
+import { toHex } from "../../../worker-common/src/crypto";
 
 /**
  * One free plan per physical computer (README, "Referrals and the free plan").
@@ -124,7 +125,7 @@ function workerKey(env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">, label: string):
  */
 export async function workerKeyedHash(env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">, label: string, value: string): Promise<string> {
   const signature = await crypto.subtle.sign("HMAC", await workerKey(env, label), encoder.encode(value));
-  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return toHex(signature);
 }
 
 /** The stored id of a computer: the HMAC of the client's hash. */

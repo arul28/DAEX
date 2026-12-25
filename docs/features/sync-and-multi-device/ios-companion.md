@@ -156,6 +156,22 @@ Keychain behind biometrics, never synced).
 They share no data or pairings and one build-number sequence, so
 `MIN_SUPPORTED_MOBILE_APP_BUILD` means the same for both.
 
+### AppDrop installer error 46 on DAEX Beta
+
+On the same iPhone Duo and AppDrop link, Beta 10231 failed to install and
+10232 installed after we omitted the embedded widget. The exact cause is
+unconfirmed. If this recurs, try the following for the AppDrop build only.
+
+1. In a temporary copy of `apps/ios`, remove the `Embed Foundation Extensions`
+   phase from the `ADE` target’s `buildPhases` list in
+   `ADE.xcodeproj/project.pbxproj`. Leave the widget target and dependency intact.
+2. Keep the `ADE` scheme, `Beta` configuration, `com.ade.ios.beta` identifier
+   and sign-in URL schemes. A separate lab identifier caused a rejected OAuth
+   redirect. Use a fresh build number and verify the packaged app contains
+   no `ADEWidgets.appex`.
+3. Confirm installation on the phone. This build omits widgets and Live
+   Activities. Keep widget embedding enabled for TestFlight and App Store builds.
+
 ## Host version compatibility
 
 - **Protocol range** `1...1`; outside it the host sends
@@ -338,6 +354,11 @@ the desktop and web coverage.
   60 s; 10 s on foreground) and caches per account. Machine cards join account
   projects by brain id, copy table, then GitHub `owner/name`; one card per
   project.
+- Between reads it holds one `GET /account/projects/changes` request open. iOS
+  sends that request again after a suspend, with an expired token, so one 401
+  proves nothing: `AccountChangesRetry` stops after three refused rounds, and
+  the next list read that succeeds starts the wait again. After a failure in the
+  background, the phone asks again only when the app is open.
 - **Hide** is phone-only; **Remove…** mirrors the desktop dialog and sends each
   `project_forget_request` on the link of the computer holding the folder
   (`hubRemoveCopy`), never another machine.
@@ -925,7 +946,9 @@ from the phone, on the same two voices as the desktop
   Gemini key stays on the desktop, so the phone never uses it.
 - **iOS.** `VoiceCallCenter` owns the one call and CallKit: the lock screen, the
   Dynamic Island, AirPods and a car all control it, so there is no Live Activity
-  of ours. CallKit turns the audio session on, never the app. In China, where
+  of ours. CallKit turns the audio session on, never the app; calls start on
+  speaker when no AirPods, Bluetooth, or CarPlay device is connected, and can be
+  switched to the ear speaker at any time. In China, where
   apps may not use CallKit, the app runs the session itself. The app keeps its
   connections in the background until the call is settled.
 - **Ending.** `VoiceCallClock`: 30 seconds of real silence (talking, the voice

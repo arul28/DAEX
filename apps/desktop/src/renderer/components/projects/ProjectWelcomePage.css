@@ -553,20 +553,13 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 
 /* Pull requests */
 .ade-home-prs-body { gap: 4px; }
-.ade-home-pr-summary { flex: none; display: flex; gap: 6px; padding: 0 8px 4px; }
 .ade-home-pr-row { gap: 10px; min-height: 40px; }
 .ade-home-pr-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
 .ade-home-pr-title { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ade-home-pr-sub { font-size: 10.5px; color: var(--kit-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ade-home-pr-phase { flex: none; font-size: 11px; color: var(--kit-text-3); }
-.ade-home-pr-phase[data-tone="crit"] { color: var(--kit-crit); }
-.ade-home-pr-phase[data-tone="warn"] { color: var(--kit-warn); }
-.ade-home-pr-phase[data-tone="ok"] { color: var(--kit-ok); }
 
 .ade-home-card-scope { font-size: 11px; color: var(--kit-text-3); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .ade-home-pr-divider { padding: 10px 8px 4px; font-size: 9.5px; }
-
-.ade-home-pr-summary { flex-wrap: wrap; }
 
 /* Narrow: the hero stacks. */
 .ade-home[data-narrow="true"] .ade-home-hero { flex-direction: column; align-items: flex-start; gap: 10px; }
@@ -957,31 +950,6 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 .ade-home-pr-row[data-settled] .ade-home-pr-title { color: var(--color-fg); }
 /* The stat strip: merged in GitHub purple. */
 .ade-home-pr-stats > div:last-child dd { color: var(--pr-merged); }
-
-/* Empty grid cells: quiet in use (only the first says "Add a widget" on
-   hover), plain dashed slots in edit mode. */
-.ade-home-free {
-  display: grid;
-  place-items: center;
-  min-width: 0;
-  min-height: 0;
-  border: 1px dashed transparent;
-  border-radius: var(--radius-lg);
-  background: none;
-  color: var(--kit-text-3);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
-}
-.ade-home-free > span { display: inline-flex; align-items: center; gap: 6px; opacity: 0; transition: opacity 0.15s ease; }
-.ade-home-free:hover, .ade-home-free:focus-visible, .ade-home-free[data-editing] {
-  border-color: color-mix(in srgb, var(--color-fg) 22%, transparent);
-  background: color-mix(in srgb, var(--color-bg) 22%, transparent);
-  color: var(--kit-text-2);
-}
-.ade-home-free:hover > span, .ade-home-free:focus-visible > span, .ade-home-free[data-editing] > span { opacity: 1; }
-.ade-home-free:not([data-editing]):not([data-first]) { pointer-events: none; }
 
 
 /* "Shared with you" in the Projects card: lanes other accounts share, and invites. */

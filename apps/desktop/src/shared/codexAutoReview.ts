@@ -21,6 +21,8 @@
  * Pure: imported by the brain and the renderer.
  */
 
+import { isRecord } from "./guards";
+
 export type CodexAutoReviewVerdict = "approved" | "denied" | "timedOut" | "aborted";
 export type CodexAutoReviewRisk = "low" | "medium" | "high" | "critical";
 
@@ -36,10 +38,6 @@ export function parseCodexAutoReviewItemId(itemId: string | null | undefined): s
   if (typeof itemId !== "string" || !itemId.startsWith(ITEM_PREFIX)) return null;
   const reviewId = itemId.slice(ITEM_PREFIX.length).trim();
   return reviewId || null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value != null && typeof value === "object" && !Array.isArray(value);
 }
 
 function text(value: unknown): string | null {

@@ -106,11 +106,14 @@ export type PlanCleanupChoice = CloudPlanCleanupPick & { planId: CloudPlanId; at
 
 /* ---- Which plan, and what goes over it ---- */
 
+/** What the plan in force reads of an account. */
+type PlanInForceAccount = Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "test_plan" | "test_computers" | "test_hours_milli">;
+
 /**
  * The plan whose limits hold the account now: what it pays for. Null while
  * `past_due` (Stripe still tries the card, and its computers keep working).
  */
-export function cleanupPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "test_plan" | "test_computers" | "test_hours_milli">): CloudPlanId | null {
+export function cleanupPlanOf(account: PlanInForceAccount): CloudPlanId | null {
   // An account test (`ownerAccounts.ts`) sets its own limits; the cleanup and its emails wait for it to end.
   if (hasAccountTest(account)) return null;
   if (!isCompAccount(account) && account.plan === "paid" && account.stripe_status === "past_due") return null;
@@ -240,7 +243,7 @@ export function planCleanupTargetOf(env: CloudEnv, account: AccountRow, computer
  * The plan in force when the account is over it (new computers are refused),
  * or null. The one check `POST /cloud/instances` and a copy make.
  */
-export function overPlanInForce(env: CloudEnv, account: AccountRow, computers: ComputerRow[]): Omit<CloudPlanCleanup, "startsAt" | "freeing"> | null {
+export function overPlanInForce(env: CloudEnv, account: PlanInForceAccount, computers: ComputerRow[]): Omit<CloudPlanCleanup, "startsAt" | "freeing"> | null {
   const inForce = cleanupPlanOf(account);
   return inForce ? planCleanupFor(env, account, computers, inForce) : null;
 }
@@ -434,8 +437,11 @@ export async function runPlanLimitChecks(env: CloudEnv, computers: ComputerRow[]
     .bind(JSON.stringify([...byUser.keys()])).run();
   if (byUser.size === 0) return;
   // An account the owner blocked is left as it is.
-  const accounts = await env.DB.prepare(`select * from cloud_accounts where deleted_at is null and user_id in (select value from json_each(?)) and ${notBlockedSql("cloud_accounts.user_id")}`)
-    .bind(JSON.stringify([...byUser.keys()])).all<AccountRow>();
+  const accounts = await env.DB.prepare(`
+    select user_id, plan, paid_plan, stripe_status, comp_plan, test_plan, test_computers, test_hours_milli, plan_over_told_at, plan_cleanup_choice_json
+    from cloud_accounts where deleted_at is null and user_id in (select value from json_each(?)) and ${notBlockedSql("cloud_accounts.user_id")}
+  `).bind(JSON.stringify([...byUser.keys()]))
+    .all<PlanInForceAccount & Pick<AccountRow, "user_id" | "plan_over_told_at" | "plan_cleanup_choice_json">>();
   for (const account of accounts.results ?? []) {
     try {
       const over = overPlanInForce(env, account, byUser.get(account.user_id) ?? []);
@@ -455,7 +461,7 @@ export async function runPlanLimitChecks(env: CloudEnv, computers: ComputerRow[]
 }
 
 /** Claimed first (so overlapping checks tell once), then the email, given back when it didn't go out. */
-async function tellOver(env: CloudEnv, account: AccountRow, over: Omit<CloudPlanCleanup, "startsAt" | "freeing">, now: number): Promise<void> {
+async function tellOver(env: CloudEnv, account: Pick<AccountRow, "user_id">, over: Omit<CloudPlanCleanup, "startsAt" | "freeing">, now: number): Promise<void> {
   const claim = await env.DB.prepare("update cloud_accounts set plan_over_told_at = ? where user_id = ? and plan_over_told_at is null")
     .bind(now, account.user_id).run();
   if ((claim.meta?.changes ?? 0) !== 1) return;

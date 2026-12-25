@@ -10,6 +10,7 @@ import {
   type AccountMigrationSourceResult,
 } from "./accountMigration";
 import type { CredentialProvenance } from "../../../shared/types/credentialProvenance";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 type AccountMigrationLogger = {
   info?(message: string, meta?: Record<string, unknown>): void;
@@ -137,10 +138,6 @@ export function getOpenAccountContexts<T extends AccountMigrationContext>(
     if (root) byRoot.set(root, context);
   }
   return [...byRoot.values()];
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** Owns the best-effort account hydration and legacy-secret migration lifecycle. */

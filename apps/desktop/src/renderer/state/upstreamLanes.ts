@@ -13,6 +13,13 @@ function useHiddenUpstreamLaneIds(): ReadonlySet<string> {
   return listed ? NO_LANE_IDS : laneIds;
 }
 
+/** Whether a lane's chat is Upstream's: on Upstream's page, or in its own window, which only the account's tasks name. */
+export function useIsUpstreamChat(laneId: string | null): boolean {
+  const listed = useContext(UpstreamLanesListed);
+  const laneIds = useUpstreamTaskLaneIds();
+  return listed || (laneId != null && laneIds.has(laneId));
+}
+
 /** What another machine lists for the project, as each part of the store keeps it. */
 type MachineRows = { machineId: string; lanes: LaneSummary[]; sessions?: TerminalSessionSummary[] };
 

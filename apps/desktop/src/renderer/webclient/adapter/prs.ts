@@ -14,6 +14,8 @@ import type {
 import { EMPTY_PR_DETAIL_BUNDLE, settlePrDetailBundle } from "../../../shared/prDetailBundle";
 import type { PrChatWatchSummary } from "../../../shared/prWatch";
 import type { ResolvePrMediaResult } from "../../../shared/githubMedia";
+import { ADE_CLOUD_NEEDS_LANE_SENTENCE } from "../../../shared/adeCloud/accountReader";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { markExpected } from "../../../shared/expectedError";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { createCoalescingReadCache } from "./infra/coalescingReadCache";
@@ -304,6 +306,9 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
     },
     listAll: async (pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("prs.listAll", pin, infra);
+      // The account holds no PR rows. An empty list would read as "this lane has none"; a
+      // refusal, as on desktop, lets the chat header show the saved ones.
+      if (isAccountAnsweredPin(pin)) throw markExpected(new Error(ADE_CLOUD_NEEDS_LANE_SENTENCE), "user");
       return await listPrs();
     },
     listOpenForRepo: () => read("prs.listOpenForRepo", {}, []),

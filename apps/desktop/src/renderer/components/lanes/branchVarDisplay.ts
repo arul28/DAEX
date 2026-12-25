@@ -16,7 +16,7 @@ import {
 
 /**
  * Words for a branch pattern's custom variables (`{version}`), shared by
- * Settings › Lanes › New lanes and the New lane dialog so both say the same.
+ * Settings › Lanes & pull requests and the New lane dialog so both say the same.
  */
 
 export const BRANCH_VAR_SOURCE_LABEL: Record<LaneBranchVarSource, string> = {
