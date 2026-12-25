@@ -1649,10 +1649,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (old && old !== manifestFile && laneIdOfManifest(old) === laneId) removeLaneFile(laneId, path.join(laneManifestsDir, old));
   };
 
-  /** Never throws: a file that a program holds is left for maintenance, and nothing after it is held up. */
+  /**
+   * Never throws: a file that a program holds is left for maintenance, and nothing after it is held up. Nor does it
+   * remove one through a link that took the place of a pool folder: a lane's files also go when the pool is off for that.
+   */
   const removeLaneFile = (laneId: string, file: string): void => {
     try {
-      removeFileWithRetry(file);
+      removeFileWithRetry(file, () => isAtOwnPlace(projectRoot, path.dirname(file)));
     } catch (error) {
       logger.warn("lane.hot_spare.lane_file_cleanup_failed", { laneId, file: path.basename(file), error: errorMessageOf(error) });
     }
@@ -1660,6 +1663,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   /** Remove all the lane's manifests and their markers, also those a crash left. */
   const removeLaneManifests = (laneId: string): void => {
+    if (!isAtOwnPlace(projectRoot, laneManifestsDir)) return;
     let names: string[] = [];
     try {
       names = fs.readdirSync(laneManifestsDir);

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import { cleanupAbandonedTempFiles } from "../state/durableFile";
@@ -287,11 +288,12 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     const { mtimeMs, ctimeMs } = fs.statSync(file);
     return sweepStartMs - Math.max(mtimeMs, ctimeMs) <= STALE_CLAIM_LOCK_MS;
   };
-  for (const dir of [slotsDir, manifestsDir, laneManifestsDir]) cleanupAbandonedTempFiles(dir);
+  // Each folder is looked at again before its files go: since the check at the start, a link can have taken its place.
+  for (const dir of [slotsDir, manifestsDir, laneManifestsDir]) if (isAtOwnPlace(projectRoot, dir)) cleanupAbandonedTempFiles(dir);
   const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
   const laneOfIndex = (name: string): string | null => /^(.+)\.index$/.exec(name)?.[1] ?? null;
   for (const [dir, laneOf] of [[laneManifestsDir, laneOfRecord], [recycleIndexDir, laneOfIndex]] as const) {
-    if (!listActiveLaneIds || !fs.existsSync(dir)) continue;
+    if (!listActiveLaneIds || !isAtOwnPlace(projectRoot, dir)) continue;
     try {
       // The files first, then the lanes: so a lane made meanwhile either has no file here, or is among the lanes.
       const sweepStartMs = Date.now();

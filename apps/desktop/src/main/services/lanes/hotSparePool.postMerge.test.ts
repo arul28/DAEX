@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { foldsCase } from "../../../shared/pathCase";
+import { createTestDirectoryLink } from "../../../test/symlinks";
 import { retryWindowsSyncLock } from "../shared/layers/layerFileIo";
 import { createLaneHotSparePool, renameWithWindowsRetry, type SpareDepRoot } from "./hotSparePool";
 import { STALE_CLAIM_LOCK_MS } from "./hotSpareFs";
@@ -382,6 +383,34 @@ describe("the record of a lane whose setup copies packages itself", () => {
     }).recoverAndMaintain();
     expect(reads).toBeGreaterThan(0);
     expect(fs.readdirSync(manifestsDir)).toEqual(claimed);
+  });
+
+  it("takes nothing out of a folder that a pool folder became a link to, in maintenance or when the lane is deleted", async () => {
+    const { hooks, pool, poolFor, recycle } = await claimedLane();
+    const elsewhere = tempDir();
+    const dirs = ["slots", "manifests", "lane-manifests", "recycle-index"];
+    const temp = ".x.meta.json.tmp-1-0a0a";
+    for (const dir of dirs) {
+      for (const name of [temp, `${LANE_ID}.meta.json`, `${LANE_ID}.dep-manifest.json`, `${LANE_ID}.index`]) write(elsewhere, `${dir}/${name}`, "{}");
+      fs.utimesSync(path.join(elsewhere, dir, temp), new Date(0), new Date(0));
+    }
+    const files = () => dirs.map((dir) => fs.readdirSync(path.join(elsewhere, dir)));
+    const before = files();
+    // Only after maintenance looked whether the pool is in its place.
+    hooks.freeDisk = async () => {
+      for (const dir of dirs) {
+        fs.renameSync(path.join(pool.poolRoot, dir), path.join(pool.poolRoot, `old-${dir}`));
+        createTestDirectoryLink(path.join(elsewhere, dir), path.join(pool.poolRoot, dir));
+      }
+      return null;
+    };
+    await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
+    expect(fs.readdirSync(pool.poolRoot)).toContain("old-slots");
+    expect(files()).toEqual(before);
+    const fallbackRemove = vi.fn();
+    expect(await recycle(fallbackRemove)).toEqual({ recycled: false, reason: "disabled" });
+    expect(fallbackRemove).toHaveBeenCalledTimes(1);
+    expect(files()).toEqual(before);
   });
 
   it("loses the marker of a finished manifest that a program held, while this process still runs", async () => {
