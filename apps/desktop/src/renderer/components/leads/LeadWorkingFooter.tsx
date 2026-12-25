@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
+import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
+import { cn } from "../ui/cn";
 import { LeadAvatar } from "./LeadAvatar";
 
 /** What the chat pane knows about a Lead at work; the transcript adds the live step. */
@@ -17,8 +19,8 @@ export type LeadWorkingInfo = {
   threadTitles: readonly string[];
   /** The status line of the crew's only member, when that is a child chat. */
   onlyThreadNote: string | null;
-  /** A child chat that waits for the person while the others work on. */
-  waitingThread: { title: string; onOpen: () => void } | null;
+  /** The first child chat that waits for the person, and how many others do. */
+  waitingThread: { title: string; others: number; onOpen: () => void } | null;
   onOpenManaging: () => void;
 };
 
@@ -127,7 +129,7 @@ function useSteadyLine(line: string, urgent: boolean): string {
 /**
  * The last line of a Lead's thread while the Lead or its crew works: its avatar
  * at work and what it does. A click opens the pane that lists its threads, or
- * the one thread that waits for the person.
+ * the one thread that waits for the person; when several wait, the pane.
  */
 export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   lead,
@@ -142,27 +144,32 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   activity: string | null;
 }) {
   const line = useSteadyLine(waitingThread ? crewLabel(waitingThread.title) : workingLine(work), waitingThread != null);
+  const others = waitingThread?.others ?? 0;
+  const ask = others > 0 ? `and ${others} more need you` : "needs you";
   const title = waitingThread
-    ? `Open ${waitingThread.title}`
+    ? others > 0 ? `${waitingThread.title} ${ask}\nShow managed threads` : `Open ${waitingThread.title}`
     : `${line}\n${work.threadTitles.length > 0 ? "Show managed threads" : "Show activity"}`;
   return (
-    <button
-      type="button"
-      onClick={waitingThread?.onOpen ?? onOpenManaging}
-      title={title}
-      data-testid="lead-working-footer"
-      // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
-      className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
-    >
-      <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />
-      <span
-        role="status"
-        className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
+    <>
+      <button
+        type="button"
+        onClick={waitingThread && others === 0 ? waitingThread.onOpen : onOpenManaging}
+        title={title}
+        data-testid="lead-working-footer"
+        // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
+        className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
       >
-        <span className="min-w-0 truncate">{line}</span>
-        {/* Never clipped: it is what asks the person to act. */}
-        {waitingThread ? <span className="shrink-0 whitespace-pre"> needs you</span> : null}
-      </span>
-    </button>
+        <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />
+        <span
+          className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
+        >
+          <span className="min-w-0 truncate">{line}</span>
+          {/* Never clipped: it is what asks the person to act. */}
+          {waitingThread ? <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.amber)}> {ask}</span> : null}
+        </span>
+      </button>
+      {/* Read aloud only when the person must act, not at every step. */}
+      <span role="status" className="sr-only">{waitingThread ? `${waitingThread.title} ${ask}` : ""}</span>
+    </>
   );
 });
