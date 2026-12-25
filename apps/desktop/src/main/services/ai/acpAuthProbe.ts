@@ -12,16 +12,14 @@
  * ## Where this may run
  *
  * NEVER on a status or catalog read, forced or not. Spawning CLIs to answer
- * "which models exist" or "is this signed in" is exactly the mistake
- * `claudeRuntimeProbe` exists to avoid. Call `probeAcpProviderAuth` from the
- * one-provider sign-in check (`ai.verifyProviderSignIn`: right after a sign-in,
- * or on Re-check), from a settings diagnostics action, or from the chat
- * runtime after a real failure.
+ * "which models exist" or "is this signed in" makes a cheap read slow. Call
+ * `probeAcpProviderAuth` from the one-provider sign-in check
+ * (`ai.verifyProviderSignIn`: right after a sign-in, or on Re-check), from a
+ * settings diagnostics action, or from the chat runtime after a real failure.
  *
- * Results are cached per `{provider, cwd}` with the same four beats as
- * `claudeRuntimeProbe`: TTL short-circuit that still republishes health,
- * in-flight dedupe unless forced, cache written on every exit path, in-flight
- * entry cleared in `finally`.
+ * Results are cached per `{provider, cwd}` in four beats: TTL short-circuit
+ * that still republishes health, in-flight dedupe unless forced, cache written
+ * on every exit path, in-flight entry cleared in `finally`.
  */
 
 import { boundedAgentReason, qwenExecutionSandboxRefusal } from "../../../shared/chatErrorPresentation";
