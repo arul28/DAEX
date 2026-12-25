@@ -36,6 +36,7 @@ import {
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, isCloudMacMachine } from "../../../shared/cloudMac";
+import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
 import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTiers, isCloudTierId } from "../../../shared/cloudTiers";
 import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
@@ -296,15 +297,16 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       const tooSmall = runnerTooSmall(existing.summary, requestedSize);
       if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
       if (existing.box.state === "running" && existing.box.machineKey) {
-        await assertNotPlanMode(approval, `Use ${existing.summary.name} runner`);
+        const own = `this chat's ${borrowedComputerNoun(os)}`;
+        await assertNotPlanMode(approval, `Use ${own}`);
         const deviceWork = deviceWorkOf(args, os, existing.summary.shape ?? null, catalogBefore);
         if (deviceWork) {
           // Started for something else: where this kind of work runs is still the person's pick.
           await deps.approve(approval, {
             action: "spend",
-            title: `Use this chat's ${existing.summary.name} runner`,
-            question: `Use this chat's ${existing.summary.name} runner?`,
-            body: `${BRAND.NAME} uses the ${existing.summary.name} runner this chat already runs.`,
+            title: `Use ${own}`,
+            question: `Use ${own}?`,
+            body: `${BRAND.NAME} uses the ${os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`} this chat already borrowed.`,
             confirm: "Use it",
             running: true,
             deviceWork,
@@ -518,7 +520,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         requestedSize = rawSize;
       }
 
-      await assertNotPlanMode(approval, `Start a ${BRAND.CLOUD_NAME} runner for this chat`);
+      await assertNotPlanMode(approval, `Borrow a ${BRAND.CLOUD_NAME} computer for this chat`);
       const { map: inFlightEnsure, prefix } = inFlightMap();
       const key = `${prefix}${chatSessionId}\u0000${os}`;
       const existingFlight = inFlightEnsure.get(key);
@@ -544,7 +546,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       const chatSessionId = resolveChatSessionId(args);
       const wantDelete = args.delete === true;
       const onlyInstanceId = text(args, "instanceId");
-      await assertNotPlanMode(approval, wantDelete ? `Delete this chat's ${BRAND.CLOUD_NAME} runner` : `Stop this chat's ${BRAND.CLOUD_NAME} runner`);
+      await assertNotPlanMode(approval, `${wantDelete ? "Delete" : "Stop"} this chat's borrowed computer`);
       const all = await deps.readMachines();
       const targets = all.machines.filter((box) =>
         box.runnerChatId === chatSessionId && (!onlyInstanceId || box.instanceId === onlyInstanceId),
@@ -560,15 +562,14 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       }
       if (wantDelete) {
         const onCloud = adeCloudComputerOs() !== null;
-        const countWord = targets.length === 1
-          ? `this chat's ${BRAND.CLOUD_NAME} runner`
-          : `this chat's ${targets.length} ${BRAND.CLOUD_NAME} runners`;
+        const one = targets.length === 1 ? borrowedComputerNoun(isCloudMacMachine(targets[0]!) ? "mac" : "linux") : null;
+        const own = `this chat's ${one ?? `${targets.length} borrowed computers`}`;
         await deps.approve(approval, {
           action: "delete",
-          title: `Delete ${countWord}`,
-          question: `Delete ${countWord}?`,
-          body: `${BRAND.NAME} stops and permanently deletes ${countWord} on ${BRAND.CLOUD_NAME}. Everything stored only on the runner's disk is gone; ${onCloud ? "this chat and the computer it runs on stay untouched." : "your local chat and code on this machine stay untouched."}`,
-          confirm: "Delete runner",
+          title: `Delete ${own}`,
+          question: `Delete ${own}?`,
+          body: `Anything saved only on ${one ? "it" : "them"} is gone. ${one ? "It stops and uses" : "They stop and use"} no more credits. This chat and ${onCloud ? "its own computer" : "the code on its machine"} stay.`,
+          confirm: one ? `Delete ${one}` : "Delete borrowed computers",
           madeByThisChat: approval.by === "agent" && approval.chatSessionId === chatSessionId,
           personPlace: RUNNER_PERSON_PLACE,
         });

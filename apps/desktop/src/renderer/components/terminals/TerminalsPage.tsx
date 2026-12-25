@@ -1469,7 +1469,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         setDeletingSessionId((current) => (current === "bulk" ? null : current));
       }
     })();
-  }, [deleteSelectedSession, selectedSessions, setSessionActionError, work]);
+  }, [deleteSelectedSession, resolveSessionRuntimePin, selectedSessions, setSessionActionError, work]);
 
   const finalizeCliResumeResult = useCallback(
     async (

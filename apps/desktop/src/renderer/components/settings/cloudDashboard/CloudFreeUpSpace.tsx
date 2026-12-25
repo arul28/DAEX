@@ -12,6 +12,7 @@ import { BORROWED_COMPUTER_GOES, borrowedLead } from "../../cloudLane/borrowedLe
 import { borrowedRunnersWarningForCloudInstances, readBorrowers } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { BRAND } from "../../../../shared/brand";
+import { laneDisplayName } from "../../../../shared/laneDisplayName";
 
 type Choice = "keep" | "free" | "delete";
 
@@ -72,10 +73,10 @@ export function CloudFreeUpSpace({
     if (risky.length) {
       setBusy(false);
       const ok = await confirmDialog({
-        title: risky.length === 1 ? `${risky[0]!.name} has work that isn't on GitHub` : `${risky.length} ${noun}s have work that isn't on GitHub`,
+        title: risky.length === 1 ? `${laneDisplayName(risky[0]!)} has work that isn't on GitHub` : `${risky.length} ${noun}s have work that isn't on GitHub`,
         message: borrowedLead(
           runnerWarning,
-          `${risky.map((lane) => lane.name).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it.${keepsWork}`,
+          `${risky.map(laneDisplayName).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it.${keepsWork}`,
         ),
         confirmLabel: "Delete anyway",
         destructive: true,
@@ -85,7 +86,7 @@ export function CloudFreeUpSpace({
     } else if (runnerWarning) {
       setBusy(false);
       const ok = await confirmDialog({
-        title: deletes.length === 1 ? `Delete ${deletes[0]!.name}?` : `Delete ${deletes.length} ${noun}s?`,
+        title: deletes.length === 1 ? `Delete ${laneDisplayName(deletes[0]!)}?` : `Delete ${deletes.length} ${noun}s?`,
         message: runnerWarning,
         confirmLabel: deletes.length === 1 ? `Delete ${noun}` : `Delete ${deletes.length} ${noun}s`,
         destructive: true,
@@ -101,10 +102,10 @@ export function CloudFreeUpSpace({
         const done = choices[lane.key] === "delete"
           ? await deleteCloudLane(lane.instanceId, { skipCheck: true })
           : await freeCloudLane(lane.instanceId);
-        if (!done.ok) failed.push(`${lane.name}: ${done.message}`);
-        else if ("chatsKept" in done && done.chatsKept) chatsLeft.push(lane.name);
+        if (!done.ok) failed.push(`${laneDisplayName(lane)}: ${done.message}`);
+        else if ("chatsKept" in done && done.chatsKept) chatsLeft.push(laneDisplayName(lane));
       } catch (error) {
-        failed.push(`${lane.name}: ${ipcErrorMessage(error) || "no answer"}`);
+        failed.push(`${laneDisplayName(lane)}: ${ipcErrorMessage(error) || "no answer"}`);
       }
     }
     setBusy(false);
@@ -144,7 +145,7 @@ export function CloudFreeUpSpace({
             <div key={lane.key} className="kit-panel adecd-fl" data-safe={lane.safe ? "1" : "0"}>
               <div className="adecd-fl-top">
                 {lane.tier ? <CloudSizeIcon tier={lane.tier.id} size={16} /> : <CloudMark size={16} brand />}
-                <b>{lane.name}</b>
+                <b>{laneDisplayName(lane)}</b>
                 <span className="kit-num">{formatCloudGb(lane.diskGb)}</span>
                 <span className="adecd-grow" />
                 {lane.safe ? <span className="kit-tag" data-tone="ok">Safe to delete</span> : null}
@@ -161,7 +162,7 @@ export function CloudFreeUpSpace({
                   <Mark state={null} yes="" no="" />
                 )}
               </div>
-              <div className="adecd-fl-choices" role="radiogroup" aria-label={`What to do with ${lane.name}`}>
+              <div className="adecd-fl-choices" role="radiogroup" aria-label={`What to do with ${laneDisplayName(lane)}`}>
                 <ChoiceButton on={choice === "keep"} onPick={() => set("keep")} title="Keep it" hint="Nothing changes." />
                 {lane.noLane ? null : (
                   <ChoiceButton on={choice === "free"} onPick={() => set("free")} title="Keep the lane, free its computer" hint={`${BRAND.NAME} pushes the work, then removes the computer. The next message makes a fresh one.`} />
