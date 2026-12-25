@@ -330,6 +330,9 @@ jobs:
       - run: node apps/desktop/scripts/generate-ios-settings-catalog.mjs --check
       # The iPhone's per-message actions are a copy of the composer's table.
       - run: node apps/desktop/scripts/generate-ios-message-actions.mjs --check
+      # Generated SDK API/type docs require TypeScript from apps/desktop's
+      # node_modules, which the docs job intentionally skips; enforce it here.
+      - run: node scripts/generate-sdk-reference.mjs --check
 
   # The desktop and ade-cli suites run in shards. Each vitest.config.ts sets a
   # sequencer (scripts/ci/test-shards.mjs) that splits the files Vitest finds

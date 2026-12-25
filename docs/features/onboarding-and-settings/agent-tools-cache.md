@@ -507,7 +507,7 @@ A bump is a product change: run the new version in DAEX before it merges.
   desktop/CLI bumps and manifest regeneration stay owned by Bucket 1), and
   external API/partner updates are checked daily by `DAEX BOT` (Bucket 3).
 - **Before merging**: `npm run tools:manifest:check` passes (the CI drift gate
-  and `pretest`); a chat or terminal, sign-in status, model list and resume work
+  and `test:ci`); a chat or terminal, sign-in status, model list and resume work
   on a real machine with a temp `ADE_TOOLS_ROOT`; the self-update switch and
   entry paths still hold.
 

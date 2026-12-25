@@ -459,7 +459,7 @@ export function resolveBaseRef(root, explicitBaseRef) {
 
 export function checkDestructiveKvDbMigrations(
   root = DEFAULT_ROOT,
-  { baseRef = null, resolvedMergeBase, prefetchedDiff, prefetchedReleaseCompatBefore } = {},
+  { baseRef = null, resolvedMergeBase, prefetchedDiff, prefetchedReleaseCompatBefore, cache = null } = {},
 ) {
   if (!fs.existsSync(path.join(root, KV_DB_REL)) || !fs.existsSync(path.join(root, RELEASE_COMPAT_REL))) return [];
   const mergeBase = resolvedMergeBase !== undefined ? resolvedMergeBase : resolveBaseRef(root, baseRef);
@@ -494,7 +494,7 @@ export function checkDestructiveKvDbMigrations(
       releaseCompatBefore = "";
     }
   }
-  const releaseCompatAfter = readFileFromCacheOrDisk(path.join(root, RELEASE_COMPAT_REL));
+  const releaseCompatAfter = readFileFromCacheOrDisk(path.join(root, RELEASE_COMPAT_REL), cache);
   return checkDestructiveKvDbMigrationsDiff({ kvDbDiff, releaseCompatBefore, releaseCompatAfter });
 }
 
@@ -518,6 +518,8 @@ const STALE_SKILL_PATTERNS = [
   },
 ];
 
+const isSkillMarkdownEntry = (entry) => entry.isFile() && entry.name.endsWith(".md");
+
 function readAgentSkillMarkdownFiles(root) {
   const skillsRoot = path.join(root, AGENT_SKILLS_REL);
   if (!fs.existsSync(skillsRoot)) return [];
@@ -527,7 +529,7 @@ function readAgentSkillMarkdownFiles(root) {
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(abs);
-      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+      } else if (isSkillMarkdownEntry(entry)) {
         const rel = path.relative(root, abs).split(path.sep).join("/");
         files.push({ abs, rel, text: fs.readFileSync(abs, "utf8") });
       }
@@ -569,13 +571,13 @@ const ADE_CLI_CLOUD_IPHONE_REL = "apps/ade-cli/src/cliCloudIphone.ts";
  * `apps/ade-cli/src/cli.ts` (`EXPO_VERBS_AS_APPLE`, `buildIosSimulatorPlan`,
  * shared handoff verbs) and `apps/ade-cli/src/cliCloudIphone.ts` (`VERBS`).
  */
-export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
+export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT, { cache = null } = {}) {
   const cliPath = path.join(root, ADE_CLI_REL);
   const cloudPath = path.join(root, ADE_CLI_CLOUD_IPHONE_REL);
-  if (!fileExistsCached(cliPath)) return null;
+  if (!fileExistsCached(cliPath, cache)) return null;
 
-  const cliSource = readFileFromCacheOrDisk(cliPath);
-  const cloudSource = fileExistsCached(cloudPath) ? readFileFromCacheOrDisk(cloudPath) : "";
+  const cliSource = readFileFromCacheOrDisk(cliPath, cache);
+  const cloudSource = fileExistsCached(cloudPath, cache) ? readFileFromCacheOrDisk(cloudPath, cache) : "";
 
   const expoVerbs = new Set(["help"]);
   const expoBlock = /const EXPO_VERBS_AS_APPLE[^=]*=\s*\{([\s\S]*?)\};/.exec(cliSource)?.[1] ?? "";
@@ -605,8 +607,8 @@ export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
   // Physical installs, Expo relays and AppDrop have dedicated parsers.
   for (const helper of ["cliAppleDevice.ts", "cliAppleShare.ts"]) {
     const file = path.join(path.dirname(cliPath), helper);
-    if (!fileExistsCached(file)) continue;
-    for (const match of readFileFromCacheOrDisk(file).matchAll(/\bsub\s*(?:===|!==)\s*"([a-z0-9-]+)"/g)) {
+    if (!fileExistsCached(file, cache)) continue;
+    for (const match of readFileFromCacheOrDisk(file, cache).matchAll(/\bsub\s*(?:===|!==)\s*"([a-z0-9-]+)"/g)) {
       appleVerbs.add(match[1]);
     }
   }
@@ -630,10 +632,10 @@ export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
  * invocation in bundled skills matches a real verb in the CLI, catching
  * documentation/skill drift before it misleads agents.
  */
-export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT, { skillFiles = null } = {}) {
+export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT, { skillFiles = null, cache = null } = {}) {
   const skillsRoot = path.join(root, AGENT_SKILLS_REL);
   if (!fs.existsSync(skillsRoot)) return [];
-  const extracted = extractAppleAndExpoCliVerbs(root);
+  const extracted = extractAppleAndExpoCliVerbs(root, { cache });
   if (!extracted) return [];
   const { appleVerbs, expoVerbs } = extracted;
   const errors = [];
@@ -695,9 +697,9 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT, { skillFiles = 
   // offline agent actually sees, including the verbs routed by helper modules.
   const digestPath = path.join(root, ADE_CLI_HELP_REL);
   const planPath = path.join(root, "apps/desktop/src/shared/applePlan.ts");
-  if (fs.existsSync(digestPath) && fileExistsCached(planPath)) {
+  if (fs.existsSync(digestPath) && fileExistsCached(planPath, cache)) {
     const digest = fs.readFileSync(digestPath, "utf8");
-    const intents = /MOBILE_PLAN_INTENTS\s*=\s*\[([^\]]+)\]/.exec(readFileFromCacheOrDisk(planPath))?.[1]?.match(/[a-z-]+/g) ?? [];
+    const intents = /MOBILE_PLAN_INTENTS\s*=\s*\[([^\]]+)\]/.exec(readFileFromCacheOrDisk(planPath, cache))?.[1]?.match(/[a-z-]+/g) ?? [];
     const routes = intents.join("|");
     const skillCommands = {
       "daex-apple/SKILL.md": ["apple plan", "apple scaffold", "apple release", "apple release --machine cloud",
@@ -731,7 +733,7 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT, { skillFiles = 
       if (!digest.includes(`daex ${command}`)) errors.push(`${ADE_CLI_HELP_REL}: missing ${command}.`);
     }
     const appleHelp = path.join(path.dirname(path.join(root, ADE_CLI_REL)), "help/appleHelp.ts");
-    if (fileExistsCached(appleHelp) && /\bdaex\s+--socket\b/.test(readFileFromCacheOrDisk(appleHelp))) {
+    if (fileExistsCached(appleHelp, cache) && /\bdaex\s+--socket\b/.test(readFileFromCacheOrDisk(appleHelp, cache))) {
       errors.push("Apple help must use the active CLI without --socket.");
     }
   }
@@ -745,12 +747,12 @@ const SETTINGS_IN_PROJECT_FOLDER = new RegExp(
   String.raw`(?:adeDir|AdeDir\([^()]*\)|"\.(?:ade|daex)")\s*,\s*"${SETTINGS_FILES}"|(?:"[^"\n]*|\}\/)\.(?:ade|daex)\/${SETTINGS_FILES}["\x60]`, "g");
 
 /** A project's settings are in DAEX's home (`projectHome.ts`). A reader of the project folder would take them from a repository. */
-export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT) {
+export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   for (const rel of ["apps/desktop/src/main", "apps/ade-cli/src"]) {
     const srcDir = path.join(root, rel);
     if (!fs.existsSync(srcDir)) continue;
-    for (const { file, text } of readSources(srcDir)) {
+    for (const { file, text } of readSources(srcDir, cache)) {
       // Every match of SETTINGS_IN_PROJECT_FOLDER contains `.yaml`/`.json` AND
       // one of `.ade`, `.daex`, `adeDir`, or `AdeDir`.
       if (!text.includes(".yaml") && !text.includes(".json")) continue;
@@ -769,27 +771,40 @@ const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
 const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
-/** Source texts of a folder, read once per run; several checks scan them. */
-const sourceCache = new Map();
-/** Per-file text index populated only by `readSources` / `prewarmCaches` (never by standalone ad-hoc reads). */
-const fileTextCache = new Map();
-function readFileFromCacheOrDisk(file) {
-  const cached = fileTextCache.get(file);
+/**
+ * Per-run cache scoped to a single `runRepoInvariantsCheck` invocation (and
+ * optionally pre-populated by `prewarmFileCachesAsync`). Standalone calls to
+ * exported check functions pass no cache and always read fresh from disk.
+ */
+function createRunCache() {
+  return {
+    sourceCache: new Map(),
+    fileTextCache: new Map(),
+    iosSourcesCache: new Map(),
+  };
+}
+
+function readFileFromCacheOrDisk(file, cache = null) {
+  const cached = cache?.fileTextCache.get(file);
   if (cached !== undefined) return cached;
   return fs.readFileSync(file, "utf8");
 }
-function fileExistsCached(file) {
-  return fileTextCache.has(file) || fs.existsSync(file);
+
+function fileExistsCached(file, cache = null) {
+  return Boolean(cache?.fileTextCache.has(file)) || fs.existsSync(file);
 }
-function readSources(srcDir) {
-  let sources = sourceCache.get(srcDir);
+
+const isSourceEntry = (entry) => /\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name);
+
+function readSources(srcDir, cache = null) {
+  let sources = cache?.sourceCache.get(srcDir);
   if (!sources) {
     sources = listSources(srcDir).map((file) => {
-      const text = fs.readFileSync(file, "utf8");
-      fileTextCache.set(file, text);
+      const text = readFileFromCacheOrDisk(file, cache);
+      cache?.fileTextCache.set(file, text);
       return { file, text };
     });
-    sourceCache.set(srcDir, sources);
+    cache?.sourceCache.set(srcDir, sources);
   }
   return sources;
 }
@@ -799,12 +814,12 @@ function listSources(dir, out = []) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) listSources(full, out);
-    else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) out.push(full);
+    else if (isSourceEntry(entry)) out.push(full);
   }
   return out;
 }
 
-export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
+export function checkLightPlaceholderList(root = DEFAULT_ROOT, { cache = null } = {}) {
   const cssPath = path.join(root, FOUNDATION_CSS_REL);
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (!fs.existsSync(cssPath) || !fs.existsSync(srcDir)) return [];
@@ -812,7 +827,7 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
     [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
   );
   const missing = new Set();
-  for (const { text } of readSources(srcDir)) {
+  for (const { text } of readSources(srcDir, cache)) {
     // Every match contains this literal, so files without it cannot match.
     if (!text.includes("placeholder:text-")) continue;
     for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
@@ -839,13 +854,13 @@ const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\s*\(\s*(?:typeof\s+
  * `app.getVersion()` is the version of the `.app` / `ADE.exe` on disk. A fast
  * layer update does not change it, so a bare read reports the old version.
  */
-export function checkAppVersionReads(root = DEFAULT_ROOT) {
+export function checkAppVersionReads(root = DEFAULT_ROOT, { cache = null } = {}) {
   const srcDir = path.join(root, DESKTOP_SRC_REL);
   if (!fs.existsSync(srcDir)) return [];
   const errors = [];
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    for (const { file, text } of readSources(path.join(srcDir, entry.name))) {
+    for (const { file, text } of readSources(path.join(srcDir, entry.name), cache)) {
       // Every match of APP_GET_VERSION contains the literal token `getVersion`.
       if (!text.includes("getVersion") || text.search(APP_GET_VERSION) < 0) continue;
       const rel = path.relative(root, file).replaceAll(path.sep, "/");
@@ -882,20 +897,20 @@ const ACCOUNT_ADDRESS_READERS = new Set([
 const ACCOUNT_ADDRESS_ENV_RE = /\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/;
 
 /** A client asks `getSharedAccountDirectoryBaseUrl()` where to send the account token; it never works it out. */
-export function checkAccountAddressSource(root = DEFAULT_ROOT) {
+export function checkAccountAddressSource(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   for (const top of ["apps/ade-cli/src", "apps/desktop/src/main"]) {
     if (!fs.existsSync(path.join(root, top))) continue;
-    for (const { file, text } of readSources(path.join(root, top))) {
+    for (const { file, text } of readSources(path.join(root, top), cache)) {
       const rel = path.relative(root, file).replaceAll(path.sep, "/");
       if (rel === ACCOUNT_ADDRESS_REL && /project(?:Root|Secret)/i.test(withoutComments(text))) {
         errors.push(`${rel}: the account server's address must not depend on a project (found projectRoot or projectSecret).`);
       }
       if (ACCOUNT_ADDRESS_READERS.has(rel)) continue;
-      // Strict superset pre-filter: every match of ACCOUNT_ADDRESS_ENV_RE ends
-      // with either `ADE_ACCOUNT_DIRECTORY_URL` or a `CLERK_*` identifier token,
-      // which cannot contain comments in valid JS/TS.
-      if (!text.includes("ADE_ACCOUNT_DIRECTORY_URL") && !text.includes("CLERK_")) continue;
+      // Strict superset pre-filter: every match ends with ADE_ACCOUNT_DIRECTORY_URL
+      // or CLERK_*. Bypass whenever `/*` is present because `withoutComments`
+      // deletes block comments without inserting whitespace.
+      if (!text.includes("ADE_ACCOUNT_DIRECTORY_URL") && !text.includes("CLERK_") && !text.includes("/*")) continue;
       if (ACCOUNT_ADDRESS_ENV_RE.test(withoutComments(text))) {
         errors.push(`${rel}: reads the account server's address itself. Use getSharedAccountDirectoryBaseUrl().`);
       }
@@ -915,18 +930,18 @@ const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\s
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
  * it `safeStorage` from a file that the brain never imports.
  */
-export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
+export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   const importedBy = new Map();
   const queue = BRAIN_CREDENTIAL_SERVICE_RELS
     .map((rel) => path.join(root, rel))
-    .filter((file) => fileExistsCached(file))
+    .filter((file) => fileExistsCached(file, cache))
     .map((file) => [file, null]);
   while (queue.length > 0) {
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const [, fixed, required, called] of withoutComments(readFileFromCacheOrDisk(file)).matchAll(RUNTIME_IMPORT_RE)) {
+    for (const [, fixed, required, called] of withoutComments(readFileFromCacheOrDisk(file, cache)).matchAll(RUNTIME_IMPORT_RE)) {
       const specifier = fixed ?? required ?? called;
       if (/^electron(?:\/|$)/.test(specifier)) {
         const chain = [];
@@ -936,7 +951,7 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
       if (!specifier.startsWith(".")) continue;
       const base = path.resolve(path.dirname(file), specifier);
       const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
-        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fileExistsCached(candidate));
+        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fileExistsCached(candidate, cache));
       if (target) queue.push([target, file]);
     }
   }
@@ -1048,7 +1063,7 @@ function withoutComments(text, { blankText = false } = {}) {
  * papaparse's `worker: true` must not come back: both left the Files CSV
  * table waiting forever in packaged builds.
  */
-export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
+export function checkStrictWorkerBundles(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   const configs = RENDERER_VITE_CONFIGS_REL.filter((rel) => fs.existsSync(path.join(root, rel)));
   const optionsPath = path.join(root, WORKER_OPTIONS_REL);
@@ -1063,7 +1078,7 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
   }
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (fs.existsSync(srcDir)) {
-    for (const { file, text } of readSources(srcDir)) {
+    for (const { file, text } of readSources(srcDir, cache)) {
       if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
         errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
       }
@@ -1079,15 +1094,15 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
  * listeners so handled worker failures never bubble to `window.onerror` as
  * opaque uncaught Sentry errors (ADE-DESKTOP-KJ).
  */
-export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
+export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT, { cache = null } = {}) {
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (!fs.existsSync(srcDir)) return [];
   const errors = [];
   const helperPath = path.join(root, WORKER_ERRORS_HELPER_REL);
-  if (!fs.existsSync(helperPath)) {
+  if (!fileExistsCached(helperPath, cache)) {
     errors.push(`${WORKER_ERRORS_HELPER_REL}: missing canonical \`attachWorkerErrorHandlers\` helper.`);
   } else {
-    const helperCode = withoutComments(fs.readFileSync(helperPath, "utf8"));
+    const helperCode = withoutComments(readFileFromCacheOrDisk(helperPath, cache));
     if (
       !WORKER_ERROR_LISTENER_RE.test(helperCode)
       || !WORKER_MESSAGE_ERROR_LISTENER_RE.test(helperCode)
@@ -1096,13 +1111,14 @@ export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
       errors.push(`${WORKER_ERRORS_HELPER_REL}: \`attachWorkerErrorHandlers\` must wire \`error\` (with \`event.preventDefault()\`) and \`messageerror\`.`);
     }
   }
-  for (const { file, text } of readSources(srcDir)) {
+  for (const { file, text } of readSources(srcDir, cache)) {
     if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
     const rel = path.relative(root, file).replace(/\\/g, "/");
     if (rel === WORKER_ERRORS_HELPER_REL) continue;
-    // Strict superset pre-filter: RENDERER_WORKER_CREATION_RE matches either a
-    // `?worker`/`?sharedworker` string literal or a `Worker`/`SharedWorker` token.
-    if (!text.includes("Worker") && !text.includes("?worker") && !text.includes("?sharedworker")) continue;
+    // Strict superset pre-filter: matches `?worker`/`?sharedworker` or `Worker`.
+    // Bypass whenever `/*` is present because `withoutComments` deletes block
+    // comments without inserting whitespace.
+    if (!text.includes("Worker") && !text.includes("?worker") && !text.includes("?sharedworker") && !text.includes("/*")) continue;
     const code = withoutComments(text);
     if (!RENDERER_WORKER_CREATION_RE.test(code)) continue;
     if (!WORKER_ERROR_HELPER_CALL_RE.test(code)) {
@@ -1302,11 +1318,11 @@ export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
 }
 
 const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEWidgets"];
+const isIosSourceEntry = (entry) => entry.name.endsWith(".swift") || entry.name.endsWith(".svg");
 
-/** iOS `.swift` and `.svg` files under `IOS_APP_SOURCES_RELS`, walked once per root. */
-const iosSourcesCache = new Map();
-function readIosSources(root) {
-  let cached = iosSourcesCache.get(root);
+/** iOS `.swift` and `.svg` files under `IOS_APP_SOURCES_RELS`, cached per run when `cache` is passed. */
+function readIosSources(root, cache = null) {
+  let cached = cache?.iosSourcesCache.get(root);
   if (!cached) {
     const swift = [];
     const svg = [];
@@ -1314,8 +1330,10 @@ function readIosSources(root) {
       for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
         const full = path.join(folder, entry.name);
         if (entry.isDirectory()) walk(full);
-        else if (entry.name.endsWith(".swift")) swift.push({ file: full, text: null });
-        else if (entry.name.endsWith(".svg")) svg.push({ file: full, text: null });
+        else if (isIosSourceEntry(entry)) {
+          if (entry.name.endsWith(".swift")) swift.push({ file: full, text: null });
+          else svg.push({ file: full, text: null });
+        }
       }
     };
     for (const rel of IOS_APP_SOURCES_RELS) {
@@ -1323,7 +1341,7 @@ function readIosSources(root) {
       if (fs.existsSync(dir)) walk(dir);
     }
     cached = { swift, svg };
-    iosSourcesCache.set(root, cached);
+    cache?.iosSourcesCache.set(root, cached);
   }
   return cached;
 }
@@ -1333,8 +1351,8 @@ function readIosSources(root) {
  * `.confirmationDialog`: iOS 26 draws one as a narrow see-through popover
  * pointing at nothing, with no Cancel, and long text in it is cut off.
  */
-export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
-  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/)
+export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT, { cache = null } = {}) {
+  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/, cache)
     .map((file) => `${file}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
 }
 
@@ -1343,15 +1361,15 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
  * every `UserDefaults` write then redraws every view with an `@AppStorage`,
  * hidden tabs too. `@SavedSetting` redraws a view for its own value only.
  */
-export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
-  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/)
+export function checkIosNoAppStorage(root = DEFAULT_ROOT, { cache = null } = {}) {
+  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/, cache)
     .map((file) => `${file}: use @SavedSetting instead of @AppStorage.`);
 }
 
-function iosSourcesUsing(root, word, pattern) {
+function iosSourcesUsing(root, word, pattern, cache = null) {
   const files = [];
-  for (const entry of readIosSources(root).swift) {
-    const text = (entry.text ??= fs.readFileSync(entry.file, "utf8"));
+  for (const entry of readIosSources(root, cache).swift) {
+    const text = (entry.text ??= readFileFromCacheOrDisk(entry.file, cache));
     if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, entry.file));
   }
   return files;
@@ -1363,7 +1381,7 @@ function iosSourcesUsing(root, word, pattern) {
  * One or two arcs are read right, and so is every form with the flags apart.
  * Browsers read them all, so nobody notices on desktop.
  */
-export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
+export function checkIosSvgArcFlags(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   const NUMBER = "[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?";
   const SEP = "[\\s,]*";
@@ -1371,8 +1389,8 @@ export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
   const arc = new RegExp(
     `^${SEP}${NUMBER}${SEP}${NUMBER}${SEP}${NUMBER}${SEP}[01](?<gap>${SEP})[01](?=(?<next>.))${SEP}${NUMBER}${SEP}${NUMBER}`,
   );
-  for (const entry of readIosSources(root).svg) {
-    const text = (entry.text ??= fs.readFileSync(entry.file, "utf8"));
+  for (const entry of readIosSources(root, cache).svg) {
+    const text = (entry.text ??= readFileFromCacheOrDisk(entry.file, cache));
     const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
       [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
         let arcs = 0;
@@ -1458,17 +1476,19 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
 const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
 const WORKER_COMMON_ENTRY = /^ *- "apps\/worker-common\/\*\*"\r?$/m;
 
+const isWorkerTsEntry = (entry) => /\.tsx?$/.test(entry.name);
+
 /** Whether a TypeScript file in `srcDirs` reaches `targetDir` through relative imports, in any number of steps. */
-function importsReach(srcDirs, targetDir) {
+function importsReach(srcDirs, targetDir, cache = null) {
   const queue = srcDirs.filter((dir) => fs.existsSync(dir)).flatMap((dir) =>
     fs.readdirSync(dir, { recursive: true }).filter((file) => /\.tsx?$/.test(file)).map((file) => path.join(dir, file)));
   const seen = new Set(queue);
   while (queue.length > 0) {
     const file = queue.pop();
     if (file.startsWith(targetDir + path.sep)) return true;
-    for (const [, specifier] of readFileFromCacheOrDisk(file).matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+    for (const [, specifier] of readFileFromCacheOrDisk(file, cache).matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
       const base = path.resolve(path.dirname(file), specifier);
-      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fileExistsCached(name));
+      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fileExistsCached(name, cache));
       if (next && !seen.has(next)) {
         seen.add(next);
         queue.push(next);
@@ -1483,12 +1503,12 @@ function importsReach(srcDirs, targetDir) {
  * Worker that bundles `apps/worker-common` without listing it there keeps
  * running the old shared code (its Sentry scrubber, say) after a merge.
  */
-export function checkWorkerCommonDeploys(root = DEFAULT_ROOT) {
+export function checkWorkerCommonDeploys(root = DEFAULT_ROOT, { cache = null } = {}) {
   const appsDir = path.join(root, "apps");
   const shared = path.join(appsDir, "worker-common");
   const workers = fs.readdirSync(appsDir).filter((app) =>
     fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))
-    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared));
+    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared, cache));
   const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
   const errors = [];
   if (!WORKER_COMMON_ENTRY.test(triggers)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
@@ -1523,10 +1543,10 @@ const BUILT_SETTINGS_ANCHOR = /^ai-provider-/;
  * Every setting sits on a page that fits it (the table in `settings-map.md`),
  * and the card its link and its search result point at is really drawn.
  */
-export function checkSettingsMap(root = DEFAULT_ROOT) {
+export function checkSettingsMap(root = DEFAULT_ROOT, { cache = null } = {}) {
   const manifestRel = "apps/desktop/src/shared/settingsManifest.ts";
   const mapRel = "docs/features/onboarding-and-settings/settings-map.md";
-  const manifest = fs.readFileSync(path.join(root, manifestRel), "utf8");
+  const manifest = readFileFromCacheOrDisk(path.join(root, manifestRel), cache);
   const map = fs.readFileSync(path.join(root, mapRel), "utf8");
   const errors = [];
 
@@ -1555,15 +1575,16 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   }
   const cards = new Set();
   const CARD_ANCHOR_RE = /"([a-z][\w-]+)"/g;
-  const rendererSources = readSources(renderer);
+  // Preserve exact recursive directory enumeration while reusing cached file text.
+  const eligibleRelFiles = fs.readdirSync(renderer, { recursive: true })
+    .filter((rel) => /\.tsx?$/.test(rel) && !/\.test\.|browserMock|settingsManifest\.ts$/.test(rel));
   // Most card anchors live under settings components; scan those first so the
   // remaining set empties early, then fall back to every other eligible file.
   const scanForAnchors = (preferSettings) => {
-    for (const { file, text } of rendererSources) {
+    for (const rel of eligibleRelFiles) {
       if (remaining.size === 0) return;
-      const rel = path.relative(renderer, file);
-      if (/\.test\.|browserMock|settingsManifest\.ts$/.test(rel)) continue;
       if (/settings/i.test(rel) !== preferSettings) continue;
+      const text = readFileFromCacheOrDisk(path.join(renderer, rel), cache);
       CARD_ANCHOR_RE.lastIndex = 0;
       let match;
       while ((match = CARD_ANCHOR_RE.exec(text)) !== null) {
@@ -1729,6 +1750,7 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
 
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   const prefetched = options.prefetched ?? null;
+  const cache = prefetched?.cache ?? createRunCache();
   const baseRef = options.baseRef ?? null;
   const resolvedMergeBase = prefetched
     ? prefetched.mergeBase
@@ -1749,29 +1771,30 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
       resolvedMergeBase,
       prefetchedDiff: prefetched?.kvDbDiff,
       prefetchedReleaseCompatBefore: prefetched?.releaseCompatBefore,
+      cache,
     }),
     ...checkKvDbSchemaFingerprintCoverage(root),
     ...checkAgentSkillFreshness(root, { skillFiles }),
-    ...checkSkillAppleExpoCliVerbs(root, { skillFiles }),
-    ...checkNoSettingsFromProjectFolder(root),
-    ...checkLightPlaceholderList(root),
-    ...checkAppVersionReads(root),
-    ...checkAccountAddressSource(root),
-    ...checkBrainServicesWithoutElectron(root),
+    ...checkSkillAppleExpoCliVerbs(root, { skillFiles, cache }),
+    ...checkNoSettingsFromProjectFolder(root, { cache }),
+    ...checkLightPlaceholderList(root, { cache }),
+    ...checkAppVersionReads(root, { cache }),
+    ...checkAccountAddressSource(root, { cache }),
+    ...checkBrainServicesWithoutElectron(root, { cache }),
     ...checkProjectFlowNoRawHex(root),
-    ...checkStrictWorkerBundles(root),
-    ...checkRendererWorkerErrorHandlers(root),
+    ...checkStrictWorkerBundles(root, { cache }),
+    ...checkRendererWorkerErrorHandlers(root, { cache }),
     ...checkSyncFileBlobFields(root),
     ...checkDeviceKeyRefusalText(root),
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
-    ...checkIosNoConfirmationDialogs(root),
-    ...checkIosNoAppStorage(root),
-    ...checkIosSvgArcFlags(root),
+    ...checkIosNoConfirmationDialogs(root, { cache }),
+    ...checkIosNoAppStorage(root, { cache }),
+    ...checkIosSvgArcFlags(root, { cache }),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
-    ...checkWorkerCommonDeploys(root),
-    ...checkSettingsMap(root),
+    ...checkWorkerCommonDeploys(root, { cache }),
+    ...checkSettingsMap(root, { cache }),
     ...checkD1MigrationNumbers(root, migrationsOnMain),
     ...(prefetched?.underscoreErrors ?? checkUnderscoreFunctionsHaveCallers(root)),
   ];
@@ -1784,7 +1807,7 @@ async function listSourcesAsync(dir) {
       if (entry.name === "__tests__" || entry.name === "node_modules") return [];
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) return listSourcesAsync(full);
-      if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) return [full];
+      if (isSourceEntry(entry)) return [full];
       return [];
     }),
   );
@@ -1797,7 +1820,7 @@ async function walkFilesAsync(dir, predicate) {
     entries.map(async (entry) => {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) return walkFilesAsync(full, predicate);
-      if (entry.isFile() && predicate(entry.name)) return [full];
+      if (predicate(entry)) return [full];
       return [];
     }),
   );
@@ -1845,97 +1868,107 @@ async function resolveBaseRefAsync(root, explicitBaseRef) {
 }
 
 /**
- * Direct CLI runs pre-populate the source/iOS/skill/worker file caches via
- * libuv's async thread pool while running git subprocesses concurrently. Every
- * exported check function stays synchronous and behaves identically without
- * prewarming.
+ * Pre-populates a fresh per-run cache of source, iOS, skill, and worker files
+ * via libuv's async thread pool using the same `Dirent` predicates as the
+ * synchronous walkers.
+ */
+export async function prewarmFileCachesAsync(root = DEFAULT_ROOT) {
+  const cache = createRunCache();
+  const sourceDirs = [];
+  const desktopSrc = path.join(root, DESKTOP_SRC_REL);
+  if (fs.existsSync(desktopSrc)) {
+    for (const entry of await fsp.readdir(desktopSrc, { withFileTypes: true })) {
+      if (entry.isDirectory()) sourceDirs.push(path.join(desktopSrc, entry.name));
+    }
+  }
+  const cliSrc = path.join(root, "apps/ade-cli/src");
+  if (fs.existsSync(cliSrc)) sourceDirs.push(cliSrc);
+
+  const iosDirs = IOS_APP_SOURCES_RELS.map((rel) => path.join(root, rel)).filter((dir) => fs.existsSync(dir));
+  const skillsRoot = path.join(root, AGENT_SKILLS_REL);
+  const appsDir = path.join(root, "apps");
+  const workerDirs = [];
+  if (fs.existsSync(appsDir)) {
+    for (const app of await fsp.readdir(appsDir)) {
+      if (!fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))) continue;
+      for (const sub of ["src", "worker"]) {
+        const dir = path.join(appsDir, app, sub);
+        if (fs.existsSync(dir)) workerDirs.push(dir);
+      }
+    }
+  }
+
+  const [sourceLists, iosLists, skillAbsList, workerLists] = await Promise.all([
+    Promise.all(sourceDirs.map(async (dir) => [dir, await listSourcesAsync(dir)])),
+    Promise.all(iosDirs.map((dir) => walkFilesAsync(dir, isIosSourceEntry))),
+    fs.existsSync(skillsRoot) ? walkFilesAsync(skillsRoot, isSkillMarkdownEntry) : Promise.resolve([]),
+    Promise.all(workerDirs.map((dir) => walkFilesAsync(dir, isWorkerTsEntry))),
+  ]);
+
+  const allFiles = [];
+  const indexByFile = new Map();
+  const enqueue = (file) => {
+    if (!indexByFile.has(file)) {
+      indexByFile.set(file, allFiles.length);
+      allFiles.push(file);
+    }
+  };
+  for (const [, files] of sourceLists) for (const file of files) enqueue(file);
+  for (const files of iosLists) for (const file of files) enqueue(file);
+  for (const file of skillAbsList) enqueue(file);
+  for (const files of workerLists) for (const file of files) enqueue(file);
+
+  const texts = await readFilesPooled(allFiles);
+  const textOf = (file) => texts[indexByFile.get(file)];
+
+  for (const [dir, files] of sourceLists) {
+    const entries = files.map((file) => {
+      const text = textOf(file);
+      cache.fileTextCache.set(file, text);
+      return { file, text };
+    });
+    cache.sourceCache.set(dir, entries);
+  }
+  for (const files of workerLists) {
+    for (const file of files) cache.fileTextCache.set(file, textOf(file));
+  }
+  const swift = [];
+  const svg = [];
+  for (const files of iosLists) {
+    for (const file of files) {
+      if (file.endsWith(".swift")) swift.push({ file, text: textOf(file) });
+      else if (file.endsWith(".svg")) svg.push({ file, text: textOf(file) });
+    }
+  }
+  cache.iosSourcesCache.set(root, { swift, svg });
+
+  const skillFiles = skillAbsList.map((abs) => ({
+    abs,
+    rel: path.relative(root, abs).split(path.sep).join("/"),
+    text: textOf(abs),
+  }));
+
+  return { cache, skillFiles };
+}
+
+/**
+ * Direct CLI runs pre-populate a fresh per-run cache via libuv's async thread
+ * pool while running git subprocesses concurrently. Every exported check
+ * function stays synchronous and behaves identically without prewarming.
  */
 async function prewarmForDirectRun(root) {
-  const filePrewarmPromise = (async () => {
-    const sourceDirs = [];
-    const desktopSrc = path.join(root, DESKTOP_SRC_REL);
-    if (fs.existsSync(desktopSrc)) {
-      for (const entry of await fsp.readdir(desktopSrc, { withFileTypes: true })) {
-        if (entry.isDirectory()) sourceDirs.push(path.join(desktopSrc, entry.name));
-      }
-    }
-    const cliSrc = path.join(root, "apps/ade-cli/src");
-    if (fs.existsSync(cliSrc)) sourceDirs.push(cliSrc);
-
-    const iosDirs = IOS_APP_SOURCES_RELS.map((rel) => path.join(root, rel)).filter((dir) => fs.existsSync(dir));
-    const skillsRoot = path.join(root, AGENT_SKILLS_REL);
-    const appsDir = path.join(root, "apps");
-    const workerDirs = [];
-    if (fs.existsSync(appsDir)) {
-      for (const app of await fsp.readdir(appsDir)) {
-        if (!fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))) continue;
-        for (const sub of ["src", "worker"]) {
-          const dir = path.join(appsDir, app, sub);
-          if (fs.existsSync(dir)) workerDirs.push(dir);
-        }
-      }
-    }
-
-    const [sourceLists, iosLists, skillAbsList, workerLists] = await Promise.all([
-      Promise.all(sourceDirs.map(async (dir) => [dir, await listSourcesAsync(dir)])),
-      Promise.all(iosDirs.map((dir) => walkFilesAsync(dir, (name) => name.endsWith(".swift") || name.endsWith(".svg")))),
-      fs.existsSync(skillsRoot) ? walkFilesAsync(skillsRoot, (name) => name.endsWith(".md")) : Promise.resolve([]),
-      Promise.all(workerDirs.map((dir) => walkFilesAsync(dir, (name) => /\.tsx?$/.test(name)))),
-    ]);
-
-    const allFiles = [];
-    const indexByFile = new Map();
-    const enqueue = (file) => {
-      if (!indexByFile.has(file)) {
-        indexByFile.set(file, allFiles.length);
-        allFiles.push(file);
-      }
-    };
-    for (const [, files] of sourceLists) for (const file of files) enqueue(file);
-    for (const files of iosLists) for (const file of files) enqueue(file);
-    for (const file of skillAbsList) enqueue(file);
-    for (const files of workerLists) for (const file of files) enqueue(file);
-
-    const texts = await readFilesPooled(allFiles);
-    const textOf = (file) => texts[indexByFile.get(file)];
-
-    for (const [dir, files] of sourceLists) {
-      const entries = files.map((file) => {
-        const text = textOf(file);
-        fileTextCache.set(file, text);
-        return { file, text };
-      });
-      sourceCache.set(dir, entries);
-    }
-    for (const files of workerLists) {
-      for (const file of files) fileTextCache.set(file, textOf(file));
-    }
-    const swift = [];
-    const svg = [];
-    for (const files of iosLists) {
-      for (const file of files) {
-        if (file.endsWith(".swift")) swift.push({ file, text: textOf(file) });
-        else if (file.endsWith(".svg")) svg.push({ file, text: textOf(file) });
-      }
-    }
-    iosSourcesCache.set(root, { swift, svg });
-
-    return skillAbsList.map((abs) => ({
-      abs,
-      rel: path.relative(root, abs).split(path.sep).join("/"),
-      text: textOf(abs),
-    }));
-  })();
+  const filePrewarmPromise = prewarmFileCachesAsync(root);
 
   const trackedFilesPromise = (async () => {
     try {
-      const { stdout } = await execFileAsync("git", ["ls-files", "docs", ".cursor/plans"], {
+      const { stdout } = await execFileAsync("git", ["ls-files", "-z", "docs", ".cursor/plans"], {
         cwd: root,
         encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
       });
       return stdout
-        .split(/\r?\n/)
+        .split("\0")
         .filter((rel) => Boolean(rel) && fs.existsSync(path.join(root, rel)));
     } catch {
       return null;
@@ -1993,7 +2026,7 @@ async function prewarmForDirectRun(root) {
 
   const underscoreErrorsPromise = checkUnderscoreFunctionsHaveCallersAsync(root);
 
-  const [skillFiles, trackedFiles, mergeBaseTasks, underscoreErrors] = await Promise.all([
+  const [{ cache, skillFiles }, trackedFiles, mergeBaseTasks, underscoreErrors] = await Promise.all([
     filePrewarmPromise,
     trackedFilesPromise,
     mergeBaseTasksPromise,
@@ -2003,6 +2036,7 @@ async function prewarmForDirectRun(root) {
   return {
     trackedFiles,
     prefetched: {
+      cache,
       skillFiles,
       ...mergeBaseTasks,
       underscoreErrors,

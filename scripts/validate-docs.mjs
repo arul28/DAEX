@@ -294,7 +294,7 @@ async function validateReleaseDocs({ routeSet, docContents, existsCache, gitTags
   const latestTag = gitTags.at(-1) ?? null;
   if (!latestTag) {
     const message = "CHANGELOG.md: no vX.Y.Z git tags found; fetch tags before validating release docs";
-    if (process.env.CI) {
+    if (isCiEnv(process.env)) {
       errors.push(message);
     } else {
       console.warn(`Documentation validation warning: ${message}`);
@@ -404,8 +404,9 @@ async function validateChangelogArchives({ docFiles, docContents, errors }) {
 
 /**
  * Paths whose changes can affect `scripts/generate-sdk-reference.mjs --check`.
- * Includes both `sdk/` (where `sdk/api.mdx` and `sdk/types.mdx` live) and
- * `docs/sdk/` so any SDK source, output, or validator edit forces a full check.
+ * Includes `sdk/` (where `sdk/api.mdx` and `sdk/types.mdx` live), `docs/sdk/`,
+ * the generator/validator scripts, and `apps/desktop/package*.json` (where
+ * TypeScript is installed and pinned, since a TS bump can change printed types).
  */
 export const SDK_REFERENCE_INPUT_PATHS = [
   "packages/sdk",
@@ -413,13 +414,27 @@ export const SDK_REFERENCE_INPUT_PATHS = [
   "docs/sdk",
   "scripts/generate-sdk-reference.mjs",
   "scripts/validate-docs.mjs",
+  "apps/desktop/package.json",
+  "apps/desktop/package-lock.json",
 ];
+
+function isCiEnv(env = process.env) {
+  const raw = env?.CI;
+  if (raw == null) return false;
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
 
 /**
  * Decides whether `validate-docs.mjs` must spawn `generate-sdk-reference.mjs --check`.
- * Always runs in CI, with `--full`, if a generated output page is missing, if
- * git status/diff fails, or if any SDK/generator/validator path changed relative
- * to `origin/main` (committed or uncommitted).
+ * In CI, `.github/workflows/ci.yml`'s `lint-desktop` job enforces
+ * `generate-sdk-reference.mjs --check` unconditionally (with TypeScript
+ * installed), while the `docs` job intentionally runs without `node_modules`
+ * and skips when TypeScript is absent. Locally, this always runs when `CI` is
+ * truthy (excluding `"0"`, `"false"`, and empty), when `--full` is passed, if
+ * a generated output page is missing, if git status/diff fails, or if any
+ * watched input path changed relative to `origin/main` (committed or
+ * uncommitted).
  */
 export async function shouldRunSdkReferenceCheck({
   root = repoRoot,
@@ -427,7 +442,7 @@ export async function shouldRunSdkReferenceCheck({
   argv = process.argv,
   baseRef = "origin/main",
 } = {}) {
-  if (env.CI) return { run: true, reason: "ci" };
+  if (isCiEnv(env)) return { run: true, reason: "ci" };
   if (argv.includes("--full")) return { run: true, reason: "full" };
 
   try {

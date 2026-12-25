@@ -189,7 +189,7 @@ cd apps/desktop && npx vitest run --shard=5/8
 cd apps/desktop && npx vitest run --shard=6/8
 cd apps/desktop && npx vitest run --shard=7/8
 cd apps/desktop && npx vitest run --shard=8/8
-cd apps/ade-cli  && npm test
+cd apps/ade-cli  && npm run test:ci
 ```
 
 The desktop workspace has 4 projects (`unit-main`, `unit-renderer`, `unit-shared`, `integration-main`); sharding distributes across all of them automatically.
