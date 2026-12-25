@@ -537,7 +537,10 @@ function legacySessionStatusDot(phase: CanonicalSessionPhase): SessionStatusDot 
  * special case — which is the whole point of promoting background work into
  * the phase rather than only into the row's label.
  */
-export function summarizeTerminalAttention(sessions: TerminalSessionSummary[]): TerminalAttentionSummary {
+export function summarizeTerminalAttention(
+  sessions: TerminalSessionSummary[],
+  nowMs: number = Date.now(),
+): TerminalAttentionSummary {
   let runningCount = 0;
   let activeCount = 0;
   let needsAttentionCount = 0;
