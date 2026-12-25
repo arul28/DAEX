@@ -192,6 +192,8 @@ const endSetup = (env: CloudEnv, userId: string, now: number): Promise<unknown> 
     where user_id = ? and setup_at = ?
   `).bind(userId, now).run();
 
+/** Tells one phone from another for the scout's home, which never learns the number. */
+const phoneTagOf = (row: Row): string | null => row.phone_hash?.slice(0, 16) ?? null;
 const lineOf = (row: Row): PhotonLine | null => (row.space_id && row.sender_id ? { spaceId: row.space_id, senderId: row.sender_id } : null);
 /** `sms:` with a body, the way Messages on iPhone and Mac reads it. */
 const messagesLink = (number: string, body?: string): string => `sms:${number}${body ? `&body=${encodeURIComponent(body)}` : ""}`;
@@ -565,7 +567,7 @@ async function deliver(
   const response = await env.WEBHOOK_RELAY.fetch(`https://webhook-relay.internal/hooks/${row.hook_id}/${token}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(event),
+    body: JSON.stringify({ ...event, phone: phoneTagOf(row) ?? undefined } satisfies CloudScoutTextEvent),
     signal: AbortSignal.timeout(10_000),
   });
   if (response.ok) {
@@ -760,6 +762,8 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
   const row = await readRow(env, userId);
   const line = row ? lineOf(row) : null;
   if (!body || !row || !line || row.state !== "on" || row.bot_id !== body.botId) return notTexting();
+  // Written for the phone texting was set up with before.
+  if (body.phone != null && body.phone !== phoneTagOf(row)) return notTexting();
   const sent = (messageId: string | null) => json({ ok: true, messageId } satisfies CloudScoutTextSent);
   if (body.kind === "typing") {
     // The home's first sign that it took the newest text.
@@ -816,13 +820,15 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
 async function connect(request: Request, env: CloudEnv, userId: string, authorization: string, now: number): Promise<Response> {
   const body = await readBoundedJson(request, 4_096) as { botId?: unknown } | null;
   const row = await readRow(env, userId);
-  if (!row || row.state === "off" || !row.bot_id || row.bot_id !== body?.botId) return json({ hookId: null } satisfies CloudScoutTextsConnected);
+  const phone = row ? phoneTagOf(row) : null;
+  // No phone: a setup with another one is still being saved.
+  if (!row || row.state === "off" || !phone || !row.bot_id || row.bot_id !== body?.botId) return json({ hookId: null } satisfies CloudScoutTextsConnected);
   const hook = await registerHook(env, authorization, row, userId, now);
   if (!hook) return fail("unavailable", "Texts can't be picked up right now. Try again soon.", 503);
   if (hook.hookId !== row.hook_id) {
     await env.DB.prepare("update scout_texts set hook_id = ?, sealed_hook = ? where user_id = ?").bind(hook.hookId, hook.sealedHook, userId).run();
   }
-  return json({ hookId: hook.hookId } satisfies CloudScoutTextsConnected);
+  return json({ hookId: hook.hookId, phone } satisfies CloudScoutTextsConnected);
 }
 
 async function readFile(env: CloudEnv, userId: string, fileId: string): Promise<Response> {

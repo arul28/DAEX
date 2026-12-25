@@ -280,6 +280,28 @@ describe("texting a scout", () => {
     expect(w.photon.seats.size).toBe(1);
   });
 
+  it("refuses what was written for the phone texting was set up with before", async () => {
+    const w = world();
+    await w.turnOn();
+    const connect = async () => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body as { hookId: string | null; phone?: string };
+    const send = async (key: string, phone?: string) => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: key, key: `turn-${key}`, phone })).status;
+    const first = await connect();
+    expect(JSON.stringify(first)).not.toMatch(/0101/);
+    expect(await send("answer-one", first.phone)).toBe(200);
+    await w.text("hello");
+    expect(w.relay.delivered.at(-1)!.body.phone).toBe(first.phone);
+
+    await w.turnOn("user_a", "+14155550102", { phone: "415 555 0102" });
+    const second = await connect();
+    expect(second.hookId).toBe(first.hookId);
+    expect(second.phone).not.toBe(first.phone);
+    expect(await send("answer-two", first.phone)).toBe(409);
+    expect(await send("answer-three", second.phone)).toBe(200);
+    // A computer on an older DAEX names no phone.
+    expect(await send("answer-four")).toBe(200);
+    expect(w.said()).not.toContain("answer-two");
+  });
+
   it("moves to another scout on the same number with a new contact card", async () => {
     const w = world();
     await w.turnOn();

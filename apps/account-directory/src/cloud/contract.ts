@@ -5250,22 +5250,29 @@ export type CloudScoutTextsSetup = {
   photo?: string | null;
 };
 
-/** `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted. */
-export type CloudScoutTextsConnected = { hookId: string | null };
+/**
+ * `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted.
+ * `phone` tells one of the person's phones from another, and nothing else about it.
+ */
+export type CloudScoutTextsConnected = { hookId: string | null; phone?: string };
 
-/** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
-export type CloudScoutTextSend =
+/**
+ * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. `phone`: the one it is for
+ * (`CloudScoutTextsConnected`). It is refused once texting is set up with another.
+ */
+export type CloudScoutTextSend = { phone?: string } & (
   | { botId: string; kind: "typing" }
   | { botId: string; kind: "text"; text: string; key: string }
   /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
   | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
-  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string };
+  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string }
+);
 
 /** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
 export type CloudScoutTextSent = { ok: true; messageId: string | null };
 
-/** What the relay hook delivers to the scout's home, one JSON body per text or tap. */
-export type CloudScoutTextEvent =
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. `phone`: the one it came from. */
+export type CloudScoutTextEvent = { phone?: string } & (
   | {
     v: 1;
     type: "text";
@@ -5282,7 +5289,8 @@ export type CloudScoutTextEvent =
     /** The `choices` message that was answered. */
     messageId: string;
     choice: string;
-  };
+  }
+);
 
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */
 export const cloudBotCopyPath = (botId: string): string => `/cloud/bots/${encodeURIComponent(botId)}/copy`;
