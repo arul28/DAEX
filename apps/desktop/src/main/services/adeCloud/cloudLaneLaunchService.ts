@@ -989,6 +989,29 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   };
 
+  /**
+   * The launch ends on its computer. False only for a failed one of the server that its computer no longer has, or whose
+   * computer doesn't answer (it sleeps, or is gone; a cancel wakes nothing): then the server alone decides.
+   */
+  const endOnBrain = async (record: CloudLaneLaunchRecord): Promise<boolean> => {
+    const { launchId } = record.snapshot;
+    const serverDecides = record.snapshot.phase === "failed" && record.via === "server";
+    let brain: ChatLaunchSnapshot | null = null;
+    try {
+      brain = await deps.callChatAction(record.snapshot.cloud.binding!, "cancelLaunch", { args: { launchId } }) as ChatLaunchSnapshot | null;
+    } catch (error) {
+      if (!serverDecides) throw error;
+      logger.info("cloud_lane_launch.cancel_unreached", { launchId, error: getErrorMessage(error) });
+    }
+    if (brain) {
+      adoptBrainSnapshot(record, brain);
+      return true;
+    }
+    // The brain refuses once the agent runs; then nothing here is deleted.
+    if (!serverDecides) throw new Error(chatLaunchAlreadyStartedMessage(record.snapshot.kind));
+    return false;
+  };
+
   const cancel = async (args: ChatLaunchCancelArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = recordFor(args);
     if (!record) return null;
@@ -1011,12 +1034,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (computerGone) {
       // No brain to ask: the server's launch row is closed too, as far as it answers.
       computerOwed = await cancelOnServer(record, { deleteComputer }) === "owed";
-    } else if (isHandedOff(record)) {
-      const binding = record.snapshot.cloud.binding!;
-      // The brain refuses once the agent runs; then nothing here is deleted.
-      const brain = await deps.callChatAction(binding, "cancelLaunch", { args: { launchId } }) as ChatLaunchSnapshot | null;
-      if (!brain) throw new Error(chatLaunchAlreadyStartedMessage(record.snapshot.kind));
-      adoptBrainSnapshot(record, brain);
+    } else if (isHandedOff(record) && await endOnBrain(record)) {
       // Then the server's word, as every other cancel: it reads the computer's use at this moment (someone may have
       // used it since this app's last read), deletes it or keeps it, and this app deletes only what it allows.
       const answer = record.via === "server" ? await cancelOnServer(record, { deleteComputer }) : "unreached";
@@ -1030,6 +1048,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       const answer = await cancelOnServer(record, { deleteComputer });
       if (answer === "started") throw new Error(chatLaunchAlreadyStartedMessage(record.snapshot.kind));
       if (answer === "unreached") throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to cancel this launch. Try again in a moment.`);
+      serverAnswered = true;
       computerKept = answer === "kept";
       computerOwed = answer === "owed";
     }
@@ -1043,7 +1062,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (pipeline) {
       await Promise.race([pipeline, sleep(CANCEL_PIPELINE_WAIT_MS)]);
     }
-    await cleanUp(record, { serverCancelled: computerGone || serverAnswered || (!isHandedOff(record) && record.via === "server"), computerKept, computerOwed });
+    await cleanUp(record, { serverCancelled: computerGone || serverAnswered, computerKept, computerOwed });
     return served(record);
   };
 

@@ -157,20 +157,50 @@ function needsPowerShellCallOperator(command: string): boolean {
   return !/^[A-Za-z0-9_.:@+=,\\/-]+$/u.test(command);
 }
 
-/**
- * `-Force`, `--save-dev`, `-ErrorAction:Stop`: a program gets it the same with
- * or without quotes, but a cmdlet or a script reads a quoted `"-Force"` as a
- * value and never sets the switch.
- */
-const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_]+)?$/u;
+/** `echo` and `write` are `Write-Output`, and PowerShell reads all three without case. */
+const POWERSHELL_OUTPUT_COMMAND = /^(?:echo|write|write-output)$/iu;
 
 /**
  * PowerShell runs a script, a cmdlet or a function itself. It builds no native
  * command line, so text escaped for one arrives changed. `Verb-Noun` counts only
- * with its capitals: `docker-compose` is a program. `echo` is `Write-Output`.
+ * with its capitals: `docker-compose` is a program.
  */
 function isPowerShellOwnCommand(command: string): boolean {
-  return /\.ps1$/iu.test(command) || /^(?:[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*|echo|write)$/u.test(command);
+  return /\.ps1$/iu.test(command)
+    || POWERSHELL_OUTPUT_COMMAND.test(command)
+    || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
+}
+
+/** The other names of a cmdlet that Windows has from the start: an alias, or `Verb-Noun` without its capitals. */
+const POWERSHELL_CMDLET_NAME = new RegExp(
+  "^(?:cat|clc|clear|copy|cp|cpi|del|dir|erase|gc|gci|kill|ls|md|mi|mkdir|move|mv|ni|rd|ren|ri|rm|rmdir|rni|rp|saps|sort|sp|spps|spsv|start|tee|type"
+  + "|(?:add|clear|compress|copy|disable|enable|expand|export|get|import|install|invoke|join|move|new|out|register|remove|rename|resolve"
+  + "|restart|set|split|start|stop|test|uninstall|unregister|update)-[a-z]+)$",
+  "iu",
+);
+
+/** `-Force`, `-Level:3`, `-Confirm:$false`: the name, and the value when it is `$true` or `$false`. */
+const POWERSHELL_PARAMETER = /^-([A-Za-z][A-Za-z0-9_-]*)(?::(?:(\$(?:true|false))|[A-Za-z0-9_]+))?$/i;
+
+/**
+ * Whether PowerShell must read an argument as a parameter, so it gets no
+ * quotes: a cmdlet or a script reads a quoted `"-Force"` as a value and never
+ * sets the switch.
+ * - The words of an output command are text. Without quotes, `-v` is the start
+ *   of `-Verbose` and the command fails. Only the full name of one of the two
+ *   parameters of `Write-Output` is a parameter there.
+ * - `$true` and `$false` are for PowerShell's own command. A program would get
+ *   `-Confirm:False`.
+ * - The other parameters are for each command, because a user can give each
+ *   cmdlet an alias. A program gets the same text with or without the quotes.
+ */
+function isPowerShellParameter(command: string, arg: string): boolean {
+  const [, name, switchValue] = POWERSHELL_PARAMETER.exec(arg) ?? [];
+  if (!name) return false;
+  if (POWERSHELL_OUTPUT_COMMAND.test(command)) {
+    return /^write-output$/iu.test(command) && /^(?:InputObject|NoEnumerate)$/iu.test(name);
+  }
+  return !switchValue || isPowerShellOwnCommand(command) || POWERSHELL_CMDLET_NAME.test(command);
 }
 
 /**
@@ -197,7 +227,7 @@ function commandArrayToPowerShellLine(command: readonly string[], shellPath: str
     const nativeArgs = rest.map(quoteCrtCommandLineArg).join(" ");
     return `$env:${POWERSHELL_FIVE_NATIVE_ARGS_ENV} = ${quotePowerShellArg(nativeArgs, "standard")}; ${head} --% %${POWERSHELL_FIVE_NATIVE_ARGS_ENV}%`;
   }
-  return [head, ...rest.map((arg) => POWERSHELL_PARAMETER_NAME.test(arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
+  return [head, ...rest.map((arg) => isPowerShellParameter(executable, arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
 }
 
 /**

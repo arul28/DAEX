@@ -311,11 +311,13 @@ describe("unattended scheduled-work runaway cap", () => {
     await saveInSecond();
     const third = await brain();
     await first.scheduler.markFired("finished");
+    expect((await third.scheduler.runNow("finished", { byPerson: true })).fired).toBe(false);
     await third.scheduler.upsert(wakeup({ id: "unknown", fireAt: START + 40 * 60_000 }));
     await third.scheduler.cancel("unknown");
     await saveInSecond();
     expect(stored("finished")).toMatchObject({ status: "done" });
     expect(stored("unknown")).toMatchObject({ status: "cancelled" });
+    expect(third.fire).not.toHaveBeenCalled();
     third.scheduler.dispose();
 
     // Set again under the same id after the cancel: the first brain's old cancel does not end it.

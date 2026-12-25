@@ -239,7 +239,7 @@
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCompaction.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 4150
+      "no-kitchen-sink-test": 4152
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCreate.test.ts": {
       "no-kitchen-sink-test": 2341

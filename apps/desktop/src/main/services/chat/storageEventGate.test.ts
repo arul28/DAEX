@@ -159,6 +159,15 @@ describe("the events of a running agent while its drive does not answer", () => 
     setUnansweringRoots([]);
     await vi.advanceTimersByTimeAsync(1_000);
     expect([ran, limits]).toEqual([["answer", "a"], []]);
+
+    // Where only requests waited, nothing is held after they settle.
+    setUnansweringRoots([DRIVE]);
+    gate.run(() => ran.push("late answer"));
+    const empty = gate.whenEmpty()!.then(() => ran.push("empty"));
+    await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS);
+    await empty;
+    expect(ran.slice(2)).toEqual(["late answer", "empty"]);
+    expect(gate.isHolding()).toBe(false);
   });
 
   it("runs the line at once for a Stop, and holds again for the next turn or the next silence", async () => {

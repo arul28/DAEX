@@ -1290,7 +1290,10 @@ extension SyncService {
     timeoutNanoseconds: UInt64? = nil,
     allowWake: Bool? = nil,
     /// False during a voice call: one slow answer must not drop the connection the call runs on.
-    disconnectOnTimeout: Bool = true
+    disconnectOnTimeout: Bool = true,
+    /// For the first messages of a new cloud scout that another computer's brain
+    /// keeps: to that brain, also once the scout's own computer is known.
+    toStartingBrain: Bool = false
   ) async throws -> Any {
     let payload: [String: Any] = ["botId": bot.id, "method": method, "args": args]
     if let fleetKey = botHomeView(bot).fleetKey {
@@ -1312,6 +1315,9 @@ extension SyncService {
       guard let fleetKey = view.fleetKey, view.live else { throw BotRegistryRefusal(message: botOfflineMessage(bot)) }
       return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
     case .cloud:
+      if toStartingBrain, let answer = try await callStartingBrain(bot, ownKey: view.fleetKey, method: method, payload: payload, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout) {
+        return answer
+      }
       if let fleetKey = view.fleetKey, view.live {
         return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
       }
@@ -1331,11 +1337,59 @@ extension SyncService {
         throw BotRegistryRefusal(message: cloudWakeFailure(fleetKey: fleetKey) ?? "\(bot.name)'s \(Brand.cloudName) computer is starting. Try again in a minute.")
       }
       // No computer yet: start or cancel through any live brain.
-      if (method == "chat.startScout" || method == "chat.cancelStart"), let brainKey = anyLiveBotsBrain() {
-        return try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
+      if method == "chat.startScout" || method == "chat.cancelStart",
+         let answer = try await callStartingBrain(bot, ownKey: nil, method: method, payload: payload, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout) {
+        return answer
       }
       throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is starting. Its chat opens once it's up.")
     }
+  }
+
+  /// The computer whose brain took a new cloud scout's first message, by scout
+  /// id: it keeps that scout's messages until the scout's own computer is up.
+  /// Stored, so that a later message finds it after a restart of the app.
+  private var botStartMachineKeys: [String: String] {
+    get { UserDefaults.standard.dictionary(forKey: "ade.bots.startMachineKeys") as? [String: String] ?? [:] }
+    set { UserDefaults.standard.set(newValue, forKey: "ade.bots.startMachineKeys") }
+  }
+
+  /// Whether the brain that takes this new cloud scout's next first message
+  /// keeps the earlier ones: false when that one is away or not known. Nil when
+  /// no brain but the scout's own computer is connected.
+  func startingBrainKeepsEarlier(_ bot: BotSummary) -> Bool? {
+    let ownKey = botHomeView(bot).fleetKey
+    let brains = liveBotsBrains().filter { $0 != ownKey }
+    guard !brains.isEmpty else { return nil }
+    return botStartMachineKeys[bot.id].map(brains.contains) ?? false
+  }
+
+  /// One call to the brain that keeps a new cloud scout's first messages, never
+  /// the scout's own computer (`ownKey`), which knows nothing of them. Nil when
+  /// no such brain is connected. A cancel goes to every connected brain: more
+  /// than one can keep a message (the first was away for a while), and it does
+  /// nothing on one that keeps none.
+  private func callStartingBrain(
+    _ bot: BotSummary, ownKey: String?, method: String, payload: [String: Any],
+    timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool
+  ) async throws -> Any? {
+    let brains = liveBotsBrains().filter { $0 != ownKey }
+    guard let brain = brains.first(where: { $0 == botStartMachineKeys[bot.id] }) ?? brains.first else { return nil }
+    if method == "chat.startScout" {
+      botStartMachineKeys[bot.id] = brain
+      return try await sendBotsCall(payload, fleetKey: brain, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+    }
+    var answer: Any?
+    var failure: Error?
+    for key in [brain] + brains.filter({ $0 != brain }) {
+      do {
+        let taken = try await sendBotsCall(payload, fleetKey: key, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+        answer = answer ?? taken
+      } catch {
+        failure = failure ?? error
+      }
+    }
+    if let failure { throw failure }
+    return answer
   }
 
   /// Decodes a `bots.call` answer.
@@ -1383,7 +1437,7 @@ extension SyncService {
 
   /// Whether any connected brain can take a new cloud scout's first message
   /// (it queues the message and starts the scout's computer).
-  var hasLiveBotsBrain: Bool { anyLiveBotsBrain() != nil }
+  var hasLiveBotsBrain: Bool { !liveBotsBrains().isEmpty }
 
   /// The machine key a scout's chat is filed under on this phone: its home's
   /// live link, or for a resting DAEX Cloud home the key the saved-copy reads
@@ -1399,10 +1453,13 @@ extension SyncService {
     return fleetKey
   }
 
-  /// A live brain that serves `bots.call`: the focused machine first.
-  private func anyLiveBotsBrain() -> String? {
-    if let focused = focusedMachineKey, canAskForLiveRequests(), supportsRemoteAction("bots.call") { return focused }
-    return machineFleet?.liveMachineKeys.first { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
+  /// The live brains that serve `bots.call`: the focused machine first.
+  private func liveBotsBrains() -> [String] {
+    let focused = focusedMachineKey.flatMap { canAskForLiveRequests() && supportsRemoteAction("bots.call") ? $0 : nil }
+    let others = (machineFleet?.liveMachineKeys ?? []).filter {
+      $0 != focused && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
+    }
+    return (focused.map { [$0] } ?? []) + others
   }
 
   /// A plain send for a resting cloud scout, through the account's queue.

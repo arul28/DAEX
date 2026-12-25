@@ -114,6 +114,8 @@ type Handed = {
   left?: true;
   /** That turn failed and nothing was said yet: `owed` and `more` still count this text. */
   counted?: true;
+  /** The scout went on after that failure with something else. Not started by the end of that turn: it is lost. */
+  passed?: true;
   /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
   waiting?: string;
 };
@@ -711,10 +713,40 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── The scout's chat, as it happens ── */
 
-  const noteRead = (botId: BotId): void => {
-    // The scout is at work again after a failed turn.
+  const endSnagWait = (): void => {
     if (snagTimer) clearTimeout(snagTimer);
     snagTimer = null;
+  };
+
+  /** Nothing the scout writes now answers these. */
+  const uncount = (texts: Handed[]): void => {
+    // Counted as read when they were handed over.
+    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - texts.filter(({ left, counted }) => !left || counted).length);
+    for (const handed of texts) delete handed.counted;
+    state.owed = open > 0;
+    state.more = Math.max(0, open - 1);
+    save();
+    if (!state.owed) stopTyping();
+  };
+  /** The scout will never read these. */
+  const neverRead = (gone: Handed[]): void => {
+    state.handed = state.handed.filter((entry) => !gone.includes(entry));
+    uncount(gone);
+  };
+
+  /**
+   * After a failed turn the scout is at work again, on something else than the texts that waited in Claude's queue.
+   * Those went with that turn, unless Claude outlived it and still starts on them.
+   */
+  const goOnWithout = (): void => {
+    if (!snagTimer) return;
+    endSnagWait();
+    const waiting = state.handed.filter((handed) => handed.waiting && handed.counted);
+    for (const handed of waiting) handed.passed = true;
+    uncount(waiting);
+  };
+
+  const noteRead = (botId: BotId): void => {
     if (state.owed) state.more += 1;
     state.owed = true;
     save();
@@ -725,8 +757,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     const metadata: AgentChatEventMetadata | null | undefined = event.metadata;
     const read = event.steerId ? steerReachedModel(event.deliveryState) : event.deliveryState !== "queued";
     if (!event.steerId && read) {
-      if (snagTimer) clearTimeout(snagTimer);
-      snagTimer = null;
+      goOnWithout();
       message = NOTHING_WRITTEN;
       reaction = null;
       turnReports = Boolean(metadata?.spawnCompletion || metadata?.botReply);
@@ -745,6 +776,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
       if (!read || !state.unread.includes(textId)) return;
       state.unread = state.unread.filter((id) => id !== textId);
+      goOnWithout();
       const messageId = event.steerId ?? event.messageId;
       if (messageId) state.handed = [...state.handed, { id: messageId, textId }].slice(-HANDED_MAX);
       noteRead(botId);
@@ -752,17 +784,6 @@ export function createBotTexting(deps: BotTextingDeps) {
       state.lastFrom = "app";
       save();
     }
-  };
-
-  /** The scout will never read these: nothing it writes answers them. */
-  const neverRead = (gone: Handed[]): void => {
-    state.handed = state.handed.filter((entry) => !gone.includes(entry));
-    // Counted as read when they were handed over.
-    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - gone.filter(({ left, counted }) => !left || counted).length);
-    state.owed = open > 0;
-    state.more = Math.max(0, open - 1);
-    save();
-    if (!state.owed) stopTyping();
   };
 
   /** Texts still in Claude's queue when this computer's last run ended went with it: the scout never saw them. */
@@ -809,8 +830,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       // Until the turn is settled: below, or after a failure's wait.
       if (!handed.left && state.owed) handed.counted = true;
       handed.left = true;
-      // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
-      if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;
+      // Stopped in DAEX by the person: they know. One from before a restart, or lost with an earlier turn, is still theirs to hear about.
+      if (event.status === "interrupted" && handed.waiting === runId && !handed.passed) delete handed.waiting;
     }
     if (state.handed.length) save();
     const words = message.text.trim();
@@ -845,6 +866,15 @@ export function createBotTexting(deps: BotTextingDeps) {
     snagTimer.unref?.();
   };
 
+  /** The scout went on after a failed turn and Claude never started on these: they are lost. */
+  const askAgainForPassed = (botId: BotId): void => {
+    const lost = state.handed.filter(({ passed, waiting }) => passed && waiting);
+    if (!lost.length) return;
+    neverRead(lost);
+    logger.info("bots.text_lost_in_failed_turn", { botId, count: lost.length });
+    void say(botId, lost.length > 1 ? `I also missed ${lost.length} earlier texts. Can you send them again?` : "I also missed an earlier text. Can you send it again?", `missed:${lost[0]!.textId}`);
+  };
+
   /** Every event of the chat services here; returns at once for any chat but the texted scout's. */
   const noteEvent = (envelope: AgentChatEventEnvelope): void => {
     const botId = state.botId;
@@ -858,9 +888,13 @@ export function createBotTexting(deps: BotTextingDeps) {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
         if (!handed) return;
         if (event.status === "queued") handed.waiting = runId;
+        else if (event.status === "cancelled" || event.status === "discarded") neverRead([handed]);
         else state.handed = state.handed.filter((entry) => entry !== handed);
         save();
-        if (event.status === "started" && handed.left) noteRead(botId);
+        if (event.status !== "started" || !handed.left) return;
+        endSnagWait();
+        if (handed.counted) startTyping(botId);
+        else noteRead(botId);
         return;
       }
       case "text": {
@@ -926,6 +960,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         return;
       case "done":
         noteDone(botId, event, `done:${event.turnId}:${envelope.sequence ?? 0}`);
+        if (!event.waitedOnPerson) askAgainForPassed(botId);
         return;
       default:
     }

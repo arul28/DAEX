@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
-import { analyzeTestSource, compareHygieneCounts } from "./check-test-hygiene.mjs";
+import { analyzeTestSource, compareHygieneCounts, readCountsOnMain, scanTestHygiene } from "./check-test-hygiene.mjs";
 
 describe("check-test-hygiene", () => {
   it("flags readFileSync/readFile on source files", () => {
@@ -189,6 +193,32 @@ describe("check-test-hygiene", () => {
     const suite = (lines) => ({ "big.test.ts": { "no-kitchen-sink-test": lines } });
     assert.deepEqual(compareHygieneCounts(suite(1601), suite(1602), () => suite(1602)["big.test.ts"]).grown, []);
     assert.equal(compareHygieneCounts(suite(1601), suite(1603), () => suite(1602)["big.test.ts"]).grown[0].before, 1602);
+  });
+
+  it("holds main to the recorded baseline, and a branch to what main already has", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-test-hygiene-"));
+    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: root, stdio: "ignore" });
+    const file = "a.test.ts";
+    const rule = "no-kitchen-sink-test";
+    const commitSuite = (lines) => {
+      fs.writeFileSync(path.join(root, file), "// line\n".repeat(lines));
+      git("add", file);
+      git("commit", "--no-gpg-sign", "-m", `${lines} lines`);
+    };
+    const grown = () => compareHygieneCounts({ [file]: { [rule]: 1601 } }, scanTestHygiene(root), readCountsOnMain(root)).grown;
+    try {
+      git("init", "-b", "main");
+      commitSuite(1602);
+      assert.deepEqual(grown(), [{ file, rule, before: 1601, after: 1602 }], "main grew past the baseline");
+
+      git("checkout", "-b", "feature");
+      git("commit", "--no-gpg-sign", "--allow-empty", "-m", "unrelated");
+      assert.deepEqual(grown(), [], "a branch does not answer for main's growth");
+      commitSuite(1603);
+      assert.deepEqual(grown(), [{ file, rule, before: 1602, after: 1603 }], "a branch answers for its own growth");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("counts each table row as a test, and only real test calls", () => {
