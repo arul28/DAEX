@@ -838,10 +838,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * work, a DAEX Cloud one whose computer is still starting included. Peers and
    * questions to a scout are not its crew.
    */
-  const countActiveRemoteChildren = (parentSessionId: string): number => {
+  const countActiveRemoteChildren = (parentSessionId: string, exceptChildSessionId?: string): number => {
     const parent = parentSessionId.trim();
+    const excluded = exceptChildSessionId?.trim() || null;
     const at = now();
     return remoteChildren.filter((child) => child.parentChatSessionId === parent
+      && (!excluded || child.childSessionId !== excluded)
       && child.working === true
       && !child.peer
       && !isBotAskChildSessionId(child.childSessionId)

@@ -2794,12 +2794,10 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     items.sort((a, b) => {
       if (Boolean(a.session.pinned) !== Boolean(b.session.pinned)) return a.session.pinned ? -1 : 1;
-      const aUrgent = a.hasFailed || a.needsYou ? 1 : 0;
-      const bUrgent = b.hasFailed || b.needsYou ? 1 : 0;
-      if (aUrgent !== bUrgent) return bUrgent - aUrgent;
-      const aTs = parseIsoTimestampCached(a.session.lastActivityAt ?? a.session.startedAt) || 0;
-      const bTs = parseIsoTimestampCached(b.session.lastActivityAt ?? b.session.startedAt) || 0;
-      return bTs - aTs;
+      const aTs = parseIsoTimestampCached(a.session.startedAt) || 0;
+      const bTs = parseIsoTimestampCached(b.session.startedAt) || 0;
+      if (aTs !== bTs) return bTs - aTs;
+      return a.session.id.localeCompare(b.session.id);
     });
 
     const idSet: ReadonlySet<string> = items.length > 0 ? new Set(items.map((item) => item.session.id)) : EMPTY_STRING_SET;

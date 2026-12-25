@@ -86,11 +86,7 @@ extension WorkRootListScreen {
     }
   }
 
-  /// Rebuilds the list off the main thread. The first build of a project, one
-  /// after the list was covered, and one for the person's own choice start at
-  /// once; new data waits a moment for more of it. A build that runs for the
-  /// same list is let finish and then runs again: cancelled on every change, a
-  /// streaming chat could keep one from ever landing.
+  /// Turns a regular Work chat into a DAEX Lead.
   @MainActor
   func promoteSessionToLead(_ session: TerminalSessionSummary) {
     changeLead { try await syncService.promoteToLead(sessionId: session.id, title: session.title) }
@@ -157,6 +153,11 @@ extension WorkRootListScreen {
     )
   }
 
+  /// Rebuilds the list off the main thread. The first build of a project, one
+  /// after the list was covered, and one for the person's own choice start at
+  /// once; new data waits a moment for more of it. A build that runs for the
+  /// same list is let finish and then runs again: cancelled on every change, a
+  /// streaming chat could keep one from ever landing.
   @MainActor
   func scheduleSessionPresentationRebuild() {
     // A copy's chats are in the database. Before they are read, a build would

@@ -943,7 +943,7 @@ export type ExternalParentRouter = {
     foreignSessionId: string,
   ): Promise<{ startedBy: string; parentSessionIdFor: (sessionId: string) => string | null } | null>;
   /** How many subagents this chat started on other machines have not reported their end yet. */
-  countActiveRemoteChildren?(parentSessionId: string): number;
+  countActiveRemoteChildren?(parentSessionId: string, exceptChildSessionId?: string): number;
 };
 
 /** The code of an error that says a mirrored card's own chat no longer waits for the answer. */

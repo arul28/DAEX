@@ -40,6 +40,7 @@ import {
   type BotRegistryWrite,
 } from "../../../../desktop/src/shared/types/bots";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
+import { rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BotRegistryStore } from "./botRegistryStore";
 
@@ -233,12 +234,28 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     if (isProjectLead && typeof source!.listSessions === "function" && typeof source!.setParent === "function") {
       try {
         const allChats = await source!.listSessions(undefined, { includeArchived: false, uncapped: true });
-        for (const child of allChats) {
-          if (child.sessionId === args.sessionId) continue;
-          if (child.orchestrationParentSessionId?.trim() !== args.sessionId) continue;
-          if (child.archivedAt) continue;
+        const childrenToReparent = allChats.filter((child) => (
+          child.sessionId !== args.sessionId
+          && child.orchestrationParentSessionId?.trim() === args.sessionId
+          && !child.archivedAt
           // No kind: it never reported to the Lead, so it is not made to report to the scout.
-          if (!child.spawnKind) continue;
+          && Boolean(child.spawnKind)
+        ));
+        if (childrenToReparent.length > 0) {
+          // Record the new Scout's bots scope and permission ceiling before
+          // re-parenting project children so the project scope keeps treating
+          // the Scout as a reachable external parent instead of orphaning them.
+          const permissionLevel = target!.permissionLevelOf?.(newSessionId)
+            ?? source!.permissionLevelOf?.(args.sessionId)
+            ?? null;
+          rememberExternalChat(newSessionId, {
+            scope: { kind: "bots" },
+            machineKey: null,
+            machineName: null,
+            permissionLevel,
+          });
+        }
+        for (const child of childrenToReparent) {
           try {
             source!.setParent({
               sessionId: child.sessionId,

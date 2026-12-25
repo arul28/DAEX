@@ -8824,8 +8824,8 @@ func createDefaultLeadConfig(
   )
 }
 
-/// What a new Lead starts as: a violet pebble until the machine draws one that
-/// fits its first message. Mirrors `DEFAULT_LEAD_DRAFT_AVATAR` on desktop.
+/// What a new Lead starts as: a violet pebble (mirroring `DEFAULT_LEAD_DRAFT_AVATAR`
+/// on desktop), upgraded automatically by the host once the chat has enough context.
 func newLeadStartConfig() -> SessionLeadConfig {
   createDefaultLeadConfig(
     color: "#8b5cf6",

@@ -2248,7 +2248,7 @@ func workCanPromoteChatToSubagent(
 }
 
 /// The menu labels for the reporting switch, named after the parent chat:
-/// "Stop reports to <parent>" and "Report back to <parent>". A long title is
+/// "Release from <parent>" and "Report back to <parent>". A long title is
 /// cut in the middle; with no title the label says "parent".
 enum WorkReportingMenuAction {
   case stopReports
@@ -2256,7 +2256,7 @@ enum WorkReportingMenuAction {
 
   var prefix: String {
     switch self {
-    case .stopReports: return "Stop reports to"
+    case .stopReports: return "Release from"
     case .reportBack: return "Report back to"
     }
   }

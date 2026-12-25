@@ -1580,7 +1580,7 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   var activeLeadSessions: [TerminalSessionSummary] {
-    sessionPresentation.leadSessions
+    sessionPresentation.leadSessions.map { sessionPresentation.rowById[$0.id] ?? $0 }
   }
 
   /// The row menu's group callbacks, typed once here so the row initializer
@@ -2473,9 +2473,9 @@ struct WorkRootListScreen: View, Equatable {
           leads: activeLeadSessions,
           chatSummaries: chatSummaries,
           subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
-          selectedSessionId: duoSelectedRoute?.sessionId,
+          selectedSessionId: openRoute?.sessionId,
           duoCompact: false,
-          onOpen: openSession,
+          onOpen: { openSession($0) },
           menuRow: leadMenuRow
         )
       },
@@ -3310,9 +3310,9 @@ struct WorkRootListScreen: View, Equatable {
                 leads: activeLeadSessions,
                 chatSummaries: chatSummaries,
                 subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
-                selectedSessionId: duoLayout.isWide ? duoSelectedRoute?.sessionId : selectedSessionTransitionId,
+                selectedSessionId: duoLayout.isWide ? openRoute?.sessionId : nil,
                 duoCompact: duoColumn,
-                onOpen: openSession,
+                onOpen: { openSession($0) },
                 menuRow: leadMenuRow
               )
               .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
@@ -4462,6 +4462,11 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
+  /// A shelf tile's menu is the row's own, so the two never offer different things.
+  private func leadMenuRow(_ session: TerminalSessionSummary) -> WorkSessionListRow {
+    sessionListRow(session, compact: false, showsLaneIdentity: true, asksCapabilities: true)
+  }
+
   /// One argument list, two callers (the top-level session row and the nested
   /// child loop). `WorkSessionListRow` takes ~35 arguments, nearly all of them
   /// threaded straight off `self`; when they were spelled out at both call
@@ -4472,11 +4477,6 @@ struct WorkRootListScreen: View, Equatable {
   /// List-cell concerns (`.id`, `.listRowInsets`, `.listRowBackground`,
   /// `.listRowSeparator`, the lane accent rail, vertical padding) stay at the
   /// call sites — those really do differ between the two.
-  /// A shelf tile's menu is the row's own, so the two never offer different things.
-  private func leadMenuRow(_ session: TerminalSessionSummary) -> WorkSessionListRow {
-    sessionListRow(session, compact: false, showsLaneIdentity: true, transitionNamespace: nil)
-  }
-
   private func sessionListRow(
     _ listed: TerminalSessionSummary,
     compact: Bool,

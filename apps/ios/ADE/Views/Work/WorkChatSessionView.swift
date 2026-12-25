@@ -3908,7 +3908,7 @@ struct WorkChatSessionView: View, Equatable {
           enabled: !hostUnreachable,
           onMakeLead: onMakeLead
         )
-        // `AppStorage` keeps the key it was built with.
+        // `SavedSetting` keeps the key it was built with.
         .id(session.id)
       }
 

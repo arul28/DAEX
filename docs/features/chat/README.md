@@ -2395,7 +2395,7 @@ A chat can spawn another chat. The session carries `spawnKind = "subagent" |
 "peer"` with `orchestrationParentSessionId` (`SPAWN_LINEAGE_FIELD_NAMES` in
 `agentChatService.ts`). `subagent` (default) reports back; `peer` is side work
 the parent does not wait on. The product never says "peer": the flag is
-`--no-report`, the UI says "Started by <parent>", "Stop reports to <parent>",
+`--no-report`, the UI says "Started by <parent>", "Release from <parent>",
 "Report back to <parent>".
 
 Where it is set:

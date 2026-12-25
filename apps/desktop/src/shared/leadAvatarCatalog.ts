@@ -633,17 +633,17 @@ export const DEFAULT_LEAD_DRAFT_AVATAR: LeadAvatarConfig = {
   material: "flat",
 };
 
-export function lookupLeadCatalogItem(id: string): LeadAvatarCatalogItem | null {
+function lookupLeadCatalogItem(id: string): LeadAvatarCatalogItem | null {
   return LEAD_AVATAR_CATALOG_BY_ID.get(id) ?? null;
 }
 
 /** Answer keys for a Jev choice question: catalog id → what it stands for. */
-export function buildLeadAvatarJevCriteria(): Record<string, string> {
+function buildLeadAvatarJevCriteria(): Record<string, string> {
   return Object.fromEntries(LEAD_AVATAR_CATALOG.map((item) => [item.spec.id, item.meaning]));
 }
 
 /** Below this Jev is guessing, and the avatar already shown stands. */
-export const LEAD_AVATAR_JEV_MIN_CONFIDENCE = 0.4;
+const LEAD_AVATAR_JEV_MIN_CONFIDENCE = 0.4;
 /** How much of the work's text Jev reads. */
 export const LEAD_AVATAR_JEV_MAX_CHARS = 1_000;
 

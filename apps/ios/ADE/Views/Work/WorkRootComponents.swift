@@ -961,7 +961,7 @@ struct WorkSessionListRow: View {
   var onDemoteToPeer: (TerminalSessionSummary) -> Void = { _ in }
   /// Promote a peer chat back to a subagent so it reports to its parent again.
   var onPromoteToSubagent: (TerminalSessionSummary) -> Void = { _ in }
-  /// The parent chat's title, for "Stop reports to …" / "Report back to …".
+  /// The parent chat's title, for "Release from …" / "Report back to …".
   var parentChatTitle: String? = nil
   /// The host advertises `chat.setSpawnKind`. Older hosts have
   /// `chat.updateSession` but cannot apply spawn-kind writes.

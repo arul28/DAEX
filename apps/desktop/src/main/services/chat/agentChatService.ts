@@ -65773,21 +65773,26 @@ export function createAgentChatService(args: {
     isDisposed: () => serviceDisposed,
   });
 
+  const hasRunningSiblingForParent = (parentSessionId: string, exceptChildId: string): boolean => {
+    if ((getExternalParentRouter()?.countActiveRemoteChildren?.(parentSessionId, exceptChildId) ?? 0) > 0) {
+      return true;
+    }
+    for (const candidate of managedSessions.values()) {
+      if (candidate.deleted || candidate.session.id === exceptChildId) continue;
+      if (candidate.session.orchestrationParentSessionId?.trim() !== parentSessionId) continue;
+      if (candidate.session.spawnKind !== "subagent") continue;
+      if (candidate.session.status === "active" || runtimeMidTurn(candidate)) return true;
+    }
+    return false;
+  };
+
   const parentWakes = createParentWakeBatcher({
     holdsWhileBusy: (parentSessionId) => Boolean(getSessionLead(parentSessionId)),
     isParentBusy: (parentSessionId) => {
       const parent = managedSessions.get(parentSessionId);
       return Boolean(parent && (parent.session.status === "active" || runtimeMidTurn(parent)));
     },
-    hasRunningSibling: (parentSessionId, exceptChildId) => {
-      for (const candidate of managedSessions.values()) {
-        if (candidate.deleted || candidate.session.id === exceptChildId) continue;
-        if (candidate.session.orchestrationParentSessionId?.trim() !== parentSessionId) continue;
-        if (candidate.session.spawnKind !== "subagent") continue;
-        if (candidate.session.status === "active" || runtimeMidTurn(candidate)) return true;
-      }
-      return false;
-    },
+    hasRunningSibling: hasRunningSiblingForParent,
     deliverWake: async (parentSessionId, text, lead) => {
       if (!parentChatStillExists(parentSessionId) && isTrackedAgentCliSession(parentSessionId)) {
         // Moved away while the wake was held: each child's delivery passes
@@ -66166,15 +66171,7 @@ export function createAgentChatService(args: {
    */
   const ctoChildReportWakes = createParentWakeBatcher({
     isParentBusy: isChatBusyForWake,
-    hasRunningSibling: (parentSessionId, exceptChildId) => {
-      for (const candidate of managedSessions.values()) {
-        if (candidate.deleted || candidate.session.id === exceptChildId) continue;
-        if (candidate.session.orchestrationParentSessionId?.trim() !== parentSessionId) continue;
-        if (candidate.session.spawnKind !== "subagent") continue;
-        if (candidate.session.status === "active" || runtimeMidTurn(candidate)) return true;
-      }
-      return false;
-    },
+    hasRunningSibling: hasRunningSiblingForParent,
     deliverWake: async (parentSessionId, text, lead) => {
       await messageSession({
         sessionId: parentSessionId,
@@ -67329,6 +67326,7 @@ export function createAgentChatService(args: {
     commitChatEvent(managed, {
       type: "text",
       text,
+      messageId: `lead-update:${randomUUID()}`,
       ...(turnId ? { turnId } : {}),
       metadata: { leadUserUpdate: true },
     });

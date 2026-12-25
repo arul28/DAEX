@@ -203,7 +203,7 @@ export function DeleteLeadDialog({
   const releaseThreads = async (row: LeadCleanupRow) => {
     for (const thread of row.threads) {
       // A sleeping computer of its own keeps its chats as they are, and nothing
-      // here deletes them: waking it to say so would only cost hours.
+      // here deletes them: waking it to say so could use credits.
       const rests = row.binding != null && cloudMachineKeyAtRest(row.binding) != null;
       if (rests && row.binding?.key !== (binding ?? projectBinding)?.key) continue;
       await releaseChatFromParentOrThrow(thread.id, row.binding);
@@ -394,8 +394,8 @@ export function DeleteLeadDialog({
             {awakeKept > 0 ? (
               <div className="px-1 text-[11px] text-[color:var(--color-warning)]" data-testid="delete-lead-cloud-awake">
                 {awakeKept === 1
-                  ? "1 Cloud computer stays awake and keeps using hours."
-                  : `${awakeKept} Cloud computers stay awake and keep using hours.`}
+                  ? "1 Cloud computer stays awake until you put it to sleep or delete it."
+                  : `${awakeKept} Cloud computers stay awake until you put them to sleep or delete them.`}
               </div>
             ) : null}
 

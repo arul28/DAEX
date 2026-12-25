@@ -580,12 +580,7 @@ func buildWorkRootSessionPresentation(
       ).phase
       return phase != .settled
     }
-  let leadSessions = workSortedLeadShelf(
-    activeLeads,
-    chatSummaries: chatSummaries,
-    subagentMarks: subagentMarkByParentId,
-    now: now
-  )
+  let leadSessions = workSortedLeadShelf(activeLeads)
   let leadSessionIds = Set(leadSessions.map(\.id))
 
   let workStreamGroups = organization == .byLane
@@ -1756,29 +1751,21 @@ func workSnoozedShelfDetail(_ sessions: [TerminalSessionSummary], now: Date) -> 
 /// marker (`shelf-open:status:working`) persists like the other shelves.
 let workWorkingSectionId = "status:working"
 
-/// The Leads shelf's order, as on desktop: pinned, then the ones that need a
-/// look, then the most recently active. The id settles a tie, so the shelf
-/// never shuffles between two builds.
+/// The Leads shelf's order, as on desktop: pinned, then newest start (`startedAt`),
+/// then id to break ties, so background activity never shuffles tiles around.
 func workSortedLeadShelf(
-  _ leads: [TerminalSessionSummary],
-  chatSummaries: [String: AgentChatSessionSummary],
-  subagentMarks: [String: WorkNestedSubagentMark],
-  now: Date
+  _ leads: [TerminalSessionSummary]
 ) -> [TerminalSessionSummary] {
   leads
     .map { lead in
-      let summary = chatSummaries[lead.id]
-      let appearance = leadAvatarAppearance(session: lead, summary: summary, crew: subagentMarks[lead.id], now: now)
-      return (
+      (
         lead: lead,
-        isUrgent: appearance.state == .blocked,
-        activeAt: workParsedDate(workSessionActivityTimestamp(session: lead, summary: summary)) ?? .distantPast
+        startedAt: workParsedDate(lead.startedAt) ?? .distantPast
       )
     }
     .sorted { lhs, rhs in
       if lhs.lead.pinned != rhs.lead.pinned { return lhs.lead.pinned }
-      if lhs.isUrgent != rhs.isUrgent { return lhs.isUrgent }
-      if lhs.activeAt != rhs.activeAt { return lhs.activeAt > rhs.activeAt }
+      if lhs.startedAt != rhs.startedAt { return lhs.startedAt > rhs.startedAt }
       return lhs.lead.id < rhs.lead.id
     }
     .map(\.lead)

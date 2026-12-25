@@ -3510,6 +3510,13 @@ function parseAgentChatArchiveArgs(value: Record<string, unknown>, action: strin
   };
 }
 
+function parseAgentChatDeleteArgs(value: Record<string, unknown>, action: string): AgentChatArchiveArgs & { keepSubagents?: boolean } {
+  return {
+    sessionId: requireString(value.sessionId, `${action} requires sessionId.`),
+    ...(value.keepSubagents === true ? { keepSubagents: true } : {}),
+  };
+}
+
 function parseGetTranscriptArgs(value: Record<string, unknown>): {
   sessionId: string;
   limit?: number;
@@ -6699,7 +6706,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ids: asStringArray(payload.ids),
     }));
   register("chat.delete", { viewerAllowed: true, queueable: true }, async (payload) => {
-    const result = await requireService(args.agentChatService, "Agent chat service not available.").deleteSession(parseAgentChatArchiveArgs(payload, "chat.delete"));
+    const result = await requireService(args.agentChatService, "Agent chat service not available.").deleteSession(parseAgentChatDeleteArgs(payload, "chat.delete"));
     // `recoverable`: whether Recently deleted holds it, so the client offers Undo.
     return { ok: true, recoverable: result?.recoverable !== false };
   });

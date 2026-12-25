@@ -45,19 +45,34 @@ extension SyncService {
         ?? focusedMachineKey
       return isCloudFleetKey(key) ? key : nil
     }
-    return WorkLeadDeletePlan(lead: lead, threads: threads, threadCount: count, cloudCount: Set(cloudKeys).count)
+    return WorkLeadDeletePlan(
+      lead: lead,
+      threads: threads,
+      threadCount: count,
+      cloudCount: Set(cloudKeys).count,
+      leadComputerGone: cloudSessionRest(lead.id) == .deleted
+    )
   }
 
   /// Deletes a Lead as the person chose. A thread that can't be released or
   /// deleted stops it with the Lead still there, so no thread is lost with it.
   func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async throws {
+    if keepsThreads && plan.leadComputerGone {
+      throw NSError(domain: "ADE", code: 50, userInfo: [
+        NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
+      ])
+    }
     for thread in plan.threads {
       let isChat = isChatSession(thread)
       do {
         if keepsThreads {
-          // A CLI thread never goes with the Lead's chat, and a deleted
-          // computer's saved copy has nothing to change.
+          // CLI threads don't take `updateChatSession`; `keepSubagents: true`
+          // on `chat.delete` keeps them from cascading with the Lead. A deleted
+          // computer's saved copy has no live host to update.
           guard isChat, cloudSessionRest(thread.id) != .deleted else { continue }
+          if cloudSessionRest(thread.id) == .asleep {
+            try await wakeCloudComputerForChat(sessionId: thread.id)
+          }
           _ = try await updateChatSession(sessionId: thread.id, spawnKind: AgentChatSpawnKind.peer.wireValue)
         } else if isChat {
           try await deleteChatSession(sessionId: thread.id, permanent: true)
@@ -86,10 +101,16 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
   let threadCount: Int
   /// The DAEX Cloud computers its threads run on.
   let cloudCount: Int
+  /// True when the Lead's own DAEX Cloud computer is gone (saved copies only):
+  /// server deletion cascades to all saved threads and cannot be undone.
+  var leadComputerGone: Bool = false
 
   var id: String { lead.id }
 
   var message: String {
+    if leadComputerGone {
+      return "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
+    }
     var line = "This Lead manages \(threadCount) thread\(threadCount == 1 ? "" : "s")"
     if cloudCount > 0 {
       line += " (including \(cloudCount) Cloud computer\(cloudCount == 1 ? "" : "s"))"
@@ -131,7 +152,9 @@ struct WorkLeadPresentations: ViewModifier {
         isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
         presenting: deleting
       ) { plan in
-        Button("Delete Lead, keep threads") { onDelete(plan, true) }
+        if !plan.leadComputerGone {
+          Button("Delete Lead, keep threads") { onDelete(plan, true) }
+        }
         Button("Delete Lead & threads", role: .destructive) { onDelete(plan, false) }
         Button("Cancel", role: .cancel) {}
       } message: { plan in
@@ -166,7 +189,7 @@ struct WorkLeadPromotionCard: View {
   let enabled: Bool
   let onMakeLead: @MainActor () async -> Void
 
-  @AppStorage private var dismissed: Bool
+  @SavedSetting private var dismissed: Bool
   @State private var promoting = false
 
   init(sessionId: String, offer: WorkLeadPromotionOffer, enabled: Bool, onMakeLead: @escaping @MainActor () async -> Void) {
@@ -174,7 +197,7 @@ struct WorkLeadPromotionCard: View {
     self.offer = offer
     self.enabled = enabled
     self.onMakeLead = onMakeLead
-    _dismissed = AppStorage(wrappedValue: false, "ade.lead.promotionDismissed.v1:\(sessionId)")
+    _dismissed = SavedSetting(wrappedValue: false, "ade.lead.promotionDismissed.v1:\(sessionId)")
   }
 
   var body: some View {

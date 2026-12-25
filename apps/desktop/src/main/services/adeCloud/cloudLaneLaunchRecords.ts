@@ -5,7 +5,7 @@ import type { CloudTier } from "../../../shared/cloudTiers";
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
 import type { CloudLaunchAttachment } from "../../../../../account-directory/src/cloud/contract";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
-import { ensurePrivateDirectory, writePrivateFile } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
+import { ensurePrivateDirectory, writePrivateFile } from "../shared/trustedWindowsTools";
 import { getErrorMessage } from "../shared/utils";
 
 /**

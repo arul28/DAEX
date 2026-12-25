@@ -24544,7 +24544,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// `permanent`: as for `deleteWorkSession`.
   /// `keepSubagents`: a deleted Lead's threads stay; without it the host deletes them too.
   func deleteChatSession(sessionId: String, permanent: Bool = false, keepSubagents: Bool = false) async throws {
-    if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
+    if keepSubagents {
+      // Saved-copy deletion on the account server cascades to every subagent,
+      // so keeping threads requires the live host (`chat.delete` with `keepSubagents`).
+      if cloudSessionRest(sessionId) == .deleted {
+        throw NSError(domain: "ADE", code: 50, userInfo: [
+          NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
+        ])
+      }
+      if cloudSessionRest(sessionId) == .asleep {
+        try await wakeCloudComputerForChat(sessionId: sessionId)
+      }
+    } else if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
       evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
       return
     }
