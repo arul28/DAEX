@@ -435,6 +435,25 @@ describe("the record of a lane whose setup copies packages itself", () => {
     for (const [dir, name] of gone) expect(fs.readdirSync(path.join(elsewhere, dir))).toEqual([name]);
   });
 
+  it("isn't written into a folder that a link leads to since its packages were being read", async () => {
+    const { pool, lane } = await claimedLane();
+    const elsewhere = tempDir();
+    fs.mkdirSync(path.join(elsewhere, "lane-manifests"));
+    const lstat = fs.promises.lstat;
+    const read = vi.spyOn(fs.promises, "lstat").mockImplementationOnce((async (...args: Parameters<typeof lstat>) => {
+      redirect(pool.poolRoot, "lane-manifests", elsewhere);
+      return lstat(...args);
+    }) as never);
+    // Also not for a moment.
+    const renamed = vi.spyOn(fs, "renameSync");
+    await pool.recordLaneDepManifest("other", lane, [WEB]);
+    expect(read).toHaveBeenCalled();
+    expect(fs.existsSync(path.join(pool.poolRoot, "old-lane-manifests"))).toBe(true);
+    // The one rename is that of the folder itself.
+    expect(renamed).toHaveBeenCalledTimes(1);
+    expect(fs.readdirSync(path.join(elsewhere, "lane-manifests"))).toEqual([]);
+  });
+
   it("loses the marker of a finished manifest that a program held, while this process still runs", async () => {
     const { root, pool, poolFor, lane, record, manifestsDir } = await claimedLane();
     fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });

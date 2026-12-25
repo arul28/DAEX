@@ -1583,6 +1583,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     ensurePoolDirs();
     const before = readProvenanceForCleanup(laneId);
     const copied = await buildDepTreeManifest(worktreePath, validRoots, before?.depRoots);
+    // Again: a link can have taken its place meanwhile.
+    if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return;
     const isCopiedOver = (root: string): boolean =>
       copied.roots.some((other) => isPathInside(root, other) || isPathInside(other, root));
     const hashesNow = (root: string): Record<string, string> => lockfileHashesOf(copied.lockfileHashes, root);
