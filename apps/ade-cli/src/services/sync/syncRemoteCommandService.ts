@@ -6315,7 +6315,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const threadCommentsPromise = includeThreadComments && typeof agentChatService.listThreadComments === "function"
       ? Promise.resolve()
         .then(() => agentChatService.listThreadComments({ sessionId }))
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          args.logger.warn("chat.open_bundle_comments_failed", { sessionId, error: getErrorMessage(error) });
+          return undefined;
+        })
       : Promise.resolve(undefined);
 
     const [history, summary, sessions, aiStatus, projectConfig, slashCommands, threadComments] = await Promise.all([

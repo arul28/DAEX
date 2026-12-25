@@ -286,7 +286,8 @@ text, and Comment on this part (when the host takes `chat.createThreadComment`).
 Select text opens a read-only `UITextView` sheet. A comment carries a text anchor
 (`WorkMessageSelectableDocument.swift`, the twin of desktop `captureTextAnchor`),
 the shared message key and one `clientId` per draft, so a retry returns the same
-comment.
+comment. Comments show at once and are saved in the background
+([Thread comments](../chat/README.md#thread-comments)).
 
 ## Connection UI
 

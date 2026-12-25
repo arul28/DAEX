@@ -4975,13 +4975,40 @@ private struct WorkFreeModelsSignInPreviewHost: View {
 
 /// `-adePreviewScreen chat-comments`: the real chat over a long reply, with
 /// thread comments kept in memory so select, copy and comment can be driven
-/// with no computer.
+/// with no computer. `-adePreviewCommentStates` starts with one comment in each
+/// save state.
 struct WorkThreadCommentsPreviewHost: View {
-  @State private var comments: [ChatThreadComment] = []
+  private static let showsStates = ProcessInfo.processInfo.arguments.contains("-adePreviewCommentStates")
+
+  @State private var comments: [ChatThreadComment] = showsStates ? [
+    ("saved", "The block cache is keyed by the message digest", "Does this survive an edit?"),
+    ("syncing", "A long reply is split into one cell per block", "Say how big a cell gets."),
+    ("failed", "Inline code keeps its own font run", "Check this in light mode too."),
+    ("refused", "measure the Lanes tab the same way", "Do that in a second PR."),
+  ].map { id, quote, body in
+    ChatThreadComment(
+      id: id,
+      sessionId: WorkPreviewData.chatSummary.sessionId,
+      messageKey: "item:turn-1:a1",
+      messageExcerpt: "The Work tab lagged because every transcript row re-parsed its markdown",
+      anchor: .text(quote: quote, prefix: "", suffix: ""),
+      body: body,
+      includeInNextSend: true,
+      createdAt: "2026-12-01T10:00:00Z",
+      updatedAt: "2026-12-01T10:00:00Z"
+    )
+  } : []
 
   var body: some View {
     var view = workPreviewChatSessionView(transcript: WorkProofPreviewData.commentsTranscript)
     view.threadComments = comments
+    if Self.showsStates {
+      view.threadCommentSaveStates = [
+        "syncing": .syncing,
+        "failed": .failed("This chat already has 200 comments."),
+        "refused": .changeRefused("The computer could not save the change."),
+      ]
+    }
     view.onUpdateThreadComment = { id, body, include in
       guard let index = comments.firstIndex(where: { $0.id == id }) else { return }
       if let body { comments[index].body = body }
