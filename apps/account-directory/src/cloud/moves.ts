@@ -138,7 +138,7 @@ const FIT_WAIT_MAX_MS = 12 * 60_000;
 /** How long the copy's two counts may take to read once the pull ended. */
 const VERIFY_WAIT_MAX_MS = 5 * 60_000;
 const DELETE_CONFIRM_MAX_MS = 3 * 60_000;
-/** Moves an account starts a UTC day whose new computer runs free beside the old one: a start and a cancel, over and over, is no free computer. */
+/** New computers an account's moves make a UTC day that run free beside the old one: a start and a cancel, over and over, is no free computer. */
 const FREE_MOVES_PER_DAY = 3;
 const DELETE_TRIES = 3;
 /** How often each wait looks again. */
@@ -476,16 +476,17 @@ async function waitIdle(env: CloudEnv, job: JobRow, ctx: JobContext, params: Mov
 }
 
 /**
- * Whether the move is one of the account's free ones of its day: fewer than
- * `FREE_MOVES_PER_DAY` started before it that made a computer, or still may.
- * Counted in the order they started, so of many at once the same ones are.
+ * Whether a move's new computer is one of the account's free ones of its day:
+ * fewer than `FREE_MOVES_PER_DAY` were made by its moves before it. Counted by
+ * the computers, in the order they were made: a move that still waits, or
+ * never made one, takes no place, and one made later changes nothing here.
  */
-async function runsTargetFree(env: CloudEnv, job: JobRow): Promise<boolean> {
+async function runsTargetFree(env: CloudEnv, target: ComputerRow): Promise<boolean> {
   const before = await env.DB.prepare(`
-    select count(*) as n from cloud_jobs where user_id = ? and kind = ? and created_at >= ?
-      and (created_at < ? or (created_at = ? and job_id < ?))
-      and (target_instance_id is not null or state not in ('done', 'failed', 'cancelled'))
-  `).bind(job.user_id, MOVE_JOB_KIND, Date.parse(`${utcDay(job.created_at)}T00:00:00Z`), job.created_at, job.created_at, job.job_id).first<{ n: number }>();
+    select count(*) as n from cloud_computers t where t.user_id = ? and t.created_at >= ?
+      and (t.created_at < ? or (t.created_at = ? and t.instance_id < ?))
+      and exists (select 1 from cloud_jobs j where j.user_id = t.user_id and j.kind = ? and (j.target_instance_id = t.instance_id or j.target_launch_id = t.request_id))
+  `).bind(target.user_id, Date.parse(`${utcDay(target.created_at)}T00:00:00Z`), target.created_at, target.created_at, target.instance_id, MOVE_JOB_KIND).first<{ n: number }>();
   return (before?.n ?? 0) < FREE_MOVES_PER_DAY;
 }
 
@@ -498,7 +499,7 @@ async function runsTargetFree(env: CloudEnv, job: JobRow): Promise<boolean> {
 async function keepTargetFree(env: CloudEnv, job: JobRow, target: ComputerRow | null, now: number): Promise<void> {
   try {
     const free = target && moveFreeStatement(env, target, now);
-    if (free && await runsTargetFree(env, job)) await free.run();
+    if (free && await runsTargetFree(env, target)) await free.run();
   } catch (error) {
     reportCloudFailure("cloud.move_free_time_failed", { jobId: job.job_id, message: error instanceof Error ? error.message : "unknown" });
   }

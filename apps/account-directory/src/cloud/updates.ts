@@ -8,6 +8,7 @@ export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
 import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus, isRestingStatus } from "./plans";
 import { computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
+import { notInJobSql } from "./jobs";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -662,7 +663,9 @@ export class CloudUpdateInProgressError extends Error {
  * Moves a computer to `target`. The old image goes to `previous_template`
  * first, and one update at a time: a second one while this computer waits for
  * its boot report, or one that ended since `computer` was read, throws
- * `CloudUpdateInProgressError`. A provider failure puts
+ * `CloudUpdateInProgressError`. So does one of a computer in a move or a
+ * server job (`notInJobSql`): the restart would cut the copy, and a wake goes
+ * on without it. A provider failure puts
  * the row back and throws; an automatic one is tried again an hour later.
  * `expectsReport`: the target is an image a passed check allowed (it sends a
  * boot report), as the settings read now. Saved on the row, so the rollback
@@ -713,6 +716,7 @@ export async function startCloudUpdate(
     where instance_id = ? and deleted_at is null${claimsRest ? " and status in ('sleeping', 'stopped')" : ""}
       and template_version is ? and update_started_at is ?
       and coalesce(update_state, '') <> 'updating'${rollbackClaimGuard}
+      and ${notInJobSql("cloud_computers")}
   `).bind(target, now, reason, expects, computer.instance_id, computer.template_version, computer.update_started_at, ...(reason === "manual" ? [now] : [])).run();
   if (claimed.meta.changes !== 1) throw new CloudUpdateInProgressError();
   const before = { ...computer };

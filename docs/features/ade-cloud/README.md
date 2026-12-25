@@ -2906,7 +2906,8 @@ never a pin.
     being updated, resized or held by a delete (`moveCollision`); a copy or Free
     up space doesn't start on one being resized (`NO_RESIZE_SQL`).
   - A move that waits for the agents (`wait_idle`, up to a day) still lets the
-    computer grow its disk, and makes nothing until that grow is over.
+    computer grow its disk, and makes nothing until that grow is over. A wake
+    during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
     (`serverJobHolds`): the files may be half on each. The move is over once it
@@ -2932,8 +2933,9 @@ never a pin.
     one gone mid-copy ends the move at once.
   - Only the old computer uses credits while both run: the new one's time is free
     until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`). That
-    holds for an account's first 3 moves of a UTC day (`FREE_MOVES_PER_DAY`, moves
-    that made no computer not counted); a later one runs the same and charges both.
+    holds for the first 3 computers an account's moves make in a UTC day
+    (`FREE_MOVES_PER_DAY`; a move that still waits takes no place); a later one
+    runs the same and charges both.
   - An undone move deletes its new computer. While the provider refuses that delete
     the computer is stopped, gone from every list and free, and the minute sweep
     tries again until it goes (`markDeleteOwed`, as for a cancelled start).

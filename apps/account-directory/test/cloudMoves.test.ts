@@ -196,15 +196,16 @@ describe("a move's copy", () => {
   it.each<[string, number, Row, boolean]>([
     ["the account's third move of the day", 2, {}, true],
     ["its fourth", 3, {}, false],
-    ["its fourth, after three that made no computer", 3, { target_instance_id: null }, true],
-    ["its first, after three of the day before", 3, { created_at: NOW - DAY }, true],
-  ])("runs the new computer free beside the old one for %s: %s before it", async (_label, before, facts, free) => {
+    ["its first, after three that still wait for their agents and made none", 3, { target_instance_id: null, state: "making", step: "wait_idle" }, true],
+    ["its first, after three of the day before", 3, { made: NOW - DAY }, true],
+  ])("runs the new computer free beside the old one for %s: %s before it", async (_label, before, { made = NOW - HOUR, ...facts }, free) => {
     seedLarge(10);
     for (let n = 0; n < before; n += 1) {
       harness.insert("cloud_jobs", {
-        job_id: `earlier-${n}`, kind: "move", user_id: OWNER, source_instance_id: null, target_instance_id: `gone${n}`, state: "cancelled", step: "end",
-        params_json: "{}", facts_json: "{}", next_at: NOW, created_at: NOW - HOUR, updated_at: NOW, expires_at: NOW + DAY, ...facts,
+        job_id: `earlier-${n}`, kind: "move", user_id: OWNER, source_instance_id: `old${n}`, target_instance_id: `made${n}`, state: "cancelled", step: "end",
+        params_json: "{}", facts_json: "{}", next_at: NOW + DAY, created_at: made, updated_at: NOW, expires_at: NOW + DAY, ...facts,
       });
+      if (facts.target_instance_id !== null) seedComputer(harness, { instance_id: `made${n}`, created_at: made, deleted_at: NOW, status: "deleted" });
     }
 
     expect((await start()).status).toBe(201);
@@ -504,14 +505,18 @@ describe("one thing at a time on a computer", () => {
     expect(held()).toEqual({ disk_gb: first === GROW ? 20 : 16, disk_reserved_at: null, disk_confirmed_gb: null });
   });
 
-  it.each<[string, string, () => void, () => Promise<Response>]>([
+  const updating = (): void => harness.exec("update cloud_computers set update_state = 'updating', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
+
+  it.each<[string, string, () => void, () => Promise<Response>, string?]>([
     ["a size change that read the computer before a move began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => live("move", SOURCE),
       () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { sizeId: "xlarge" })],
     ["a server move that read the computer before a size change began", "insert into cloud_jobs", () => claim(), () => start()],
     ["a server move that read the computer before an app's own move began", "insert into cloud_jobs", () => other({ moving_from: INSTANCE }), () => start()],
     ["an app's own move that read the computer before a size change began", "insert into cloud_computers (", () => claim(), () => appMove()],
     ["an app's own move that read the computer before a server move began", "insert into cloud_computers (", () => live("move", SOURCE), () => appMove()],
-  ])("refuses %s, at its own write", async (_label, write, other, send) => {
+    ["an app's own move that read the computer before an update began", "insert into cloud_computers (", () => updating(), () => appMove(), "update_in_progress"],
+    ["an update that read the computer before a move began", "update cloud_computers set previous_template", () => live("move", SOURCE), () => ask("update", {})],
+  ])("refuses %s, at its own write", async (_label, write, other, send, code = "computer_busy") => {
     seedLarge(10);
     harness.exec("update cloud_computers set disk_gb = 20");
     harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 8, disk: 20 };
@@ -528,8 +533,8 @@ describe("one thing at a time on a computer", () => {
     const response = await send();
 
     expect(raced).toBe(true);
-    expect([response.status, (await refusal(response)).code]).toEqual([409, "computer_busy"]);
-    expect(providerCalls(harness, /POST .*\/(resize|instances)$/)).toEqual([]);
+    expect([response.status, (await refusal(response)).code]).toEqual([409, code]);
+    expect(providerCalls(harness, /POST .*\/(resize|update|instances)$/)).toEqual([]);
   });
 
   it.each<[string, Row, string]>([

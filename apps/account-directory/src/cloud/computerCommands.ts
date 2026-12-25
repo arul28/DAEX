@@ -221,43 +221,9 @@ const MOVE_SERVED_FILE = "/tmp/ade-move-served.json";
 /** How many files and folders the new computer unpacked, once its pull ended. */
 const MOVE_RECEIVED_FILE = "/tmp/ade-move.entries";
 
-/**
- * Serves the home folder once, gzipped, to whoever has the signed URL; then
- * exits.
- *
- * Once everything is sent it writes what it packed (`MOVE_SERVED_FILE`): the
- * entries, each tar's worst exit code and its first errors. A tar that dies
- * between two files, or can't read some, still ends in an archive the
- * receiver unpacks with exit 0, so the mover compares both ends before the
- * old computer goes (`moveCopyProblem`).
- *
- * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
- * on one of ADE's own accounts (a Claude pass, an added account, a preset or
- * route) keeps its agent's conversation in that account's home under
- * `~/.ade/provider-homes`, and without it the agent can't resume its own
- * session on the new machine. So a second archive follows the first inside
- * the same gzip stream, with only those conversation/session files (Claude
- * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
- * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
- * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
- * in those homes (logins, auth tokens, settings) goes.
- * The home path is the same on both machines, so the cwd in each file and in
- * Claude's folder name stays correct. The second archive is made in full
- * before the stream starts, so a failure there leaves only the first.
- * Between the two goes `~/.ade/project-data`: the settings of each project
- * that fit one computer only (`projectHome.ts`). The records of the databases
- * beside them (`project_*.json`) name files of the old computer and stay.
- */
-export function serveHomeCommand(port: number): string {
-  const script = `
-import glob, gzip, http.server, json, os, subprocess, tempfile, threading, zlib
-HOME = "/home/node"
-# DAEX-TRACKED-ADE: both data folder names, for good. Cloud homes are still .ade, and a project whose .ade files are committed keeps .ade.
-EXCLUDE = ${JSON.stringify(MOVE_LEFT_BEHIND.map((entry) => `./${entry}`))} + ["*/.ade/secrets/sync-site-id", "*/.ade/sock", "*/.daex/secrets/sync-site-id", "*/.daex/sock"]
+/** The agent conversations a move takes along (Python, for a script with `glob`, `os` and `HOME`): what the serve packs, and what the fit check counts. */
+const MOVE_HISTORY_PY = `
 HISTORY_MAX_BYTES = ${MOVE_AGENT_HISTORY_MAX_BYTES}
-SERVED = "${MOVE_SERVED_FILE}"
-if os.path.exists(SERVED):
-    os.unlink(SERVED)
 
 def real_dir(path):
     return os.path.isdir(path) and not os.path.islink(path)
@@ -333,15 +299,60 @@ def conversations():
             found.append((mtime, size, opencode_root, paths))
     return found
 
+def newest_conversations():
+    """The newest conversations that fit HISTORY_MAX_BYTES together, newest first: (home, paths)."""
+    kept, total = [], 0
+    for _time, size, home, paths in sorted(conversations(), key=lambda item: item[0], reverse=True):
+        if total + size <= HISTORY_MAX_BYTES:
+            total += size
+            kept.append((home, paths))
+    return kept
+`;
+
+/**
+ * Serves the home folder once, gzipped, to whoever has the signed URL; then
+ * exits.
+ *
+ * Once everything is sent it writes what it packed (`MOVE_SERVED_FILE`): the
+ * entries, each tar's worst exit code and its first errors. A tar that dies
+ * between two files, or can't read some, still ends in an archive the
+ * receiver unpacks with exit 0, so the mover compares both ends before the
+ * old computer goes (`moveCopyProblem`).
+ *
+ * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
+ * on one of ADE's own accounts (a Claude pass, an added account, a preset or
+ * route) keeps its agent's conversation in that account's home under
+ * `~/.ade/provider-homes`, and without it the agent can't resume its own
+ * session on the new machine. So a second archive follows the first inside
+ * the same gzip stream, with only those conversation/session files (Claude
+ * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
+ * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
+ * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
+ * in those homes (logins, auth tokens, settings) goes.
+ * The home path is the same on both machines, so the cwd in each file and in
+ * Claude's folder name stays correct. The second archive is made in full
+ * before the stream starts, so a failure there leaves only the first.
+ * Between the two goes `~/.ade/project-data`: the settings of each project
+ * that fit one computer only (`projectHome.ts`). The records of the databases
+ * beside them (`project_*.json`) name files of the old computer and stay.
+ */
+export function serveHomeCommand(port: number): string {
+  const script = `
+import glob, gzip, http.server, json, os, subprocess, tempfile, threading, zlib
+HOME = "/home/node"
+# DAEX-TRACKED-ADE: both data folder names, for good. Cloud homes are still .ade, and a project whose .ade files are committed keeps .ade.
+EXCLUDE = ${JSON.stringify(MOVE_LEFT_BEHIND.map((entry) => `./${entry}`))} + ["*/.ade/secrets/sync-site-id", "*/.ade/sock", "*/.daex/secrets/sync-site-id", "*/.daex/sock"]
+SERVED = "${MOVE_SERVED_FILE}"
+if os.path.exists(SERVED):
+    os.unlink(SERVED)
+
+${MOVE_HISTORY_PY}
 def pack_history():
     """A gzipped archive of the newest conversations that fit and its entries, or (None, 0)."""
     archive = None
     try:
-        kept, total = [], 0
-        for _time, size, home, paths in sorted(conversations(), key=lambda item: item[0], reverse=True):
-            if total + size > HISTORY_MAX_BYTES:
-                continue
-            total += size
+        kept = []
+        for home, paths in newest_conversations():
             # Each folder from the home down, so a new folder gets the mode it had here.
             for path in paths:
                 parent = os.path.dirname(path)
@@ -460,14 +471,16 @@ const moveFitFile = (jobId: string, part: string) => `/tmp/ade-move-fit-${jobId}
  * Measures what a move copies (`serveHomeCommand`), in the background with
  * low priority: a home of a million files takes longer than one exec call.
  * Counted as the new computer will hold it: tar writes a sparse file out in
- * full, and a hard-linked one once. Its ADE still runs and nothing is
- * stopped. Once per move, as the save (`startMoveSaveCommand`). Prints
+ * full, and a hard-linked one once. Of the provider homes only the
+ * conversations it takes count (`MOVE_HISTORY_PY`). Its ADE still runs and
+ * nothing is stopped. Once per move, as the save (`startMoveSaveCommand`). Prints
  * `started`; `moveFitReadCommand` reads the bytes.
  */
 export function moveFitStartCommand(jobId: string): string {
   const script = `
-import os, stat
+import glob, os, stat
 HOME = "/home/node"
+${MOVE_HISTORY_PY}
 SKIP = {os.path.join(HOME, name) for name in ${JSON.stringify(MOVE_LEFT_BEHIND)}}
 seen = set()
 
@@ -499,7 +512,11 @@ def measure(root):
 total = measure(HOME)
 for data in (".ade", ".daex"):
     total += measure(os.path.join(HOME, data, "project-data"))
-    total += min(${MOVE_AGENT_HISTORY_MAX_BYTES}, measure(os.path.join(HOME, data, "provider-homes")))
+try:
+    for path in {path for _home, paths in newest_conversations() for path in paths}:
+        total += -(-os.lstat(path).st_size // 4096) * 4096
+except Exception:
+    pass
 print(total)
 `;
   const started = moveFitFile(jobId, "started");

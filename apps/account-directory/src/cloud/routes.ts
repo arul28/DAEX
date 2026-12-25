@@ -1041,10 +1041,11 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
     : null;
   const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
-  // A move's source as it is now, not as it was read: in no other move or job, and no resize on its way.
+  // A move's source as it is now, not as it was read: in no other move or job, and no resize on its way, nor an update
+  // of an app's move (a server's waits one out in its `wake`).
   const sourceGuard = args.moveFromInstanceId
     ? {
-      sql: `and exists (select 1 from cloud_computers src where src.instance_id = ? and src.deleted_at is null and src.disk_reserved_at is null and ${args.serverMove ? notMovingSql("src") : notInJobSql("src")})`,
+      sql: `and exists (select 1 from cloud_computers src where src.instance_id = ? and src.deleted_at is null and src.disk_reserved_at is null and ${args.serverMove ? notMovingSql("src") : `coalesce(src.update_state, '') <> 'updating' and ${notInJobSql("src")}`})`,
       binds: [args.moveFromInstanceId],
     }
     : { sql: "", binds: [] };
@@ -1131,9 +1132,11 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (await accountComputerCount(env, account.user_id, args.now, args.moveFromInstanceId, hideMacs) >= computerLimitOf(account)) {
     return { ok: false, ...await computerLimitRefusal(env, account, args.now) };
   }
-  // What's left: the computer to move started a resize or another move meanwhile.
-  const resizing = await env.DB.prepare("select 1 as held from cloud_computers where instance_id = ? and disk_reserved_at is not null").bind(args.moveFromInstanceId).first();
-  return { ok: false, response: fail("computer_busy", resizing ? COMPUTER_RESIZING_MESSAGE : COMPUTER_IN_MOVE_MESSAGE, 409), refusal: null };
+  // What's left: the computer to move started a resize, an update or another move meanwhile.
+  const source = args.moveFromInstanceId ? await ownedComputer(env, account.user_id, args.moveFromInstanceId) : null;
+  const response = source?.update_state === "updating" ? fail("update_in_progress", new CloudUpdateInProgressError().message, 409)
+    : fail("computer_busy", source?.disk_reserved_at != null ? COMPUTER_RESIZING_MESSAGE : COMPUTER_IN_MOVE_MESSAGE, 409);
+  return { ok: false, response, refusal: null };
 }
 
 /** A first message counted already, or kept by a live computer's reservation to count (`ad_first_proof`, `[chat id, message id]`). */
@@ -2507,7 +2510,7 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
   if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
-  // It restarts the computer, as a resize does. A move that starts beside it waits it out (`moves.ts`).
+  // It restarts the computer, as a resize does. Its own write asks again (`startCloudUpdate`).
   const busy = await computerJobBusy(env, computer.instance_id);
   if (busy) return fail("computer_busy", busy, 409);
   const { blocked } = await wakeBlocker(env, computer, now);
@@ -2564,8 +2567,10 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     });
     return json({ ...started, started: true });
   } catch (error) {
-    if (error instanceof CloudUpdateInProgressError) return fail("update_in_progress", error.message, 409);
-    throw error;
+    if (!(error instanceof CloudUpdateInProgressError)) throw error;
+    // Another update got in first, or a move or a job did.
+    const since = await computerJobBusy(env, computer.instance_id);
+    return since ? fail("computer_busy", since, 409) : fail("update_in_progress", error.message, 409);
   }
 }
 
