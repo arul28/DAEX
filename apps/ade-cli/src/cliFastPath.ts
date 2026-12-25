@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ADE_DIR_NAMES, projectAdeDirHoldsState } from "../../desktop/src/shared/adeDirNames";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
@@ -18,6 +17,7 @@ import {
   resolveCliPathArg,
   VERSION,
 } from "./lib/cliRequest";
+import { holdsNestedProjectState, resolveRoots } from "./lib/cliRoots";
 import { readMachineRuntimeInfo, runningRuntimeStatus } from "./lib/runtimeStatus";
 import {
   CliToolError, COMMAND_FAILED_NEXT_ACTION, commandFailedMessage, formatTextErrorRecoveryLines, isActionRecord, unwrapActionEnvelope, unwrapToolResult,
@@ -272,16 +272,6 @@ function lookupRegisteredProject(
   return { projectId: best.projectId, rootPath: best.rootPath, laneWorktree: inLaneWorktree };
 }
 
-/**
- * A `.daex`/`.ade` below a registered project marks a nested project only
- * when it holds a project's own state (its database). A repository can carry
- * a stray `.ade` folder (a tool's notes, a committed skill) in an app
- * subfolder; that folder is still the parent project's app.
- */
-export function holdsNestedProjectState(folder: string): boolean {
-  return ADE_DIR_NAMES.some((name) => projectAdeDirHoldsState(path.join(folder, name)));
-}
-
 /** A registered project's own root (or a validated lane worktree root) is exactly `folder`. */
 export function isRegisteredProjectRoot(folder: string, env: NodeJS.ProcessEnv = process.env): boolean {
   return lookupRegisteredProject(folder, resolveMachineAdeDir(env), false) != null;
@@ -518,13 +508,22 @@ function sentButFailed(error: unknown): CliFastPathResult {
   return { handled: true, stderr: "daex: " + (error instanceof Error ? error.message : String(error)) + "\n" + detail, exitCode: 1 };
 }
 
+/** The folders this command ran in, as the full CLI names them. Never throws (a deleted folder): that would send the report again. */
+function commandRoots(): { projectRoot?: string; workspaceRoot?: string } {
+  try {
+    return resolveRoots({ projectRoot: null });
+  } catch {
+    return {};
+  }
+}
+
 /** `sentButFailed` for a report, in the full CLI's words: what failed, why, and what to try. */
-function reportFailed(error: unknown, report: { label: string; text: boolean; projectRoot: string; socketPath: string }): CliFastPathResult {
+function reportFailed(error: unknown, report: { label: string; text: boolean; socketPath: string }): CliFastPathResult {
   const cause = error instanceof Error ? error.message : String(error);
   const [headline, details] = error instanceof CliToolError
     ? [cause, error.details]
     : [commandFailedMessage(report.label), {
-      cause, mode: "runtime-socket", projectRoot: report.projectRoot, socketPath: report.socketPath, nextAction: COMMAND_FAILED_NEXT_ACTION,
+      cause, mode: "runtime-socket", ...commandRoots(), socketPath: report.socketPath, nextAction: COMMAND_FAILED_NEXT_ACTION,
     }];
   const more = report.text ? formatTextErrorRecoveryLines(headline, details) : details === undefined ? [] : [JSON.stringify(details, null, 2)];
   return { handled: true, stderr: [`daex: ${headline}`, ...more, ""].join("\n"), exitCode: 1 };
@@ -610,7 +609,7 @@ async function runChatNote(argv: readonly string[]): Promise<CliFastPathResult> 
         ? renderKeyValues(`${BRAND.NAME} result`, Object.entries(value).slice(0, 24), ["link"])
         : JSON.stringify(value, null, 2));
     } catch (error) {
-      return reportFailed(error, { label: "chat note", text: report.text, projectRoot: envRoot ? path.resolve(envRoot) : here.rootPath, socketPath: socket });
+      return reportFailed(error, { label: "chat note", text: report.text, socketPath: socket });
     }
   });
 }
@@ -668,7 +667,7 @@ async function runLedgerRecord(argv: readonly string[]): Promise<CliFastPathResu
       const value = await client.request(step.method, step.params, { timeoutMs: 600_000 });
       return reportAnswer(value, report.text ? formatLedgerCliOutput("ledger-record", value) : JSON.stringify(value, null, 2));
     } catch (error) {
-      return reportFailed(error, { label: plan.label, text: report.text, projectRoot: path.resolve(projectRoot), socketPath: socket });
+      return reportFailed(error, { label: plan.label, text: report.text, socketPath: socket });
     }
   });
 }

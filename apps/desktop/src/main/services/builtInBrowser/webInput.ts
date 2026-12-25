@@ -225,8 +225,14 @@ export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs
     forget(a.id);
     if (target) {
       // Kept, not read here: capture runs before the page's own handler cancels the wheel.
+      // Only this scroll's wheel: at its point (or on the element there), in its direction.
+      // A person or another scroll can turn a wheel elsewhere at the same time.
       const wheels = [];
-      const onWheel = (event) => { if (wheels.length < 32) wheels.push(event); };
+      const onWheel = (event) => {
+        const atPoint = Math.abs(event.clientX - a.x) <= 2 && Math.abs(event.clientY - a.y) <= 2;
+        const sameWay = Math.sign(event.deltaX) === Math.sign(a.dx) && Math.sign(event.deltaY) === Math.sign(a.dy);
+        if (sameWay && (atPoint || event.composedPath()[0] === hit) && wheels.length < 32) wheels.push(event);
+      };
       addEventListener("wheel", onWheel, { capture: true, passive: true });
       probes.set(a.id, {
         el: target, top: target.scrollTop, left: target.scrollLeft, wheels,

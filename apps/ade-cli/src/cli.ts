@@ -247,7 +247,7 @@ import { isProjectNotRegisteredError } from "./services/projects/projectRegistra
 import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { formatBrainStatus } from "./cliObservationFormat";
-import { formatCuaChanges, parseCuaGoal } from "./lib/cliCua";
+import { appleTapTextIsOutput, formatCuaChanges, parseCuaGoal } from "./lib/cliCua";
 export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
@@ -381,7 +381,8 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { assertWordNamesFolder } from "./cliStrayWords";
-import { applePlanProjectFor, holdsNestedProjectState, isRegisteredProjectRoot } from "./cliFastPath";
+import { applePlanProjectFor, isRegisteredProjectRoot } from "./cliFastPath";
+import { findProjectRoots, resolveRoots } from "./lib/cliRoots";
 import { nearestFlag, parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
@@ -619,13 +620,10 @@ import {
 import type { ProjectRecord } from "./services/projects/projectRegistry";
 import {
   linkedWorktreeParentRoot,
-  findAdeManagedWorktreeRoot,
-  findLinkedLaneWorktreeRoot,
   isAdeInstallHome,
   normalizeProjectRootPath,
   realpathIfExists,
 } from "./services/projects/projectRoots";
-import { gitOwnershipMessage, parseGitOwnershipError } from "./services/projects/gitOwnership";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
 import { createAccountProjectMetadata } from "../../desktop/src/main/services/projects/accountProjectMetadata";
 import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
@@ -8042,7 +8040,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 /** Commands with no `--text <value>` of their own, by the name CLI_COMMAND_ALIASES gives them: the word after `--text` stays a word. */
-const OUTPUT_ONLY_TEXT_COMMANDS: ReadonlySet<string> = new Set(["expo", "group", "groups", "update"]);
+const OUTPUT_ONLY_TEXT_COMMANDS: ReadonlySet<string> = new Set(["expo", "group", "groups", "prs", "update"]);
 /**
  * Apple and Expo verbs that never take a `--text <value>`: there `--text` is
  * the output switch, and a word after it is a stray argument the verb refuses
@@ -8072,12 +8070,13 @@ function isCommandTextValue(
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
   const next = argv[index + 1];
-  // `apple tap --text 120 420`: the output switch before a point. One number alone is an element's text.
-  if (
-    ["apple", "ios", "ios-sim", "simulator"].includes(command[0]!.toLowerCase())
-    && command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() === "tap"
-    && [next, argv[index + 2]].every((word) => /^\d+(\.\d+)?$/.test(word ?? ""))
-  ) return false;
+  if (["apple", "ios", "ios-sim", "simulator"].includes(command[0]!.toLowerCase())) {
+    const verbAt = command.findIndex((word, at) => at > 0 && !word.startsWith("-"));
+    if (command[verbAt]?.toLowerCase() === "tap") {
+      const typed = command.slice(verbAt + 1);
+      return !appleTapTextIsOutput([...typed, ...argv.slice(index)], typed.length);
+    }
+  }
   // `chat --text group New`: the verb is the word after the flag.
   if (outputOnlyTextCommand(next ? [...command, next] : command)) return false;
   return Boolean(next && next !== "--" && !next.startsWith("-"));
@@ -12595,7 +12594,7 @@ function readPrTarget(
   const unknown = args.find((arg) => arg !== "--" && arg.startsWith("-") && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
   if (unknown) throw new CliUsageError(`prs ${command}: unknown option ${unknown}. Name the PR: ${form}.`);
 
-  const words = args.filter((arg) => arg !== "--").map((arg) => arg.trim());
+  const words = args.filter((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg)).map((arg) => arg.trim());
   const given = (...values: unknown[]): string[] => values.filter((value) => value != null).map((value) => String(value).trim());
   const isThreadId = (word: string): boolean => Boolean(options.thread) && /^PRRT_/i.test(word);
   const threads = [...new Set([...given(threadFlag, options.thread ? input.threadId : null), ...words.filter(isThreadId)])];
@@ -12612,9 +12611,9 @@ function readPrTarget(
     }
     return { prId: requireValue(named, "prId"), input, threadId };
   }
-  const ref = laneFlag !== null ? requireValue(laneFlag, "--lane") : envLaneIdForLaneCommand();
+  // This shell's lane and folder are no lane of another machine.
+  const ref = laneFlag !== null ? requireValue(laneFlag, "--lane") : options.remote ? null : envLaneIdForLaneCommand();
   if (ref) return { prId: null, lane: { ref }, input, threadId };
-  // This machine's folder is no lane of another machine.
   if (options.remote) {
     throw new CliUsageError(`prs ${command} needs a PR with --machine: ${form}, or --lane <lane> for the PR of a lane there.`);
   }
@@ -12645,14 +12644,15 @@ function prTargetLane(lanesResult: unknown, lane: { ref: string } | { worktree: 
  */
 function prOfLane(command: string, lane: JsonObject, laneResult: unknown): JsonObject {
   const pr = unwrapActionEnvelope(laneResult);
-  // GitHub's head is a literal name, so only `refs/heads/` comes off the lane's: a branch can be called `origin/topic`.
-  const branch = asString(lane.branchRef)?.trim().replace(/^refs\/heads\//, "");
+  // GitHub's head is a literal name, so only `refs/heads/` comes off the lane's: a branch can be called
+  // `origin/topic`, or end in a no-break space (`asString` and `trim` would take that off).
+  const branch = typeof lane.branchRef === "string" ? lane.branchRef.replace(/^refs\/heads\//, "") : "";
   const name = asString(lane.name) ?? asString(lane.id);
   const form = `Name the PR: daex prs ${command} <pr> (\`daex prs list-open --text\` lists them).`;
   if (!isRecord(pr) || !asString(pr.id)) {
     throw new CliUsageError(`Lane ${name} (branch ${branch || "unknown"}) has no linked PR. ${form}`);
   }
-  const head = asString(pr.headBranch)?.trim();
+  const head = typeof pr.headBranch === "string" ? pr.headBranch : "";
   if (!branch || head !== branch) {
     throw new CliUsageError(
       `Lane ${name} is on branch ${branch || "unknown"}, and its last PR (#${String(pr.githubPrNumber ?? pr.id)}) is from ${head || "another branch"}, so nothing ran. ${form}`,
@@ -20171,23 +20171,25 @@ const APPLE_ELEMENT_HOLD_FLAGS = ["--hold-ms", "--hold", "--long-press-ms"];
 
 /**
  * Whether `daex apple tap` names an element rather than a point, refusing a
- * command that names both. A bare `--text` is the output switch, and so is one
- * typed before the coordinates (`tap --text 120 420`).
+ * command that names both. A `--text` that is the output switch is taken out.
  */
-function appleTapNamesElement(args: readonly string[]): boolean {
+function appleTapNamesElement(args: string[]): boolean {
+  const textAt = args.indexOf("--text");
+  if (textAt >= 0 && appleTapTextIsOutput(args, textAt)) args.splice(textAt, 1);
   const queryFlags = Object.values(APPLE_ELEMENT_QUERY_FLAGS).flat();
-  const numbersOutside = (...textFlags: string[]): number =>
-    standalonePositionals([...args], new Set([...VALUE_CARRIER_FLAGS, ...queryFlags, ...APPLE_ELEMENT_HOLD_FLAGS, ...textFlags]))
-      .filter((value) => /^\d+(\.\d+)?$/.test(value)).length;
-  const textValue = readCommandTextValue([...args], ["--text"]);
-  const textIsOutput = textValue === null || (/^\d+(\.\d+)?$/.test(textValue) && numbersOutside() === 2);
-  if (textIsOutput && findFlagName(args, queryFlags) === null) return false;
-  if (numbersOutside(...(textIsOutput ? [] : ["--text"])) > 0 || findFlagName(args, ["--x", "--y"]) !== null) {
-    throw new CliUsageError(
-      "apple tap takes a point (<x> <y>, or --x and --y) or an element (--label, --identifier, --text, --role, --ref), not both.",
-    );
-  }
+  if (findFlagName(args, [...queryFlags, "--text"]) === null) return false;
+  const points = standalonePositionals([...args], new Set([...VALUE_CARRIER_FLAGS, ...queryFlags, ...APPLE_ELEMENT_HOLD_FLAGS, "--text"]))
+    .filter((value) => /^\d+(\.\d+)?$/.test(value));
+  if (points.length) throw new CliUsageError(APPLE_TAP_POINT_AND_ELEMENT);
   return true;
+}
+const APPLE_TAP_POINT_AND_ELEMENT =
+  "apple tap takes a point (<x> <y>, or --x and --y) or an element (--label, --identifier, --text, --role, --ref), not both.";
+
+/** Refuses a flag left in `args` once a tap has read its target: a second one, which would be dropped in silence. */
+function assertTapFlagsRead(args: string[], flags: readonly string[]): void {
+  const left = findFlagName(args, flags) ?? (readCommandTextValue([...args], ["--text"]) === null ? null : "--text");
+  if (left) throw new CliUsageError(`${APPLE_TAP_POINT_AND_ELEMENT} Pass each flag once: ${left} is one too many.`);
 }
 
 /**
@@ -21191,9 +21193,11 @@ function buildIosSimulatorPlan(
     // `--hold-ms` holds the finger on the element: a long press; `--count 2` double-taps in one helper call.
     const holdMs = readNumberOption(args, APPLE_ELEMENT_HOLD_FLAGS);
     const count = readNumberOption(args, ["--count"]);
+    const target = elementTargetArgs();
+    assertTapFlagsRead(args, ["--x", "--y", ...Object.values(APPLE_ELEMENT_QUERY_FLAGS).flat(), ...APPLE_ELEMENT_HOLD_FLAGS, "--count"]);
     return {
       ...iosAction("iOS simulator tap element", "tapElement", {
-        ...elementTargetArgs(),
+        ...target,
         ...(holdMs == null ? {} : { holdMs }),
         ...(count == null ? {} : { count }),
       }),
@@ -21205,10 +21209,11 @@ function buildIosSimulatorPlan(
     // device, so the service takes no root and sending one only invents a
     // contract the CLI cannot keep.
     const count = readNumberOption(args, ["--count"]);
+    const point = { x: readCoordinate("--x", 0), y: readCoordinate("--y", 1) };
+    assertTapFlagsRead(args, ["--x", "--y", "--count"]);
     return iosAction("iOS simulator tap", "tap", {
       deviceUdid: readIosSimulatorDevice(args),
-      x: readCoordinate("--x", 0),
-      y: readCoordinate("--y", 1),
+      ...point,
       ...(count == null ? {} : { count }),
     });
   }
@@ -30555,106 +30560,6 @@ function buildCursorPlan(args: string[]): CliPlan {
     return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
   }
   return { kind: "cursor-cloud", rest: args };
-}
-
-/** The OS temp folder itself (`os.tmpdir()`, and `/tmp` on macOS and Linux), by real path. */
-function isTempFolderRoot(dir: string): boolean {
-  const temps = [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"])];
-  return temps.some((temp) => pathsEqual(realpathIfExists(temp), realpathIfExists(dir)));
-}
-
-function findProjectRoots(startDir: string): {
-  projectRoot: string;
-  workspaceRoot: string;
-} {
-  const canonicalStart = realpathIfExists(startDir);
-  const managedWorktree = findAdeManagedWorktreeRoot(canonicalStart);
-  if (managedWorktree) return managedWorktree;
-  // Checked before the walk up for `.ade`: a lane outside `.ade/worktrees/` has
-  // its own `.ade` folder whenever the repository commits `.ade/ade.yaml`.
-  const linkedLane = findLinkedLaneWorktreeRoot(canonicalStart);
-  if (linkedLane) return linkedLane;
-
-  let cursor = canonicalStart;
-  // A `.ade` folder that holds no project (a tool's notes committed in an app
-  // subfolder, as `apps/ios/.ade/`) is passed over for the project above it,
-  // as the fast path's registry walk does, but never past a repository of its
-  // own: an app inside a nested repository is that repository's.
-  let stray: string | null = null;
-  while (true) {
-    // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
-    // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
-    // Nor the temp folder itself: a stray `.ade` there (a throwaway run) made all of it the project of an app in it.
-    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor) && !isTempFolderRoot(cursor)) {
-      if (!holdsNestedProjectState(cursor) && !fs.existsSync(path.join(cursor, ".git"))) {
-        stray ??= cursor;
-      } else {
-        return { projectRoot: cursor, workspaceRoot: cursor };
-      }
-    } else if (stray && fs.existsSync(path.join(cursor, ".git"))) {
-      break;
-    }
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-
-  const git = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-    cwd: startDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const gitRoot = git.status === 0 ? git.stdout.trim() : "";
-  if (git.status !== 0) {
-    // Git refuses folders that belong to another account; say so instead of
-    // silently treating the cwd as the project. Trusting is the user's call.
-    const ownership = parseGitOwnershipError(String(git.stderr ?? ""));
-    if (ownership) process.stderr.write(`daex: ${gitOwnershipMessage(ownership)}\n`);
-  }
-  // The stray folder stands for its project only when no repository holds it.
-  const realGitRoot = gitRoot ? realpathIfExists(path.resolve(gitRoot)) : null;
-  if (stray && !(realGitRoot && isPathInside(stray, realGitRoot) && !pathsEqual(stray, realGitRoot))) {
-    return { projectRoot: stray, workspaceRoot: stray };
-  }
-  const fallback = gitRoot ? path.resolve(gitRoot) : path.resolve(startDir);
-  return { projectRoot: fallback, workspaceRoot: fallback };
-}
-
-function resolveRoots(options: Pick<GlobalOptions, "projectRoot"> & Partial<Pick<GlobalOptions, "workspaceRoot">>): {
-  projectRoot: string;
-  workspaceRoot: string;
-} {
-  // Both named: the shell's folder decides nothing, and it can be on a disk that never answers.
-  if (options.projectRoot != null && options.workspaceRoot != null) {
-    return { projectRoot: options.projectRoot, workspaceRoot: options.workspaceRoot };
-  }
-  const discovered = findProjectRoots(process.cwd());
-  const projectFromEnv = process.env.ADE_PROJECT_ROOT?.trim()
-    ? path.resolve(process.env.ADE_PROJECT_ROOT.trim())
-    : null;
-  const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim()
-    ? path.resolve(process.env.ADE_WORKSPACE_ROOT.trim())
-    : null;
-
-  const projectRoot =
-    options.projectRoot ?? projectFromEnv ?? discovered.projectRoot;
-  const projectExplicitlyOverridden =
-    options.projectRoot != null || projectFromEnv != null;
-  // A lane terminal carries ADE_PROJECT_ROOT (the main checkout) but no
-  // ADE_WORKSPACE_ROOT, while its cwd is the lane worktree. When the cwd is a
-  // checkout of that same project, the cwd is the workspace: otherwise
-  // `ade shell --machine` read the main checkout's commit and changes. A cwd
-  // in another project never overrides the named one.
-  const cwdIsSameProject = projectExplicitlyOverridden
-    && pathsEqual(realpathIfExists(discovered.projectRoot), realpathIfExists(projectRoot));
-
-  const workspaceRoot =
-    options.workspaceRoot ??
-    workspaceFromEnv ??
-    (projectExplicitlyOverridden && !cwdIsSameProject ? projectRoot : discovered.workspaceRoot);
-
-  return { projectRoot, workspaceRoot };
 }
 
 function commandExists(command: string): boolean {

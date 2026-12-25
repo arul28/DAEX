@@ -171,9 +171,36 @@ describe("apple tap", () => {
       expect(readers.mac(...argv)).toMatchObject({ action: "tap", args: { x: 10, y: 20 } });
     }
     expect(readers.cloud("--x", "10", "--y", "20")).toEqual(readers.cloud("10", "20"));
-    // `--text` before a point is the output switch; before one number it is an element's text.
-    expect(parseCliArgs(["apple", "tap", "--text", "120", "420"])).toMatchObject({ command: ["apple", "tap", "120", "420"], options: { text: true } });
+  });
+
+  it("reads --text as the output switch beside a whole point, and as an element's text otherwise, in all three", () => {
+    for (const argv of [["--text", "120", "420"], ["--text", "120", "--count", "1", "420"], ["120", "--text", "420"]]) {
+      const point = { action: "tap", args: { x: 120, y: 420 } };
+      const { command, options } = parseCliArgs(["apple", "tap", ...argv]);
+      expect([options.text, command.includes("--text")], argv.join(" ")).toEqual([true, false]);
+      expect(readers.mac(...argv)).toMatchObject(point);
+      expect(buildCliPlan(["apple", "tap", ...argv])).toEqual(buildCliPlan(command));
+      expect(localCuaCall(["apple", "tap", ...argv], "lane-1", "chat-1")).toMatchObject({ text: true, call: point });
+      expect(readers.cloud(...argv).args.steps).toEqual(["tap @120,420"]);
+    }
     expect(parseCliArgs(["apple", "tap", "--text", "5"])).toMatchObject({ command: ["apple", "tap", "--text", "5"], options: { text: false } });
+    const element = { action: "tapElement", args: { query: { text: "5" } } };
+    expect(readers.mac("--text", "5")).toMatchObject(element);
+    expect(readers.fast("--text", "5")).toMatchObject(element);
+    expect(readers.cloud("--text", "5").args.steps).toEqual(['tap "5"']);
+  });
+
+  it("refuses a second target instead of dropping one", () => {
+    const element = (...argv: string[]) => plan("apple", "tap-element", ...argv);
+    const cloudElement = (...argv: string[]) => cloudAppleCall("tap-element", argv, () => dir);
+    for (const argv of [["--label", "Save", "--label", "Delete"], ["--identifier", "a", "--identifier", "b"], ["--text", "Save", "--text", "Delete"]]) {
+      for (const read of [readers.mac, readers.cloud, element, cloudElement]) expect(() => read(...argv), argv.join(" ")).toThrow(/once/);
+      expect(readers.fast(...argv)).toBeUndefined();
+    }
+    for (const read of [readers.mac, readers.cloud]) expect(() => read("--x", "10", "--x", "20", "--y", "30")).toThrow(/once/);
+    for (const read of [element, cloudElement]) expect(() => read("--label", "Back", "--x", "50", "--y", "80")).toThrow(/point/);
+    expect(() => cloudElement("Back", "--x", "50", "--y", "80")).toThrow(/taps an element, not a point/);
+    expect(cloudElement("Back").args.steps).toEqual(['tap "Back"']);
   });
 
   it("on the cloud iPhone finds an element by one thing and never reads a flag's number as a point", () => {
@@ -221,6 +248,26 @@ describe("app-control", () => {
   });
 });
 
+describe("a PR read", () => {
+  it("takes the output switches anywhere, and still refuses a second PR or an unknown flag", () => {
+    for (const argv of [["checks", "--text", "12"], ["checks", "12", "--text"], ["--text", "checks", "12"]]) {
+      expect(parseCliArgs(["prs", ...argv])).toMatchObject({ command: ["prs", "checks", "12"], options: { text: true } });
+    }
+    expect(parseCliArgs(["pr", "resolve-thread", "--text", "PRRT_a"])).toMatchObject({ command: ["pr", "resolve-thread", "PRRT_a"], options: { text: true } });
+    // An app outside DAEX (MCP) builds the plan from its own words, switches included.
+    for (const flag of ["--text", "--json"]) {
+      const words = (...argv: string[]) => (buildCliPlan(["prs", ...argv]) as { steps: Array<{ params: unknown }> }).steps[0]!.params;
+      expect(words("checks", flag, "12")).toEqual(words("checks", "12"));
+      expect(words("view", "12", flag)).toEqual(words("view", "12"));
+      expect(words("resolve-thread", flag, "12", "--thread", "PRRT_a")).toEqual(words("resolve-thread", "12", "--thread", "PRRT_a"));
+      vi.stubEnv("ADE_LANE_ID", "lane-1");
+      expect(words("resolve-thread", flag, "PRRT_a")).toEqual(words("resolve-thread", "PRRT_a"));
+      expect(() => buildCliPlan(["prs", "checks", "12", flag, "13"])).toThrow("more than one PR");
+      expect(() => buildCliPlan(["prs", "checks", flag, "12", "--repo", "o/r"])).toThrow("unknown option --repo");
+    }
+  });
+});
+
 describe("a review thread", () => {
   it("is resolved on the PR it is given, else only on the PR of the lane's own branch", async () => {
     const socketPath = process.platform === "win32"
@@ -228,6 +275,7 @@ describe("a review thread", () => {
       : path.join(dir, "ade.sock");
     const linked = { id: "pr-7", githubPrNumber: 7, headBranch: "daex/feature", githubUrl: "https://github.test/o/r/pull/7" };
     let lanePr: typeof linked | null = linked;
+    let branchRef = "refs/heads/daex/feature";
     const calls: Array<{ name: string; action?: string; args: unknown }> = [];
     const stop = await startHeadlessRpcSocketServer({
       socketPath,
@@ -237,7 +285,7 @@ describe("a review thread", () => {
         if (request.method !== "ade/actions/call") return {};
         const { name, arguments: call } = request.params;
         if (name === "list_lanes") {
-          return { structuredContent: { lanes: [{ id: "lane-1", name: "Feature", branchRef: "refs/heads/daex/feature" }] } };
+          return { structuredContent: { lanes: [{ id: "lane-1", name: "Feature", branchRef }] } };
         }
         if (call.action === "getForLane") {
           expect(call.argsList).toEqual(["lane-1"]);
@@ -279,6 +327,10 @@ describe("a review thread", () => {
       // The lane's own branch, not a branch GitHub literally calls `origin/…`.
       lanePr = { ...linked, headBranch: "origin/daex/feature" };
       await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/origin\/daex\/feature.*resolve-thread <pr>/s);
+      // A name can end in a no-break space: that is another branch.
+      lanePr = linked;
+      branchRef += "\u00A0";
+      await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/nothing ran/);
       for (const two of [["123", "--pr", "124"], ["123", "456"], ["123", "--arg", "prId=456"]]) {
         await expect(prs("resolve-thread", "--thread", "PRRT_x", ...two)).rejects.toThrow("more than one PR");
       }
@@ -288,10 +340,8 @@ describe("a review thread", () => {
       expect(target()).toMatchObject({ prId: "123", threadId: "PRRT_x" });
       await expect(prs("resolve-thread", "123", "--thread", "PRRT_x", "--arg", "threadId=PRRT_y")).rejects.toThrow("one review thread");
       await expect(prs("resolve-thread", "123", "--arg", "threadId=PRRC_x")).rejects.toThrow(/PRRT_/);
-      // Another machine has its own lanes: this folder is none of them.
-      vi.stubEnv("ADE_LANE_ID", "");
+      // Another machine has its own lanes: this shell's lane and folder are none of them.
       expect(() => buildCliPlan(["prs", "checks"], { ...parseCliArgs([]).options, machine: "mac" })).toThrow(/with --machine.*--lane <lane>/);
-      vi.stubEnv("ADE_LANE_ID", "lane-1");
       await expect(prs("resolve-thread", "--thread", "PRRT_x", "--pr", "123", "--lane", "lane-1")).rejects.toThrow("not both");
       // What changes the PR itself always names it.
       lanePr = linked;

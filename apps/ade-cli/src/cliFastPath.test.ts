@@ -134,8 +134,8 @@ describe("fast path against a running brain", () => {
     /** This build's own brain, and a shell standing in a registered project. */
     beforeEach(() => {
       const project = fs.realpathSync.native(home);
-      // Its own repository, so a `.daex` or `.ade` above the temp folder is never this shell's project.
-      fs.mkdirSync(path.join(project, ".git"));
+      // A project of its own, so a `.daex` or `.ade` above the temp folder is never this shell's project.
+      for (const name of [".git", ".ade"]) fs.mkdirSync(path.join(project, name));
       fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ projects: [{ projectId: "p-1", rootPath: project }] }));
       vi.spyOn(process, "cwd").mockReturnValue(project);
       vi.stubEnv("ADE_PROJECT_ROOT", project);
@@ -226,7 +226,7 @@ describe("fast path against a running brain", () => {
       const failed = await runCliFastPath(argv) as { stderr: string };
       const [headline, ...details] = failed.stderr.split("\n");
       expect(headline).toBe(`daex: ${full!.message}`);
-      expect(full!.details).toMatchObject(JSON.parse(details.join("\n")));
+      expect(JSON.parse(details.join("\n"))).toEqual(full!.details);
       const text = await runCliFastPath([...argv, "--text"]) as { stderr: string };
       expect(text.stderr).toBe(`daex: ${full!.message}\n${full!.details.cause}\n${full!.details.nextAction}\n`);
     });

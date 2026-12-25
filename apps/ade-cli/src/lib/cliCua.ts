@@ -29,10 +29,9 @@ const POS_NUM_RE = /^\d{1,6}(?:\.\d+)?$/;
 const SCROLL_DIRS = new Set(["up", "down", "left", "right"]);
 
 /** Verbs where `--text <val>` is a value-carrying flag rather than the `--text` output switch. */
-function takesValueTextFlag(surface: string, verb: string, next: string): boolean {
+function takesValueTextFlag(surface: string, verb: string, tokens: readonly string[], index: number): boolean {
   if (surface === "screen") return verb === "click" || verb === "watch" || verb === "wait";
-  // `apple tap --text 120 420`: the output switch before a point.
-  if (surface === "apple" && verb === "tap") return !FINITE_NUM_RE.test(next);
+  if (surface === "apple" && verb === "tap") return !appleTapTextIsOutput(tokens, index);
   if (surface === "apple" || surface === "android") return verb === "tap-element" || verb === "fill-element" || verb === "scroll-to";
   if (surface === "app-control") return verb === "type";
   return false;
@@ -54,6 +53,33 @@ const VALUE_CARRIER_FLAGS = new Set([
   "--max-fires", "--ttl-ms", "--max-steps", "--max-scrolls", "--on", "--display", "--intent", "--lines",
   "--right-lines", "--dialog-prompt",
 ]);
+
+/** Every flag of `apple tap` whose next word is its value, on a Mac's simulator and on the cloud iPhone. */
+const APPLE_TAP_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  ...VALUE_CARRIER_FLAGS, "--element-ref", "--hold", "--long-press-ms", "--device", "--udid", "--slot",
+  "--lane", "--lane-id", "--machine", "--project", "--project-root", "--workspace-root",
+]);
+
+/**
+ * Whether the bare `--text` at `index` of an `apple tap` is the output switch
+ * rather than an element's text. It is with no word after it, and before a
+ * number when the tap then has exactly the two numbers of a point
+ * (`tap --text 120 420`, `tap 120 --text 420`); one number alone is text
+ * (`tap --text 5`). `tokens` are the words after `tap`. The full CLI, the fast
+ * path and the cloud iPhone all ask here, so one command means one thing.
+ */
+export function appleTapTextIsOutput(tokens: readonly string[], index: number): boolean {
+  const isNumber = (token: string): boolean => /^\d+(?:\.\d+)?$/.test(token);
+  const next = tokens[index + 1];
+  if (!next?.trim() || next.startsWith("-")) return true;
+  if (!isNumber(next)) return false;
+  let numbers = 0;
+  for (let at = 0; at < tokens.length && tokens[at] !== "--"; at += 1) {
+    if (APPLE_TAP_VALUE_FLAGS.has(tokens[at]!)) at += 1;
+    else if (isNumber(tokens[at]!)) numbers += 1;
+  }
+  return numbers === 2;
+}
 
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {
   if ((surface === "browser" || surface === "app-control") && verb === "scroll" && (token === "--down" || token === "--up" || token === "--left" || token === "--right")) {
@@ -207,6 +233,7 @@ function stripFlexibleOutputFlags(argv: readonly string[]): {
   const verb = argv[i];
   if (!verb || !FAST_CUA_VERBS[surface]!.has(verb)) return null;
   const rest: string[] = [];
+  const own = argv.slice(i + 1);
   for (let k = i + 1; k < argv.length; k += 1) {
     const token = argv[k]!;
     if (token === "--json") {
@@ -215,7 +242,7 @@ function stripFlexibleOutputFlags(argv: readonly string[]): {
     }
     if (token === "--text") {
       const next = argv[k + 1];
-      if (next !== undefined && !next.startsWith("-") && takesValueTextFlag(surface, verb, next)) {
+      if (next !== undefined && !next.startsWith("-") && takesValueTextFlag(surface, verb, own, k - (i + 1))) {
         rest.push(token, next);
         k += 1;
         continue;

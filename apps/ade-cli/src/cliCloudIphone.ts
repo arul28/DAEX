@@ -23,6 +23,7 @@ import {
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
 import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
+import { appleTapTextIsOutput } from "./lib/cliCua";
 import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
@@ -114,9 +115,10 @@ const TAP_VALUE_FLAGS: ReadonlySet<string> = new Set([
 ]);
 const TAP_VERBS: ReadonlySet<string> = new Set(["tap", "tap-element"]);
 
-/** A tap's words, with each value flag's value checked and a bare `--text` (the output switch) taken out. */
+/** A tap's words, with each value flag's value checked, none given twice, and a `--text` that is the output switch taken out. */
 function tapTokens(verb: string, tokens: readonly string[]): string[] {
   const kept: string[] = [];
+  const seen = new Set<string>();
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
     if (token === "--") return [...kept, ...tokens.slice(index)];
@@ -127,11 +129,14 @@ function tapTokens(verb: string, tokens: readonly string[]): string[] {
       continue;
     }
     const value = inlineValue ?? tokens[index + 1];
+    if (token === "--text" && (verb === "tap" ? appleTapTextIsOutput(tokens, index) : !value?.trim() || value.startsWith("-"))) continue;
     // A value that starts with `--` is the next flag, unless it was joined with `=`.
     if (!value?.trim() || (inlineName === undefined && value.startsWith("--"))) {
-      if (token === "--text") continue;
       throw new CliUsageError(`daex apple ${verb}: ${name} needs a value.`);
     }
+    // The last one would win in silence, and tap something the first did not name.
+    if (seen.has(name)) throw new CliUsageError(`daex apple ${verb}: pass ${name} once.`);
+    seen.add(name);
     kept.push(`${name}=${value}`);
     if (inlineName === undefined) index += 1;
   }
@@ -386,7 +391,9 @@ function tapCall(args: Args, verb: string): Call {
   if (named.length > 1) throw new CliUsageError(`${where} finds an element by one thing: pass only one of ${named.join(", ")}.`);
   let at: string;
   if (named.length || verb !== "tap") {
-    if (named.length && (args.words.length || args.flags.has("--x") || args.flags.has("--y"))) {
+    const pointed = args.flags.has("--x") || args.flags.has("--y");
+    if (pointed && verb !== "tap") throw new CliUsageError(`${where} taps an element, not a point. For a point: daex apple tap <x> <y>.`);
+    if (pointed || (named.length && args.words.length)) {
       throw new CliUsageError(`${where} takes a point (<x> <y>, or --x and --y) or an element (--label "<text>", --id <accessibility id> or --text "<part of its text>"), not both.`);
     }
     at = named.length && TAP_TEXT_FLAGS.includes(named[0]!) ? quoted(String(args.flags.get(named[0]!))) : target(args, verb);
@@ -395,7 +402,9 @@ function tapCall(args: Args, verb: string): Call {
     at = point(args, verb);
   }
 
-  const holdFlag = given(TAP_HOLD_FLAGS)[0];
+  const holds = given(TAP_HOLD_FLAGS);
+  if (holds.length > 1) throw new CliUsageError(`daex apple ${verb}: pass only one of ${holds.join(", ")}.`);
+  const holdFlag = holds[0];
   const hold = holdFlag ? Number(args.flags.get(holdFlag)) : 0;
   if (!Number.isFinite(hold) || hold < 0) throw new CliUsageError(`daex apple ${verb}: ${holdFlag} takes milliseconds.`);
   return act([hold > 0 ? `hold ${at} ${Math.min(10, Math.max(0.1, hold / 1000))}` : `tap ${at}`], "tap");

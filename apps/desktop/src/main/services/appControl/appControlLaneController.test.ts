@@ -103,28 +103,37 @@ describe("an agent's scroll", () => {
     expect(log).toEqual(["begin", "mouseWheel 500,350 by 0,600", "script", "end"]);
   });
 
-  it.each([[true, 0], [false, 600]])("when the page canceled the wheel: %s, the container around it moves %i px", (canceled, movedY) => {
+  it("scrolls the container itself unless the page canceled this scroll's own wheel, not one turned elsewhere meanwhile", () => {
     const listeners = new Set<(event: object) => void>();
-    const sidebar = {
-      tagName: "DIV", id: "side", className: "", isConnected: true, parentElement: null,
+    const panel = (id: string) => ({
+      tagName: "DIV", id, className: "", isConnected: true, parentElement: null,
       scrollTop: 0, scrollLeft: 0, clientHeight: 100, clientWidth: 100, scrollHeight: 900, scrollWidth: 100,
       scrollBy({ top }: { top: number }) { this.scrollTop += top; },
-    };
+    });
+    const left = panel("left");
+    const right = panel("right");
     const context = vm.createContext({
-      document: { scrollingElement: {}, elementFromPoint: () => sidebar },
+      document: { scrollingElement: {}, elementFromPoint: (x: number) => (x < 100 ? left : right) },
       getComputedStyle: () => ({ overflowY: "auto", overflowX: "hidden" }),
       addEventListener: (_type: string, listener: (event: object) => void) => listeners.add(listener),
       removeEventListener: (_type: string, listener: (event: object) => void) => listeners.delete(listener),
     });
-    const probe = (phase: ScrollProbePhase) =>
-      scrollProbeAnswer(vm.runInContext(scrollProbeSource(phase, { id: "s-1", x: 5, y: 5, dx: 0, dy: 600 }), context));
-    expect(probe("begin")).toMatchObject({ found: true });
-    // The capture listener sees the wheel before the page's own handler cancels it.
-    const wheel = { defaultPrevented: false };
-    for (const listener of listeners) listener(wheel);
-    wheel.defaultPrevented = canceled;
-    expect(probe("script")).toMatchObject({ found: true, movedY });
-    probe("end");
+    const probe = (phase: ScrollProbePhase, x: number) =>
+      scrollProbeAnswer(vm.runInContext(scrollProbeSource(phase, { id: `at-${x}`, x, y: 5, dx: 0, dy: 600 }), context));
+    const turnWheel = (x: number, canceled: boolean, deltaY = 600) => {
+      const wheel = { clientX: x, clientY: 5, deltaX: 0, deltaY, defaultPrevented: false, composedPath: () => [x < 100 ? left : right] };
+      // The capture listeners see the wheel before the page's own handler cancels it.
+      for (const listener of listeners) listener(wheel);
+      wheel.defaultPrevented = canceled;
+    };
+    // Two scrolls at once: the page takes the wheel over the right panel, and drops the left one's.
+    for (const x of [5, 205]) expect(probe("begin", x)).toMatchObject({ found: true });
+    turnWheel(5, true, -600);
+    turnWheel(5, false);
+    turnWheel(205, true);
+    expect(probe("script", 5)).toMatchObject({ label: "div#left", movedY: 600 });
+    expect(probe("script", 205)).toMatchObject({ label: "div#right", movedY: 0 });
+    for (const x of [5, 205]) probe("end", x);
     expect(listeners.size).toBe(0);
   });
 
