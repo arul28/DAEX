@@ -1778,7 +1778,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     noteUnfrozen() {
       if (!enabled || disposed || freeze) return;
       pingsHeldUntil = 0;
-      woke(now(), false);
+      // As after a sleep: the next rest save gets its pings. Only a person's Sleep or a delete gets here, never a loop.
+      woke(now(), true);
     },
     tick,
   };

@@ -1415,7 +1415,8 @@ async function wakeOrUpdateComputer(
   const sleptBriefly = await personSleptJustNow(env, computer, now);
   const status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
   await recordStatus(env, computer, status, now, wakeReason);
-  if (sleptBriefly && isMeteredStatus(status)) await unfreezeComputer(provider, computer.instance_id, UNFREEZE_AT_WAKE_TIMEOUT_MS);
+  // On its way up counts too (a slow start answers `starting`): the command waits for it, up to its limit.
+  if (sleptBriefly && AWAKE_OR_WAKING_STATUSES.has(status)) await unfreezeComputer(provider, computer.instance_id, UNFREEZE_AT_WAKE_TIMEOUT_MS);
   return { status, updated: false };
 }
 
