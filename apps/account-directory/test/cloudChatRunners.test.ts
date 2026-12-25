@@ -456,12 +456,12 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(unsavedRow?.deleted_at).not.toBeNull();
     expect(deletes).toContain(unsavedRunnerId);
     expect(deletes.some((entry) => entry.includes(macId))).toBe(true);
-    // Its stop is written at the time it stopped: a computer that owes its delete holds its meter a year ahead.
+    // Its stop is written at the time it stopped: a computer that owes its delete holds its meter a year ahead. (A Mac is charged by the whole minute, so its last one can end after midnight.)
     expect(await db.DB.prepare(`
       select status_changed_at <= ?2 as changed, (select max(created_at) from cloud_power_log where instance_id = ?1) <= ?2 as logged,
         (select count(*) from cloud_computer_days where instance_id = ?1 and day > ?3) as later_days
       from cloud_computers where instance_id = ?1
-    `).bind(macId, Date.now(), new Date().toISOString().slice(0, 10)).first()).toEqual({ changed: 1, logged: 1, later_days: 0 });
+    `).bind(macId, Date.now(), new Date(Date.now() + 60_000).toISOString().slice(0, 10)).first()).toEqual({ changed: 1, logged: 1, later_days: 0 });
   });
 
   it("keeps borrowed Macs untouched on keepLane, keepChats, and move deletes, until the kept chats are deleted for good", async () => {
