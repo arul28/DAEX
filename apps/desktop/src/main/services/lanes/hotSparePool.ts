@@ -1162,6 +1162,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
               fs.copyFileSync(srcManifest, laneManifestPath(args.laneId));
               fs.rmSync(srcManifest, { force: true });
             }
+            try {
+              // For maintenance it is as new as the lane. A rename doesn't say so on every disk, such as exFAT.
+              const now = new Date();
+              fs.utimesSync(laneManifestPath(args.laneId), now, now);
+            } catch {
+              // Its `ctime` says so on the others.
+            }
           }
         }
 

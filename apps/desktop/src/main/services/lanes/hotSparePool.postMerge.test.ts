@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { foldsCase } from "../../../shared/pathCase";
+import { retryWindowsSyncLock } from "../shared/layers/layerFileIo";
 import { createLaneHotSparePool, renameWithWindowsRetry, type SpareDepRoot } from "./hotSparePool";
 import { STALE_CLAIM_LOCK_MS } from "./hotSpareFs";
 import { createLaneEnvironmentService } from "./laneEnvironmentService";
@@ -40,7 +41,7 @@ async function tenMinutesLater(work: () => Promise<unknown>): Promise<void> {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
-  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  for (const dir of tempDirs.splice(0)) retryWindowsSyncLock(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 });
 
 /** A lane from a spare with npm's packages in the root folder and in `apps/web`. The spare has none for `docs`. */
@@ -75,6 +76,9 @@ async function claimedLane() {
   const pool = poolFor();
   const install = (dir: string): SpareDepRoot => ({ path: dir, npmInstall: { ignoreScripts: false } });
   expect(await pool.warmSpare({ depRootsToClone: [install("node_modules"), install(WEB)] })).toMatchObject({ warmed: true, depRoots: [WEB, "node_modules"] });
+  // The spare is an old one.
+  const spareManifests = path.join(pool.poolRoot, "manifests");
+  for (const name of fs.readdirSync(spareManifests)) fs.utimesSync(path.join(spareManifests, name), new Date(0), new Date(0));
   const lane = { id: LANE_ID, name: "lane", branchRef: "daex/lane", worktreePath: path.join(worktreesDir, "lane") };
   expect(await pool.claimSpare({ laneId: lane.id, branchRef: lane.branchRef, startPoint: "main", targetWorktreePath: lane.worktreePath, branchPreexisted: false })).toMatchObject({ hit: true });
   const service = createLaneEnvironmentService({ projectRoot: root, adeDir: path.join(root, ".ade"), logger, broadcastEvent: () => {}, hotSparePool: pool });
@@ -327,7 +331,9 @@ describe("the record of a lane whose setup copies packages itself", () => {
     const files = () => fs.readdirSync(manifestsDir).sort();
     const claimed = files();
     expect(claimed).toEqual([`${LANE_ID}.dep-manifest.json`, `${LANE_ID}.meta.json`]);
-    // The spare was made long before: its manifest was only renamed for the lane.
+    // Not on every disk does the rename for the lane say that it is new.
+    expect(Date.now() - fs.statSync(path.join(manifestsDir, claimed[0]!)).mtimeMs).toBeLessThan(STALE_CLAIM_LOCK_MS);
+    // Where that could not be set, the rename does.
     fs.utimesSync(path.join(manifestsDir, claimed[0]!), new Date(0), new Date(0));
     await poolFor([]).recoverAndMaintain();
     expect(files()).toEqual(claimed);
@@ -346,18 +352,36 @@ describe("the record of a lane whose setup copies packages itself", () => {
 
   it("keeps its files when another process makes it right after maintenance read which lanes there are", async () => {
     const { poolFor, manifestsDir } = await claimedLane();
-    const lanes = [LANE_ID];
+    let isMade = false;
     // Later, so it is not the age of the files that keeps them.
     await tenMinutesLater(() => poolFor(() => {
-      if (lanes.includes("new")) return lanes;
+      if (isMade) return [LANE_ID];
+      isMade = true;
       write(manifestsDir, "new.meta.json", "{}");
       write(manifestsDir, "new.dep-manifest.json", "{}");
-      // What this read of the database says, and what the next one does.
-      const read = [...lanes];
-      lanes.push("new");
-      return read;
+      return [LANE_ID];
     }).recoverAndMaintain());
     expect(fs.readdirSync(manifestsDir)).toEqual(expect.arrayContaining(["new.dep-manifest.json", "new.meta.json"]));
+  });
+
+  it.each([
+    ["was just made", false], ["is in the database by then", true],
+  ])("keeps its files when maintenance is paused for long after it read the lanes, and the lane %s", async (_what, isSaved) => {
+    const { poolFor, manifestsDir } = await claimedLane();
+    const claimed = fs.readdirSync(manifestsDir);
+    const now = Date.now;
+    let offset = isSaved ? STALE_CLAIM_LOCK_MS * 2 : 0;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
+    let reads = 0;
+    await poolFor(() => {
+      reads += 1;
+      if (reads > 1) return isSaved ? [LANE_ID] : [];
+      // As with the computer asleep.
+      offset += STALE_CLAIM_LOCK_MS * 2;
+      return [];
+    }).recoverAndMaintain();
+    expect(reads).toBeGreaterThan(0);
+    expect(fs.readdirSync(manifestsDir)).toEqual(claimed);
   });
 
   it("loses the marker of a finished manifest that a program held, while this process still runs", async () => {
@@ -376,6 +400,7 @@ describe("the record of a lane whose setup copies packages itself", () => {
     expect(fs.readdirSync(manifestsDir).sort()).toEqual(kept.sort());
   });
 
+  // WINDOWS-GATE: only Windows refuses to remove a file that is open; verified green on native Windows.
   it.runIf(process.platform === "win32")("leaves no file behind that a virus scanner holds for a moment", async () => {
     const { root, pool, lane, record, manifestsDir } = await claimedLane();
     fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });

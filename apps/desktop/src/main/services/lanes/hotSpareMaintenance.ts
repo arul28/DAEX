@@ -280,11 +280,12 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   };
   /**
    * Whether the file can be of a new lane that got its spare, but is not in the database yet. A manifest that came
-   * with the spare is as old as that one: only its `ctime` says when it was renamed.
+   * with the spare can be as old as that one: only its `ctime` says then when it was renamed. The age is that at
+   * `sweepStartMs`, before the lanes were read: this process can be paused for long after that.
    */
-  const isJustMade = (file: string): boolean => {
+  const isJustMade = (file: string, sweepStartMs: number): boolean => {
     const { mtimeMs, ctimeMs } = fs.statSync(file);
-    return Date.now() - Math.max(mtimeMs, ctimeMs) <= STALE_CLAIM_LOCK_MS;
+    return sweepStartMs - Math.max(mtimeMs, ctimeMs) <= STALE_CLAIM_LOCK_MS;
   };
   for (const dir of [slotsDir, manifestsDir, laneManifestsDir]) cleanupAbandonedTempFiles(dir);
   const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
@@ -293,6 +294,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     if (!listActiveLaneIds || !fs.existsSync(dir)) continue;
     try {
       // The files first, then the lanes: so a lane made meanwhile either has no file here, or is among the lanes.
+      const sweepStartMs = Date.now();
       const names = fs.readdirSync(dir);
       const activeIds = listActiveLaneIds();
       // Only after the lanes: a deleted one that is no longer among them has its lock already.
@@ -302,7 +304,10 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         if (!laneId || inUse.has(laneId)) continue;
         const file = path.join(dir, name);
         try {
-          const goes = activeIds.has(laneId) ? dir === laneManifestsDir && isLeftBehind(laneId, name) : !isJustMade(file);
+          // The lanes are read again right before a file goes: its lane can be among them by now.
+          const goes = activeIds.has(laneId)
+            ? dir === laneManifestsDir && isLeftBehind(laneId, name)
+            : !isJustMade(file, sweepStartMs) && !listActiveLaneIds().has(laneId);
           if (goes) fs.rmSync(file, { force: true });
         } catch {
           // A program holds it: the next maintenance tries again.
