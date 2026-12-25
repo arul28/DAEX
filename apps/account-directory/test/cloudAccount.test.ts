@@ -356,15 +356,6 @@ describe("ADE Cloud account", () => {
     expect(providerCalls(harness, /POST .*\/sleep$/)).toHaveLength(1);
   });
 
-  it("the person's Sleep goes ahead while a launch for the computer is under way", async () => {
-    seedAccount(harness, OWNER);
-    seedComputer(harness, { awake_since: NOW - HOUR, machine_key: "key-a" });
-    provide(harness);
-    harness.insert("cloud_launches", { launch_id: "l-1", user_id: OWNER, state: "joined", kind: "chat", instance_id: INSTANCE, created_at: clock - MINUTE, updated_at: clock - MINUTE, expires_at: clock + DAY });
-    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/sleep`)).status).toBe(200);
-    expect(computer(harness).status).toBe("sleeping");
-  });
-
   // A launch's computer has nothing to check in with until it signed in. A person who approved after the
   // no-check-in limit gets a computer that is past it the moment the launch moves on: the tick that sees the
   // launch leave `joining` before the first check-in lands must not sleep it. Linux and Mac alike.
@@ -402,6 +393,8 @@ describe("ADE Cloud account", () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-a", backup_report_id: SLEEP_REPORT, backup_report_state: backups === "current" ? "current" : "failed" });
     provide(harness);
+    // A launch for it under way (it holds the computer's own idle sleep) never holds the person's.
+    harness.insert("cloud_launches", { launch_id: "l-1", user_id: OWNER, state: "joined", kind: "chat", instance_id: INSTANCE, created_at: clock - MINUTE, updated_at: clock - MINUTE, expires_at: clock + DAY });
     harness.net.instances.get(INSTANCE)!.status = status;
     if (backups) harness.net.hooks.exec = (_id, command) => command.includes("prepare-stop") ? { exit_code: 0, stdout: prepared(backups, frozen) } : null;
 
@@ -6330,6 +6323,7 @@ describe("ADE Cloud without a computer", () => {
   const queueDuringSleep = (during: () => Promise<void> | void) => harness.net.after.push({ match: /POST .*\/sleep$/, run: during });
   const idleAsk = () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/idle`);
   const powerRows = () => harness.rows("select action, reason from cloud_power_log where instance_id = ? and action <> 'idle_refused_busy' order by id", INSTANCE);
+  const rewokenFor = (messageId: string, slept: string) => [{ action: "sleep", reason: slept }, { action: "idle_sleep_rewoken", reason: messageId }, { action: "wake", reason: "idle_sleep_rewoken" }];
   const readyForMessages = async () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-a", awake_since: NOW - HOUR });
@@ -6345,22 +6339,16 @@ describe("ADE Cloud without a computer", () => {
     });
     expect((await idleAsk()).status).toBe(200);
     expect(computer(harness).status).toBe("running");
-    expect(powerRows()).toEqual([
-      { action: "sleep", reason: "idle_request" },
-      { action: "idle_sleep_rewoken", reason: "m1" },
-      { action: "wake", reason: "idle_sleep_rewoken" },
-    ]);
+    expect(powerRows()).toEqual(rewokenFor("m1", "idle_request"));
     // The queue's own drain met the freeze; the rewake asks again once the computer is awake.
     expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual(["ade cloud messages drain --json", "ade cloud messages drain --json"]);
 
     // Never delivered (its chat isn't on the computer, say): it holds the computer twice, then the third ask sleeps it, for
     // good, even with the message still under a minute old: it woke the computer once already.
-    const answers: number[] = [];
-    for (let ask = 0; ask < 3; ask += 1) {
+    for (const answer of [409, 409, 200]) {
       clock += 15_000;
-      answers.push((await idleAsk()).status);
+      expect((await idleAsk()).status).toBe(answer);
     }
-    expect(answers).toEqual([409, 409, 200]);
     expect(computer(harness).status).toBe("sleeping");
     expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
   });
@@ -6373,11 +6361,27 @@ describe("ADE Cloud without a computer", () => {
     queueDuringSleep(() => harness.insert("cloud_launch_messages", { launch_id: "l-1", message_id: "lm2", user_id: OWNER, seq: 2, text: "And the header.", state: "queued", created_at: clock, updated_at: clock }));
     expect((await idleAsk()).status).toBe(200);
     expect(computer(harness).status).toBe("running");
-    expect(powerRows()).toEqual([
-      { action: "sleep", reason: "idle_request" },
-      { action: "idle_sleep_rewoken", reason: "lm2" },
-      { action: "wake", reason: "idle_sleep_rewoken" },
-    ]);
+    expect(powerRows()).toEqual(rewokenFor("lm2", "idle_request"));
+  });
+
+  it("a message sent during the person's Sleep wakes the computer once and ends its freeze; one from before the press waits, and so soon a wake ends the freeze too", async () => {
+    await readyForMessages();
+    const press = (action: string) => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/${action}`);
+    const commands = () => providerCalls(harness, /POST .*\/exec$/).map((call) => /prepare-stop|unfreeze|drain/.exec(String(call.body?.command))?.[0]);
+    queueDuringSleep(async () => { expect((await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId: "m1", text: "Fix the footer." })).status).toBe(201); });
+    expect((await press("sleep")).status).toBe(200);
+    expect(powerRows()).toEqual(rewokenFor("m1", "user"));
+    expect(commands()).toEqual(["prepare-stop", "drain", "unfreeze", "drain"]);
+    // Never delivered, and from before this press: the computer sleeps, as asked.
+    clock += 1;
+    expect((await press("sleep")).status).toBe(200);
+    expect(computer(harness).status).toBe("sleeping");
+    for (const [later, ends] of [[MINUTE, 2], [10 * MINUTE, 2]] as const) { // Its brain notices the longer sleep by itself.
+      clock += later;
+      expect((await press("start")).status).toBe(200);
+      expect(commands().filter((command) => command === "unfreeze")).toHaveLength(ends);
+      expect((await press("sleep")).status).toBe(200);
+    }
   });
 
   it.each<[string, () => void]>([

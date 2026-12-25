@@ -3080,6 +3080,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   save chats and backups, freeze new work), then sleeps. A chat that waits on an
   open card keeps it (`keepWaitingOnPerson`); the backups of that sleep then
   never count as complete, so a move wakes the computer first.
+  Under the freeze the message queue claims nothing, so a message stays the
+  server's (`deliverInOrder`). A message sent after the person pressed Sleep
+  wakes the computer again once the sleep is done, once a message, as after an
+  idle sleep; an older one waits for the next wake. A wake within 4 minutes of
+  that Sleep also runs `daex cloud unfreeze`: the brain can't notice so short a
+  sleep on its own, so this ends the freeze and counts as its wake
+  (`noteUnfrozen`: queue, timers, pings).
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key

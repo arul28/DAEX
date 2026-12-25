@@ -82,7 +82,7 @@ export async function noteIdleRefused(env: CloudEnv, computer: Pick<ComputerRow,
   await powerLogStatement(env, computer, IDLE_REFUSED_ACTION, cause, now).run();
 }
 
-/** The power log action of an idle sleep the server woke again for a message; its reason is the message id. */
+/** The power log action of a sleep (idle, or the person's) the server woke again for a message; its reason is the message id. */
 export const IDLE_REWOKEN_ACTION = "idle_sleep_rewoken";
 
 /**
@@ -95,20 +95,30 @@ export const IDLE_REWOKEN_ACTION = "idle_sleep_rewoken";
  * then follows the queue's own rules. A chat's queued message
  * (`cloud_chat_messages`, not one a move holds), or a message the person added
  * to a launch for this computer (`cloud_launch_messages` after its first).
+ *
+ * `personSleep`: the person's own Sleep. Only a message sent after they pressed
+ * it wakes the computer again; one from before waits for the next wake. One the
+ * computer had just claimed counts too: its freeze refused it.
  */
-export async function queuedDuringIdleSleep(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "user_id">, now: number): Promise<string | null> {
+export async function queuedDuringSleep(
+  env: CloudEnv,
+  computer: Pick<ComputerRow, "instance_id" | "user_id">,
+  now: number,
+  options: { personSleep?: boolean } = {},
+): Promise<string | null> {
+  const states = options.personSleep ? "('queued', 'sending')" : "('queued')";
   const row = await env.DB.prepare(`
     select message_id from (
       select message_id, created_at from cloud_chat_messages
-      where instance_id = ?1 and user_id = ?2 and via_launch = 0 and state = 'queued' and created_at >= ?3
+      where instance_id = ?1 and user_id = ?2 and via_launch = 0 and state in ${states} and created_at >= ?3
         and not ${MOVE_HOLDS_MESSAGES_SQL}
       union all
       select lm.message_id, lm.created_at from cloud_launch_messages lm join cloud_launches l on l.launch_id = lm.launch_id
-      where l.instance_id = ?1 and lm.user_id = ?2 and lm.seq > 1 and lm.state = 'queued' and lm.created_at >= ?3
+      where l.instance_id = ?1 and lm.user_id = ?2 and lm.seq > 1 and lm.state in ${states} and lm.created_at >= ?3
     ) as m
     where not exists (select 1 from cloud_power_log p where p.instance_id = ?1 and p.action = '${IDLE_REWOKEN_ACTION}' and p.reason = m.message_id and p.created_at >= ?3)
     order by created_at limit 1
-  `).bind(computer.instance_id, computer.user_id, now - IDLE_RECENT_USE_MS).first<{ message_id: string }>();
+  `).bind(computer.instance_id, computer.user_id, options.personSleep ? now : now - IDLE_RECENT_USE_MS).first<{ message_id: string }>();
   return row?.message_id ?? null;
 }
 

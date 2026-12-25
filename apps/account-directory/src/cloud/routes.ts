@@ -74,7 +74,7 @@ import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, 
 import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
-import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
+import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringSleep } from "./idleSleep";
 import {
   CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_BLOCKED_READ_ROUTES,
@@ -1304,6 +1304,28 @@ async function goBackOnWake(
   return null;
 }
 
+/** A wake waits for this one command, so its limit is short: without it the freeze still ends on its own. */
+const UNFREEZE_AT_WAKE_TIMEOUT_MS = 10_000;
+/**
+ * How soon after the person's Sleep a wake still has to tell the computer. Its
+ * brain notices a sleep only by a gap of about 2.5 minutes between its checks,
+ * and the prepare before the sleep takes up to a minute.
+ */
+const PERSON_SLEEP_UNSEEN_MS = 4 * 60_000;
+
+/**
+ * Whether the person's own Sleep put the computer to rest only minutes ago.
+ * Its freeze can still hold after the wake (up to 30 s of its own clock), and
+ * its brain can't notice so short a sleep. It would refuse the message or the
+ * answer it was woken for, and not look at its queue and timers.
+ */
+async function personSleptJustNow(env: CloudEnv, computer: ComputerRow, now: number): Promise<boolean> {
+  if (isMacRow(computer) || computer.status !== "sleeping" || now - computer.status_changed_at > PERSON_SLEEP_UNSEEN_MS) return false;
+  const last = await env.DB.prepare("select reason from cloud_power_log where instance_id = ? and action = 'sleep' order by created_at desc, id desc limit 1")
+    .bind(computer.instance_id).first<{ reason: string | null }>();
+  return last?.reason === "user";
+}
+
 /**
  * Wakes a computer, updating a resting Linux computer to its channel's checked
  * automatic image (`auto_update_<channel>`) first when behind. Updating on
@@ -1389,8 +1411,11 @@ async function wakeOrUpdateComputer(
       }
     }
   }
+  // Read before the status write below changes the row.
+  const sleptBriefly = await personSleptJustNow(env, computer, now);
   const status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
   await recordStatus(env, computer, status, now, wakeReason);
+  if (sleptBriefly && isMeteredStatus(status)) await unfreezeComputer(provider, computer.instance_id, UNFREEZE_AT_WAKE_TIMEOUT_MS);
   return { status, updated: false };
 }
 
@@ -2131,9 +2156,9 @@ const REWAKE_STATE_WAIT_MS = 2_000;
 const REWAKE_STATE_TRIES = 8;
 
 /**
- * After the computer's own idle sleep: a message queued for it during the
- * sleep (`queuedDuringIdleSleep`) found the computer still running, so the
- * queue only asked it to drain, and its freeze before the sleep refused that.
+ * After the computer's own idle sleep, or the person's Sleep: a message queued
+ * for it during the sleep (`queuedDuringSleep`) found the computer still
+ * running, so the queue only asked it to drain, and its freeze refused that.
  * The server wakes it again, once for that message: a real wake (a `wake`
  * row, the idle count starts over), and its brain drains the queue at the
  * wake. On Linux the start waits until the provider has the computer asleep,
@@ -2143,8 +2168,8 @@ const REWAKE_STATE_TRIES = 8;
  * `startMac` holds until the save is done (the tick starts it), and the new
  * session's brain drains at its start.
  */
-async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<void> {
-  const messageId = await queuedDuringIdleSleep(env, computer, now);
+async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number, options: { personSleep?: boolean } = {}): Promise<void> {
+  const messageId = await queuedDuringSleep(env, computer, now, options);
   if (!messageId) return;
   const current = await ownedComputer(env, computer.user_id, computer.instance_id);
   // Still running per the server (the provider refused the sleep), or deleted meanwhile: the brain drains it.
@@ -2174,6 +2199,22 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   // The brain drains at the wake too; this covers an image whose brain doesn't.
   // When an image update started on wake, the freshly booted brain drains on start.
   if (!mac && !woken.updated) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+}
+
+/** `rewakeForQueuedMessage` after the sleep's answer went out: its drain met the computer's freeze, so it wakes again. */
+async function rewakeAfterSleep(
+  env: CloudEnv,
+  computer: ComputerRow,
+  provider: CloudProvider,
+  now: number,
+  waitUntil: CloudWaitUntil | undefined,
+  options: { personSleep?: boolean } = {},
+): Promise<void> {
+  const rewake = rewakeForQueuedMessage(env, computer, provider, now, options).catch((error: unknown) => {
+    reportCloudFailure("cloud.idle_sleep_rewake_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+  });
+  if (waitUntil) waitUntil(rewake);
+  else await rewake;
 }
 
 /**
@@ -2853,7 +2894,11 @@ function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
 }
 
 const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext) => Promise<Response>> = {
-  "POST sleep": (_request, env, computer, provider, { now }) => handleSleepLike(env, computer, provider, now, "user"),
+  "POST sleep": async (_request, env, computer, provider, { now, waitUntil }) => {
+    const slept = await handleSleepLike(env, computer, provider, now, "user");
+    await rewakeAfterSleep(env, computer, provider, now, waitUntil, { personSleep: true });
+    return slept;
+  },
   // The computer's own sleep. `backupReportId` names the backup report it made just before: it rests with those backups.
   "POST idle": async (request, env, computer, provider, { now, waitUntil }) => {
     const body = await readJson(request).catch(() => null);
@@ -2865,12 +2910,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
       return fail("computer_busy", "This computer just got work, so it stays awake for now.", 409);
     }
     const slept = await handleSleepLike(env, computer, provider, now, "idle_request", reportId);
-    // A message queued while the provider put it to sleep: its drain met the computer's freeze, so it wakes again.
-    const rewake = rewakeForQueuedMessage(env, computer, provider, now).catch((error: unknown) => {
-      reportCloudFailure("cloud.idle_sleep_rewake_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    });
-    if (waitUntil) waitUntil(rewake);
-    else await rewake;
+    await rewakeAfterSleep(env, computer, provider, now, waitUntil);
     return slept;
   },
   "POST start": async (request, env, computer, provider, ctx) =>

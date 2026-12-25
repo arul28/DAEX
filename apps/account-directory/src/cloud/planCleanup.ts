@@ -793,16 +793,17 @@ export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, c
 }
 
 /**
- * Ends the freeze of a computer `saveBeforeDelete` prepared for a delete that
- * now does not happen, so it takes work again at once, not when the freeze
- * runs out (10 minutes). Best effort, and only on a computer that is awake:
+ * Ends the freeze of a computer: `saveBeforeDelete` prepared it for a delete
+ * that now does not happen, its sleep failed, or it woke right after the
+ * person's Sleep. It takes work again at once, not when the freeze runs out
+ * (10 minutes for a delete). Best effort, and only on a computer that is awake:
  * exec wakes a sleeping computer, and a sleeping one does no work.
  */
-export async function unfreezeComputer(provider: CloudProvider, instanceId: string): Promise<void> {
+export async function unfreezeComputer(provider: CloudProvider, instanceId: string, timeoutMs: number = UNFREEZE_TIMEOUT_MS): Promise<void> {
   try {
     const instance = await provider.getInstance(instanceId);
     if (!isMeteredStatus(instance.status)) return;
-    const result = await provider.exec(instanceId, UNFREEZE_COMMAND, UNFREEZE_TIMEOUT_MS);
+    const result = await provider.exec(instanceId, UNFREEZE_COMMAND, timeoutMs);
     logCloud("cloud.delete_freeze_ended", { instanceId, exitCode: result.exitCode });
   } catch (error) {
     // The freeze ends on its own.
