@@ -188,15 +188,26 @@ async function savedRows(env: CloudEnv, userId: string, machineKey: string | nul
   return { chats: chats.results ?? [], sessions: sessions.results ?? [] };
 }
 
-/** The live computers that hold any of these sessions now, for ones whose named computer is gone: a lane moves to a new one with its chats. */
+/**
+ * The live computers that hold any of these sessions now, for ones whose named computer is gone: one that saved them
+ * too, as a lane moves with its chats, or the one that took a saved copy's computer's place in a size change
+ * (`cloud_computer_moves`) and has not saved them yet. One with later work on the old one never went along.
+ */
 async function movedTo(env: CloudEnv, userId: string, sessionIds: string[]): Promise<Map<string, string>> {
-  const ids = JSON.stringify(sessionIds);
   const rows = (await env.DB.prepare(`
-    select s.id, c.machine_key from (
-      select chat_id as id, machine_key from cloud_chat_copies where user_id = ? and chat_id in (select value from json_each(?))
-      union select session_id, machine_key from cloud_session_copies where user_id = ? and session_id in (select value from json_each(?))
-    ) s join cloud_computers c on c.user_id = ? and lower(c.machine_key) = lower(s.machine_key) and c.deleted_at is null and c.mac_delete_after_save_at is null
-  `).bind(userId, ids, userId, ids, userId).all<{ id: string; machine_key: string }>()).results ?? [];
+    with recursive held(id, instance_id, machine_key, worked_at) as (
+      select chat_id, instance_id, machine_key, coalesce(last_activity_at, 0) from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+      union
+      select session_id, instance_id, machine_key, coalesce(last_activity_at, 0) from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
+      union
+      select held.id, m.target_instance_id, null, held.worked_at from held
+      join cloud_computer_moves m on m.source_instance_id = held.instance_id and m.user_id = ?1
+      where held.worked_at <= m.created_at
+    )
+    select distinct held.id, c.machine_key from held
+    join cloud_computers c on c.user_id = ?1 and c.machine_key is not null and c.deleted_at is null and c.mac_delete_after_save_at is null
+      and (c.instance_id = held.instance_id or lower(c.machine_key) = lower(held.machine_key))
+  `).bind(userId, JSON.stringify(sessionIds)).all<{ id: string; machine_key: string }>()).results ?? [];
   return new Map(rows.map((row) => [row.id, row.machine_key]));
 }
 
@@ -238,7 +249,7 @@ async function handleEdit(
       const done = await editDelete(env, userId, computer, key, ids, edit.deleted, now, runtime);
       changed.push(...done.changed);
       if (done.notReleased) notReleased = true;
-    } else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
+    } else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now, key !== machineKey));
     if (computer && edit.deleted !== false) nudge(computer);
   }
   logCloud("cloud.sessions_edited", { userId, machineKey, fields: Object.keys(edit).join(","), requested: sessionIds.length, changed: changed.length, moved: moved.size });
@@ -346,8 +357,9 @@ async function writeEdits(env: CloudEnv, keys: UserKeys, userId: string, machine
 }
 
 /** Renames, pins, snoozes, groups or settles sessions of one computer; null when it is gone and only their copies are left. */
-async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, computer: ComputerRow | null, machineKey: string, sessionIds: string[], edit: CloudSessionEdit, now: number): Promise<string[]> {
-  const { chats, sessions } = await savedRows(env, userId, computer ? machineKey : null, sessionIds);
+async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, computer: ComputerRow | null, machineKey: string, sessionIds: string[], edit: CloudSessionEdit, now: number, moved: boolean): Promise<string[]> {
+  // Moved here from a computer that is gone: until this one saves them, the lists show the copies that one left.
+  const { chats, sessions } = await savedRows(env, userId, computer && !moved ? machineKey : null, sessionIds);
   const settledAt = edit.settled === undefined ? undefined : edit.settled ? now : 0;
   const text: EditText = {
     ...(edit.title !== undefined ? { title: edit.title } : {}),
@@ -363,8 +375,9 @@ async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, compu
   const patchOf = (id: string) => async (): Promise<SummaryPatch> => (computer ? await pendingValues(env, keys, userId, machineKey, id) : patch);
   // The computer hears of it before the saved row shows it, so a change a client sees is never one the computer misses.
   if (computer) await writeEdits(env, keys, userId, machineKey, sessionIds, text, edit, settledAt, now);
-  if (settledAt !== undefined && computer) await showPendingSettles(env, userId, machineKey, chats.map((row) => row.chat_id));
-  else if (settledAt !== undefined && chats.length) {
+  if (settledAt !== undefined && computer) {
+    await showPendingSettles(env, userId, machineKey, chats.map((row) => row.chat_id), [...new Set(chats.map((row) => row.machine_key))]);
+  } else if (settledAt !== undefined && chats.length) {
     await env.DB.prepare("update cloud_chat_copies set settled_at = ? where user_id = ? and machine_key in (select value from json_each(?)) and chat_id in (select value from json_each(?))")
       .bind(settledAt || null, userId, JSON.stringify([...new Set(chats.map((row) => row.machine_key))]), JSON.stringify([...new Set(chats.map((row) => row.chat_id))])).run();
   }

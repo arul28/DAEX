@@ -482,6 +482,94 @@ describe("one thing at a time on a computer", () => {
     expect((await ask(action, body)).status).toBe(200);
   });
 
+  it("an app's own move that never closed its old computer says where the chats are now, also when the provider lost that computer", async () => {
+    const chatsLiveOn = async () => (await (await harness.send(OWNER, "GET", "/cloud/instances")).json() as { data: Array<{ id: string; runnerChatInstanceIds?: string[] }> })
+      .data.find((row) => row.id === "borrowed123")?.runnerChatInstanceIds?.sort();
+    seedMedium({ machine_key: "mk_source", created_at: NOW - DAY });
+    seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", moving_from: INSTANCE, created_at: NOW - 3 * HOUR });
+    provide(harness, TARGET);
+    other({ instance_id: "borrowed123", created_at: NOW - DAY });
+    provide(harness, "borrowed123");
+    harness.insert("cloud_chat_runners", { user_id: OWNER, chat_id: "chat-1", instance_id: "borrowed123", created_at: NOW });
+    const save = (chatId: string) => harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk_source", chat_id: chatId, instance_id: INSTANCE, r2_key: `chats/u/${chatId}`, last_activity_at: NOW - HOUR, updated_at: NOW });
+    save("chat-1");
+    expect(await chatsLiveOn()).toEqual([INSTANCE]);
+
+    // A server's move that failed left its lane on the old computer: nothing took its place.
+    live("move", { source_instance_id: INSTANCE, target_instance_id: TARGET, state: "failed", step: "end" });
+    await harness.tick();
+    expect([computer(harness, TARGET).moving_from, await chatsLiveOn()]).toEqual([null, [INSTANCE]]);
+    harness.exec("delete from cloud_jobs");
+    harness.exec("update cloud_computers set moving_from = ? where instance_id = ?", INSTANCE, TARGET);
+    clock += 16 * MINUTE;
+    await harness.tick();
+    expect(computer(harness, TARGET).moving_from).toBeNull();
+    expect(await chatsLiveOn()).toEqual([INSTANCE, TARGET].sort());
+
+    // The other end: the provider lost the old computer while the move still ran, with a delete it never read.
+    harness.exec("delete from cloud_computer_moves");
+    harness.exec("update cloud_computers set moving_from = ?, created_at = ? where instance_id = ?", INSTANCE, NOW, TARGET);
+    save("chat-2");
+    const setDeleted = async (deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: ["chat-2"], edit: { deleted } })).json();
+    expect(await setDeleted(true)).toEqual({ ok: true, sessionIds: ["chat-2"] });
+    harness.net.instances.delete(INSTANCE);
+    await harness.tick();
+    expect(computer(harness).deleted_at).not.toBeNull();
+    expect(await chatsLiveOn()).toEqual([TARGET]);
+    expect(await setDeleted(false)).toEqual({ ok: true, sessionIds: ["chat-2"] });
+  });
+
+  it.each<["deleted" | "freed" | "lost", string]>([
+    ["deleted", TARGET], ["freed", TARGET], ["lost", TARGET], ["deleted", "later123"],
+  ])("after a size change that left both computers, each chat goes with the one it works on (the old one is %s, the new one is %s)", async (end, holder) => {
+    seedMedium({ machine_key: "mk_source", lane_id: "lane-1", lane_name: "Widgets", lane_project_origin: "github.com/acme/widgets", lane_branch: "widgets", created_at: NOW - DAY });
+    seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", lane_id: "lane-1", moving_from: INSTANCE, created_at: NOW - 3 * HOUR });
+    provide(harness, TARGET);
+    // One chat went along; the other started on the old computer after the change, in a new lane.
+    for (const [chatId, borrowed, laneId, workedAt] of [["went-along", "borrowed1", "lane-1", NOW - HOUR], ["stayed", "borrowed2", "lane-2", NOW + HOUR]] as const) {
+      other({ instance_id: borrowed, created_at: NOW - DAY });
+      provide(harness, borrowed);
+      harness.insert("cloud_chat_runners", { user_id: OWNER, chat_id: chatId, instance_id: borrowed, created_at: NOW });
+      harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk_source", chat_id: chatId, instance_id: INSTANCE, lane_id: laneId, r2_key: `chats/u/${chatId}`, last_activity_at: workedAt, updated_at: NOW });
+    }
+    const edits = async (sessionId: string, deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: [sessionId], edit: { deleted } })).json();
+    const borrowedLeft = () => ["borrowed1", "borrowed2"].filter((id) => computer(harness, id).deleted_at == null);
+    await harness.tick();
+    // The server writes a settle on the saved copy: that is no work on the old computer.
+    expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "went-along", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
+    if (holder !== TARGET) {
+      // The new computer changed its size too, and went.
+      other({ instance_id: holder, machine_key: "mk_later", lane_id: "lane-1", created_at: NOW });
+      provide(harness, holder);
+      harness.insert("cloud_computer_moves", { source_instance_id: TARGET, target_instance_id: holder, user_id: OWNER, created_at: clock + HOUR });
+      harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, TARGET);
+      harness.net.instances.delete(TARGET);
+    }
+
+    if (end === "lost") {
+      harness.net.instances.delete(INSTANCE);
+      await harness.tick();
+    } else expect((await ask("delete", end === "freed" ? { keepLane: { branchRef: "widgets" } } : { reason: "user" })).status).toBe(200);
+    expect(computer(harness).deleted_at).not.toBeNull();
+    // Deleted by the person, the old one takes what stayed with it. The new one has saved nothing yet: its chats are still listed, and still have what they borrowed.
+    const stays = end === "deleted" ? [] : ["stayed"];
+    expect(harness.rows("select session_id, machine_key from cloud_session_edits order by session_id")).toEqual([
+      ...stays.flatMap((id) => [{ session_id: id, machine_key: "mk_source" }, { session_id: `${id}-agent`, machine_key: "mk_source" }]),
+      { session_id: "went-along", machine_key: computer(harness, holder).machine_key },
+    ]);
+    expect(harness.rows<{ chat_id: string }>("select chat_id from cloud_chat_copies order by chat_id").map((row) => row.chat_id)).toEqual([...stays, "went-along"]);
+    expect(borrowedLeft()).toEqual(end === "deleted" ? ["borrowed1"] : ["borrowed1", "borrowed2"]);
+    // Only what the new computer took along goes on there.
+    expect([(await edits("went-along", true) as { ok: boolean }).ok, (await edits("stayed", true) as { error?: { code: string } }).error?.code]).toEqual([true, "computer_gone"]);
+    await edits("went-along", false);
+
+    expect((await ask("delete", { reason: "user" }, holder)).status).toBe(200);
+    expect(borrowedLeft()).toEqual(end === "deleted" ? [] : ["borrowed2"]);
+  });
+
   it("a move makes its new computer only once a disk grow it let through is over", async () => {
     seedLarge(10);
     expect((await start()).status).toBe(201);

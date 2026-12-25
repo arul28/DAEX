@@ -84,6 +84,7 @@ import {
   EMPTY_WORK_GROUP_FOCUS,
   EMPTY_WORK_SEEN_AT,
   appendFocusQueueSlices,
+  collectNestedOwnedByRoots,
   collectOwnedOutsideLaneIds,
   collectWorkGroupFocus,
   countDoneAgentSessions,
@@ -156,12 +157,10 @@ import {
   type HandoffLaunchJob,
 } from "../../lib/handoffLaunchJobs";
 import {
-  attachedShellNestParentId,
   isWorkAgentSession,
   nestedSubagentMark,
   parentsWithAnyBusySubagents,
   buildWorkNesting,
-  unwrapParentSessionId,
   type NestedSubagentMark,
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
@@ -2478,11 +2477,14 @@ export const SessionListPane = React.memo(function SessionListPane({
     return map;
   }, [clockSessionById, foreignRows, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead]);
   /**
-   * Sessions drawn outside their ungrouped lane in By-Lane mode: active Leads
-   * on the top Leads shelf, top-level Workstream Group members, and every
-   * nested subagent or attached shell filed under either one. Evaluated from
-   * the unfiltered roster so ungrouped lane quietness, Working folding, and
-   * Focus queue never leak Workstream Group or Lead activity into the lane.
+   * Lane-shape ownership: sessions drawn outside their ungrouped lane in
+   * By-Lane mode — active Leads on the top Leads shelf, top-level Workstream
+   * Group members, and nested subagents or attached shells filed under any
+   * unarchived, unhidden Workstream Group member or Lead (including quiet
+   * settled/snoozed parents). Evaluated from the unfiltered roster and
+   * decoupled from `foldBusyLanesActive` so ungrouped lane quietness, Working
+   * folding, and shelving never leak Workstream Group or Lead activity into
+   * the lane.
    */
   const prevUnfilteredOwnedOutsideLaneIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
   const unfilteredOwnedOutsideLaneIds = useMemo<ReadonlySet<string>>(() => {
@@ -2948,6 +2950,55 @@ export const SessionListPane = React.memo(function SessionListPane({
   ]);
 
   /**
+   * Focus-slice ownership: narrows `unfilteredOwnedOutsideLaneIds` for Focus
+   * queue slicing by gating nested Workstream Group ownership on live roots in
+   * `unfilteredWorkGroupFocus.allSessionIds` (and active Leads). Rows owned
+   * outside their lane by a quiet or remote-nested parent stay in
+   * `unfilteredOwnedOutsideLaneIds \ unfilteredFocusOwnedOutsideLaneIds` and
+   * are rescued via `selectFocusQueueSlices`'s `rescuedNested` slice so an
+   * asking remote shell is never dropped when unrelated work folds its lane.
+   */
+  const prevFocusOwnedOutsideLaneIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const unfilteredFocusOwnedOutsideLaneIds = useMemo<ReadonlySet<string>>(() => {
+    if (!foldBusyLanesActive) {
+      prevFocusOwnedOutsideLaneIdsRef.current = EMPTY_STRING_SET;
+      return EMPTY_STRING_SET;
+    }
+    const owned = new Set<string>();
+    const liveGroupRootIds = unfilteredWorkGroupFocus.allSessionIds;
+    const collectOwned = (
+      sessions: readonly TerminalSessionSummary[],
+      nesting: WorkNesting<TerminalSessionSummary> | undefined,
+    ) => collectOwnedOutsideLaneIds({
+      sessions,
+      nesting,
+      activeLeadIds: unfilteredActiveLeadIdSet,
+      sessionById: clockSessionById,
+      liveGroupRootIds,
+      into: owned,
+    });
+    collectOwned(allSessionsUnfiltered, unfilteredNesting);
+    for (const row of foreignRows) {
+      collectOwned(row.sessions, unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`));
+    }
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevFocusOwnedOutsideLaneIdsRef.current, next)) {
+      return prevFocusOwnedOutsideLaneIdsRef.current;
+    }
+    prevFocusOwnedOutsideLaneIdsRef.current = next;
+    return next;
+  }, [
+    allSessionsUnfiltered,
+    clockSessionById,
+    foldBusyLanesActive,
+    foreignRows,
+    unfilteredActiveLeadIdSet,
+    unfilteredForeignNestingByCompositeId,
+    unfilteredNesting,
+    unfilteredWorkGroupFocus.allSessionIds,
+  ]);
+
+  /**
    * Sessions belonging to unfolded Workstream Groups (including nested
    * subagents/shells filed under them) so Focus Queue evaluates them
    * independently of their underlying ungrouped lanes.
@@ -2959,31 +3010,25 @@ export const SessionListPane = React.memo(function SessionListPane({
       prevUnfoldedGroupOwnedIdsRef.current = EMPTY_STRING_SET;
       return EMPTY_STRING_SET;
     }
-    const owned = new Set<string>(unfoldedRoots);
-    const collectNested = (
-      sessions: readonly TerminalSessionSummary[],
-      nesting: WorkNesting<TerminalSessionSummary> | undefined,
-    ) => {
-      const excluded = nesting?.excludedTopLevelIds;
-      const nestedToRoot = nesting?.nestedChildToRootParentId;
-      if (!excluded || excluded.size === 0 || !nestedToRoot) return;
-      for (const session of sessions) {
-        if (!excluded.has(session.id) || unfilteredActiveLeadIdSet.has(session.id)) continue;
-        const rootParentId = unwrapParentSessionId(
-          nestedToRoot.get(session.id) ?? attachedShellNestParentId(session, nestedToRoot),
-        );
-        if (rootParentId && unfoldedRoots.has(rootParentId)) owned.add(session.id);
-      }
-    };
-    collectNested(allSessionsUnfiltered, unfilteredNesting);
-    for (const row of foreignRows) {
-      collectNested(row.sessions, unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`));
-    }
-    if (sameStringSet(prevUnfoldedGroupOwnedIdsRef.current, owned)) {
+    const owned = new Set<string>();
+    collectNestedOwnedByRoots({
+      rosters: [
+        { sessions: allSessionsUnfiltered, nesting: unfilteredNesting },
+        ...foreignRows.map((row) => ({
+          sessions: row.sessions,
+          nesting: unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`),
+        })),
+      ],
+      rootIds: unfoldedRoots,
+      excludeIds: unfilteredActiveLeadIdSet,
+      into: owned,
+    });
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevUnfoldedGroupOwnedIdsRef.current, next)) {
       return prevUnfoldedGroupOwnedIdsRef.current;
     }
-    prevUnfoldedGroupOwnedIdsRef.current = owned;
-    return owned;
+    prevUnfoldedGroupOwnedIdsRef.current = next;
+    return next;
   }, [
     allSessionsUnfiltered,
     foreignRows,
@@ -3005,31 +3050,24 @@ export const SessionListPane = React.memo(function SessionListPane({
       prevActiveLeadOwnedIdsRef.current = EMPTY_STRING_SET;
       return EMPTY_STRING_SET;
     }
-    const owned = new Set<string>(unfilteredActiveLeadIdSet);
-    const collectNested = (
-      sessions: readonly TerminalSessionSummary[],
-      nesting: WorkNesting<TerminalSessionSummary> | undefined,
-    ) => {
-      const excluded = nesting?.excludedTopLevelIds;
-      const nestedToRoot = nesting?.nestedChildToRootParentId;
-      if (!excluded || excluded.size === 0 || !nestedToRoot) return;
-      for (const session of sessions) {
-        if (!excluded.has(session.id) || owned.has(session.id)) continue;
-        const rootParentId = unwrapParentSessionId(
-          nestedToRoot.get(session.id) ?? attachedShellNestParentId(session, nestedToRoot),
-        );
-        if (rootParentId && unfilteredActiveLeadIdSet.has(rootParentId)) owned.add(session.id);
-      }
-    };
-    collectNested(allSessionsUnfiltered, unfilteredNesting);
-    for (const row of foreignRows) {
-      collectNested(row.sessions, unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`));
-    }
-    if (sameStringSet(prevActiveLeadOwnedIdsRef.current, owned)) {
+    const owned = new Set<string>();
+    collectNestedOwnedByRoots({
+      rosters: [
+        { sessions: allSessionsUnfiltered, nesting: unfilteredNesting },
+        ...foreignRows.map((row) => ({
+          sessions: row.sessions,
+          nesting: unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`),
+        })),
+      ],
+      rootIds: unfilteredActiveLeadIdSet,
+      into: owned,
+    });
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevActiveLeadOwnedIdsRef.current, next)) {
       return prevActiveLeadOwnedIdsRef.current;
     }
-    prevActiveLeadOwnedIdsRef.current = owned;
-    return owned;
+    prevActiveLeadOwnedIdsRef.current = next;
+    return next;
   }, [
     allSessionsUnfiltered,
     foreignRows,
@@ -3050,13 +3088,14 @@ export const SessionListPane = React.memo(function SessionListPane({
   const focusQueueBuckets = useMemo(() => {
     if (!foldBusyLanesActive) return EMPTY_FOCUS_BUCKETS;
     const laneWaiting = (laneId: string) => lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)) !== null;
-    const { ungrouped, unfoldedGroup, leads } = selectFocusQueueSlices({
+    const { ungrouped, unfoldedGroup, leads, rescuedNested } = selectFocusQueueSlices({
       sessions: allSessions,
-      excludedFromUngroupedIds: unfilteredOwnedOutsideLaneIds,
+      excludedFromUngroupedIds: unfilteredFocusOwnedOutsideLaneIds,
+      laneOwnedOutsideIds: unfilteredOwnedOutsideLaneIds,
       unfoldedGroupIds: unfilteredUnfoldedGroupOwnedIds,
       activeLeadOwnedIds: unfilteredActiveLeadOwnedIds,
     });
-    if (ungrouped.length + unfoldedGroup.length + leads.length === 0) return EMPTY_FOCUS_BUCKETS;
+    if (ungrouped.length + unfoldedGroup.length + leads.length + rescuedNested.length === 0) return EMPTY_FOCUS_BUCKETS;
     const base = ungrouped.length > 0
       ? workFocusQueueBuckets({
           sessions: ungrouped,
@@ -3071,7 +3110,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       : EMPTY_FOCUS_BUCKETS;
     return appendFocusQueueSlices({
       base,
-      slices: [unfoldedGroup, leads],
+      slices: [unfoldedGroup, leads, rescuedNested],
       filingBuckets: localEffectiveFilingBuckets,
       laneWaiting,
       seenAtBySessionId: workSeenAtBySessionId,
@@ -3087,6 +3126,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     foldedLaneIds,
     prsByLaneId,
     unfilteredActiveLeadOwnedIds,
+    unfilteredFocusOwnedOutsideLaneIds,
     unfilteredNesting.excludedTopLevelIds,
     unfilteredOwnedOutsideLaneIds,
     unfilteredUnfoldedGroupOwnedIds,
@@ -6180,7 +6220,8 @@ export const SessionListPane = React.memo(function SessionListPane({
     seenAtBySessionId: workSeenAtBySessionId,
     busySubagentParentIds,
     excludedSessionIds: unfilteredWorkGroupFocus.foldedSessionIds,
-    excludedFromUngroupedLaneIds: unfilteredOwnedOutsideLaneIds,
+    excludedFromUngroupedLaneIds: unfilteredFocusOwnedOutsideLaneIds,
+    laneOwnedOutsideLaneIds: unfilteredOwnedOutsideLaneIds,
     unfoldedGroupSessionIds: unfilteredUnfoldedGroupOwnedIds,
     activeLeadSessionIds: unfilteredActiveLeadOwnedIds,
     nowMs: stallNowMs,

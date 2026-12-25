@@ -381,6 +381,59 @@ describe("Cursor SDK policy", () => {
     });
   });
 
+  // macOS opens `/var/x` as `/private/var/x`, and a person can open a project through a link.
+  it("judges a path by its real place when the lane and the call name one folder in two ways", () => {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const real = path.join(fs.realpathSync.native(root), "lane");
+      const link = path.join(root, "link");
+      fs.mkdirSync(path.join(real, ".daex", "secrets"), { recursive: true });
+      fs.mkdirSync(path.join(root, "outside"));
+      fs.symlinkSync(real, link, "junction");
+      for (const [laneRoot, cwd] of [[real, link], [link, real]] as const) {
+        const answer = (tool: string, file: string) =>
+          evaluateCursorSdkHook({
+            request: { ...summarizeCursorHook({ toolName: tool, toolInput: { path: file } }, laneRoot), cwd },
+            policy: resolveCursorSdkPolicy({ cursorModeId: "agent" }),
+            laneRoot,
+          });
+        expect([answer("read", "src/a.ts"), answer("read", path.join(cwd, "src", "a.ts"))]).toEqual(["allow", "allow"]);
+        expect([
+          answer("read", ".daex/secrets/key"), answer("read", path.join(cwd, ".DAEX", "secrets", "key")),
+          answer("read", path.join(root, "outside", "a.ts")), answer("read", "../outside/a.ts"),
+        ]).toEqual(["deny", "deny", "deny", "deny"]);
+        // The lane's own folder can be a link, and its files stay in it.
+        expect([answer("write", path.join(cwd, "src", "a.ts")), answer("delete", laneRoot)]).toEqual(["ask", "ask"]);
+      }
+    });
+  });
+
+  it("lets a call read through a link outside the lane, and never change that link", () => {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const laneRoot = path.join(root, "lane");
+      fs.mkdirSync(path.join(laneRoot, "src"), { recursive: true });
+      fs.mkdirSync(path.join(laneRoot, ".daex", "secrets"), { recursive: true });
+      const [outside, secret] = [path.join(root, "outside"), path.join(laneRoot, ".daex", "secrets", "link")];
+      for (const link of [outside, secret]) fs.symlinkSync(path.join(laneRoot, "src"), link, "junction");
+      const answer = (tool: string, input: Record<string, unknown>) => decide("agent", tool, input, { laneRoot }).decision;
+      expect(answer("read", { path: path.join(outside, "a.ts") })).toBe("allow");
+      expect([
+        answer("delete", { path: outside }), answer("shell", { command: `rm ${outside}` }), answer("shell", { command: `mv src ${outside}` }),
+        answer("read", { path: secret }), answer("delete", { path: secret }),
+      ]).toEqual(["deny", "deny", "deny", "deny", "deny"]);
+      // A call can run in the folder that such a link names.
+      const app = path.join(root, "app");
+      fs.symlinkSync(laneRoot, app, "junction");
+      expect([
+        answer("shell", { command: `cd ${app} && npm test` }), answer("shell", { command: `cd src; git -C ${app} commit -m x` }),
+        answer("shell", { command: "npm test", workingDirectory: app }),
+      ]).toEqual(["ask", "ask", "ask"]);
+      expect([
+        answer("shell", { command: `cd ${app} && rm ${app}` }), answer("shell", { command: `cd $(rm ${app})` }), answer("shell", { command: `rm cd ${app}` }),
+        answer("shell", { command: `git -C ${app} mv src ${outside}` }), answer("shell", { command: `cd ${secret}` }), answer("shell", { command: `cd ${root}` }),
+      ]).toEqual(["deny", "deny", "deny", "deny", "deny", "deny"]);
+    });
+  });
+
   it.skipIf(process.platform === "win32")("denies symlink escapes through paths that appear to be inside the lane", () => {
     withTempRoot("ade-cursor-policy-", (root) => {
       const laneRoot = path.join(root, "lane");

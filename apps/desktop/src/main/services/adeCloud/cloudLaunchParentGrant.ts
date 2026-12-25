@@ -36,6 +36,8 @@ export type CloudLaunchParentLink = {
   started(launch: ChatLaunchSnapshot): void;
   /** The launch failed before starting: drop any uncommitted pending link immediately. */
   discard?(): void;
+  /** Synchronous check for whether the parent chat was deleted while pre-start checks (e.g. gitPreflight) ran. */
+  isOrphaned?(): boolean;
 };
 
 /** Returned when a subagent's parent chat is already deleted/gone before launch start, so the host aborts instead of provisioning an orphan computer. */

@@ -5,19 +5,17 @@ import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { AgentChatSessionSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import {
-  adeCloudCloudComputersNow,
   adeCloudInstanceIdForBinding,
   adeCloudInstanceIdForMachine,
   adeCloudLaneComputersNow,
   adeCloudRunnersNow,
   cloudRunnersForChats,
+  subscribeAdeCloudLaneComputers,
   useAdeCloudLaneComputers,
 } from "../../state/adeCloudLaneIndex";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
-import { botsSnapshot } from "../../state/botsStore";
-import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession } from "../../state/cloudSavedChats";
-import { subscribeCloudChatPlaces } from "../../state/knownCloudChat";
+import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 import { personalCallResult } from "../personalChats/personalAgentChatApi";
 
@@ -25,15 +23,17 @@ type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessi
   laneId?: string | null;
 };
 
-/**
- * Chats that own a borrowed computer and are in no list, such as a finished subagent; `readBorrowers` reads them.
- * `instanceId`: the cloud computer that answered, when one did.
- */
-const readRows = new Map<string, { row: SessionLike; instanceId: string | null }>();
+/** Chats that own a borrowed computer, or a parent of one, and are in no list, such as a finished subagent; `readBorrowers` reads them. */
+const readRows = new Map<string, SessionLike>();
 const readListeners = new Set<() => void>();
 const BORROWER_READ_MS = 2_000;
 const MAX_PARENT_STEPS = 4;
-registerAccountOwnedCache("cloud-borrowers", () => readRows.clear());
+/** Grows with each account change: a read that began before it keeps nothing. */
+let accountReads = 0;
+registerAccountOwnedCache("cloud-borrowers", () => {
+  accountReads += 1;
+  readRows.clear();
+});
 
 /** The rows the window's session lists hold, on any machine. */
 function listedSessions(): SessionLike[] {
@@ -51,7 +51,7 @@ function cloudInstanceIdOf(machine: ReturnType<typeof otherMachines>[number]): s
 /** Each chat once: a listed row first, then one read for a question, then what the caller knows. */
 function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): SessionLike[] {
   const byId = new Map<string, SessionLike>();
-  for (const session of [...listedSessions(), ...[...readRows.values()].map((read) => read.row), ...(extraSessions ?? [])]) {
+  for (const session of [...listedSessions(), ...readRows.values(), ...(extraSessions ?? [])]) {
     if (session.id && !byId.has(session.id)) byId.set(session.id, session);
   }
   return [...byId.values()];
@@ -61,43 +61,57 @@ type Bindings = readonly (OpenProjectBinding | null | undefined)[];
 /** The computers whose Chats page holds the chats; null is this window's own. */
 type PersonalMachineIds = readonly (string | null)[];
 
-type BorrowerReader = { instanceId: string | null; read: (chatId: string) => Promise<SessionLike | null> };
+type BorrowerReader = (chatId: string) => Promise<SessionLike | null>;
 
 /** A project's chats, where this binding points. */
 function projectReader(binding: OpenProjectBinding): BorrowerReader {
-  return { instanceId: adeCloudInstanceIdForBinding(binding), read: (chatId) => window.ade.sessions.get(chatId, binding) };
+  return (chatId) => window.ade.sessions.get(chatId, binding);
 }
 
 /** The chats with no project of one computer. It asks for the row alone, so the chat stays as it is. */
 function personalReader(machineId: string | null): BorrowerReader {
-  return {
-    instanceId: machineId ? adeCloudInstanceIdForMachine({ machineKey: machineId, targetId: machineId }) : null,
-    read: async (chatId) => {
-      try {
-        const answer = await window.ade.personalChats.call({ action: "getSummary", args: { sessionId: chatId } }, machineId ? { machineId } : undefined);
-        const chat = personalCallResult<AgentChatSessionSummary | null>(answer);
-        return chat ? { ...chat, id: chat.sessionId } : null;
-      } catch (error) {
-        // A chat of another computer, or of a project.
-        if (/was not found/i.test(error instanceof Error ? error.message : String(error))) return null;
-        throw error;
-      }
-    },
+  return async (chatId) => {
+    try {
+      const answer = await window.ade.personalChats.call({ action: "getSummary", args: { sessionId: chatId } }, machineId ? { machineId } : undefined);
+      const chat = personalCallResult<AgentChatSessionSummary | null>(answer);
+      return chat ? { ...chat, id: chat.sessionId } : null;
+    } catch (error) {
+      // A chat of another computer, or of a project.
+      if (/was not found/i.test(error instanceof Error ? error.message : String(error))) return null;
+      throw error;
+    }
   };
 }
 
+/** The chats a row says are above it. */
+const parentsOf = (row: SessionLike): string[] =>
+  [unwrapParentSessionId(row.orchestrationParentSessionId), row.sideChatParentSessionId].flatMap((parent) => parent || []);
+
+/** These chats, and the parents above them, down to the first ones that no list holds. */
+function unlistedAbove(chatIds: Iterable<string>, listed: ReadonlyMap<string, SessionLike>): string[] {
+  const unlisted: string[] = [];
+  const queue = new Set(chatIds);
+  // A set takes each chat once, and gives the ones added while it is read.
+  for (const id of queue) {
+    const row = listed.get(id);
+    if (row) for (const parent of parentsOf(row)) queue.add(parent);
+    else unlisted.push(id);
+  }
+  return unlisted;
+}
+
 /**
- * Reads the chats that own a borrowed computer and that no list holds (the lists leave out finished subagents), with
- * their parents: on these computers, on the tab's own, and on every other connected one, since a delete takes a chat's
- * subagents wherever they ran. It reads nothing when every owner is listed, wakes no computer and gives up after
+ * Reads the chats that own a borrowed computer, and the parents above them, that no list holds (the lists leave out
+ * finished subagents): on these computers, on the tab's own, and on every other connected one, since a delete takes a
+ * chat's subagents wherever they ran. It reads nothing when every one is listed, wakes no computer and gives up after
  * 2 seconds.
  */
 export async function readBorrowers(bindings: Bindings = [], personalMachineIds: PersonalMachineIds = []): Promise<void> {
   const owners = new Set(adeCloudRunnersNow().map((runner) => runner.chatId));
   if (!owners.size) return;
-  // A row read before may have changed since: only a listed one is known.
-  const listed = new Set(listedSessions().map((session) => session.id));
-  const missing = [...owners].filter((id) => !listed.has(id));
+  // A row read before may have changed since: only a listed one is known, by the row `allKnownSessions` takes.
+  const listed = new Map(listedSessions().reverse().map((session) => [session.id, session]));
+  const missing = unlistedAbove(owners, listed);
   if (!missing.length) return;
   const connected = otherMachines().flatMap((machine) => (machine.online ? [machine.binding] : []));
   const machines = new Map([...bindings, rootAppStoreApi.getState().projectBinding, ...connected]
@@ -105,6 +119,7 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
     .flatMap((binding) => (binding && !isSavedChatsPin(binding) ? [[binding.key, binding] as const] : [])));
   const readers = [...[...machines.values()].map(projectReader), ...[...new Set(personalMachineIds)].map(personalReader)];
   const failed = new Set<BorrowerReader>();
+  const startedIn = accountReads;
   const asked = new Set<string>();
   // Every computer is asked for a parent too: a subagent can run on another one than its parent.
   const ask = async (ids: readonly string[], step: number): Promise<void> => {
@@ -112,16 +127,15 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
     await Promise.all(readers.flatMap((reader) => ids.map(async (id) => {
       let row: SessionLike | null = null;
       try {
-        row = await reader.read(id);
+        row = await reader(id);
       } catch (error) {
         if (!failed.has(reader)) console.warn("[cloud] reading a chat that borrowed a computer failed", error instanceof Error ? error.message : String(error));
         failed.add(reader);
       }
-      if (!row) return;
-      readRows.set(row.id, { row, instanceId: reader.instanceId });
+      if (!row || startedIn !== accountReads) return;
+      readRows.set(row.id, row);
       for (const listener of readListeners) listener();
-      const parents = [unwrapParentSessionId(row.orchestrationParentSessionId), row.sideChatParentSessionId]
-        .flatMap((parent) => (parent && !listed.has(parent) && !asked.has(parent) ? [parent] : []));
+      const parents = unlistedAbove(parentsOf(row), listed).filter((parent) => !asked.has(parent));
       if (parents.length && step < MAX_PARENT_STEPS) await ask(parents, step + 1);
     })));
   };
@@ -131,18 +145,6 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
     new Promise<void>((resolve) => { timer = window.setTimeout(resolve, BORROWER_READ_MS); }),
   ]);
   window.clearTimeout(timer);
-}
-
-/** `readBorrowers` before these cloud computers are deleted: no list holds the chats with no project that live there. */
-export function readBorrowersOnComputers(instanceIds: readonly (string | null | undefined)[]): Promise<void> {
-  return readBorrowers([], personalMachinesOf(instanceIds));
-}
-
-function personalMachinesOf(instanceIds: readonly (string | null | undefined)[]): string[] {
-  return otherMachines().flatMap((machine) => {
-    const instanceId = machine.online ? cloudInstanceIdOf(machine) : null;
-    return machine.targetId && instanceId && instanceIds.includes(instanceId) ? [machine.targetId] : [];
-  });
 }
 
 let reading = false;
@@ -173,27 +175,25 @@ export function readPersonalBorrowersOnce(machineIds: PersonalMachineIds): Promi
 
 function subscribeBorrowers(listener: () => void): () => void {
   readListeners.add(listener);
-  const stop = subscribeCloudChatPlaces(listener);
+  const stops = [subscribeSavedChatLocations, rootAppStoreApi.subscribe, subscribeAdeCloudLaneComputers].map((subscribe) => subscribe(listener));
   return () => {
     readListeners.delete(listener);
-    stop();
+    for (const stop of stops) stop();
   };
 }
 
 /**
  * The sentence for a dialog that draws it itself. It does the same read, and follows what this window learns while the
- * dialog is open: a slow answer, a list that arrives, a computer borrowed meanwhile. `instanceIds`: the cloud
- * computers it deletes.
+ * dialog is open: a slow answer, a list that arrives, a computer borrowed meanwhile.
  */
-export function useBorrowedWarning(bindings: Bindings, warning: () => string | null, instanceIds: readonly (string | null | undefined)[] = []): string | null {
+export function useBorrowedWarning(bindings: Bindings, warning: () => string | null): string | null {
   const { runners } = useAdeCloudLaneComputers();
   const key = [
     ...new Set(bindings.map((binding) => binding?.key ?? "")),
-    ...instanceIds,
     ...new Set(runners.map((runner) => runner.chatId).sort()),
   ].join("|");
   useEffect(() => {
-    void readBorrowers(bindings, personalMachinesOf(instanceIds));
+    void readBorrowers(bindings);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   return useSyncExternalStore(subscribeBorrowers, warning, warning);
@@ -316,33 +316,37 @@ export function borrowedRunnersWarningForLanesAndChats(
 
 const NO_COMPUTERS: ReadonlySet<string> = new Set();
 
-/** The chats that go with these lanes, and all those on these cloud computers. */
+/**
+ * The chats that go with these lanes, and all those on these cloud computers. One that lives on a cloud computer that
+ * stays keeps what it borrowed, so it is left out, whatever this window's lists say of it or of its parent.
+ */
 function chatIdsOfLanes(lanes: ReadonlySet<string>, instanceIds: ReadonlySet<string>, sessions: readonly SessionLike[]): Set<string> {
   const rootIds = [...savedChatIdsForLanes(lanes), ...chatIdsOnComputers(instanceIds)];
   for (const session of sessions) {
     if (session.laneId && lanes.has(session.laneId)) rootIds.push(session.id);
   }
-  return expandWithDescendants(rootIds, sessions, lanes);
+  const chats = expandWithDescendants(rootIds, sessions, lanes);
+  if (!instanceIds.size) return chats;
+  for (const { chatId, chatInstanceIds } of adeCloudRunnersNow()) {
+    if (chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
+  }
+  return chats;
 }
 
-/** Every chat this window knows on these cloud computers: saved copies, listed and read chats, and the scouts that live there. */
+/**
+ * The borrowing chats that live on these cloud computers and on no other, as the server said with the list of
+ * computers, and the ones the window's lists hold there: the server knows a chat after its first turn.
+ */
 function chatIdsOnComputers(instanceIds: ReadonlySet<string>): string[] {
   if (!instanceIds.size) return [];
-  const machineKeys = [...adeCloudCloudComputersNow(), ...adeCloudLaneComputersNow()]
-    .flatMap((computer) => (computer.machineKey && instanceIds.has(computer.instanceId) ? [computer.machineKey] : []));
-  const goes = (instanceId: string | null | undefined) => instanceId != null && instanceIds.has(instanceId);
-  const ids = savedChatIdsForLanes(new Set(), machineKeys);
+  const goes = (instanceId: string | null) => instanceId != null && instanceIds.has(instanceId);
+  const ids = adeCloudRunnersNow().flatMap((runner) => (runner.chatInstanceIds?.length && runner.chatInstanceIds.every(goes) ? [runner.chatId] : []));
   const { projectBinding } = rootAppStoreApi.getState();
   if (projectBinding && goes(adeCloudInstanceIdForBinding(projectBinding))) {
     for (const session of cachedSessionsNow(projectBinding.key)) ids.push(session.id);
   }
   for (const machine of otherMachines()) {
     if (goes(cloudInstanceIdOf(machine))) for (const session of machine.sessions) ids.push(session.id);
-  }
-  for (const { row, instanceId } of readRows.values()) if (goes(instanceId)) ids.push(row.id);
-  for (const { home, status } of botsSnapshot().byId.values()) {
-    if (home?.kind !== "cloud" || !status?.sessionId) continue;
-    if (goes(home.instanceId) || machineKeys.some((key) => sameMachineKey(key, home.machineKey))) ids.push(status.sessionId);
   }
   return ids;
 }
@@ -381,12 +385,11 @@ export function borrowedRunnersWarningForLead(
   return cloudRunnerDeleteSentence(borrowed, borrowed.length === cloudRunnersForChats(own, runners).length ? "chat" : "chats");
 }
 
-/** First-line warning for deleting one or more cloud computers by instance id, with a lane on them or not. */
+/** First-line warning for deleting one or more cloud computers by instance id, with a lane on them or not: the borrowed ones that go besides these. */
 export function borrowedRunnersWarningForCloudInstances(instanceIds: Iterable<string | null | undefined>): string | null {
-  const runners = adeCloudRunnersNow();
-  if (!runners.length) return null;
   const ids = new Set([...instanceIds].flatMap((id) => id?.trim() || []));
-  if (ids.size === 0) return null;
+  const runners = adeCloudRunnersNow().filter((runner) => !ids.has(runner.instanceId));
+  if (!runners.length || ids.size === 0) return null;
   const lanes = new Set(adeCloudLaneComputersNow().filter((computer) => ids.has(computer.instanceId)).map((computer) => computer.laneId));
   const chats = chatIdsOfLanes(lanes, ids, allKnownSessions());
   let subject: CloudRunnerDeleteSubject = ids.size === 1 ? "computer" : "computers";

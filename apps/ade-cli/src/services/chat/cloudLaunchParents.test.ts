@@ -680,40 +680,39 @@ it("cancels an orphaned launch again until DAEX Cloud takes the cancel", async (
   }
 });
 
-it("honors pre-start requestedAt across Lead graduation and aborts host.start before provisioning when orphaned", async () => {
-  const scoutChat = {
-    permissionLevelOf: (id: string) => (id === "scout-1" ? "auto-edit" : null),
-    notifyRemoteChildSpawned: vi.fn(() => true),
-  };
+function makeCloudLaunchHostFixture(
+  recordsDir: string,
+  startLaunch = vi.fn(),
+  gitPreflight: ((originUrl: string) => Promise<{ ok: true; via: "public" }>) = vi.fn(),
+) {
+  setCloudLaneLaunchTransport({ call: vi.fn() });
+  const host = createCloudLaneLaunchBrainHost({
+    base: { api: () => ({ startLaunch }) as never, getAccountToken: async () => "tok" } as never,
+    recordsDir,
+    logger: { info: vi.fn(), warn: vi.fn() },
+    gitPreflight,
+  });
+  const startSubagent = (launchId: string, parentId: string) => host.start({
+    args: {
+      ...launchArgs(),
+      launchId,
+      chat: { create: { provider: "codex", model: "gpt-5.6-sol", orchestrationParentSessionId: parentId, spawnKind: "subagent" }, message: { text: "Run" } },
+    } as unknown as ChatLaunchArgs,
+    originUrl: "https://github.com/acme/app.git",
+    madeByChat: parentId,
+    caller: { chatSessionId: parentId, permissionLevel: "auto-edit" },
+  });
+  return { host, startLaunch, gitPreflight, startSubagent };
+}
+
+it("honors pre-start requestedAt across Lead graduation (including unbooted botsScope) and fails closed if graduated Scout is gone", async () => {
+  const scoutChat = { permissionLevelOf: (id: string) => (id === "scout-1" ? "auto-edit" : null), notifyRemoteChildSpawned: vi.fn(() => true) };
   let leadExists = true;
-  const projectRoot = path.join(dir, "proj-grad-prestart");
-  const transcriptsDir = resolveAdeLayout(projectRoot).chatTranscriptsDir;
-  fs.mkdirSync(transcriptsDir, { recursive: true });
-  fs.writeFileSync(path.join(transcriptsDir, "transiently-unloaded-parent.jsonl"), "{}\n");
-  fs.writeFileSync(path.join(transcriptsDir, "unbooted-on-disk-parent.jsonl"), "{}\n");
-  let projectBooted = false;
-  const projectChat = {
-    permissionLevelOf: (id: string) => (projectBooted && id === "unbooted-on-disk-parent" ? "auto-edit" : null),
-    notifyRemoteChildSpawned: vi.fn(() => true),
-  };
   const service = createCrossScopeChats({
-    projectRegistry: { list: () => [{ projectId: "proj-1", rootPath: projectRoot }] },
+    projectRegistry: { list: () => [{ projectId: "proj-1", rootPath: path.join(dir, "proj-grad-1") }] },
     scopeRegistry: {
-      get: async () => {
-        projectBooted = true;
-        return {
-          runtime: {
-            agentChatService: projectChat,
-            sessionService: { get: (id: string) => ((leadExists && id === PARENT) || id === "unbooted-on-disk-parent" ? {} : null) },
-          } as never,
-        };
-      },
-      getIfBooted: () => Promise.resolve({
-        runtime: {
-          agentChatService: { permissionLevelOf: () => null },
-          sessionService: { get: (id: string) => (leadExists && id === PARENT ? {} : null) },
-        } as never,
-      }),
+      get: async () => ({ runtime: { agentChatService: { permissionLevelOf: () => null }, sessionService: { get: (id: string) => (leadExists && id === PARENT ? {} : null) } } as never }),
+      getIfBooted: () => Promise.resolve({ runtime: { agentChatService: { permissionLevelOf: () => null }, sessionService: { get: (id: string) => (leadExists && id === PARENT ? {} : null) } } as never }),
       isOpenBlocked: () => false,
     },
     personalChatScope: null,
@@ -734,76 +733,150 @@ it("honors pre-start requestedAt across Lead graduation and aborts host.start be
   const requestedAt = Date.now() - 1_000;
   service.rebindRemoteChildrenParent(PARENT, "scout-1", { kind: "bots" });
   leadExists = false;
-  const link = expectLinked(await parents.link({
-    launchId: LAUNCH,
-    parentChatSessionId: PARENT,
-    permissionLevel: "auto-edit",
-    args: launchArgs(),
-    requestedAt,
-  }));
+  const link = expectLinked(await parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs(), requestedAt }));
   link.started({ launchId: LAUNCH, laneId: "lane-1", laneName: "Fix", title: "Fix", phase: "running" } as never);
   expect(service.remoteChild(LAUNCH)).toMatchObject({ parentChatSessionId: "scout-1", parentScope: { kind: "bots" }, formerParents: [PARENT] });
   expect(scoutChat.notifyRemoteChildSpawned).toHaveBeenCalledWith(expect.objectContaining({ parentSessionId: "scout-1", childSessionId: LAUNCH }));
 
-  // Truly orphaned launch (parent deleted, never graduated): host.start() aborts BEFORE calling provider/server startLaunch.
-  const startLaunch = vi.fn();
-  const gitPreflight = vi.fn();
-  setCloudLaneLaunchTransport({ call: vi.fn() });
-  setCloudLaneLaunchParents(parents);
-  const host = createCloudLaneLaunchBrainHost({
-    base: {
-      api: () => ({ startLaunch }) as never,
-      getAccountToken: async () => "tok",
-    } as never,
-    recordsDir: path.join(dir, "records"),
-    logger: { info: vi.fn(), warn: vi.fn() },
-    gitPreflight,
-  });
-  parents.discardPendingForParents(["deleted-lead"]);
-  const orphanLaunch = {
-    ...launchArgs(),
-    launchId: "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
-    chat: {
-      create: { provider: "codex", model: "gpt-5.6-sol", orchestrationParentSessionId: "deleted-lead", spawnKind: "subagent" },
-      message: { text: "Run" },
+  // Graduation to an unbooted botsScope: boots botsScope and links; if the graduated Scout is gone, fails closed.
+  let botsBooted = false;
+  let scoutAlive = true;
+  const unbootedBotsService = createCrossScopeChats({
+    projectRegistry: { list: () => [] },
+    scopeRegistry: { get: async () => { throw new Error("unused"); }, getIfBooted: () => null, isOpenBlocked: () => false },
+    personalChatScope: null,
+    botsScope: {
+      stateRoot: path.join(dir, "bots-unbooted"),
+      runtimeForDelivery: async () => {
+        botsBooted = true;
+        return {
+          agentChatService: { permissionLevelOf: (id: string) => (scoutAlive && id === "scout-cold" ? "auto-edit" : null), notifyRemoteChildSpawned: vi.fn() },
+          sessionService: { get: (id: string) => (scoutAlive && id === "scout-cold" ? {} : null) },
+        } as never;
+      },
+      peekRuntime: () => null,
     },
-  } as unknown as ChatLaunchArgs;
-  const orphanError = await host.start({
-    args: orphanLaunch,
-    originUrl: "https://github.com/acme/app.git",
-    madeByChat: "deleted-lead",
-    caller: { chatSessionId: "deleted-lead", permissionLevel: "auto-edit" },
-  }).catch((error: unknown) => error);
+    stateDir: path.join(dir, "grad-unbooted-bots"),
+  });
+  const unbootedBotsParents = createCloudLaunchParents({
+    chats: unbootedBotsService,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  const gradReqAt = Date.now() - 500;
+  unbootedBotsService.rebindRemoteChildrenParent("lead-grad-cold", "scout-cold", { kind: "bots" });
+  const coldBotsLink = expectLinked(await unbootedBotsParents.link({
+    launchId: "4a5b6c7d-8e9f-4a0b-9c1d-2e3f4a5b6c7d", parentChatSessionId: "lead-grad-cold", permissionLevel: "auto-edit", args: launchArgs(), requestedAt: gradReqAt,
+  }));
+  expect(botsBooted).toBe(true);
+  coldBotsLink.discard();
+  scoutAlive = false;
+  expect(await unbootedBotsParents.link({
+    launchId: "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e", parentChatSessionId: "lead-grad-cold", permissionLevel: "auto-edit", args: launchArgs(), requestedAt: gradReqAt,
+  })).toEqual({ orphaned: true });
+});
+
+it("boots unbooted on-disk parents while failing closed on deleted parents, stale transcripts, and locate errors before provisioning", async () => {
+  const projectRoot = path.join(dir, "proj-unbooted-verify");
+  const transcriptsDir = resolveAdeLayout(projectRoot).chatTranscriptsDir;
+  fs.mkdirSync(transcriptsDir, { recursive: true });
+  fs.writeFileSync(path.join(transcriptsDir, "transiently-unloaded-parent.jsonl"), "{}\n");
+  fs.writeFileSync(path.join(transcriptsDir, "unbooted-on-disk-parent.jsonl"), "{}\n");
+  let projectBooted = false;
+  const service = createCrossScopeChats({
+    projectRegistry: { list: () => [{ projectId: "proj-1", rootPath: projectRoot }] },
+    scopeRegistry: {
+      get: async () => {
+        projectBooted = true;
+        return {
+          runtime: {
+            agentChatService: { permissionLevelOf: (id: string) => (id === "unbooted-on-disk-parent" ? "auto-edit" : null), notifyRemoteChildSpawned: vi.fn(() => true) },
+            sessionService: { get: (id: string) => (id === "unbooted-on-disk-parent" ? {} : null) },
+          } as never,
+        };
+      },
+      getIfBooted: () => null,
+      isOpenBlocked: () => false,
+    },
+    personalChatScope: null,
+    stateDir: path.join(dir, "unbooted-verify-state"),
+  });
+  const parents = createCloudLaunchParents({
+    chats: service,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+
+  // Truly orphaned launch (parent deleted): host.start() aborts BEFORE calling gitPreflight or startLaunch.
+  setCloudLaneLaunchParents(parents);
+  const { startLaunch, gitPreflight, startSubagent } = makeCloudLaunchHostFixture(path.join(dir, "records-orphan"));
+  parents.discardPendingForParents(["deleted-lead"]);
+  const orphanError = await startSubagent("9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f", "deleted-lead").catch((e: unknown) => e);
   expect(expectedErrorKind(orphanError)).toBe("user");
   expect(startLaunch).not.toHaveBeenCalled();
   expect(gitPreflight).not.toHaveBeenCalled();
 
-  // Present on disk via `findChat` during a transient reload (scope boots without the chat yet):
-  // returns null instead of false `{ orphaned: true }`.
-  expect(await parents.link({
-    launchId: "1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a",
-    parentChatSessionId: "transiently-unloaded-parent",
-    permissionLevel: "auto-edit",
-    args: launchArgs(),
-  })).toBeNull();
+  // Stale on-disk `.jsonl` (scope boots without the chat row): fails closed as `{ orphaned: true }`.
+  const staleLaunchId = "1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a";
+  expect(await parents.link({ launchId: staleLaunchId, parentChatSessionId: "transiently-unloaded-parent", permissionLevel: "auto-edit", args: launchArgs() })).toEqual({ orphaned: true });
+  const staleError = await startSubagent(staleLaunchId, "transiently-unloaded-parent").catch((e: unknown) => e);
+  expect(expectedErrorKind(staleError)).toBe("user");
+  expect(startLaunch).not.toHaveBeenCalled();
 
   // Present on disk in an unbooted project scope: boots via `locateChatBootingIfFound` and links cleanly.
-  const bootedLink = expectLinked(await parents.link({
-    launchId: "2e3f4a5b-6c7d-4e8f-9a0b-1c2d3e4f5a6b",
-    parentChatSessionId: "unbooted-on-disk-parent",
-    permissionLevel: "auto-edit",
-    args: launchArgs(),
-  }));
+  const bootedLink = expectLinked(await parents.link({ launchId: "2e3f4a5b-6c7d-4e8f-9a0b-1c2d3e4f5a6b", parentChatSessionId: "unbooted-on-disk-parent", permissionLevel: "auto-edit", args: launchArgs() }));
   expect(projectBooted).toBe(true);
   bootedLink.discard();
 
   // Missing from `findChat` on disk (genuinely deleted earlier / >5m ago): returns `{ orphaned: true }`.
-  expect(await parents.link({
-    launchId: "3f4a5b6c-7d8e-4f9a-8b0c-1d2e3f4a5b6c",
-    parentChatSessionId: "deleted-long-ago-parent",
-    permissionLevel: "auto-edit",
-    args: launchArgs(),
-  })).toEqual({ orphaned: true });
+  expect(await parents.link({ launchId: "3f4a5b6c-7d8e-4f9a-8b0c-1d2e3f4a5b6c", parentChatSessionId: "deleted-long-ago-parent", permissionLevel: "auto-edit", args: launchArgs() })).toEqual({ orphaned: true });
+
+  // Locate/find error fails closed: logs structured warning, rejects link(), and host.start() aborts before provisioning.
+  const warnLogger = { warn: vi.fn() };
+  const failingParents = createCloudLaunchParents({
+    chats: { ...service, locateChat: async () => null, locateChatBootingIfFound: async () => { throw new Error("EIO disk failure"); } },
+    logger: warnLogger,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  await expect(failingParents.link({ launchId: "6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f", parentChatSessionId: "err-parent", permissionLevel: "auto-edit", args: launchArgs() })).rejects.toThrow(/EIO disk failure/);
+  expect(warnLogger.warn).toHaveBeenCalledWith("cloud_launch_parents.locate_parent_failed", expect.objectContaining({ parentChatSessionId: "err-parent" }));
+  setCloudLaneLaunchParents(failingParents);
+  const locateErr = await startSubagent("6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f", "err-parent").catch((e: unknown) => e);
+  expect(expectedErrorKind(locateErr)).toBe("user");
+  expect(startLaunch).not.toHaveBeenCalled();
+});
+
+it("aborts host.start cleanly without persisting a record when the parent is deleted mid-gitPreflight", async () => {
+  const service = createCrossScopeChats({
+    projectRegistry: { list: () => [{ projectId: "proj-1", rootPath: path.join(dir, "proj-preflight") }] },
+    scopeRegistry: {
+      get: async () => ({ runtime: { agentChatService: { permissionLevelOf: () => "auto-edit", notifyRemoteChildSpawned: vi.fn() }, sessionService: { get: () => ({}) } } as never }),
+      getIfBooted: () => Promise.resolve({ runtime: { agentChatService: { permissionLevelOf: () => "auto-edit", notifyRemoteChildSpawned: vi.fn() }, sessionService: { get: () => ({}) } } as never }),
+      isOpenBlocked: () => false,
+    },
+    personalChatScope: null,
+    stateDir: path.join(dir, "mid-preflight-state"),
+  });
+  const parents = createCloudLaunchParents({
+    chats: service,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  setCloudLaneLaunchParents(parents);
+  let releasePreflight!: (value: { ok: true; via: "public" }) => void;
+  const preflightRecordsDir = path.join(dir, "records-mid-preflight");
+  const { startLaunch, startSubagent } = makeCloudLaunchHostFixture(
+    preflightRecordsDir,
+    vi.fn(),
+    () => new Promise((resolve) => { releasePreflight = resolve; }),
+  );
+  const midPreflightId = "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a";
+  const midPreflightPromise = startSubagent(midPreflightId, PARENT);
+  await vi.waitFor(() => expect(releasePreflight).toBeTypeOf("function"));
+  parents.discardPendingForParents([PARENT]);
+  releasePreflight({ ok: true, via: "public" });
+  const midPreflightErr = await midPreflightPromise.catch((e: unknown) => e);
+  expect(expectedErrorKind(midPreflightErr)).toBe("user");
+  expect(startLaunch).not.toHaveBeenCalled();
+  expect(fs.existsSync(path.join(preflightRecordsDir, `${midPreflightId}.json`))).toBe(false);
+  expect(service.remoteChild(midPreflightId)).toBeNull();
 });
 
 it("bails immediately on permanent Cloud cancel errors and falls through to remote chat delete when machineKey binds mid-cancel", async () => {
@@ -875,6 +948,63 @@ it("bails immediately on permanent Cloud cancel errors and falls through to remo
     });
     expect(serviceRef.countActiveRemoteChildren(PARENT)).toBe(0);
   }
+
+  // Provisioning Cloud launch with bound `machineKey` cancels Cloud launch FIRST without calling `callRemote`.
+  const boundCancel = vi.fn(async () => ({ launch: { launchId: LAUNCH, phase: "cancelled" } }));
+  const boundCallRemote = vi.fn();
+  const boundHere = brain("here-bound-prov-first", PARENT, {
+    thisMachineKey: () => "key-here",
+    callRemote: boundCallRemote,
+    cancelCloudLaunch: boundCancel,
+  });
+  boundHere.service.recordRemoteChild({
+    parentChatSessionId: PARENT,
+    parentScope: { kind: "project", projectId: "here-bound-prov-first" },
+    childSessionId: LAUNCH,
+    machineKey: null,
+    machineName: "DAEX Cloud",
+    cloud: true,
+    wakeToken: "tok-bound-first",
+  });
+  boundHere.service.bindRemoteChild(LAUNCH, { machineKey: "mk-cloning", machineName: "Cloning VM", started: false });
+  boundHere.service.router.deleteSubagentsElsewhere?.([PARENT]);
+  await vi.waitFor(() => expect(boundCancel).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(boundHere.service.countActiveRemoteChildren(PARENT)).toBe(0));
+  expect(boundCallRemote).not.toHaveBeenCalled();
+
+  // Started Cloud child whose first `callRemote` fails and whose `cancelCloudLaunch` throws a non-already-started
+  // permanent error (CloudDeclined) still falls through to `deleteStartedRemoteChild`.
+  let startedCallCount = 0;
+  const startedRemoteCalls: Array<{ method: string; action?: string }> = [];
+  const startedHere = brain("here-any-error-fallthrough", PARENT, {
+    thisMachineKey: () => "key-here",
+    callRemote: async (input) => {
+      startedCallCount += 1;
+      const action = (input.params as { arguments?: { action?: string } }).arguments?.action;
+      startedRemoteCalls.push({ method: input.method, action });
+      if (startedCallCount === 1) throw new Error("transient disconnect");
+      if (input.method === "chats.locate") return { scope: { kind: "project", projectId: "proj-cloud" } };
+      if (action === "getSessionSummary") {
+        return { structuredContent: { orchestrationParentSessionId: FOREIGN_PARENT, spawnKind: "subagent" } };
+      }
+      return { structuredContent: { deleted: true } };
+    },
+    cancelCloudLaunch: createCloudLaunchCancel(async () => {
+      throw new CloudDeclined("This DAEX Cloud lane was started from another chat.");
+    }),
+  });
+  startedHere.service.recordRemoteChild({
+    parentChatSessionId: PARENT,
+    parentScope: { kind: "project", projectId: "here-any-error-fallthrough" },
+    childSessionId: LAUNCH,
+    machineKey: "mk-started",
+    machineName: "Cloud Box",
+    cloud: true,
+    wakeToken: "tok-started-fallthrough",
+  });
+  startedHere.service.router.deleteSubagentsElsewhere?.([PARENT]);
+  await vi.waitFor(() => expect(startedRemoteCalls.some((c) => c.action === "deleteSession")).toBe(true));
+  expect(startedHere.service.countActiveRemoteChildren(PARENT)).toBe(0);
 });
 
 it("boots unbooted child project scopes on mirrored card answer after restart/sleep instead of destroying the card", async () => {
@@ -1000,6 +1130,181 @@ it("routes cross-machine spawn subagent_started onto the rebound Scout when call
     expect(service.remoteChild("remote-child-1")).toMatchObject({ parentChatSessionId: "scout-rpc", formerParents: [PARENT] });
     expect(scoutChat.notifyRemoteChildSpawned).toHaveBeenCalledWith(expect.objectContaining({ parentSessionId: "scout-rpc", childSessionId: "remote-child-1" }));
     expect(oldLeadChat.notifyRemoteChildSpawned).not.toHaveBeenCalled();
+
+    // Parent deleted mid-call: cascade delete cleans up remote subagent; keepSubagents / Scout delete preserves it; peers always stay.
+    let aliveParents = new Set(["lead-del", "scout-keep-del"]);
+    const delLeadChat = { permissionLevelOf: (id: string) => (aliveParents.has(id) ? "auto-edit" : null), remoteTurnIdOf: () => null, notifyRemoteChildSpawned: vi.fn() };
+    const cleanupCalls: Array<{ method: string; action?: string; args?: Record<string, unknown> }> = [];
+    const delService = createCrossScopeChats({
+      projectRegistry: { list: () => [{ projectId: "proj-del", rootPath: "/projects/proj-del" }] },
+      scopeRegistry: {
+        get: async () => ({ runtime: { agentChatService: delLeadChat, sessionService: { get: (id: string) => (aliveParents.has(id) ? {} : null) } } as never }),
+        getIfBooted: () => Promise.resolve({ runtime: { agentChatService: delLeadChat, sessionService: { get: (id: string) => (aliveParents.has(id) ? {} : null) } } as never }),
+        isOpenBlocked: () => false,
+      },
+      personalChatScope: null,
+      callRemote: async (input) => {
+        const argsObj = (input.params as { arguments?: { action?: string; args?: Record<string, unknown> } }).arguments;
+        cleanupCalls.push({ method: input.method, action: argsObj?.action, args: argsObj?.args });
+        if (input.method === "chats.locate") return { scope: { kind: "project", projectId: "p-remote" } };
+        if (argsObj?.action === "getSessionSummary") return { structuredContent: { orchestrationParentSessionId: "remote:device-here:lead-del", spawnKind: "subagent" } };
+        return { structuredContent: { deleted: true } };
+      },
+      stateDir: path.join(dir, "rpc-del-orphan"),
+    });
+    let nextRemoteChildId = "remote-child-orphan";
+    let onBridgeCall = () => {
+      aliveParents.delete("lead-del");
+      delService.router.deleteSubagentsElsewhere?.(["lead-del"]);
+    };
+    const delBridgeCall = vi.fn(async () => {
+      onBridgeCall();
+      return {
+        machine: { machineKey: "mk-remote", name: "Mac mini" },
+        project: { projectId: "p-remote", rootPath: "/remote/app" },
+        result: { structuredContent: { domain: "chat", action: "createSession", result: { id: nextRemoteChildId, laneId: "lane-r2", provider: "codex" } } },
+      };
+    });
+    const delHandler = createMultiProjectRpcRequestHandler({
+      serverVersion: "test", projectRegistry: { list: () => [] } as never,
+      agentMachineBridge: { call: delBridgeCall as never, listMachines: vi.fn() }, crossScopeChats: delService, getAccountUserId: () => "user-1",
+    });
+    const sendSpawn = (rpc: typeof delHandler, id: number, parentId: string, spawnKind: "subagent" | "peer") => rpc({
+      jsonrpc: "2.0", id, method: "machines.call",
+      params: { machine: "Mac mini", scope: { kind: "anyProject" }, request: { method: "ade/actions/call", params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: { provider: "codex", orchestrationParentSessionId: parentId, spawnKind, title: "Worker" } } } } },
+    });
+    try {
+      await delHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: "lead-del" } } });
+      await sendSpawn(delHandler, 2, "lead-del", "subagent");
+      expect(delService.remoteChild("remote-child-orphan")).toBeNull();
+      expect(delService.countActiveRemoteChildren("lead-del")).toBe(0);
+      expect(delLeadChat.notifyRemoteChildSpawned).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(cleanupCalls.some((c) => c.action === "deleteSession")).toBe(true));
+      expect(cleanupCalls.find((c) => c.action === "deleteSession")?.args).toEqual({ sessionId: "remote-child-orphan", onlyIfSubagentOf: "remote:device-here:lead-del" });
+
+      // Peer whose parent was cascade-deleted still records its wake token and is NEVER deleted.
+      cleanupCalls.length = 0;
+      nextRemoteChildId = "remote-peer-kept";
+      await sendSpawn(delHandler, 3, "lead-del", "peer");
+      expect(delService.remoteChild("remote-peer-kept")).toMatchObject({ parentChatSessionId: "lead-del", peer: true });
+      expect(cleanupCalls).toEqual([]);
+
+      // Parent deleted with keep semantics (keepSubagents: true or individual Scout delete -> no deleteSubagentsElsewhere): preserves remote subagent!
+      const keepHandler = createMultiProjectRpcRequestHandler({
+        serverVersion: "test", projectRegistry: { list: () => [] } as never,
+        agentMachineBridge: { call: delBridgeCall as never, listMachines: vi.fn() }, crossScopeChats: delService, getAccountUserId: () => "user-1",
+      });
+      try {
+        nextRemoteChildId = "remote-child-preserved";
+        onBridgeCall = () => {
+          aliveParents.delete("scout-keep-del");
+          delService.router.cancelProvisioningForDeletedParents?.(["scout-keep-del"]);
+        };
+        await keepHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: "scout-keep-del" } } });
+        await sendSpawn(keepHandler, 2, "scout-keep-del", "subagent");
+        expect(delService.remoteChild("remote-child-preserved")).toMatchObject({ parentChatSessionId: "scout-keep-del" });
+        expect(cleanupCalls).toEqual([]);
+      } finally {
+        keepHandler.dispose();
+      }
+    } finally {
+      delHandler.dispose();
+    }
+
+    // Disposed/closed scope mid-call (parent STILL alive on disk): boots via locateChatBootingIfFound and keeps live subagent!
+    let scopeBooted = true;
+    const disposedScopeChat = {
+      permissionLevelOf: (id: string) => (id === "lead-disposed" ? "auto-edit" : null),
+      remoteTurnIdOf: () => null,
+      notifyRemoteChildSpawned: vi.fn(),
+    };
+    const disposedCallRemote = vi.fn();
+    const disposedService = createCrossScopeChats({
+      projectRegistry: { list: () => [{ projectId: "proj-disp", rootPath: "/projects/proj-disp" }] },
+      scopeRegistry: {
+        get: async () => {
+          scopeBooted = true;
+          return { runtime: { agentChatService: disposedScopeChat, sessionService: { get: (id: string) => (id === "lead-disposed" ? {} : null) } } as never };
+        },
+        getIfBooted: () => (scopeBooted
+          ? Promise.resolve({ runtime: { agentChatService: disposedScopeChat, sessionService: { get: (id: string) => (id === "lead-disposed" ? {} : null) } } as never })
+          : null),
+        isOpenBlocked: () => false,
+      },
+      personalChatScope: null,
+      callRemote: disposedCallRemote,
+      stateDir: path.join(dir, "rpc-disposed-scope"),
+    });
+    const disposedHandler = createMultiProjectRpcRequestHandler({
+      serverVersion: "test",
+      projectRegistry: { list: () => [] } as never,
+      agentMachineBridge: {
+        call: vi.fn(async () => {
+          // Project scope unloads mid-call while parent remains alive on disk.
+          scopeBooted = false;
+          return {
+            machine: { machineKey: "mk-remote", name: "Mac mini" },
+            project: { projectId: "p-remote", rootPath: "/remote/app" },
+            result: { structuredContent: { domain: "chat", action: "createSession", result: { id: "remote-child-alive", laneId: "lane-r3", provider: "codex" } } },
+          };
+        }) as never,
+        listMachines: vi.fn(),
+      },
+      crossScopeChats: disposedService,
+      getAccountUserId: () => "user-1",
+    });
+    try {
+      await disposedHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: "lead-disposed" } } });
+      await sendSpawn(disposedHandler, 2, "lead-disposed", "subagent");
+      expect(scopeBooted).toBe(true);
+      expect(disposedService.remoteChild("remote-child-alive")).toMatchObject({ parentChatSessionId: "lead-disposed" });
+      expect(disposedCallRemote).not.toHaveBeenCalled();
+      expect(disposedScopeChat.notifyRemoteChildSpawned).toHaveBeenCalledWith(expect.objectContaining({ parentSessionId: "lead-disposed", childSessionId: "remote-child-alive" }));
+    } finally {
+      disposedHandler.dispose();
+    }
+
+    // Open-blocked or unbootable parent scope mid-call fails open (never deletes live remote subagent).
+    for (const mode of ["open-blocked", "boot-error"] as const) {
+      let midCallBooted = true;
+      const failOpenCallRemote = vi.fn();
+      const failOpenRuntime = { agentChatService: { permissionLevelOf: () => "auto-edit", remoteTurnIdOf: () => null, notifyRemoteChildSpawned: vi.fn() }, sessionService: { get: (id: string) => (id === `lead-${mode}` ? {} : null) } };
+      const failOpenService = createCrossScopeChats({
+        projectRegistry: { list: () => [{ projectId: `proj-${mode}`, rootPath: `/projects/${mode}` }] },
+        scopeRegistry: { get: async () => { throw new Error("SQLite busy"); }, getIfBooted: () => (midCallBooted ? Promise.resolve({ runtime: failOpenRuntime as never }) : null), isOpenBlocked: () => mode === "open-blocked" && !midCallBooted },
+        personalChatScope: null, callRemote: failOpenCallRemote, stateDir: path.join(dir, `rpc-${mode}`),
+      });
+      const failOpenHandler = createMultiProjectRpcRequestHandler({
+        serverVersion: "test", projectRegistry: { list: () => [] } as never, crossScopeChats: failOpenService, getAccountUserId: () => "user-1",
+        agentMachineBridge: {
+          call: vi.fn(async () => {
+            midCallBooted = false;
+            return { machine: { machineKey: "mk-remote", name: "Mac mini" }, project: { projectId: "p-remote", rootPath: "/remote/app" }, result: { structuredContent: { domain: "chat", action: "createSession", result: { id: `child-${mode}`, laneId: "lane-r4", provider: "codex" } } } };
+          }) as never,
+          listMachines: vi.fn(),
+        },
+      });
+      try {
+        await failOpenHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientName: "ade-cli", identity: { role: "agent", chatSessionId: `lead-${mode}` } } });
+        await sendSpawn(failOpenHandler, 2, `lead-${mode}`, "subagent");
+        expect(failOpenService.remoteChild(`child-${mode}`)).toMatchObject({ parentChatSessionId: `lead-${mode}` });
+        expect(failOpenCallRemote).not.toHaveBeenCalled();
+      } finally {
+        failOpenHandler.dispose();
+      }
+    }
+
+    // Without callRemote transport, deleteOrphanedRemoteSubagent logs structured warning and returns "no_transport".
+    const noTransportWarn = vi.fn();
+    const noTransportService = createCrossScopeChats({
+      projectRegistry: { list: () => [] },
+      scopeRegistry: { get: async () => { throw new Error("unused"); }, getIfBooted: () => null, isOpenBlocked: () => false },
+      personalChatScope: null,
+      logger: { info: vi.fn(), warn: noTransportWarn },
+      stateDir: path.join(dir, "rpc-no-transport"),
+    });
+    await expect(noTransportService.deleteOrphanedRemoteSubagent({ parentChatSessionId: "p", childSessionId: "c", machineKey: "mk" })).resolves.toBe("no_transport");
+    expect(noTransportWarn).toHaveBeenCalledWith("cross_scope_chats.orphan_subagent_not_deleted", expect.objectContaining({ childSessionId: "c", outcome: "no_transport" }));
   } finally {
     handler.dispose();
   }
@@ -1139,4 +1444,42 @@ it("cancelProvisioningForDeletedParents cancels only provisioning Cloud launches
   raceService.router.cancelProvisioningForDeletedParents?.(["scout-race"]);
   await vi.waitFor(() => expect(raceCalls.some((c) => c.action === "deleteSession")).toBe(true));
   expect(raceService.countActiveRemoteChildren("scout-race")).toBe(0);
+
+  // Evicted launch record (`cancelCloudLaunch` returns null -> false): re-reads disk and falls through to remote delete.
+  const evictedCalls: Array<{ method: string; action?: string }> = [];
+  const evictedService = createCrossScopeChats({
+    projectRegistry: { list: () => [{ projectId: "proj-1", rootPath: "/projects/proj-1" }] },
+    scopeRegistry: {
+      get: async () => ({ runtime: projectRuntime as never }),
+      getIfBooted: () => Promise.resolve({ runtime: projectRuntime as never }),
+      isOpenBlocked: () => false,
+    },
+    personalChatScope: null,
+    callRemote: async (input) => {
+      const action = (input.params as { arguments?: { action?: string } }).arguments?.action;
+      evictedCalls.push({ method: input.method, action });
+      if (input.method === "chats.locate") return { scope: { kind: "project", projectId: "proj-cloud" } };
+      if (action === "getSessionSummary") {
+        return { structuredContent: { orchestrationParentSessionId: "remote:device-here:scout-evicted", spawnKind: "subagent" } };
+      }
+      return { structuredContent: { deleted: true } };
+    },
+    cancelCloudLaunch: async () => {
+      evictedService.bindRemoteChild("evicted-launch", { machineKey: "mk-evicted", machineName: "Cloud Box", started: true });
+      return null;
+    },
+    stateDir: path.join(dir, "scout-delete-evicted"),
+  });
+  evictedService.recordRemoteChild({
+    parentChatSessionId: "scout-evicted",
+    parentScope: { kind: "bots" },
+    childSessionId: "evicted-launch",
+    machineKey: null,
+    machineName: "DAEX Cloud",
+    cloud: true,
+    wakeToken: "tok-evicted",
+  });
+  evictedService.router.cancelProvisioningForDeletedParents?.(["scout-evicted"]);
+  await vi.waitFor(() => expect(evictedCalls.some((c) => c.action === "deleteSession")).toBe(true));
+  expect(evictedService.countActiveRemoteChildren("scout-evicted")).toBe(0);
 });

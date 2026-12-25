@@ -856,6 +856,7 @@ export function applyBrowserMockCloud(ade: any): void {
       lane: null,
       runnerChatId,
       runnerProjectOrigin: "github.com/acme/web",
+      runnerChatInstanceIds: runnerOnCloudChat ? [machines[0]!.instanceId] : [],
     };
     machines.push(
       runnerIsMac

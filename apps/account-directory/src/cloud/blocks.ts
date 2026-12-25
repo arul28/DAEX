@@ -1,3 +1,4 @@
+import { deletedAccountKey } from "./accountDeletion";
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
@@ -239,14 +240,18 @@ const ABANDONED_ALERT_CLAIM_MS = 30 * 60_000;
  * alerted, or another try is sending it now. A claim left unsent for
  * {@link ABANDONED_ALERT_CLAIM_MS} (its give-back failed too) is taken over,
  * so a database hiccup can't silence the alert for good. `takeOver` false
- * (a once-only record with no email) never takes a key over.
+ * (a once-only record with no email) never takes a key over. An account's
+ * deletion moves its keys to its hash (`accountDeletion.ts`): one there was
+ * alerted too, for a sign-in token that still works after the deletion.
  */
 async function claimAlertKey(env: CloudDb, key: string, kind: string, userId: string | null, now: number, takeOver = true): Promise<boolean> {
+  const keptKey = userId ? key.replaceAll(userId, await deletedAccountKey(userId)) : key;
   const result = await env.DB.prepare(`
-    insert into cloud_owner_alerts (alert_key, kind, user_id, created_at) values (?, ?, ?, ?)
+    insert into cloud_owner_alerts (alert_key, kind, user_id, created_at)
+    select ?1, ?2, ?3, ?4 where ?7 = ?1 or not exists (select 1 from cloud_owner_alerts where alert_key = ?7)
     on conflict (alert_key) do update set created_at = excluded.created_at
-    where ? = 1 and cloud_owner_alerts.sent_at is null and cloud_owner_alerts.created_at < ?
-  `).bind(key, kind, userId, now, takeOver ? 1 : 0, now - ABANDONED_ALERT_CLAIM_MS).run();
+    where ?5 = 1 and cloud_owner_alerts.sent_at is null and cloud_owner_alerts.created_at < ?6
+  `).bind(key, kind, userId, now, takeOver ? 1 : 0, now - ABANDONED_ALERT_CLAIM_MS, keptKey).run();
   return (result.meta.changes ?? 0) === 1;
 }
 

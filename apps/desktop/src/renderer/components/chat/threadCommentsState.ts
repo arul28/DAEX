@@ -24,7 +24,11 @@ const shownBySession = new Map<string, ChatThreadComment[]>();
 /** What the UI draws: the above without the comments a send is taking. */
 const visibleBySession = new Map<string, ChatThreadComment[]>();
 /** Only the latest list may land, and only if no write overtook it. */
-const pendingReads = new Map<string, { changed: boolean }>();
+const pendingReads = new Map<string, { changed: boolean; ended: Promise<void> }>();
+/** How many full lists from the host have landed, per chat. */
+const landedLists = new Map<string, number>();
+/** Chats whose list shown is from before their computer slept, until a full one lands. */
+const unreadSinceSleep = new Set<string>();
 const listeners = new Set<() => void>();
 
 /** The comments each send is taking, by `threadCommentKey`: hidden at Enter, while its bubble shows them. */
@@ -143,9 +147,20 @@ export function hydratedHostThreadComments(sessionId: string): ChatThreadComment
 export function setThreadComments(sessionId: string, comments: ChatThreadComment[]): void {
   pendingReads.delete(sessionId);
   hydratedHostSessions.add(sessionId);
+  landedLists.set(sessionId, (landedLists.get(sessionId) ?? 0) + 1);
+  unreadSinceSleep.delete(sessionId);
   hostBySession.set(sessionId, comments);
   onHostList(sessionId, comments);
   publishThreadComments([sessionId]);
+}
+
+/** A send wakes the chat's computer: the list shown may miss what changed there since. */
+export function markThreadCommentsUnread(sessionId: string): void {
+  unreadSinceSleep.add(sessionId);
+}
+
+export function threadCommentsUnread(sessionId: string): boolean {
+  return unreadSinceSleep.has(sessionId);
 }
 
 /** One write's own effect on the host's list; a read in flight asks again. Never runs full-list settlement. */
@@ -164,6 +179,7 @@ export function changeHostThreadComments(
 export function clearHostThreadCommentsForTests(sessionId: string): void {
   pendingReads.delete(sessionId);
   hydratedHostSessions.delete(sessionId);
+  unreadSinceSleep.delete(sessionId);
   hostBySession.delete(sessionId);
   sendingBySession.delete(sessionId);
   publishThreadComments([sessionId]);
@@ -171,23 +187,30 @@ export function clearHostThreadCommentsForTests(sessionId: string): void {
 
 /**
  * Reads the host's list and shows it, unless a write or a newer list overtook
- * the read. `read` answers null when it has no list to give. False when a
- * write overtook it (or there was no list), so the caller reads again.
+ * the read. `read` answers null when it has no list to give. False when no
+ * full list landed since the start (a write overtook it, there was no list, or
+ * the newer read that replaced this one failed), so the caller reads again.
  */
 export async function readHostThreadComments(
   sessionId: string,
   read: () => Promise<ChatThreadComment[] | null>,
 ): Promise<boolean> {
-  const mark = { changed: false };
+  const landedBefore = landedLists.get(sessionId);
+  let end = () => {};
+  const mark = { changed: false, ended: new Promise<void>((resolve) => { end = resolve; }) };
   pendingReads.set(sessionId, mark);
   try {
     const list = await read();
-    if (pendingReads.get(sessionId) !== mark) return true;
+    if (pendingReads.get(sessionId) !== mark) {
+      for (let newer = pendingReads.get(sessionId); newer; newer = pendingReads.get(sessionId)) await newer.ended;
+      return landedLists.get(sessionId) !== landedBefore;
+    }
     if (mark.changed || !list) return false;
     setThreadComments(sessionId, list);
     return true;
   } finally {
     if (pendingReads.get(sessionId) === mark) pendingReads.delete(sessionId);
+    end();
   }
 }
 

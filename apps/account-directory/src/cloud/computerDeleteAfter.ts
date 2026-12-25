@@ -3,7 +3,7 @@ import { deleteBackupsWithComputer } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
 import { releaseBorrowedComputersForDeletedComputer, type RunnerReleaseRuntime } from "./runnerComputers";
 import type { CloudProvider } from "./provider";
-import { parseJsonColumn, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { REPLACED_BY_SQL, parseJsonColumn, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /** Another live, unmarked computer of the same account holding this `machine_key` or `lane_id`. */
 function liveOtherComputerStatement(
@@ -15,6 +15,11 @@ function liveOtherComputerStatement(
   return env.DB.prepare(
     `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1`,
   ).bind(computer.user_id, value, computer.instance_id);
+}
+
+/** When a live computer took this one's place in a size change, if any did: it has the chats at rest by then, and may have saved none of them yet. */
+async function replacedAt(env: CloudEnv, computer: Pick<ComputerRow, "user_id" | "instance_id">): Promise<number | null> {
+  return (await env.DB.prepare(`select max(moved_at) as at from ${REPLACED_BY_SQL}`).bind(computer.user_id, computer.instance_id).first<{ at: number | null }>())?.at ?? null;
 }
 
 export type AfterDeleteOptions = { keepChats?: boolean; keepBackups?: boolean; botDeleted?: boolean };
@@ -151,8 +156,9 @@ async function deleteEarlierScoutComputersData(
 
 /**
  * Deletes the deleted computer's saved chats, CLI/shell copies, capsules and Git
- * summaries unless another live computer shares its machine key, and when the
- * person deleted its lane (and no live computer or kept lane still holds that
+ * summaries unless another live computer shares its machine key (what went
+ * along to one that took its place stays, as after any size change), and when
+ * the person deleted its lane (and no live computer or kept lane still holds that
  * lane), every earlier computer's copies of that lane too (`@` menus wait for
  * `deleteMenusWithComputer`). Never throws: false when a step failed so the
  * sweep tries again.
@@ -164,9 +170,9 @@ export async function deleteSavedDataWithComputer(
 ): Promise<boolean> {
   try {
     if (computer.machine_key) {
-      const liveOther = await liveOtherComputerStatement(env, computer, "machine_key", computer.machine_key).first();
-      if (!liveOther) {
-        await deleteSavedDataForMachine(env, computer.user_id, computer.machine_key);
+      const shared = await liveOtherComputerStatement(env, computer, "machine_key", computer.machine_key).first();
+      if (!shared) {
+        await deleteSavedDataForMachine(env, computer.user_id, computer.machine_key, await replacedAt(env, computer));
       }
     }
     if (personDeletedLane && computer.lane_id) {

@@ -241,6 +241,7 @@ import {
   externalChatContext,
   rememberChildWakeToken,
   leadReportModeOf,
+  movedChatOfDeletedCopy,
   noteExternalChatTurn,
   readLeadChildReportMode,
   rememberExternalChat,
@@ -464,7 +465,7 @@ export type MultiProjectRpcHandlerOptions = {
   crossScopeChats?: Pick<
     CrossScopeChats,
     "rememberLocalCaller" | "recordRemoteChild" | "acceptRemoteWake" | "locateChat"
-  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince">> | null;
+  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince" | "parentCascadeDeletedSince" | "deleteOrphanedRemoteSubagent">> | null;
   projectRegistry?: ProjectRegistry;
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
@@ -5798,7 +5799,8 @@ export function createMultiProjectRpcRequestHandler(
         if (callerChat && childSessionId && plannedRemoteWorkGroup?.createdForParent && callerRuntimeForWorkGroup) {
           try {
             const parentSessions = callerRuntimeForWorkGroup.sessionService;
-            if (!parentSessions.get(callerChat)?.workGroup && !parentSessions.isManuallyUngrouped?.(callerChat)) {
+            const parentRow = parentSessions.get(callerChat);
+            if (parentRow && !parentRow.workGroup && !parentSessions.isManuallyUngrouped?.(callerChat)) {
               parentSessions.setWorkGroup(callerChat, plannedRemoteWorkGroup.group);
             }
           } catch (error) {
@@ -5810,57 +5812,144 @@ export function createMultiProjectRpcRequestHandler(
           }
         }
         if (callerChat && wakeToken && childSessionId) {
-          const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
-          options.crossScopeChats?.recordRemoteChild({
-            parentChatSessionId: callerChat,
-            parentScope: located?.scope ?? null,
-            childSessionId,
-            machineKey: answer.machine.machineKey,
-            machineName: answer.machine.name,
-            ...(spawned.spawnKind === "peer" ? { peer: true as const } : {}),
-            wakeToken,
-            requestedAt,
-          });
-          // Emit `subagent_started` into the parent immediately so desktop and
-          // iOS show the remote child card while it runs. If the caller Lead
-          // graduated to a Scout while `bridge.call` was in flight, emit onto
-          // the rebound Scout instead of the deleted Lead.
-          let notifyParentId = callerChat;
-          let notifyRuntime = located?.runtime ?? null;
-          try {
-            const rebound = options.crossScopeChats?.parentReboundSince?.(callerChat, requestedAt) ?? null;
-            if (rebound) {
-              notifyParentId = rebound.to;
-              const target = options.crossScopeChats?.locateChatBootingIfFound
-                ? await options.crossScopeChats.locateChatBootingIfFound(rebound.to, rebound.toScope ?? null)
-                : await options.crossScopeChats?.locateChat(rebound.to, {
-                  boot: false,
-                  ...(rebound.toScope ? { hint: rebound.toScope } : {}),
-                }) ?? null;
-              notifyRuntime = target?.runtime ?? null;
+          const resolveParentAfterCall = async (
+            parentChatSessionId: string,
+            askedAt: number,
+            initialLocated: typeof located,
+          ) => {
+            const crossScope = options.crossScopeChats;
+            const log = initialLocated?.runtime.logger ?? machineProjectLogger;
+            const readRebound = () => crossScope?.parentReboundSince?.(parentChatSessionId, askedAt) ?? null;
+            let rebound = readRebound();
+            if (rebound || !crossScope || movedChatOfDeletedCopy(parentChatSessionId)) {
+              return { rebound, parentConfirmedGone: false, locatedParent: initialLocated };
             }
-            notifyRuntime?.agentChatService?.notifyRemoteChildSpawned?.({
-              parentSessionId: notifyParentId,
-              childSessionId,
-              laneId: spawned.laneId,
-              label: spawned.label,
-              spawnKind: spawned.spawnKind,
-              provider: spawned.provider,
-              model: spawned.model,
-              reasoningEffort: spawned.reasoningEffort,
-              readOnly: spawned.readOnly,
-              machineName: answer.machine.name,
-            });
-          } catch (error) {
-            (notifyRuntime?.logger ?? located?.runtime.logger ?? machineProjectLogger).warn(
-              "remote_child.spawn_notify_failed",
-              {
+            const currentParent = await crossScope
+              .locateChat(parentChatSessionId, { boot: false, ...(initialLocated ? { hint: initialLocated.scope } : {}) })
+              .catch((error: unknown) => {
+                log.warn("remote_child.parent_recheck_failed", {
+                  childSessionId,
+                  parentChatSessionId,
+                  error: errorMessage(error),
+                });
+                return undefined;
+              });
+            rebound = readRebound();
+            if (rebound || currentParent !== null) {
+              return { rebound, parentConfirmedGone: false, locatedParent: currentParent ?? initialLocated };
+            }
+            // `boot: false` returns null both when the parent was deleted AND
+            // when its scope was closed/disposed mid-call. Verify by booting if
+            // found on disk (never treating lookup errors as confirmed gone).
+            const verifiedParent = await (async () => {
+              if (crossScope.locateChatBootingIfFound) {
+                return await crossScope.locateChatBootingIfFound(parentChatSessionId, initialLocated?.scope ?? null);
+              }
+              if (!crossScope.findChat) return undefined;
+              const onDiskScope = (await crossScope.findChat(parentChatSessionId)) ?? initialLocated?.scope ?? null;
+              if (!onDiskScope) return null;
+              // Without `locateChatBootingIfFound`, `locateChat({ boot: true })`
+              // collapses boot errors into `null`; fail open unless found.
+              return (await crossScope.locateChat(parentChatSessionId, { boot: true, hint: onDiskScope })) ?? undefined;
+            })().catch((error: unknown) => {
+              log.warn("remote_child.parent_verify_failed", {
                 childSessionId,
-                notifyParentId,
-                machineKey: answer.machine.machineKey,
+                parentChatSessionId,
                 error: errorMessage(error),
-              },
-            );
+              });
+              return undefined;
+            });
+            rebound = readRebound();
+            return {
+              rebound,
+              parentConfirmedGone: !rebound && verifiedParent === null,
+              locatedParent: verifiedParent ?? initialLocated,
+            };
+          };
+
+          const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
+          const { rebound, parentConfirmedGone, locatedParent } = await resolveParentAfterCall(callerChat, requestedAt, located);
+          const parentLogger = locatedParent?.runtime.logger ?? located?.runtime.logger ?? machineProjectLogger;
+          const cascadeDeleted = parentConfirmedGone
+            && options.crossScopeChats?.parentCascadeDeletedSince?.(callerChat, located ? requestedAt : 0) === true;
+          if (parentConfirmedGone && cascadeDeleted && spawned.spawnKind !== "peer") {
+            void options.crossScopeChats
+              ?.deleteOrphanedRemoteSubagent?.({
+                parentChatSessionId: callerChat,
+                childSessionId,
+                machineKey: answer.machine.machineKey,
+              })
+              .catch((error: unknown) => {
+                parentLogger.warn("remote_child.orphan_cleanup_failed", {
+                  childSessionId,
+                  parentChatSessionId: callerChat,
+                  machineKey: answer.machine.machineKey,
+                  error: errorMessage(error),
+                });
+              });
+          } else {
+            if (parentConfirmedGone) {
+              parentLogger.info(
+                spawned.spawnKind === "peer" ? "remote_child.peer_parent_gone" : "remote_child.parent_deleted_keep_subagent",
+                {
+                  childSessionId,
+                  parentChatSessionId: callerChat,
+                  machineKey: answer.machine.machineKey,
+                },
+              );
+            }
+            options.crossScopeChats?.recordRemoteChild({
+              parentChatSessionId: callerChat,
+              parentScope: locatedParent?.scope ?? located?.scope ?? null,
+              childSessionId,
+              machineKey: answer.machine.machineKey,
+              machineName: answer.machine.name,
+              ...(spawned.spawnKind === "peer" ? { peer: true as const } : {}),
+              wakeToken,
+              requestedAt,
+            });
+            if (!parentConfirmedGone) {
+              // Emit `subagent_started` into the parent immediately so desktop and
+              // iOS show the remote child card while it runs. If the caller Lead
+              // graduated to a Scout while `bridge.call` was in flight, emit onto
+              // the rebound Scout instead of the deleted Lead.
+              let notifyParentId = callerChat;
+              let notifyRuntime = locatedParent?.runtime ?? located?.runtime ?? null;
+              try {
+                if (rebound) {
+                  notifyParentId = rebound.to;
+                  const target = options.crossScopeChats?.locateChatBootingIfFound
+                    ? await options.crossScopeChats.locateChatBootingIfFound(rebound.to, rebound.toScope ?? null)
+                    : await options.crossScopeChats?.locateChat(rebound.to, {
+                      boot: false,
+                      ...(rebound.toScope ? { hint: rebound.toScope } : {}),
+                    }) ?? null;
+                  notifyRuntime = target?.runtime ?? null;
+                }
+                notifyRuntime?.agentChatService?.notifyRemoteChildSpawned?.({
+                  parentSessionId: notifyParentId,
+                  childSessionId,
+                  laneId: spawned.laneId,
+                  label: spawned.label,
+                  spawnKind: spawned.spawnKind,
+                  provider: spawned.provider,
+                  model: spawned.model,
+                  reasoningEffort: spawned.reasoningEffort,
+                  readOnly: spawned.readOnly,
+                  machineName: answer.machine.name,
+                });
+              } catch (error) {
+                (notifyRuntime?.logger ?? parentLogger).warn(
+                  "remote_child.spawn_notify_failed",
+                  {
+                    childSessionId,
+                    notifyParentId,
+                    machineKey: answer.machine.machineKey,
+                    error: errorMessage(error),
+                  },
+                );
+              }
+            }
           }
         }
         return answer;

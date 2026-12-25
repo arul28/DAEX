@@ -12204,6 +12204,7 @@ struct MacDesktopStreamSubscribeResult: Codable, Equatable {
   var orderedInput: Bool?
   var liveDrag: Bool?
   var displayMode: String?
+  var displayUnchanged: Bool?
   var canSetCursor: Bool?
   var systemAudioEnabled: Bool?
   var ok: Bool

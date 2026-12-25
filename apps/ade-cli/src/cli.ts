@@ -31178,54 +31178,75 @@ function isRetryableSocketConnectError(error: NodeJS.ErrnoException): boolean {
   );
 }
 
+/** How long a dial still gets to say what it found once its caller left (`reportMissing`). */
+const ABANDONED_DIAL_VERDICT_MS = 250;
+
 function connectSocket(
   socketPath: string,
   timeoutMs: number,
   label: string,
-  connectWindowMs = 5000,
-  signal?: AbortSignal | null,
+  options: { connectWindowMs?: number; signal?: AbortSignal | null; reportMissing?: boolean } = {},
 ): Promise<net.Socket> {
+  const { connectWindowMs = 5000, signal, reportMissing = false } = options;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted && !reportMissing) {
+      reject(signal.reason);
+      return;
+    }
     const connectTimeoutMs = Math.min(timeoutMs, connectWindowMs);
     const deadline = Date.now() + connectTimeoutMs;
+    let settled = false;
+    let socket: net.Socket | null = null;
+    /** The dial's time limit, or the wait before the next dial. */
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastError: Error | null = null;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const fail = (error: unknown) => finish(() => {
+      socket?.destroy();
+      reject(error);
+    });
+    const onAbort = () => {
+      if (!reportMissing || lastError) {
+        fail(reportMissing ? lastError : signal?.reason);
+        return;
+      }
+      clearTimeout(timer);
+      const verdictMs = Math.max(0, Math.min(ABANDONED_DIAL_VERDICT_MS, deadline - Date.now()));
+      // The immediate lets an answer that is already here be read first.
+      timer = setTimeout(
+        () => setImmediate(() => fail(new Error(`${label} had not answered yet.`))),
+        verdictMs,
+      );
+    };
     const attempt = () => {
-      const socket = createSocketConnection(socketPath);
-      let settled = false;
-      let connectTimer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (connectTimer) clearTimeout(connectTimer);
-        fn();
-      };
-      connectTimer = setTimeout(
-        () => {
-          finish(() => {
-            socket.destroy();
-            reject(
-              new Error(
-                `Timed out connecting to ${label} after ${connectTimeoutMs}ms.`,
-              ),
-            );
-          });
-        },
+      const dialed = createSocketConnection(socketPath);
+      socket = dialed;
+      timer = setTimeout(
+        () => fail(new Error(`Timed out connecting to ${label} after ${connectTimeoutMs}ms.`)),
         Math.max(1, deadline - Date.now()),
       );
-      socket.once("connect", () => {
-        finish(() => resolve(socket));
-      });
-      socket.once("error", (error: NodeJS.ErrnoException) => {
-        finish(() => {
-          socket.destroy();
-          if (isRetryableSocketConnectError(error) && Date.now() < deadline && !signal?.aborted) {
-            setTimeout(attempt, 100);
-            return;
-          }
-          reject(error);
-        });
+      dialed.once("connect", () => finish(() => resolve(dialed)));
+      dialed.once("error", (error: NodeJS.ErrnoException) => {
+        if (settled) return;
+        if (!isRetryableSocketConnectError(error) || Date.now() >= deadline || signal?.aborted) {
+          fail(error);
+          return;
+        }
+        dialed.destroy();
+        lastError = error;
+        clearTimeout(timer);
+        timer = setTimeout(attempt, 100);
       });
     };
     attempt();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -31282,11 +31303,13 @@ class SocketJsonRpcClient {
       connectWindowMs?: number;
       /** A relay's explanation for calls in flight when the brain's socket goes. */
       describeLoss?: DescribeBrainConnectionLoss | null;
-      /** Aborted: a socket that is not there yet is not tried again. */
+      /** Aborted: a dial under way ends at once, and no other one starts. */
       signal?: AbortSignal | null;
+      /** What the dial found is reported even when `signal` aborts first: no brain, or no answer yet. */
+      reportMissing?: boolean;
     } = {},
   ): Promise<SocketJsonRpcClient> {
-    const socket = await connectSocket(socketPath, timeoutMs, label, options.connectWindowMs, options.signal);
+    const socket = await connectSocket(socketPath, timeoutMs, label, options);
     return new SocketJsonRpcClient(
       socket,
       timeoutMs,
@@ -33740,7 +33763,26 @@ async function resolveExpectedMachineRuntimeBuildHash(): Promise<string | null> 
 }
 
 /** How a relay bounds its own handshake: `--timeout-ms` there is for the calls it carries, which run for hours. */
-type RuntimeHandshakeLimits = { timeoutMs: number; signal: AbortSignal };
+type RuntimeHandshakeLimits = {
+  timeoutMs: number;
+  /** Aborts when the relay's caller is known to have left. */
+  signal: AbortSignal;
+  /** Looks for the caller now, and aborts `signal` when it is gone. */
+  checkCaller: () => void;
+};
+
+/** Asked before a brain is started for a relay's caller. */
+function callerLeft(handshake: RuntimeHandshakeLimits | null | undefined): boolean {
+  handshake?.checkCaller();
+  return handshake?.signal.aborted === true;
+}
+
+/** Called before the brain behind `client` is stopped or removed for a relay's caller: throws when that caller is gone. */
+function keepBrainIfCallerLeft(client: SocketJsonRpcClient, handshake: RuntimeHandshakeLimits | null | undefined): void {
+  if (!callerLeft(handshake)) return;
+  client.close();
+  throw handshake?.signal.reason;
+}
 
 /**
  * The relay stopped waiting for a brain that is there: its caller left, or the
@@ -33748,7 +33790,7 @@ type RuntimeHandshakeLimits = { timeoutMs: number; signal: AbortSignal };
  * replace that brain, which can hold live chats.
  */
 function handshakeWasGivenUp(error: unknown, handshake: RuntimeHandshakeLimits | null | undefined): boolean {
-  return handshake != null && (handshake.signal.aborted || error instanceof RpcRequestTimeoutError);
+  return handshake != null && (callerLeft(handshake) || error instanceof RpcRequestTimeoutError);
 }
 
 /**
@@ -34008,6 +34050,9 @@ function manualMachineRuntimeSpawnBlockedError(socketPath: string): Error {
   );
 }
 
+/** `removedBrain`: the service's brain was stopped, so another one has to be started. */
+type MachineRuntimeRepair = { client: SocketJsonRpcClient | null; removedBrain: boolean };
+
 async function repairMachineRuntimeServiceConnection(args: {
   socketPath: string;
   options: GlobalOptions;
@@ -34015,8 +34060,11 @@ async function repairMachineRuntimeServiceConnection(args: {
   enforceBuildCompatibility: boolean;
   describeLoss: DescribeBrainConnectionLoss | null;
   handshake: RuntimeHandshakeLimits | null;
-}): Promise<SocketJsonRpcClient | null> {
+}): Promise<MachineRuntimeRepair> {
   let client: SocketJsonRpcClient | null = null;
+  /** The service runs a brain, so a caller that leaves now leaves nothing undone. */
+  let installed = false;
+  let removedBrain = false;
   try {
     const [
       { installRuntimeService, uninstallRuntimeService },
@@ -34036,8 +34084,9 @@ async function repairMachineRuntimeServiceConnection(args: {
           installMessage: result.message,
         });
       }
-      return null;
+      return { client: null, removedBrain };
     }
+    installed = true;
     client = await connectWhileServiceStarts({
       install: result,
       socketPath: args.socketPath,
@@ -34074,28 +34123,31 @@ async function repairMachineRuntimeServiceConnection(args: {
       });
       if (used) {
         client = null;
-        return used;
+        return { client: used, removedBrain };
       }
       const selfShutdownBlock = runtimeSelfShutdownBlockedError(runtimeInfo, "repair", {
         localRuntime: isLocalRuntimeSocketPath(args.socketPath),
       });
       if (selfShutdownBlock) throw selfShutdownBlock;
-      await uninstallRuntimeService();
-      client.close();
-      return null;
+      keepBrainIfCallerLeft(client, args.handshake);
+      // Until it says otherwise: an uninstall that fails can have stopped the brain already.
+      installed = false;
+      removedBrain = true;
+      const uninstall = await uninstallRuntimeService();
+      return { client: null, removedBrain: !uninstall.selfMutationBlocked };
     }
     const repaired = client;
     client = null;
-    return repaired;
+    return { client: repaired, removedBrain };
   } catch (error) {
     if (
       error instanceof RuntimeSelfShutdownBlockedError
       || error instanceof RuntimeServiceStillStartingError
       || error instanceof RuntimeVersionSkewError
       || error instanceof UnmanagedRuntimeMismatchError
-      || handshakeWasGivenUp(error, args.handshake)
+      || (installed && handshakeWasGivenUp(error, args.handshake))
     ) throw error;
-    return null;
+    return { client: null, removedBrain };
   } finally {
     try {
       client?.close();
@@ -34228,8 +34280,8 @@ async function connectMachineRuntimeDaemon(
     socketPath,
     socketPathOverride,
   );
-  const repairServiceConnection = async (): Promise<SocketJsonRpcClient | null> => {
-    if (!preferServiceRepair) return null;
+  const repairServiceConnection = async (): Promise<MachineRuntimeRepair> => {
+    if (!preferServiceRepair) return { client: null, removedBrain: false };
     return repairMachineRuntimeServiceConnection({
       socketPath,
       options,
@@ -34244,7 +34296,7 @@ async function connectMachineRuntimeDaemon(
       socketPath,
       options.timeoutMs,
       label,
-      { describeLoss, signal: handshake?.signal },
+      { describeLoss, signal: handshake?.signal, reportMissing: true },
     );
     const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
       client,
@@ -34301,11 +34353,7 @@ async function connectMachineRuntimeDaemon(
         client.close();
         throw selfShutdownBlock;
       }
-      if (handshake?.signal.aborted) {
-        // The caller left: no brain is replaced for it.
-        client.close();
-        throw handshake.signal.reason;
-      }
+      keepBrainIfCallerLeft(client, handshake);
       if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
         client.close();
         throw manualMachineRuntimeSpawnBlockedError(socketPath);
@@ -34316,8 +34364,9 @@ async function connectMachineRuntimeDaemon(
       // to start, because the pid can outlive the shutdown by a moment.
       const { clearRuntimeSpawnRecord } = await import("./services/runtime/runtimeSpawnRecord");
       clearRuntimeSpawnRecord(socketPath);
+      // The old brain is gone: from here the next one is started even if the caller leaves.
       const repaired = await repairServiceConnection();
-      if (repaired) return repaired;
+      if (repaired.client) return repaired.client;
       const spawned = await spawnMachineRuntimeDaemon(socketPath, options);
       if (!spawned) {
         throw new Error(
@@ -34361,6 +34410,7 @@ async function connectMachineRuntimeDaemon(
           restarted.close();
           throw selfShutdownBlock;
         }
+        keepBrainIfCallerLeft(restarted, handshake);
         await shutdownMachineRuntimeDaemon(restarted, handshake);
         throw new Error(
           `${BRAND.NAME} runtime ${restartedMismatch}.`,
@@ -34375,9 +34425,9 @@ async function connectMachineRuntimeDaemon(
     if (firstError instanceof RuntimeVersionSkewError) throw firstError;
     if (!allowSpawn || handshakeWasGivenUp(firstError, handshake)) throw firstError;
     const repaired = await repairServiceConnection();
-    if (repaired) return repaired;
+    if (repaired.client) return repaired.client;
     // The caller left while the service was looked at: start nothing for it.
-    if (handshake?.signal.aborted) throw firstError;
+    if (!repaired.removedBrain && callerLeft(handshake)) throw firstError;
     if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
       throw manualMachineRuntimeSpawnBlockedError(socketPath);
     }
@@ -34421,6 +34471,7 @@ async function connectMachineRuntimeDaemon(
           client.close();
           throw selfShutdownBlock;
         }
+        keepBrainIfCallerLeft(client, handshake);
         await shutdownMachineRuntimeDaemon(client, handshake);
         throw new Error(
           `${BRAND.NAME} runtime ${mismatch}.`,
@@ -35427,42 +35478,114 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   };
 }
 
+/** Input kept in memory while the brain is being reached; past this, the rest waits in the pipe. */
+const RELAY_EARLY_INPUT_MAX_BYTES = 8 * 1024 * 1024;
+/** How often a caller whose input ended is looked for. A running brain has answered by the first. */
+const RELAY_CALLER_CHECK_MS = 1_000;
+/** What a write to a pipe or socket nobody reads fails with. `EOF` is Windows' own. */
+const NO_READER_ERRORS = new Set(["EPIPE", "ECONNRESET", "ENOTCONN", "EOF"]);
+
 /**
  * Whether the relay's caller is still there while the brain is being reached,
- * when nothing reads the input yet. An ended SSH session closes these pipes;
+ * when no server reads the input yet. An ended SSH session closes these pipes;
  * unwatched, the relay stayed behind for as long as the brain took to answer.
  *
- * Input that ends after a request is a half-close (`echo … | daex rpc
- * --stdio`): that caller still reads the answer, so it does not count as gone.
+ * The input is read all along, because Node reports its end only then. What it
+ * held (`stop` returns it) goes to the server first.
+ *
+ * Input that ends after a request says nothing yet: a half-close (`echo … |
+ * daex rpc --stdio`) still reads the answer, and a caller that left does not.
+ * Only a write tells them apart, so one space is written now and then, and
+ * once when a brain is about to be started or stopped (`check`). It is legal
+ * before a line of JSON; a caller that uses `Content-Length` frames, where it
+ * is not, is never checked (`readsBlanks`).
  */
-function watchRelayCaller(): { signal: AbortSignal; stop: () => void } {
+function watchRelayCaller(): {
+  signal: AbortSignal;
+  check: () => void;
+  readsBlanks: () => boolean;
+  stop: () => Buffer[];
+} {
   const controller = new AbortController();
-  const gone = () => controller.abort(new Error("The caller closed the connection."));
-  // Requests that arrive early stay in the stream for the server. Only with
-  // none waiting is it read, which is what makes an ended stream say so.
-  const onReadable = () => {
-    if (process.stdin.readableLength === 0) process.stdin.read();
+  const early: Buffer[] = [];
+  let earlyBytes = 0;
+  let checks: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
+  const gone = () => {
+    clearInterval(checks);
+    controller.abort(new Error("The caller closed the connection."));
   };
-  process.stdin.on("readable", onReadable);
-  for (const event of ["end", "close", "error"]) process.stdin.on(event, gone);
+  /** The first byte that is not blank, which tells JSON lines from frames. */
+  let first: string | null = null;
+  const noteFirstByte = (chunk: Buffer) => {
+    first = /[^ \t\r\n]/.exec(chunk.toString("latin1"))?.[0] ?? null;
+    if (first !== null) process.stdin.off("data", noteFirstByte);
+  };
+  // A file or a terminal has no reader to lose.
+  const readsBlanks = () => (first === "{" || first === "[")
+    && process.stdout instanceof net.Socket && !process.stdout.isTTY;
+  // Not only after the input's end was seen: a caller can be gone before that.
+  const check = () => {
+    if (stopped || controller.signal.aborted || !readsBlanks()) return;
+    try {
+      // Not `process.stdout`: its error event ends this process on the spot
+      // (`runMainAndExit`), maybe between stopping a brain and starting the
+      // next. And not an async write, which could land inside an answer. A full
+      // pipe fails with EAGAIN, or on Windows waits, as the answer would.
+      fs.writeSync(1, " ");
+    } catch (error) {
+      if (NO_READER_ERRORS.has((error as NodeJS.ErrnoException).code ?? "")) gone();
+    }
+  };
+  const startChecks = () => {
+    if (readsBlanks()) checks ??= setInterval(check, RELAY_CALLER_CHECK_MS);
+  };
+  const onData = (chunk: Buffer) => {
+    early.push(chunk);
+    earlyBytes += chunk.length;
+    if (earlyBytes < RELAY_EARLY_INPUT_MAX_BYTES) return;
+    // Its end can't be seen from here on, so the output is watched instead.
+    process.stdin.pause();
+    startChecks();
+  };
+  const onInputEnd = () => {
+    // No request, so no answer to wait for.
+    if (first === null) gone();
+    else startChecks();
+  };
+  // Outlives `stop`: a caller may send its first request only then.
+  process.stdin.on("data", noteFirstByte);
+  process.stdin.on("data", onData);
+  for (const event of ["end", "close"]) process.stdin.on(event, onInputEnd);
+  process.stdin.on("error", gone);
   for (const event of ["close", "error"]) process.stdout.on(event, gone);
   return {
     signal: controller.signal,
+    check,
+    readsBlanks,
     stop: () => {
-      process.stdin.off("readable", onReadable);
-      for (const event of ["end", "close", "error"]) process.stdin.off(event, gone);
+      stopped = true;
+      clearInterval(checks);
+      process.stdin.off("data", onData);
+      for (const event of ["end", "close"]) process.stdin.off(event, onInputEnd);
+      process.stdin.off("error", gone);
       for (const event of ["close", "error"]) process.stdout.off(event, gone);
+      return early;
     },
   };
 }
 
 async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
   const caller = watchRelayCaller();
+  // An ended SSH session reads no notes either. Unhandled, a failed one ends
+  // this process, maybe between stopping a brain and starting the next.
+  process.stderr.on("error", () => undefined);
   const previousRole = process.env.ADE_DEFAULT_ROLE;
   process.env.ADE_DEFAULT_ROLE = options.role;
   let client: SocketJsonRpcClient | null = null;
   let stop: ReturnType<typeof startJsonRpcServer> | null = null;
   let unsubscribeNotifications: (() => void) | null = null;
+  let callerChecks: ReturnType<typeof setInterval> | undefined;
   try {
     const { createStdioTransport } = await import("./transports/stdioTransport");
     // The brain pid the desktop's own `ade/initialize` reports, so a lost
@@ -35474,11 +35597,12 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         // As long as the desktop waits for a relay to a brain that is still starting.
         timeoutMs: Math.min(options.timeoutMs, RUNTIME_SERVICE_START_WAIT_MS),
         signal: caller.signal,
+        checkCaller: caller.check,
       },
     });
     if (caller.signal.aborted) return;
     // From here the server reads the input, and the listeners below end it.
-    caller.stop();
+    const earlyInput = caller.stop();
     const handler: JsonRpcHandler = async (request) => {
       const method = typeof request.method === "string" ? request.method : "";
       if (!method) return null;
@@ -35507,7 +35631,7 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         throw error;
       }
     };
-    stop = startJsonRpcServer(handler, createStdioTransport(), {
+    stop = startJsonRpcServer(handler, createStdioTransport(earlyInput), {
       nonFatal: true,
       onError: reportContainedJsonRpcError,
       onInternalError: reportInternalJsonRpcError,
@@ -35523,12 +35647,24 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         resolve();
       };
       const finishAfterActiveDispatches = () => {
-        void (stop?.waitForIdle() ?? Promise.resolve()).finally(finish);
+        void (stop?.waitForIdle() ?? Promise.resolve()).finally(() => {
+          clearInterval(callerChecks);
+          // This process exits next, which cuts off what a slow reader has not
+          // taken yet: finish once the answers before this are written.
+          process.stdout.write("", finish);
+        });
       };
       client?.onClose(finishAfterActiveDispatches);
       // Input ending is a half-close: a piped client still reads the answers.
-      process.stdin.once("end", finishAfterActiveDispatches);
-      process.stdin.once("close", finishAfterActiveDispatches);
+      // One that left as a whole does not, and a blank finds that out. The
+      // server writes whole messages here too, so it never lands inside one.
+      const finishAfterInputEnd = () => {
+        finishAfterActiveDispatches();
+        if (caller.readsBlanks()) callerChecks ??= setInterval(() => process.stdout.write(" "), RELAY_CALLER_CHECK_MS);
+      };
+      if (process.stdin.readableEnded || process.stdin.destroyed) finishAfterInputEnd();
+      process.stdin.once("end", finishAfterInputEnd);
+      process.stdin.once("close", finishAfterInputEnd);
       // Output gone means nobody reads them: finish now, and closing the
       // brain connection below cancels the reads still running for it.
       process.stdout.once("error", finish);
@@ -35539,6 +35675,7 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
     if (!caller.signal.aborted || error !== caller.signal.reason) throw error;
   } finally {
     caller.stop();
+    clearInterval(callerChecks);
     unsubscribeNotifications?.();
     try {
       stop?.();
@@ -53503,7 +53640,7 @@ const MACHINE_NOT_FOUND_TEXT = /No machine on your \S+ account (?:is called|matc
 function runMainAndExit(): void {
   // A downstream reader such as head can finish before our final write.
   process.stdout.on("error", (error: NodeJS.ErrnoException) => {
-    if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") process.exit(0);
+    if (NO_READER_ERRORS.has(error.code ?? "") || error.code === "ERR_STREAM_DESTROYED") process.exit(0);
     throw error;
   });
   void main().finally(async () => {

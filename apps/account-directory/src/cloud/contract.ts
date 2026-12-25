@@ -678,6 +678,12 @@ export type CloudInstance = {
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
+  /**
+   * On a list row of a borrowed computer: the cloud computers `runnerChatId` itself lives on, empty for a chat on the
+   * person's own machine. It goes with a delete of all of them, and that chat's ads pay for its own computer, not for
+   * this one. Absent from an older server, or when it couldn't be read.
+   */
+  runnerChatInstanceIds?: string[];
 };
 
 /* ---- The DAEX Cloud Mac ---- */

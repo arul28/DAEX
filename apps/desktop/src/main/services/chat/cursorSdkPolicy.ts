@@ -656,9 +656,18 @@ type ShellCommandStructure = {
   switches: Set<number>;
   /** Words that are a command line of their own, checked word by word. */
   commandTexts: Set<number>;
+  /** Words that only name the folder to run in: `cd <folder>`, `git -C <folder>`. */
+  folders: Set<number>;
   /** Decoded `-EncodedCommand` scripts, checked the same way. */
   decodedTexts: string[];
 };
+
+/** `runsIn`: the call only runs in this folder, so it cannot change a link by that name. */
+type PathCandidate = { path: string; runsIn?: boolean };
+
+const CHANGE_FOLDER_WORD = /^(?:cd|chdir|pushd|set-location)$/iu;
+/** Commands whose `-C` is the folder to run in. */
+const RUN_IN_FOLDER_WORD = /^(?:git|g?make|ninja|pnpm|tar)$/u;
 
 function decodePowerShellEncodedCommand(value: string): string | null {
   const text = value.trim();
@@ -716,7 +725,7 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
  * Only a bare shell name counts; a shell named by path is a path and checked as one.
  */
 function shellCommandStructure(words: string[]): ShellCommandStructure {
-  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), decodedTexts: [] };
+  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), folders: new Set(), decodedTexts: [] };
   const restAreCommandTexts = (from: number, onlyWithSpaces: boolean) => {
     for (let cursor = from; cursor < words.length && !stopsNotePromptScan(words[cursor] ?? ""); cursor += 1) {
       if (!onlyWithSpaces || /\s/u.test(words[cursor] ?? "")) structure.commandTexts.add(cursor);
@@ -724,7 +733,15 @@ function shellCommandStructure(words: string[]): ShellCommandStructure {
   };
   for (const index of commandWordIndexes(words, structure)) {
     const command = words[index] ?? "";
-    if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
+    if (CHANGE_FOLDER_WORD.test(command)) {
+      let cursor = index + 1;
+      while (/^(?:-.*|\/d)$/iu.test(words[cursor] ?? "")) cursor += 1;
+      structure.folders.add(cursor);
+    } else if (RUN_IN_FOLDER_WORD.test(command)) {
+      for (let cursor = index + 1; cursor < words.length && !stopsNotePromptScan(words[cursor] ?? ""); cursor += 1) {
+        if (words[cursor] === "-C") structure.folders.add(cursor + 1);
+      }
+    } else if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
       let cursor = index + 1;
       while (cursor < words.length && CMD_SWITCH.test(words[cursor] ?? "")) {
         structure.switches.add(cursor);
@@ -777,12 +794,12 @@ function shellCommandStructure(words: string[]): ShellCommandStructure {
   return structure;
 }
 
-function collectShellCommandPaths(command: string, out: string[]): void {
+function collectShellCommandPaths(command: string, out: PathCandidate[]): void {
   const words = shellWords(command);
   const ignored = adeSlashCommandPromptIndexes(words);
   const structure = shellCommandStructure(words);
   for (const decoded of structure.decodedTexts) {
-    if (decoded === UNREADABLE_ENCODED_COMMAND) out.push(decoded);
+    if (decoded === UNREADABLE_ENCODED_COMMAND) out.push({ path: decoded });
     else collectShellCommandPaths(decoded, out);
   }
   for (let index = 0; index < words.length; index += 1) {
@@ -792,22 +809,22 @@ function collectShellCommandPaths(command: string, out: string[]): void {
     const token = trimShellToken(word);
     const flagValue = /^--?[A-Za-z0-9][A-Za-z0-9_-]*=(.+)$/.exec(token)?.[1];
     if (flagValue && looksLikePathToken(flagValue)) {
-      out.push(flagValue);
+      out.push({ path: flagValue });
       continue;
     }
     const assignmentValue = /^[A-Za-z_][A-Za-z0-9_]*=(.+)$/.exec(token)?.[1];
     if (assignmentValue && looksLikePathToken(assignmentValue)) {
-      out.push(assignmentValue);
+      out.push({ path: assignmentValue });
       continue;
     }
-    if (looksLikePathToken(token)) out.push(token);
+    if (looksLikePathToken(token)) out.push({ path: token, runsIn: structure.folders.has(index) });
   }
 }
 
-function collectPotentialPaths(value: unknown, out: string[] = [], pathContext = false): string[] {
+function collectPotentialPaths(value: unknown, out: PathCandidate[] = [], pathContext = false): PathCandidate[] {
   if (typeof value === "string") {
     const text = value.trim();
-    if (pathContext && text.length > 0) out.push(text);
+    if (pathContext && text.length > 0) out.push({ path: text });
     return out;
   }
   if (!value || typeof value !== "object") return out;
@@ -818,7 +835,7 @@ function collectPotentialPaths(value: unknown, out: string[] = [], pathContext =
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
     const keyIsPathLike = isPathLikeKey(key);
     if (typeof raw === "string" && raw.trim().length > 0 && keyIsPathLike) {
-      out.push(raw.trim());
+      out.push({ path: raw.trim(), runsIn: isShellFolderKey(key) });
     } else if (typeof raw === "string" && isShellCommandKey(key)) {
       collectShellCommandPaths(raw, out);
     } else {
@@ -851,6 +868,11 @@ function realPathWithNearestExistingAncestor(filePath: string): string {
   }
   const remainder = path.relative(existing, resolved);
   return remainder ? path.resolve(realExisting, remainder) : realExisting;
+}
+
+/** Where the last name of a path is. For a link that is the link, not what it points to: a delete or a move changes the link. */
+function realPlaceOfName(filePath: string): string {
+  return path.join(realPathWithNearestExistingAncestor(path.dirname(filePath)), path.basename(filePath));
 }
 
 function isWithinPath(root: string, candidate: string): boolean {
@@ -1007,7 +1029,7 @@ function pathGuardReason(args: {
   ) {
     collectShellCommandPaths(args.value, candidates);
   }
-  for (const candidate of candidates) {
+  for (const { path: candidate, runsIn } of candidates) {
     if (candidate === UNREADABLE_ENCODED_COMMAND) {
       return `${BRAND.NAME} could not read this encoded PowerShell command, so it cannot check the paths in it.`;
     }
@@ -1016,14 +1038,12 @@ function pathGuardReason(args: {
     }
     const resolved = resolveCandidatePath(candidate, cwd, args.userHomeDir);
     const realResolved = realPathWithNearestExistingAncestor(resolved);
-    const relative = path.relative(laneRoot, resolved);
-    const realRelative = path.relative(laneRootReal, realResolved);
-    if (
-      relative.startsWith("..")
-      || path.isAbsolute(relative)
-      || realRelative.startsWith("..")
-      || path.isAbsolute(realRelative)
-    ) {
+    const placeOfName = realPlaceOfName(resolved);
+    // The lane's own folder can be a link.
+    const changesOutside = args.risk !== "read" && !runsIn && !isWithinPath(laneRootReal, placeOfName)
+      && pathComparisonKey(placeOfName) !== pathComparisonKey(realPlaceOfName(laneRoot));
+    // By the real paths only: one folder can have two names (macOS `/var` is `/private/var`).
+    if (changesOutside || !isWithinPath(laneRootReal, realResolved)) {
       if (isAllowedCursorSupportRead({
         candidatePath: resolved,
         laneRoot,
@@ -1042,18 +1062,17 @@ function pathGuardReason(args: {
       }
       return `Path is outside the active lane: ${candidate}`;
     }
-    const normalizedRel = relative.split(path.sep).join("/");
-    const isSecretReal = secretsRootsReal.some((secretsRootReal) => {
-      const realSecretsRelative = path.relative(secretsRootReal, realResolved);
-      return realSecretsRelative === "" || (!realSecretsRelative.startsWith("..") && !path.isAbsolute(realSecretsRelative));
-    });
-    const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
-    if (
-      relUnderDataFolder === ".daex/secrets"
-      || relUnderDataFolder.startsWith(".daex/secrets/")
-      || isSecretReal
-    ) {
-      return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+    for (const place of [realResolved, placeOfName]) {
+      const normalizedRel = path.relative(laneRootReal, place).split(path.sep).join("/");
+      const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, place));
+      const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
+      if (
+        relUnderDataFolder === ".daex/secrets"
+        || relUnderDataFolder.startsWith(".daex/secrets/")
+        || isSecretReal
+      ) {
+        return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+      }
     }
   }
   return null;
