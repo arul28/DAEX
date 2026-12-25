@@ -2973,6 +2973,11 @@ never a pin.
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
   user-only), and the outcome is told to the agent (`tellRequestingChat`,
   `createTierRequestTelling`). An unwatched agent cannot resize.
+  A chat keeps one open card per computer (`cloudTierRequestActions.ts`): asked
+  again for the same size, the open card takes the new reason; for another size, a
+  new card replaces it. The first answer closes the chat's other open cards about
+  that computer. An answer stands for a repeat for a day, or until the person writes
+  in the chat: the agent gets that answer and no card is posted.
 
 ### Lanes, chats and saved work from the CLI
 

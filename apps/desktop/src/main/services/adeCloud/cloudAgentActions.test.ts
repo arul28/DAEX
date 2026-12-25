@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
 import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shared/adeCloud";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, type CloudLaneApprovalCardMetadata } from "../../../shared/cloudLaneApprovalCard";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
@@ -1252,7 +1253,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         permissionLevel: () => null,
         isAutomationRun: async () => false,
         notice: (_id, message) => { notices.push(message); },
-        readCard: async () => storedCard,
+        readCards: async () => [{ card: storedCard, personWroteSince: false }],
         postCard: async (_id, card) => { storedCard = card; },
         tellAgent,
         chatResumedSince: async () => resumed,
@@ -1292,5 +1293,64 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
     expect(woke).toEqual({ answered: true, toldAgent: true });
     expect(tellAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps one open size request per computer, and lets one answer end them all", async () => {
+    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
+    const { buildCloudTierRequestCard, cloudTierRequestAnswerOfCard, cloudTierRequestCardId } = await import("../../../shared/cloudTierRequest");
+    // The chat's transcript: each card's newest emit, in the order first posted.
+    const transcript = new Map<string, AdeCardRead>();
+    const postCard = async (_chatId: string, card: AdeCardPayload) => {
+      await Promise.resolve();
+      transcript.set(card.cardId, { card: { ...card, updatedAt: new Date().toISOString() }, personWroteSince: false });
+    };
+    const told: string[] = [];
+    const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
+    const { actions } = buildCloudTierRequestActions({
+      resolveMachine: async () => ({
+        box,
+        all: { state: "ok", machines: [box], account: { hours: { state: "none" }, catalog: cloudCatalog({ pro: true, max: true }) } },
+      }) as unknown as Awaited<ReturnType<Parameters<typeof buildCloudTierRequestActions>[0]["resolveMachine"]>>,
+      logger: {},
+      approvals: {
+        requestChatInput: async () => ({ decision: "decline", answers: {} }),
+        permissionLevel: () => null,
+        isAutomationRun: async () => false,
+        notice: () => undefined,
+        readCards: async () => [...transcript.values()],
+        postCard,
+        tellAgent: async (_chatId, message) => { told.push(message); },
+      },
+    });
+    const open = () => [...transcript.values()].filter(({ card }) => !cloudTierRequestAnswerOfCard(card)).map(({ card }) => card.cardId);
+    const ask = (size: string, reason = "Ran out of memory") => actions.tier_request({ size, reason, approval: agent });
+
+    // Two at once, and a later one with another reason: one card, which says the newest reason.
+    const [first, second] = await Promise.all([ask("large"), ask("large")]);
+    const again = await ask("large", "The tests need more");
+    expect([second.requestId, again.requestId]).toEqual([first.requestId, first.requestId]);
+    expect(transcript.size).toBe(1);
+    expect(JSON.stringify([...transcript.values()])).toContain("The tests need more");
+
+    // Another size replaces it.
+    const bigger = await ask("xlarge");
+    expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
+
+    // A card an older DAEX left open too: one no closes both, and the agent hears it once.
+    await postCard("chat_1", buildCloudTierRequestCard(
+      { requestId: "req_older", instanceId: "inst_1", computerName: "Fix login", fromSizeId: null, toSizeId: "xlarge", toLabel: "X-Large", reason: "Older", chatSessionId: "chat_1" },
+      { from: null, rate: null },
+    ));
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "dismiss" });
+    expect(open()).toEqual([]);
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_older", answer: "dismiss" });
+    expect(told).toHaveLength(1);
+
+    // The no stands for a repeat until the person writes in the chat again.
+    await expect(ask("xlarge")).resolves.toMatchObject({ requested: false, requestId: bigger.requestId, message: told[0] });
+    expect(open()).toEqual([]);
+    for (const read of transcript.values()) read.personWroteSince = true;
+    await expect(ask("xlarge")).resolves.toMatchObject({ requested: true });
+    expect(open()).toHaveLength(1);
   });
 });

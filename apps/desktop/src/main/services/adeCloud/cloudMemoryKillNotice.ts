@@ -85,7 +85,7 @@ export const isFullCloudComputer = (): boolean => fs.existsSync("/dev/kvm");
 export function cloudMemoryKillResizeHint(totalGb: number, type: CloudTier["type"] = isFullCloudComputer() ? "vm" : "default"): string {
   const { next, ask } = cloudSizeWithMoreMemory(type, totalGb);
   if (!ask) return "There is no bigger size to ask for: use less memory (fewer parallel jobs) and tell the person.";
-  const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${ask} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
+  const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${ask} --reason "<what ran out of memory>"\` so the person can choose a bigger size. If they already kept the size in this chat, don't ask again: tell them what you can't do at this size.`;
   return ask === next
     ? request
     : `${request} That size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it.`;
