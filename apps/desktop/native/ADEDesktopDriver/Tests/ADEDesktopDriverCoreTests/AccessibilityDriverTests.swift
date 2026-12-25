@@ -3,17 +3,15 @@ import XCTest
 @testable import ADEDesktopDriver
 import ADEDesktopDriverCore
 
-/// The left-click fallback policy and the element name a refusal prints.
+/// The left-click fallback policy and the keyboard focus of a text field.
 ///
 /// A live Safari check found a left click on web text falling through to
 /// `AXShowMenu` and opening the context menu. These pin the policy: only a
-/// control whose press *is* a menu may show one, and a refusal names the
-/// element by the first non-empty of its title, label and value.
+/// control whose press *is* a menu may show one.
 final class AccessibilityDriverTests: XCTestCase {
     private func observedElement(
         role: String = kAXButtonRole,
         title: String? = nil,
-        label: String? = nil,
         value: String? = nil,
         actions: [String] = []
     ) -> ObservedElement {
@@ -23,7 +21,7 @@ final class AccessibilityDriverTests: XCTestCase {
             role: role,
             subrole: nil,
             title: title,
-            label: label,
+            label: nil,
             value: value,
             identifier: nil,
             help: nil,
@@ -99,6 +97,7 @@ final class AccessibilityDriverTests: XCTestCase {
     // MARK: Fields of a WebKit page
 
     override func tearDown() {
+        NSApplication.shared.setAccessibilityApplicationFocusedUIElement(nil)
         NSApplication.shared.setAccessibilityFocusedWindow(nil)
         NSApplication.shared.setAccessibilityWindows(nil)
         super.tearDown()
@@ -133,9 +132,9 @@ final class AccessibilityDriverTests: XCTestCase {
     func testAClickNeverFocusesAPageFieldThatHasTheFocus() throws {
         for makeKeyWindow in [{}, nil] as [(() -> Void)?] {
             let web = try WebKitWindow()
-            try web.driver.click(web.element, record: web.record, makeKeyWindow: makeKeyWindow)
+            try web.click(makeKeyWindow)
             XCTAssertEqual(web.field.focusWrites, 1, "the field needs one focus to get the caret")
-            try web.driver.click(web.element, record: web.record, makeKeyWindow: makeKeyWindow)
+            try web.click(makeKeyWindow)
             XCTAssertEqual(web.field.focusWrites, 1)
             XCTAssertEqual(web.field.presses, 2, "a page can open a list on the click, not on the focus")
         }
@@ -143,7 +142,7 @@ final class AccessibilityDriverTests: XCTestCase {
         // A page shows its focus a moment after its window is key.
         let web = try WebKitWindow()
         web.pageTakesFocus = false
-        try web.driver.click(web.element, record: web.record) { web.page.readsUntilFocused = 5 }
+        try web.click { web.page.readsUntilFocused = 5 }
         XCTAssertEqual(web.field.focusWrites, 1)
 
         // Without the keyboard, the click is left to the pointer. WebKit answers
@@ -152,7 +151,7 @@ final class AccessibilityDriverTests: XCTestCase {
         let deaf = try WebKitWindow()
         deaf.pageTakesFocus = false
         deaf.front = deaf.windowElement
-        assertKeyboardRefused { try deaf.driver.click(deaf.element, record: deaf.record) {} }
+        assertKeyboardRefused { try deaf.click {} }
         deaf.front = deaf.element
         assertLeftToThePointer(deaf)
         XCTAssertTrue(deaf.field.focused)
@@ -166,7 +165,7 @@ final class AccessibilityDriverTests: XCTestCase {
         // The app names a button of another window: the field that a click gave
         // the keyboard keeps its page's focus, and gets no key.
         let first = try WebKitWindow()
-        try first.driver.click(first.element, record: first.record) {}
+        try first.click {}
         let second = try WebKitWindow(role: .button)
         second.page.focused = true
         NSApplication.shared.setAccessibilityApplicationFocusedUIElement(second.field)
@@ -178,7 +177,7 @@ final class AccessibilityDriverTests: XCTestCase {
         let behind = try WebKitWindow()
         behind.field.focused = true
         NSApplication.shared.setAccessibilityFocusedWindow(WebKitWindow.Node())
-        try behind.driver.click(behind.element, record: behind.record)
+        try behind.click(nil)
         assertKeyboardRefused { try behind.driver.type(behind.element, record: behind.record, text: "secret", clear: true) }
         XCTAssertEqual(behind.field.focusWrites, 0)
 
@@ -199,17 +198,17 @@ final class AccessibilityDriverTests: XCTestCase {
             // When something covers the field, a click there pressed its
             // "Delete all". The page still hears a press, also when the user
             // works in the app, but not on a disabled field or a box.
-            try plain.driver.click(plain.element, record: plain.record)
+            try plain.click(nil)
             plain.front = plain.windowElement
-            try plain.driver.click(plain.element, record: plain.record) {}
+            try plain.click {}
             XCTAssertEqual(plain.field.presses, 2)
             let input = WebKitWindow.Node()
             input.setAccessibilityRole(.textField)
             plain.field.setAccessibilityChildren([input])
-            assertKeyboardRefused { try plain.driver.click(plain.element, record: plain.record) {} }
+            assertKeyboardRefused { try plain.click {} }
             plain.field.setAccessibilityChildren([])
             plain.field.setAccessibilityEnabled(false)
-            assertKeyboardRefused { try plain.driver.click(plain.element, record: plain.record) {} }
+            assertKeyboardRefused { try plain.click {} }
             XCTAssertEqual(plain.field.presses, 2)
         }
 
@@ -220,7 +219,7 @@ final class AccessibilityDriverTests: XCTestCase {
             picker.page.focused = isObserved
             XCTAssertEqual(picker.observe(), isObserved ? NSAccessibility.Role(rawValue: "AXWebArea") : nil)
             picker.field.onFocus = { [unowned picker] in (picker.field.focused, picker.page.focused) = (false, true) }
-            XCTAssertNoThrow(try picker.driver.click(picker.element, record: picker.record) {})
+            XCTAssertNoThrow(try picker.click {})
             XCTAssertEqual(picker.field.focusWrites, 1)
             XCTAssertEqual(picker.field.presses, 0, "a press would close the picker")
         }
@@ -229,17 +228,146 @@ final class AccessibilityDriverTests: XCTestCase {
         let box = try WebKitWindow(), input = WebKitWindow.Node()
         box.field.setAccessibilityChildren([input])
         box.field.onFocus = { [unowned box] in (box.field.focused, input.focused, box.page.focused) = (false, true, true) }
-        try box.driver.click(box.element, record: box.record) {}
+        try box.click {}
         XCTAssertEqual(box.field.presses, 1)
 
-        // Any other text field gets its caret from the click, which does not submit it.
-        let native = try WebKitWindow(isWebKit: false)
-        native.field.focused = true
-        try native.driver.click(native.element, record: native.record) {}
+    }
+
+    // MARK: Fields that WebKit does not draw
+
+    /// A click on a field of a window that was not key said that it worked, and
+    /// the text went into the key window. AppKit answers such a focus with
+    /// success, and the field shows it only when its window is key.
+    func testANativeFieldIsClickedOnlyWhenItGetsTheKeyboard() throws {
+        let app = NSApplication.shared
+        func appKitWindow() throws -> WebKitWindow {
+            let native = try WebKitWindow(isWebKit: false)
+            native.page.setAccessibilityRole(.group)
+            return native
+        }
+        let native = try appKitWindow()
+        native.field.showsFocus = { [unowned native] in app.accessibilityFocusedWindow() as? WebKitWindow.Node === native.window }
+        app.setAccessibilityFocusedWindow(WebKitWindow.Node())
+        // The user works in the other window, and it keeps the keyboard.
+        assertLeftToThePointer(native, makeKeyWindow: nil)
+        XCTAssertEqual(native.field.focusWrites, 0)
+        try native.click { app.setAccessibilityFocusedWindow(native.window) }
+        XCTAssertTrue(native.field.isAccessibilityFocused())
+        // The field has the keyboard now. Its `AXConfirm` is its Return key.
+        try native.click {}
+        XCTAssertEqual([native.field.focusWrites, native.field.confirms], [1, 0])
+        native.field.focused = false
+        native.showSheet()
+        assertKeyboardRefused { try native.click {} }
         XCTAssertEqual(native.field.focusWrites, 1)
+
+        // A field in the Save panel of a sandboxed app names no window. The app
+        // names the panel, but the field takes a focus only once that is key.
+        let panel = try appKitWindow()
+        panel.field.setAccessibilityWindow(nil)
+        panel.field.setAccessibilityTopLevelUIElement(nil)
+        var isKey = false
+        panel.field.showsFocus = { isKey }
+        try panel.click { isKey = true }
+        XCTAssertTrue(panel.field.isAccessibilityFocused())
+        // The panel can ask "Replace?" in a sheet of its own.
+        panel.showSheet()
+        assertKeyboardRefused { try panel.click {} }
+        // A field of that sheet is not below it, whatever window it names.
+        let sheet = panel.window.accessibilityChildren()?.last
+        panel.field.setAccessibilityParent(sheet)
+        panel.field.setAccessibilityWindow(panel.window)
+        app.setAccessibilityFocusedWindow(sheet)
+        XCTAssertNoThrow(try panel.click {})
+
+        // A field that lists a press answers it with success, also when it is
+        // disabled or gives the focus back. The press comes after the keyboard.
+        let pressed = try appKitWindow()
+        pressed.record.actions = ["AXPress"]
+        for isEnabled in [true, false] {
+            pressed.field.setAccessibilityEnabled(isEnabled)
+            try pressed.click {}
+            XCTAssertEqual([pressed.field.focusWrites, pressed.field.presses], [1, 1])
+        }
+        for takesFocus in [true, false] {
+            let refused = try appKitWindow()
+            refused.record.actions = ["AXPress"]
+            refused.field.setAccessibilityEnabled(true)
+            refused.field.takesFocus = takesFocus
+            refused.field.showsFocus = { false }
+            assertLeftToThePointer(refused)
+        }
+
+        // In Chromium a field stays its page's focus while the address bar has
+        // the keyboard, and only the app's own answer tells that.
+        let bar = try appKitWindow(), other = try WebKitWindow(role: .button)
+        for named in [bar.field, nil] {
+            let chromium = try WebKitWindow(isWebKit: false)
+            chromium.field.focused = true
+            app.setAccessibilityApplicationFocusedUIElement(named)
+            assertLeftToThePointer(chromium)
+        }
+        // In a window that is not key, the focus of the page counts only while
+        // the user works in the window that is.
+        let behind = try WebKitWindow(isWebKit: false)
+        behind.field.focused = true
+        app.setAccessibilityFocusedWindow(bar.window)
+        assertLeftToThePointer(behind)
+        XCTAssertNoThrow(try behind.click(nil))
+        // It can move the focus on to a date picker. A dialog of the page that
+        // covers the field takes the focus back too.
+        for isCovered in [false, true] {
+            let chromium = try WebKitWindow(isWebKit: false)
+            app.setAccessibilityApplicationFocusedUIElement(bar.field)
+            chromium.field.onFocus = { app.setAccessibilityApplicationFocusedUIElement(other.field) }
+            if isCovered {
+                chromium.front = chromium.windowElement
+                assertKeyboardRefused { try chromium.click {} }
+            } else {
+                XCTAssertNoThrow(try chromium.click {}, "a second click would close the picker")
+            }
+        }
+    }
+
+    /// The check before a pointer click made its own list of windows. So the
+    /// click pressed a panel that another app had just opened, the window of
+    /// another lane counted as a cover, and a popover covered its own field.
+    func testThePointerIsUsedOnlyWhenItsClickGoesToTheWindowOfTheField() throws {
+        // Real windows that are never shown: only they have a window number.
+        let windows = (0..<2).map { _ in
+            NSWindow(contentRect: NSRect(x: 0, y: 0, width: 9, height: 9), styleMask: .borderless, backing: .buffered, defer: false)
+        }
+        windows.forEach { $0.isReleasedWhenClosed = false }
+        let below = windows[0], popover = windows[1]
+        let native = try WebKitWindow(isWebKit: false)
         native.field.takesFocus = false
+        // AppKit shows a field in a popover this way: only its own window
+        // number names the popover.
+        native.field.setAccessibilityParent(popover.contentView)
+        native.field.setAccessibilityWindow(below)
+        native.field.setAccessibilityTopLevelUIElement(below)
+        NSApplication.shared.setAccessibilityFocusedWindow(below)
+        native.record.actions = ["AXPress"]
+        native.field.setAccessibilityEnabled(true)
+        native.pointerWindow = CGWindowID(popover.windowNumber)
         assertLeftToThePointer(native)
-        XCTAssertEqual(native.field.confirms, 0)
+        for other in [CGWindowID(below.windowNumber), nil] {
+            native.pointerWindow = other
+            assertKeyboardRefused { try native.click {} }
+        }
+        XCTAssertEqual(native.field.presses, 0)
+
+        // The window server looks through a window with no opacity.
+        func entry(_ id: UInt32, alpha: Double?) -> [String: Any] {
+            var entry: [String: Any] = [
+                kCGWindowOwnerPID as String: Int32(7), kCGWindowNumber as String: id, kCGWindowLayer as String: 3,
+                kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 9, height: 9).dictionaryRepresentation,
+            ]
+            entry[kCGWindowAlpha as String] = alpha
+            return entry
+        }
+        let rows = DriverRuntime.rows(of: [entry(1, alpha: 0), entry(2, alpha: 0.5), entry(3, alpha: nil)])
+        XCTAssertEqual(rows.map(\.windowId), [2, 3])
     }
 
     /// The blur reaches a page below a dialog, but the keyboard does not.
@@ -248,8 +376,8 @@ final class AccessibilityDriverTests: XCTestCase {
         web.field.focused = true
         web.pageTakesFocus = false
         web.showSheet()
-        assertKeyboardRefused { try web.driver.click(web.element, record: web.record) {} }
-        assertKeyboardRefused { try web.driver.click(web.element, record: web.record) }
+        assertKeyboardRefused { try web.click {} }
+        assertKeyboardRefused { try web.click(nil) }
         assertKeyboardRefused { try web.driver.type(web.element, record: web.record, text: "secret", clear: true) }
         XCTAssertEqual(web.field.focusWrites, 0)
 
@@ -298,9 +426,9 @@ final class AccessibilityDriverTests: XCTestCase {
     }
 
     private func assertLeftToThePointer(
-        _ web: WebKitWindow, line: UInt = #line, makeKeyWindow: @escaping () -> Void = {}
+        _ web: WebKitWindow, line: UInt = #line, makeKeyWindow: (() -> Void)? = {}
     ) {
-        XCTAssertThrowsError(try web.driver.click(web.element, record: web.record, makeKeyWindow: makeKeyWindow), line: line) {
+        XCTAssertThrowsError(try web.click(makeKeyWindow), line: line) {
             XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.invalidArgument, line: line)
         }
         XCTAssertEqual(web.field.presses, 0, line: line)
@@ -335,28 +463,6 @@ final class AccessibilityDriverTests: XCTestCase {
         let actions = ["AXShowMenu", "AXCancel", "AXIncrement", "AXScrollToVisible", "AXPress", "AXOpen"]
         let fallback = actions.filter { !AccessibilityDriver.clickNeverActions.contains($0) }
         XCTAssertEqual(fallback, ["AXPress", "AXOpen"])
-    }
-
-    func testDisplayNameUsesTheFirstNonEmptyOfTitleLabelValue() {
-        XCTAssertEqual(
-            AccessibilityDriver.displayName(of: observedElement(title: "Save", label: "Save button", value: "x")),
-            "Save"
-        )
-        XCTAssertEqual(
-            AccessibilityDriver.displayName(of: observedElement(title: "", label: "Read more", value: "Read more value")),
-            "Read more"
-        )
-        XCTAssertEqual(
-            AccessibilityDriver.displayName(of: observedElement(title: "  ", label: nil, value: "Read more value")),
-            "Read more value"
-        )
-        XCTAssertEqual(AccessibilityDriver.displayName(of: observedElement()), "untitled")
-    }
-
-    func testDisplayNameTruncatesAVeryLongName() {
-        let name = AccessibilityDriver.displayName(of: observedElement(title: String(repeating: "a", count: 80)))
-        XCTAssertEqual(name.count, 60)
-        XCTAssertTrue(name.hasSuffix("…"))
     }
 
     func testSelectableItemRolesCoverOpenSavePanelRowsAndCells() {
@@ -422,6 +528,8 @@ final class AccessibilityDriverTests: XCTestCase {
 private final class WebKitWindow {
     final class Node: NSAccessibilityElement {
         var focused = false
+        /// False hides the focus, as AppKit does in a window that is not key.
+        var showsFocus: () -> Bool = { true }
         var focusWrites = 0
         var takesFocus = true
         var presses = 0
@@ -436,7 +544,7 @@ private final class WebKitWindow {
                 readsUntilFocused -= 1
                 focused = readsUntilFocused == 0
             }
-            return focused
+            return focused && showsFocus()
         }
 
         override func setAccessibilityFocused(_ focused: Bool) {
@@ -473,14 +581,16 @@ private final class WebKitWindow {
         }
     }
 
-    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _, _, _ in front })
+    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _, _ in front })
     let window = Node(), page = Node(), field = Node()
     /// What a pointer click at the centre of the field hits.
     lazy var front = element
+    /// The window that the caller's pointer click goes to.
+    var pointerWindow: CGWindowID? = 1
     /// False while something else in the window keeps the keyboard.
     var pageTakesFocus = true
     let windowElement: AXUIElement, element: AXUIElement
-    let record: ObservedElement
+    var record: ObservedElement
 
     init(isWebKit: Bool = true, role: NSAccessibility.Role = .textField) throws {
         let app = NSApplication.shared
@@ -511,9 +621,13 @@ private final class WebKitWindow {
             identifier: nil, help: nil, enabled: true, focused: false,
             // Every field of a page lists a press, also a disabled one. A native one does not.
             actions: isWebKit ? ["AXPress", "AXShowMenu", "AXScrollToVisible"] : ["AXShowMenu", "AXConfirm"],
-            frame: .zero, windowId: nil, pid: getpid(), parentIndex: nil
+            frame: .zero, windowId: 1, pid: getpid(), parentIndex: nil
         )
         field.onFocus = { [unowned self] in if pageTakesFocus { page.focused = true } }
+    }
+
+    func click(_ makeKeyWindow: (() -> Void)?) throws {
+        try driver.click(element, record: record, makeKeyWindow: makeKeyWindow) { [unowned self] _ in pointerWindow }
     }
 
     /// Looks at the window as a lane does, and answers the role of the innermost focus.
