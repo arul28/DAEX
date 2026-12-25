@@ -17,7 +17,7 @@ the CTO does not own):
   `LinearOAuthClientSource`.
 - `linearCredentialService.ts` — the project's encrypted connection,
   `ensureFreshToken()`.
-- `linearAccountSync.ts`, `../account/rotatingCredentialOwner.ts`
+- `linearAccountSync.ts`, `linearOwedRemoval.ts`, `../account/rotatingCredentialOwner.ts`
   (`decideRotatingRenewal`) — the vault item and "one owner renews".
 - `linearOAuthService.ts` (loopback on port 19836, and worker bounce),
   `linearOAuthRefreshLock.ts`, `linearTokenRefresh.ts`.
@@ -105,6 +105,22 @@ token expired over 10 minutes with nothing new lets another computer claim the
 item, wait 30 s, then renew. On one machine the app and the brain share a device
 id and a file lock. `invalid_grant` clears the connection; other failures keep
 it.
+
+A copy that came from the account (credential provenance `account`) never renews
+while nobody can say who owns it: the DAEX session expired, or the vault does not
+answer or has no item. It waits for the next sign-in to DAEX. A connection made on
+this computer renews without an account.
+
+### A disconnect stays done
+
+`linearAccountSync.disconnect` ends the connection here and removes it from the
+account at every proved address of the repository. Until the account took all of
+it, `linearOwedRemoval.ts` keeps `linear-owed-removal.json` (account id,
+addresses, time; never a token) in the project's folder in DAEX's own home, so it
+survives a restart while the project's drive is away. Each sync tries it again,
+with the revision that it saw, and gives up when an item is newer than the
+disconnect. While the account can't be read, the removal waits for that same
+account; after a DAEX sign-out, a disconnect stays on this computer.
 
 ### Connecting and managing from mobile
 
