@@ -13,8 +13,8 @@ export type ReadOnlyShellDialect = "bash" | "powershell";
 /** Null-device targets a redirection may name. */
 const NULL_TARGETS: Readonly<Record<ReadOnlyShellDialect, ReadonlySet<string>>> = {
   bash: new Set(["/dev/null"]),
-  // `NUL` is a file name on a POSIX host; only Windows makes it the null device.
-  powershell: new Set(["$null", "nul", "NUL"]),
+  // `NUL` is a file name on a POSIX host, also in PowerShell.
+  powershell: new Set(["$null"]),
 };
 /** Programs that move the folder the next command runs in. */
 export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location", "sl", "chdir"]);

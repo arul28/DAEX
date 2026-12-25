@@ -744,16 +744,20 @@ no pattern, so `rg` is refused when such a file is a link into the data folder: 
 the searched folder, or tracked by git in the checkout. An untracked link below the searched
 folder is not seen, for example one from a separate clone in the project or from an unpacked
 archive. To find it, the check must read each folder, and the brain does not answer in that
-time. A `!` pattern in an ignore file shows a hidden folder to `rg`, so `rg` is also refused
-when one can match the data folder itself (`ignorePatterns.ts`): `!.ade`, but also `*` with
-`!*/`. The check reads the ignore files in and above the folder that has the data folder, and
+time. A `!` pattern in an ignore file shows a hidden folder to `rg`. It also cancels an
+`--exclude-dir` in `ugrep`, which is the `grep` of Claude's shell. So `rg` and a `grep` that skips
+folders are refused when one can match the data folder itself (`ignorePatterns.ts`): `!.ade`, but
+also `*` with `!*/`. The check reads the ignore files in and above the folder that has the data folder, and
 the ones of git (`info/exclude`, `core.excludesFile`). It looks for a data folder in the searched
 folder, and from there down to the chat's folder, but not in other folders below the searched
 one. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
 refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
 from git's index file, and `gitPathSettings.ts` reads the settings from the config files of
-the checkout and the person (not from the system's file). When `core.hooksPath` names a folder of
-the checkout with a `post-index-change` hook, git is refused, because `git status` runs that hook. The check starts no program: that
+the checkout and the person (not from the system's file). Git is refused when its folder of hooks (`core.hooksPath`,
+or its own) has a `post-index-change` hook, because `git status` runs that one. Other settings
+of the person can also name a program that a read runs, for example `core.fsmonitor`,
+`filter.<name>.clean` and `diff.external`. The check does not judge these, also when the
+program is a file of the project. The check starts no program: that
 would hold up the brain, and Windows would start a `git.exe` of the project.
 The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
 a link themselves, because they do not start in the shell's folder. For a link, the

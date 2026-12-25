@@ -622,36 +622,46 @@ describe("folders on disk", () => {
     expect(rg("")).toBe(false);
   });
 
-  // A `!` pattern shows a hidden folder to `rg`. The data of the project is in `app`.
+  // A `!` pattern shows a hidden folder to `rg`, and an excluded one to `ugrep`, which is Claude's `grep`. The data of the project is in `app`.
   it.each([
     ["app/.ignore", "!.ade", true],
     ["app/.rgignore", "*\n!*/\n!*.json", true],
     [".gitignore", "# all\n!/app/.[a-d]?{e,x}/ ", true],
     [".git/info/exclude", "!**/.ADE\\/", true],
     ["set", "!\\/", true],
+    [".gitignore", " !app[!x].ade", true],
+    ["app/.gitignore", "![\\].]ade", true],
     ["app/src/.ignore", "!.ade", false],
     ["app/.gitignore", "!.ade/skills/\n!*.png\n!/src/**\n!.env.example\n.ade", false],
-  ])("with %s of %j, `rg` can print DAEX's data: %s", (name, text, shown) => {
+  ])("with %s of %j, a search can print DAEX's data: %s", (name, text, shown) => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     for (const folder of ["app/.ade", "app/src"]) fs.mkdirSync(path.join(checkout, folder), { recursive: true });
     execFileSync("git", ["init", "-q", checkout]);
     execFileSync("git", ["-C", checkout, "config", "core.excludesFile", "set"]);
     fs.mkdirSync(path.join(checkout, ".git", "info"), { recursive: true });
-    const rg = (folder: string, place = ""): boolean => shellCommandIsReadOnly(`rg token ${place}`, "bash", { cwd: path.join(checkout, folder), root: path.join(checkout, "app") });
-    expect(rg("app")).toBe(true);
+    const search = (folder: string, place: string): boolean[] => ["rg token", "grep -r --exclude-dir='.*' token"]
+      .map((command) => shellCommandIsReadOnly(`${command} ${place}`, "bash", { cwd: path.join(checkout, folder), root: path.join(checkout, "app") }));
+    expect(search("app", ".")).toEqual([true, true]);
     fs.writeFileSync(path.join(checkout, name), `${text}\n`);
-    expect([rg("app"), rg("app/src", "../"), rg("app/src")]).toEqual([!shown, !shown, true]);
+    expect([search("app", "."), search("app/src", "../"), search("app/src", ".")]).toEqual([[!shown, !shown], [!shown, !shown], [true, true]]);
   });
 
-  it("refuses git when it runs a hook of the project after it writes the index", () => {
+  // A lane can have the full path of a folder in the main checkout.
+  it.each(["checkout", "main", "git"])("refuses git when it runs a hook from the folder of the %s after it writes the index", (owner) => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     execFileSync("git", ["init", "-q", checkout]);
-    execFileSync("git", ["-C", checkout, "config", "core.hooksPath", ".husky"]);
-    fs.mkdirSync(path.join(checkout, ".husky"));
-    fs.writeFileSync(path.join(checkout, ".husky", "pre-commit"), "");
+    const places: Record<string, [string, string | null]> = {
+      checkout: [path.join(checkout, ".husky"), ".husky"],
+      main: [`${checkout}-main`, `${checkout}-main`],
+      git: [path.join(checkout, ".git", "hooks"), null],
+    };
+    const [hooks, setting] = places[owner]!;
+    if (setting) execFileSync("git", ["-C", checkout, "config", "core.hooksPath", setting]);
+    fs.mkdirSync(hooks, { recursive: true });
+    fs.writeFileSync(path.join(hooks, "pre-commit"), "");
     const status = (): boolean => shellCommandIsReadOnly("git status", "bash", { cwd: checkout, root: checkout });
     expect(status()).toBe(true);
-    fs.writeFileSync(path.join(checkout, ".husky", "post-index-change"), "");
+    fs.writeFileSync(path.join(hooks, "post-index-change"), "");
     expect(status()).toBe(false);
   });
 
@@ -763,7 +773,9 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["Get-Content (Remove-Item x)", false],
     ["Write-Output @(rm x)", false],
     ["Set-Content x y", false],
-    ["git log -3 > NUL", true],
+    ["git log -3 > $null", true],
+    // A file with that name on a POSIX host.
+    ["git log -3 > NUL", false],
     ["Get-Content \\proc\\self\\environ", false],
     // PowerShell takes the word after `-S:` as its value and cuts that one at its colon.
     ["git diff -S: -M:--output=x", false],

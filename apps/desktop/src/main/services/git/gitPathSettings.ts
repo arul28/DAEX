@@ -27,7 +27,7 @@ function decodeValue(raw: string): string {
 }
 
 /**
- * The files of `blame.ignoreRevsFile`, the folders of `core.hooksPath`, and the
+ * The files of `blame.ignoreRevsFile`, the folders with git's hooks, and the
  * files with ignore patterns that are not in the checkout: `info/exclude`, git's
  * usual one for the person, and `core.excludesFile`.
  */
@@ -50,7 +50,7 @@ export function readGitPathSettings(top: string): GitPathSettings {
   const configs = new Set(own);
   const found: GitPathSettings = {
     ignoredRevisions: [],
-    hooks: [],
+    hooks: commonDir ? [path.join(commonDir, "hooks")] : [],
     excludes: [...(commonDir ? [path.join(commonDir, "info", "exclude")] : []), path.join(path.dirname(personal.at(-1)!), "ignore")],
   };
   const settings = new Map([["ignorerevsfile", found.ignoredRevisions], ["hookspath", found.hooks], ["excludesfile", found.excludes]]);

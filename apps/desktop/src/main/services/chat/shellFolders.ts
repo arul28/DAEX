@@ -196,10 +196,11 @@ export class ShellFolders {
 
   /**
    * Whether git runs a file of the checkout when a read such as `git status`
-   * writes the index: `core.hooksPath` can name a folder of the project.
+   * writes the index: `core.hooksPath` can name a folder of the project, or of
+   * the checkout that a lane comes from.
    */
   hasIndexHook(top: string): boolean {
-    return this.settingsOf(top).hooks.some((folder) => isPathInside(folder, top) && this.hasName(folder, "post-index-change"));
+    return this.settingsOf(top).hooks.some((folder) => this.hasName(folder, "post-index-change"));
   }
 
   private settingsOf(top: string): GitPathSettings {
@@ -209,8 +210,8 @@ export class ShellFolders {
   }
 
   /**
-   * Whether an ignore file makes `rg` enter a data folder in a search from this
-   * folder. `known` are the chat's folders, for a search that starts above them.
+   * Whether an ignore file makes `rg` or `ugrep` enter a data folder in a search
+   * from this folder. `known` are the chat's folders, for a search that starts above them.
    * A data folder in another folder below the searched one is not seen.
    */
   ignoreFilesShowData(searched: string, known: string[]): boolean {
