@@ -277,8 +277,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** The question whose choices this run is sending. */
   let sendingAsk: Asked | null = null;
   const setups = new Map<string, Promise<ScoutTextingSetupResult>>();
-  /** Kept texts on their way out, by key. */
-  const leaving = new Map<string, Promise<Sent>>();
+  /** This setup's kept texts on their way out, by key. */
+  let leaving = new Map<string, Promise<Sent>>();
 
   const load = (): State => {
     try {
@@ -327,7 +327,9 @@ export function createBotTexting(deps: BotTextingDeps) {
           const api = await deps.api();
           if (!isLive(own)) break;
           if (!api) throw new Error("signed out");
-          const answer = await api.sendScoutText({ ...body, ...(own.phone ? { phone: own.phone } : {}) });
+          // Not connected since a setup or an update: which phone this is for isn't known yet.
+          if (!own.phone) throw new Error("no phone yet");
+          const answer = await api.sendScoutText({ ...body, phone: own.phone });
           if (body.kind !== "typing") Object.assign(told, { at: now(), failed: null });
           return answer;
         } catch (error) {
@@ -1137,25 +1139,22 @@ export function createBotTexting(deps: BotTextingDeps) {
       if (!api) throw new Error("signed out");
       const answer = await api.connectScoutTexts(botId);
       if (key !== currentKey) return;
-      hookId = answer?.hookId ?? null;
-      // Null: the server says this scout isn't the one texted. True for good, or a setup still being saved there.
-      if (!hookId) {
+      // The server says this scout isn't the one texted. True for good, or a setup still being saved there.
+      if (!answer?.hookId || !answer.phone) {
         const wait = CONNECT_RETRY_MS[attempt];
         if (wait !== undefined) connectLater(key, botId, attempt + 1, wait);
         return;
       }
-      const phone = answer?.phone;
-      if (phone && state.phone && phone !== state.phone) {
-        // Set up with another phone while this computer slept or was signed out: nothing kept here is for that one.
-        hookId = null;
-        await hear();
+      if (answer.phone !== state.phone) {
+        // Maybe set up with another phone while this computer slept or was signed out. What is kept here is for the last one then.
+        const heard = await hear();
         if (key !== currentKey) return;
-        throw new Error("texting has another phone now, and the account's scouts couldn't be read");
-      }
-      if (phone && phone !== state.phone) {
-        state.phone = phone;
+        if (!heard) throw new Error("texting may have another phone now, and the account's scouts couldn't be read");
+        if (state.phone) startFresh(botId, state.at);
+        state.phone = answer.phone;
         save();
       }
+      hookId = answer.hookId;
       logger.info("bots.texting_connected", { botId });
       drain.start();
       flushOutgoing(botId);
@@ -1206,6 +1205,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     startedWork.clear();
     tries.clear();
     lastSend = { at: null, failed: null };
+    leaving = new Map();
     // Each would keep the next one's from being set.
     stopHeldTimer();
     stopQuietWait();

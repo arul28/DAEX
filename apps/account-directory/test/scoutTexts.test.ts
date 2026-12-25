@@ -76,8 +76,12 @@ function world(seats = "25") {
     if (path === "/attachments") { photon.uploads.push(new TextDecoder().decode(init!.body as Uint8Array)); return Response.json({ id: "pho_att_card00001" }); }
     if (path.endsWith("/content")) return new Response("photo-bytes", { headers: { "content-type": "image/jpeg" } });
     if (path === "/messages") {
+      // Photon sends a key once, and answers a repeat with the first one's id.
+      const key = new Headers(init!.headers).get("idempotency-key");
+      const repeated = photon.sent.find((entry) => key && entry.key === key);
+      if (repeated) return Response.json({ id: repeated.id });
       const id = `pho_msg_out${photon.nextId++}`;
-      photon.sent.push({ id, ...JSON.parse(String(init!.body)) });
+      photon.sent.push({ id, key, ...JSON.parse(String(init!.body)) });
       return Response.json({ id });
     }
     throw new Error(`unexpected ${method} ${path}`);
@@ -121,9 +125,9 @@ function world(seats = "25") {
     content: options.files ? { type: "group", parts: [{ type: "text", format: "plain", text: words }, ...options.files.map((attachmentId) => ({ type: "attachment", attachmentId }))] } : { type: "text", format: "plain", text: words },
   }, options.now, options.secret, options.happened);
   const setUp = (user = "user_a", body: Record<string, unknown> = {}, now = NOW) => call(user, "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: BOT, name: "Rex", phone: "415 555 0101", ...body }, now);
-  const turnOn = async (user = "user_a", from = PHONE, body: Record<string, unknown> = {}) => {
-    const pending = (await setUp(user, body)).body as Extract<CloudScoutTexts, { state: "pending" }>;
-    await text(firstText(pending.link), { from });
+  const turnOn = async (user = "user_a", from = PHONE, body: Record<string, unknown> = {}, now = NOW) => {
+    const pending = (await setUp(user, body, now)).body as Extract<CloudScoutTexts, { state: "pending" }>;
+    await text(firstText(pending.link), { from, now });
   };
   const said = () => photon.sent.filter((entry) => entry.content.type === "text").map((entry) => entry.content.text as string);
   return { env, db, photon, relay, settings, emails, call, event, text, setUp, turnOn, said, status: (user = "user_a", now = NOW) => call(user, "GET", CLOUD_EDGE_PATHS.scoutTexts, undefined, now), cron: (now: number) => runScoutTextsCron(env, now) };
@@ -291,12 +295,15 @@ describe("texting a scout", () => {
     await w.text("hello");
     expect(w.relay.delivered.at(-1)!.body.phone).toBe(first.phone);
 
-    await w.turnOn("user_a", "+14155550102", { phone: "415 555 0102" });
+    await w.turnOn("user_a", "+14155550102", { phone: "415 555 0102" }, NOW + MINUTE);
     const second = await connect();
     expect(second.hookId).toBe(first.hookId);
     expect(second.phone).not.toBe(first.phone);
     expect(await send("answer-two", first.phone)).toBe(409);
     expect(await send("answer-three", second.phone)).toBe(200);
+    // A question still open is asked on the new phone too, under its old key, and once.
+    for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", second.phone)).toBe(200);
+    expect(w.said().filter((line) => line === "answer-one")).toHaveLength(2);
     // A computer on an older DAEX names no phone.
     expect(await send("answer-four")).toBe(200);
     expect(w.said()).not.toContain("answer-two");

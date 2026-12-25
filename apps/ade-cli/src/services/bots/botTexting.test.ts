@@ -80,8 +80,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
           }
           if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
           if (body.phone && body.phone !== line.phone) throw new CloudApiError("This scout isn't being texted.", "not_texting", 409);
-          // The server sends a key once, however often it is asked.
-          if (body.kind !== "typing" && !sent.some((other) => "key" in other && "key" in body && other.key === body.key)) sent.push(body);
+          // The server sends a key once per setup, however often it is asked.
+          if (body.kind !== "typing" && !sent.some((other) => "key" in other && other.key === body.key && other.phone === body.phone)) sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
       }) as never,
@@ -620,6 +620,68 @@ describe("texting a scout from its home computer", () => {
     scout.emit(read("t8"), text("Newest.", "m2"), done("turn-2"));
     await quiet();
     expect(scout.words().at(-1)).toBe("Newest.");
+  });
+
+  it("asks the next phone a question the last one was still being sent", async () => {
+    const scout = setup();
+    const { quiet } = claude(scout);
+    await scout.arrive({ id: "t1", text: "ship it" });
+    scout.emit(read("t1"));
+    let goOut = (): void => {};
+    scout.line.sending = new Promise((resolve) => { goOut = resolve; });
+    // No choices to tap: it goes out in words, which are kept until they are sent.
+    scout.open.push({ ...question("q1"), questions: [{ id: "q", question: "Which port?" }] } as unknown as PendingInputRequest);
+    scout.emit({ type: "structured_question", itemId: "q1" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.setUpAgain();
+    const arrives = scout.arrive({ id: "t2", text: "hi" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.line.sending = null;
+    goOut();
+    await arrives;
+    await quiet();
+    expect(scout.words()).toEqual(["Which port?"]);
+  });
+
+  it("checks the account before it sends what an older DAEX kept, which names no phone", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-"));
+    const scout = setup(stateDir);
+    const { quiet } = claude(scout);
+    const file = path.join(stateDir, "texting.json");
+    const update = () => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), phone: undefined }));
+    await scout.arrive({ id: "t1", text: "one" });
+    scout.line.failSend = true;
+    scout.emit(read("t1"), text("One.", "m1"), done("turn-1"));
+    await quiet();
+    scout.line.failSend = false;
+    update();
+    scout.restart();
+    await quiet();
+    expect(scout.words()).toEqual(["One."]);
+
+    // Set up with another phone, which this computer can't read yet as the scout finishes.
+    await scout.arrive({ id: "t2", text: "two" });
+    scout.emit(read("t2"));
+    update();
+    scout.setUpUnheard();
+    scout.line.failPull = true;
+    scout.restart();
+    scout.emit(text("Two.", "m2"), done("turn-2"));
+    await quiet();
+    scout.line.failPull = false;
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(scout.words()).toEqual(["One."]);
+
+    // Another phone counts even when the account names no newer setup.
+    await scout.arrive({ id: "t3", text: "three" });
+    scout.line.failSend = true;
+    scout.emit(read("t3"), text("Three.", "m3"), done("turn-3"));
+    await quiet();
+    scout.line.failSend = false;
+    scout.line.phone = "phone-new";
+    scout.restart();
+    await quiet();
+    expect(scout.words()).toEqual(["One."]);
   });
 
   it("forgets a scout that moved to another computer, but not at once", async () => {

@@ -5257,7 +5257,7 @@ export type CloudScoutTextsSetup = {
 export type CloudScoutTextsConnected = { hookId: string | null; phone?: string };
 
 /**
- * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. `phone`: the one it is for
+ * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once per setup. `phone`: the one it is for
  * (`CloudScoutTextsConnected`). It is refused once texting is set up with another.
  */
 export type CloudScoutTextSend = { phone?: string } & (
