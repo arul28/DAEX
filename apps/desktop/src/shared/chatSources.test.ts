@@ -539,5 +539,15 @@ describe("deriveChatSources", () => {
     ]);
     expect(sentenceSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
       .toEqual(["First step done.\n\nNext step ready."]);
+
+    const codeSwarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm-3", text: "/swarm" }, 1),
+      envelope({ type: "text", turnId: "t-swarm-3", messageId: "step-9", text: "Use `obj." }, 2),
+      envelope({ type: "command", turnId: "t-swarm-3", itemId: childToolId, command: "ls", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm-3", messageId: "step-9", text: "method()` next." }, 4),
+      envelope({ type: "done", turnId: "t-swarm-3", status: "completed" }, 5),
+    ]);
+    expect(codeSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["Use `obj.method()` next."]);
   });
 });

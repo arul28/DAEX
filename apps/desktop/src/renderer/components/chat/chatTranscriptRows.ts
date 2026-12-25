@@ -2233,11 +2233,14 @@ function stitchContinuedText(
   }
   // When leaked child rows split two finished sentences/blocks under one
   // `messageId` with no separating whitespace, restore a paragraph break so
-  // they never glue together (`Done.Next.`).
+  // they never glue together (`Done.Next.`), while leaving open code spans/
+  // fences and dotted identifiers (`obj.` + `method()`) intact.
   if (
     hasLeakedChild
+    && !markdownEndsInsideCode(previousText)
     && /[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)
     && !/^\s/u.test(nextText)
+    && !(/\.$/.test(previousText) && /^\p{Ll}/u.test(nextText))
   ) {
     return `${previousText}\n\n${nextText}`;
   }
