@@ -373,7 +373,7 @@ struct WorkRootSessionPresentationTaskKey: Equatable {
   /// Bumped when the soonest snooze, wake-grace, or 5-minute turn-stall
   /// deadline lapses so the cached groups re-derive.
   let snoozeEpoch: Int
-  let pinnedLaneIdsStorage: String
+  let pinnedLaneIds: LanePins
   let foldBusyLanes: Bool
 }
 
@@ -1094,9 +1094,9 @@ struct WorkRootListScreen: View, Equatable {
   /// the new project's live roster while the database reload catches up.
   @State var loadedProjectionProjectId: String?
   @SavedSetting("ade.work.archivedSessionIds") var archivedSessionIdsStorage = ""
-  /// Read-only mirror of the Lanes tab's pin store. Pins decide the top lane
-  /// tier and keep a lane's header, so the Work list has to see them; it never
-  /// writes here, so pinning stays a Lanes-tab gesture with one owner.
+  /// Shared Work ↔ Lanes pin store (`ade.lanes.pinnedIds`). Both tabs read and
+  /// toggle pins through `LanePins` so multi-checkout shared lane ids stay
+  /// normalized to one base pin identity.
   @SavedSetting("ade.lanes.pinnedIds") private var pinnedLaneIdsStorage: String = ""
   @State var sessionOrganizationRaw = WorkSessionOrganization.byLane.rawValue
   /// By-lane "Fold busy lanes", scoped per project+host like the grouping.
@@ -1244,7 +1244,7 @@ struct WorkRootListScreen: View, Equatable {
       machines: machineFilterStorage,
       organization: sessionOrganizationRaw,
       foldBusyLanes: foldBusyLanes,
-      pinnedLanes: pinnedLaneIdsStorage,
+      pinnedLanes: workPinnedLaneIds,
       archived: archivedSessionIdsStorage
     )
   }
@@ -1689,19 +1689,14 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   /// Lanes the user has pinned, read from the Lanes tab's store.
-  var workPinnedLaneIds: Set<String> {
-    Set(pinnedLaneIdsStorage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+  var workPinnedLaneIds: LanePins {
+    LanePins(storage: pinnedLaneIdsStorage)
   }
 
   func toggleWorkPin(_ lane: LaneSummary) {
     var next = workPinnedLaneIds
-    if next.contains(lane.id) {
-      next.remove(lane.id)
-    } else {
-      next.insert(lane.id)
-    }
-    pinnedLaneIdsStorage = next.sorted().joined(separator: ",")
-    scheduleSessionPresentationRebuild()
+    next.toggle(lane.id)
+    pinnedLaneIdsStorage = next.storage
   }
 
   private var cover: WorkListCover {
@@ -1733,7 +1728,7 @@ struct WorkRootListScreen: View, Equatable {
       sync: inputs,
       loadedProjectionProjectId: loadedProjectionProjectId,
       snoozeEpoch: snoozeEpoch,
-      pinnedLaneIdsStorage: pinnedLaneIdsStorage,
+      pinnedLaneIds: workPinnedLaneIds,
       foldBusyLanes: foldBusyLanes
     )
   }
@@ -3018,6 +3013,7 @@ struct WorkRootListScreen: View, Equatable {
       parentId: route.sessionId,
       sessions: mergedSessions,
       chatSummaries: effectiveChatSummaries,
+      archivedSessionIds: sessionPresentation.archivedSessionIds,
       focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     ))

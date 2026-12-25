@@ -1837,18 +1837,23 @@ extension WorkRootListScreen {
       // Presenting a sheet into that dismissal drops it silently.
       try? await Task.sleep(for: .milliseconds(450))
       do {
-        let snapshots: [LaneListSnapshot]
-        if let repo = syncService.remoteLaneRepo(laneId: lane.id) {
-          snapshots = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+        let resolved: (snapshots: [LaneListSnapshot], target: LaneListSnapshot)?
+        if let repo = try syncService.laneRepo(laneId: lane.id) {
+          let raw = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+          let copyIds = syncService.copyLaneIds(of: syncService.checkoutsOfActiveProject(on: repo.machineKey)) { copy in
+            copy.id == repo.id ? raw.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId } : []
+          }
+          resolved = workResolveManageLaneSnapshots(raw, targetLaneId: lane.id, repo: repo, copyIds: copyIds)
         } else {
-          snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
+          let snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
+          resolved = workResolveManageLaneSnapshots(snapshots, targetLaneId: lane.id, repo: nil, copyIds: nil)
         }
-        guard let snapshot = snapshots.first(where: { $0.lane.id == lane.id }) else {
+        guard let resolved else {
           actionErrorMessage = "That lane is no longer on this machine."
           return
         }
-        manageLaneSnapshots = snapshots
-        manageLaneTarget = snapshot
+        manageLaneSnapshots = resolved.snapshots
+        manageLaneTarget = resolved.target
       } catch {
         ADEHaptics.error()
         actionErrorMessage = error.localizedDescription
@@ -2219,7 +2224,7 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var searchText: String
   var terminalBuffers: [String: String]
   var organization: WorkSessionOrganization
-  var pinnedLaneIds: Set<String>
+  var pinnedLaneIds: LanePins
   var foldBusyLanes: Bool
   var laneReturnState: WorkLaneReturnState
   var workGroupReturnState: WorkLaneReturnState = .empty
@@ -2276,7 +2281,7 @@ extension WorkRootPresentationBuildInput {
       searchText: view.searchText,
       terminalBuffers: [:],
       organization: WorkSessionOrganization(rawValue: view.organization) ?? .byLane,
-      pinnedLaneIds: Set((defaults.string(forKey: "ade.lanes.pinnedIds") ?? "").split(separator: ",").map(String.init)),
+      pinnedLaneIds: LanePins(storage: defaults.string(forKey: "ade.lanes.pinnedIds") ?? ""),
       foldBusyLanes: view.foldBusyLanes,
       laneReturnState: .empty,
       hiddenSessionIds: sync.cloudDeletesToHide()
@@ -2330,6 +2335,7 @@ func workPrepareAndBuildRootSessionPresentation(
   let remoteMerge = workMergeRemoteMachineRows(
     sessions: input.focusedListed ? activeRosterProjection.sessions : [],
     lanes: input.focusedListed ? activeRosterProjection.lanes : [],
+    archivedLanes: input.focusedListed ? input.localArchivedLanes : [],
     remote: input.remoteMachineRepos,
     focused: input.activeRoster,
     focusedMachineKey: input.focusedMachineKey
