@@ -90,6 +90,7 @@ const DEFAULT_RESERVED_CALL_SPEND_MICROS = 250_000;
 const VOICE_FLOOR_WINDOW_SECONDS = Math.max(1, Math.floor(VOICE_CALL_LIMIT_MS / 1_000));
 const EXPIRED_HOLD_MS = (DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS + 5 * 60) * 1000;
 const SESSION_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
+const REVOKE_DB_RETRY_DELAYS_MS = [50, 150] as const;
 
 // Initial admission hold for a session row (legacy rows minted before migration
 // 0156 have initial_hold_micros = 0 and fall back to reserved/provisional).
@@ -791,47 +792,59 @@ export async function handleDaexVoiceRequest(
         when initial_hold_micros > 0 then min(reserved_cost_micros, max(0, (${revokedFloor}) - settled_cost_micros))
         else 0
       end`;
-      try {
-        await env.DB.batch([
-          // If `/voice/usage` already settled while the token was still unrevoked,
-          // finalize the residual hold now: release it and book any floor shortfall.
-          env.DB.prepare(`
-            update voice_usage_days
-            set reserved_cost_micros = max(
-              0,
-              reserved_cost_micros - coalesce(
-                (select reserved_cost_micros from voice_sessions
-                 where interaction_id = ? and user_id = ? and revoked_at is null and settled_at is not null and reserved_cost_micros > 0),
-                0
-              )
-            ),
-            estimated_cost_micros = estimated_cost_micros + coalesce(
-              (select ${extraCharge} from voice_sessions
+      const persistRevocation = () => env.DB.batch([
+        // If `/voice/usage` already settled while the token was still unrevoked,
+        // finalize the residual hold now: release it and book any floor shortfall.
+        env.DB.prepare(`
+          update voice_usage_days
+          set reserved_cost_micros = max(
+            0,
+            reserved_cost_micros - coalesce(
+              (select reserved_cost_micros from voice_sessions
                where interaction_id = ? and user_id = ? and revoked_at is null and settled_at is not null and reserved_cost_micros > 0),
               0
-            ),
-            updated_at = ?
-            where day = ? and user_id in (?, ?)
-          `).bind(interactionId, caller, revokedAtMs, interactionId, caller, revokedAtMs, owned.day, caller, VOICE_FLEET_ROW),
-          env.DB.prepare(`
-            update voice_sessions
-            set revoked_at = ?,
-              settled_cost_micros = case
-                when settled_at is not null and reserved_cost_micros > 0 then settled_cost_micros + ${extraCharge}
-                else settled_cost_micros
-              end,
-              reserved_cost_micros = case when settled_at is not null then 0 else reserved_cost_micros end
-            where interaction_id = ? and user_id = ? and revoked_at is null
-          `).bind(revokedAtMs, revokedAtMs, interactionId, caller),
-        ]);
-      } catch {
-        // Return 503 so clients know revocation wasn't persisted and can retry
-        // instead of leaving a dead token to be billed at the full hold.
+            )
+          ),
+          estimated_cost_micros = estimated_cost_micros + coalesce(
+            (select ${extraCharge} from voice_sessions
+             where interaction_id = ? and user_id = ? and revoked_at is null and settled_at is not null and reserved_cost_micros > 0),
+            0
+          ),
+          updated_at = ?
+          where day = ? and user_id in (?, ?)
+        `).bind(interactionId, caller, revokedAtMs, interactionId, caller, revokedAtMs, owned.day, caller, VOICE_FLEET_ROW),
+        env.DB.prepare(`
+          update voice_sessions
+          set revoked_at = ?,
+            settled_cost_micros = case
+              when settled_at is not null and reserved_cost_micros > 0 then settled_cost_micros + ${extraCharge}
+              else settled_cost_micros
+            end,
+            reserved_cost_micros = case when settled_at is not null then 0 else reserved_cost_micros end
+          where interaction_id = ? and user_id = ? and revoked_at is null
+        `).bind(revokedAtMs, revokedAtMs, interactionId, caller),
+      ]);
+      // Google already deleted the token; retry transient D1 errors in-request
+      // so shipped clients that do not retry `/voice/revoke` still persist `revoked_at`.
+      let persisted = false;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await persistRevocation();
+          persisted = true;
+          break;
+        } catch {
+          const delayMs = REVOKE_DB_RETRY_DELAYS_MS[attempt];
+          if (delayMs === undefined) break;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+      if (!persisted) {
+        // Return 503 so clients that retry `/voice/revoke` know persistence failed.
         return finish(json({ error: DAEX_VOICE_ERRORS.upstreamFailed }, 503), "budget_unavailable");
       }
     }
-    // Still `ok`, so no client retries at hangup; the reason makes the failure
-    // visible. 404 means the token is already gone.
+    // Upstream non-2xx/non-404 still returns `ok` (reason makes the failure visible);
+    // 404 means the token is already gone.
     const failure: VoiceReason | undefined = upstreamStatus === undefined
       ? "upstream_unreachable"
       : upstreamStatus >= 300 && upstreamStatus !== 404 ? mapUpstreamStatus(upstreamStatus).reason : undefined;

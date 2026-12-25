@@ -61,6 +61,27 @@ describe("createDaexVoiceMainService", () => {
     expect(sent.slice(1)).toEqual([{ path: "/voice/revoke", bearer }, { path: "/voice/usage", bearer }]);
   });
 
+  it("retries /voice/revoke on transient 503 with the call's original account token", async () => {
+    vi.useFakeTimers();
+    let revokeAttempts = 0;
+    const { service, state, sent, startCall } = createHarness((path) => {
+      if (path === "/voice/revoke") {
+        revokeAttempts += 1;
+        return revokeAttempts === 1 ? Response.json({ error: "unavailable" }, { status: 503 }) : Response.json({ ok: true });
+      }
+      return Response.json({ ok: true });
+    });
+    expect((await startCall()).ok).toBe(true);
+    state.account = null;
+    const done = service.revokeToken({ interactionId: "call-1", authToken: `auth_tokens/${"a".repeat(32)}`, source: "daex" });
+    await vi.advanceTimersByTimeAsync(500);
+    await done;
+    expect(sent.slice(1)).toEqual([
+      { path: "/voice/revoke", bearer: "Bearer first-old" },
+      { path: "/voice/revoke", bearer: "Bearer first-old" },
+    ]);
+  });
+
   it("holds a sign-out until the live call has reported its usage, and no longer than three seconds", async () => {
     vi.useFakeTimers();
     const { service, startCall, reportUsage } = createHarness();

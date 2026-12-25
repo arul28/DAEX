@@ -738,21 +738,37 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       deps.logger.warn("daex_voice.revoke_skipped");
       return;
     }
-    try {
-      const res = await fetchFn(`${base}/voice/revoke`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ interactionId, authToken: args.authToken }),
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (!res.ok && res.status !== 404) {
-        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: res.status });
+    const payload = JSON.stringify({ interactionId, authToken: args.authToken });
+    const maxAttempts = USAGE_REPORT_RETRY_DELAYS_MS.length + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let retryable = false;
+      try {
+        const res = await fetchFn(`${base}/voice/revoke`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: payload,
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (res.ok || res.status === 404) return;
+        retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+        if (!retryable || attempt === maxAttempts - 1) {
+          deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: res.status, attempt: attempt + 1 });
+          return;
+        }
+      } catch (error) {
+        retryable = true;
+        if (attempt === maxAttempts - 1) {
+          deps.logger.warn("daex_voice.revoke_failed", {
+            source: "daex",
+            error: error instanceof Error ? error.message : String(error),
+            attempt: attempt + 1,
+          });
+          return;
+        }
       }
-    } catch (error) {
-      deps.logger.warn("daex_voice.revoke_failed", {
-        source: "daex",
-        error: error instanceof Error ? error.message : String(error),
-      });
+      if (retryable && attempt < USAGE_REPORT_RETRY_DELAYS_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, USAGE_REPORT_RETRY_DELAYS_MS[attempt]));
+      }
     }
   };
 

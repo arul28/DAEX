@@ -68,6 +68,21 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
     return { result, authorization: { lease, bearer } };
   }
 
+  async function postWithRetry(route: "revoke" | "usage", body: object, auth: Authorization) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await request(route, body, auth);
+        return;
+      } catch (error) {
+        const status = error instanceof VoiceRefusal ? error.status : 0;
+        const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+        const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
+        if (!retryable || delay === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
   const desktopOnly = async (): Promise<never> => { throw new Error("Personal voice keys require the desktop app."); };
   return {
     onSystemSuspend(listener) {
@@ -95,8 +110,8 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
         if (!result.interactionId || !result.authToken) throw new Error("Missing voice session.");
         if (!account.isSessionLeaseCurrent(authorization.lease)) {
           const { interactionId, authToken } = result;
-          void request("revoke", { interactionId, authToken }, authorization).catch(() => {});
-          void request("usage", { interactionId, durationSeconds: 0, skipAnalytics: true }, authorization).catch(() => {});
+          void postWithRetry("revoke", { interactionId, authToken }, authorization).catch(() => {});
+          void postWithRetry("usage", { interactionId, durationSeconds: 0, skipAnalytics: true }, authorization).catch(() => {});
           throw new Error("Voice account changed.");
         }
         sessions.set(result.interactionId, authorization);
@@ -117,7 +132,7 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
     },
     async revokeToken({ interactionId, authToken }) {
       const auth = sessions.get(interactionId);
-      if (auth) await request("revoke", { interactionId, authToken }, auth);
+      if (auth) await postWithRetry("revoke", { interactionId, authToken }, auth);
     },
     async reportUsage(args) {
       const { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens, inputTextTokens,
@@ -130,18 +145,7 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
       const usage = { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens,
         inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens,
         ...(groundedSearches ? { groundedSearches } : {}), skipAnalytics };
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          await request("usage", usage, auth);
-          return;
-        } catch (error) {
-          const status = error instanceof VoiceRefusal ? error.status : 0;
-          const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
-          const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
-          if (!retryable || delay === undefined) throw error;
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-      }
+      await postWithRetry("usage", usage, auth);
     },
     async sample(voice) {
       const lease = account.captureSessionLease();

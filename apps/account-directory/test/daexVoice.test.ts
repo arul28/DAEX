@@ -550,14 +550,27 @@ describe("DAEX Voice account-directory routes", () => {
     vi.restoreAllMocks();
     vi.spyOn(console, "log").mockImplementation(() => {});
 
-    // 5. Failed D1 write after confirmed Google DELETE returns 503 so clients can retry.
+    // 5. Transient D1 write error after confirmed Google DELETE recovers in-request;
+    //    persistent D1 failure returns 503 so retrying clients can persist `revoked_at`.
+    const tok7a = `auth_tokens/${"b".repeat(64)}`;
+    mockGemini({ interactionId: "int_revoke_db_transient", authToken: tok7a });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    const transientSpy = vi.spyOn(env.DB, "batch").mockRejectedValueOnce(new Error("transient d1 busy"));
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_revoke_db_transient", authToken: tok7a } })).status).toBe(200);
+    transientSpy.mockRestore();
+    expect((await callVoice(env, "/voice/usage", { body: { interactionId: "int_revoke_db_transient", durationSeconds: 0 } })).status).toBe(200);
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 810_000 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
     const tok7 = `auth_tokens/${"7".repeat(64)}`;
     mockGemini({ interactionId: "int_revoke_db_fail", authToken: tok7 });
     expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
-    const batchSpy = vi.spyOn(env.DB, "batch").mockRejectedValueOnce(new Error("d1 write failed"));
+    const batchSpy = vi.spyOn(env.DB, "batch").mockRejectedValue(new Error("d1 write failed"));
     expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_revoke_db_fail", authToken: tok7 } })).status).toBe(503);
+    expect(batchSpy).toHaveBeenCalledTimes(3);
     batchSpy.mockRestore();
-    // Retrying succeeds and releases the hold cleanly.
+    // Client retry succeeds once D1 recovers and releases the hold cleanly.
     expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_revoke_db_fail", authToken: tok7 } })).status).toBe(200);
     expect((await callVoice(env, "/voice/usage", { body: { interactionId: "int_revoke_db_fail", durationSeconds: 0 } })).status).toBe(200);
     expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 810_000 });
