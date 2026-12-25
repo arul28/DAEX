@@ -579,6 +579,14 @@ export function readVerifiedInstalls(value: unknown, depRoots: readonly string[]
   ));
 }
 
+export function lstatSafe(target: string): fs.Stats | undefined | "error" {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch {
+    return "error";
+  }
+}
+
 /**
  * Whether the pool is a real folder with real folders in it, in the project's
  * own `worktrees`. A link leads to a folder that is not the pool's, and the
@@ -591,11 +599,36 @@ export function isHotSparePoolInPlace(projectRoot: string, poolRoot: string): bo
     const parent = [worktreesDir, path.dirname(worktreesDir)]
       .find((dir) => fs.lstatSync(dir, { throwIfNoEntry: false }));
     if (parent && !isAtOwnPlace(projectRoot, parent)) return false;
-    if (fs.lstatSync(poolRoot).isSymbolicLink()) return false;
+    const poolStat = fs.lstatSync(poolRoot);
+    if (poolStat.isSymbolicLink() || !poolStat.isDirectory()) return false;
     return !fs.readdirSync(poolRoot, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
   }
+}
+
+/**
+ * Whether `poolRoot` already exists as a real directory at its own place under
+ * `projectRoot` with no symlinked children. Unlike `isHotSparePoolInPlace`,
+ * returns `false` when `poolRoot` does not exist.
+ */
+export function isExistingPoolInPlace(projectRoot: string, poolRoot: string): boolean {
+  const st = lstatSafe(poolRoot);
+  return Boolean(st && st !== "error" && st.isDirectory() && !st.isSymbolicLink() && isHotSparePoolInPlace(projectRoot, poolRoot));
+}
+
+/**
+ * True when `dir` (a direct child of `poolRoot`) is a real folder at its own place under
+ * `projectRoot`, or does not exist yet while its parent (`poolRoot`) is a real directory
+ * at its own place. Fails closed on symlinks/junctions, non-directories, or stat errors.
+ */
+export function isPoolDirInPlace(projectRoot: string, dir: string): boolean {
+  const st = lstatSafe(dir);
+  if (st === "error") return false;
+  if (st) return st.isDirectory() && !st.isSymbolicLink() && isAtOwnPlace(projectRoot, dir);
+  const parent = path.dirname(dir);
+  const parentStat = lstatSafe(parent);
+  return Boolean(parentStat && parentStat !== "error" && parentStat.isDirectory() && !parentStat.isSymbolicLink() && isAtOwnPlace(projectRoot, parent));
 }
 
 export function isAlreadyExistsBranchError(error: unknown): boolean {

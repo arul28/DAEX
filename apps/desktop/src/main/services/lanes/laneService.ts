@@ -6874,6 +6874,14 @@ export function createLaneService({
               keptReason ??= aside.keptReason;
               const { trashPath } = aside;
               if (!trashPath) return null;
+              let trashExpectedRealPath: string | undefined;
+              try {
+                const st = fs.lstatSync(trashPath, { throwIfNoEntry: false });
+                if (st && !st.isSymbolicLink()) trashExpectedRealPath = fs.realpathSync.native(trashPath);
+              } catch {
+                trashExpectedRealPath = undefined;
+              }
+              const trashRemoveOptions = trashExpectedRealPath ? { expectedRealPath: trashExpectedRealPath } : undefined;
               residualWorktreeCleanup.deleteRow(target);
               if (hotSparePool) {
                 const parentDir = path.dirname(target);
@@ -6881,20 +6889,20 @@ export function createLaneService({
                   .recycleOrRemoveTrash({
                     laneId,
                     trashPath,
-                    fallbackRemove: (p) => removeLaneTrashInBackground(p, logger),
+                    fallbackRemove: (p, options) => removeLaneTrashInBackground(p, logger, options),
                   })
                   .catch((error) => {
                     logger.warn("lane.hot_spare.recycle_unexpected_error", {
                       laneId,
                       error: error instanceof Error ? error.message : String(error),
                     });
-                    removeLaneTrashInBackground(trashPath, logger);
+                    removeLaneTrashInBackground(trashPath, logger, trashRemoveOptions);
                   })
                   .finally(() => {
                     void sweepLaneDeletingTrash(parentDir, logger);
                   });
               } else {
-                removeLaneTrashInBackground(trashPath, logger);
+                removeLaneTrashInBackground(trashPath, logger, trashRemoveOptions);
                 void sweepLaneDeletingTrash(path.dirname(target), logger);
               }
               return { detail: `${target} (removing files in the background)` };

@@ -4,7 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
+import { nonAsarFs } from "../shared/nonAsarFs";
+import * as removeTreeOffProcessMod from "../shared/removeTreeOffProcess";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
+import { removeWorktreeDirectoryWithRecovery } from "./laneFolderRemoval";
 import {
   classifyPureLockfileNodeInstallCommand,
   cloneEntryPreservingSymlinks,
@@ -653,6 +656,38 @@ describe("a lock that another worker takes over", () => {
     createTestDirectoryLink(path.join(elsewhere, "quarantine"), quarantine);
     await expect(removeTreeOffProcess(entry, { expectedRealPath })).rejects.toMatchObject({ code: "ECHANGED" });
     expect(fs.readFileSync(path.join(outsideEntry, "keep.txt"), "utf8")).toBe("keep");
+
+    // 4. makeTreeWritableForRemoval aborts with ECHANGED (without calling chmod on outsideEntry)
+    //    if quarantine is swapped to a link during its async lstat/chmod walk.
+    const root4 = tempDir();
+    const elsewhere4 = tempDir();
+    const q4 = path.join(root4, "quarantine");
+    const entry4 = path.join(q4, "trash-chmod");
+    fs.mkdirSync(path.join(entry4, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(entry4, "nested", "a.txt"), "pool");
+    const expected4 = fs.realpathSync.native(entry4);
+    const outside4 = path.join(elsewhere4, "quarantine", "trash-chmod");
+    fs.mkdirSync(path.join(outside4, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(outside4, "nested", "keep.txt"), "keep");
+    vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess").mockRejectedValueOnce(
+      Object.assign(new Error("permission denied"), { code: "EPERM" }),
+    );
+    const realLstat = nonAsarFs.promises.lstat;
+    let swapped = false;
+    vi.spyOn(nonAsarFs.promises, "lstat").mockImplementation(async (...args: Parameters<typeof realLstat>) => {
+      const res = await realLstat(...args);
+      if (!swapped && String(args[0]) === entry4) {
+        swapped = true;
+        fs.renameSync(q4, path.join(root4, "old-quarantine"));
+        createTestDirectoryLink(path.join(elsewhere4, "quarantine"), q4);
+      }
+      return res;
+    });
+    const chmodSpy = vi.spyOn(nonAsarFs.promises, "chmod");
+    await expect(removeWorktreeDirectoryWithRecovery(entry4, { expectedRealPath: expected4 })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(swapped).toBe(true);
+    expect(chmodSpy).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(outside4, "nested", "keep.txt"), "utf8")).toBe("keep");
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {

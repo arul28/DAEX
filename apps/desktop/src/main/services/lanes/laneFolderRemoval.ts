@@ -29,7 +29,28 @@ function isPermissionError(error: unknown): boolean {
   return code === "EACCES" || code === "EPERM";
 }
 
-async function makeTreeWritableForRemoval(targetPath: string): Promise<void> {
+function assertRemovalRootUnchanged(rootPath: string, expectedRealPath: string | undefined): "ok" | "missing" {
+  if (!expectedRealPath) return "ok";
+  let real: string;
+  try {
+    real = nonAsarFs.realpathSync.native(rootPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return "missing";
+    throw error;
+  }
+  if (real !== expectedRealPath) {
+    throw Object.assign(new Error(`Could not remove ${rootPath}: The folder moved after it was checked.`), { code: "ECHANGED" });
+  }
+  return "ok";
+}
+
+async function makeTreeWritableForRemoval(
+  targetPath: string,
+  rootGuard?: { rootPath: string; expectedRealPath: string },
+): Promise<void> {
+  const checkRoot = (): boolean =>
+    !rootGuard || assertRemovalRootUnchanged(rootGuard.rootPath, rootGuard.expectedRealPath) === "ok";
+  if (!checkRoot()) return;
   let stat: fs.Stats;
   try {
     stat = await nonAsarFs.promises.lstat(targetPath);
@@ -38,6 +59,7 @@ async function makeTreeWritableForRemoval(targetPath: string): Promise<void> {
   }
 
   if (stat.isSymbolicLink()) return;
+  if (!checkRoot()) return;
 
   try {
     await nonAsarFs.promises.chmod(targetPath, stat.mode | 0o700);
@@ -46,21 +68,28 @@ async function makeTreeWritableForRemoval(targetPath: string): Promise<void> {
   }
 
   if (!stat.isDirectory()) return;
+  if (!checkRoot()) return;
 
   let entries: string[];
   try {
     entries = await nonAsarFs.promises.readdir(targetPath);
   } catch (error) {
     if (!isPermissionError(error)) return;
+    if (!checkRoot()) return;
     try {
       await nonAsarFs.promises.chmod(targetPath, stat.mode | 0o700);
+    } catch {
+      return;
+    }
+    if (!checkRoot()) return;
+    try {
       entries = await nonAsarFs.promises.readdir(targetPath);
     } catch {
       return;
     }
   }
 
-  await Promise.all(entries.map((entry) => makeTreeWritableForRemoval(path.join(targetPath, entry))));
+  await Promise.all(entries.map((entry) => makeTreeWritableForRemoval(path.join(targetPath, entry), rootGuard)));
 }
 
 /** Each attempt's child already retries a held file for ~9 s (see removeTreeOffProcess). */
@@ -90,19 +119,11 @@ export async function removeWorktreeDirectoryWithRecovery(
     } catch (error) {
       if (!isInUseError(error) || attempt >= WORKTREE_REMOVE_ATTEMPTS) throw error;
       if (isPermissionError(error)) {
-        if (expectedRealPath) {
-          let real: string;
-          try {
-            real = nonAsarFs.realpathSync.native(targetPath);
-          } catch (realError) {
-            if ((realError as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
-            throw realError;
-          }
-          if (real !== expectedRealPath) {
-            throw Object.assign(new Error(`Could not remove ${targetPath}: The folder moved after it was checked.`), { code: "ECHANGED" });
-          }
-        }
-        await makeTreeWritableForRemoval(targetPath);
+        if (assertRemovalRootUnchanged(targetPath, expectedRealPath) === "missing") return;
+        await makeTreeWritableForRemoval(
+          targetPath,
+          expectedRealPath ? { rootPath: targetPath, expectedRealPath } : undefined,
+        );
       }
       if (attempt > 1 || !isPermissionError(error)) {
         await new Promise((resolve) => setTimeout(resolve, WORKTREE_REMOVE_RETRY_MS));
