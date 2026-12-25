@@ -1,7 +1,10 @@
 import { accountRepoScopeKey } from "./accountSettingsScope";
 import type { AccountProjectCopy, AccountProjectId, AccountProjectView } from "./accountProject";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
+import { isLinkedWorktree } from "./linkedWorktree";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "./machineIdentity";
+import type { ContainmentPlatform } from "./pathCase";
+import { normalizePathForComparison } from "./pathNormalize";
 import { remoteProjectBindingKey } from "./projectIdentity";
 import type { OpenProjectBinding, RecentProjectSummary } from "./types/core";
 import type { RemoteRuntimeConnectionStatus, RemoteRuntimeProjectRecord } from "./types/remoteRuntime";
@@ -144,9 +147,18 @@ type AddressableCopy = Pick<
   "projectId" | "isThisMachine" | "rootPath" | "displayName" | "checkoutId" | "gitOriginUrl"
 >;
 
+/**
+ * One folder as two writers spelled it: a registry, the account's copy list,
+ * a recents row. `platform` is that computer's, when it is this one; another
+ * computer's folders fold case only in a Windows shape.
+ */
+function samePath(left: string, right: string, platform?: ContainmentPlatform): boolean {
+  return left === right || normalizePathForComparison(left, platform) === normalizePathForComparison(right, platform);
+}
+
 /** A row at the copy's folder whose origin does not name another repository. */
 function isSameRepositoryAtPath(project: RemoteRuntimeProjectRecord, copy: AddressableCopy): boolean {
-  if (project.rootPath !== copy.rootPath) return false;
+  if (!samePath(project.rootPath, copy.rootPath)) return false;
   const rowOrigin = normalizeGitRemoteIdentity(project.gitOriginUrl);
   const copyOrigin = normalizeGitRemoteIdentity(copy.gitOriginUrl);
   return !rowOrigin || !copyOrigin || rowOrigin === copyOrigin;
@@ -178,7 +190,7 @@ export function copyAddress(
     ?? pickLiveCheckout(projects.filter((project) =>
       project.accountProjectId != null
       && project.accountProjectId === copy.projectId
-      && project.rootPath === copy.rootPath))
+      && samePath(project.rootPath, copy.rootPath)))
     ?? pickLiveCheckout(projects.filter((project) => isSameRepositoryAtPath(project, copy)));
   // A folder the machine reports as gone has nothing to work in.
   if (!row || row.exists === false) return null;
@@ -206,9 +218,14 @@ export type RepositoryCopyInputs = {
   connections: readonly RemoteRuntimeConnectionStatus[];
   /**
    * This computer, or null in the hosted web client (it has no computer of its
-   * own). `localProjects` are this computer's recents.
+   * own). `localProjects` are this computer's recents; `pathPlatform` says how
+   * its folders compare.
    */
-  thisMachine: { machineKey: string | null; localProjects: readonly RecentProjectSummary[] } | null;
+  thisMachine: {
+    machineKey: string | null;
+    localProjects: readonly RecentProjectSummary[];
+    pathPlatform?: ContainmentPlatform;
+  } | null;
   /** Machine names by account machine key, for machines with no saved connection. */
   machineNames?: Readonly<Record<string, string>>;
   /** A lane's own ADE Cloud computer (`adeCloudLaneComputerForMachine`). */
@@ -250,7 +267,7 @@ function rowBelongsToTab(
 }
 
 function isUsableRemoteRow(row: RemoteRuntimeProjectRecord): boolean {
-  return row.exists !== false && row.registrationSource !== "test";
+  return row.exists !== false && row.registrationSource !== "test" && !isLinkedWorktree(row);
 }
 
 /**
@@ -267,6 +284,7 @@ export function buildRepositoryCopies(
   if (!tab) return [];
   const thisMachine = inputs.thisMachine;
   const thisKey = thisMachine?.machineKey?.trim() || null;
+  const thisPlatform = thisMachine?.pathPlatform;
   const isCloud = inputs.isAdeCloudMachine ?? (() => false);
   const connectionByKey = new Map<string, RemoteRuntimeConnectionStatus>();
   for (const connection of inputs.connections) {
@@ -277,7 +295,7 @@ export function buildRepositoryCopies(
   const copies: RepositoryCopy[] = [];
   const has = (machineId: string, rootPath: string, checkoutId: string | null) =>
     copies.find((copy) => copy.machineId === machineId
-      && (copy.rootPath === rootPath || (checkoutId != null && copy.checkoutId === checkoutId)));
+      && (samePath(copy.rootPath, rootPath, copy.isThisMachine ? thisPlatform : undefined) || (checkoutId != null && copy.checkoutId === checkoutId)));
 
   const localCopy = (fields: {
     rootPath: string;
@@ -352,7 +370,7 @@ export function buildRepositoryCopies(
     for (const entry of inputs.accountCopies ?? []) {
       if (entry.projectId !== tab.id) continue;
       if (thisMachine && thisKey && entry.machineKey === thisKey) {
-        const recent = thisMachine.localProjects.find((project) => project.kind !== "remote" && project.rootPath === entry.rootPath);
+        const recent = thisMachine.localProjects.find((project) => project.kind !== "remote" && samePath(project.rootPath, entry.rootPath, thisPlatform));
         if (has(THIS_MACHINE_ID, entry.rootPath, entry.checkoutId)) continue;
         const copy = localCopy({
           rootPath: entry.rootPath,
@@ -371,7 +389,7 @@ export function buildRepositoryCopies(
       }
       const connection = connectionByKey.get(entry.machineKey) ?? null;
       const row = connection?.projects?.find((project) => project.projectId === entry.checkoutId)
-        ?? connection?.projects?.find((project) => project.rootPath === entry.rootPath);
+        ?? connection?.projects?.find((project) => samePath(project.rootPath, entry.rootPath));
       const copy = remoteCopy(connection, {
         machineKey: entry.machineKey,
         rootPath: entry.rootPath,
@@ -392,8 +410,8 @@ export function buildRepositoryCopies(
     const live = thisMachine.localProjects.filter((project) =>
       project.kind !== "remote"
       && project.exists !== false
-      && !project.worktreeOf
-      && (tab.kind === "this_computer_only" ? project.rootPath === tab.rootPath : rowBelongsToTab(tab, project)));
+      && !isLinkedWorktree(project)
+      && (tab.kind === "this_computer_only" ? samePath(project.rootPath, tab.rootPath, thisPlatform) : rowBelongsToTab(tab, project)));
     for (const project of live) {
       if (has(THIS_MACHINE_ID, project.rootPath, null)) continue;
       copies.push(localCopy({

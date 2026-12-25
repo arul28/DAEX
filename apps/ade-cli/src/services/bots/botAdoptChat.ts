@@ -42,9 +42,15 @@ import {
   type BotRegistryWrite,
 } from "../../../../desktop/src/shared/types/bots";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
-import { rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
+import { getExternalParentRouter, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
+import { buildMirroredChildPendingRequest } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
+import type { PendingInputKind, PendingInputRequest } from "../../../../desktop/src/shared/types";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BotRegistryStore } from "./botRegistryStore";
+
+const MIRRORABLE_CARD_KINDS: ReadonlySet<string> = new Set<PendingInputKind>([
+  "approval", "question", "structured_question", "plan_approval", "model_selection",
+]);
 
 /** One refusal, as a plain sentence; `code` for a client that branches. */
 export class BotAdoptError extends Error {
@@ -70,7 +76,9 @@ export type BotAdoptDeps = {
     laneId(runtime: AdeRuntime): Promise<string>;
     hostScout(botId: BotId): Promise<{ runtime: AdeRuntime }>;
   } | null;
-  /** The chat's children on other machines and DAEX Cloud, from now on the scout's (`rebindRemoteChildrenParent`). */
+  /** Other open or discoverable local runtimes that may hold children of a graduating Lead. */
+  otherLocalRuntimes?: (parentSessionId: string) => Promise<AdeRuntime[]>;
+  /** The chat's children on other machines and DAEX Cloud, plus local/remote outbox and mirrored cards (`rebindRemoteChildrenParent`). */
   rebindRemoteChildren?: (fromSessionId: string, toSessionId: string) => number;
   logger: { info(event: string, meta?: Record<string, unknown>): void; warn(event: string, meta?: Record<string, unknown>): void };
   now?: () => Date;
@@ -111,7 +119,8 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
   if (located!.scope.kind === "bots") refuse(`That chat is already a ${BRAND.BOT_NOUN}'s.`, "already_bot");
   const sourceRuntime = located!.runtime ?? null;
   const sourceSessionRow = sourceRuntime?.sessionService?.get?.(args.sessionId) ?? null;
-  const isProjectLead = located!.scope.kind === "project" && Boolean(sourceSessionRow?.lead);
+  const isLead = Boolean(sourceSessionRow?.lead);
+  const isProjectLead = located!.scope.kind === "project" && isLead;
   if (located!.scope.kind === "project" && !isProjectLead) {
     refuse(`Only a chat outside a project (or a ${BRAND.NAME} Lead) can become a ${BRAND.BOT_NOUN}. This one belongs to a project.`, "project_chat");
   }
@@ -235,66 +244,135 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     if (hostedOn !== newSessionId) throw new Error(`the ${BRAND.BOT_NOUN} is hosted on ${hostedOn ?? "no chat"}`);
     // The cloud computers it borrowed go on with the scout's chat, handed over in the background.
     cloudRunnerReleaser()?.chatMoved(args.sessionId, newSessionId);
-    if (isProjectLead && typeof source!.listSessions === "function" && typeof source!.setParent === "function") {
-      try {
-        const allChats = await source!.listSessions(undefined, { includeArchived: false, uncapped: true });
-        const childrenToReparent = allChats.filter((child) => (
-          child.sessionId !== args.sessionId
-          && child.orchestrationParentSessionId?.trim() === args.sessionId
-          && !child.archivedAt
-          // No kind: it never reported to the Lead, so it is not made to report to the scout.
-          && Boolean(child.spawnKind)
-        ));
-        if (childrenToReparent.length > 0) {
-          // Record the new Scout's bots scope and permission ceiling before
-          // re-parenting project children so the project scope keeps treating
-          // the Scout as a reachable external parent instead of orphaning them.
-          const permissionLevel = target!.permissionLevelOf?.(newSessionId)
-            ?? source!.permissionLevelOf?.(args.sessionId)
-            ?? null;
-          rememberExternalChat(newSessionId, {
-            scope: { kind: "bots" },
-            machineKey: null,
-            machineName: null,
-            permissionLevel,
+    if (isLead) {
+      // Record the new Scout's bots scope and permission ceiling before
+      // re-parenting children or migrating outbox/mirrored cards so every local
+      // project scope treats the Scout as a reachable external parent.
+      const permissionLevel = target!.permissionLevelOf?.(newSessionId)
+        ?? source!.permissionLevelOf?.(args.sessionId)
+        ?? null;
+      rememberExternalChat(newSessionId, {
+        scope: { kind: "bots" },
+        machineKey: null,
+        machineName: null,
+        permissionLevel,
+      });
+
+      const localRuntimes = new Set<AdeRuntime>();
+      if (sourceRuntime) localRuntimes.add(sourceRuntime);
+      if (deps.otherLocalRuntimes) {
+        try {
+          for (const candidate of await deps.otherLocalRuntimes(args.sessionId)) {
+            if (candidate && candidate !== runtime) localRuntimes.add(candidate);
+          }
+        } catch (runtimesError) {
+          deps.logger.warn("bots.adopt_other_runtimes_failed", {
+            botId,
+            from: args.sessionId,
+            error: errorText(runtimesError),
           });
         }
-        for (const child of childrenToReparent) {
-          try {
-            source!.setParent({
-              sessionId: child.sessionId,
-              parentSessionId: newSessionId,
-              spawnKind: child.spawnKind,
-              allowExternalParent: true,
-            });
-          } catch (reparentError) {
-            deps.logger.warn("bots.adopt_child_reparent_failed", {
-              botId,
-              from: args.sessionId,
-              childSessionId: child.sessionId,
-              newSessionId,
-              error: errorText(reparentError),
-            });
-          }
-        }
-      } catch (listError) {
-        deps.logger.warn("bots.adopt_children_list_failed", {
-          botId,
-          from: args.sessionId,
-          error: errorText(listError),
-        });
       }
-    }
-    if (isProjectLead && deps.rebindRemoteChildren) {
-      try {
-        deps.rebindRemoteChildren(args.sessionId, newSessionId);
-      } catch (rebindError) {
-        deps.logger.warn("bots.adopt_remote_children_rebind_failed", {
-          botId,
-          from: args.sessionId,
-          newSessionId,
-          error: errorText(rebindError),
-        });
+
+      const router = getExternalParentRouter();
+      for (const candidateRuntime of localRuntimes) {
+        const chatService = candidateRuntime.agentChatService;
+        if (!chatService || typeof chatService.listSessions !== "function" || typeof chatService.setParent !== "function") continue;
+        try {
+          const allChats = await chatService.listSessions(undefined, { includeArchived: false, uncapped: true });
+          const childrenToReparent = allChats.filter((child) => (
+            child.sessionId !== args.sessionId
+            && child.orchestrationParentSessionId?.trim() === args.sessionId
+            && !child.archivedAt
+            // No kind: it never reported to the Lead, so it is not made to report to the scout.
+            && Boolean(child.spawnKind)
+          ));
+          for (const child of childrenToReparent) {
+            try {
+              chatService.setParent({
+                sessionId: child.sessionId,
+                parentSessionId: newSessionId,
+                spawnKind: child.spawnKind,
+                allowExternalParent: true,
+              });
+              // Same-scope subagent cards lived only in in-scope mirroring; carry
+              // any still-open blocking cards across to the new Scout before the
+              // old Lead is deleted.
+              if (
+                candidateRuntime === sourceRuntime
+                && child.spawnKind === "subagent"
+                && router?.mirrorChildPendingInput
+                && typeof chatService.listPendingInputs === "function"
+              ) {
+                try {
+                  const alreadyMirrored = new Set(
+                    (router.collectExternalChildPendingInputs?.(newSessionId) ?? [])
+                      .map((entry) => `${entry.childSessionId}\0${entry.childItemId}`),
+                  );
+                  const openRequests: PendingInputRequest[] = chatService.listPendingInputs({ sessionId: child.sessionId })?.requests ?? [];
+                  for (const req of openRequests) {
+                    if (!req || req.blocking === false || req.subagent || !MIRRORABLE_CARD_KINDS.has(req.kind)) continue;
+                    const childItemId = (req.itemId ?? req.requestId)?.trim();
+                    if (!childItemId || alreadyMirrored.has(`${child.sessionId}\0${childItemId}`)) continue;
+                    const mirroredRequest = buildMirroredChildPendingRequest(
+                      child.sessionId,
+                      child.title?.trim() || "Subagent",
+                      { ...req, itemId: childItemId },
+                    );
+                    router.mirrorChildPendingInput({
+                      kind: "open",
+                      parentSessionId: newSessionId,
+                      childSessionId: child.sessionId,
+                      childProjectRoot: candidateRuntime.projectRoot ?? "",
+                      childItemId,
+                      ...(req.turnId ? { childTurnId: req.turnId } : {}),
+                      eventKind: req.kind === "approval" ? "command" : "tool_call",
+                      requestKind: req.kind,
+                      description: req.title ?? req.questions?.[0]?.question ?? "Waiting for your input",
+                      detail: null,
+                      request: mirroredRequest,
+                    });
+                  }
+                } catch (mirrorError) {
+                  deps.logger.warn("bots.adopt_child_cards_migrate_failed", {
+                    botId,
+                    from: args.sessionId,
+                    childSessionId: child.sessionId,
+                    newSessionId,
+                    error: errorText(mirrorError),
+                  });
+                }
+              }
+            } catch (reparentError) {
+              deps.logger.warn("bots.adopt_child_reparent_failed", {
+                botId,
+                from: args.sessionId,
+                childSessionId: child.sessionId,
+                newSessionId,
+                error: errorText(reparentError),
+              });
+            }
+          }
+        } catch (listError) {
+          deps.logger.warn("bots.adopt_children_list_failed", {
+            botId,
+            from: args.sessionId,
+            error: errorText(listError),
+          });
+        }
+      }
+
+      if (deps.rebindRemoteChildren) {
+        try {
+          deps.rebindRemoteChildren(args.sessionId, newSessionId);
+        } catch (rebindError) {
+          deps.logger.warn("bots.adopt_remote_children_rebind_failed", {
+            botId,
+            from: args.sessionId,
+            newSessionId,
+            error: errorText(rebindError),
+          });
+        }
       }
     }
     await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true, keepCloudRunners: true });

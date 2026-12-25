@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
+import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
 import type { WorktreeParentRef } from "../../../../desktop/src/shared/types/core";
 import { readLinkedWorktreeParentRoot } from "./projectRoots";
 
@@ -194,50 +195,82 @@ export async function readProjectFolderPresence(
   return states.map((state) => (state === "present" ? true : state === "gone" ? false : undefined));
 }
 
-type WorktreeEntry = { startedAt: number; settledAt: number | null; check: Promise<string | null> };
+type WorktreeEntry = {
+  startedAt: number;
+  settledAt: number | null;
+  /** The last answer a read gave: the main checkout, or null for a folder that is no worktree. Undefined: none yet. */
+  known: string | null | undefined;
+  check: Promise<void>;
+};
+
+/**
+ * How long the first read of a folder may take. A folder with no answer yet
+ * would be listed as a checkout of its own, so a busy disk gets longer here
+ * than a folder whose last answer still stands.
+ */
+const FIRST_WORKTREE_READ_BUDGET_MS = 1_000;
+/** Folders whose last answer is kept; the oldest go first. */
+const WORKTREE_ANSWER_LIMIT = 512;
 
 /** One read per folder at a time, as `folderPresence`: a hung drive holds one thread, not one per list. */
 const folderWorktrees = new Map<string, WorktreeEntry>();
 
-function checkWorktreeParent(rootPath: string, budgetMs: number): Promise<string | null> {
-  const now = Date.now();
+/** Starts a read when the last answer is old. Resolves once the answer is current, and never rejects. */
+function refreshWorktreeParent(rootPath: string, now: number): Promise<void> {
   const cached = folderWorktrees.get(rootPath);
-  if (cached) {
-    if (cached.settledAt === null) return now - cached.startedAt >= budgetMs ? Promise.resolve(null) : cached.check;
-    if (now - cached.settledAt < FOLDER_PRESENCE_TTL_MS) return cached.check;
-  }
-  const entry: WorktreeEntry = { startedAt: now, settledAt: null, check: readLinkedWorktreeParentRoot(rootPath) };
+  if (cached && (cached.settledAt === null || now - cached.settledAt < FOLDER_PRESENCE_TTL_MS)) return cached.check;
+  const entry: WorktreeEntry = { startedAt: now, settledAt: null, known: cached?.known, check: Promise.resolve() };
+  entry.check = readLinkedWorktreeParentRoot(rootPath).then((parent) => {
+    entry.settledAt = Date.now();
+    // Files that can't be read say nothing, so the last answer stands.
+    if (parent !== undefined) entry.known = parent;
+  });
+  folderWorktrees.delete(rootPath);
   folderWorktrees.set(rootPath, entry);
-  void entry.check.then(() => { entry.settledAt = Date.now(); });
+  for (const [oldest, { settledAt }] of folderWorktrees) {
+    if (folderWorktrees.size <= WORKTREE_ANSWER_LIMIT) break;
+    if (settledAt !== null) folderWorktrees.delete(oldest);
+  }
   return entry.check;
 }
 
 /**
  * What a project list says of each folder, by index: whether it is there, and
- * the main checkout when it is a Git worktree of one (`worktreeOf`). Such a
+ * the main checkout when it is a Git worktree of one (`worktreeOf`, null for a
+ * folder that was read and is none). Such a
  * folder is not a checkout of its own, so a list of a repository's checkouts
- * leaves it out. Only a folder that answered as there is read; an answer that
- * did not come in time is left out. Nothing blocks the event loop.
+ * leaves it out. Only a folder that answered as there is read. A read that
+ * runs out of time is no answer: the folder's last one stands, else what its
+ * path says (`worktreeParentFromPath`), and the read goes on for the next list.
+ * Nothing blocks the event loop.
  */
 export async function readProjectFolderMarks(
   records: readonly { rootPath: string }[],
   options: { budgetMs?: number } = {},
-): Promise<Array<{ exists?: boolean; worktreeOf?: WorktreeParentRef }>> {
+): Promise<Array<{ exists?: boolean; worktreeOf?: WorktreeParentRef | null }>> {
   const budgetMs = options.budgetMs ?? FOLDER_CHECK_BUDGET_MS;
   const presence = await readProjectFolderPresence(records, { budgetMs });
   const now = Date.now();
-  for (const [rootPath, entry] of folderWorktrees) {
-    if (entry.settledAt !== null && now - entry.settledAt >= FOLDER_PRESENCE_TTL_MS) folderWorktrees.delete(rootPath);
-  }
-  const parents = new Array<string | null>(records.length).fill(null);
-  await withTimeout(Promise.all(records.map(async (record, index) => {
-    if (presence[index] === true) parents[index] = await checkWorktreeParent(record.rootPath, budgetMs);
-  })), budgetMs);
-  return presence.map((exists, index) => {
-    const parent = parents[index];
-    return {
-      ...(exists === undefined ? {} : { exists }),
-      ...(parent ? { worktreeOf: { rootPath: parent, displayName: path.basename(parent) } } : {}),
-    };
+  const known: Promise<void>[] = [];
+  const first: Promise<void>[] = [];
+  records.forEach((record, index) => {
+    if (presence[index] !== true) return;
+    const check = refreshWorktreeParent(record.rootPath, now);
+    const entry = folderWorktrees.get(record.rootPath);
+    if (entry?.known !== undefined) known.push(check);
+    // One still pending past the long wait is on a hung mount: do not wait it out again.
+    else if (entry && now - entry.startedAt < FIRST_WORKTREE_READ_BUDGET_MS) first.push(check);
+  });
+  await Promise.all([
+    withTimeout(Promise.all(known), budgetMs),
+    withTimeout(Promise.all(first), options.budgetMs ?? FIRST_WORKTREE_READ_BUDGET_MS),
+  ]);
+  return records.map((record, index) => {
+    const exists = presence[index];
+    const parent = folderWorktrees.get(record.rootPath)?.known;
+    const worktreeOf = parent
+      ? { rootPath: parent, displayName: path.basename(parent) }
+      : parent === undefined ? worktreeParentFromPath(record.rootPath) ?? undefined : null;
+    return { ...(exists === undefined ? {} : { exists }), ...(worktreeOf === undefined ? {} : { worktreeOf }) };
   });
 }

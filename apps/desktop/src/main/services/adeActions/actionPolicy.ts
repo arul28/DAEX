@@ -454,6 +454,10 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived", "tidy"],
   // Deleting a scout is final for every client (a tombstone), so only the person does it.
   bots: ["deleteBot"],
+  // Promoting/demoting a DAEX Lead and drawing its avatar are the person's
+  // calls: an agent must not turn a chat into a Lead or spend helper turns
+  // generating avatars.
+  session: ["setLead", "generateLeadAvatar"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
   lane: ["removeDeletedLane"],
   // A secret's value is the person's to read (Settings, or the desktop's own

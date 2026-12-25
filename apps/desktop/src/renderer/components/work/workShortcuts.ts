@@ -386,14 +386,16 @@ export function promptBoxHasCaret(): boolean {
 /**
  * Move the highlight through the session list by pressing the row.
  *
- * `[data-session-row]` is the drag wrapper; the control that selects is the
- * row face inside it (`[data-session-row-action]`). Pressing the face is what
- * carries the click's range/toggle modifiers and, for a session whose machine
- * is not this tab's, the runtime pin that keeps later commands on the owning
- * machine. Scrolling first keeps the next row on screen.
+ * `[data-session-row]` is either the action control itself (e.g. a Lead tile)
+ * or a drag wrapper around the row face (`[data-session-row-action]`). Pressing
+ * the face is what carries the click's range/toggle modifiers and, for a
+ * session whose machine is not this tab's, the runtime pin that keeps later
+ * commands on the owning machine. Scrolling first keeps the next row on screen.
  */
 function pressSessionRow(row: HTMLElement): void {
-  const face = row.querySelector<HTMLElement>("[data-session-row-action]");
+  const face = row.matches("[data-session-row-action]")
+    ? row
+    : row.querySelector<HTMLElement>("[data-session-row-action]");
   if (!face) return;
   row.scrollIntoView({ block: "nearest" });
   face.click();

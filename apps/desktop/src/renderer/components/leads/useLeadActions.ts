@@ -36,7 +36,11 @@ export function useLeadActions({
   });
 
   const demote = useLatestCallback((session: TerminalSessionSummary, pin?: OpenProjectBinding | null) => {
-    void setSessionLead({ sessionId: session.id, lead: null }, pin ?? resolvePin(session)).catch((error: unknown) => {
+    void setSessionLead(
+      { sessionId: session.id, lead: null },
+      pin ?? resolvePin(session),
+      session.lead ?? null,
+    ).catch((error: unknown) => {
       showToast({
         title: "Couldn't demote Lead",
         message: plainErrorText(error, "Please try again."),

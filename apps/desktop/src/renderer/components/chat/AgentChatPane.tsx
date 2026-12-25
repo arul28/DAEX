@@ -19630,7 +19630,7 @@ function AgentChatPaneContent({
     const lead = launchLeadOf(snapshot);
     if (!lead) return;
     endLeadDraft(workDraftProjectStateKey, lead);
-    void setSessionLead({ sessionId, lead }, pin).catch((leadError: unknown) => {
+    void setSessionLead({ sessionId, lead }, pin, null).catch((leadError: unknown) => {
       showToast({
         tone: "error",
         title: "The chat started, but not as a Lead",
@@ -26427,11 +26427,16 @@ function AgentChatPaneContent({
     && selectedSession?.status !== "ended";
   // A Lead's one working line, for itself and its crew. A card that waits on
   // the person says what is needed, so nothing claims to work above it.
-  const { lead: chatLead, activeCrewCount: chatLeadCrewCount, waitingThread: chatLeadWaitingThread } = chatLeadStatus;
+  const {
+    lead: chatLead,
+    activeCrewCount: chatLeadCrewCount,
+    waitingThread: chatLeadWaitingThread,
+    waitingThreadBinding: chatLeadWaitingThreadBinding,
+  } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   const showsLeadWorking = chatLead != null
     && !selectedLeadNeedsInput
-    && (showsWorkingTurn || chatLeadCrewCount > 0);
+    && (showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null);
   const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
   const waitingThreadId = chatLeadWaitingThread?.id ?? null;
   const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
@@ -26443,10 +26448,19 @@ function AgentChatPaneContent({
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
     waitingThread: waitingThreadId && waitingThreadTitle
-      ? { title: waitingThreadTitle, onOpen: () => navigateToSpawnedChat(waitingThreadId, waitingThreadLaneId) }
+      ? {
+          title: waitingThreadTitle,
+          onOpen: () => {
+            const targetBinding = chatLeadWaitingThreadBinding
+              ?? Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
+                .find((slice) => slice.sessions.some((s) => s.id === waitingThreadId))?.binding
+              ?? null;
+            navigateToSpawnedChat(waitingThreadId, waitingThreadLaneId, targetBinding);
+          },
+        }
       : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
@@ -27835,7 +27849,7 @@ function AgentChatPaneContent({
         onClick={openReportingParent ?? undefined}
         disabled={!openReportingParent}
         aria-disabled={!openReportingParent}
-        className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-left font-sans text-[11px] font-medium text-fg/60 transition-colors enabled:hover:bg-fg/[0.035] enabled:hover:text-fg/85 disabled:cursor-not-allowed disabled:text-fg/30"
+        className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-left font-sans text-[11.5px] font-medium text-fg/75 transition-colors enabled:hover:bg-fg/[0.035] enabled:hover:text-fg disabled:cursor-not-allowed disabled:text-fg/35"
         title={reportingTo.title}
       >
         <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />

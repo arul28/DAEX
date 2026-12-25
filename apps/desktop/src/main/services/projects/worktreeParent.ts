@@ -8,11 +8,12 @@ import {
   linkedWorktreeParentRoot,
   parseGitDirPointer,
   readGitDirPointer,
+  readLinkedWorktreeParentRoot,
   realpathIfExists,
 } from "../../../../../ade-cli/src/services/projects/projectRoots";
 import { pathsEqual } from "../shared/pathCompare";
 
-export { gitCommonDirOf };
+export { gitCommonDirOf, readLinkedWorktreeParentRoot };
 
 export async function resolveGitMetadataDirectoryAsync(projectRoot: string): Promise<string | null> {
   try {

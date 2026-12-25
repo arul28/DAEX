@@ -43,7 +43,8 @@ const SHAPE_TABS: readonly { id: ShapeTab; label: string }[] = [
 ];
 
 const SECTION_CLASS = "border-t border-fg/[0.06] py-3";
-const SECTION_LABEL_CLASS = "text-[10px] font-medium uppercase tracking-[0.06em] text-muted-fg/65";
+const SECTION_LABEL_CLASS = "text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted-fg";
+const PRESET_COLOR_HEXES = new Set(LEAD_AVATAR_COLOR_PALETTE.map((swatch) => swatch.hex.toLowerCase()));
 
 /** The catalog search: every word must start a word of the shape's name, keywords or meaning. */
 const SHAPE_SEARCH_TEXT = new Map(
@@ -83,7 +84,8 @@ const ShapePicker = React.memo(function ShapePicker({
   const shownTab: ShapeTab = searching ? "all" : tab;
   const shapes = useMemo(() => shapesFor(tab, query), [query, tab]);
 
-  // Two rows show at a time, so a new list starts at the chosen shape, or at its top.
+  // Three complete rows (3 * 36px + 2 * 4px = 116px) show at a time;
+  // centering moves in exact 40px row strides so no row is half-clipped.
   useLayoutEffect(() => {
     const grid = gridRef.current;
     if (!grid) return;
@@ -130,10 +132,10 @@ const ShapePicker = React.memo(function ShapePicker({
           </button>
         ))}
       </div>
-      {/* Two rows and the top of a third, which shows that there is more. */}
-      <div ref={gridRef} className="relative h-[92px] overflow-y-auto overscroll-contain">
+      {/* Three complete rows (116px = 3 * 36px + 2 * 4px) so no silhouettes clip at the edge. */}
+      <div ref={gridRef} className="relative h-[116px] overflow-y-auto overscroll-contain">
         {shapes.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-[11.5px] text-muted-fg/70">
+          <div className="flex h-full items-center justify-center text-[11.5px] text-muted-fg">
             No shape matches. Describe one below.
           </div>
         ) : (
@@ -213,7 +215,7 @@ const CustomAvatarForm = React.memo(function CustomAvatarForm({
           onClick={() => onGenerate(null)}
           title="Draw a shape and color that fit this chat"
           data-testid="lead-avatar-match-chat-btn"
-          className="rounded-md px-1.5 py-1 text-[11.5px] text-muted-fg/80 transition-colors enabled:hover:bg-fg/[0.06] enabled:hover:text-fg disabled:opacity-50"
+          className="rounded-md px-1.5 py-1 text-[11.5px] text-muted-fg transition-colors enabled:hover:bg-fg/[0.06] enabled:hover:text-fg disabled:opacity-50"
         >
           Match from chat
         </button>
@@ -248,6 +250,14 @@ export function LeadCustomizePopover({
   const lead = useEffectiveSessionLead(session.id, session.lead);
   const title = primarySessionLabel(session);
   const [submitting, setSubmitting] = useState(false);
+  const generationSeqRef = useRef(0);
+  // Keep an AI-drawn hex (not in the fixed preset palette) selectable for this edit session.
+  const [customColor, setCustomColor] = useState<{ hex: string; eyeColor: string | null } | null>(() => {
+    const initial = lead?.avatar.color;
+    return initial && !PRESET_COLOR_HEXES.has(initial.toLowerCase())
+      ? { hex: initial, eyeColor: lead.avatar.eyeColor ?? null }
+      : null;
+  });
   // Also one started before this popover opened.
   const isGenerating = submitting || lead?.avatar.generating === true;
   // A drawing goes on after the popover closes.
@@ -258,6 +268,16 @@ export function LeadCustomizePopover({
       mountedRef.current = false;
     };
   }, []);
+  const leadColor = lead?.avatar.color ?? null;
+  const leadEyeColor = lead?.avatar.eyeColor ?? null;
+  useEffect(() => {
+    if (!leadColor || PRESET_COLOR_HEXES.has(leadColor.toLowerCase())) return;
+    setCustomColor((prev) =>
+      prev && prev.hex.toLowerCase() === leadColor.toLowerCase() && prev.eyeColor === leadEyeColor
+        ? prev
+        : { hex: leadColor, eyeColor: leadEyeColor },
+    );
+  }, [leadColor, leadEyeColor]);
   const { ref: positionRef, position } = useClampedFixedPosition(anchor, session.id);
 
   useEffect(() => {
@@ -275,9 +295,14 @@ export function LeadCustomizePopover({
   /** Every pick is the person's own choice, which no automatic upgrade may replace. */
   const pick = useLatestCallback((patch: Partial<LeadAvatarConfig>) => {
     if (!lead) return;
+    if (patch.generating === false) {
+      generationSeqRef.current += 1;
+      setSubmitting(false);
+    }
     void setSessionLead(
       { sessionId: session.id, lead: { ...lead, avatar: { ...lead.avatar, ...patch, manuallyCustomized: true } } },
       binding,
+      session.lead ?? null,
     ).catch((error: unknown) => {
       showToast({
         title: "Couldn't update Lead",
@@ -294,6 +319,7 @@ export function LeadCustomizePopover({
 
   const generate = useLatestCallback((prompt: string | null) => {
     if (!lead || isGenerating) return;
+    const seq = ++generationSeqRef.current;
     setSubmitting(true);
     void generateSessionLeadAvatar(
       {
@@ -307,6 +333,7 @@ export function LeadCustomizePopover({
       lead,
     )
       .catch((error: unknown) => {
+        if (generationSeqRef.current !== seq) return;
         showToast({
           title: "Couldn't generate avatar",
           message: plainErrorText(error, "Please try again."),
@@ -314,7 +341,7 @@ export function LeadCustomizePopover({
         });
       })
       .finally(() => {
-        if (mountedRef.current) setSubmitting(false);
+        if (mountedRef.current && generationSeqRef.current === seq) setSubmitting(false);
       });
   });
 
@@ -341,7 +368,7 @@ export function LeadCustomizePopover({
           <div className="truncate text-[13px] font-semibold text-fg" title={title}>
             {title}
           </div>
-          <div className="text-[11px] text-muted-fg/70">
+          <div className="text-[11.5px] text-muted-fg">
             {isGenerating ? "Drawing in background — you can close this" : "Lead avatar"}
           </div>
         </div>
@@ -349,7 +376,7 @@ export function LeadCustomizePopover({
           type="button"
           onClick={onClose}
           aria-label="Close Lead customizer"
-          className="kit-icon-btn h-6 w-6 self-start text-muted-fg/65 hover:text-fg"
+          className="kit-icon-btn h-6 w-6 self-start text-muted-fg hover:text-fg"
         >
           <X size={13} weight="bold" aria-hidden />
         </button>
@@ -358,6 +385,26 @@ export function LeadCustomizePopover({
       <div className={SECTION_CLASS}>
         <div className={cn(SECTION_LABEL_CLASS, "mb-2")}>Color</div>
         <div className="flex items-center justify-between px-0.5">
+          {customColor ? (
+            <>
+              <button
+                type="button"
+                title={`Custom (${customColor.hex})`}
+                aria-label="Color Custom"
+                aria-pressed={activeColor === customColor.hex.toLowerCase()}
+                data-testid="lead-color-current"
+                onClick={() => pick({ color: customColor.hex, eyeColor: customColor.eyeColor })}
+                className={cn(
+                  "h-[22px] w-[22px] shrink-0 rounded-full transition-transform hover:scale-110",
+                  activeColor === customColor.hex.toLowerCase()
+                    ? "ring-2 ring-fg ring-offset-2 ring-offset-[var(--color-card)]"
+                    : "ring-1 ring-inset ring-fg/15",
+                )}
+                style={{ backgroundColor: customColor.hex }}
+              />
+              <span aria-hidden className="h-3.5 w-px shrink-0 bg-fg/15" />
+            </>
+          ) : null}
           {LEAD_AVATAR_COLOR_PALETTE.map((swatch) => {
             const selected = activeColor === swatch.hex.toLowerCase();
             return (

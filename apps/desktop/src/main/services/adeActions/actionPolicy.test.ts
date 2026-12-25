@@ -140,6 +140,9 @@ describe("isAllowedAdeAction", () => {
       // A secret's value, and a copy that moves another project's values into this one.
       ["project_secret", "get"],
       ["project_secret", "copy"],
+      // Promoting/demoting a Lead and drawing its avatar are the person's calls, never an agent's.
+      ["session", "setLead"],
+      ["session", "generateLeadAvatar"],
     ] as const) {
       expect(isAllowedAdeAction(domain, action), action).toBe(true);
       expect(isUserOnlyAdeAction(domain, action), action).toBe(true);
