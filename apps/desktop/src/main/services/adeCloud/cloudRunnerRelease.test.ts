@@ -171,7 +171,12 @@ describe("createCloudRunnerReleaser", () => {
     const deleted: string[] = [];
 
     const makeMachines = (): CloudRunnerReleaseMachines => ({
-      moveRunnerChat: async () => ({ ok: true, moved: 0 }),
+      moveRunnerChat: async ({ fromChatId, toChatId }) => {
+        if (!online) throw new Error("offline");
+        const mine = boxes.filter((box) => box.runnerChatId === fromChatId);
+        for (const box of mine) box.runnerChatId = toChatId;
+        return { ok: true, moved: mine.length };
+      },
       list: vi.fn(async (): Promise<CloudMachinesResult> => (online
         ? makeOkList(boxes)
         : { state: "unreachable", machines: [], instanceCount: null, runningCount: null, account: null, message: "offline" })),
@@ -235,6 +240,32 @@ describe("createCloudRunnerReleaser", () => {
     await second.flush();
     expect(deleted).toEqual(["mac_offline"]);
     expect(fs.existsSync(filePath)).toBe(false);
+
+    // Deleted while signed out: it waits for the account that was signed in last, not for another one.
+    boxes = [makeRunner({ instanceId: "mac_signed_out", runnerChatId: "chat_signed_out" })];
+    signedInAccount = null;
+    second.chatEnded({ sessionId: "chat_signed_out", ended: "deleted" });
+    clock.advance(60_000);
+    signedInAccount = "https://api.example|user_b";
+    second.kick();
+    await second.flush();
+    expect(deleted).toEqual(["mac_offline"]);
+    signedInAccount = "https://api.example|user_a";
+    second.kick();
+    await second.flush();
+    expect(deleted).toEqual(["mac_offline", "mac_signed_out"]);
+
+    // A move that fails is tried again; a chat deleted before it got its computer takes the computer along.
+    boxes = [makeRunner({ instanceId: "mac_kept", runnerChatId: "old_1" }), makeRunner({ instanceId: "mac_late", runnerChatId: "old_2" })];
+    online = false;
+    await second.chatMoved("old_1", "new_1");
+    await second.chatMoved("old_2", "new_2");
+    second.chatEnded({ sessionId: "new_2", ended: "deleted" });
+    online = true;
+    clock.advance(10_000);
+    await second.flush();
+    expect(boxes.map((box) => [box.instanceId, box.runnerChatId])).toEqual([["mac_kept", "new_1"]]);
+    expect(deleted).toEqual(["mac_offline", "mac_signed_out", "mac_late"]);
     second.dispose();
   });
 
