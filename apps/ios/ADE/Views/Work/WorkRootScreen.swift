@@ -1374,7 +1374,7 @@ struct WorkRootListScreen: View, Equatable {
   var archivedSessionIds: Set<String> {
     resolvedWorkArchivedSessionIds(
       localStorage: archivedSessionIdsStorage,
-      chatSummaries: chatSummaries,
+      chatSummaries: effectiveChatSummaries,
       sessions: sessions + Array(optimisticSessions.values)
     )
   }
@@ -1532,15 +1532,17 @@ struct WorkRootListScreen: View, Equatable {
     workStreamGroups: [WorkStreamGroupBucket] = [],
     chatSummaries summariesOverride: [String: AgentChatSessionSummary]? = nil,
     archivedSessionIds archivedOverride: Set<String>? = nil,
-    showingArchived: Bool = false
+    showingArchived: Bool = false,
+    organization: WorkSessionOrganization
   ) {
     let result = workPruneStaleQuietOpenMarkers(
       collapsedSectionIds: collapsedSectionIds,
       laneQuietReferenceSessions: sessions,
       workStreamGroups: workStreamGroups,
-      chatSummaries: summariesOverride ?? chatSummaries,
+      chatSummaries: summariesOverride ?? effectiveChatSummaries,
       archivedSessionIds: archivedOverride ?? archivedSessionIds,
       showingArchived: showingArchived,
+      organization: organization,
       now: Date()
     )
     if !result.removedMarkers.isEmpty {
@@ -2490,6 +2492,10 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
+  private var effectiveChatSummaries: [String: AgentChatSessionSummary] {
+    sessionPresentation.mergedSessions.isEmpty ? chatSummaries : sessionPresentation.effectiveChatSummariesById
+  }
+
   private var duoBoardCards: some View {
     let _ = bookkeeping.rowCapabilities.startPass()
     let leadIds = Set(activeLeadSessions.map(\.id))
@@ -2498,7 +2504,7 @@ struct WorkRootListScreen: View, Equatable {
       .map { sessionPresentation.rowById[$0.id] ?? $0 }
     let board = duoWorkBoardColumns(
       sessions: topLevel,
-      chatSummaries: chatSummaries,
+      chatSummaries: effectiveChatSummaries,
       archivedSessionIds: archivedSessionIds,
       laneWaitingReasonByLaneId: workLaneWaitingReasonByLaneId(lanes: lanes, pullRequests: pullRequests),
       busySubagentParentIds: sessionPresentation.busySubagentParentIds
@@ -2513,7 +2519,7 @@ struct WorkRootListScreen: View, Equatable {
       leadsHeader: {
         WorkLeadsShelf(
           leads: activeLeadSessions,
-          chatSummaries: chatSummaries,
+          chatSummaries: effectiveChatSummaries,
           subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
           selectedSessionId: openRoute?.sessionId,
           duoCompact: false,
@@ -3011,7 +3017,7 @@ struct WorkRootListScreen: View, Equatable {
     .environment(\.workChatChildRoster, workChatChildRoster(
       parentId: route.sessionId,
       sessions: mergedSessions,
-      chatSummaries: chatSummaries,
+      chatSummaries: effectiveChatSummaries,
       focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     ))
@@ -3052,6 +3058,7 @@ struct WorkRootListScreen: View, Equatable {
       initialOpeningAttachments: handOver?.attachments ?? route.openingAttachments,
       initialSession: handOver?.chat.map { makeOptimisticSession(for: $0) } ?? initialSession,
       initialChatSummary: handOver?.chat
+        ?? effectiveChatSummaries[sessionId]
         ?? chatSummaries[sessionId]
         ?? workRemoteMachineRosterChat(sessionId: sessionId, in: inputs.remoteMachineRepos)?.rosterChatSummary
         ?? liveRemote?.chat.rosterChatSummary,
@@ -3351,7 +3358,7 @@ struct WorkRootListScreen: View, Equatable {
             if !activeLeadSessions.isEmpty {
               WorkLeadsShelf(
                 leads: activeLeadSessions,
-                chatSummaries: chatSummaries,
+                chatSummaries: effectiveChatSummaries,
                 subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
                 selectedSessionId: duoLayout.isWide ? openRoute?.sessionId : nil,
                 duoCompact: duoColumn,
@@ -4724,7 +4731,7 @@ struct WorkRootListScreen: View, Equatable {
       // with a stale laneId still surface their PR shortcut.
       pullRequest: lanePrTagsByLaneId[session.laneId]
         ?? lanePrTagsByLaneId[resolvedWorkNavigationLaneId(for: session, lanes: lanes)],
-      chatSummary: chatSummaries[session.id],
+      chatSummary: effectiveChatSummaries[session.id],
       savedModel: sessionPresentation.savedModelById[session.id],
       isArchived: sessionPresentation.archivedSessionIds.contains(session.id),
       machineName: workSessionMachineName(laneId: session.laneId, options: inputs.machineFilterOptions),
@@ -4764,9 +4771,9 @@ struct WorkRootListScreen: View, Equatable {
       onDemoteToPeer: demoteSessionToPeer,
       onPromoteToSubagent: promoteSessionToSubagent,
       parentChatTitle: workParentChatRowId(
-        chatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+        effectiveChatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
       ).flatMap { parentId in
-        chatSummaries[parentId]?.title
+        effectiveChatSummaries[parentId]?.title
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       },
