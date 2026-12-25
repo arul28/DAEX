@@ -756,9 +756,19 @@ struct WorkLeadCustomizeSheet: View {
     _lastSyncedLead = State(initialValue: initial)
   }
 
-  /// The Lead as it is now in SyncService's local DB or live fleet/hub roster.
+  /// The Lead as it is now in SyncService's local DB or live fleet/hub roster,
+  /// distinguishing confirmed demotion (`.listed(nil)`) from `.unlisted`.
+  private var liveLeadSnapshot: WorkRemoteRosterLeadSnapshot {
+    syncService.currentLeadSnapshot(sessionId: session.id)
+  }
+
   private var liveLead: SessionLeadConfig? {
-    syncService.currentLead(sessionId: session.id)
+    if case .listed(let lead) = liveLeadSnapshot { return lead }
+    return nil
+  }
+
+  private var isConfirmedDemoted: Bool {
+    liveLeadSnapshot == .listed(nil)
   }
 
   @MainActor
@@ -766,12 +776,20 @@ struct WorkLeadCustomizeSheet: View {
     // Never race an in-flight `regenerate()` (which draws a fresh `definition`
     // on the host) or `demote()`: any picks made while `regenerate()` is
     // running stay in `draft` and flush cleanly once `adoptGenerated` lands.
-    guard !saving, !requesting, !demoting, liveLead != nil else { return }
+    guard !saving, !requesting, !demoting else { return }
+    guard liveLead != nil else {
+      if isConfirmedDemoted { dismiss() }
+      return
+    }
     saving = true
     Task {
+      var demotedDuringSave = false
       // One save at a time, so quick taps land in order and the last one wins.
       while draft.hasPicks && !requesting && !demoting {
-        guard let live = liveLead else { break }
+        guard let live = liveLead else {
+          demotedDuringSave = isConfirmedDemoted
+          break
+        }
         if live != lastSyncedLead {
           lastSyncedLead = live
           draft.follow(live)
@@ -796,13 +814,20 @@ struct WorkLeadCustomizeSheet: View {
         }
       }
       saving = false
+      if demotedDuringSave && !demoting {
+        dismiss()
+      }
       await onChanged()
     }
   }
 
   @MainActor
   private func regenerate() {
-    guard !requesting, !saving, !demoting, liveLead != nil else { return }
+    guard !requesting, !saving, !demoting else { return }
+    guard liveLead != nil else {
+      if isConfirmedDemoted { dismiss() }
+      return
+    }
     requesting = true
     errorMessage = nil
     let requested = draft
@@ -813,6 +838,7 @@ struct WorkLeadCustomizeSheet: View {
         let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
         guard liveLead != nil else {
           requesting = false
+          if isConfirmedDemoted && !demoting { dismiss() }
           await onChanged()
           return
         }
@@ -831,6 +857,7 @@ struct WorkLeadCustomizeSheet: View {
         // Preserve a generation failure banner when flushing picks succeeds.
         save(clearingError: didSucceed)
       } else {
+        if isConfirmedDemoted && !demoting { dismiss() }
         await onChanged()
       }
     }
@@ -838,7 +865,7 @@ struct WorkLeadCustomizeSheet: View {
 
   @MainActor
   private func demote() {
-    guard !demoting, !saving, !requesting else { return }
+    guard !demoting, !saving, !requesting, liveLead != nil else { return }
     demoting = true
     errorMessage = nil
     Task {
@@ -856,7 +883,8 @@ struct WorkLeadCustomizeSheet: View {
   }
 
   var body: some View {
-    let live = liveLead
+    let snapshot = liveLeadSnapshot
+    let live: SessionLeadConfig? = if case .listed(let lead) = snapshot { lead } else { nil }
     let effectiveLead = live ?? lastSyncedLead ?? session.lead
     let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
     NavigationStack {
@@ -868,10 +896,11 @@ struct WorkLeadCustomizeSheet: View {
               draft: $draft,
               // Also while a drawing asked for before this sheet opened runs.
               isGenerating: requesting || effectiveLead?.avatar.generating == true,
-              canRegenerate: !saving && !demoting,
+              canRegenerate: live != nil && !saving && !demoting,
               onPick: { save() },
               onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? { regenerate() } : nil
             )
+            .disabled(live == nil)
           }
 
           Button(role: .destructive, action: { demote() }) {
@@ -881,7 +910,7 @@ struct WorkLeadCustomizeSheet: View {
           }
           .buttonStyle(.bordered)
           .tint(ADEColor.danger)
-          .disabled(demoting || saving || requesting)
+          .disabled(live == nil || demoting || saving || requesting)
         }
         .padding(16)
       }
@@ -936,10 +965,19 @@ struct WorkLeadCustomizeSheet: View {
           Button("Done") { dismiss() }
         }
       }
-      .onChange(of: live) { _, now in
-        guard let now, now != lastSyncedLead, !saving, !requesting else { return }
-        lastSyncedLead = now
-        draft.follow(now)
+      .onChange(of: snapshot) { _, now in
+        switch now {
+        case .listed(let lead):
+          guard let lead else {
+            if lastSyncedLead != nil && !demoting { dismiss() }
+            return
+          }
+          guard lead != lastSyncedLead, !saving, !requesting else { return }
+          lastSyncedLead = lead
+          draft.follow(lead)
+        case .unlisted:
+          break
+        }
       }
       // Observe remote fleet updates via `.task(id:)` instead of constructing a
       // Combine publisher inside `init` so parent `.sheet` re-evaluations never
@@ -948,19 +986,20 @@ struct WorkLeadCustomizeSheet: View {
       .task(id: "\(session.id)|\(syncService.machineFleet == nil)") {
         guard let fleet = syncService.machineFleet else { return }
         let sessionId = session.id
-        var lastObserved: SessionLeadConfig?
-        var hasObserved = false
+        var lastObserved: WorkRemoteRosterLeadSnapshot?
         for await machines in fleet.$machines.values {
-          var found: SessionLeadConfig?
-          if case .listed(let lead) = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines) {
-            found = lead
-          }
-          if hasObserved && found == lastObserved { continue }
-          hasObserved = true
-          lastObserved = found
-          if let now = found, now != lastSyncedLead, !saving, !requesting {
-            lastSyncedLead = now
-            draft.follow(now)
+          let observed = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
+          if observed == lastObserved { continue }
+          lastObserved = observed
+          if case .listed(let lead) = observed {
+            guard let lead else {
+              if lastSyncedLead != nil && !demoting { dismiss() }
+              continue
+            }
+            if lead != lastSyncedLead && !saving && !requesting {
+              lastSyncedLead = lead
+              draft.follow(lead)
+            }
           }
         }
       }

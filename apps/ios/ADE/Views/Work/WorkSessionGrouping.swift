@@ -710,13 +710,30 @@ func buildWorkRootSessionPresentation(
       )
       : []
     let rootOwnedIds = topLevelGroupedIds.union(workStreamGroupedIds).union(activeShelfLeadIds)
-    if rootOwnedIds.isEmpty {
-      laneQuietReferenceSessions = mergedSessions
-    } else {
-      var ownedIds = rootOwnedIds
-      for (childId, rootParentId) in unfilteredNesting.nestedChildToRootParentId
-      where rootOwnedIds.contains(rootParentId) {
-        ownedIds.insert(childId)
+    // Any unarchived Lead owns its nested descendants and attached CLIs outside
+    // their host lanes (matching desktop `collectOwnedOutsideLaneIds`), while a
+    // top-level quiet Lead itself stays in `laneQuietReferenceSessions` so its
+    // own lane retains its settled/snoozed placement.
+    let visibleLeadIds = Set(mergedSessions.compactMap { session -> String? in
+      guard session.isLead, !archivedSessionIds.contains(session.id) else { return nil }
+      let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return archivedAt.isEmpty ? session.id : nil
+    })
+    var ownedIds = rootOwnedIds
+    var ownedChildParents = rootOwnedIds.union(visibleLeadIds)
+    if !ownedChildParents.isEmpty {
+      var changed = true
+      while changed {
+        changed = false
+        for (childId, rootParentId) in unfilteredNesting.nestedChildToRootParentId
+        where ownedChildParents.contains(rootParentId) {
+          if ownedIds.insert(childId).inserted {
+            changed = true
+          }
+          if ownedChildParents.insert(childId).inserted {
+            changed = true
+          }
+        }
       }
       if let unfilteredShells {
         let mergedById = Dictionary(mergedSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -725,13 +742,15 @@ func buildWorkRootSessionPresentation(
             session: session,
             nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
             rosterById: mergedById
-          ), rootOwnedIds.contains(rootParentId) {
+          ), ownedChildParents.contains(rootParentId) {
             ownedIds.insert(session.id)
           }
         }
       }
-      laneQuietReferenceSessions = mergedSessions.filter { !ownedIds.contains($0.id) }
     }
+    laneQuietReferenceSessions = ownedIds.isEmpty
+      ? mergedSessions
+      : mergedSessions.filter { !ownedIds.contains($0.id) }
   } else if !activeShelfLeadIds.isEmpty {
     laneQuietReferenceSessions = mergedSessions.filter { !activeShelfLeadIds.contains($0.id) }
   } else {
@@ -810,13 +829,20 @@ func buildWorkRootSessionPresentation(
     )
     : groupedSessions)
 
+  let shellDrawerByParentId = workRemapHiddenShellDrawers(
+    shellFiling.groupsByParentId,
+    nestedChildToRootParentId: spawnIndex.nestedChildToRootParentId,
+    chatSummaries: chatSummaries,
+    now: now
+  )
+
   return WorkRootSessionPresentation(
     mergedSessions: mergedSessions,
     displaySessions: displaySessions,
     displaySessionIds: displaySessionIds,
     topLevelDisplaySessionIds: topLevelDisplaySessionIds,
     busySubagentParentIds: busySubagentParentIds,
-    shellDrawerByParentId: shellFiling.groupsByParentId,
+    shellDrawerByParentId: shellDrawerByParentId,
     subagentMarkByParentId: subagentMarkByParentId,
     leadSessions: leadSessions,
     sessionGroups: sessionGroups,
@@ -835,7 +861,7 @@ func buildWorkRootSessionPresentation(
       mergedSessions: mergedSessions,
       displaySessions: displaySessions,
       topLevelDisplaySessionIds: topLevelDisplaySessionIds,
-      shellDrawerByParentId: shellFiling.groupsByParentId,
+      shellDrawerByParentId: shellDrawerByParentId,
       subagentMarkByParentId: subagentMarkByParentId,
       leadSessions: leadSessions,
       sessionGroups: sessionGroups,

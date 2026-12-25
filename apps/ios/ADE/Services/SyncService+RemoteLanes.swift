@@ -731,9 +731,14 @@ extension SyncService {
     var shared: [String: Set<String>] = [:]
     for (machineKey, copies) in Dictionary(grouping: repos, by: \.machineKey) {
       // The open project is a copy too, and no list of checkouts has it.
+      // Seed from both its live roster and its phone SQLite lanes (including
+      // archived ones) so Work and Lanes agree on qualified shared lane ids.
       let open = machineKey == focusedMachineKey ? activeProject.flatMap { rosterProject(for: $0) } : nil
-      guard copies.count > 1 || open != nil else { continue }
       var seen = Set(open?.lanes.map(\.id) ?? [])
+      if machineKey == focusedMachineKey, activeProject != nil, !isAccountProjectScope {
+        seen.formUnion(localLaneIds())
+      }
+      guard copies.count > 1 || !seen.isEmpty else { continue }
       for copy in copies {
         let laneIds = Set(copy.lanes.map(\.id)).union(read(copy))
         shared[machineKey, default: []].formUnion(seen.intersection(laneIds))

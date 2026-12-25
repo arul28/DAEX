@@ -16940,9 +16940,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return overlayLocalSession(row)
   }
 
+  /// All lane ids in the focused computer's open project (archived included).
+  func localLaneIds() -> [String] {
+    database.fetchLaneIds()
+  }
+
   /// Whether the focused computer's open project has the lane, archived or not.
   func hasLocalLane(id laneId: String) -> Bool {
-    database.fetchLaneIds().contains(laneId)
+    localLaneIds().contains(laneId)
   }
 
   private func overlayLocalSession(_ row: TerminalSessionSummary) -> TerminalSessionSummary {
@@ -18096,13 +18101,51 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   /// The Lead as it is now: this phone's row, else the roster that lists the
+  /// chat. Distinguishes confirmed demotion (`.listed(nil)`) from an absent or
+  /// sleeping saved-copy roster (`.unlisted`), and never leaks a copied folder's
+  /// row across checkouts.
+  func currentLeadSnapshot(sessionId: String) -> WorkRemoteRosterLeadSnapshot {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else { return .unlisted }
+    let owner = leadOwner(of: trimmedId)
+    if owner.keepsPhoneRow {
+      if let local = localSession(id: trimmedId) {
+        return .listed(local.lead)
+      }
+      if let openRoster = rosterChat(
+        trimmedId,
+        machineKey: owner.machineKey,
+        projectId: owner.projectId.isEmpty ? nil : owner.projectId,
+        rootPath: activeProjectRootPath
+      ) {
+        return .listed(openRoster.chat.lead)
+      }
+      if owner.projectId.isEmpty && activeProjectRootPath == nil,
+         let fallback = remoteMachineRosterChatLookup(sessionId: trimmedId) {
+        return workRemoteRosterLeadSnapshot(
+          rosterLead: fallback.chat.lead,
+          fromSavedCloudCopy: fallback.usesSavedProjects
+        )
+      }
+      return .unlisted
+    }
+    guard let lookup = remoteMachineRosterChatLookup(sessionId: trimmedId) else {
+      return .unlisted
+    }
+    return workRemoteRosterLeadSnapshot(
+      rosterLead: lookup.chat.lead,
+      fromSavedCloudCopy: lookup.usesSavedProjects
+    )
+  }
+
+  /// The Lead as it is now: this phone's row, else the roster that lists the
   /// chat. The phone's rows are the open project's, so a chat of another
   /// checkout is never answered from one with the same id.
   func currentLead(sessionId: String) -> SessionLeadConfig? {
-    if leadOwner(of: sessionId).keepsPhoneRow, let local = localSession(id: sessionId) {
-      return local.lead
+    if case .listed(let lead) = currentLeadSnapshot(sessionId: sessionId) {
+      return lead
     }
-    return remoteMachineRosterChat(sessionId: sessionId)?.lead
+    return nil
   }
 
   /// The one copy of a project whose rows a Lead change is about. A folder
@@ -18308,9 +18351,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // Distinguish "SQLite row absent" from "SQLite row exists with authoritative
     // CRDT `lead_json = NULL`" so a remotely demoted Lead never coalesces to a
     // stale `rosterChat.lead` and resurrects in `rosterProjects`.
-    let baselineLead: SessionLeadConfig? = localRowBefore != nil
-      ? localRowBefore?.lead
-      : rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    let baselineLead = syncEffectiveLeadForGeneration(
+      localRowExists: localRowBefore != nil,
+      localLead: localRowBefore?.lead,
+      rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    )
     var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
     if let color = request.color {
       args["color"] = color
@@ -18335,9 +18380,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return decoded
     }
     let localRowNow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
-    let currentLead: SessionLeadConfig? = localRowNow != nil
-      ? localRowNow?.lead
-      : rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    let currentLead = syncEffectiveLeadForGeneration(
+      localRowExists: localRowNow != nil,
+      localLead: localRowNow?.lead,
+      rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    )
     guard let currentLead else {
       syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")
       return decoded
@@ -18347,28 +18394,34 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return decoded
     }
     var dbChanged = false
+    var dbFailed = false
     do {
       if owner.keepsPhoneRow {
         dbChanged = try database.updateSessionLeadIfNonNil(sessionId: trimmedId, to: decoded)
       }
     } catch {
+      dbFailed = true
       syncChatLog.error("lead_persist_generated_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
       CrashReporting.capture(error, context: ["area": "lead.persist_generated"])
     }
     let rosterChanged: Bool
-    if localRowNow != nil && !dbChanged {
-      rosterChanged = false
-    } else {
+    if syncShouldUpdateRosterAfterGeneratedLead(
+      localRowExisted: localRowNow != nil,
+      dbChanged: dbChanged,
+      dbFailed: dbFailed
+    ) {
       rosterChanged = applyLocalSessionLead(
         sessionId: trimmedId,
         lead: decoded,
         to: owner,
         ifNonNil: true
       )
+    } else {
+      rosterChanged = false
     }
     if dbChanged || rosterChanged {
       scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
-    } else {
+    } else if !dbFailed && localRowNow != nil && !dbChanged {
       syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")
     }
     return decoded
@@ -40600,4 +40653,27 @@ func syncIsSocketOpenTimeout(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE" && nsError.code == 25
     && nsError.localizedDescription == syncSocketOpenTimeoutMessage
+}
+
+/// Resolves the effective Lead config for a `generateLeadAvatar` guard: an
+/// existing SQLite row is authoritative even when its `lead_json` is `NULL`
+/// (remotely demoted via CRDT), so a stale `rosterChat.lead` never resurrects it.
+func syncEffectiveLeadForGeneration(
+  localRowExists: Bool,
+  localLead: SessionLeadConfig?,
+  rosterLead: SessionLeadConfig?
+) -> SessionLeadConfig? {
+  localRowExists ? localLead : rosterLead
+}
+
+/// Whether `generateLeadAvatar` may apply the generated Lead to in-memory
+/// rosters after attempting the conditional SQLite write. Skips only when an
+/// existing SQLite row cleanly rejected the write (`lead_json IS NULL`); a
+/// failed/unavailable database still allows the in-memory roster update.
+func syncShouldUpdateRosterAfterGeneratedLead(
+  localRowExisted: Bool,
+  dbChanged: Bool,
+  dbFailed: Bool
+) -> Bool {
+  !(localRowExisted && !dbChanged && !dbFailed)
 }

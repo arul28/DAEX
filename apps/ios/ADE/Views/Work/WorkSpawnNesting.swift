@@ -583,6 +583,45 @@ func workAttachedShellGroupsByParentId(
   return WorkAttachedShellFiling(groupsByParentId: groups, filedShellIds: filedShellIds)
 }
 
+/// Re-keys any shell drawer whose owning parent is itself nested (for example,
+/// a settled subagent Lead tucked under its spawner) onto the nearest rendered
+/// ancestor so non-asking attached CLIs remain reachable in the by-lane list
+/// while preserving the Lead boundary for pull-up and ownership checks.
+func workRemapHiddenShellDrawers(
+  _ groupsByParentId: [String: WorkShellDrawer],
+  nestedChildToRootParentId: [String: String],
+  chatSummaries: [String: AgentChatSessionSummary],
+  now: Date
+) -> [String: WorkShellDrawer] {
+  guard !groupsByParentId.isEmpty,
+        groupsByParentId.keys.contains(where: { nestedChildToRootParentId[$0] != nil })
+  else {
+    return groupsByParentId
+  }
+  var childrenByRenderedParentId: [String: [TerminalSessionSummary]] = [:]
+  for (parentId, drawer) in groupsByParentId {
+    var targetId = parentId
+    var seen: Set<String> = [parentId]
+    while let next = nestedChildToRootParentId[targetId], seen.insert(next).inserted {
+      targetId = next
+    }
+    childrenByRenderedParentId[targetId, default: []].append(contentsOf: drawer.children)
+  }
+  return Dictionary(uniqueKeysWithValues: childrenByRenderedParentId.map { parentId, rawChildren in
+    var seenIds: Set<String> = []
+    let deduped = rawChildren.filter { seenIds.insert($0.id).inserted }
+    let ordered = deduped.sorted(by: workNestedChildSort)
+    return (
+      parentId,
+      WorkShellDrawer(
+        children: ordered,
+        collapsedSectionId: workSessionChildSectionId(parentId: parentId),
+        status: workNestedStatusAndCount(ordered, chatSummaries: chatSummaries, now: now).status
+      )
+    )
+  })
+}
+
 /// Each root parent's one mark for the subagents the index files under it,
 /// folded with `settledSubagentCount` when a compact list omits settled
 /// subagents. Mirrors desktop `nestedSubagentMark`. Pass `onlyParentIds` to
@@ -792,6 +831,7 @@ func workChatChildRoster(
   parentId: String,
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
+  archivedSessionIds: Set<String> = [],
   focusedMachineKey: String?,
   now: Date
 ) -> WorkChatChildRoster {
@@ -804,14 +844,46 @@ func workChatChildRoster(
   func machineKey(of session: TerminalSessionSummary) -> String? {
     workParseRemoteLaneId(session.laneId)?.machineKey ?? focusedMachineKey
   }
+  func isArchived(_ session: TerminalSessionSummary) -> Bool {
+    if archivedSessionIds.contains(session.id) { return true }
+    let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return !archivedAt.isEmpty
+  }
+  let parentLaneId = parent.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+  func reportsFromOtherLane(_ session: TerminalSessionSummary) -> Bool {
+    let laneId = session.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    return !parentLaneId.isEmpty && !laneId.isEmpty && laneId != parentLaneId
+      && workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent
+  }
   let parentMachineKey = machineKey(of: parent)
   let machineSessions = sessions.filter { machineKey(of: $0) == parentMachineKey }
-  let filed = workIndexNestedSubagents(
+  var filed = workIndexNestedSubagents(
     sessions: machineSessions,
     chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
     now: now,
     visibleParentIds: Set(machineSessions.map(\.id))
   ).childrenByRootParentId[parentId] ?? []
+  var filedIds = Set(filed.map(\.id))
+  var appendedActiveSameLaneLead = false
+  // Active same-lane promoted subagent Leads stay on the top Leads shelf
+  // instead of nesting in the Work list, so include them in `filed` here so
+  // their spawner's Chat Info still lists them if the spawn scrolled out.
+  for session in machineSessions where session.id != parentId
+    && !filedIds.contains(session.id)
+    && session.isLead
+    && !isArchived(session)
+    && !reportsFromOtherLane(session)
+    && workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent
+    && workParentChatRowId(workOrchestrationParentId(session, summary: chatSummaries[session.id])) == parentId
+  {
+    filedIds.insert(session.id)
+    filed.append(session)
+    appendedActiveSameLaneLead = true
+  }
+  if appendedActiveSameLaneLead {
+    filed.sort(by: workNestedChildSort)
+  }
   var childrenById = Dictionary(filed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   for session in machineSessions where session.id != parentId && childrenById[session.id] == nil {
     let launchedBy = session.launchedBySessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -835,17 +907,11 @@ func workChatChildRoster(
   // A child in another lane that reports back is a managed chat. The Work list
   // keeps it as its own row, so Chat Info lists every one of them, not only the
   // ones the transcript still names.
-  let parentLaneId = parent.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
-  func reportsFromOtherLane(_ session: TerminalSessionSummary) -> Bool {
-    let laneId = session.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
-    return !parentLaneId.isEmpty && !laneId.isEmpty && laneId != parentLaneId
-      && workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent
-  }
   let managedIds = Set(childrenById.values.filter(reportsFromOtherLane).map(\.id))
   let managed = childrenById.values
     // A child on another machine stores `remote:<device>:<chat>`; resolve it the
     // way `childrenById` did so one row's parent test matches both shapes.
-    .filter { managedIds.contains($0.id) && $0.archivedAt == nil
+    .filter { managedIds.contains($0.id) && !isArchived($0)
       && workParentChatRowId(workOrchestrationParentId($0, summary: chatSummaries[$0.id])) == parentId }
     .sorted { $0.startedAt == $1.startedAt ? $0.id < $1.id : $0.startedAt < $1.startedAt }
   return WorkChatChildRoster(
