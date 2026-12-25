@@ -7,6 +7,8 @@ import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
   cloudTierRequestOfCard,
+  isCloudTierRequestClosed,
+  isCloudTierRequestCurrent,
   type CloudTierRequest,
   type CloudTierRequestAnswer,
 } from "../../../shared/cloudTierRequest";
@@ -128,9 +130,6 @@ function subscribePinned(listener: () => void): () => void {
 function useRequestPinned(requestId: string | null): boolean {
   return useSyncExternalStore(subscribePinned, () => (requestId ? pinnedRequests.has(requestId) : false), () => false);
 }
-
-/** An unanswered request older than this is history, not a question: it is not pinned. */
-const PIN_REQUEST_MAX_AGE_MS = 24 * 60 * 60_000;
 
 // ---------------------------------------------------------------------------
 // The chat's tier request cards
@@ -309,17 +308,10 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
     return <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-muted px-3.5 py-2.5")}>{card.fallbackText}</p>;
   }
   if (job) return <CloudLaneJobCard job={job} account={account} />;
-  if (answered?.answer === "dismiss" || (dismissed && !answered)) {
+  if (answered || dismissed) {
     return (
       <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-answered")}>
-        The agent asked to change {request.computerName}&apos;s size. You kept it as it is.
-      </p>
-    );
-  }
-  if (answered) {
-    return (
-      <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-answered")}>
-        The agent asked to change {request.computerName} to {request.toLabel}. {card.subtitle}
+        The agent asked to change {request.computerName} to {request.toLabel}. {answered ? card.subtitle : `You kept ${request.computerName} at its size.`}
       </p>
     );
   }
@@ -364,8 +356,9 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
 
 /**
  * Above the prompt box of the chat: its newest tier request that still waits
- * for the person, pinned there. The answer goes to the chat's own machine
- * (`useChatRuntimeScope().homeBinding`).
+ * for the person, pinned there. Only a computer's newest request counts: an
+ * older one about it never comes up once that one is answered. The answer
+ * goes to the chat's own machine (`useChatRuntimeScope().homeBinding`).
  */
 export function CloudTierRequestsAboveComposer({ cards, sessionId }: { cards: readonly AdeCardPayload[]; sessionId: string }) {
   const binding = useChatRuntimeScope().homeBinding ?? null;
@@ -373,14 +366,13 @@ export function CloudTierRequestsAboveComposer({ cards, sessionId }: { cards: re
   const dismissed = useDismissedRequests();
   const open = useMemo(() => {
     if (cards.length === 0) return null;
-    const now = Date.now();
+    const asked = new Set<string>();
     for (let index = cards.length - 1; index >= 0; index -= 1) {
       const card = cards[index]!;
-      if (cloudTierRequestAnswerOfCard(card)) continue;
-      const request = cloudTierRequestOfCard(card, sessionId);
-      if (!request || dismissed.has(request.requestId)) continue;
-      const createdAt = card.createdAt ? Date.parse(card.createdAt) : Number.NaN;
-      if (Number.isFinite(createdAt) && now - createdAt > PIN_REQUEST_MAX_AGE_MS) continue;
+      const request = isCloudTierRequestClosed(card) ? null : cloudTierRequestOfCard(card, sessionId);
+      if (!request || asked.has(request.instanceId)) continue;
+      asked.add(request.instanceId);
+      if (cloudTierRequestAnswerOfCard(card) || dismissed.has(request.requestId) || !isCloudTierRequestCurrent(card.createdAt)) continue;
       if (jobOfRequest(jobs, { requestId: request.requestId, chatSessionId: sessionId, instanceId: request.instanceId, since: card.createdAt ?? null })) continue;
       return { card, request };
     }

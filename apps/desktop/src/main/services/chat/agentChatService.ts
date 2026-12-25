@@ -1711,6 +1711,7 @@ import {
   adeCardFallbackText,
   adeCardFingerprint,
   type AdeCardPayload,
+  type AdeCardRead,
   type AdeCardRow,
 } from "../../../shared/adeCard";
 import {
@@ -21372,10 +21373,9 @@ export function createAgentChatService(args: {
   const latestAdeCardEvent = (
     managed: ManagedChatSession,
     cardId: string,
-    options?: { includeBuffered?: boolean },
   ): Extract<AgentChatEvent, { type: "ade_card" }> | null => {
     let latest: Extract<AgentChatEvent, { type: "ade_card" }> | null = null;
-    for (const entry of readTranscriptEnvelopes(managed, options)) {
+    for (const entry of readTranscriptEnvelopes(managed)) {
       if (entry.event.type === "ade_card" && entry.event.cardId === cardId) latest = entry.event;
     }
     return latest;
@@ -114402,30 +114402,40 @@ ${schedule.prompt}`
     },
     emitAdeCard,
     /**
-     * One `ade_card` of a chat as its transcript holds it now (its newest
-     * emit), or null. ADE Cloud reads a size request's card back by its id
-     * here, never trusting a client's copy of it.
+     * A chat's `ade_card`s of one variant as its transcript holds them now
+     * (each one's newest emit), in the order they were first posted, with
+     * whether the person wrote in the chat after that emit. ADE Cloud reads a
+     * chat's size requests back here, never trusting a client's copy.
      */
-    readAdeCard(args: { sessionId: string; cardId: string }): AdeCardPayload | null {
+    readAdeCards(args: { sessionId: string; variant: AdeCardPayload["variant"] }): AdeCardRead[] {
       const sessionId = args.sessionId?.trim();
-      const cardId = args.cardId?.trim();
-      if (!sessionId || !cardId) return null;
-      // No such chat here (the common case): no card, quietly.
+      if (!sessionId) return [];
+      // No such chat here (the common case): no cards, quietly.
       if (!managedSessions.has(sessionId)) {
         const row = sessionService.get(sessionId);
-        if (!row || !isChatToolType(row.toolType)) return null;
+        if (!row || !isChatToolType(row.toolType)) return [];
       }
-      let event: Extract<AgentChatEvent, { type: "ade_card" }> | null;
+      const byId = new Map<string, AdeCardRead>();
+      // A steer writes one row per state: only its first is the person writing.
+      const steersSeen = new Set<string>();
       try {
-        event = latestAdeCardEvent(ensureManagedSession(sessionId), cardId, { includeBuffered: true });
+        for (const { event } of readTranscriptEnvelopes(ensureManagedSession(sessionId), { includeBuffered: true })) {
+          if (event.type === "user_message" && isPersonTypedMessage(event.metadata) && !event.metadata?.boardMove) {
+            if (!event.steerId || !steersSeen.has(event.steerId)) {
+              for (const read of byId.values()) read.personWroteSince = true;
+            }
+            if (event.steerId) steersSeen.add(event.steerId);
+          }
+          if (event.type !== "ade_card" || event.variant !== args.variant) continue;
+          const { type: _type, ...card } = event;
+          byId.set(event.cardId, { card, personWroteSince: false });
+        }
       } catch (error) {
-        // The chat is here but its transcript couldn't be read: the caller reads it as no such card.
-        logger.warn("agent_chat.ade_card_read_failed", { sessionId, cardId, error: getErrorMessage(error) });
-        return null;
+        // The chat is here but its transcript couldn't be read: the caller reads it as no cards.
+        logger.warn("agent_chat.ade_card_read_failed", { sessionId, variant: args.variant, error: getErrorMessage(error) });
+        return [];
       }
-      if (!event) return null;
-      const { type: _type, ...payload } = event;
-      return payload;
+      return [...byId.values()];
     },
     // Every public send strips a caller's `metadata.author`: only the host
     // sets one (`withHostMessageAuthor`). Internal sends keep what they carry.

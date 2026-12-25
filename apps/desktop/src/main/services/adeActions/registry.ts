@@ -7,6 +7,7 @@ import {
   type SettingChangeApproval,
   type SettingValuesDeps,
 } from "../settings/settingValuesService";
+import { cloudTierRequestCardId } from "../../../shared/cloudTierRequest";
 import { CLOUD_DEFAULT_TIER_SETTING_KEY } from "../../../shared/cloudTiers";
 import { whenStorageAnswers } from "../state/unansweringRoots";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
@@ -175,6 +176,8 @@ import type {
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
+import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
+import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
 import { areAutomationsEnabledForPackagedState } from "../../../shared/automationAvailability";
 import type { LinearIngressStatus } from "../automations/linearIngressService";
 import type { AutomationWebhookTriggerConfig } from "../../../shared/types/config";
@@ -6270,13 +6273,13 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
           },
         }
       : {}),
-    ...(typeof local?.chat.readAdeCard === "function" || cloudCardChatLocator
+    ...(typeof local?.chat.readAdeCards === "function" || cloudCardChatLocator
       ? {
-          readCard: async (chatSessionId: string, cardId: string) => {
+          readCards: async (chatSessionId: string, variant: AdeCardPayload["variant"]) => {
             const holder = await chatHolding(chatSessionId);
-            return holder && typeof holder.chat.readAdeCard === "function"
-              ? await holder.chat.readAdeCard({ sessionId: chatSessionId, cardId })
-              : null;
+            return holder && typeof holder.chat.readAdeCards === "function"
+              ? holder.chat.readAdeCards({ sessionId: chatSessionId, variant })
+              : [];
           },
         }
       : {}),
@@ -6323,7 +6326,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       });
       const initialEvents = history?.events ?? [];
       if (!initialEvents.length) return false;
-      const targetCardId = `cloud_tier_request:${requestId}`;
+      const targetCardId = cloudTierRequestCardId(requestId);
       const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
       type ChatEventList = typeof initialEvents;
       const chunks: ChatEventList[] = [initialEvents];
@@ -6384,8 +6387,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
         const ts = Date.parse(entry.timestamp);
         if (!Number.isFinite(ts) || ts < anchorMs) return false;
         if (entry.event.type === "user_message") {
-          const meta = (entry.event as { metadata?: { hostContinuation?: unknown } }).metadata;
-          return !meta?.hostContinuation;
+          return isPersonAuthoredUserMessage(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
         }
         // If even after bounded paging the card scrolled off and a turn completed
         // after this container booted without a hostContinuation marker, treat as resumed.
