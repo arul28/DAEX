@@ -388,13 +388,17 @@ export const RESTART_RESUME_PROMPT =
 
 export const RESTART_RESUME_REASON = `Resume after ${BRAND.NAME} restarted`;
 
+/** DAEX does not know which of it still runs: a command can outlive the CLI that started it. */
+const CLI_BACKGROUND_WORK_CUT_OFF =
+  "any background agents or tasks you started were cut off before they reported back. A command from them can still be running, so check first.";
+
 /**
- * The continue a reopened agent CLI gets. The restart stopped the CLI process,
- * and every background agent or task it started stopped with it, so a CLI
- * that was only waiting on them must hear that their reports will never come.
+ * The continue a reopened agent CLI gets. The restart ended the CLI process,
+ * so what it waited on can no longer report to it: a CLI that was only waiting
+ * must hear that.
  */
 export const CLI_RESTART_RESUME_PROMPT =
-  `${BRAND.NAME} restarted while you were working, so your last turn ended early and any background agents or tasks you started were stopped before they reported back. Continue the task from where it stopped: re-run the stopped work you still need, and do not redo work that already completed.`;
+  `${BRAND.NAME} restarted while you were working, so your last turn ended early and ${CLI_BACKGROUND_WORK_CUT_OFF} Continue the task from where it stopped: re-run the stopped work you still need, and do not redo work that already completed.`;
 
 /**
  * What a reopened agent CLI that waited on the person, or whose turn was only
@@ -402,7 +406,7 @@ export const CLI_RESTART_RESUME_PROMPT =
  * covers one that was idle after all: it answers in one short line and stops.
  */
 const CLI_REOPENED_IDLE_INSTRUCTION =
-  "If you were in the middle of work or waiting on background agents or tasks, they were stopped: tell the user in one line what happened and continue. If you were not doing anything, reply in one short line and stop; do not start new work.";
+  "If you were in the middle of work or waiting on background agents or tasks, they were cut off: tell the user in one line what happened and continue. If you were not doing anything, reply in one short line and stop; do not start new work.";
 
 /** The end of every `cliRestartResumePrompt` with a cause (`isCliRestartMessage`). */
 const CLI_RESTART_RESUME_TAIL =
@@ -525,7 +529,7 @@ export function cliRestartResumePrompt(cause: RestartCause | null | undefined): 
   const lead = restartCauseLead(cause);
   if (!lead) return CLI_RESTART_RESUME_PROMPT;
   const memory = memoryWords(cause);
-  return `${lead} while you were working${memory.clause}, so your last turn ended early and any background agents or tasks you started were stopped before they reported back.${memory.note} ${CLI_RESTART_RESUME_TAIL}`;
+  return `${lead} while you were working${memory.clause}, so your last turn ended early and ${CLI_BACKGROUND_WORK_CUT_OFF}${memory.note} ${CLI_RESTART_RESUME_TAIL}`;
 }
 
 /**
@@ -649,7 +653,7 @@ export const RESTART_RESUME_MAX_AGE_MS = 6 * 60 * 60_000;
  * Why a chat a restart cut short does not continue by itself, or null when it
  * does. One owner for the rule, so the notice and the resume always agree.
  */
-export type RestartResumeHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived";
+export type RestartResumeHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived" | "free_model";
 
 export function restartResumeHold(args: {
   continueEnabled: boolean;
@@ -661,11 +665,14 @@ export function restartResumeHold(args: {
    * so a settled chat resumes like any other (and the resumed turn unsettles it).
    */
   archived: boolean;
+  /** The chat runs a DAEX Free Model, which runs only for a message from the person. */
+  freeModel?: boolean;
 }): RestartResumeHold | null {
   if (args.archived) return "archived";
   // Before the setting and the age: a chat never resumes past an open card;
   // the person's answer continues it.
   if (args.awaitingUser) return "awaiting_user";
+  if (args.freeModel) return "free_model";
   if (!args.continueEnabled) return "disabled";
   if (!args.recent) return "stale";
   if (args.capped) return "capped";

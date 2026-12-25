@@ -84,7 +84,22 @@ export type ClaudeSubprocessRecord = ClaudeSubprocessMetadata & {
   command: string;
   args: string[];
   createdAt: string;
+  /** Windows: when a start first found this process and its owner gone (`WINDOWS_GONE_RECORD_KEEP_MS`). */
+  goneSinceMs?: number;
 };
+
+/**
+ * Windows: how long the record of a gone Claude waits for the brain that knows
+ * how its owner ended. The list is one file for every DAEX channel, and another
+ * channel's start can read it first.
+ */
+const WINDOWS_GONE_RECORD_KEEP_MS = 60 * 60_000;
+/**
+ * Windows: how long a start waits before it stops a crashed brain's orphans. An
+ * installer that a chat runs also ends the brain by force, and would be one of
+ * them; it replaces this brain within that time.
+ */
+const WINDOWS_ORPHAN_REAP_DELAY_MS = 30_000;
 
 type ClaudeChildProcess = ChildProcessByStdio<Writable, Readable, Readable>;
 
@@ -312,6 +327,7 @@ export function createClaudeSubprocessReaper(args: {
   const readProcessInfo = args.readProcessInfo ?? readPosixProcessInfoSync;
   const live = new Map<number, LiveClaudeSubprocess>();
   const windowsReapInFlight = new Set<number>();
+  const crashedOwner = isWindows ? args.crashedOwner?.() ?? null : null;
   /**
    * When ADE last signalled one of a chat's processes. A Claude process that
    * dies of SIGTERM/SIGKILL with no ADE stop behind it was stopped from
@@ -510,21 +526,27 @@ export function createClaudeSubprocessReaper(args: {
    * on purpose may run in one of these trees.
    */
   const reapWindowsOrphans = (leaders: readonly ClaudeSubprocessRecord[], reason: string): void => {
-    const owner = args.crashedOwner?.() ?? null;
+    const owner = crashedOwner;
     const dead = owner
       ? leaders
         .filter((record) => record.ownerPid === owner.pid && Number.isFinite(Date.parse(record.createdAt)))
         .map((record) => ({ pid: record.pid, aliveFromMs: Date.parse(record.createdAt), aliveUntilMs: owner.lastAliveMs }))
       : [];
     if (dead.length === 0) return;
-    void killOrphansOfDeadWindowsProcesses(dead, { logger }).then((pids) => {
-      logger.warn("agent_chat.claude_subprocess_orphans_reaped", { reason, leaders: dead.map(({ pid }) => pid), pids });
-    }, (error: unknown) => {
-      logger.warn("agent_chat.claude_subprocess_orphan_reap_failed", {
-        reason,
-        error: error instanceof Error ? error.message : String(error),
+    setTimer(() => {
+      void killOrphansOfDeadWindowsProcesses(dead, { logger }).then((pids) => {
+        logger[pids.length > 0 ? "warn" : "debug"]("agent_chat.claude_subprocess_orphans_reaped", {
+          reason,
+          leaders: dead.map(({ pid }) => pid),
+          pids,
+        });
+      }, (error: unknown) => {
+        logger.warn("agent_chat.claude_subprocess_orphan_reap_failed", {
+          reason,
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
-    });
+    }, WINDOWS_ORPHAN_REAP_DELAY_MS).unref?.();
   };
 
   const terminatePid = (record: ClaudeSubprocessRecord, reason: string): void => {
@@ -656,8 +678,16 @@ export function createClaudeSubprocessReaper(args: {
         survivors.push(record);
         continue;
       }
-      // Our own pid is a reused one too: the Claude that had it is gone.
-      if (isWindows && (record.pid === process.pid || !isPidAlive(record.pid))) goneLeaders.push(record);
+      // Once seen gone, a process that has the pid now is another one: never
+      // stopped from this record. Our own pid is such a reused one too.
+      if (isWindows && (record.goneSinceMs != null || record.pid === process.pid || !isPidAlive(record.pid))) {
+        const goneSinceMs = record.goneSinceMs ?? Date.now();
+        if (record.ownerPid === crashedOwner?.pid) goneLeaders.push(record);
+        else if (record.pid !== process.pid && Date.now() - goneSinceMs < WINDOWS_GONE_RECORD_KEEP_MS) {
+          survivors.push({ ...record, goneSinceMs });
+        }
+        continue;
+      }
       terminatePid(record, reason);
     }
     writeRegistry(survivors.filter((record) => !live.has(record.pid)));

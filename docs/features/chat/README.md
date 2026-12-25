@@ -814,12 +814,14 @@ retry timer, and the person's next message there lifts it
 A DAEX Free Model runs only while the person has the chat open, so it takes no
 scheduled wake (`adeFreeModelBlockReason`, also for a wake that arrives while a
 turn runs). A chat that runs one takes no new schedule, and refuses Resume and
-Run now. A model switch onto one pauses the chat's schedules, with one notice
-and `agent_chat.free_model_scheduled_work_paused`. A wake that comes due there
-does the same and starts no turn. DAEX marks its own pause
-(`freeModelPausedWork`), and a switch to any other model lifts it. A pause that
-the person made stays. Restart and usage-limit continues are one-shots and keep
-their own path.
+Run now. A model switch onto one pauses the chat's schedules row by row, with
+one notice and `agent_chat.free_model_scheduled_work_paused`. A wake that comes
+due there does the same and starts no turn. DAEX lists the rows it paused
+(`freeModelPausedWork`), and a switch to any other model lifts those. A chat or
+a row that the person paused stays paused, and timers made on another computer
+still wait for the person's Resume. DAEX's own continues are not armed there:
+after a restart the hold is `free_model` (`restartResumeHold`), and a usage
+limit shows no resume time.
 
 ### Schedule teardown
 
@@ -1355,9 +1357,9 @@ maximum context; the running thread's reported limit is authoritative. See
   command lines short); `plugins_applied: false` logs
   `agent_chat.claude_plugins_ignored`. `claudeSubprocessReaper.ts` reaps
   children at shutdown, and the next start reaps what a crashed brain left. On
-  Windows a brain crash ends Claude but not what Claude started, so that start
-  also stops the dead Claude's own children, found by parent pid and start time
-  (`killOrphansOfDeadWindowsProcesses`).
+  Windows a brain crash ends Claude but not what Claude started, so 30 seconds
+  after that start it also stops the dead Claude's own children, found by parent
+  pid and start time (`killOrphansOfDeadWindowsProcesses`).
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.

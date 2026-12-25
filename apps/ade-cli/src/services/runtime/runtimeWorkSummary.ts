@@ -158,7 +158,8 @@ export async function summarizeRuntimeUpdateImpact(
     title: chat.title,
     projectName: project?.displayName ?? PERSONAL_CHATS_IMPACT_LABEL,
     projectRoot: project?.rootPath ?? null,
-    ...(project ? {} : { resumable: false }),
+    // Nor can a chat on a DAEX Free Model, which runs only for a message from the person.
+    ...(project && chat.continueHold !== "free_model" ? {} : { resumable: false }),
     // What the restart does to it, by this machine's continue rule.
     ...(chat.continueHold !== undefined ? { continueHold: chat.continueHold } : {}),
   }));

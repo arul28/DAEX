@@ -885,6 +885,7 @@ describe("createClaudeSubprocessReaper", () => {
       { pid: process.pid, ppid: 4005, started: startedAt + 8_000 },
     ];
     taskkill.capture = [];
+    vi.useFakeTimers();
     try {
       createClaudeSubprocessReaper({
         logger: createLogger(),
@@ -893,11 +894,16 @@ describe("createClaudeSubprocessReaper", () => {
         processKill: () => { throw new Error("missing"); },
         crashedOwner: () => (crashedPid ? { pid: crashedPid, lastAliveMs } : null),
       });
-      await new Promise((resolve) => setImmediate(resolve));
-
+      // An installer that ended the brain by force replaces this one first.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(taskkill.capture).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_000);
       expect(taskkill.capture.map((call) => call.args)).toEqual(killed);
-      expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toEqual([]);
+
+      // Kept for the brain that knows how its owner ended: another channel can start first.
+      expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toHaveLength(crashedPid ? 0 : 1);
     } finally {
+      vi.useRealTimers();
       taskkill.capture = null;
     }
   });

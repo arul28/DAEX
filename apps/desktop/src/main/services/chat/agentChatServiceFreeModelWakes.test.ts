@@ -80,11 +80,14 @@ describe("scheduled wakes on a DAEX Free Model", () => {
   });
 
   it.each([
-    ["DAEX's own pause ends on another model", false, "scheduled"],
-    ["the person's pause stays", true, "paused"],
+    ["DAEX's own pause ends on another model", null, "scheduled"],
+    ["the person's pause of the chat stays", "chat", "paused"],
+    ["the person's pause of one row stays", "row", "paused"],
   ])("pauses with the switch to one: %s", async (_label, pausedByPerson, afterSwitchBack) => {
     const chat = await setUp();
-    if (pausedByPerson) await chat.service.setScheduledWorkPaused({ sessionId: chat.sessionId, paused: true });
+    const pause = { sessionId: chat.sessionId, paused: true };
+    if (pausedByPerson === "chat") await chat.service.setScheduledWorkPaused(pause);
+    if (pausedByPerson === "row") await chat.service.setScheduledWorkItemPaused({ ...pause, scheduleId: chat.cron().id });
 
     await chat.service.updateSession({ sessionId: chat.sessionId, modelId: FREE_MODEL_ID });
     expect(chat.cron().status).toBe("paused");
