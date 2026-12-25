@@ -282,7 +282,7 @@ export function CloudTierChangeCard({
     : from;
   // A disk-only grow stays at the size it has: the same size with a bigger disk is the server's disk grow.
   const to = tiers.find((tier) => tier.id === (diskMode ? facts.fromSizeId : picked)) ?? null;
-  const fromType = computer?.type === "box" ? "default" : computer?.type ?? from?.type ?? null;
+  const fromType = computer?.type ? (computer.type === "vm" ? "vm" : "default") : from?.type ?? null;
   const move = Boolean(fromType && to && fromType !== to.type);
   const changed = to != null && to.id !== facts.fromSizeId;
   const available = cloudLaneChangesAvailable();

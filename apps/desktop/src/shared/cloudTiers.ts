@@ -259,8 +259,8 @@ function cloudTierKindOf(type: string | null | undefined): "default" | "vm" | nu
  * (`holdRefusal`); the pickers say so before anyone clicks. A computer from
  * before a cap came down keeps its disk at a size of its own kind with no less
  * memory, and the legacy 4 CPU / 32 GB full computer keeps it down to X-Large
- * (matching the server's `keepsItsDisk`). Unknown on either side counts as
- * fitting: the server still decides.
+ * (matching the server's `keepsItsDisk`). An unknown disk or cap counts as
+ * fitting; an unknown shape doesn't keep a disk over the cap.
  */
 export function cloudTierHoldsDisk(
   tier: Pick<CloudTier, "id" | "type" | "memoryGb" | "diskMaxGb">,

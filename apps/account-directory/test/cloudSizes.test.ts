@@ -313,6 +313,73 @@ describe("DAEX Cloud big disks, asleep", () => {
     expect(deletes()).toBe(1);
   });
 
+  it("an unsaved held computer sends no false delete warnings across 0155 or upgrade, blocks a mid-run backup, and warns with full lead once saved", async () => {
+    seedAccount(harness, OWNER);
+    for (let index = 0; index < 4; index += 1) {
+      harness.net.once.push({ match: /GET https:\/\/api\.clerk\.com\/v1\/users\//, reply: address() });
+    }
+    // Held with no saved backup, then 0155 cleared idle_emailed_at; retryAt is due now.
+    seedIdle(4 * DAY, {
+      backup_rest_at: null,
+      backup_report_id: null,
+      backup_report_state: null,
+      idle_warned_at: NOW - 2 * DAY,
+      idle_deletes_at: NOW - DAY,
+      idle_emailed_at: null,
+      idle_held_at: NOW - DAY,
+      idle_held_reason: "DAEX hasn't saved this lane's work yet.",
+      idle_held_count: 1,
+    });
+
+    // Retry while unsaved: still held with increased backoff, zero emails.
+    await run();
+    expect([deletes(), emails(), computer(harness).idle_held_count]).toEqual([0, 0, 2]);
+
+    // Next retry (2 days later): even if a backup lands mid-run during provider read, claimDelete refuses the unwarned delete.
+    clock = NOW + 2 * DAY;
+    harness.net.after.push({
+      match: new RegExp(`GET .*/instances/${INSTANCE}$`),
+      run: () => {
+        harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current' where instance_id = ?", clock, INSTANCE);
+      },
+    });
+    await run();
+    expect([deletes(), emails()]).toEqual([0, 0]);
+
+    // Now saved: next tick warns with the full Free lead, follows up 6 h before, then deletes.
+    clock += 60_000;
+    await run();
+    expect([deletes(), emails(), computer(harness).idle_deletes_at]).toEqual([0, 1, clock + DAY]);
+
+    clock += DAY - 6 * HOUR;
+    await run();
+    expect([deletes(), emails()]).toEqual([0, 2]);
+
+    clock += 6 * HOUR;
+    await run();
+    expect(deletes()).toBe(1);
+  });
+
+  it("claimDelete refuses a delete when idle_emailed_at is cleared during the provider read", async () => {
+    seedAccount(harness, OWNER);
+    for (let index = 0; index < 4; index += 1) {
+      harness.net.once.push({ match: /GET https:\/\/api\.clerk\.com\/v1\/users\//, reply: address() });
+    }
+    seedIdle(4 * DAY, { idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR });
+    harness.net.after.push({
+      match: new RegExp(`GET .*/instances/${INSTANCE}$`),
+      run: () => { harness.exec("update cloud_computers set idle_emailed_at = null where instance_id = ?", INSTANCE); },
+    });
+
+    await run();
+    expect([deletes(), emails()]).toEqual([0, 0]);
+
+    // Next tick re-warns with the full lead instead of deleting unwarned.
+    clock += 60_000;
+    await run();
+    expect([deletes(), emails(), computer(harness).idle_deletes_at]).toEqual([0, 1, clock + DAY]);
+  });
+
   it.each<[string, Row, number]>([["goes through and counts as use", {}, 200], ["is refused while the cleanup deletes it", { idle_claimed_at: NOW, idle_deleting_at: NOW }, 409]])("a disk grow on a resting computer %s", async (_label, row, status) => {
     seedAccount(harness, OWNER, PRO);
     seedIdle(6 * DAY, { type: "vm", cpu: 4, memory_gb: 16, disk_gb: 20, status: "stopped", ...row });
