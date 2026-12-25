@@ -53,7 +53,7 @@ import {
   SYSTEM_SETTINGS_PANE_URLS,
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
-import { folderMayBeThere } from "../../../shared/projectFolderState";
+import { folderPresenceOf } from "../../../shared/projectFolderState";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
 import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
 import type {
@@ -5210,9 +5210,11 @@ export function registerIpc({
       // machine of the account opens there. Connected machines' project lists
       // first (their brains read the origin), then the recents this app kept.
       const copies: RepoProjectCopyOnMachine[] = [];
+      const listed = new Set<string>();
       for (const connection of runtimeBridge.snapshot().connections) {
         if (connection.state !== "connected") continue;
         for (const project of connection.projects ?? []) {
+          listed.add(JSON.stringify([connection.target.id, project.projectId]));
           copies.push({
             targetId: connection.target.id,
             machineName: connection.target.name,
@@ -5220,12 +5222,16 @@ export function registerIpc({
             rootPath: project.rootPath,
             displayName: project.displayName || path.basename(project.rootPath),
             gitOriginUrl: project.gitOriginUrl,
-            ...(project.isMain && folderMayBeThere(project) ? { isMain: true } : {}),
+            ...(project.isMain ? { isMain: true } : {}),
+            ...folderPresenceOf(project),
+            worktreeOf: project.worktreeOf,
           });
         }
       }
       for (const recent of listRecentProjectSummaries()) {
         if (recent.kind !== "remote" || !recent.remote) continue;
+        // Its machine just said where this folder stands; a recent does not know.
+        if (listed.has(JSON.stringify([recent.remote.targetId, recent.remote.projectId]))) continue;
         copies.push({
           targetId: recent.remote.targetId,
           machineName: recent.remote.runtimeName,

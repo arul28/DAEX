@@ -8,6 +8,8 @@ import {
   type GithubRepoSlug,
 } from "../../../shared/githubRemote";
 import { resolveGithubRemoteRepo } from "../github/githubSshAlias";
+import { isLinkedWorktree, type LinkedWorktreeFlags } from "../../../shared/linkedWorktree";
+import { folderMayBeThere, type FolderPresence } from "../../../shared/projectFolderState";
 import type {
   ProjectFindForRepoArgs,
   ProjectFindForRepoResult,
@@ -154,7 +156,7 @@ export type RepoProjectCopyOnMachine = {
   displayName: string;
   gitOriginUrl: string | null | undefined;
   isMain?: boolean;
-};
+} & FolderPresence & LinkedWorktreeFlags;
 
 function isSameGithubRepo(left: GithubRepoSlug | null, right: GithubRepoSlug): boolean {
   return left !== null && sameRepositoryHere(`github.com/${left.owner}/${left.repo}`, `github.com/${right.owner}/${right.repo}`);
@@ -164,7 +166,9 @@ function isSameGithubRepo(left: GithubRepoSlug | null, right: GithubRepoSlug): b
  * The copy of `repo` on another machine, when this computer has none. The
  * origins come from each machine's own project list (or the recents this app
  * kept of it), so no folder here is read. A plain GitHub origin answers first;
- * an SSH alias costs one `ssh -G` lookup per host, all at once.
+ * an SSH alias costs one `ssh -G` lookup per host, all at once. A deleted
+ * folder or a Git worktree is no copy, as here (`findRecentProjectForRepo`),
+ * and one on a drive that is not plugged in comes after every other.
  */
 export async function findProjectCopyOnMachineForRepo(
   copies: readonly RepoProjectCopyOnMachine[],
@@ -173,11 +177,14 @@ export async function findProjectCopyOnMachineForRepo(
   const targetSlug: GithubRepoSlug = { owner: repo.repoOwner, repo: repo.repoName };
   const withOrigin = copies
     .map((copy) => ({ copy, origin: typeof copy.gitOriginUrl === "string" ? copy.gitOriginUrl.trim() : "" }))
-    .filter((entry) => entry.origin);
-  const found = await pickRepoFolder(
-    withOrigin.map(({ copy, origin }) => ({ item: copy, isMain: copy.isMain, remoteUrl: origin, slug: parseGithubRemoteUrl(origin) })),
+    .filter(({ copy, origin }) => origin && copy.exists !== false && !isLinkedWorktree(copy));
+  const pickFrom = (mayBeThere: boolean) => pickRepoFolder(
+    withOrigin
+      .filter(({ copy }) => folderMayBeThere(copy) === mayBeThere)
+      .map(({ copy, origin }) => ({ item: copy, isMain: copy.isMain, remoteUrl: origin, slug: parseGithubRemoteUrl(origin) })),
     targetSlug,
   );
+  const found = await pickFrom(true) ?? await pickFrom(false);
   return found
     ? {
         rootPath: found.rootPath,

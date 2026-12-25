@@ -639,7 +639,7 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -8634,7 +8634,8 @@ const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOpt
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
     // A network path is never probed here (reading one can start an SMB sign-in).
-    if (!isNetworkPath(resolved) && !fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
+    // Nor is any other value that can only be a path: its drive may never answer.
+    if ((parseAccountProjectSelector(value) || isLocalProjectId(value)) && !isNetworkPath(resolved) && !fs.existsSync(resolved)) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
       return;
@@ -30380,6 +30381,10 @@ function resolveRoots(options: Pick<GlobalOptions, "projectRoot"> & Partial<Pick
   projectRoot: string;
   workspaceRoot: string;
 } {
+  // Both named: the shell's folder decides nothing, and it can be on a disk that never answers.
+  if (options.projectRoot != null && options.workspaceRoot != null) {
+    return { projectRoot: options.projectRoot, workspaceRoot: options.workspaceRoot };
+  }
   const discovered = findProjectRoots(process.cwd());
   const projectFromEnv = process.env.ADE_PROJECT_ROOT?.trim()
     ? path.resolve(process.env.ADE_PROJECT_ROOT.trim())
@@ -36460,7 +36465,7 @@ async function runServe(
     accountStore: () => (syncEnabled ? machineAccountStoresForRecords().settings : null),
     isSignedIn: () => machineAccountStoresForRecords().accountUserId() !== null,
     logger: headlessProjectLogger,
-    folderRefused: (project) => Boolean(project.projectId && projectOpenStrikes.blocked(project.projectId)),
+    folderRefused: (project) => Boolean(project.projectId && projectOpenStrikes.blocked(project.projectId)) || folderIsNotAnswering(project.rootPath),
     // The shared name follows a renamed repository through this computer's proof only.
     repositoryKeys: (own) => repositoryKeysOnThisComputer(own, machineAccountStoresForRecords().accountUserId()),
   });
@@ -36692,13 +36697,16 @@ async function runServe(
       );
     }
   }
+  // A blocking read of these folders would hold the whole brain.
+  const mustNotReadFolder = (record: ProjectRecord): boolean =>
+    scopeRegistry.isOpenBlocked(record.projectId) || folderIsNotAnswering(record.rootPath);
   // The phone's icon follows the shared record like the desktop's tab does.
   const mobileProjectIconDataUrl = (record: ProjectRecord): string | null => {
-    // For a refused project the records answer from the account only
-    // (`folderRefused` above), and detecting an icon in its folder is skipped.
+    // For a folder that must not be read the records answer from the account
+    // only (`folderRefused` above), and detecting an icon in its folder is skipped.
     const decision = projectRecords.iconDecision(record);
     if (decision.use === "record") return decision.icon.dataUrl;
-    if (scopeRegistry.isOpenBlocked(record.projectId)) return null;
+    if (mustNotReadFolder(record)) return null;
     if (decision.use === "detected") {
       const detected = resolveProjectIconPath(record.rootPath, { iconPathOverride: undefined });
       return detected ? resolveMobileProjectIconDataUrl(record.rootPath, { resolvedSourcePath: detected }) : null;
@@ -36721,7 +36729,7 @@ async function runServe(
         ...(withMainFolders([record], brainAccountUserId())[0]?.isMain ? { isMain: true } : {}),
         ...(record.holdsCto ? { holdsCto: true } : {}),
         // Its folder was not read: null would tell the phone "not on GitHub".
-        ...(!record.gitOriginUrl && scopeRegistry.isOpenBlocked(record.projectId) ? { repoOwner: undefined, repoName: undefined } : {}),
+        ...(!record.gitOriginUrl && mustNotReadFolder(record) ? { repoOwner: undefined, repoName: undefined } : {}),
         ...overrides,
       },
     );
@@ -37965,19 +37973,22 @@ async function runServe(
       const states = await readProjectFolderStates(records);
       const projects = records
         .map((record, index) => {
-          // A refused project is there (it froze while opening): not stat'd again.
+          // The check above is the only look at the folder: a blocking one
+          // on a mount that never answers would hold the whole brain. A
+          // refused project is there (it froze while opening), and a disk
+          // that did not answer in time may still hold its folder.
           const refused = scopeRegistry.isOpenBlocked(record.projectId);
-          const isAvailable = refused || fs.existsSync(record.rootPath);
+          const state = refused ? "unknown" : states[index];
           return toMobileProjectSummary(record, {
-            isAvailable,
-            ...(!isAvailable && states[index] === "gone" ? { exists: false } : {}),
+            isAvailable: state === "present" || state === "unknown",
+            ...(state === "gone" ? { exists: false } : {}),
             // Registry rows carry no lane data; read the count off disk so the
             // catalog does not advertise "0 lanes" for every project. A root
             // that isn't on this machine has nothing to read — skip the disk
             // work and leave the summary's default count.
-            // Nor for a project refused for being too slow to open: the count
-            // opens its database, on the drive that froze the brain.
-            ...(isAvailable && !refused
+            // Nor for a folder that is refused or does not answer: the count
+            // opens its database, on the drive that would freeze the brain.
+            ...(state === "present"
               ? { laneCount: headlessProjectLaneCount(record.rootPath) }
               : {}),
           });

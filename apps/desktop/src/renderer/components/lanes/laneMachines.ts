@@ -46,7 +46,7 @@ import {
 } from "../../state/adeCloudLaneIndex";
 import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { isLinkedWorktree } from "../../../shared/linkedWorktree";
-import { preferFoldersThatMayBeThere } from "../../../shared/projectFolderState";
+import { folderMayBeThere, preferFoldersThatMayBeThere } from "../../../shared/projectFolderState";
 import { localPathKey } from "../../lib/pathUtils";
 export { THIS_MACHINE_ID, THIS_MACHINE_NAME };
 
@@ -434,8 +434,9 @@ function resolveProjectMatch(
 /**
  * Every other checkout of the repository on one machine, beside `keepProjectId`
  * (the one already read for it). Only proven joins count (the account project
- * id or the git origin), and only folders that exist and that a person opened,
- * so a deleted temp copy or a folder something ran ADE in adds no rows. A Git
+ * id or the git origin), and only folders that may be there and that a person
+ * opened, so a deleted temp copy, a copy on a drive that is not plugged in or a
+ * folder something ran ADE in adds no rows. A Git
  * worktree registered as a project is not a checkout of its own.
  */
 export function otherMatchedCheckouts(
@@ -454,7 +455,7 @@ export function otherMatchedCheckouts(
   return projects
     .filter((project) =>
       project.projectId !== keepProjectId
-      && project.exists !== false
+      && folderMayBeThere(project)
       && !isLinkedWorktree(project)
       && project.catalogVisibility !== "system"
       && (
