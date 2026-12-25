@@ -2760,9 +2760,11 @@ and cloud automations send it with no computer. Routes:
   The first message waits (3 seconds at most) for the server's answer to the
   report that the agent starts. The server takes that report or a cancel, never
   both, so a cancel in the middle of a long stage stops the agent too.
-- **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO calls
-  `cancelProvisioningForDeletedParents` (`crossScopeChats.ts`) to cancel any
-  still-provisioning Cloud launches while leaving started project chats alone.
+- **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
+  single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies
+  (`shouldCancelProvisioningOnOwnDelete`) — calls `cancelProvisioningForDeletedParents`
+  (`crossScopeChats.ts`) to cancel any still-provisioning Cloud launches while leaving
+  started project chats alone.
 - **A Mac counts as used from its first report** (it is signed in then), in that
   report's own write: its screen and apps go past its brain, so nothing could
   say later that nobody used it. No sweep and no Retry deletes it. One that

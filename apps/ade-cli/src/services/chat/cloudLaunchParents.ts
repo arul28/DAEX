@@ -112,7 +112,7 @@ export function createCloudLaunchParents(deps: {
       let located = await chats.locateChat(id, { boot: false, ...(rebound ? { hint: rebound.toScope } : {}) });
       if ((!located || !located.runtime.agentChatService) && options?.bootIfFound) {
         if (chats.locateChatBootingIfFound) {
-          located = await chats.locateChatBootingIfFound(id, rebound?.toScope ?? null);
+          located = (await chats.locateChatBootingIfFound(id, rebound?.toScope ?? null)) ?? null;
         } else if (chats.findChat) {
           const onDiskScope = await chats.findChat(id);
           if (onDiskScope) {
@@ -172,7 +172,6 @@ export function createCloudLaunchParents(deps: {
         pruneTracking(now);
         return { orphaned: true };
       };
-      if (spawnKind !== "peer" && isParentDeleted(currentParentId(trimmedParentId, requestedAt))) return markOrphaned();
       const machine = await deps.thisMachine();
       if (spawnKind !== "peer" && isParentDeleted(currentParentId(trimmedParentId, requestedAt))) return markOrphaned();
       const parentSessionId = machine ? foreignCallerSessionId(machine.deviceId, trimmedParentId) : null;
@@ -263,7 +262,7 @@ export function createCloudLaunchParents(deps: {
             });
           };
           if (shownIn !== parentId) {
-            void locateCurrentParent(trimmedParentId, requestedAt, { bootIfFound: true })
+            void locateCurrentParent(trimmedParentId, requestedAt, { bootIfFound: spawnKind !== "peer" })
               .then((found) => show(found.located?.runtime.agentChatService, found.id))
               .catch(showFailed);
             return;

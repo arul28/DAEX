@@ -5220,23 +5220,23 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   "setFallbackChain",
 ]);
 
-/** Chat create actions whose `lead` config is reserved for the person's own clients. */
-const LEAD_CREATE_CHAT_ACTIONS = new Set([
-  "createSession",
-  "createSessionAndSend",
-  "startLaunch",
-]);
+/** Chat create/launch actions whose `lead` config is reserved for the person's own clients, mapped to their arg strippers. */
+const LEAD_CREATE_STRIPPERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
+  createSession: withoutLeadConfig,
+  launchHeadless: withoutLeadConfig,
+  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args),
+  startLaunch: (args) => {
+    const chat = isRecord(args.chat) ? args.chat : null;
+    const create = chat && isRecord(chat.create) ? chat.create : null;
+    return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+  },
+};
 
-/** Strips any `lead` field from `chat.createSession`, `chat.createSessionAndSend`, or `chat.startLaunch` args. */
+const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_STRIPPERS));
+
+/** Strips any `lead` field from a Lead-creating chat action's arguments. */
 function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
-  if (action === "createSession") return withoutLeadConfig(args);
-  if (action === "createSessionAndSend") {
-    return isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args;
-  }
-  if (action !== "startLaunch") return args;
-  const chat = isRecord(args.chat) ? args.chat : null;
-  const create = chat && isRecord(chat.create) ? chat.create : null;
-  return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+  return LEAD_CREATE_CHAT_ACTIONS.has(action) ? LEAD_CREATE_STRIPPERS[action]!(args) : args;
 }
 
 /**

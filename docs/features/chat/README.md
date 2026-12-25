@@ -149,7 +149,10 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
   in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,
   `withCloudParentGrant`, `cloudBootLaunch.ts`) strip `lead` via `withoutLeadConfig` for agent,
-  CTO, automation, and CLI callers.
+  CTO, automation, and CLI callers. At the brain RPC ingress boundary (`adeRpcServer.ts`),
+  `LEAD_CREATE_STRIPPERS` strips `lead` (and requires object args) across `createSession`,
+  `createSessionAndSend`, `startLaunch`, and `launchHeadless` for DAEX MCP and unbound CLI
+  callers, while `remoteMcpConnectionId` callers are excluded from `mayUseUserOnlyActions`.
 
 ## Wait for an event
 

@@ -136,13 +136,11 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
       const expectedParent = args?.onlyIfSubagentOf?.trim();
       const released = (): boolean => Boolean(expectedParent) && !isSubagentOf(id, expectedParent!);
       if (released()) return { recoverable: false };
-      if (!id || args.keepSubagents || !deps.exists(id) || deps.isWorkOfItsOwn(id)) {
-        const cancelProvisioning = Boolean(
-          id
-          && !args.keepSubagents
-          && deps.exists(id)
-          && deps.shouldCancelProvisioningOnOwnDelete?.(id),
-        );
+      const exists = Boolean(id) && deps.exists(id);
+      const ownWork = exists && !args.keepSubagents && deps.isWorkOfItsOwn(id);
+      if (!exists || args.keepSubagents || ownWork) {
+        // Must be read before `deleteOnce` removes the session row / persisted state.
+        const cancelProvisioning = ownWork && deps.shouldCancelProvisioningOnOwnDelete?.(id) === true;
         const result = await deleteOnce(args);
         if (cancelProvisioning) {
           try {

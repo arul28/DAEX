@@ -951,14 +951,6 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     }
     records.set(launchId, record);
     publish(record);
-    if (record.snapshot.phase === "cancelled" || runtimes.get(launchId)?.abort.signal.aborted || input.isOrphaned?.()) {
-      if (record.snapshot.phase !== "cancelled") {
-        markCancelled(record);
-        runtimeFor(launchId).abort.abort();
-        publish(record);
-      }
-      return served(record);
-    }
     logger.info("cloud_lane_launch.started", { launchId, laneId, kind, sizeId: cloud.sizeId });
     void runPipeline(record);
     return served(record);
