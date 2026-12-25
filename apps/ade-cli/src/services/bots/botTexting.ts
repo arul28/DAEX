@@ -112,6 +112,8 @@ type Handed = {
   textId: string;
   /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
   left?: true;
+  /** That turn's answers were settled, this text's too: `owed` and `more` no longer count it. */
+  settled?: true;
   /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
   waiting?: string;
 };
@@ -713,13 +715,22 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
+  /** The scout will never read these: nothing it writes answers them. */
+  const neverRead = (gone: Handed[]): void => {
+    state.handed = state.handed.filter((entry) => !gone.includes(entry));
+    // Counted as read when they were handed over.
+    const open = Math.max(0, (state.owed ? 1 + state.more : 0) - gone.filter((entry) => !entry.settled).length);
+    state.owed = open > 0;
+    state.more = Math.max(0, open - 1);
+    save();
+    if (!state.owed) stopTyping();
+  };
+
   /** Texts still in Claude's queue when this computer's last run ended went with it: the scout never saw them. */
   const askAgainForLost = (botId: BotId): void => {
     const lost = state.handed.filter(({ waiting }) => waiting && waiting !== runId);
     if (!lost.length) return;
-    state.handed = state.handed.filter((entry) => !lost.includes(entry));
-    // Counted as read when they were handed over.
-    state.more = Math.max(0, state.more - lost.length);
+    neverRead(lost);
     logger.info("bots.text_lost_in_restart", { botId, count: lost.length });
     void say(botId, lost.length > 1 ? `I missed your last ${lost.length} texts. Can you send them again?` : MISSED, `missed:${lost[0]!.textId}`);
   };
@@ -727,6 +738,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   const settled = (): void => {
     state.owed = false;
     state.more = 0;
+    for (const handed of state.handed) handed.settled = true;
     save();
   };
 
@@ -783,6 +795,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!state.owed) return;
     snagTimer ??= setTimeout(() => {
       snagTimer = null;
+      // A turn that fails often takes Claude's queue with it, and nothing says so. This covers the texts in it.
+      for (const handed of state.handed) delete handed.waiting;
       settled();
       void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${key}:snag`);
     }, SNAG_DELAY_MS);
@@ -849,11 +863,10 @@ export function createBotTexting(deps: BotTextingDeps) {
         noteWork(botId);
         return;
       case "system_notice": {
-        // "Queued message cancelled.": the person took it back in DAEX.
-        const handed = event.steerId ? state.handed.find(({ id }) => id === event.steerId) : undefined;
-        if (!handed?.waiting) return;
-        delete handed.waiting;
-        save();
+        // The person took it back in DAEX. ("Delivering your queued message..." names one too.)
+        if (!event.steerId || !/^Queued message cancelled\b/.test(event.message)) return;
+        const handed = state.handed.find(({ id, waiting }) => id === event.steerId && waiting);
+        if (handed) neverRead([handed]);
         return;
       }
       case "user_message_reaction":

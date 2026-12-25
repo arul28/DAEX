@@ -170,6 +170,47 @@ describe("texting a scout from its home computer", () => {
     await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Nine this week.", "Moss did."]));
   });
 
+  it("owes nothing for a text Claude never got to", async () => {
+    const scout = setup();
+    const missed = "I missed your last text. Can you send it again?";
+    const queued = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "queued" });
+    const joins = (id: string, steerId: string) => [{ ...read(id), steerId, deliveryState: "inline" }, queued(steerId)];
+    const inApp = { type: "user_message", text: "typed in the app" };
+
+    // The person takes a waiting text back in DAEX: the app's own answer stays there.
+    await scout.arrive({ id: "t1", text: "never mind this" });
+    scout.emit(inApp, ...joins("t1", "s1"), { type: "system_notice", noticeKind: "info", steerId: "s1", message: "Queued message cancelled." }, text("App answer.", "m1"), done("turn-1"));
+
+    // The turn fails and takes the queue with it: said once, and not again at a restart days later.
+    await scout.arrive({ id: "t2", text: "what broke?" });
+    vi.useFakeTimers();
+    scout.emit(inApp, ...joins("t2", "s2"), done("turn-2", "failed"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    vi.useRealTimers();
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words()).toEqual([expect.stringContaining("I ran into a problem")]));
+
+    // A restart loses one that joined a turn from the app: the person hears so, and that turn's answer stays in the app.
+    await scout.arrive({ id: "t3", text: "and today?" });
+    scout.emit(inApp, ...joins("t3", "s3"));
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(1)).toEqual([missed]));
+    scout.emit(text("Another app answer.", "m3"), done("turn-3"));
+
+    // One left over from a turn that ended takes nothing from the answer a newer text still waits for.
+    await scout.arrive({ id: "t4", text: "who?" });
+    scout.emit(read("t4"));
+    await scout.arrive({ id: "t5", text: "when?" });
+    scout.emit(...joins("t5", "s5"), text("Moss.", "m4"), done("turn-4"));
+    await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Moss."]));
+    await scout.arrive({ id: "t6", text: "where?" });
+    scout.emit(read("t6"));
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(3)).toEqual([missed]));
+    scout.emit(text("Here.", "m5"), done("turn-5"));
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Here."]));
+  });
+
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
     const scout = setup();
     const codex = (words: string, itemId: string, phase?: string) => ({ ...text(words, "m1"), itemId, ...(phase ? { phase } : {}) });
