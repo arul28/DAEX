@@ -65727,6 +65727,7 @@ export function createAgentChatService(args: {
       const check = ownWorkCheck(id);
       return check.hasIdentity && !movedCopyOf(check);
     },
+    isCrossMachineMovedCopy: (id) => movedCopyOf(ownWorkCheck(id)),
     exists: (id) => Boolean(sessionService.get(id)),
     indexLineage: () => ensureSpawnLineageIndexed(
       { sessionService, agentChatService: { readSpawnLineage }, logger },
@@ -65746,6 +65747,7 @@ export function createAgentChatService(args: {
     awaitStep: (id, step, work, timeoutMs) => awaitDeleteStep(id, step, work, timeoutMs),
     deleteSubagentsElsewhere: (ids) => getExternalParentRouter()?.deleteSubagentsElsewhere?.(ids),
     cancelProvisioningForDeletedParents: (ids) => getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(ids),
+    pruneMirroredCardsForDeletedParents: (ids) => getExternalParentRouter()?.pruneMirroredCardsForDeletedParents?.(ids),
     logger,
   });
 
@@ -68024,7 +68026,19 @@ export function createAgentChatService(args: {
     const parent = managedSessions.get(parentSessionId) ?? null;
     if (event.kind === "resolved") {
       const shown = takeExternalMirroredCard(parentSessionId, mirroredId);
-      if (!shown) return false;
+      if (!shown) {
+        // Cold Leads/Scouts on late-booted projects can advertise "Needs you"
+        // from host-level `activeMirroredCards` via read-only summary reads
+        // (`remember: false`) or after replay-cache eviction without an
+        // in-memory shown entry; notify so the badge clears without emitting
+        // a synthetic `closeMirroredCard`.
+        if (parent) {
+          if (isCoordinatorMirrorParent(parent)) mirroredCardsChanged(parent);
+        } else if (isColdCoordinatorMirrorParent(parentSessionId, sessionService.get(parentSessionId))) {
+          mirroredCardsChangedCold(parentSessionId);
+        }
+        return false;
+      }
       const sanitizedAnswers = event.resolution === "accepted"
         ? sanitizeAnswersForTranscript(shown.request.questions ?? [], event.answers)
         : undefined;
