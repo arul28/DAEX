@@ -905,13 +905,13 @@ function DefaultAccess() {
 }
 
 export function SharingSettingsPage() {
-  const [requests, setRequests] = React.useState<RequestsSummary>({ ready: false, count: 0 });
+  const [requests, setRequests] = React.useState<RequestsSummary>({ ready: false, count: 0, failed: false });
   const [given, setGiven] = React.useState<GivenSummary>({ status: "loading", count: 0, liveGuests: 0, signedOut: false });
   const [received, setReceived] = React.useState<ReceivedSummary>({ status: "loading", count: 0, pendingInvites: 0, waiting: 0, signedOut: false });
 
   const signedOut = given.signedOut || received.signedOut;
   const anyLoading = given.status === "loading" || received.status === "loading" || received.status === "idle" || !requests.ready;
-  const anyError = given.status === "error" || received.status === "error";
+  const anyError = given.status === "error" || received.status === "error" || requests.failed;
 
   let leadFact: string;
   let leadSub: string;

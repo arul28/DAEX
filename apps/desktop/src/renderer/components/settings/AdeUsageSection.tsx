@@ -1362,7 +1362,16 @@ export function AdeUsageSection() {
       </SettingsHeaderActions>
 
       {loadFailed ? (
-        <Banner layout="inline" model={{ id: "ade-usage-error", tone: "warning", title: error, actions: [tryAgain] }} />
+        <>
+          <Banner layout="inline" model={{ id: "ade-usage-error", tone: "warning", title: error, actions: [tryAgain] }} />
+          {scope !== "account" ? (
+            <ModernSection group="Usage" title="Limits" hint="Live on this computer. The number is what is left, and the tick is a steady pace.">
+              <div className="usage-panel">
+                <UsageLimitGauges />
+              </div>
+            </ModernSection>
+          ) : null}
+        </>
       ) : (
         <>
           {error ? (

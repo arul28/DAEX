@@ -217,6 +217,7 @@ function storeLaneTypeFor(
 export type RequestsSummary = {
   ready: boolean;
   count: number;
+  failed: boolean;
 };
 
 /**
@@ -260,6 +261,7 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
   ].join("\n");
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
+  const [readFailed, setReadFailed] = React.useState(false);
   const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
   const [primaryRequestIds, setPrimaryRequestIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [unresolvedLaneTypeIds, setUnresolvedLaneTypeIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -354,6 +356,7 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
     setPrimaryRequestIds(nextPrimaryIds);
     setUnresolvedLaneTypeIds(shouldLookupLanes ? new Set(unresolvedRequests.map((entry) => entry.id)) : new Set());
     setListened(fulfilledPins);
+    setReadFailed(account === null);
     setRequests(sortedRequests);
     if (shouldLookupLanes) {
       const lookupPins = [...pinsToLookup.values()];
@@ -508,8 +511,8 @@ export function RequestsForYou({ onSummary }: { onSummary?: (summary: RequestsSu
   const requestsReady = requests !== null;
   const requestsCount = requests?.length ?? 0;
   React.useEffect(() => {
-    onSummary?.({ ready: requestsReady, count: requestsCount });
-  }, [onSummary, requestsCount, requestsReady]);
+    onSummary?.({ ready: requestsReady, count: requestsCount, failed: readFailed });
+  }, [onSummary, readFailed, requestsCount, requestsReady]);
 
   if (!requests || requests.length === 0) return null;
   return (

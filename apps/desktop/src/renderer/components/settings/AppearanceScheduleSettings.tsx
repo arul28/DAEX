@@ -53,7 +53,12 @@ function useNow(enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!enabled) return undefined;
-    const timer = window.setTimeout(() => setNow(Date.now()), 60_000 - (now % 60_000) + 50);
+    const current = Date.now();
+    if (Math.floor(current / 60_000) !== Math.floor(now / 60_000)) {
+      setNow(current);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setNow(Date.now()), 60_000 - (current % 60_000) + 50);
     return () => window.clearTimeout(timer);
   }, [enabled, now]);
   return now;
