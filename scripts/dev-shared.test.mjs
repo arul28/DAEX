@@ -349,9 +349,24 @@ test("an exclusive start neither uses nor stops a brain it did not start", async
   // One that took the socket while this launch started its own answers with another pid.
   await assert.rejects(assertRuntimeProcess(brain.socketPath, 4243), /Another brain \(pid 4242\)/);
   await assert.rejects(assertRuntimeProcess(brain.socketPath, null), /Another brain/);
-  await assertRuntimeProcess(brain.socketPath, 4242);
+  assert.equal(await assertRuntimeProcess(brain.socketPath, 4242), 4242);
   assert.ok(!brain.methods.includes("shutdown"));
   assert.ok(brain.server.listening);
+});
+
+test("cleanup stops the brain it started, not one that took its socket since", async (t) => {
+  const brain = await startFakeBrain(t, { pid: 4242 });
+  await assert.rejects(shutdownRuntime(brain.socketPath, { pid: 4243 }), /now pid 4242, not 4243/);
+  assert.deepEqual(brain.methods, ["ade/initialize"]);
+  assert.ok(brain.server.listening);
+
+  await shutdownRuntime(brain.socketPath, { pid: 4242 });
+  await brain.closed;
+  assert.deepEqual(brain.methods, ["ade/initialize", "ade/initialize", "shutdown"]);
+
+  const unnamed = await startFakeBrain(t);
+  await assert.rejects(shutdownRuntime(unnamed.socketPath, { pid: 4242 }), /now pid unknown/);
+  assert.deepEqual(unnamed.methods, ["ade/initialize"]);
 });
 
 test("an agent shell does not see a healthy cto daemon as stale", () => {
@@ -687,7 +702,19 @@ test("the harness runs only on scratch folders, never on a real DAEX home or app
   const socketIn = (socket) => check(good.adeHome, good.userDataPath, { env: { ADE_RPC_SOCKET_PATH: socket } });
   assert.throws(() => socketIn(path.join(homeDir, ".daex", "sock", "ade.sock")), /refuses ADE_RPC_SOCKET_PATH/);
   assert.throws(() => socketIn(path.join(appData, "ade.sock")), /refuses ADE_RPC_SOCKET_PATH/);
-  for (const socket of [path.join(scratch, "ade.sock"), "\\\\.\\pipe\\ade", "tcp://127.0.0.1:1"]) socketIn(socket);
+  const hash = "0123456789abcdef";
+  for (const pipe of [
+    ...["stable", "beta", "alpha", "dev", "custom"].map((channel) => `\\\\.\\pipe\\ade-runtime-${channel}-${hash}`),
+    `\\\\.\\pipe\\ade-desktop-bridge-stable-${hash}`,
+    `//./PIPE/ADE-Runtime-Stable-${hash.toUpperCase()}`,
+    `\\\\.\\pipe\\ade-runtime-stable-${hash}-1.2.154-beta.6-0a1b2c3d4e5f`,
+  ]) {
+    assert.throws(() => socketIn(pipe), /pipe of an installed DAEX/, pipe);
+  }
+  const devPipes = ["/tmp/ade-runtime-dev.sock", "/tmp/ade-runtime-first-run.sock", `/tmp/ade-runtime-harness-${hash}.sock`]
+    .map((socket) => onWindows(socket))
+    .flatMap((pipe) => [pipe, devDesktopBridgeSocketPath(pipe, "win32", WINDOWS_ENV)]);
+  for (const socket of [path.join(scratch, "ade.sock"), "tcp://127.0.0.1:1", ...devPipes]) socketIn(socket);
   // Electron's own answer counts too, wherever it is.
   const moved = path.join(tmp, "moved-app-data");
   assert.throws(() => check(good.adeHome, path.join(moved, "ade-desktop"), { appDataPath: moved }), /app data folder/);
@@ -736,14 +763,21 @@ test("the harness opens no project that leads to a person's DAEX database", (t) 
   assert.throws(() => check(path.join(os.homedir(), ".daex")), /refuses ADE_PROJECT_ROOT/);
   assert.throws(() => check(path.join(tmp, "missing")), /does not exist/);
 
-  // A Git hook's repository says nothing about the project.
-  const previous = process.env.GIT_DIR;
-  t.after(() => {
-    if (previous === undefined) delete process.env.GIT_DIR;
-    else process.env.GIT_DIR = previous;
-  });
-  process.env.GIT_DIR = path.join(throwaway, ".git");
-  assert.throws(() => check(linked), /already keeps a database/);
+  // What a Git hook or a shell set for Git says nothing about the project.
+  for (const [name, value] of [
+    ["GIT_DIR", path.join(throwaway, ".git")],
+    // With it, Git finds no checkout from a subfolder of this one.
+    ["GIT_CEILING_DIRECTORIES", throwaway],
+  ]) {
+    const previous = process.env[name];
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+    process.env[name] = value;
+    assert.throws(() => check(linked), /already keeps a database/, name);
+    check(folder("throwaway", "src"));
+  }
 
   const unreadable = folder("unreadable");
   fs.writeFileSync(path.join(unreadable, ".git"), `gitdir: ${path.join(tmp, "gone")}\n`);
@@ -783,8 +817,6 @@ test("a harness launch keeps nothing of the shell's DAEX, and refuses what is no
   });
   assert.equal(harness.projectRoot, path.join(harnessRoot, "project"));
   assert.equal(harness.home, true);
-  // An empty `--project-root=` names no project, least of all the folder the launcher runs in.
-  assert.equal((await prepareHarness({ harnessRoot, projectRoot: "", env: {} })).projectRoot, harness.projectRoot);
 
   const used = path.join(tmp, "used");
   fs.mkdirSync(path.join(used, ".ade"), { recursive: true });
@@ -800,10 +832,14 @@ test("a harness launch keeps nothing of the shell's DAEX, and refuses what is no
 
   // An empty path is a mistake in a script, not a request for a folder that is deleted afterwards.
   await assert.rejects(prepareHarness({ harnessRoot: " ", env: {} }), /--harness-root requires a path/);
-  for (const flags of [["--harness-root="], ["--harness-root= "], ["--harness-root"]]) {
-    const run = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "dev-desktop.mjs"), "--harness", ...flags], { encoding: "utf8" });
-    assert.equal(run.status, 1, flags[0]);
-    assert.match(run.stderr, /--harness-root requires a path/);
+  await assert.rejects(prepareHarness({ harnessRoot, projectRoot: "", env: {} }), /--project-root requires a path/);
+  assert.equal((await prepareHarness({ harnessRoot, socketPath: " ", env: {} })).socketPath, harness.socketPath);
+  for (const flag of ["--harness-root", "--project-root", "--socket"]) {
+    for (const spelled of [[`${flag}=`], [`${flag}= `], [flag]]) {
+      const run = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "dev-desktop.mjs"), "--harness", ...spelled], { encoding: "utf8" });
+      assert.equal(run.status, 1, spelled[0]);
+      assert.ok(run.stderr.includes(`${flag} requires a path.`), run.stderr);
+    }
   }
 });
 

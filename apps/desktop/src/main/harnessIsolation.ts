@@ -7,8 +7,6 @@ import path from "node:path";
 // @ts-expect-error TS5097: the strip-types loader requires the source extension.
 import { resolveElectronAppDataPath } from "./desktopUserDataPath.ts";
 // @ts-expect-error TS5097: the strip-types loader requires the source extension.
-import { GIT_PROJECT_ENV } from "./services/git/gitReadEnv.ts";
-// @ts-expect-error TS5097: the strip-types loader requires the source extension.
 import { isReallyInside } from "./services/shared/pathCompare.ts";
 
 /** Written in every folder a harness ran on. The launcher takes no named folder without it unless it is empty. */
@@ -19,6 +17,13 @@ export const HARNESS_MARKER = "daex-dev-harness.json";
  */
 const FOLDER_NAMES = ["ADE_HOME", "ADE_DESKTOP_USER_DATA_PATH", "ADE_TOOLS_ROOT", "ADE_COMPILE_CACHE_DIR"];
 const SOCKET_NAMES = ["ADE_DEV_RUNTIME_SOCKET_PATH", "ADE_RUNTIME_SOCKET_PATH", "ADE_RPC_SOCKET_PATH", "ADE_DESKTOP_BRIDGE_SOCKET_PATH"];
+/**
+ * What an installed DAEX's brain and desktop listen on in Windows:
+ * `ade-runtime-stable-<16 hex>` (`windowsPipeName` in the CLI's
+ * `machineLayout.ts`), with a version after it for a second brain the app
+ * starts. A dev launch's pipe holds a 12-digit hash and never looks like this.
+ */
+const INSTALLED_PIPE = /^ade-(?:runtime|desktop-bridge)-[a-z]+-[0-9a-f]{16}(?:-.+)?$/i;
 
 /** `.ade`, `.daex` and every home named after them: Alpha, first-run, dev machines, backups. */
 const DATA_HOME_NAME = /^\.(?:ade|daex)/i;
@@ -87,12 +92,12 @@ function checkoutFolders(checkoutRoot: string): string[] {
   return [checkoutRoot, ...owners];
 }
 
-/** The work tree and the shared `.git` folder Git uses in `folder`, whatever repository a hook named in the environment. */
+/** The work tree and the shared `.git` folder Git uses in `folder`, whatever a hook or a shell set in the environment. */
 function gitFolders(folder: string): string[] {
   return execFileSync("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], {
     cwd: folder,
     encoding: "utf8",
-    env: { ...process.env, ...GIT_PROJECT_ENV },
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 10_000,
     windowsHide: true,
@@ -153,8 +158,11 @@ export function assertHarnessIsolationPaths(args: {
 
   for (const name of SOCKET_NAMES) {
     for (const socket of valuesOf(name)) {
-      if (/^tcp:\/\/|^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socket)) continue;
-      refuseIf(name, socket, realStateReason(path.resolve(socket), homeDirs, appDataPaths));
+      if (/^tcp:\/\//i.test(socket)) continue;
+      const pipe = /^[\\/]{2}[.?][\\/]pipe[\\/]+(.+)$/i.exec(socket)?.[1];
+      refuseIf(name, socket, pipe
+        ? INSTALLED_PIPE.test(pipe) ? "it is the pipe of an installed DAEX" : null
+        : realStateReason(path.resolve(socket), homeDirs, appDataPaths));
     }
   }
   return { adeHome, userDataPath };

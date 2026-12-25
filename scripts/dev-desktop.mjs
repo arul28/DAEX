@@ -154,21 +154,23 @@ function parseArgs(argv) {
       continue;
     }
     if (arg === "--project-root") {
-      options.projectRoot = argv[++i] ?? null;
-      if (!options.projectRoot) throw new Error("--project-root requires a path.");
+      options.projectRoot = argv[++i] ?? "";
+      if (!options.projectRoot.trim()) throw new Error("--project-root requires a path.");
       continue;
     }
     if (arg.startsWith("--project-root=")) {
       options.projectRoot = arg.slice("--project-root=".length);
+      if (!options.projectRoot.trim()) throw new Error("--project-root requires a path.");
       continue;
     }
     if (arg === "--socket") {
-      options.socketPath = argv[++i] ?? null;
-      if (!options.socketPath) throw new Error("--socket requires a path.");
+      options.socketPath = argv[++i] ?? "";
+      if (!options.socketPath.trim()) throw new Error("--socket requires a path.");
       continue;
     }
     if (arg.startsWith("--socket=")) {
       options.socketPath = arg.slice("--socket=".length);
+      if (!options.socketPath.trim()) throw new Error("--socket requires a path.");
       continue;
     }
     if (arg === "-h" || arg === "--help") {
@@ -336,11 +338,13 @@ async function launch(options, harness, devTools) {
   }
   await buildRuntimeCliForDevClient(options.skipRuntimeBuild, options.socketPath);
   let runtimeStartedByLauncher = false;
+  // Known for a harness only: its brain is stopped by name, never whatever holds the socket by then.
+  let ownRuntimePid = null;
   let runtimeStopPromise = null;
   const stopOwnedRuntime = () => {
     if (!runtimeStartedByLauncher) return Promise.resolve();
     if (runtimeStopPromise) return runtimeStopPromise;
-    runtimeStopPromise = shutdownRuntime(options.socketPath)
+    runtimeStopPromise = shutdownRuntime(options.socketPath, { pid: ownRuntimePid })
       .catch((error) => {
         process.stderr.write(
           `[ade] failed to stop owned dev runtime: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -373,11 +377,13 @@ async function launch(options, harness, devTools) {
     if (options.mode === "attach") {
       await assertRuntimeFresh(options.socketPath, options.projectRoot);
     } else {
-      runtimeStartedByLauncher = await ensureRuntime(options.socketPath, options.projectRoot, {
+      const runtime = await ensureRuntime(options.socketPath, options.projectRoot, {
         exitWithLauncher: true,
         // A harness runs on a brain it started, and stops no other.
         exclusive: harness != null,
       });
+      runtimeStartedByLauncher = runtime.started;
+      ownRuntimePid = runtime.pid;
     }
     printDevIsolationReport(options.socketPath, options.projectRoot, {
       ownsRuntime: runtimeStartedByLauncher,

@@ -547,6 +547,12 @@ export function jsonRpcRequestSequence(socketPath, requests, options = {}) {
           finish(new Error(message));
           return;
         }
+        try {
+          requests[requestIndex].accept?.(response.result);
+        } catch (error) {
+          finish(error);
+          return;
+        }
         lastResult = response.result;
         requestIndex += 1;
         activeRequest = null;
@@ -595,10 +601,10 @@ async function getRuntimeInfo(socketPath, options = {}) {
   return readRuntimeInfo(result);
 }
 
-/** Throws unless the brain on `socketPath` is process `pid`. Only asks: a brain that is not ours keeps running. */
+/** `pid`, or an error unless the brain on `socketPath` is that process. Only asks: a brain that is not ours keeps running. */
 export async function assertRuntimeProcess(socketPath, pid, options = {}) {
   const info = await getRuntimeInfo(socketPath, options);
-  if (pid && info.pid === pid) return;
+  if (pid && info.pid === pid) return pid;
   throw new Error(`Another brain (pid ${info.pid ?? "unknown"}) took ${socketPath} first. It was left alone; start again.`);
 }
 
@@ -671,13 +677,24 @@ async function waitForSocketToClose(socketPath, timeoutMs = 5000) {
   throw new Error(`Timed out waiting for stale ADE dev runtime at ${socketPath} to stop.`);
 }
 
-export async function shutdownRuntime(socketPath) {
+/**
+ * Stops the brain on `socketPath`. With `pid`, only if it is that process: ours
+ * may have died and another taken the socket. One connection asks and then
+ * stops, so nothing can take the socket in between.
+ */
+export async function shutdownRuntime(socketPath, { pid = null } = {}) {
   await jsonRpcRequestSequence(
     socketPath,
     [
       {
         method: "ade/initialize",
         params: launcherInitializeParams("ade-dev-launcher-shutdown"),
+        accept: (result) => {
+          const owner = readRuntimeInfo(result).pid;
+          if (pid && owner !== pid) {
+            throw new Error(`The brain at ${socketPath} is now pid ${owner ?? "unknown"}, not ${pid}. It was left running.`);
+          }
+        },
       },
       { method: "shutdown", params: {} },
     ],
@@ -863,6 +880,9 @@ async function reuseRuntime(socketPath, projectRoot) {
  *
  * `exclusive` reuses and stops nothing: a brain already on the socket, or one
  * that takes it while this call starts its own, is an error and keeps running.
+ *
+ * Returns whether this call started the brain, and with `exclusive` its `pid`,
+ * for `shutdownRuntime` to stop that brain and no other.
  */
 export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLauncher = false, exclusive = false } = {}) {
   if (exclusive) {
@@ -870,7 +890,7 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
       throw new Error(`Another brain is already listening at ${socketPath}. It was left alone; this launch needs a socket of its own.`);
     }
   } else if (await reuseRuntime(socketPath, projectRoot)) {
-    return false;
+    return { started: false, pid: null };
   }
   if (!canAutoStartRuntime(socketPath)) {
     throw new Error(`Cannot auto-start ADE dev runtime on remote TCP socket ${socketPath}. Start it with npm run dev:runtime, or use a local TCP/Unix socket for auto mode.`);
@@ -938,10 +958,11 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
   const timeoutMs = resolveDevRuntimeStartupTimeoutMs();
   const ready = async () => {
     await waitForSocket(socketPath, timeoutMs);
-    if (exclusive) await assertRuntimeProcess(socketPath, await brainPid, { timeoutMs });
+    return exclusive ? await assertRuntimeProcess(socketPath, await brainPid, { timeoutMs }) : null;
   };
   try {
-    await Promise.race([ready(), runtimeExitedBeforeReady]);
+    const pid = await Promise.race([ready(), runtimeExitedBeforeReady]);
+    return { started: true, pid };
   } catch (error) {
     // The child is detached and unref'd, so a launcher that gives up here used
     // to walk away and leave an immortal brain behind — one per failed dev
@@ -950,7 +971,6 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
     await terminateSpawnedRuntime(child);
     throw error;
   }
-  return true;
 }
 
 async function terminateSpawnedRuntime(child) {

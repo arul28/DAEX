@@ -69,6 +69,7 @@ function seedDesktopState(userData) {
  */
 export async function prepareHarness({ harnessRoot = null, projectRoot = null, socketPath = null, env = process.env } = {}) {
   clearInheritedDaexEnv(env);
+  if (projectRoot != null && !projectRoot.trim()) throw new Error("--project-root requires a path.");
   const { root, fresh } = prepareHarnessRoot(harnessRoot);
   const finish = (ok) => {
     if (!fresh) return;
@@ -91,19 +92,21 @@ export async function prepareHarness({ harnessRoot = null, projectRoot = null, s
     env.ADE_COMPILE_CACHE_DIR = path.join(root, "compile-cache");
     env.ADE_DEV_ALLOW_ALT_HOME = "1";
     const project = projectRoot ? path.resolve(projectRoot) : path.join(root, "project");
+    // One pipe or socket per folder, so two harnesses never meet on one.
+    const folderHash = createHash("sha256").update(root).digest("hex").slice(0, 12);
+    const typedSocket = socketPath?.trim() || `/tmp/ade-runtime-harness-${folderHash}.sock`;
+    const socket = resolveDevSocketPath(typedSocket);
     const { userDataPath } = assertHarnessIsolationPaths({
       env: {
         ...env,
         ...(projectRoot ? { ADE_PROJECT_ROOT: project } : {}),
-        // As it was typed: on Windows a file path becomes a pipe named after it below.
-        ...(socketPath ? { ADE_DEV_RUNTIME_SOCKET_PATH: socketPath } : {}),
+        // Both: Windows turns a file path into a pipe named after it, and repairs a pipe Git Bash made a file path.
+        ADE_DEV_RUNTIME_SOCKET_PATH: typedSocket,
+        ADE_RUNTIME_SOCKET_PATH: socket,
       },
       checkoutRoot: repoRoot,
     });
 
-    // One pipe or socket per folder, so two harnesses never meet on one.
-    const folderHash = createHash("sha256").update(root).digest("hex").slice(0, 12);
-    const socket = resolveDevSocketPath(socketPath ?? `/tmp/ade-runtime-harness-${folderHash}.sock`);
     // Asked again when the brain starts (`ensureRuntime`'s `exclusive`), after the CLI build; here it saves that wait.
     if (await canConnectToSocket(socket)) {
       throw new Error(`--harness needs a brain of its own, and one is already listening at ${socket}.`);

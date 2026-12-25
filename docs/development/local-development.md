@@ -286,10 +286,11 @@ GitHub CLI sign-ins still work, as in `--first-run`.
   `ADE_DISABLE_HARDWARE_ACCEL`, `ADE_CLI_VERSION` and `ADE_LOG_LEVEL`, and
   `ADE_OPEN_DEVTOOLS` is read before the rest go.
 - It refuses any folder that is, holds or links into `~/.ade*`, `~/.daex*`,
-  Electron's app data folder or the DAEX checkout, and a `--socket` file in one
-  of the first three. It refuses a project when DAEX has a database for it, for a
-  folder above it, or for the checkout its Git worktree belongs to, and when Git
-  cannot say which that is. A project inside `--harness-root` can be opened again.
+  Electron's app data folder or the DAEX checkout. It refuses a `--socket` file in
+  one of the first three, and an installed DAEX's named pipe on Windows. It
+  refuses a project when DAEX has a database for it, for a folder above it, or for
+  the checkout its Git worktree belongs to, and when Git cannot say which that is.
+  A project inside `--harness-root` can be opened again.
 - Its CDP port is, in this order, `ADE_APP_CONTROL_CDP_PORT`,
   `ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT`, then `--remote-debugging-port` or
   `ADE_ELECTRON_REMOTE_DEBUGGING_PORT` (the flag wins). A port named there and
