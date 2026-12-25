@@ -23,6 +23,7 @@ extension View {
   func adeFlatList() -> some View {
     listStyle(.plain)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .environment(\.defaultMinListRowHeight, 44)
   }

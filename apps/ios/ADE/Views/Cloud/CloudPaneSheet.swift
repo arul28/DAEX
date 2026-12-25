@@ -164,6 +164,7 @@ struct CloudPaneSheet: View {
           .frame(maxWidth: .infinity)
           .padding(16)
         }
+        .scrollIndicators(.hidden)
         .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
         .navigationTitle(store.selected?.displayName ?? "\(Brand.cloudName)")
         .navigationBarTitleDisplayMode(.inline)
@@ -191,6 +192,7 @@ struct CloudPaneSheet: View {
           .frame(maxWidth: .infinity)
           .padding(16)
         }
+        .scrollIndicators(.hidden)
         .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
         .toolbar(.hidden, for: .navigationBar)
       }
