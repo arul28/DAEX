@@ -406,7 +406,14 @@ the selected checkout. **Pin lane** affects the lane, while **Pin** in the
 parent menu affects the thread. Color usage, emoji changes and branch renames
 follow the lane's machine and checkout, even when another computer owns the
 active tab. Cloud computer removal and lane deletion appear together at the
-bottom. A session on an offline machine keeps its web and copy actions.
+bottom. **Share ▸** keeps sharing controls together as the list loads.
+An offline checkout keeps its web and copy actions available and labels
+commands that require a connection **Offline**. A sleeping Cloud computer
+has its own wake and account actions.
+
+Hovering an enabled menu row moves keyboard focus to it unless an editor is
+active. Escape dismisses the emoji picker first. The next Escape closes the
+current menu level.
 
 **Change status** offers Working, Needs you, Done, snooze presets and
 Unsettle / Keep active. Columns call `session.moveOnBoard` through

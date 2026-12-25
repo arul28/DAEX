@@ -344,6 +344,7 @@ export async function freeCloudLaneWithConfirm(input: {
       message: `${mac.stopped ? "Starts the Mac first, which uses credits for a few minutes. " : ""}The lane's work is pushed to GitHub; anything else on the drive is gone. The lane and its chats stay.`,
       icon: <CloudMark size={16} brand />,
       confirmLabel: "Delete the Mac",
+      destructive: true,
       cancelLabel: "Cancel",
     }
     : {

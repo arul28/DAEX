@@ -1210,18 +1210,18 @@ function SessionContextMenuPanel({
           </button>
         )) : null}
         {cloud.wake ? (
-          <button type="button" className={MENU_ITEM_CLASS} data-testid="session-menu-cloud-wake" onClick={cloud.wake.onSelect}>
+          <button type="button" role="menuitem" className={MENU_ITEM_CLASS} data-testid="session-menu-cloud-wake" onClick={cloud.wake.onSelect}>
             <MenuRowIcon icon={SunHorizon} />
             {cloud.wake.label}
           </button>
         ) : null}
         {isSettled ? (
-          <button type="button" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
+          <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={ArrowCounterClockwise} />
             Unsettle
           </button>
         ) : (
-          <button type="button" className={MENU_ITEM_CLASS} onClick={() => { void settleSession(session, binding); onClose(); }}>
+          <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void settleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={CheckCircle} />
             Settle
           </button>

@@ -147,7 +147,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
           onDone: refreshCloudMachines,
           mac: mac ? { stopped: macPhase === "stopped" || macPhase === "start_failed" } : null,
         });
-      }));
+      }, mac));
     }
     life.push(action("cloud-delete", "Delete lane", Trash, () => {
       void deleteCloudLaneWithCheck({

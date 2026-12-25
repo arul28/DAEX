@@ -3,11 +3,13 @@ import type { Icon } from "@phosphor-icons/react";
 
 import type { OpenPathInEditorRemote } from "../../../shared/editorTargets";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { isImeComposing } from "../../lib/imeComposition";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { OpenLinkInSubmenu } from "./OpenLinkInSubmenu";
 import { ViewportOverlayPortal } from "./ViewportOverlayHost";
 import {
   DESTRUCTIVE_ITEM_CLASS,
+  focusHoveredMenuItem,
   MENU_ITEM_CLASS,
   MenuRowIcon,
   MenuSectionLabel,
@@ -160,7 +162,7 @@ function EntryRows({
                 data-ph-unmask=""
                 className={
                   (entry.danger ? DESTRUCTIVE_ITEM_CLASS : MENU_ITEM_CLASS)
-                  + (entry.disabled ? " pointer-events-none opacity-40" : "")
+                  + (entry.disabled ? " cursor-not-allowed opacity-40 disabled:hover:bg-transparent" : "")
                 }
                 onClick={() => {
                   onClose();
@@ -213,7 +215,7 @@ export function ContextMenu({
   useEffect(() => {
     if (!menu) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
       event.preventDefault();
       onClose();
     };
@@ -243,7 +245,7 @@ export function ContextMenu({
 function menuRows(panel: HTMLElement): HTMLElement[] {
   const ownMenu = panel.getAttribute("role") === "menu" ? panel : null;
   return Array.from(
-    panel.querySelectorAll<HTMLElement>("button:not([disabled]), [role='menuitem']:not([disabled]):not([aria-disabled='true'])"),
+    panel.querySelectorAll<HTMLElement>(":is(button, [role='menuitem']):not([disabled], [aria-disabled='true'])"),
   ).filter((row) => row.offsetParent !== null && row.closest("[role='menu']") === ownMenu);
 }
 
@@ -374,6 +376,7 @@ export function ContextMenuSurface({
         } as React.CSSProperties}
         tabIndex={-1}
         onPointerDown={(event) => event.stopPropagation()}
+        onPointerOver={role === "menu" ? focusHoveredMenuItem : undefined}
         onKeyDown={moveMenuFocus}
       >
         {children}

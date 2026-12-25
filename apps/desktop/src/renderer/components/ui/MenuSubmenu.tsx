@@ -150,14 +150,7 @@ export function MenuSubmenu({
     clearTimers();
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
-      const trigger = triggerRef.current;
-      const menu = trigger?.closest(MENU_SURFACE_SELECTOR);
-      if (hasActiveEditorIn(menu ?? null)) return;
-      // A keyboard-opened menu may still highlight its first row after the
-      // pointer opens a different one. Keep focus within this menu level.
-      if (menu && document.activeElement?.closest(MENU_SURFACE_SELECTOR) === menu) {
-        trigger?.focus({ preventScroll: true });
-      }
+      if (hasActiveEditorIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
       openNow();
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);
@@ -237,9 +230,13 @@ export function MenuSubmenu({
           if (hoverBackground && !open) event.currentTarget.style.background = "transparent";
           scheduleClose();
         }}
-        onFocus={() => clearTimers()}
+        onFocus={() => {
+          // Pointer entry can schedule an open before the row takes focus.
+          if (closeTimer.current) clearTimers();
+        }}
         onClick={() => { if (!disabled) openNow(); }}
         onKeyDown={(event) => {
+          if (event.defaultPrevented || isImeComposing(event)) return;
           if (event.key === "ArrowRight" || event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             openNow();
@@ -271,6 +268,7 @@ export function MenuSubmenu({
           <div
             ref={panelRef}
             role="menu"
+            tabIndex={-1}
             className={panelClassName ?? "ade-liquid-glass-menu py-1"}
             style={{
               position: "absolute",
@@ -283,6 +281,7 @@ export function MenuSubmenu({
               visibility: position ? "visible" : "hidden",
               ...panelStyle,
             }}
+            onPointerOver={focusHoveredMenuItem}
             onPointerEnter={clearTimers}
             onPointerLeave={scheduleClose}
             onKeyDown={(event) => {
@@ -341,10 +340,23 @@ function hasActiveEditorIn(container: Element | null): boolean {
     || container.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]') != null;
 }
 
+/** Let Enter act on the row under the pointer. Nested panels handle their own rows. */
+export function focusHoveredMenuItem(event: React.PointerEvent<HTMLDivElement>): void {
+  if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
+  const panel = event.currentTarget;
+  const row = event.target.closest<HTMLElement>('button, [role="menuitem"]');
+  if (!row || row.closest(MENU_SURFACE_SELECTOR) !== panel) return;
+  // A disabled row cannot take focus. Keep arrow navigation in this panel
+  // without leaving Enter armed on the previously hovered command.
+  const target = row.matches(':disabled, [aria-disabled="true"]') ? panel : row;
+  if (target === document.activeElement || hasActiveEditorIn(panel)) return;
+  target.focus({ preventScroll: true });
+}
+
 /** The panel's own enabled rows; a nested submenu's rows are its own. */
 function focusableItems(panel: HTMLElement | null): HTMLElement[] {
   if (!panel) return [];
-  return Array.from(panel.querySelectorAll<HTMLElement>("button:not([disabled])"))
+  return Array.from(panel.querySelectorAll<HTMLElement>('button:not(:disabled, [aria-disabled="true"])'))
     .filter((item) => item.closest("[role='menu']") === panel);
 }
 
@@ -416,7 +428,7 @@ export function MenuSubmenuStatus({
 export const MENU_ITEM_CLASS =
   "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs transition-colors hover:bg-fg/[0.07] focus-visible:bg-fg/[0.07] outline-none";
 export const DESTRUCTIVE_ITEM_CLASS =
-  "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-[color:var(--color-error)] transition-colors hover:bg-red-500/10";
+  "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-[color:var(--menu-danger,var(--color-error))] transition-colors hover:bg-red-500/10";
 
 /**
  * Icon colours a menu row may take. A tinted icon tells the rows apart at a
@@ -436,7 +448,7 @@ const MENU_ICON_TONE_CLASS: Record<MenuIconTone, string> = {
 };
 
 export function MenuRowIcon({ icon: Icon, danger = false, tone }: { icon: Icon; danger?: boolean; tone?: MenuIconTone }) {
-  const colorClass = danger ? "text-[color:var(--color-error)] opacity-70" : tone ? MENU_ICON_TONE_CLASS[tone] : "text-fg/45";
+  const colorClass = danger ? "text-[color:var(--menu-danger,var(--color-error))]" : tone ? MENU_ICON_TONE_CLASS[tone] : "text-fg/45";
   return (
     <span
       aria-hidden
