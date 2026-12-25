@@ -323,7 +323,7 @@ struct MachineDesktopPlayer: View {
     .onChange(of: lease.controlling) { _, controlling in
       guard !isPreview else { return }
       if !controlling {
-        controller.session.requestedFit = nil
+        controller.session.clearPendingDisplayChange()
         if fileSend.controlEnded() { lease.notice = nil }
         else { fileSend.dismissStatus() }
       }
@@ -792,23 +792,21 @@ struct MachineDesktopPlayer: View {
           // bounds, or vice versa. Never send clicks in the old coordinates.
           if controlAvailable, lease.controlling, current.displayChanges.isChanging { return }
           if controlAvailable, let fit = current.requestedFit, lease.controlling {
-            let scaledShare = desktop.platform == "win32" && current.displayMode == "shared"
-              && current.pictureMatchesAspect(of: fit)
-            if !requested || (!current.hasPictureSize(fit) && !scaledShare) {
+            if !requested || !current.hasPictureForDisplay(fit) {
               // A new picture triggers its own check. If the host still reports
               // the old bounds, retry briefly instead of waiting for the 3s poll.
               if current.fitDeadline > ProcessInfo.processInfo.systemUptime {
                 try await Task.sleep(for: .milliseconds(250))
                 continue
               }
-              current.requestedFit = nil
+              current.clearPendingDisplayChange()
               release()
               failure = "The display changed size. Take control again once the picture matches."
             }
           }
           if ((changed && !requested) || !controlAvailable) && (lease.controlling || lease.busy) { release() }
           if changed { display = size }
-          if requested { current.requestedFit = nil }
+          if requested { current.clearPendingDisplayChange() }
           current.remappingInput = false
           return
         }
@@ -901,10 +899,11 @@ private struct MachineDisplaySizing: View {
   private func apply(_ next: Request) async {
     let fit = CGSize(width: next.width, height: next.height)
     if next.virtual {
-      if session.displayMode == "virtual" && session.hasPictureSize(fit)
-          && session.requestedFit == nil { return }
-      if session.requestedFit == fit && session.fitDeadline > ProcessInfo.processInfo.systemUptime { return }
-    } else if session.displayMode == "shared" && (windows || session.requestedFit == nil) {
+      if session.displayMode == "virtual" {
+        if session.hasPictureForDisplay(fit) && session.requestedFit == nil { return }
+        if session.requestedFit == fit && session.fitDeadline > ProcessInfo.processInfo.systemUptime { return }
+      }
+    } else if session.displayMode == "shared" {
       return
     }
     var args: [String: Any] = [
@@ -912,29 +911,19 @@ private struct MachineDisplaySizing: View {
       "displayMode": next.virtual ? "virtual" : "shared"
     ]
     if next.virtual { args["fit"] = ["width": next.width, "height": next.height] }
-    session.requestedFit = next.virtual ? fit : nil
-    session.remappingInput = true
+    session.beginDisplayChange(virtualFit: next.virtual ? fit : nil)
     do {
       let raw = try await target.call("streamSubscribe", args, using: service)
       guard session.displaySubscription == next.subscription else { return }
       let reply = try service.decode(raw, as: MacDesktopStreamSubscribeResult.self)
-      session.displayMode = reply.displayMode
-      session.fitDeadline = ProcessInfo.processInfo.systemUptime + 6
-      // Wait for the actual Windows desktop bounds after switching modes.
-      // An ultrawide screen may be encoded at half its desktop resolution.
-      if windows, let width = reply.width, let height = reply.height, width > 0, height > 0 {
-        session.requestedFit = CGSize(width: width, height: height)
-      }
-      if next.virtual && reply.displayMode != "virtual" {
-        if !windows || reply.displayMode != "shared" { session.requestedFit = nil }
-        if request == next {
-          session.wantsVirtualDisplay = false
-          notice("Virtual Display is unavailable on this monitor. Sharing the screen instead.")
-        }
+      session.confirmDisplayChange(reply)
+      if next.virtual && reply.displayMode != "virtual" && request == next {
+        session.wantsVirtualDisplay = false
+        notice("Virtual Display is unavailable on this monitor. Sharing the screen instead.")
       }
     } catch {
       guard session.displaySubscription == next.subscription else { return }
-      session.requestedFit = nil
+      session.clearPendingDisplayChange()
       if request == next {
         session.wantsVirtualDisplay = session.displayMode == "virtual"
         notice("Couldn’t change the display. Check the connection and try again.")

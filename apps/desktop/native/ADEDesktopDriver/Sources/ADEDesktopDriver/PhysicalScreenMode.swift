@@ -122,6 +122,7 @@ final class PhysicalScreenSession: NSObject {
     private var frame = CGRect.zero
     private var scale = 1.0
     private var locked = false
+    private var accessibilityGranted = false
     private var viewer = "A paired device"
     /// The device holding control, by the label its lease came with. Named on
     /// the notice only while that lease is live.
@@ -513,7 +514,8 @@ final class PhysicalScreenSession: NSObject {
         guard !ended, let target else { return }
         guard let consent = PhysicalScreenConsent.read(path: consentPath) else { return end("revoked") }
         guard !changingDisplay else { return }
-        if fit != nil && (!consent.control || PhysicalScreenMode.sessionLocked() || !AXIsProcessTrusted()) {
+        let nowAccessible = AXIsProcessTrusted()
+        if fit != nil && (!consent.control || PhysicalScreenMode.sessionLocked() || !nowAccessible) {
             return end("revoked")
         }
         guard let current = locate(target) else { return end("target_lost") }
@@ -526,8 +528,9 @@ final class PhysicalScreenSession: NSObject {
         // A window dragged to another display is captured from that one.
         let movedDisplay = current.display != targetDisplay
         let movedWindow = current.frame.origin != frame.origin
-        let changed = resized || nowLocked != locked
-        if nowLocked || !consent.control || !AXIsProcessTrusted() {
+        let changed = resized || nowLocked != locked || nowAccessible != accessibilityGranted
+        accessibilityGranted = nowAccessible
+        if nowLocked || !consent.control || !nowAccessible {
             leases.clear(laneId: Self.leaseKey)
         }
         if resized || movedDisplay || leases.lease(forLane: Self.leaseKey)?.isValid(now: Date()) != true {
@@ -561,6 +564,7 @@ final class PhysicalScreenSession: NSObject {
             "scale": .double(scale),
             "name": targetName.map { .string($0) } ?? .null,
             "locked": .bool(locked),
+            "accessibilityGranted": .bool(accessibilityGranted),
             "systemAudioAvailable": .bool(capture.supportsAudio),
             "displayMode": .string(fit?.route.valid == true ? "virtual" : "shared"),
         ]
@@ -751,6 +755,7 @@ final class PhysicalScreenSession: NSObject {
             options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
             reason: "Sharing this screen with a paired device"
         )
+        accessibilityGranted = AXIsProcessTrusted()
         startChecks()
         return try snapshot()
     }
