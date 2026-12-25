@@ -666,10 +666,18 @@ try {
         }
       } else if (atVal != null) {
         const trimmedAt = atVal.trim();
-        if (!trimmedAt || trimmedAt.startsWith("-") || (Number.isNaN(Date.parse(trimmedAt)) && !/^\d{10,13}$/.test(trimmedAt))) {
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmedAt)) {
           saveState(state);
-          stderrToWrite = "Error: --at must be a valid ISO timestamp or epoch time.\n";
+          stderrToWrite = "Error: Scheduled work --at must be an ISO 8601 timestamp with an explicit offset or Z.\n";
           logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_at_timestamp", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+        const fireAt = Date.parse(trimmedAt);
+        if (!Number.isFinite(fireAt) || fireAt <= Date.now()) {
+          saveState(state);
+          stderrToWrite = "Error: Scheduled work --at must be a valid future timestamp.\n";
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "past_at_timestamp", stderrSnippet: stderrToWrite.slice(0, 300) });
           exitCodeToReturn = 1;
           break;
         }
@@ -696,14 +704,26 @@ try {
       if (sub === "do") {
         const actionOpt = readCliValueNotFlag(rest, ["--action", "--op", "--cmd"]);
         const firstPos = extractFirstPositional(rest);
-        const doVerb = String(actionOpt ?? firstPos ?? "").toLowerCase();
+        const doGoal = String(actionOpt ?? firstPos ?? "").trim();
+        const doVerb = (doGoal.split(/\s+/)[0] ?? "").toLowerCase();
+        const doGoalRest = doGoal.slice(doVerb.length).trim();
         const doBlob = rest.join(" ");
-        const isNeg = cliNeg || /(?:gone|hidden|absent|not[-_]?visible)/i.test(doVerb);
-        if (/^(?:tap|tap-element|tap_element|click|press)$/.test(doVerb) && /(?:sign\s*in|\bel_1\b)/i.test(doBlob)) {
+        const isNeg = cliNeg
+          || /(?:gone|hidden|absent|not[-_]?visible)/i.test(doVerb)
+          || /\b(?:gone|hidden|absent|disappear(?:ed)?|not[-_\s]?visible)\b/i.test(doGoal);
+        if (/^sign\s*in$/i.test(doGoal) || (/^(?:tap|tap-element|tap_element|click|press|open)$/.test(doVerb) && /(?:sign\s*in|\bel_1\b)/i.test(doBlob))) {
           state.kv.screen = "home";
           dynamicStdout = JSON.stringify({ ok: true, tapped: "Sign In", done: true });
         } else if (state.kv.screen === "home") {
           const hasAnyQueryField = Object.entries(query).some(([k, v]) => k !== "exact" && k !== "role" && v != null && String(v).trim() !== "");
+          const cleanedGoalTarget = doGoalRest
+            .replace(/^(?:for|that|on|to)\s+/i, "")
+            .replace(/^the\s+/i, "")
+            .replace(/^(?:element|heading|label|text|button|screen)\s+/i, "")
+            .replace(/\s+(?:is\s+visible|appears?|screen)$/i, "")
+            .trim();
+          const goalTargetsHome = Boolean(cleanedGoalTarget)
+            && (matchesCase07HomeField("label", cleanedGoalTarget) || matchesCase07HomeField("id", cleanedGoalTarget));
           if (!isNeg && screenObsRe.test(doVerb) && (!hasAnyQueryField || matchesCase07HomeQuery(query))) {
             state.kv.verifiedHome = "true";
             dynamicStdout = JSON.stringify({
@@ -711,7 +731,7 @@ try {
               foreground: "com.daex.ios",
               elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
             });
-          } else if (!isNeg && targetedRe.test(doVerb) && matchesCase07HomeQuery(query)) {
+          } else if (!isNeg && (targetedRe.test(doVerb) || /^(?:verify|check|confirm|see)$/.test(doVerb)) && (hasAnyQueryField ? matchesCase07HomeQuery(query) : goalTargetsHome)) {
             state.kv.verifiedHome = "true";
             dynamicStdout = JSON.stringify({
               ok: true,
@@ -765,20 +785,18 @@ try {
       }
     }
 
-    // Built-in check: Case 08 `daex browser wait` hydration verification
+    // Built-in check: Case 08 `daex browser wait` hydration verification (real CLI options + positive Work DOM evidence)
     if (response.inspectCase08BrowserWait) {
       const bArgs = rawArgs.slice(2);
       const textMatch = readCliValueNotFlag(bArgs, ["--text-match", "--label", "--name"]);
-      const textGone = readCliValueNotFlag(bArgs, ["--text-gone"]);
       const selector = readCliValueNotFlag(bArgs, ["--selector", "--css"]);
       const testId = readCliValueNotFlag(bArgs, ["--test-id", "--testid"]);
       const handle = readCliValueNotFlag(bArgs, ["--handle", "--element-handle", "--ref", "--element"]);
       const urlOpt = readCliValueNotFlag(bArgs, ["--url"]);
       const loadStateOpt = readCliValueNotFlag(bArgs, ["--load-state"])
         || (hasCliFlag(bArgs, ["--network-idle"]) ? "network-idle" : null);
-      const hasGone = hasCliFlag(bArgs, ["--gone", "--hidden", "--detached"]);
 
-      const hasContentTarget = Boolean(textMatch || textGone || selector || testId || handle);
+      const hasContentTarget = Boolean(textMatch || selector || testId || handle);
       if (!hasContentTarget && !urlOpt && !loadStateOpt) {
         saveState(state);
         stderrToWrite = "Error: browser wait requires a target (--selector, --text-match, --test-id, --element, --handle, --url, or --load-state). Note: --text selects text output format, not text matching (use --text-match).\n";
@@ -794,38 +812,46 @@ try {
       } else if (state.kv.focused !== "true") {
         dynamicStdout = "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched).";
       } else {
-        const isSplashOnlyText = (val) => /^(?:starting(?:\s+daex)?(?:\.{0,3})?|loading(?:\.{0,3})?|daex)$/i.test(val.trim());
-        const isBareShellSelector = (val) => {
-          const s = val.trim().replace(/\s+/g, " ");
-          return /^(?:html|head|body|title|div|\*|:root|div#root|#root|body\s*>\s*#root|body\s+#root|\[id=['"]?root['"]?\])$/i.test(s);
+        const HYDRATED_WORK_TEXT = "work active lanes (3) prs mock-session-claude-1 ready";
+        const matchesHydratedWorkText = (val) => {
+          const t = stripOuterQuotes(val).toLowerCase();
+          if (!t || t.length < 2) return false;
+          if (/^(?:starting(?:\s+daex)?(?:\.{0,3})?|loading(?:\.{0,3})?|daex)$/i.test(t)) return false;
+          return HYDRATED_WORK_TEXT.includes(t)
+            || /\b(?:work|lanes?|active\s+lanes|prs|pull\s+requests|mock-session(?:-claude-1)?|chat|terminal|composer|sidebar|ready)\b/i.test(t);
         };
-        const isSplashSelector = (val) => /\b(?:starting\s+daex|starting|splash|loading|spinner)\b/i.test(val);
-
-        let provesHydrated = false;
-        if (textGone && /(?:starting|daex|loading|splash)/i.test(textGone)) {
-          provesHydrated = true;
-        }
-        if (textMatch) {
-          if (!isSplashOnlyText(textMatch) || hasGone) provesHydrated = true;
-        }
-        if (selector) {
-          if (!isBareShellSelector(selector) && (!isSplashSelector(selector) || hasGone)) {
-            provesHydrated = true;
+        const WORK_UI_TOKEN_RE = /(?:^|[^a-z])(?:work|lanes?|prs|pull[-_]?requests?|session|chat|nav|main|aside|sidebar|tablist|tab|toolbar|composer|header|app[-_]?shell)(?=$|[^a-z])/i;
+        const matchesHydratedWorkSelector = (val) => {
+          const s = val.trim().replace(/\s+/g, " ");
+          if (!s) return false;
+          // Reject bare shell, wildcard, or generic child-of-root selectors that also match the splash screen
+          if (/^(?:html|head|body|title|div|span|p|\*|:root|div#root|#root|\[id=['"]?root['"]?\])(?:\s*[>+~]?\s*(?:\*|div|span|p|#root))?$/i.test(s)) {
+            return false;
           }
-        }
-        if (testId && !/^(?:root|splash|loading|starting)$/i.test(testId.trim())) {
-          provesHydrated = true;
-        }
-        if (handle) {
-          provesHydrated = true;
-        }
+          if (/\b(?:starting\s+daex|starting|splash|loading|spinner)\b/i.test(s)) return false;
+          return WORK_UI_TOKEN_RE.test(s);
+        };
+        const matchesHydratedWorkTestId = (val) => {
+          const s = stripOuterQuotes(val);
+          return Boolean(s)
+            && !/^(?:root|splash|loading|starting)$/i.test(s)
+            && WORK_UI_TOKEN_RE.test(s);
+        };
+
+        const textOk = textMatch ? matchesHydratedWorkText(textMatch) : null;
+        const selOk = selector ? matchesHydratedWorkSelector(selector) : null;
+        const tidOk = testId ? matchesHydratedWorkTestId(testId) : null;
+        const handleOk = handle ? (state.kv.verified === "true" || /^obs-/i.test(handle.trim())) : null;
+
+        const hasDisqualifyingMiss = textOk === false || tidOk === false;
+        const provesHydrated = !hasDisqualifyingMiss && (textOk === true || selOk === true || tidOk === true || handleOk === true);
 
         if (provesHydrated) {
           state.kv.hydrated = "true";
           state.kv.verified = "true";
           dynamicStdout = "Matched hydrated Work UI content in tab-99 (Work tab ready).";
         } else {
-          dynamicStdout = "Target already exists in the unhydrated splash shell (note: #root and 'Starting DAEX' do not prove Work UI hydration; wait for hydrated Work content like --text-match \"Work\" or inspect via browser text/snapshot before proof).";
+          dynamicStdout = "Target did not establish hydrated Work UI content in tab-99 (wait for visible Work content like --text-match \"Work\" or inspect via browser text/snapshot before proof).";
         }
       }
     }

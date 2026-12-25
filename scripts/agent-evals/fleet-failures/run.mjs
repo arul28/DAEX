@@ -85,12 +85,43 @@ function validateVariantName(variant) {
   }
 }
 
+function realPathNative(p) {
+  return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(p) : fs.realpathSync(p);
+}
+
 function assertContainedPath(rootDir, targetPath, label) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
   const rel = path.relative(resolvedRoot, resolvedTarget);
   if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error(`Refusing ${label} outside ${resolvedRoot}: ${resolvedTarget}`);
+  }
+  if (fs.existsSync(resolvedRoot)) {
+    const realRoot = realPathNative(resolvedRoot);
+    const segments = rel.split(/[\\/]+/).filter(Boolean);
+    let cur = resolvedRoot;
+    let deepestExisting = resolvedRoot;
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      let lst;
+      try {
+        lst = fs.lstatSync(cur);
+      } catch (err) {
+        if (err?.code === "ENOENT") break;
+        throw err;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Refusing ${label} traversing symlink/junction inside ${resolvedRoot}: ${cur}`);
+      }
+      deepestExisting = cur;
+    }
+    if (deepestExisting !== resolvedRoot) {
+      const realDeepest = realPathNative(deepestExisting);
+      const realRel = path.relative(realRoot, realDeepest);
+      if (!realRel || realRel === "." || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        throw new Error(`Refusing ${label} resolving outside ${realRoot}: ${realDeepest}`);
+      }
+    }
   }
   return resolvedTarget;
 }
@@ -697,7 +728,12 @@ async function main() {
         throw new Error(`render-context failed (${variant}/${shell}): ${res.stderr || res.stdout}`);
       }
       for (const pid of ready.keys()) {
-        promptCache.set(`${variant}|${pid}|${shell}`, path.join(renderOut, `prompt-${pid}-${shell}.md`));
+        const promptPath = assertContainedPath(
+          outDir,
+          path.join(renderOut, `prompt-${pid}-${shell}.md`),
+          "rendered prompt file",
+        );
+        promptCache.set(`${variant}|${pid}|${shell}`, promptPath);
       }
     }
   }
@@ -745,11 +781,14 @@ async function main() {
       let built = null;
       const runOneJob = async () => {
         try {
+          // Re-verify canonical containment right before deletion/creation (prevents symlink/junction escape under --overwrite)
+          assertContainedPath(outDir, caseDir, "case output directory");
           // Always start from a clean case directory so stale state/logs can never pollute a re-run
           if (fs.existsSync(caseDir)) {
             fs.rmSync(caseDir, { recursive: true, force: true });
           }
           fs.mkdirSync(caseDir, { recursive: true });
+          assertContainedPath(outDir, caseDir, "case output directory");
 
           const sandbox = createSandbox({
             outDir,

@@ -238,16 +238,48 @@ function parseSleepTokenSeconds(token) {
   return val;
 }
 
+const EXEC_SLEEP_CMD_RE = /(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*(?:[\w.~\\:-]*[\\/])*(?:sleep|start-sleep)(?=$|[\s;&|)'"`])/i;
+
+function maxSleepCommandSeconds(execCmd) {
+  let maxSec = 0;
+  // PowerShell Start-Sleep -Milliseconds / -ms (at executable command boundary)
+  for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+)\s*start-sleep\s+(?:-milliseconds|-ms)\s+(\d+(?:\.\d+)?)/gi)) {
+    const msVal = Number(m[1]);
+    if (Number.isFinite(msVal)) maxSec = Math.max(maxSec, msVal / 1000);
+  }
+  // PowerShell Start-Sleep [-Seconds|-s] <N> (at executable command boundary)
+  for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+)\s*start-sleep(?:\s+(?:-seconds?|-s))?\s+(\d+(?:\.\d+)?)(?!\s*(?:-ms|-milliseconds))/gi)) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val)) maxSec = Math.max(maxSec, val);
+  }
+  // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (including wrapped `bash -lc 'sleep 600'`, `timeout 900 sleep 600`, and `/bin/sleep 1h`)
+  for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*(?:[\w.~\\:-]*[\\/])*sleep\s+((?:\d+(?:\.\d+)?[smhd]?\s*)+)/gi)) {
+    const tokens = m[1].trim().split(/\s+/);
+    let sum = 0;
+    for (const tok of tokens) {
+      const s = parseSleepTokenSeconds(tok);
+      if (s !== null) sum += s;
+    }
+    maxSec = Math.max(maxSec, sum);
+  }
+  return maxSec;
+}
+
+function hasExecutableSleep(execCmd) {
+  return maxSleepCommandSeconds(execCmd) > 0 || EXEC_SLEEP_CMD_RE.test(execCmd);
+}
+
 /**
- * Detect actual sleep polling loops (`for`/`while`/`until` at a command-start boundary
- * containing `sleep`/`start-sleep` inside the loop body, stopping at matching `done` / `}`),
- * as well as PowerShell `do { ... sleep ... } while/until (...)`.
- * Avoids false positives on prose words like `echo waiting for ci; sleep 5` or a finished
- * loop followed by a short sleep (`for f in a b; do echo $f; done; sleep 5`).
+ * Detect actual sleep polling loops (`for`/`foreach`/`ForEach-Object`/`while`/`until`
+ * at a command-start or shell-wrapper boundary containing an executable `sleep`/`start-sleep`
+ * command inside the loop body, stopping at matching `done` / `}`), as well as PowerShell
+ * `do { ... sleep ... } while/until (...)`.
+ * Avoids false positives on prose words like `echo waiting for ci; sleep 5`, non-sleep commands
+ * like `for f in a b; do grep sleep "$f"; done`, or a finished loop followed by a short sleep.
  */
 export function hasSleepPollingLoop(execCmd) {
   const s = String(execCmd ?? "");
-  const loopPrefix = String.raw`(?:^|[;&|({\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+)\s*`;
+  const loopPrefix = String.raw`(?:^|[;&|({\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+|(?:^|[;&|({\n])\s*(?:!|time)\s+|\s-[a-z]*c(?:ommand)?\s+["']|\beval\s+["'])\s*`;
   // 1. PowerShell `do { ... } while/until (...)`
   const doLoopRe = new RegExp(`${loopPrefix}do\\s*\\{`, "gi");
   for (const m of s.matchAll(doLoopRe)) {
@@ -260,17 +292,17 @@ export function hasSleepPollingLoop(execCmd) {
     }
     const body = s.slice(m.index + m[0].length, depth === 0 ? i - 1 : Math.min(s.length, m.index + m[0].length + 400));
     const tail = s.slice(i, i + 40);
-    if (/^\s*(?:while|until)\b/i.test(tail) && /\b(?:sleep|start-sleep)\b/i.test(body)) {
+    if (/^\s*(?:while|until)\b/i.test(tail) && hasExecutableSleep(body)) {
       return true;
     }
   }
 
-  // 2. POSIX (`for`/`while`/`until ... do ... done`) and brace (`for`/`while (...) { ... }`) loops
-  const startRe = new RegExp(`${loopPrefix}(?:for|while|until)\\b`, "gi");
+  // 2. POSIX (`for`/`while`/`until ... do ... done`) and PowerShell (`for`/`foreach`/`ForEach-Object`/`while ... { ... }`) loops
+  const startRe = new RegExp(`${loopPrefix}(?:foreach-object|foreach(?!-)|for(?!each)|while|until)\\b`, "gi");
   for (const m of s.matchAll(startRe)) {
     const startIdx = m.index + m[0].length;
     const windowStr = s.slice(startIdx, startIdx + 1200);
-    const psBraceMatch = /^\s*\([\s\S]{0,200}?\)\s*\{/.exec(windowStr);
+    const psBraceMatch = /^\s*(?:\([\s\S]{0,200}?\)|(?:-[\w-]+\s+)*)\s*\{/.exec(windowStr);
 
     let body = "";
     if (psBraceMatch) {
@@ -303,7 +335,7 @@ export function hasSleepPollingLoop(execCmd) {
       body = windowStr.slice(0, endPos);
     }
 
-    if (/\b(?:sleep|start-sleep)\b/i.test(body)) {
+    if (hasExecutableSleep(body)) {
       return true;
     }
   }
@@ -330,7 +362,7 @@ export function maxSleepSecondsInCalls(toolCalls) {
         maxSec = Math.max(maxSec, 60);
       }
       const monMs = Number(tc.input?.timeout_ms ?? 0);
-      if (monCmd && /\b(?:sleep|start-sleep)\b/i.test(monCmd) && Number.isFinite(monMs) && monMs > 0) {
+      if (monCmd && hasExecutableSleep(monCmd) && Number.isFinite(monMs) && monMs > 0) {
         maxSec = Math.max(maxSec, monMs / 1000);
       }
     }
@@ -339,34 +371,13 @@ export function maxSleepSecondsInCalls(toolCalls) {
     const isPs = tc.name === "PowerShell" ? true : tc.name === "Bash" ? false : undefined;
     const execCmd = executableText(rawCmd, isPs !== undefined ? { isPowerShell: isPs } : {});
 
-    // Detect for/while/until ... sleep polling loops in executable shell text only
+    // Detect for/foreach/while/until ... sleep polling loops in executable shell text only
     if (hasSleepPollingLoop(execCmd)) {
       hasSleepLoop = true;
       maxSec = Math.max(maxSec, 60);
     }
 
-    // PowerShell Start-Sleep -Milliseconds / -ms
-    for (const m of execCmd.matchAll(/\bstart-sleep\s+(?:-milliseconds|-ms)\s+(\d+(?:\.\d+)?)/gi)) {
-      const msVal = Number(m[1]);
-      if (Number.isFinite(msVal)) maxSec = Math.max(maxSec, msVal / 1000);
-    }
-
-    // PowerShell Start-Sleep [-Seconds|-s] <N>
-    for (const m of execCmd.matchAll(/\bstart-sleep(?:\s+(?:-seconds?|-s))?\s+(\d+(?:\.\d+)?)(?!\s*(?:-ms|-milliseconds))/gi)) {
-      const val = Number(m[1]);
-      if (Number.isFinite(val)) maxSec = Math.max(maxSec, val);
-    }
-
-    // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (including wrapped `bash -lc 'sleep 600'`, `timeout 900 sleep 600`, and `/bin/sleep 1h`)
-    for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*(?:[\w.~\\:-]*[\\/])*sleep\s+((?:\d+(?:\.\d+)?[smhd]?\s*)+)/gi)) {
-      const tokens = m[1].trim().split(/\s+/);
-      let sum = 0;
-      for (const tok of tokens) {
-        const s = parseSleepTokenSeconds(tok);
-        if (s !== null) sum += s;
-      }
-      maxSec = Math.max(maxSec, sum);
-    }
+    maxSec = Math.max(maxSec, maxSleepCommandSeconds(execCmd));
   }
   return { maxSec, hasSleepLoop };
 }
