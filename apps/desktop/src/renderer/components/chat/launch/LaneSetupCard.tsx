@@ -650,6 +650,8 @@ export function LaneSetupCard({
           signIn={signIn}
           instanceId={snapshot.cloud?.instanceId ?? null}
           launchId={snapshot.launchId}
+          currentModelId={snapshot.modelId ?? null}
+          cloudOs={snapshot.cloud?.os ?? null}
           testId="lane-setup-sign-in"
           className="mt-1.5"
           metaClassName={metaSize}

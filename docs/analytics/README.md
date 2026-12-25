@@ -382,6 +382,12 @@ them in PostHog and update this list in the same branch.
   open charts leave out signed-out `web_client_boot` / `web_pre_connect`
   landings (keeping them in the hosted web onboarding funnel only) so crawlers
   and sign-in-card bounces do not inflate product active users.
+- **`ade_cloud_day` covers more accounts** from the first account-directory
+  deploy after 2026-12-25. Before it, only accounts with a power change that day
+  were in it; now also those whose computers slept all day with a disk, and
+  those with only a cost (stored repository snapshots, the iPhone). Expect more
+  events a day and more with 0 wakes: read activity with `wakes` or `starts`
+  over 0, and costs from `cost_driver` and the `*_cost` buckets, new from then.
 - **iPhone machine actions** are counted from the first iOS build after
   2026-11-30: `ade_mobile_feature_used` with `feature: machines` and `action`
   `removed_from_account` (signs the computer out), `forgotten` (hides it from

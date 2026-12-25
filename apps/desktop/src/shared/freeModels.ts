@@ -107,13 +107,52 @@ export function isAdSupportedFreeModelId(modelId: string | null | undefined): bo
   return Boolean(id) && freeModelEntry({ id: id! })?.badge === "ad-supported";
 }
 
+/** A free model from OpenCode Zen's free tier (no account, no key, no sponsored cards). */
+export function isOpenCodeZenFreeModel(model: FreeModelCandidate): boolean {
+  return freeModelEntry(model)?.source === "opencode-zen";
+}
+
+/** Registry id or OpenCode `<provider>/<model>` id belonging to OpenCode Zen's free tier. */
+export function isOpenCodeZenFreeModelId(modelId: string | null | undefined): boolean {
+  const id = modelId?.trim();
+  if (!id) return false;
+  if (isOpenCodeZenFreeModel({ id })) return true;
+  const slash = id.indexOf("/");
+  if (slash <= 0 || slash === id.length - 1 || id.includes("/", slash + 1)) return false;
+  return isOpenCodeZenFreeModel({ id, openCodeProviderId: id.slice(0, slash), openCodeModelId: id.slice(slash + 1) });
+}
+
+/**
+ * Pick a healthy live OpenCode Zen free model from `listedModelIds`, skipping
+ * any excluded ids (such as models that just failed with `model_unavailable` or
+ * `rate_limit`), honoring `preferred` first and falling back to active `*-free`
+ * catalog models ahead of hardcoded legacy aliases.
+ */
+export function pickOpenCodeZenFallbackModelId(
+  listedModelIds: readonly string[],
+  options?: {
+    exclude?: Iterable<string>;
+    preferred?: readonly string[];
+  },
+): string | null {
+  const excluded = new Set(Array.from(options?.exclude ?? [], (id) => id.trim()).filter(Boolean));
+  const candidates = listedModelIds.filter((id) => isOpenCodeZenFreeModelId(id) && !excluded.has(id.trim()));
+  if (candidates.length === 0) return null;
+  const preferred = options?.preferred ?? getFreeModelDefaultIds();
+  for (const id of preferred) {
+    if (candidates.includes(id)) return id;
+  }
+  const suffixFree = candidates.find((id) => id.endsWith("-free"));
+  return suffixFree ?? candidates[0] ?? null;
+}
+
 /**
  * The free model a new chat starts on when nothing is signed in: the first of
  * `preferred` (the model manifest's `defaults.free`) that is listed now, else
- * the first listed free model. Zen's free models come and go, so a preferred
- * id that left the list never strands a new person on a model that is gone.
- * Ad-supported models are never picked here: their chats show cards, which
- * the person agrees to when they pick one themselves.
+ * the first listed free model (preferring live `*-free` models). Zen's free
+ * models come and go, so a preferred id that left the list never strands a new
+ * person on a model that is gone. Ad-supported models are never picked here:
+ * their chats show cards, which the person agrees to when they pick one themselves.
  */
 export function pickFreeDefaultModelId(
   freeModelIds: readonly string[],
@@ -123,7 +162,8 @@ export function pickFreeDefaultModelId(
   for (const id of preferred) {
     if (candidates.includes(id)) return id;
   }
-  return candidates[0] ?? null;
+  const suffixFree = candidates.find((id) => id.endsWith("-free"));
+  return suffixFree ?? candidates[0] ?? null;
 }
 
 /**
@@ -233,5 +273,9 @@ export function cloudChatFreeDefaultModelId(input: {
 export function zenFreeDefaultModelId(listedModelIds: readonly string[]): string | null {
   return pickFreeDefaultModelId(listedModelIds.filter((id) => isFreeModelId(id)), getFreeModelDefaultIds());
 }
+
+export const OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL = "opencode_zen_free_rate_limited";
+export const OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL = "opencode_zen_free_allowance";
+export const OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL = "opencode_zen_free_unavailable";
 
 export { FREE_MODEL_FALLBACK_DEFAULT_ID, getFreeModelDefaultIds } from "./modelRegistry";

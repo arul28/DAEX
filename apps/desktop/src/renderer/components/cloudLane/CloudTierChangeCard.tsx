@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ArrowRight } from "@phosphor-icons/react";
-import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../shared/adeCloud";
+import { cloudCatalogOf, cloudHoursLeftMilli, idleDaysAfterGrowSentence, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneTierTiming } from "../../../shared/cloudLaneLife";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
@@ -292,6 +292,8 @@ export function CloudTierChangeCard({
   // The disk to grow to with the resize: none until the person picks one (a disk-only grow starts at the next step).
   const [growTo, setGrowTo] = useState<number | null>(null);
   const growDiskGb = growTo != null && diskGrow.choices.includes(growTo) ? growTo : diskMode ? diskGrow.choices[0] ?? null : null;
+  // A bigger disk can shorten how long the computer may go unused: said before the grow, not after.
+  const idleNote = account && currentDiskGb != null && growDiskGb != null ? idleDaysAfterGrowSentence(account.plan, currentDiskGb, growDiskGb) : null;
   // Something to start: a new size, or (disk only) a bigger disk at this size.
   const startable = diskMode ? growDiskGb != null : changed;
   const android = to && changed && from?.type !== to.type
@@ -350,6 +352,7 @@ export function CloudTierChangeCard({
           currentDiskGb={currentDiskGb}
           choices={diskGrow.choices}
           growDiskGb={growDiskGb}
+          idleNote={idleNote}
           onGrowTo={setGrowTo}
           onSizes={onShowSizes ?? null}
         />
@@ -420,6 +423,7 @@ export function CloudTierChangeCard({
             </>
           ) : null}
           {android ? (<><dt>Android</dt><dd style={android.fits ? undefined : { color: noticeTone("warning").text }}>{android.sentence}</dd></>) : null}
+          {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
           <dt>Wait</dt><dd>{waitText(move)}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
         </dl>
       ) : null}
@@ -467,6 +471,7 @@ function DiskOnlyFacts({
   currentDiskGb,
   choices,
   growDiskGb,
+  idleNote,
   onGrowTo,
   onSizes,
 }: {
@@ -477,6 +482,8 @@ function DiskOnlyFacts({
   currentDiskGb: number | null;
   choices: readonly number[];
   growDiskGb: number | null;
+  /** How much sooner the idle cleanup comes with the disk picked, when it does. */
+  idleNote: string | null;
   onGrowTo: (gb: number) => void;
   onSizes: (() => void) | null;
 }) {
@@ -510,6 +517,7 @@ function DiskOnlyFacts({
           </button>
         ) : null}
       </dd>
+      {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
       <dt>Wait</dt><dd>{tierChangeDiskOnlyWait(resting)}</dd>
     </dl>
   );

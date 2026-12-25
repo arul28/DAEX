@@ -21,7 +21,7 @@ import { runAdeCloudAccountCall } from "../../../shared/adeCloud/accountCalls";
 import type { CloudAlwaysAllowState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
-import { launchFreeModelVia, type AccountCloudLaunchesBridge } from "../../../shared/accountCloudLaunches";
+import { launchFreeModelVia, launchSwitchModelVia, type AccountCloudLaunchesBridge } from "../../../shared/accountCloudLaunches";
 import type { BrowserAccountClient } from "../account/client";
 import { webAccountCloudApi, type WebCloudApiHost } from "../account/cloudApi";
 import type { CloudAccessIpcAnswer } from "../../../shared/adeCloudMachine";
@@ -631,6 +631,11 @@ export function createWebCloudNamespace(
       const api = webAccountCloudApi(accountClient);
       if (!api) throw new Error("Account sign-in isn't configured for this web client.");
       return await launchFreeModelVia(api, launchId);
+    },
+    launchSwitchModel: async ({ launchId, provider, modelId }) => {
+      const api = webAccountCloudApi(accountClient);
+      if (!api) throw new Error("Account sign-in isn't configured for this web client.");
+      return await launchSwitchModelVia(api, { launchId, provider, modelId });
     },
     // A lane's computer, all through the account server (no computer of the person's needed).
     laneLife: (async ({ method, args }: { method: string; args?: unknown }) => {

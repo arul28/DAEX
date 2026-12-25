@@ -14,6 +14,7 @@ import {
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   isFreeModelId,
   pickFreeDefaultModelId,
+  pickOpenCodeZenFallbackModelId,
 } from "../../../shared/freeModels";
 import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
 import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus, LaneSummary } from "../../../shared/types";
@@ -292,6 +293,8 @@ function resolveHomeDefaultModel(args: {
       );
       if (localFree) return localFree;
     }
+    const zenFallback = pickOpenCodeZenFallbackModelId(listedIds);
+    if (zenFallback) return zenFallback;
     if (listedIds.includes(FREE_MODEL_FALLBACK_DEFAULT_ID)) return FREE_MODEL_FALLBACK_DEFAULT_ID;
     if (!preferFreeDefault) return "";
   }
