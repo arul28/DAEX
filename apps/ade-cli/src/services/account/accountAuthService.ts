@@ -449,6 +449,19 @@ export type AccountActionDomainService = {
 };
 
 /**
+ * Whose session it is while `getStatus()` gives no account: the account of an
+ * expired session, null after a sign-out, undefined when nobody can say (the
+ * store can't be read).
+ */
+export function absentAccountUserId(
+  service: Pick<AccountAuthService, "getStatus" | "getExpiredSessionUserId">,
+): string | null | undefined {
+  const { sessionState } = service.getStatus();
+  if (sessionState === "signed_out") return null;
+  return (sessionState === "expired" && service.getExpiredSessionUserId?.()) || undefined;
+}
+
+/**
  * The signed-in account's access token, or `null` when there is no session to
  * ask. Unlike `getSignedInAccountAccessToken`, a refresh that fails while
  * signed in THROWS: a caller that retries on its own (the machine publisher)

@@ -1191,12 +1191,13 @@ describe("linearCredentialService OAuth token refresh", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("does not refresh a Linear grant owned by another machine", async () => {
+  it("does not refresh a Linear grant owned by another machine, also after the DAEX session expired", async () => {
     const fetchImpl = vi.fn(async () => okResponse({ access_token: "at_stolen" }));
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refresh-owner-"));
     withGitRemote(root);
     const expiresAt = new Date(Date.now() + 30_000).toISOString();
     const vault = createVaultMock();
+    const account = { userId: "account-a" as string | null };
     vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", new Date().toISOString())] } as never);
     vault.get.mockResolvedValue({
       ok: true,
@@ -1208,7 +1209,7 @@ describe("linearCredentialService OAuth token refresh", () => {
       credentialStore: new MemoryCredentialStore(),
       fetchImpl: fetchImpl as unknown as typeof fetch,
       getAccountVault: () => vault as never,
-      getAccountUserId: () => "account-a",
+      getAccountUserId: () => account.userId,
       getDeviceId: () => "this-device",
     });
     service.setOAuthToken({
@@ -1218,6 +1219,8 @@ describe("linearCredentialService OAuth token refresh", () => {
     });
 
     await service.ensureFreshToken();
+    account.userId = null;
+    await service.ensureFreshToken({ force: true });
 
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(service.getToken()).toBe("at_old");
