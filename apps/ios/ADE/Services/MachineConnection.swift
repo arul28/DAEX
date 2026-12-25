@@ -1936,6 +1936,7 @@ final class MachineConnection {
       "truncated": String(decoded.truncated),
     ])
     registry.routeSnapshot(decoded, key: key)
+    syncService?.ingestThreadCommentSnapshot(decoded.threadComments, sessionId: sessionId)
     pendingSnapshotSessionIds.remove(sessionId)
     snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
     stalledChatSessionIds.remove(sessionId)
@@ -2040,6 +2041,7 @@ final class MachineConnection {
       "truncated": String(decoded.truncated),
     ])
     registry.routeSnapshot(decoded, key: key)
+    syncService?.ingestThreadCommentSnapshot(decoded.threadComments, sessionId: sessionId)
     pendingSnapshotSessionIds.remove(sessionId)
     snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
     stalledChatSessionIds.remove(sessionId)

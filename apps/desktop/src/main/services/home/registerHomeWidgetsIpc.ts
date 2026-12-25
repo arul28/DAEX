@@ -8,6 +8,7 @@ import { isTrustedAdeRendererSender } from "../ipc/trustedRendererSender";
 import {
   allowBuiltInBrowserBackgroundAudio,
   isBuiltInBrowserWebContents,
+  onBuiltInBrowserMute,
   onBuiltInBrowserWebContents,
 } from "../builtInBrowser/builtInBrowserMediaHooks";
 import { macAppIconDataUrl } from "../apps/macAppIconFile";
@@ -45,8 +46,10 @@ export function connectBrowserToNowPlaying(args: { browserTabIdFor: (wc: WebCont
     browserTabIdFor: args.browserTabIdFor,
     allowBackgroundAudio: allowBuiltInBrowserBackgroundAudio,
     onChange: () => service.notifyChanged(),
+    onHeard: () => service.browserTabHeard(),
   });
   onBuiltInBrowserWebContents((wc) => media.watch(wc));
+  onBuiltInBrowserMute((wc) => media.muteChanged(wc));
   // Tabs restored before this ran.
   for (const wc of webContents.getAllWebContents()) {
     if (isBuiltInBrowserWebContents(wc)) media.watch(wc);

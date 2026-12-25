@@ -124,11 +124,33 @@ func jsString(_ s: String) -> String {
 /// this file) rather than fall back to the shared default store.
 @available(macOS 14.0, *)
 func dataStore(for udf: String) -> WKWebsiteDataStore {
+    WKWebsiteDataStore(forIdentifier: storeIdentifier(for: udf))
+}
+
+func storeIdentifier(for udf: String) -> UUID {
     var bytes = Array(SHA256.hash(data: Data(("ade-music:" + udf).utf8)).prefix(16))
     bytes[6] = (bytes[6] & 0x0F) | 0x50
     bytes[8] = (bytes[8] & 0x3F) | 0x80
-    let uuid = NSUUID(uuidBytes: bytes) as UUID
-    return WKWebsiteDataStore(forIdentifier: uuid)
+    return NSUUID(uuidBytes: bytes) as UUID
+}
+
+/// `--forget-store`: delete the profile of a player ADE no longer has (its
+/// Spotify player, whose folder was `music-player-spotify`), then leave. The
+/// Apple Music profile is refused: its sign-in lives there.
+@available(macOS 14.0, *)
+func forgetStore(for udf: String) -> Never {
+    guard URL(fileURLWithPath: udf).lastPathComponent != "music-player" else {
+        log("forget-store refused: \(udf)")
+        exit(2)
+    }
+    // WebKit crashes when `remove` is the first thing asked of it: this starts it.
+    _ = WKWebsiteDataStore.nonPersistent()
+    WKWebsiteDataStore.remove(forIdentifier: storeIdentifier(for: udf)) { error in
+        if let error { log("forget-store failed: \(error)") }
+        exit(error == nil ? 0 : 7)
+    }
+    RunLoop.main.run()
+    exit(7)
 }
 
 final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
@@ -446,6 +468,11 @@ func runHost() -> Never {
     guard let udf = options.udf, !udf.isEmpty else {
         emit(["event": "hostError", "code": "usage", "error": "--udf is required"])
         exit(2)
+    }
+    if CommandLine.arguments.contains("--forget-store") {
+        // Older systems never had a profile to forget.
+        guard #available(macOS 14.0, *) else { exit(0) }
+        forgetStore(for: udf)
     }
     // ADE supports macOS 12 and the host is built to launch there, but without
     // a per-profile WebKit store dev, installed and test builds would share one

@@ -27,7 +27,7 @@ html:not([data-theme="light"]) .ade-np2 { background: color-mix(in srgb, #111 60
   width: 160%;
   height: 160%;
   object-fit: cover;
-  filter: blur(42px) saturate(1.6) opacity(0.55);
+  opacity: 0.55;
   pointer-events: none;
 }
 .ade-np2::after {
@@ -71,7 +71,6 @@ html:not([data-theme="light"]) .ade-np2 { background: color-mix(in srgb, #111 60
   width: 124%;
   height: 124%;
   object-fit: cover;
-  filter: blur(22px) saturate(1.3) brightness(0.72);
   pointer-events: none;
 }
 .ade-np2-cover-img { display: block; width: 100%; height: 100%; object-fit: contain; }
@@ -270,6 +269,3 @@ html:not([data-theme="light"]) .ade-np2 { background: color-mix(in srgb, #111 60
   .ade-np2-pill { gap: 2px; padding: 3px; }
   .ade-np2-main { gap: 6px; }
 }
-
-/* Spotify artwork stays whole and unblurred, including its compact player. */
-.ade-np2[data-spotify] .ade-np2-cover-fill { display: none; }

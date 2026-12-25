@@ -2,12 +2,12 @@ import React, { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { useNavigate } from "react-router-dom";
 import { ArrowSquareOut, Globe, MusicNotes, Pause, Play, Repeat, RepeatOnce, Shuffle, SkipBack, SkipForward } from "@phosphor-icons/react";
-import { SPOTIFY_APP_NAME, type HomeNowPlayingCommand, type HomeNowPlayingSession, type HomeNowPlayingState } from "../../../../shared/types/homeWidgets";
-import type { MusicRepeatMode } from "../../../../shared/types/music";
+import { type HomeNowPlayingCommand, type HomeNowPlayingSession, type HomeNowPlayingState } from "../../../../shared/types/homeWidgets";
 import { showTabInBrowserTab } from "../../browser/browserTab";
-import { MusicSlider, PlayerIconButton, useMusicArtworkStill } from "../../music/MusicPlayer";
-import { MusicProviderBadge, useMusicProvider } from "../../music/musicProvider";
-import { formatMusicTime, musicActions, useMusicNowPlaying, useMusicPosition, useMusicState } from "../../music/musicStore";
+import { BlurredArt } from "../../music/BlurredArt";
+import { MusicSlider, PlayerIconButton, useMusicCan, useMusicReducedMotion, useMusicSeek, useNextRepeat } from "../../music/MusicPlayer";
+import { MusicProviderBadge } from "../../music/musicProvider";
+import { formatMusicTime, musicActions, useMusicNowPlaying, useMusicState } from "../../music/musicStore";
 import { useWidgetPreview, useWidgetSpan, useWidgetVisible } from "../HomeWidgetGrid";
 import type { HomeWidgetProps } from "../homeWidgetRegistry";
 import "../../music/music.css";
@@ -27,8 +27,8 @@ import { BRAND } from "../../../../shared/brand";
  * best one (a playing ADE player, then a playing tab, then a playing app, then
  * the most recent paused) and lists the rest; a small switcher in the card's
  * top row shows another. That row names the source with its own icon (the
- * app's icon, the site's favicon); ADE's own player is named by the Apple
- * Music badge instead. Main reads the sources only while this card is on
+ * app's icon, the site's favicon); the Music tab's player is named by the Apple
+ * Music badge, or by the Spotify app's icon and name. Main reads the sources only while this card is on
  * screen.
  *
  * The cover keeps its own shape: album art is square, a video's thumbnail is
@@ -132,8 +132,6 @@ function useArtShape(src: string | null): "square" | "wide" {
   return shape;
 }
 
-const NEXT_REPEAT: Record<MusicRepeatMode, MusicRepeatMode> = { 0: 2, 2: 1, 1: 0 };
-
 type CardModel = {
   title: string;
   subtitle: string;
@@ -142,7 +140,7 @@ type CardModel = {
   canPlayPause: boolean;
   canNext: boolean;
   canPrevious: boolean;
-  /** Seek, shuffle and repeat: ADE's own player only. */
+  /** Seek, shuffle and repeat: the Music tab's player only. */
   own: boolean;
   onToggle: () => void;
   onNext: () => void;
@@ -158,20 +156,15 @@ type CardModel = {
 
 /** The scrubber and times for ADE's own player (real seeking). */
 function OwnSeek() {
-  const position = useMusicPosition(500);
-  const duration = useMusicState((s) => s?.playback.duration ?? 0);
-  const [scrub, setScrub] = useState<number | null>(null);
-  const shown = scrub ?? position;
+  const { shown, duration, can, onInput, onCommit, onCancel } = useMusicSeek(useWidgetVisible());
   return (
     <SeekLayout
       fraction={duration > 0 ? shown / duration : 0}
       elapsed={shown}
       duration={duration}
-      onInput={(v) => setScrub(v * duration)}
-      onCommit={(v) => {
-        setScrub(v * duration);
-        void musicActions.seek(v * duration).finally(() => setScrub(null));
-      }}
+      onInput={onInput}
+      onCommit={can ? onCommit : undefined}
+      onCancel={onCancel}
     />
   );
 }
@@ -196,12 +189,14 @@ function SeekLayout({
   duration,
   onInput,
   onCommit,
+  onCancel,
 }: {
   fraction: number;
   elapsed: number;
   duration: number;
   onInput?: (v: number) => void;
   onCommit?: (v: number) => void;
+  onCancel?: () => void;
 }) {
   const disabled = !onCommit || duration <= 0;
   return (
@@ -210,6 +205,7 @@ function SeekLayout({
         value={fraction}
         onInput={onInput ?? (() => {})}
         onCommit={onCommit ?? (() => {})}
+        onCancel={onCancel ?? (() => {})}
         disabled={disabled}
         label="Seek"
         valueText={`${formatMusicTime(elapsed)} of ${formatMusicTime(duration)}`}
@@ -226,6 +222,8 @@ function SeekLayout({
 function OwnModes({ which }: { which: "shuffle" | "repeat" }) {
   const shuffle = useMusicState((s) => Boolean(s?.playback.shuffle));
   const repeat = useMusicState((s) => s?.playback.repeat ?? 0);
+  const nextRepeat = useNextRepeat();
+  if (!useMusicCan(which)) return null;
   if (which === "shuffle") {
     return (
       <PlayerIconButton className="ade-np2-mode" label={shuffle ? "Shuffle on" : "Shuffle"} on={shuffle} onClick={() => void musicActions.setShuffle(!shuffle)}>
@@ -238,7 +236,7 @@ function OwnModes({ which }: { which: "shuffle" | "repeat" }) {
       className="ade-np2-mode"
       label={repeat === 1 ? "Repeat one" : repeat === 2 ? "Repeat all" : "Repeat"}
       on={repeat !== 0}
-      onClick={() => void musicActions.setRepeat(NEXT_REPEAT[repeat])}
+      onClick={() => void musicActions.setRepeat(nextRepeat)}
     >
       {repeat === 1 ? <RepeatOnce size={16} weight="bold" /> : <Repeat size={16} weight={repeat ? "bold" : "regular"} />}
     </PlayerIconButton>
@@ -266,7 +264,7 @@ function Cover({ model, reduced }: { model: CardModel; reduced: boolean }) {
     >
       {artwork ? (
         <>
-          <img className="ade-np2-cover-fill" src={artwork} alt="" aria-hidden draggable={false} />
+          <BlurredArt className="ade-np2-cover-fill" src={artwork} blur={0.07} brightness={0.72} />
           <motion.img
             key={artwork}
             className="ade-np2-cover-img"
@@ -288,12 +286,12 @@ function Cover({ model, reduced }: { model: CardModel; reduced: boolean }) {
 }
 
 function PlayerCard({ model, seek, still, top }: { model: CardModel; seek: React.ReactNode; still: boolean; top: React.ReactNode }) {
-  const reduced = useMusicArtworkStill() || still;
+  const reduced = useMusicReducedMotion() || still;
   return (
     <motion.div
       className="ade-np2-player"
       initial={reduced ? false : { opacity: 0, filter: "blur(10px)" }}
-      animate={{ opacity: 1, filter: "blur(0px)" }}
+      animate={{ opacity: 1, filter: "blur(0px)", transitionEnd: { filter: "none" } }}
       transition={{ duration: 0.3, ease: "easeInOut", delay: 0.1 }}
     >
       <Cover model={model} reduced={reduced} />
@@ -375,7 +373,7 @@ function TopRow({ current, sessions, appleMusic }: { current: HomeNowPlayingSess
       </div>
       {appleMusic ? (
         <button type="button" className="ade-np2-am" aria-label="Open Music" title="Open Music" onClick={musicActions.open}>
-          <MusicProviderBadge linked={false} height={22} />
+          <MusicProviderBadge height={22} />
         </button>
       ) : null}
     </div>
@@ -393,7 +391,7 @@ function IdleState({ onBrowser }: { onBrowser: () => void }) {
         <div className="ade-np2-idle-actions">
           {window.ade?.music ? (
             <button type="button" className="ade-np2-am" aria-label="Open Music" title="Open Music" onClick={musicActions.open}>
-              <MusicProviderBadge linked={false} height={28} />
+              <MusicProviderBadge height={28} />
             </button>
           ) : null}
           <button type="button" className="kit-btn ade-np2-idle-btn" onClick={onBrowser}>
@@ -409,6 +407,8 @@ function IdleState({ onBrowser }: { onBrowser: () => void }) {
 /** ADE's own player, straight from the Music store. */
 function OwnPlayer({ still, top }: { still: boolean; top: React.ReactNode }) {
   const view = useMusicNowPlaying();
+  const canNext = useMusicCan("next");
+  const canPrevious = useMusicCan("previous");
   const np = view.nowPlaying;
   if (!np) return null;
   const model: CardModel = {
@@ -417,8 +417,8 @@ function OwnPlayer({ still, top }: { still: boolean; top: React.ReactNode }) {
     artwork: view.artworkUrl(320),
     playing: view.isPlaying,
     canPlayPause: true,
-    canNext: true,
-    canPrevious: true,
+    canNext,
+    canPrevious,
     own: true,
     onToggle: () => void musicActions.toggle(),
     onNext: () => void musicActions.next(),
@@ -452,9 +452,7 @@ export default function NowPlayingWidget({ item }: HomeWidgetProps) {
   const appIcon = useImageOk(session?.appIcon);
   const shape = useArtShape(artwork);
   // A source with no cover tints the card with its own icon (YouTube red, Spotify green).
-  const provider = useMusicProvider();
-  const spotify = (own && provider === "spotify") || session?.app === SPOTIFY_APP_NAME;
-  const backdrop = spotify ? null : artwork ?? (own ? null : appIcon);
+  const backdrop = artwork ?? (own ? null : appIcon);
   const hasBridge = isAdeAvailable(window.ade?.home?.nowPlaying);
   const top = hasBridge ? <TopRow current={own ? null : session} sessions={sessions} appleMusic={own && Boolean(window.ade?.music)} /> : null;
 
@@ -493,8 +491,7 @@ export default function NowPlayingWidget({ item }: HomeWidgetProps) {
     body = (
       <PlayerCard
         model={model}
-        // Spotify's artwork stays still wherever it comes from (its guidelines).
-        still={still || spotify}
+        still={still}
         top={top}
         seek={<SessionSeek positionMs={session.positionMs} durationMs={session.durationMs} updatedAt={session.updatedAt} playing={playing} ticking={visible && !preview} />}
       />
@@ -505,7 +502,6 @@ export default function NowPlayingWidget({ item }: HomeWidgetProps) {
     <section
       className="kit-card ade-home-card ade-np2"
       aria-label="Now playing"
-      data-spotify={spotify || undefined}
       data-size={item.size}
       data-wide={span.w >= 2 || undefined}
       data-art={shape}
@@ -513,7 +509,7 @@ export default function NowPlayingWidget({ item }: HomeWidgetProps) {
       data-playing={playing || undefined}
       data-still={still ? "true" : undefined}
     >
-      {backdrop && !idle ? <img className="ade-np2-backdrop" src={backdrop} alt="" aria-hidden /> : null}
+      {backdrop && !idle ? <BlurredArt className="ade-np2-backdrop" src={backdrop} blur={0.08} /> : null}
       {body}
     </section>
   );

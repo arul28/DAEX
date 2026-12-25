@@ -65,7 +65,8 @@
     "validate:win:release": "node ./scripts/validate-win-artifacts.mjs --mode=release",
     "validate:win:release:signed": "node ./scripts/validate-win-artifacts.mjs --mode=release --require-signed",
     "release:mac:local": "node ./scripts/release-mac-local.mjs",
-    "typecheck": "node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit",
+    "types:phosphor": "node ./scripts/phosphor-types.mjs",
+    "typecheck": "node ./scripts/phosphor-types.mjs --check && node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run",
     "test:integration": "vitest run .integration.test --passWithNoTests",
@@ -533,7 +534,7 @@
       "extendInfo": {
         "LSHasLocalizedDisplayName": true,
         "NSAppSleepDisabled": true,
-        "NSAppleEventsUsageDescription": "DAEX launches agent terminals that can use local app automation through Codex Computer Use.",
+        "NSAppleEventsUsageDescription": "DAEX controls the apps you connect, such as Spotify, Music and Messages, and lets your agents use Mac apps when you ask them to.",
         "NSMicrophoneUsageDescription": "DAEX uses your microphone for on-device voice-to-text dictation, and — when you start a voice conversation in a chat — to send your speech to OpenAI.",
         "NSCameraUsageDescription": "DAEX's built-in browser shows a site's camera prompt; if you allow camera auto-approval in Settings, a site an agent opens can use the camera.",
         "NSScreenCaptureUsageDescription": "DAEX captures the window in front when you press both Command keys, so you can ask the CTO about what you are looking at.",
@@ -587,8 +588,7 @@
           "to": "native/ade-music-host",
           "filter": [
             "ade-music-host",
-            "page/**/*",
-            "page-spotify/**/*"
+            "page/**/*"
           ]
         },
         {

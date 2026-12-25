@@ -3356,6 +3356,7 @@ app.whenReady().then(async () => {
   };
   const hasActiveVoiceDictation = (): boolean => voiceDictationActiveByWebContents.size > 0;
   const hasActiveVoiceCall = (): boolean => voiceCallByWebContents.size > 0;
+  let musicRouter: ReturnType<typeof registerMusicIpc> | null = null;
   ipcMain.on(IPC.appReportDirtyBufferCount, (event, rawCount: unknown) => {
     if (!isTrustedAdeRendererSender(event)) return;
     watchRendererActivitySender(event.sender);
@@ -5430,6 +5431,11 @@ app.whenReady().then(async () => {
           const active = builtInBrowserService.hasActiveRecording() || hasActiveAppControlRecording();
           return active ? { blocked: true, reason: "recording_active" } : { blocked: false };
         },
+      },
+      {
+        // Someone who listens and does not type is there: a restart would cut the song.
+        id: "music_playing",
+        check: () => (musicRouter?.restartWouldStopMusic() ? { blocked: true, reason: "music_playing" } : { blocked: false }),
       },
     ],
     productAnalyticsService,
@@ -11921,6 +11927,7 @@ app.whenReady().then(async () => {
             projectName,
             projectRoot,
             ...(chat.continueHold !== undefined ? { continueHold: chat.continueHold } : {}),
+            ...(chat.continueHold === "free_model" ? { resumable: false } : {}),
           });
         }
       } catch (error) {
@@ -14026,6 +14033,7 @@ app.whenReady().then(async () => {
       activateAdeApp();
       foregroundAttentionWindow(win);
     },
+    onRecording: (on) => musicRouter?.hold("dictation", on),
   });
   app.on("will-quit", () => voiceCapture.dispose());
   // The home page's clipboard, machine-health and weather widgets.
@@ -14061,28 +14069,29 @@ app.whenReady().then(async () => {
     logger: getMachineMainLogger(),
   });
 
-  // The Music tab: Apple Music through an on-demand player host, or Spotify as
-  // a Connect remote. Each sign-in stays in its own encrypted file in this
+  // The Music tab: Apple Music through an on-demand player host, or the Spotify
+  // app on this computer. Apple's sign-in stays in an encrypted file in this
   // app's user data (see musicTokenStore).
-  registerMusicIpc({
+  musicRouter = registerMusicIpc({
     credentials: createMusicTokenStore({ dir: path.join(app.getPath("userData"), "music-player"), logger: getMachineMainLogger() }),
-    spotifyCredentials: createMusicTokenStore({
-      dir: path.join(app.getPath("userData"), "music-player"),
-      fileName: "spotify-session.enc",
-      serviceName: "Spotify",
-      logger: getMachineMainLogger(),
-    }),
     directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAccountToken: () => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     })),
     logger: getMachineMainLogger(),
-    onConnectOutcome: (outcome, provider) => captureFeatureUsedAnalytics({
+    onConnectOutcome: (outcome) => captureFeatureUsedAnalytics({
       analytics: productAnalyticsService,
       surface: "desktop",
       feature: "home",
-      action: provider === "spotify" ? "spotify_connected" : "music_connected",
+      action: "music_connected",
       outcome,
+    }),
+    onPlayerChosen: (provider) => captureFeatureUsedAnalytics({
+      analytics: productAnalyticsService,
+      surface: "desktop",
+      feature: "home",
+      action: "music_player_chosen",
+      outcome: provider === "spotify" ? "player_spotify" : "player_apple",
     }),
   });
 

@@ -4,6 +4,7 @@ import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../.
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
 import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareAgentRate } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
+import { filterLaneShareHistory } from "./laneShareGuestScrub";
 
 type DatabaseSyncType = {
   prepare(sql: string): { run(...params: never[]): unknown; get(...params: never[]): unknown; all(...params: never[]): unknown[] };
@@ -540,5 +541,21 @@ describe("lane share move consent", () => {
     await expect(moves.guestCommand(guest(), { op: "put", moveId: moveId("8"), index: 0, data: "AA==" })).rejects.toThrow();
     expect(landed).not.toHaveBeenCalled();
     moves.dispose();
+  });
+
+  it("scrubs pre-share threadComments from chat_subscribe snapshots without flipping hasOlderHistory", () => {
+    const cutoff = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const filtered = filterLaneShareHistory({
+      sessionId: "s1",
+      events: [{ timestamp: "2026-06-01T12:05:00.000Z", event: { type: "text", text: "after" } }],
+      hasOlderHistory: true,
+      threadComments: [
+        { id: "before", createdAt: "2026-06-01T11:59:59.000Z", body: "secret" },
+        { id: "missing-time", body: "no timestamp" },
+        { id: "after", createdAt: "2026-06-01T12:00:00.000Z", body: "visible" },
+      ],
+    }, cutoff) as { hasOlderHistory: boolean; threadComments: Array<{ id: string }> };
+    expect(filtered.threadComments.map((c) => c.id)).toEqual(["after"]);
+    expect(filtered.hasOlderHistory).toBe(true);
   });
 });

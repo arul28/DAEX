@@ -1,18 +1,19 @@
 import { BRAND } from "../shared/brand";
-import { MUSIC_SPOTIFY_REDIRECT_URI, type MusicBridge, type MusicProvider, type MusicState } from "../shared/types/music";
+import type { MusicBridge, MusicProvider, MusicState } from "../shared/types/music";
 
 /** Signed-out UI preview only. This never signs in, opens Spotify or plays audio. */
 export function createBrowserMockMusic(): MusicBridge {
   let provider: MusicProvider = "apple";
-  let clientId: string | null = null;
   const listeners = new Set<(state: MusicState) => void>();
   const state = (): MusicState => ({
     provider,
-    availability: provider === "spotify" && !clientId ? "unavailable" : "ready",
+    availability: "ready",
     authorized: false,
     connecting: false,
-    message: provider === "spotify" && !clientId ? "Add your Spotify app's Client ID to connect Spotify." : null,
-    spotify: { configured: Boolean(clientId), clientId, redirectUri: MUSIC_SPOTIFY_REDIRECT_URI, device: null },
+    message: null,
+    ...(provider === "spotify"
+      ? { app: { status: "idle", can: { next: true, previous: true, seek: false, shuffle: false, repeat: false, repeatOne: false, volume: false } } }
+      : {}),
     host: { status: "stopped", pid: null, unloadAt: null },
     playback: { state: "none", isPlaying: false, position: 0, positionAt: 0, duration: 0, nowPlaying: null, queuePosition: -1, queueLength: 0, shuffle: false, repeat: 0, volume: 1 },
     queueRevision: 0,
@@ -22,19 +23,21 @@ export function createBrowserMockMusic(): MusicBridge {
   return {
     getState: async () => state(),
     selectProvider: async (next) => { provider = next; emit(); return state(); },
-    configureSpotify: async ({ clientId: next }) => {
-      if (next && !/^[a-f\d]{32}$/i.test(next)) return { ok: false, error: "Enter a valid Spotify Client ID." };
-      clientId = next; emit(); return { ok: true };
-    },
+    openSpotify: async () => {},
+    allowSpotify: unavailable,
+    spotifyIcon: async () => null,
     warm: async () => {},
     connect: unavailable,
     disconnect: async () => {},
     command: unavailable,
-    queue: async () => ({ position: -1, items: [] }),
+    queue: async () => ({ position: -1, items: [], editable: false }),
     search: async () => ({ songs: [], albums: [], playlists: [], artists: [] }),
     library: async () => ({ items: [], nextOffset: null, total: 0 }),
+    home: async () => [],
     recent: async () => ({ containers: [], tracks: [] }),
     tracks: async () => ({ items: [], nextOffset: null, total: 0 }),
+    artist: async () => null,
+    artistShelf: async () => ({ items: [], nextOffset: null, total: null }),
     rating: async () => null,
     setRating: async () => {},
     charts: async () => ({ songs: [], albums: [], playlists: [] }),
@@ -42,8 +45,8 @@ export function createBrowserMockMusic(): MusicBridge {
     unload: async () => {},
     showSignIn: async () => {},
     cancelSignIn: async () => {},
-    devices: async () => [],
-    transfer: unavailable,
+    hold: async () => {},
+    setMakeWay: async () => {},
     onState: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };
 }

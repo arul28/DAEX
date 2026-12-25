@@ -4341,8 +4341,8 @@ describe("createAgentChatService", () => {
       const scheduler = {
         start: vi.fn(async () => {}),
         dispose: vi.fn(),
-        upsert: vi.fn(async () => ({ id: "schedule-original" })),
-        list: vi.fn(() => []),
+        upsert: vi.fn(async (_row: { status?: string }) => ({ id: "schedule-original" })),
+        list: vi.fn(() => [{ id: "schedule-original", kind: "wakeup", prompt: "Resume this chat after return.", status: "cancelled" }]),
         isSessionPaused: vi.fn(() => false),
         waitingForResume: vi.fn(() => []),
         takeUntoldWaiting: vi.fn(() => []),
@@ -4391,7 +4391,7 @@ describe("createAgentChatService", () => {
       expect(second.session.id).toBe(original.id);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
       expect(mockState.droidPromptCalls).toHaveLength(1);
-      expect(scheduler.upsert).toHaveBeenCalledTimes(1);
+      expect(scheduler.upsert.mock.calls.map(([row]) => row.status)).toEqual(["scheduled"]);
       expect(events.filter((event) => event.event.type === "system_notice" && event.event.status === "cross_machine_handoff_returned")).toHaveLength(1);
       expect(values.get(`agent-chat-cross-machine-return:v1:${capsule.handoffId}`)).toMatchObject({
         handoffId: capsule.handoffId,

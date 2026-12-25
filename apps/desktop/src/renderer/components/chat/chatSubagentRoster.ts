@@ -78,6 +78,7 @@ function sameChildChat(left: ChildChat | undefined, right: ChildChat): boolean {
     && left.session.laneId === right.session.laneId
     && primarySessionLabel(left.session) === primarySessionLabel(right.session)
     && left.session.toolType === right.session.toolType
+    && left.session.spawnKind === right.session.spawnKind
     && left.session.startedAt === right.session.startedAt
     && left.session.endedAt === right.session.endedAt
     && left.session.lastActivityAt === right.session.lastActivityAt;
@@ -110,7 +111,7 @@ function compareStartedAt(left: TerminalSessionSummary, right: TerminalSessionSu
   return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
-function buildChatChildRoster(
+export function buildChatChildRoster(
   sessions: readonly TerminalSessionSummary[] | null,
   parentId: string | null | undefined,
   namedChildIds: readonly string[],
@@ -165,7 +166,10 @@ function buildChatChildRoster(
     }
     for (const namedId of namedChildIds) {
       const session = sessionById.get(namedId);
-      if (session && !byId.has(namedId)) byId.set(namedId, { session, phase: spawnNestingPhase(session, nowMs) });
+      if (!session) continue;
+      const child = byId.get(session.id) ?? byId.get(namedId) ?? { session, phase: spawnNestingPhase(session, nowMs) };
+      if (!byId.has(namedId)) byId.set(namedId, child);
+      if (!byId.has(session.id)) byId.set(session.id, child);
     }
   }
   if (byId.size === 0) return EMPTY_ROSTER;
@@ -488,7 +492,8 @@ export function useSpawnedChildPaneStatus(
   const id = childSessionId?.trim() || null;
   return useMemo(() => {
     if (!id || !sessions?.length) return null;
-    const session = sessions.find((candidate) => candidate.id === id);
+    const session = sessions.find((candidate) => candidate.id === id)
+      ?? sessions.find((candidate) => savedTerminalAddress(candidate.id)?.sessionId === id);
     return session ? childChatPaneStatus(spawnNestingPhase(session, Date.now())) : null;
   }, [id, sessions]);
 }
@@ -512,6 +517,12 @@ export function useSpawnedChildPaneStatuses(
     const nowMs = Date.now();
     for (const session of sessions) {
       if (wanted.has(session.id)) statuses.set(session.id, childChatPaneStatus(spawnNestingPhase(session, nowMs)));
+    }
+    for (const session of sessions) {
+      const rawId = savedTerminalAddress(session.id)?.sessionId;
+      if (rawId && wanted.has(rawId) && !statuses.has(rawId)) {
+        statuses.set(rawId, childChatPaneStatus(spawnNestingPhase(session, nowMs)));
+      }
     }
     return statuses;
   }, [ids, sessions]);
@@ -545,12 +556,16 @@ export function useCliParentChildRows(parentId: string | null | undefined): Chat
     const id = parentId?.trim();
     if (!id || !sessions?.length) return EMPTY_CHILD_ROWS;
     const nowMs = Date.now();
+    const rawParentId = savedTerminalAddress(id)?.sessionId ?? id;
     const children = sessions
-      .filter((session) => session.id !== id
-        && session.orchestrationParentSessionId?.trim() === id
-        // Only children that report back; one that does not is a normal chat.
-        && session.spawnKind === "subagent"
-        && !session.archivedAt)
+      .filter((session) => {
+        if (session.id === id) return false;
+        const parent = session.orchestrationParentSessionId?.trim();
+        return (parent === id || parent === rawParentId)
+          // Only children that report back; one that does not is a normal chat.
+          && session.spawnKind === "subagent"
+          && !session.archivedAt;
+      })
       .sort((left, right) => (left.startedAt < right.startedAt ? -1 : left.startedAt > right.startedAt ? 1 : 0));
     if (children.length === 0) return EMPTY_CHILD_ROWS;
     return children.map((session) => ({

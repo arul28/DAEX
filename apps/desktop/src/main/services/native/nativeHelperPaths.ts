@@ -33,6 +33,9 @@ const MAC_DESKTOP_DRIVER_BINARY = "ade-desktop-driver";
 /** The Windows Desktop helper, beside the capture helper. */
 const WINDOWS_DESKTOP_DRIVER_BINARY = "ade-desktop-driver.exe";
 
+/** The Linux lane screens' helper, which also knows what is playing. */
+const LINUX_DESKTOP_DRIVER_BINARY = "ade-desktop-driver";
+
 /** True only for a regular file this process is allowed to execute. */
 function isExecutableFile(candidate: string): boolean {
   try {
@@ -1120,22 +1123,28 @@ export function resolveMusicHostExecutable(input: {
 }
 
 /**
- * The Windows Now Playing helper (`native/ADENowPlayingWin`), or `null` when
- * this is not Windows or the helper is not on disk (an unbuilt dev tree), so
- * the widget can say it is missing instead of failing to spawn.
+ * The program that says what the players on this computer do, and how to start
+ * it: `native/ADENowPlayingWin` on Windows, the lane screens' driver in its
+ * `now-playing` mode on Linux. `null` when there is none (a Mac needs none) or
+ * it is not on disk (an unbuilt dev tree), so the widget can say it is missing
+ * instead of failing to spawn.
  */
-export function resolveNowPlayingHelperBinary(input: {
+export function resolveNowPlayingHelper(input: {
   platform?: NodeJS.Platform;
+  arch?: string;
   isPackaged: boolean;
   resourcesPath: string;
   appPath: string;
-}): string | null {
-  if ((input.platform ?? process.platform) !== "win32") return null;
-  const name = "ade-now-playing.exe";
+}): { file: string; args: string[] } | null {
+  const platform = input.platform ?? process.platform;
+  if (platform !== "win32" && platform !== "linux") return null;
+  const name = platform === "win32" ? "ade-now-playing.exe" : LINUX_DESKTOP_DRIVER_BINARY;
+  const folder = platform === "win32" ? "" : `linux-${input.arch ?? process.arch}`;
   const candidates = input.isPackaged
     ? [path.join(input.resourcesPath, "native", name)]
-    : [path.join(input.appPath, "resources", "native", name), path.join(input.appPath, "apps", "desktop", "resources", "native", name)];
-  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
+    : [path.join(input.appPath, "resources", "native", folder, name), path.join(input.appPath, "apps", "desktop", "resources", "native", folder, name)];
+  const file = candidates.find((candidate) => fs.existsSync(candidate));
+  return file ? { file, args: platform === "win32" ? [] : ["now-playing"] } : null;
 }
 
 /**

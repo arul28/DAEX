@@ -2230,6 +2230,27 @@ struct WorkPendingSteerModel: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
   let turnId: String?
   let timestamp: String
+
+  /// The words the person typed; `text` can lead with a sent comment block.
+  var typedText: String { workTextWithoutLeadingThreadReview(text) }
+
+  /// What a queued row shows: the typed words, else how many comments it carries.
+  var displayText: String {
+    let typed = typedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard typed.isEmpty, let review = workParseThreadReviewBlock(text) else { return typed.isEmpty ? text : typed }
+    return workThreadCommentCountLabel(review.comments.count)
+  }
+
+  /// All of it, for reading and copying: each comment's quote and note, then the typed words.
+  var fullText: String {
+    guard let review = workParseThreadReviewBlock(text) else { return text }
+    let comments = review.comments.map { comment in
+      [comment.quote.isEmpty ? "" : "“\(comment.quote)”", comment.note]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+    }
+    return (comments + [review.rest]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+  }
 }
 
 func workJSONObject(from text: String?) -> [String: Any]? {

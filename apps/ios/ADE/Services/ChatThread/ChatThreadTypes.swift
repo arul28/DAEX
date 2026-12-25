@@ -141,6 +141,9 @@ struct ChatThreadSnapshotInput: @unchecked Sendable {
   var truncated: Bool = false
   var sessionFound: Bool? = nil
   var capturedAt: String? = nil
+  /// Authoritative thread comments carried on `chat_subscribe` snapshots and
+  /// reconnect resumes so clients converge in zero extra RTTs.
+  var threadComments: [ChatThreadComment]? = nil
   /// Whether the host advertised `chatLogV2` on this connection.
   var hostSupportsChatLogV2: Bool = false
 }
@@ -544,6 +547,14 @@ private struct ChatThreadLossyWireEvent: Decodable {
   }
 }
 
+private struct ChatThreadLossyComment: Decodable {
+  let value: ChatThreadComment?
+
+  init(from decoder: Decoder) throws {
+    value = try? ChatThreadComment(from: decoder)
+  }
+}
+
 private struct ChatSubscribeWirePayload: Decodable {
   let sessionId: String
   let unavailable: SyncChatSubscribeUnavailable?
@@ -560,11 +571,12 @@ private struct ChatSubscribeWirePayload: Decodable {
   let truncated: Bool?
   let sessionFound: Bool?
   let capturedAt: String?
+  let threadComments: [ChatThreadLossyComment]?
 
   private enum CodingKeys: String, CodingKey {
     case sessionId, unavailable, events, pinnedEvents, resumed, resumeKind, gap
     case historyGeneration, hasOlderHistory, tailStartOffset, cursorKind
-    case turnActive, truncated, sessionFound, capturedAt
+    case turnActive, truncated, sessionFound, capturedAt, threadComments
   }
 
   init(from decoder: Decoder) throws {
@@ -584,6 +596,7 @@ private struct ChatSubscribeWirePayload: Decodable {
     truncated = try? c.decodeIfPresent(Bool.self, forKey: .truncated)
     sessionFound = try? c.decodeIfPresent(Bool.self, forKey: .sessionFound)
     capturedAt = try? c.decodeIfPresent(String.self, forKey: .capturedAt)
+    threadComments = try? c.decodeIfPresent([ChatThreadLossyComment].self, forKey: .threadComments)
   }
 }
 
@@ -1074,6 +1087,7 @@ func chatThreadDecodeSnapshotFrame(
     truncated: wire.truncated == true,
     sessionFound: wire.sessionFound,
     capturedAt: wire.capturedAt,
+    threadComments: wire.threadComments?.compactMap(\.value),
     hostSupportsChatLogV2: hostSupportsChatLogV2
   )
   return SyncDecodedChatSubscribeFrame(
