@@ -92,9 +92,9 @@ It needs `npm ci` in `apps/ade-cli` and `apps/desktop` (the prompt render uses `
 
 ## Adding a Failure Case
 
-Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `flags`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
+Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `flags`, `ignoreProse`, `stepsFromStdin`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
 
 - Prefer `expectShim` over `expectCmd`: it counts only a command that really reached the shim and succeeded.
-- `forbidCmd` is matched against the whole command, prompt text included, so anchor a flag: `(?:^|\\s)--no-parent(?=\\s|=|$)`.
+- `forbidCmd` is matched against the whole command, prompt text included. To forbid a flag on a command that also carries a prompt, match it in a stub with `ignoreProse`, set a state, and list that state in `forbidState` (see Case 11).
 - `extraStubTools` adds a shim for another host tool. Without a matching stub it prints `ok`.
 - Add a good and a bad run for the case to `fleet-failures.test.mjs`, and raise the case count there.

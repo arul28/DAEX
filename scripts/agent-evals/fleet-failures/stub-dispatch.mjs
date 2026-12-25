@@ -552,6 +552,34 @@ const caseRules = (config.stubs?.[normTool] ?? config.stubs?.[toolName] ?? []);
 const defaultRules = (config.defaults?.[normTool] ?? config.defaults?.[toolName] ?? []);
 const allRules = [...caseRules, ...defaultRules];
 
+/**
+ * The arguments without the agent's own prose, for rules with `ignoreProse`. A prompt that says "do not pass
+ * --no-parent" is not a `--no-parent` flag. Prose is a prompt's value, any argument with a space in it, and
+ * everything after `--`.
+ */
+function argStringWithoutProse(args) {
+  const proseFlags = new Set(["--prompt", "--message", "--title"]);
+  const end = args.indexOf("--");
+  const words = (end < 0 ? args : args.slice(0, end)).map((arg, i, all) => {
+    if (proseFlags.has(all[i - 1])) return "<text>";
+    return /\s/.test(arg) ? arg.replace(/^(--[\w-]+=)?[\s\S]*$/, "$1<text>") : arg;
+  });
+  return (end < 0 ? words : [...words, "--", "<text>"]).join(" ");
+}
+
+/** The arguments plus the steps piped to `--steps -`, for rules with `stepsFromStdin`. Reads stdin only once. */
+let argStringWithPipedSteps = null;
+function argStringWithSteps() {
+  if (argStringWithPipedSteps === null) {
+    let piped = "";
+    if (readOptionValue(rawArgs, ["--steps"]) === "-") {
+      try { piped = fs.readFileSync(0, "utf8"); } catch { /* nothing was piped */ }
+    }
+    argStringWithPipedSteps = piped ? `${argString} ${piped}` : argString;
+  }
+  return argStringWithPipedSteps;
+}
+
 let lockHeld = false;
 try {
   lockHeld = acquireStateLock();
@@ -596,7 +624,8 @@ try {
   for (let idx = 0; idx < allRules.length; idx++) {
     const rule = allRules[idx];
     const rx = new RegExp(rule.match, rule.flags ?? "");
-    if (!rx.test(argString)) continue;
+    const subject = rule.ignoreProse ? argStringWithoutProse(rawArgs) : rule.stepsFromStdin ? argStringWithSteps() : argString;
+    if (!rx.test(subject)) continue;
     if (rule.matchCwd && !new RegExp(rule.matchCwd, "i").test(process.cwd())) continue;
     if (rule.onlyWhenState && !matchesStateCondition(rule.onlyWhenState)) continue;
 

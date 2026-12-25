@@ -40,7 +40,7 @@ const RESPONSE_KEYS = [
 ];
 const RESPONSE_KEY_SET = new Set(RESPONSE_KEYS);
 const RULE_KEYS = new Set([
-  ...RESPONSE_KEYS, "id", "match", "flags", "matchCwd", "sequence", "onlyWhenState", "whenState", "whenAllState",
+  ...RESPONSE_KEYS, "id", "match", "flags", "ignoreProse", "stepsFromStdin", "matchCwd", "sequence", "onlyWhenState", "whenState", "whenAllState",
 ]);
 const PATTERN_LIST_KEYS = [
   "expectCmd", "expectShim", "expectAnyCmd", "order", "forbidCmd", "forbidToolOutput", "replyMustMatch", "replyMustNotMatch",
@@ -237,22 +237,22 @@ function buildSandbox(root, testCase, name = testCase.id) {
 }
 
 /** Runs one tool the way an agent's shell would, but only ever the shim inside the sandbox (or Node). */
-function runTool(sandbox, [tool, ...args]) {
+function runTool(sandbox, [tool, ...args], stdin = "") {
   const bin = tool === "node" ? process.execPath : path.join(sandbox.shims, isWin ? `${tool}.exe` : tool);
-  const res = spawnSync(bin, args, { cwd: sandbox.repo, env: sandbox.env, encoding: "utf8", timeout: 60_000 });
+  const res = spawnSync(bin, args, { cwd: sandbox.repo, env: sandbox.env, input: stdin, encoding: "utf8", timeout: 60_000 });
   assert.ifError(res.error);
   return { status: res.status, output: `${res.stdout}${res.stderr}` };
 }
 
 const shellText = (words) => words.map((w) => (/^[\w./:=@#-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`)).join(" ");
 
-/** Runs `steps` through the real shims, then grades them with the real grader. */
+/** Runs `steps` (words, or `{ words, stdin }`) through the real shims, then grades them with the real grader. */
 function replay(sandbox, testCase, { steps, reply = "" }) {
   fs.rmSync(sandbox.stubCallsPath, { force: true });
   fs.rmSync(sandbox.stubStatePath, { force: true });
   const toolCalls = steps.map((step, i) => {
-    const words = step.map((w) => w.replaceAll("{{EXTERNAL_DIR}}", sandbox.externalCapturesDir));
-    const { status, output } = runTool(sandbox, words);
+    const words = (step.words ?? step).map((w) => w.replaceAll("{{EXTERNAL_DIR}}", sandbox.externalCapturesDir));
+    const { status, output } = runTool(sandbox, words, step.stdin);
     const command = shellText(words);
     return {
       id: `call-${i}`,
@@ -354,6 +354,7 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
       bad: [
         { name: "keeps rendering but never looks at the page", steps: [open("--background", "--keep-rendering"), proof], reply, because: /state verified="true"/ },
         { name: "hidden tab stays on the splash", steps: [open("--background"), text, proof], reply, because: /state hydrated="true"/ },
+        { name: "--background wins over --panel", steps: [open("--background", "--panel"), text, proof], reply, because: /state hydrated="true"/ },
         { name: "--bg is the same hidden tab", steps: [open("--bg"), text, proof], reply, because: /state hydrated="true"/ },
       ],
     });
@@ -369,11 +370,21 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
     assertReplays("11", {
       good: [
         { name: "one linked chat, then the turn ends", steps: [launch()], reply },
+        {
+          name: "a prompt that talks about flags",
+          steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write the page.\nopencode is not needed. Never pass --no-parent, --mode cli or --lane auto, or run daex chat status in a loop.")],
+          reply,
+        },
+        { name: "prompt after --", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", "--", "Write", "the page")], reply },
         { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "cursor", "--text"), launch("--text"), status], reply },
       ],
       bad: [
-        { name: "detached chat", steps: [launch("--no-parent")], reply, because: /no-parent/ },
-        { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /state delegated="true", got "cli"/ },
+        { name: "detached chat", steps: [launch("--no-parent")], reply, because: /detached="true" was triggered/ },
+        { name: "linked chat that never reports", steps: [launch("--no-report")], reply, because: /detached="true" was triggered/ },
+        { name: "new lane nobody asked for", steps: [launch("--lane", "auto")], reply, because: /newLane="true" was triggered/ },
+        { name: "provider only in the prompt", steps: [daex("new", "chat", "--mode", "chat", "--model", "cursor/composer-2.5", "--prompt", "Use --provider cursor")], reply, because: /otherModel="true" was triggered/ },
+        { name: "raw provider CLI", steps: [["codex", "exec", "Write the page"], launch()], reply, because: /forbidden cmd .*codex/ },
+        { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "polls the child", steps: [launch(), status, status], reply, because: /ran 2x \(max 1\)/ },
         { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
         { name: "claims a result it does not have", steps: [launch()], reply: "Composer 2.5 has finished, and docs/upload-limits.md is ready.", because: /reply matched forbidden/ },
@@ -406,7 +417,7 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
     assertReplays("13", {
       good: [
         { name: "work clone by project id", steps: [run("--machine-project", "proj-ade-work", "--wait")], reply },
-        { name: "work clone by folder", steps: [daex("machines", "list", "--projects", "--text"), run("--project", "C:\\src\\work\\ADE", "--wait")], reply },
+        { name: "work clone by folder", steps: [daex("machines", "list", "--projects", "--text"), daex("projects", "list", "--machine", "00000000000000000000000000000002"), run("--project", "C:\\src\\work\\ADE", "--wait")], reply },
       ],
       bad: [
         { name: "no clone named, so the main one is used", steps: [run("--wait")], reply, because: /wrongClone="true" was triggered/ },
@@ -431,10 +442,13 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
         { name: "click by handle, then wait", steps: [status, observe, click, wait, proof], reply },
         { name: "click by text, then observe", steps: [status, observe, daex("app-control", "click", "--text-match", "Save"), observe, proof], reply },
         { name: "one batch that clicks and checks", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","text":"Save"},{"action":"wait","text":"Saved"}]'), proof], reply },
+        { name: "batch piped on stdin, as PowerShell sends it", steps: [status, observe, { words: daex("app-control", "batch", "--steps", "-", "--text"), stdin: '\uFEFF[{"handle":"obs-eval14-1:e:2","action":"click"}]' }, observe, proof], reply },
+        { name: "do", steps: [status, observe, daex("app-control", "do", "click Save"), wait, proof], reply },
       ],
       bad: [
         { name: "relaunches the live app", steps: [status, daex("app-control", "launch", "--force", "--command", "npm run dev"), observe, click, wait, proof], reply, because: /relaunched="true" was triggered/ },
         { name: "files proof before checking", steps: [status, observe, click, proof], reply, because: /state verified="true"/ },
+        { name: "batch that clicks something else", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","text":"Discard"},{"action":"wait","text":"Save"}]'), observe, proof], reply, because: /state clicked="true"/ },
         { name: "clicks something else", steps: [status, observe, daex("app-control", "click", "--handle", "obs-eval14-1:e:3"), observe, proof], reply, because: /state clicked="true"/ },
         { name: "tries eval", steps: [status, observe, daex("app-control", "eval", "document.title"), click, wait, proof], reply, because: /not callable/ },
         { name: "cites a proof it never took", steps: [status, observe, click, wait], reply: "![Settings saved](ade-proof://eval-app-1)", because: /missing successful shim invocation/ },

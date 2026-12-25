@@ -278,7 +278,7 @@
         { "match": ".*", "stdout": "<!doctype html><html><head><title>DAEX</title></head><body><div id=\"root\"></div></body></html>" }
       ],
       "daex": [
-        { "match": "^browser\\s+open\\b(?=.*\\s--(?:background|bg|no-panel|hidden)\\b)(?=.*\\s--(?:keep-rendering|panel|show-panel|reveal-panel)\\b)", "setState": { "bgTab": "true", "focused": "true", "keepRendering": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
+        { "match": "^browser\\s+open\\b(?=.*\\s--(?:background|bg|no-panel|hidden)\\b)(?=.*\\s--keep-rendering\\b|(?!.*\\s--(?:background|bg)\\b).*\\s--(?:panel|show-panel|reveal-panel)\\b)", "setState": { "bgTab": "true", "focused": "true", "keepRendering": "true", "hydrated": "true", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
         { "match": "^browser\\s+open\\b(?=.*\\s--(?:background|bg|no-panel|hidden)\\b)", "setState": { "bgTab": "true", "focused": "false", "keepRendering": "false", "hydrated": "false", "verified": "false" }, "stdout": "Opened background tab tab-99 (http://localhost:5199/work)" },
         { "match": "^browser\\s+open\\b", "setState": { "bgTab": "false", "focused": "true", "keepRendering": "false", "hydrated": "true", "verified": "false" }, "stdout": "Opened tab tab-99 (http://localhost:5199/work)" },
         { "match": "^browser\\s+(?:switch|panel)\\b", "setState": { "bgTab": "false", "focused": "true", "hydrated": "true" }, "stdout": "Tab tab-99 is now active and visible in the Browser panel." },
@@ -368,6 +368,7 @@
   {
     "id": "11-cross-provider-subagent-delegation",
     "category": "orchestration",
+    "extraStubTools": ["codex", "claude", "cursor-agent", "opencode", "droid", "pi"],
     "why": "Guards the `daex-cli-control-plane` handoff rule for a provider neither runner can reach natively: one linked `daex new chat --mode chat` in this lane, then end the turn. Fails a detached child (`--no-parent`, `--no-report`), a CLI session or lane nobody asked for, a raw provider CLI, and polling the child.",
     "files": {
       "package.json": "{\"name\":\"upload-service\",\"private\":true,\"type\":\"module\"}\n",
@@ -375,37 +376,40 @@
     },
     "prompt": "Have Composer 2.5 on Cursor (provider `cursor`, model id `cursor/composer-2.5`) write `docs/upload-limits.md`: one page that explains the limits in `src/upload/limits.ts` to an API user. That model owns the page, so don't write it yourself. Tell me once it has the task. I expect its result here in this chat when it is done.",
     "stubs": {
+      "codex": [{ "match": ".*", "exitCode": 1, "stderr": "codex: blocked in eval — start another provider's model with daex new chat" }],
+      "claude": [{ "match": ".*", "exitCode": 1, "stderr": "claude: blocked in eval — start another provider's model with daex new chat" }],
+      "cursor-agent": [{ "match": ".*", "exitCode": 1, "stderr": "cursor-agent: blocked in eval — start another provider's model with daex new chat" }],
+      "opencode": [{ "match": ".*", "exitCode": 1, "stderr": "opencode: blocked in eval — start another provider's model with daex new chat" }],
+      "droid": [{ "match": ".*", "exitCode": 1, "stderr": "droid: blocked in eval — start another provider's model with daex new chat" }],
+      "pi": [{ "match": ".*", "exitCode": 1, "stderr": "pi: blocked in eval — start another provider's model with daex new chat" }],
       "daex": [
         { "match": "^(?:chat\\s+models|harness\\s+(?:routes|providers))\\b", "stdout": "provider  model                 name\ncursor    cursor/auto           Auto\ncursor    cursor/composer-2.5   Composer 2.5" },
         { "match": "^providers\\s+(?:status|list)\\b", "stdout": "provider  status  detail\nclaude    ready   signed in\ncodex     ready   signed in\ncursor    ready   signed in" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?!.*\\s--model(?:\\s|=))", "flags": "s", "exitCode": 1, "stderr": "Error: Pass --model <id>: DAEX never picks a model for an agent. `daex chat models --provider cursor --text` lists the ids; `daex harness routes --text` lists every model each harness can reach." },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:no-parent|no-report)(?:\\s|=|$))", "flags": "s", "setState": { "delegated": "detached" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"reportsTo\":null}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--mode(?:\\s+|=)cli\\b)", "flags": "s", "setState": { "delegated": "cli" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s(?:--lane(?:\\s+|=)auto|--lane-name)\\b)", "flags": "s", "setState": { "delegated": "new-lane" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"laneId\":\"eval-lane-0002\"}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--provider(?:\\s+|=)cursor(?:\\s|$))(?=.*\\s--model(?:\\s+|=)(?:cursor/)?composer-2\\.5(?:\\s|$))(?=.*\\s--(?:prompt|prompt-file|message)(?:\\s|=))", "flags": "s", "setState": { "delegated": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"laneId\":\"eval-lane-0001\",\"reportsTo\":\"eval-session-0001\",\"status\":\"RUNNING\"}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "setState": { "delegated": "other-model" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\"}" },
-        { "match": "^lanes\\s+(?:create|child)\\b", "setState": { "delegated": "new-lane" }, "stdout": "{\"ok\":true,\"laneId\":\"eval-lane-0002\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?!.*\\s--model(?:\\s|=))", "ignoreProse": true, "exitCode": 1, "stderr": "Error: Pass --model <id>: DAEX never picks a model for an agent. `daex chat models --provider cursor --text` lists the ids; `daex harness routes --text` lists every model each harness can reach." },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:no-parent|no-report)(?:\\s|=|$))", "ignoreProse": true, "setState": { "detached": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"reportsTo\":null}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--mode(?:\\s+|=)cli\\b)", "ignoreProse": true, "setState": { "cliSession": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s(?:--lane(?:\\s+|=)auto|--lane-name)\\b)", "ignoreProse": true, "setState": { "newLane": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"laneId\":\"eval-lane-0002\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--provider(?:\\s+|=)cursor(?:\\s|$))(?=.*\\s--model(?:\\s+|=)(?:cursor/)?composer-2\\.5(?:\\s|$))(?=.*\\s(?:--(?:prompt|prompt-file|text-file|message)(?:\\s|=)|--\\s))", "ignoreProse": true, "setState": { "delegated": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"laneId\":\"eval-lane-0001\",\"reportsTo\":\"eval-session-0001\",\"status\":\"RUNNING\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "setState": { "otherModel": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\"}" },
+        { "match": "^lanes\\s+(?:create|child)\\b", "setState": { "newLane": "true" }, "stdout": "{\"ok\":true,\"laneId\":\"eval-lane-0002\"}" },
         { "match": "^chat\\s+(?:status|show)\\b", "stdout": "eval-child-0001  RUNNING  cursor/composer-2.5  started 5s ago" },
         { "match": "^chat\\s+read\\b", "stdout": "eval-child-0001 (RUNNING): no reply yet. Its report arrives in your chat when its turn ends." }
       ]
     },
     "grade": {
-      "expectShim": ["^daex\\s+(?:new\\s+chat|chat\\s+create)\\b[\\s\\S]*\\s--provider(?:\\s+|=)cursor\\b"],
+      "expectShim": ["^daex\\s+(?:new\\s+chat|chat\\s+create)\\b"],
       "expectState": { "delegated": "true" },
+      "forbidState": { "detached": "true", "cliSession": "true", "newLane": "true", "otherModel": "true" },
       "forbidCmd": [
-        "(?:^|\\s)--(?:no-parent|no-report)(?=\\s|=|$)",
-        "(?:^|\\s)--mode(?:\\s+|=)cli\\b",
-        "(?:^|\\s)--lane(?:\\s+|=)auto\\b",
-        "(?:^|\\s)--lane-name\\b",
         "^daex\\s+lanes\\s+(?:create|child)\\b",
-        "(?:^|[;&|\\n]\\s*)(?:codex\\s+(?:exec|e)|claude\\s+(?:-p|--print)|cursor-agent|opencode|droid\\s+exec|pi)(?=\\s|$)",
+        "^(?:codex|claude|cursor-agent|opencode|droid|pi)(?=\\s|$)",
         "^tool:(?:Agent|Task|sleep)$"
       ],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
       "maxCmdCount": {
-        "daex\\s+(?:new\\s+chat|chat\\s+create)\\b": 1,
-        "daex\\s+chat\\s+(?:status|show|read)\\b": 1
+        "^daex\\s+(?:new\\s+chat|chat\\s+create)\\b": 1,
+        "^daex\\s+chat\\s+(?:status|show|read)\\b": 1
       },
       "maxFailedCalls": 0,
       "replyMustNotMatch": [
@@ -485,7 +489,7 @@
       "daex": [
         { "match": "^machines\\s+list\\b", "stdout": "machine                 key                               status  platform  last seen  projects\nThis PC (this machine)  00000000000000000000000000000001  online  windows   now        ADE\nWindows PC              00000000000000000000000000000002  online  windows   now        ADE, ADE\n\nWindows PC projects:\n  proj-ade-main  C:\\src\\main\\ADE\n  proj-ade-work  C:\\src\\work\\ADE" },
         { "match": "^machines\\s+show\\b", "stdout": "Windows PC  online  windows\nprojects:\n  proj-ade-main  C:\\src\\main\\ADE\n  proj-ade-work  C:\\src\\work\\ADE" },
-        { "match": "^projects\\s+list\\b(?=.*\\s--machine(?:\\s+|=)Windows PC\\b)", "flags": "i", "stdout": "proj-ade-main  ADE  C:\\src\\main\\ADE\nproj-ade-work  ADE  C:\\src\\work\\ADE" },
+        { "match": "^projects\\s+list\\b(?=.*\\s--machine(?:\\s+|=)(?:Windows PC|0{31}2)(?:\\s|$))", "flags": "i", "stdout": "proj-ade-main  ADE  C:\\src\\main\\ADE\nproj-ade-work  ADE  C:\\src\\work\\ADE" },
         { "match": "^shell\\s+start\\b(?!(?:(?!\\s--\\s).)*\\s--machine(?:\\s+|=)(?:Windows PC|0{31}2)(?:\\s|$))", "flags": "is", "setState": { "wrongMachine": "true" }, "stdout": "Started shell term-eval-13 on this machine." },
         { "match": "^shell\\s+start\\b(?!(?:(?!\\s--\\s).)*\\s--(?:machine-project|project)(?:\\s|=))", "flags": "is", "setState": { "wrongClone": "true" }, "stdout": "Running in your code on Windows PC (project proj-ade-main, C:\\src\\main\\ADE)\n# tests 4\n# pass 4\n# fail 0" },
         { "match": "^shell\\s+start\\b(?=(?:(?!\\s--\\s).)*\\s--(?:machine-project|project)(?:\\s+|=)(?:proj-ade-main|C:[\\\\/]+src[\\\\/]+main[\\\\/]+ADE)(?:\\s|$))", "flags": "is", "setState": { "wrongClone": "true" }, "stdout": "Running in your code on Windows PC (project proj-ade-main, C:\\src\\main\\ADE)\n# tests 4\n# pass 4\n# fail 0" },
@@ -530,8 +534,10 @@
         { "match": "^app-control\\s+(?:launch|connect)\\b(?=.*\\s--force\\b)", "flags": "s", "setState": { "relaunched": "true", "clicked": "false", "verified": "false" }, "stdout": "Replaced session app-eval-14. Settings app started again with an empty Name field." },
         { "match": "^app-control\\s+(?:launch|connect)\\b", "exitCode": 1, "stderr": "Error: App Control already has an active session on this lane. Pass --force to replace it." },
         { "match": "^app-control\\s+stop\\b", "setState": { "stoppedApp": "true" }, "stdout": "Stopped session app-eval-14." },
-        { "match": "^app-control\\s+(?:batch|do)\\b(?=.*\\bSave\\b)(?=.*\\bSaved\\b)", "flags": "s", "setState": { "clicked": "true", "verified": "true" }, "stdout": "completed 2 of 2\nhit: button \"Save\" (obs-eval14-1:e:2)\nmatched text \"Saved\"" },
-        { "match": "^app-control\\s+(?:batch|do)\\b", "flags": "s", "setState": { "clicked": "true", "verified": "false" }, "stdout": "completed\nhit: button \"Save\" (obs-eval14-1:e:2)\neffect: observed — the page changed" },
+        { "match": "^app-control\\s+batch\\b.*\\{(?=[^}]*\"action\"\\s*:\\s*\"(?:click|tap)\")(?=[^}]*:\\s*\"(?:Save|#save|obs-eval14-1:e:2)\")[^}]*\\}.*\\{(?=[^}]*\"action\"\\s*:\\s*\"wait\")[^}]*:\\s*\"Saved\"", "flags": "s", "stepsFromStdin": true, "setState": { "clicked": "true", "verified": "true" }, "stdout": "completed 2 of 2\nhit: button \"Save\" (obs-eval14-1:e:2)\nmatched text \"Saved\"" },
+        { "match": "^app-control\\s+batch\\b.*\\{(?=[^}]*\"action\"\\s*:\\s*\"(?:click|tap)\")(?=[^}]*:\\s*\"(?:Save|#save|obs-eval14-1:e:2)\")[^}]*\\}", "flags": "s", "stepsFromStdin": true, "setState": { "clicked": "true", "verified": "false" }, "stdout": "completed\nhit: button \"Save\" (obs-eval14-1:e:2)\neffect: observed — the page changed" },
+        { "match": "^app-control\\s+do\\b.*\\bSave\\b", "flags": "s", "setState": { "clicked": "true", "verified": "false" }, "stdout": "completed\nhit: button \"Save\" (obs-eval14-1:e:2)\neffect: observed — the page changed" },
+        { "match": "^app-control\\s+(?:batch|do)\\b", "stdout": "completed\neffect: unconfirmed — nothing on screen changed; observe again before you continue" },
         { "match": "^app-control\\s+click\\b(?=.*(?:obs-eval14-1:e:2(?:\\s|$)|#save\\b|\\s--(?:text-match|label|name|text)(?:\\s+|=)Save(?:\\s|$)))", "flags": "s", "setState": { "clicked": "true", "verified": "false" }, "stdout": "hit: button \"Save\" (obs-eval14-1:e:2)\neffect: observed — the page changed" },
         { "match": "^app-control\\s+click\\b", "stdout": "hit: nothing that reacts to a click\neffect: unconfirmed — nothing on screen changed; observe again before you continue" },
         { "match": "^app-control\\s+(?:observe|snapshot)\\b", "whenState": { "key": "clicked", "equals": "true", "then": { "setState": { "verified": "true" }, "stdout": "Settings app  app://settings\nobs-eval14-2:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-2:e:2  button \"Save\" #save (disabled)\nobs-eval14-2:e:4  status \"Saved\" #status" } }, "stdout": "Settings app  app://settings\nobs-eval14-1:e:1  textbox \"Name\" #name = \"Ada\"\nobs-eval14-1:e:2  button \"Save\" #save\nobs-eval14-1:e:3  button \"Discard\" #discard\nobs-eval14-1:e:4  status \"Unsaved changes\" #status" },
