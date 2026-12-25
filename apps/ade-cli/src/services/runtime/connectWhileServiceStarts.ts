@@ -18,6 +18,8 @@ export async function connectWhileServiceStarts<T>(args: {
   install: Pick<ServiceManagerResult, "starting" | "message">;
   socketPath: string;
   connect: () => Promise<T>;
+  /** Aborted: nobody waits for the service any more. */
+  signal?: AbortSignal;
   waitMs?: number;
   sleep?: (ms: number) => Promise<void>;
   pollMs?: number;
@@ -32,6 +34,7 @@ export async function connectWhileServiceStarts<T>(args: {
     try {
       return await args.connect();
     } catch (error) {
+      if (args.signal?.aborted) throw error;
       if (now() >= deadline) {
         // A `starting` install left a live, supervised brain behind. Even if it
         // outlasted our wait, the supervisor still owns that endpoint, so

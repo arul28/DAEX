@@ -979,15 +979,16 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       ...(input.caller.childReportMode ? { childReportMode: input.caller.childReportMode } : {}),
       ...(input.caller.turnId ? { turnId: input.caller.turnId } : {}),
     } satisfies RemoteCallerClaim;
-    if (project && scope.kind === "repo") {
-      project = await preferCheckoutWithCopy(machine, entry, records, project, peerGitRemoteIdentity(scope.originUrl), callerClaim, aliases);
+    // `anyProject` too: a call on a terminal goes where the chat's work copy, and so its shell, is.
+    const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
+    const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
+    if (project && callerIdentity) {
+      project = await preferCheckoutWithCopy(machine, entry, records, project, callerIdentity, callerClaim, aliases);
     }
     if (project) params.projectId = project.projectId;
     else delete params.projectId;
     // Picked under another address of the caller's repository: the machine
     // there runs it only if its own proof says that checkout is that repository.
-    const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
-    const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
     if (project && callerIdentity && peerGitRemoteIdentity(project.gitOriginUrl) !== callerIdentity
       && sameRepository(peerGitRemoteIdentity(project.gitOriginUrl), callerIdentity, options.accountProjects?.() ?? null)) {
       params[EXPECTED_REPOSITORY_PARAM] = `repo:${callerIdentity}`;

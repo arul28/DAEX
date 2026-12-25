@@ -337,33 +337,55 @@ it("preserves refused PR and raw action payloads and returns failure to scripts"
 
 describe("shell start --wait", () => {
   const PAGE = 220_000;
-  const follow = async (read: (since: number | undefined) => Record<string, unknown>) => {
+  const follow = async (read: (since: number | undefined, maxBytes?: number) => Record<string, unknown>, ...flags: string[]) => {
     const reads: Array<number | undefined> = [];
+    const readScopes: unknown[] = [];
     const socketPath = await serveBrain(async (method, params) => {
       if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
       const call = params.request?.params?.arguments ?? {};
       const there = (result: unknown) => ({ machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result } } });
-      if (call.action === "create") return there({ sessionId: "term-1", ptyId: "pty-1" });
+      if (call.action === "create") return { ...there({ sessionId: "term-1", ptyId: "pty-1" }), project: { projectId: "project-2" } };
       if (call.action !== "read") return there({});
       reads.push(call.args.since);
-      return there({ terminalId: "term-1", ...read(call.args.since) });
+      readScopes.push(params.scope);
+      return there({ terminalId: "term-1", ...read(call.args.since, call.args.maxBytes) });
     });
-    const answer = await runCli(["--socket", socketPath, "--project-root", dir, "shell", "start", "--machine", "Box", "--no-code", "--wait", "--json", "--", "build"]);
-    return { reads, exitCode: answer.exitCode, output: JSON.parse(answer.output).output as string };
+    const answer = await runCli(["--socket", socketPath, "--project-root", dir, "shell", "start", "--machine", "Box", "--no-code", ...(flags.length ? flags : ["--wait", "--json"]), "--", "build"]);
+    const result = flags.length ? { output: answer.output } : JSON.parse(answer.output) as { output: string; missingChars?: number };
+    return { reads, readScopes, exitCode: answer.exitCode, ...result };
   };
 
-  it("gives the whole output of a command that ended with several pages unread", async () => {
-    // As the terminal service answers: no start gives the end, a start gives the next page from there.
-    const printed = Array.from({ length: 90_000 }, (_, line) => `line ${line}\n`).join("");
-    expect(printed.length).toBeGreaterThan(4 * PAGE);
-    const { output, exitCode } = await follow((since) => {
-      const from = since ?? printed.length - PAGE;
-      const data = printed.slice(from, from + PAGE);
+  it.each([
+    ["more than the service's own page size", "line", 90_000, true],
+    ["long output that is not plain ASCII", "✓✓✓✓✓✓✓✓✓✓", 20_000, true],
+    ["more of it than one read reaches", "✓✓✓✓✓✓✓✓✓✓", 60_000, false],
+    ["more than the answer keeps", "line", 150_000, false],
+  ])("gives all the output of a command that ended, or says how much is missing: %s", async (_name, word, lines, whole) => {
+    const printed = Array.from({ length: lines }, (_, line) => `${word} ${line}\n`).join("");
+    // As the terminal service answers: a page is found by characters, but read from the kept file by bytes.
+    const { output, missingChars, exitCode } = await follow((since = Math.max(0, printed.length - PAGE), maxBytes = PAGE) => {
+      const kept = Buffer.from(printed).subarray(-Math.max(maxBytes, printed.length - since)).toString("utf8").replace(/^\uFFFD+/, "");
+      const keptFrom = printed.length - kept.length;
+      const from = Math.max(since, keptFrom);
+      const data = kept.slice(from - keptFrom, from - keptFrom + maxBytes);
       const nextSince = from + data.length;
-      return { data, nextSince, truncated: nextSince < printed.length || since === undefined, status: "exited", exitCode: 3 };
+      return { data, nextSince, droppedBytes: from - since, truncated: nextSince < printed.length || from > since, status: "exited", exitCode: 3 };
     });
-    expect(output === printed).toBe(true);
+    expect(printed.endsWith(output)).toBe(true);
+    expect(output.length + (missingChars ?? 0)).toBe(printed.length);
+    expect(missingChars === undefined).toBe(whole);
     expect(exitCode).toBe(3);
+  });
+
+  const ended = () => ({ data: "", nextSince: 0, truncated: false, status: "exited", exitCode: 0 });
+
+  it("names the project that took a --no-code shell in the command to read it", async () => {
+    expect((await follow(ended, "--text")).output).toContain("--terminal term-1 --machine Box --machine-project project-2");
+  });
+
+  it("reads a --no-code shell in the project that took it", async () => {
+    const { readScopes } = await follow(ended);
+    expect(new Set(readScopes.map((scope) => JSON.stringify(scope)))).toEqual(new Set([JSON.stringify({ kind: "project", selector: "project-2" })]));
   });
 
   it("ends even when the reads never move on", async () => {
@@ -381,17 +403,21 @@ it("reaches a terminal by its id on a machine without this repository, where a -
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
     const call = params.request?.params?.arguments ?? {};
     if (method === "machines.call") scopes[`${call.domain}.${call.action}`] = params.scope;
-    return { machine: { name: "Box" }, result: { structuredContent: { result: { disposed: true, data: "", sessions: [] } } } };
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result: { id: "term-1", ptyId: "pty-1", disposed: true, data: "", sessions: [] } } } };
   });
   const there = ["--socket", socketPath, "--project-root", dir];
   await runCli([...there, "shell", "close", "pty-1", "--machine", "Box", "--json"]);
   await runCli([...there, "terminal", "read", "--terminal", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "resume", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "unwatch", "watch-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "close", "term-1", "--machine", "Box", "--json"]);
   await runCli([...there, "terminal", "list", "--machine", "Box", "--json"]);
   const repo = { kind: "repo", originUrl: "https://github.com/example/repo.git" };
-  expect(scopes["pty.dispose"]).toEqual({ ...repo, orAnyProject: true });
-  expect(scopes["terminal.read"]).toEqual({ ...repo, orAnyProject: true });
   // A list is this repository's, so it still says when that machine has no copy.
-  expect(scopes["terminal.list"]).toEqual(repo);
+  const { "terminal.list": listed, ...byId } = scopes;
+  expect(listed).toEqual(repo);
+  expect(Object.keys(byId)).toEqual(expect.arrayContaining(["pty.dispose", "terminal.read", "terminal.unwatch", "pty.resumeSession", "session.get"]));
+  for (const [call, scope] of Object.entries(byId)) expect({ call, scope }).toEqual({ call, scope: { ...repo, orAnyProject: true } });
 });
 
 describe("a chat created on another machine", () => {

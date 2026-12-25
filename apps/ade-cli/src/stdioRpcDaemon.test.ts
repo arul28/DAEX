@@ -376,22 +376,23 @@ async function startHeldBrain() {
 }
 
 describe("ade rpc --stdio daemon bridge", () => {
-  it.concurrent("leaves with its caller, and does not wait hours for a brain that never answers its handshake", () => withDaemonSlot(async () => {
+  it.concurrent("leaves with its caller, but still says when there is no brain", () => withDaemonSlot(async () => {
     const brain = await startHeldBrain();
     const left = brain.relay();
-    let waiting: StdioRpcProcess | null = null;
+    let unanswered: StdioRpcProcess | null = null;
     try {
       expect((await brain.nextRequest(left)).method).toBe("ade/initialize");
       left.closeInput();
       await expect(left.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
 
-      waiting = brain.relay();
-      expect((await brain.nextRequest(waiting)).method).toBe("ade/initialize");
-      await expect(waiting.waitForExit()).resolves.toMatchObject({ code: 1, signal: null });
-      expect(waiting.errorOutput()).toContain("Timed out waiting for ade/initialize");
+      brain.close();
+      unanswered = brain.relay();
+      unanswered.closeInput();
+      await expect(unanswered.waitForExit()).resolves.toMatchObject({ code: 1, signal: null });
+      expect(unanswered.errorOutput()).toMatch(/ENOENT|ECONNREFUSED/);
     } finally {
       left.kill();
-      waiting?.kill();
+      unanswered?.kill();
       brain.close();
     }
   }), DAEMON_TEST_TIMEOUT_MS);
@@ -416,7 +417,6 @@ describe("ade rpc --stdio daemon bridge", () => {
       brain.close();
     }
   }), DAEMON_TEST_TIMEOUT_MS);
-
 
   // Skipped on Windows: the second client intermittently could not reach the
   // named pipe (ENOENT) or timed out on initialize, failing on unrelated

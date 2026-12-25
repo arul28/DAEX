@@ -178,6 +178,10 @@ describe("--provider gemini alias and secrets exec raw warnings", () => {
     [["chat", "models", "--provider", "gemini"]],
     [["chat", "models", "--personal", "--provider", "gemini"]],
     [["chat", "update", "session-1", "--provider", "gemini"]],
+    [["chat", "models", "--arg", "provider=gemini"]],
+    [["chat", "models", "--personal", "--arg", "provider=gemini"]],
+    [["chat", "update", "session-1", "--arg", "provider=gemini"]],
+    [["chat", "update", "session-1", "--personal", "--arg", "provider=gemini"]],
     [["drafts", "create", "--provider", "gemini", "--prompt", "Look"]],
     [["drafts", "create", "--new-chat", "--lane", "lane-1", "--in", "30m", "--prompt", "Look", "--provider", "gemini", "--model", "antigravity/gemini-4-neon"]],
     [["router", "routes", "--provider", "gemini"]],
@@ -188,6 +192,17 @@ describe("--provider gemini alias and secrets exec raw warnings", () => {
   ])("sends antigravity for %j", (argv) => {
     const call = firstCall(...argv);
     expect(call.schedule ?? call).toMatchObject({ provider: "antigravity" });
+  });
+
+  it.each(["check", "cumulative"])("usage budget %s sends the scope and provider in the order the budget service takes them", (mode) => {
+    const sent = (...flags: string[]) => {
+      const budget = plan("usage", "budget", mode, ...flags);
+      if (budget.kind !== "execute") throw new Error(`expected a call, got ${budget.kind}`);
+      return (budget.steps[0]!.params as { arguments: { argsList?: unknown[] } }).arguments.argsList;
+    };
+    expect(sent("--scope", "project", "--scope-id", "p1", "--provider", "gemini")).toEqual(["project", "p1", "antigravity"]);
+    expect(sent("--arg", "provider=Gemini")).toEqual(["global", "all", "antigravity"]);
+    expect(sent("--provider", "")).toEqual(["global", "all", "any"]);
   });
 
   it("reads the alias where the provider only filters or names a route", () => {

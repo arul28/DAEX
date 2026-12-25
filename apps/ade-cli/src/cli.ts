@@ -691,8 +691,8 @@ import {
   LAUNCH_PROFILE_TITLE,
   providerInstanceLaunchEnv,
 } from "../../desktop/src/shared/cliLaunch";
+import { canonicalizeChatProvider } from "./chatProviderAlias";
 import {
-  canonicalizeChatProvider,
   collectLaunchArgs,
   normalizeLaunchArgs,
   readAgentSpawnLineage,
@@ -888,6 +888,7 @@ import {
   type AdeServiceCommand,
 } from "./serviceManager/common";
 import { isCurrentProcessDescendantOfPid } from "./serviceManager/processAncestry";
+import { RUNTIME_SERVICE_START_WAIT_MS } from "./serviceManager/runtimeServiceBudgets";
 import { awaitRuntimeServiceEndpoint } from "./services/runtime/awaitRuntimeServiceEndpoint";
 import { activeCompileCacheDir, flushActiveCompileCache, scheduleStaleCompileCachePrune } from "./services/runtime/compileCachePrune";
 import { readBrainStartupState } from "./services/runtime/brainStartupState";
@@ -10739,6 +10740,15 @@ function readFastTierFlag(args: string[]): "ultrafast" | undefined {
 }
 
 /**
+ * A merged call's provider, read as the flag is: `--arg provider=` and
+ * `--input-json` land here too. A blank one is left out: the call's default applies.
+ */
+function withChatProvider({ provider, ...rest }: JsonObject): JsonObject {
+  const named = typeof provider === "string" ? canonicalizeChatProvider(provider) : provider;
+  return named == null ? rest : { ...rest, provider: named };
+}
+
+/**
  * The `chat.updateSession` fields read from flags, shared by `ade chat update`
  * and its `--personal` form so both send the same ones. Consumes the flags;
  * the caller adds the session and the `--input-json` / `--arg` passthrough.
@@ -16809,7 +16819,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     };
   }
   if (sub === "models") {
-    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
+    const provider = readValue(args, ["--provider"]);
     return {
       kind: "execute",
       label: "chat models",
@@ -16820,7 +16830,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
           "getAvailableModels",
           // No provider filter returns the complete inventory; `--provider`
           // narrows it.
-          collectGenericObjectArgs(args, provider ? { provider } : {}),
+          withChatProvider(collectGenericObjectArgs(args, provider ? { provider } : {})),
         ),
       ],
     };
@@ -16941,7 +16951,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const pinFlag = readFlag(args, ["--pin"]);
     const unpinFlag = readFlag(args, ["--unpin"]);
     if (pinFlag && unpinFlag) throw new CliUsageError("Use only one of --pin or --unpin.");
-    const update = withSession(readChatUpdateFields(args));
+    const update = withChatProvider(withSession(readChatUpdateFields(args)));
     // Only an omitted session falls back to the caller's own chat; an empty
     // one given on purpose is refused rather than updating the wrong chat.
     update.sessionId = requireValue(
@@ -17944,7 +17954,7 @@ function buildPersonalChatPlan(sub: string, args: string[], literalWords: readon
       ...(selected.credentialId ? { credentialId: selected.credentialId } : {}),
     });
     // Checked once merged, so `--arg provider=` and `--input-json` are read like the flag.
-    createArgs.provider = requireValue(requireChatProvider(createArgs.provider), "provider");
+    createArgs.provider = requireValue(requireChatProvider(createArgs.provider) ?? requireChatProvider(provider), "provider");
     requireValue(asString(createArgs.model), "model");
     return {
       ...base,
@@ -17954,13 +17964,13 @@ function buildPersonalChatPlan(sub: string, args: string[], literalWords: readon
   }
 
   if (sub === "models") {
-    const provider = canonicalizeChatProvider(readValue(args, ["--provider"]));
+    const provider = readValue(args, ["--provider"]);
     return {
       ...base,
       label: "personal chat models",
-      steps: [personalChatStep("models", collectGenericObjectArgs(args, {
+      steps: [personalChatStep("models", withChatProvider(collectGenericObjectArgs(args, {
         ...(provider ? { provider } : {}),
-      }))],
+      })))],
     };
   }
   if (sub === "model-catalog" || sub === "catalog") {
@@ -18066,10 +18076,10 @@ function buildPersonalChatPlan(sub: string, args: string[], literalWords: readon
     return {
       ...base,
       label: "personal chat update",
-      steps: [personalChatStep("updateSession", collectGenericObjectArgs(args, {
+      steps: [personalChatStep("updateSession", withChatProvider(collectGenericObjectArgs(args, {
         sessionId,
         ...readChatUpdateFields(args),
-      }))],
+      })))],
     };
   }
   if (sub === "interrupt" || sub === "stop") {
@@ -23550,6 +23560,15 @@ function browserSiteHost(value: string): string | null {
 }
 
 /**
+ * Whether an agent runs this browser command: a chat's or a lane's shell, or an
+ * app outside DAEX connected over MCP, which has neither. Its call leaves the
+ * person's Browser panel and front tab alone unless it asks with `--panel`.
+ */
+function browserCallIsAgents(claim: JsonObject): boolean {
+  return Boolean(claim.laneId || claim.chatSessionId || process.env.ADE_REMOTE_MCP_CONNECTION_ID?.trim());
+}
+
+/**
  * The `--` terminator for the `ade browser` parser.
  *
  * `standalonePositionals` stops AT the terminator and leaves it in place, which
@@ -23565,15 +23584,6 @@ function browserSiteHost(value: string): string | null {
  * them stops at `--`, so a fenced `--url` / `--key` / `--value` was eaten as a
  * flag (or its own name demanded a value) long before the fallback was reached.
  */
-/**
- * Whether an agent runs this browser command: a chat's or a lane's shell, or an
- * app outside DAEX connected over MCP, which has neither. Its call leaves the
- * person's Browser panel and front tab alone unless it asks with `--panel`.
- */
-function browserCallIsAgents(claim: JsonObject): boolean {
-  return Boolean(claim.laneId || claim.chatSessionId || process.env.ADE_REMOTE_MCP_CONNECTION_ID?.trim());
-}
-
 function buildBrowserPlan(args: string[]): CliPlan {
   // The tail first: a `--here` after `--` is text to type, not this flag.
   const literalTail = takeArgsAfterTerminator(args, BROWSER_VALUE_CARRIER_FLAGS) ?? [];
@@ -25550,6 +25560,16 @@ function buildModelsPlan(args: string[]): CliPlan {
   };
 }
 
+/** Scope, scope id and provider, in the order the budget service takes them. */
+function readBudgetArgsList(args: string[]): unknown[] {
+  const { scope, scopeId, provider } = withChatProvider(collectGenericObjectArgs(args, {
+    scope: readValue(args, ["--scope"]) ?? "global",
+    scopeId: readValue(args, ["--scope-id"]),
+    provider: readValue(args, ["--provider"]),
+  }));
+  return [scope, scopeId ?? "all", provider ?? "any"];
+}
+
 function buildUsagePlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "snapshot";
   if (sub === "actions")
@@ -25850,11 +25870,7 @@ function buildUsagePlan(args: string[]): CliPlan {
         kind: "execute",
         label: "usage budget check",
         steps: [
-          actionStep("result", "budget", "checkBudget", collectGenericObjectArgs(args, {
-            scope: readValue(args, ["--scope"]) ?? "global",
-            scopeId: readValue(args, ["--scope-id"]),
-            provider: canonicalizeChatProvider(readValue(args, ["--provider"])) ?? "any",
-          })),
+          actionArgsListStep("result", "budget", "checkBudget", readBudgetArgsList(args)),
         ],
       };
     }
@@ -25863,11 +25879,7 @@ function buildUsagePlan(args: string[]): CliPlan {
         kind: "execute",
         label: "usage budget cumulative",
         steps: [
-          actionStep("result", "budget", "getCumulativeUsage", collectGenericObjectArgs(args, {
-            scope: readValue(args, ["--scope"]) ?? "global",
-            scopeId: readValue(args, ["--scope-id"]),
-            provider: canonicalizeChatProvider(readValue(args, ["--provider"])),
-          })),
+          actionArgsListStep("result", "budget", "getCumulativeUsage", readBudgetArgsList(args)),
         ],
       };
     }
@@ -30056,7 +30068,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   const shellRemote: ShellRemoteTarget | null = options.machine?.trim()
     ? {
       machine: options.machine.trim(),
-      project: options.machineProject?.trim() || null,
+      // Read when printed: a --no-code shell's project is known only once it runs.
+      get project() { return projectOnMachine(options); },
       runnerOs: isCloudRunnerSelector(options.machine)
         ? (options.cloudRunner?.os ?? peekCloudRunnerOs(args))
         : null,
@@ -31168,6 +31181,7 @@ function connectSocket(
   timeoutMs: number,
   label: string,
   connectWindowMs = 5000,
+  signal?: AbortSignal | null,
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const connectTimeoutMs = Math.min(timeoutMs, connectWindowMs);
@@ -31201,7 +31215,7 @@ function connectSocket(
       socket.once("error", (error: NodeJS.ErrnoException) => {
         finish(() => {
           socket.destroy();
-          if (isRetryableSocketConnectError(error) && Date.now() < deadline) {
+          if (isRetryableSocketConnectError(error) && Date.now() < deadline && !signal?.aborted) {
             setTimeout(attempt, 100);
             return;
           }
@@ -31266,9 +31280,11 @@ class SocketJsonRpcClient {
       connectWindowMs?: number;
       /** A relay's explanation for calls in flight when the brain's socket goes. */
       describeLoss?: DescribeBrainConnectionLoss | null;
+      /** Aborted: a socket that is not there yet is not tried again. */
+      signal?: AbortSignal | null;
     } = {},
   ): Promise<SocketJsonRpcClient> {
-    const socket = await connectSocket(socketPath, timeoutMs, label, options.connectWindowMs);
+    const socket = await connectSocket(socketPath, timeoutMs, label, options.connectWindowMs, options.signal);
     return new SocketJsonRpcClient(
       socket,
       timeoutMs,
@@ -31284,6 +31300,8 @@ class SocketJsonRpcClient {
    */
   request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number; signal?: AbortSignal | null }): Promise<unknown> {
     if (this.closedError) return Promise.reject(this.closedError);
+    const signal = requestOptions?.signal ?? null;
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error(`Stopped waiting for ${method}.`));
     const id = this.nextId;
     this.nextId += 1;
     const authedParams = withRpcAuthParam(params, this.authToken);
@@ -31296,7 +31314,6 @@ class SocketJsonRpcClient {
     const body = `${JSON.stringify(payload)}\n`;
     return new Promise((resolve, reject) => {
       const pendingKey = String(id);
-      const signal = requestOptions?.signal ?? null;
       // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
       const giveUp = (error: unknown): void => {
         clearTimeout(timer);
@@ -31325,11 +31342,11 @@ class SocketJsonRpcClient {
         },
         timer,
       });
-      if (signal?.aborted) onAbort();
-      else signal?.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.socket.write(body, "utf8", (error) => {
         if (!error) return;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         this.pending.delete(pendingKey);
         reject(brainConnectionLostError(error, this.describeLoss));
       });
@@ -33720,9 +33737,6 @@ async function resolveExpectedMachineRuntimeBuildHash(): Promise<string | null> 
   return prepareMachineRuntimeDaemonCommand(resolveAdeServeCommand()).buildHash;
 }
 
-/** The longest a relay's own handshake, or a request to stop a brain, waits for its answer. */
-const RUNTIME_HANDSHAKE_TIMEOUT_MS = 15_000;
-
 /** How a relay bounds its own handshake: `--timeout-ms` there is for the calls it carries, which run for hours. */
 type RuntimeHandshakeLimits = { timeoutMs: number; signal: AbortSignal };
 
@@ -33768,11 +33782,11 @@ async function initializeMachineRuntimeDaemon(
 
 async function shutdownMachineRuntimeDaemon(
   client: SocketJsonRpcClient,
-  options: GlobalOptions,
+  handshake?: RuntimeHandshakeLimits | null,
 ): Promise<void> {
   try {
-    // A brain answers this at once, before it stops.
-    await client.request("shutdown", undefined, { timeoutMs: Math.min(options.timeoutMs, RUNTIME_HANDSHAKE_TIMEOUT_MS) });
+    // Without the caller's signal: a brain told to stop is seen out, so its replacement can start.
+    await client.request("shutdown", undefined, handshake ? { timeoutMs: handshake.timeoutMs } : undefined);
   } catch (error) {
     if (!isRuntimeShutdownCloseError(error)) throw error;
   } finally {
@@ -34025,11 +34039,12 @@ async function repairMachineRuntimeServiceConnection(args: {
     client = await connectWhileServiceStarts({
       install: result,
       socketPath: args.socketPath,
+      signal: args.handshake?.signal,
       connect: () => SocketJsonRpcClient.connect(
         args.socketPath,
         args.options.timeoutMs,
         `${BRAND.NAME} runtime endpoint`,
-        { describeLoss: args.describeLoss },
+        { describeLoss: args.describeLoss, signal: args.handshake?.signal },
       ),
     });
     const runtimeInfo = await initializeMachineRuntimeDaemon(
@@ -34227,7 +34242,7 @@ async function connectMachineRuntimeDaemon(
       socketPath,
       options.timeoutMs,
       label,
-      { describeLoss },
+      { describeLoss, signal: handshake?.signal },
     );
     const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
       client,
@@ -34284,11 +34299,16 @@ async function connectMachineRuntimeDaemon(
         client.close();
         throw selfShutdownBlock;
       }
+      if (handshake?.signal.aborted) {
+        // The caller left: no brain is replaced for it.
+        client.close();
+        throw handshake.signal.reason;
+      }
       if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
         client.close();
         throw manualMachineRuntimeSpawnBlockedError(socketPath);
       }
-      await shutdownMachineRuntimeDaemon(client, options);
+      await shutdownMachineRuntimeDaemon(client, handshake);
       // We just shut a brain down on purpose. If it was one we spawned, its
       // record would otherwise suppress the very replacement this path exists
       // to start, because the pid can outlive the shutdown by a moment.
@@ -34306,7 +34326,7 @@ async function connectMachineRuntimeDaemon(
         socketPath,
         options.timeoutMs,
         label,
-        { connectWindowMs: SPAWNED_RUNTIME_CONNECT_WINDOW_MS, describeLoss },
+        { connectWindowMs: SPAWNED_RUNTIME_CONNECT_WINDOW_MS, describeLoss, signal: handshake?.signal },
       );
       const restartedInfo = await initializeOpenedMachineRuntimeDaemon(
         restarted,
@@ -34339,7 +34359,7 @@ async function connectMachineRuntimeDaemon(
           restarted.close();
           throw selfShutdownBlock;
         }
-        await shutdownMachineRuntimeDaemon(restarted, options);
+        await shutdownMachineRuntimeDaemon(restarted, handshake);
         throw new Error(
           `${BRAND.NAME} runtime ${restartedMismatch}.`,
         );
@@ -34366,7 +34386,7 @@ async function connectMachineRuntimeDaemon(
         socketPath,
         options.timeoutMs,
         label,
-        { connectWindowMs: SPAWNED_RUNTIME_CONNECT_WINDOW_MS, describeLoss },
+        { connectWindowMs: SPAWNED_RUNTIME_CONNECT_WINDOW_MS, describeLoss, signal: handshake?.signal },
       );
       const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
         client,
@@ -34399,7 +34419,7 @@ async function connectMachineRuntimeDaemon(
           client.close();
           throw selfShutdownBlock;
         }
-        await shutdownMachineRuntimeDaemon(client, options);
+        await shutdownMachineRuntimeDaemon(client, handshake);
         throw new Error(
           `${BRAND.NAME} runtime ${mismatch}.`,
         );
@@ -34409,6 +34429,8 @@ async function connectMachineRuntimeDaemon(
       if (secondError instanceof RuntimeSelfShutdownBlockedError) throw secondError;
       if (secondError instanceof RuntimeVersionSkewError) throw secondError;
       if (secondError instanceof UnmanagedRuntimeMismatchError) throw secondError;
+      // The caller left: no failure to explain.
+      if (handshake?.signal.aborted && secondError === handshake.signal.reason) throw secondError;
       const firstMessage =
         firstError instanceof Error ? firstError.message : String(firstError);
       const secondMessage =
@@ -34563,7 +34585,7 @@ async function runRuntimeCommand(
           socketPath,
           pid: runtimeInfo?.pid ?? null,
         });
-        await shutdownMachineRuntimeDaemon(client, options);
+        await shutdownMachineRuntimeDaemon(client);
       } finally {
         client.close();
       }
@@ -35447,7 +35469,8 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
     client = await connectMachineRuntimeDaemon(options, undefined, {
       describeLoss: () => describeBrainConnectionLoss(brainPid),
       handshake: {
-        timeoutMs: Math.min(options.timeoutMs, RUNTIME_HANDSHAKE_TIMEOUT_MS),
+        // As long as the desktop waits for a relay to a brain that is still starting.
+        timeoutMs: Math.min(options.timeoutMs, RUNTIME_SERVICE_START_WAIT_MS),
         signal: caller.signal,
       },
     });
@@ -35510,8 +35533,8 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
       process.stdout.once("close", finish);
     });
   } catch (error) {
-    // Nobody is left to read why the brain was not reached.
-    if (!caller.signal.aborted) throw error;
+    // The caller left first. A brain that could not be reached is still reported.
+    if (!caller.signal.aborted || error !== caller.signal.reason) throw error;
   } finally {
     caller.stop();
     unsubscribeNotifications?.();
@@ -47817,6 +47840,12 @@ function formatPtyCreate(value: unknown, remote: ShellRemoteTarget | null = null
   return readCommand ? `${details}\nread with  ${readCommand}` : details;
 }
 
+/** The project to name in a command that goes back to what this one ran there. `--machine cloud` takes none. */
+function projectOnMachine(options: CliPlanOptions): string | null {
+  const landedIn = isCloudRunnerSelector(options.machine) || options.cloudRunner ? null : options.machineWorkCopy?.scratchProject;
+  return options.machineProject?.trim() || landedIn || null;
+}
+
 /** Flags that send the next `daex terminal` command to the machine this one ran on. */
 function onMachineFlags(remote: ShellRemoteTarget | null): string {
   if (!remote) return "";
@@ -50979,7 +51008,14 @@ function chatOnMainCheckoutNotes(session: JsonObject, laneRows: unknown): string
 const FOLLOW_SHELL_POLL_MS = 1_000;
 /** The most output `shell start --wait --json` keeps (the end of it). */
 const FOLLOW_SHELL_MAX_OUTPUT_CHARS = 1024 * 1024;
-/** Reads in a row before the status is looked at again. A whole kept transcript (16 MB) is about 80. */
+/**
+ * How much one read asks for. The service finds a page by characters but reads
+ * the kept output by bytes, so with its small default, long output with ✓ or
+ * box lines came back without its start (and an older one does not say so).
+ * Even with every character escaped, an answer fits the 12 MB one machine sends another.
+ */
+const FOLLOW_SHELL_READ_BYTES = 1_500_000;
+/** Reads in a row before the status is looked at again. A whole kept transcript (16 MB) is about 11. */
 const FOLLOW_SHELL_MAX_READS_IN_A_ROW = 1_000;
 /**
  * No new output for this long while the command runs: one line on stderr
@@ -51003,9 +51039,9 @@ const FOLLOW_SHELL_RETRY_MAX_DELAY_MS = 15_000;
 /** A read failure that a retry can get past: the way there, not the terminal. */
 const FOLLOW_SHELL_TRANSIENT_ERROR =
   /machine directory timed out|couldn't reach the machine directory|timed out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|connection (?:closed|lost|reset|dropped)|not connected|offline|unreachable|try again/i;
-/** A screen code cut off at the end of a read: a lone ESC, a CSI with no final byte, an unterminated OSC. */
+/** A screen code cut off at the end of a read: a lone ESC, a CSI with no final byte, an unterminated OSC or DCS string. */
 // eslint-disable-next-line no-control-regex
-const FOLLOW_SHELL_PARTIAL_CODE = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[ -/]*)$/;
+const FOLLOW_SHELL_PARTIAL_CODE = /\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)$/;
 
 /**
  * Follow a shell `shell start` just started until it ends: print its output as
@@ -51022,9 +51058,7 @@ async function followShellToExit(
   const terminalId = asString(created.sessionId);
   if (!terminalId) throw new CliExecutionError(`The shell started, but ${BRAND.NAME} did not say which terminal it is.`, { result: created });
   // The commands that read or stop the shell, on the machine it runs on.
-  const onMachine = options.machine?.trim()
-    ? ` --machine ${quoteShellArg(options.machine.trim())}${options.machineProject?.trim() ? ` --machine-project ${quoteShellArg(options.machineProject.trim())}` : ""}`
-    : "";
+  const onMachine = onMachineFlags(options.machine?.trim() ? { machine: options.machine.trim(), project: projectOnMachine(options) } : null);
   const ptyId = asString(created.ptyId);
   const readAndStop = `Read it: daex terminal read --terminal ${terminalId}${onMachine} --text`
     + (ptyId ? ` · stop it: daex shell close ${ptyId}${onMachine}` : "");
@@ -51075,6 +51109,8 @@ async function followShellToExit(
   // end of the output, so the head of a quick, long one was never seen.
   let since = 0;
   let output = "";
+  // Characters the shell printed that this command could not give back.
+  let missingChars = 0;
   // When the shell last printed something (the start counts).
   let lastOutputAt = Date.now();
   // A read can end inside a screen code; its start waits for the next read
@@ -51104,16 +51140,24 @@ async function followShellToExit(
   // the shell has no more to give, and answer with the last page's status.
   const readMore = async (): Promise<JsonObject | null> => {
     for (let reads = 1; ; reads += 1) {
-      const read = await call("terminal", "read", { terminalId, since });
+      const read = await call("terminal", "read", { terminalId, since, maxBytes: FOLLOW_SHELL_READ_BYTES });
       if (!isRecord(read)) return null;
+      if (typeof read.droppedBytes === "number" && read.droppedBytes > 0) {
+        missingChars += read.droppedBytes;
+        process.stderr.write(`\n· ${read.droppedBytes} characters of the output did not come back here.\n`);
+      }
       const data = typeof read.data === "string" ? read.data : "";
       // To a pipe (an agent reading it), without the screen codes a terminal
       // adds (Windows' console sends a title, clear screen and mode switches
       // around the first line of output).
       if (data) {
         await writeText(data, false);
-        output = `${output}${data}`.slice(-FOLLOW_SHELL_MAX_OUTPUT_CHARS);
         lastOutputAt = Date.now();
+        if (!options.text) {
+          output += data;
+          missingChars += Math.max(0, output.length - FOLLOW_SHELL_MAX_OUTPUT_CHARS);
+          output = output.slice(-FOLLOW_SHELL_MAX_OUTPUT_CHARS);
+        }
       }
       const from = since;
       if (typeof read.nextSince === "number") since = read.nextSince;
@@ -51145,6 +51189,7 @@ async function followShellToExit(
           status: isRecord(state) ? state.status ?? null : "missing",
           exitCode,
           ...(options.text ? {} : { output }),
+          ...(missingChars > 0 ? { missingChars } : {}),
         };
       }
       const quietMs = Date.now() - lastOutputAt;
