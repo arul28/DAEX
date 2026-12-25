@@ -65,7 +65,12 @@ import { BRAND } from "../../../shared/brand";
 import { LEGACY_ADE_DIR_NAME, isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath, linkLeadsToAdeState } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
-import { MAX_INLINE_PICTURE_BYTES, sniffWebPictureType } from "../../../shared/imageSniff";
+import {
+  COMPRESS_PNG_OVER_BYTES,
+  MAX_INLINE_PICTURE_BYTES,
+  MAX_PICTURE_COPY_SOURCE_BYTES,
+  sniffWebPictureType,
+} from "../../../shared/imageSniff";
 import { pathIsWithinRoot } from "../../../shared/pathContainment";
 export { createExternalFilesWorkspaceRegistry, type ExternalFilesWorkspaceRegistry } from "./externalFilesWorkspaceRegistry";
 
@@ -476,6 +481,31 @@ function imageLimitFor(args: FilesReadFileArgs): number {
     : MAX_INLINE_IMAGE_PREVIEW_BYTES;
 }
 
+type InlinePicture = { bytes: Buffer; jpegCopyOf?: FileContent["jpegCopyOf"] };
+
+/**
+ * A picture's bytes as the read sends them, or null when they are over its
+ * limit. The JPEG copy is made here, before that limit counts: a 4K
+ * screenshot is over it as a PNG and well within it as a JPEG.
+ */
+async function readInlinePicture(absPath: string, size: number, args: FilesReadFileArgs): Promise<InlinePicture | null> {
+  const limit = imageLimitFor(args);
+  const compress = args.compressPngForInline === true
+    && !args.refuseIgnored
+    && size > COMPRESS_PNG_OVER_BYTES
+    && size <= MAX_PICTURE_COPY_SOURCE_BYTES;
+  if (size > limit && !compress) return null;
+  const bytes = await nonAsarFs.promises.readFile(absPath);
+  if (!compress) return { bytes };
+  // The codecs load on first use, not with the file service.
+  const { jpegCopyOfPng } = await import("../chat/providerInlineImage");
+  const copy = await jpegCopyOfPng(bytes, { maxBytes: limit });
+  if (copy && copy.data.byteLength <= limit) {
+    return { bytes: copy.data, jpegCopyOf: { mimeType: "image/png", width: copy.width, height: copy.height } };
+  }
+  return bytes.byteLength > limit ? null : { bytes, jpegCopyOf: null };
+}
+
 function isAbsolutePathAnyPlatform(value: string): boolean {
   return path.posix.isAbsolute(value) || path.win32.isAbsolute(value);
 }
@@ -487,12 +517,12 @@ function isAbsolutePathAnyPlatform(value: string): boolean {
  * Only a PNG, JPEG, WebP or GIF by its bytes is returned; nothing else under
  * `.ade` becomes readable.
  */
-async function readChatAttachmentPicture(projectRoot: string, filePath: string, limit: number): Promise<FileContent | null> {
+async function readChatAttachmentPicture(projectRoot: string, args: FilesReadFileArgs): Promise<FileContent | null> {
   const refuse = (message: string): never => {
     throw markExpected(new Error(message), "user");
   };
   const lexicalFolder = projectAttachmentsDir(projectRoot);
-  const lexicalPath = path.resolve(filePath);
+  const lexicalPath = path.resolve(args.path);
   let real: string;
   let folder: string;
   try {
@@ -508,7 +538,8 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
   const stat = await nonAsarFs.promises.stat(real);
   if (!stat.isFile()) refuse("That chat attachment is not a file.");
   const relPath = path.basename(real);
-  if (stat.size > limit) {
+  const picture = await readInlinePicture(real, stat.size, args);
+  if (!picture) {
     return omittedFileContent({
       relPath,
       size: stat.size,
@@ -518,11 +549,10 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
       reason: "too_large",
     });
   }
-  const bytes = await nonAsarFs.promises.readFile(real);
-  const mimeType = sniffWebPictureType(bytes);
+  const mimeType = sniffWebPictureType(picture.bytes);
   if (!mimeType) refuse("Only a chat's PNG, JPEG, WebP or GIF pictures can be read.");
   return {
-    content: bytes.toString("base64"),
+    content: picture.bytes.toString("base64"),
     encoding: "base64",
     size: stat.size,
     modifiedAtMs: stat.mtimeMs,
@@ -530,6 +560,7 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
     isBinary: true,
     previewKind: "image",
     mimeType,
+    ...(picture.jpegCopyOf !== undefined ? { jpegCopyOf: picture.jpegCopyOf } : {}),
   };
 }
 
@@ -1523,7 +1554,7 @@ export function createFileService({
       // A chat's picture, by the absolute path its transcript lists. Only a
       // lane of this project reads one, and never a lane-sharing guest.
       if (projectRoot && workspace.laneId && !args.refuseIgnored && isAbsolutePathAnyPlatform(args.path)) {
-        const picture = await readChatAttachmentPicture(projectRoot, args.path, imageLimitFor(args));
+        const picture = await readChatAttachmentPicture(projectRoot, args);
         if (picture) return picture;
       }
       const recovery = args.editorSave !== undefined && !args.refuseIgnored;
@@ -1540,8 +1571,8 @@ export function createFileService({
       const modifiedAtMs = stat.mtimeMs;
       const imageMimeType = inferImageMimeType(normalizedRel);
       if (imageMimeType) {
-        const imageLimit = imageLimitFor(args);
-        if (stat.size > imageLimit) {
+        const picture = await readInlinePicture(absPath, stat.size, args);
+        if (!picture) {
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
@@ -1551,17 +1582,16 @@ export function createFileService({
             reason: "too_large",
           });
         }
-        const buf = await nonAsarFs.promises.readFile(absPath);
-        const base64 = buf.toString("base64");
         return {
-          content: base64,
+          content: picture.bytes.toString("base64"),
           encoding: "base64",
           size: stat.size,
           modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "image",
-          mimeType: imageMimeType,
+          mimeType: picture.jpegCopyOf ? "image/jpeg" : imageMimeType,
+          ...(picture.jpegCopyOf !== undefined ? { jpegCopyOf: picture.jpegCopyOf } : {}),
         };
       }
       // One open instead of three: anything within the text cap is read whole

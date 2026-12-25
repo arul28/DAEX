@@ -124,6 +124,24 @@ describe("caller MCP isolation", () => {
     expect(start.params.config.mcp_servers).toEqual({ off: { enabled: false }, caller: { url: "https://caller.test/mcp", enabled: true } });
   });
 
+  it("Codex: strict mode turns off the servers of the chat's own account and of the project, not of DAEX's process", async () => {
+    const [processHome, accountHome] = ["process-codex", "account-codex"].map((name) => path.join(tmpHomeRoot, name)) as [string, string];
+    const config = (dir: string, text: string) => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "config.toml"), text); };
+    config(processHome, `[mcp_servers.process]\ncommand = "p"\n`);
+    config(accountHome, `[mcp_servers.account]\ncommand = "a"\n[mcp_servers.both]\nurl = "https://both.test/mcp"\n`);
+    config(path.join(tmpRoot, ".codex"), `[mcp_servers.repo]\ncommand = "r"\nargs = ["x"]\n[mcp_servers.both]\ncommand = "b"\n`);
+    process.env.CODEX_HOME = processHome;
+    const { service } = createService({ resolveCodexComputerUseMcp: async () => null, getAdeCliAgentEnv: () => ({ ...process.env, CODEX_HOME: accountHome }) });
+
+    const chat = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", strictMcpConfig: true });
+    await service.sendMessage({ sessionId: chat.id, text: "Do the work." });
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((p) => p.method === "thread/start")).toBe(true));
+
+    const start = mockState.codexRequestPayloads.find((p) => p.method === "thread/start") as any;
+    // `repo` names its command: until the project is trusted, Codex refuses to start on `enabled = false` alone.
+    expect(start.params.config.mcp_servers).toEqual({ account: { enabled: false }, both: { enabled: false }, repo: { command: "r", enabled: false } });
+  });
+
   // `computer_use` is BOTH an ADE-managed server and a name that appears in the
   // user's config.toml mcp_servers table. That made it the one name where merge
   // order mattered, and the order was wrong: strict mode disabled ADE's own

@@ -113,6 +113,19 @@ const GH_API_WRITING_OPTIONS = /^(-[^-]*[XfF]|--method|--field|--raw-field|--inp
  * nothing in the project, and a chat that is planning still owes them.
  */
 const ADE_OWN_STATUS: ReadonlySet<string> = new Set(["chat note", "chat ask", "chat no-reply"]);
+/**
+ * The only options each report may carry; every other one is refused. The CLI
+ * also reads `--session` (another chat's row), `--alert-parent` (wakes the
+ * Lead), `--personal`, `--machine`, and `--arg` / `--input-json`, which set any
+ * field at all, so a list of what to refuse would always miss one. `text`
+ * options take a value (the report's own words).
+ */
+const ADE_OWN_STATUS_OPTIONS: Readonly<Record<string, { text: ReadonlySet<string>; flags: ReadonlySet<string>; words: boolean }>> = {
+  "chat note": { text: new Set(["--note", "--text"]), flags: new Set(["--quiet-report", "--json"]), words: true },
+  "chat ask": { text: new Set(["--question", "--message", "--text"]), flags: new Set(["--clear", "--json"]), words: true },
+  // It takes no text, so any word after it is not a report of its own.
+  "chat no-reply": { text: new Set(), flags: new Set(["--text", "--json"]), words: false },
+};
 
 /**
  * ADE CLI reads: `<group> <verb>` (`<group> <sub> <verb>` for `github`).
@@ -449,6 +462,27 @@ const TRUSTED_SHELL = /^\/(bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^\
 /** The same on Windows. Elsewhere `c:/windows/bash` is a path in the working folder. */
 const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/](windowspowershell[\\/]v1\.0[\\/])?|program files[\\/]powershell[\\/]\d+(-preview)?[\\/])[^\\/]+$/i;
 
+/**
+ * Whether `chat note`, `chat ask` or `chat no-reply` reports only on the chat
+ * that runs it. The group must come first: an option before it can name
+ * another project, socket or machine. After the verb, every word that starts
+ * with `-` must be on that report's own list, also where it would be read as a
+ * value, so no word can turn into a target the CLI reads and this check missed.
+ */
+function adeOwnStatusReportsOnlyItself(args: string[]): boolean {
+  const [group, verb, ...rest] = args;
+  const allowed = ADE_OWN_STATUS_OPTIONS[`${group} ${verb}`];
+  if (!allowed) return false;
+  // `chat ask --clear` takes a hand down and has no words of its own.
+  const words = allowed.words && !rest.includes("--clear");
+  return rest.every((word) => {
+    if (!word.startsWith("-")) return words;
+    if (allowed.flags.has(word) || allowed.text.has(word)) return true;
+    const equals = word.indexOf("=");
+    return equals > 0 && allowed.text.has(word.slice(0, equals));
+  });
+}
+
 function adeCommandIsReadOnly(args: string[], refuseOwnStatus: boolean): boolean {
   if (argvAlwaysShowsHelp(args)) return true;
   const positionals: string[] = [];
@@ -487,7 +521,7 @@ function adeCommandIsReadOnly(args: string[], refuseOwnStatus: boolean): boolean
   // `mcp servers add` and `mcp servers remove` ask the person for a change.
   if (group === "mcp" && third && third !== "list") return false;
   if (ADE_NESTED_GROUPS.has(group)) return Boolean(second && third && READ_ONLY_ADE.has(`${group} ${second} ${third}`));
-  if (refuseOwnStatus && ADE_OWN_STATUS.has(`${group} ${second}`)) return false;
+  if (ADE_OWN_STATUS.has(`${group} ${second}`)) return !refuseOwnStatus && adeOwnStatusReportsOnlyItself(args);
   return Boolean(second && READ_ONLY_ADE.has(`${group} ${second}`));
 }
 

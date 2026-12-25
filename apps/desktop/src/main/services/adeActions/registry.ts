@@ -44,6 +44,7 @@ import { createHash } from "node:crypto";
 import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
 export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import { assertOwnStatusReport } from "./ownStatusReport";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import { ingestSceneSnapshot } from "../scenes/sceneSnapshotIngest";
 import {
@@ -1285,6 +1286,16 @@ function requireCallerSessionId(value: unknown): string {
   return sessionId;
 }
 
+/** `assertOwnStatusReport` with this runtime's chats and terminals. */
+function requireOwnStatusReport(runtime: AdeRuntime, action: string, sessionId: string, callerSessionId: unknown): void {
+  const chats = runtime.agentChatService;
+  assertOwnStatusReport({ action, sessionId, callerSessionId }, {
+    isSideChat: (id) => chats?.isSideChat?.(id) === true,
+    parentSessionId: (id) => chats?.getChatParentSessionId?.(id) ?? runtime.sessionService?.get(id)?.orchestrationParentSessionId,
+    terminalChatSessionId: (id) => runtime.sessionService?.get(id)?.chatSessionId,
+  });
+}
+
 /**
  * A send or steer may carry attachments with no words (the composer allows it,
  * and the chat service routes it), so only a send with nothing at all needs
@@ -1882,21 +1893,27 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
   // Actions arrive as one object (`ade chat ask --clear` sends `{ sessionId }`);
   // the service takes the id itself.
   if (typeof base.clearAsk === "function") {
-    service.clearAsk = (args?: unknown) =>
-      agentChatService.clearAsk(readStringActionArg(args, "sessionId"));
+    service.clearAsk = (args?: unknown) => {
+      const sessionId = readStringActionArg(args, "sessionId");
+      requireOwnStatusReport(runtime, "clearAsk", sessionId, asActionRecord(args).callerSessionId);
+      return agentChatService.clearAsk(sessionId);
+    };
   }
   if (typeof base.postLeadUserUpdate === "function") {
     service.leadUpdate = (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.leadUpdate");
       const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
       const text = requireNonEmptyString(record.text, "text");
+      requireOwnStatusReport(runtime, "leadUpdate", sessionId, record.callerSessionId);
       return agentChatService.postLeadUserUpdate({ sessionId, text });
     };
   }
   if (typeof base.markLeadTurnSilent === "function") {
     service.leadSilent = (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.leadSilent");
-      return agentChatService.markLeadTurnSilent({ sessionId: requireNonEmptyString(record.sessionId, "sessionId") });
+      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      requireOwnStatusReport(runtime, "leadSilent", sessionId, record.callerSessionId);
+      return agentChatService.markLeadTurnSilent({ sessionId });
     };
   }
   if (typeof base.setParent === "function") {
@@ -2696,6 +2713,7 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       const record = readObjectActionArg(args, "session.requestSessionAttention");
       const sessionId = requireCallerSessionId(record.sessionId);
       const message = requireNonEmptyString(record.message, "message");
+      requireOwnStatusReport(runtime, "requestSessionAttention", sessionId, record.callerSessionId);
       const raised = requestSessionAttentionForRuntime(runtime, {
         sessionId,
         message,
@@ -2721,6 +2739,7 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       if (typeof note !== "string" && !((quiet || alertParent) && note === undefined)) {
         throw new AdeExpectedError("setSessionStatusNote requires a string `note` field.", "user");
       }
+      requireOwnStatusReport(runtime, "setSessionStatusNote", sessionId, record.callerSessionId);
       if (typeof note === "string" && (!(quiet || alertParent) || note.trim()) && !sessionService.setStatusNote(sessionId, note || null)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
       }
@@ -2754,6 +2773,7 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       if (value !== null && typeof value !== "string") {
         throw new Error("setSessionActivity requires a supported string `value` or null.");
       }
+      requireOwnStatusReport(runtime, "setSessionActivity", sessionId, record.callerSessionId);
       if (!sessionService.setSessionActivity(sessionId, value)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
       }

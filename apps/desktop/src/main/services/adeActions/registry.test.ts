@@ -467,6 +467,41 @@ describe("runtime session actions", () => {
     expect(unsettleSession).toHaveBeenCalledWith("session-1");
   });
 
+  it("holds a chat's status reports to that chat, and lets it settle its own agent's question", () => {
+    const written: string[] = [];
+    const wrote = (value: string | { sessionId: string }) => {
+      written.push(typeof value === "string" ? value : value.sessionId);
+      return true;
+    };
+    const services = getAdeActionDomainServices({
+      sessionService: {
+        get: (id: string) => ({ id, laneId: "lane-1", toolType: "codex", ...(id === "my-terminal" ? { chatSessionId: "me" } : {}) }),
+        requestAttention: wrote, setStatusNote: wrote, setSessionActivity: wrote,
+      },
+      agentChatService: {
+        isSideChat: () => false,
+        getChatParentSessionId: (id: string) => (id === "my-agent" ? "me" : null),
+        clearAsk: wrote, postLeadUserUpdate: wrote, markLeadTurnSilent: wrote,
+      },
+    } as unknown as Parameters<typeof getAdeActionDomainServices>[0]);
+    const report = (action: string, sessionId: string) => {
+      const [domain, name] = action.split(".") as ["chat" | "session", string];
+      return (services[domain] as Record<string, (args: unknown) => unknown>)[name]!({
+        sessionId, callerSessionId: "me", note: "x", message: "x", text: "x", value: "testing", alertParent: action.endsWith("Note"),
+      });
+    };
+
+    for (const action of ["session.requestSessionAttention", "session.setSessionStatusNote", "session.setSessionActivity", "chat.leadUpdate", "chat.leadSilent", "chat.clearAsk"]) {
+      expect(() => report(action, "other"), action).toThrow(/only report on itself/);
+    }
+    expect(() => report("chat.leadUpdate", "my-agent")).toThrow(/only report on itself/);
+    expect(written).toEqual([]);
+    report("chat.clearAsk", "my-agent");
+    report("session.setSessionActivity", "my-terminal");
+    report("chat.leadSilent", "me");
+    expect(written).toEqual(["my-agent", "my-terminal", "me"]);
+  });
+
   it("does not pretend a native CLI prompt was dismissed while its process is still blocked", async () => {
     const settleSession = vi.fn(() => true);
     const setSessionRuntimeState = vi.fn(() => true);

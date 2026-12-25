@@ -240,4 +240,19 @@ describe("jpegCopyOfPng", () => {
     expect((await jpegCopyOfPng(ofSize(exact)))?.data.length).toBe(jpegBytes);
     expect(await jpegCopyOfPng(ofSize(exact - 1))).toBeNull();
   });
+
+  it("takes any copy that fits a limit the PNG is over, at a lower quality when it has to", async () => {
+    const png = noisePng(256, 256);
+    const picture = PNG.sync.read(png);
+    const [full, lower] = [78, 65].map((quality) => encodeJpeg(picture, quality).data.length) as [number, number];
+    expect(lower).toBeLessThan(full);
+    expect(full).toBeLessThan(png.length);
+
+    // One byte over the limit saves far less than a fifth, and is still the only copy that can be sent.
+    const barely = Buffer.concat([png.subarray(0, 33), chunk("tEXt", Buffer.alloc(8)), png.subarray(33)]);
+    expect((await jpegCopyOfPng(barely, { quality: 100, maxBytes: barely.length - 1 }))?.data.length ?? 0).toBeLessThan(barely.length);
+    expect((await jpegCopyOfPng(png, { maxBytes: full }))?.data.length).toBe(full);
+    expect((await jpegCopyOfPng(png, { maxBytes: full - 1 }))?.data.length).toBe(lower);
+    expect(await jpegCopyOfPng(png, { maxBytes: lower - 1 })).toBeNull();
+  });
 });

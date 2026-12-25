@@ -6,6 +6,7 @@ import {
   mockState,
   path,
   readPersistedChatState,
+  writePersistedChatState,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
@@ -18,6 +19,7 @@ import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { copilotSdkModelDescriptors, invalidateCopilotModelCatalogCache, writeCopilotModelCatalogCache } from "./copilotModelsDiscovery";
 import { acquireCopilotSdkConnection } from "./copilotSdkPool";
 import * as harnessLaunch from "./harnessPresetLaunch";
+import { SIDE_CHAT_READ_ONLY_MESSAGE } from "../../../shared/sideChat";
 import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
 
 // ---------------------------------------------------------------------------
@@ -461,6 +463,54 @@ describe("copilot chat runtime", () => {
     expect(dones.map((event) => event.status)).toEqual(["completed"]);
     expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
     expect(events.some(({ event }) => event.type === "user_message" && event.text === "second")).toBe(true);
+  });
+
+  // Copilot's plan mode is all that makes a side chat read-only.
+  it("keeps a side chat in plan mode and refuses what does not read, with no card", async () => {
+    const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat("plan");
+    const main = await service.createSession({ laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto" });
+    await service.dispose({ sessionId });
+    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), sideChatParentSessionId: main.id, copilotSdkSessionId: "forked" });
+    const turns = events.filter(({ event }) => event.type === "done").length;
+    await service.sendMessage({ sessionId, text: "Why?" });
+    await waitFor(() => events.filter(({ event }) => event.type === "done").length > turns);
+
+    const { bridge } = mockState.copilotPooled;
+    const ask = (request: Record<string, unknown>) => bridge.onPermissionRequest(sessionId, "waiter-1", request);
+    const exit = await bridge.onExitPlanRequest(sessionId, "waiter-1", { summary: "Build it", actions: ["interactive", "autopilot"] });
+    expect(exit).toEqual({ approved: false, feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
+    expect(readPersistedChatState(sessionId)).toMatchObject({ copilotPermissionMode: "plan" });
+    for (const refused of [
+      { kind: "write", fileName: "src/a.ts" },
+      { kind: "shell", fullCommandText: "npm test" },
+      { kind: "shell", fullCommandText: "daex chat note hi" },
+      { kind: "mcp", serverName: "linear", toolName: "create_issue" },
+    ]) await expect(ask(refused), JSON.stringify(refused)).resolves.toEqual({ kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
+    await expect(ask({ kind: "shell", fullCommandText: "cat notes.md" })).resolves.toMatchObject({ kind: "approve-once" });
+    expect(cards()).toEqual([]);
+  });
+
+  it("lets a side chat with DAEX's own operator tools call the ones that read, and no look-alike", async () => {
+    const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat("plan");
+    const main = await service.createSession({ laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto" });
+    await service.dispose({ sessionId });
+    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), identityKey: "cto", sideChatParentSessionId: main.id, copilotSdkSessionId: "forked" });
+    const turns = events.filter(({ event }) => event.type === "done").length;
+    await service.sendMessage({ sessionId, text: "Which chats run?" });
+    await waitFor(() => events.filter(({ event }) => event.type === "done").length > turns);
+
+    const ask = (serverName: string, toolName: string, more: Record<string, unknown> = {}) =>
+      mockState.copilotPooled.bridge.onPermissionRequest(sessionId, "waiter-1", { kind: "mcp", serverName, toolName, readOnly: true, ...more });
+    await expect(ask("daex-cto", "listChats")).resolves.toEqual({ kind: "approve-once", approvedInteractively: false });
+    for (const [server, tool, more] of [
+      ["daex-cto", "createLane"],
+      ["daex-cto", "callCtoTool"],
+      ["daex-cto", "listChats", { managedApprovalRequired: true }],
+      ["daex-apps", "listChats"],
+      ["linear", "listChats"],
+      ["linear", "mcp__daex-cto__listChats"],
+    ] as const) await expect(ask(server, tool, more), `${server} ${tool}`).resolves.toEqual({ kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
+    expect(cards()).toEqual([]);
   });
 
   it("rewinds the exact turn picked, even when another turn reads the same", async () => {

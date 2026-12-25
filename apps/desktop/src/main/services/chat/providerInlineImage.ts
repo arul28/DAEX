@@ -231,21 +231,22 @@ async function displayCopy(bytes: Buffer, isPng: boolean, maxEdgePx: number, qua
  * A PNG as a JPEG at exactly its own pixel size, for a reader that points at
  * places in the picture. Null when the PNG should go as it is: not a PNG, too
  * many pixels to decode, interlaced, animated (a JPEG holds one frame),
- * damaged, or a copy that saves less than a fifth of the bytes. Never throws,
- * and never touches a file.
+ * damaged, or a copy that saves less than a fifth of the bytes. `maxBytes` is
+ * the most the reader takes: a PNG over it gets any copy that fits. Never
+ * throws, and never touches a file.
  */
 export async function jpegCopyOfPng(
   bytes: Buffer,
-  quality = 78,
+  { quality = 78, maxBytes }: { quality?: number; maxBytes?: number } = {},
 ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number } | null> {
   if (sniffImageMimeType(bytes) !== "image/png") return null;
   const dims = imageDimensions(bytes);
   if (!dims || dims.width * dims.height > MAX_DECODE_PIXELS || Math.max(dims.width, dims.height) > MAX_JPEG_EDGE_PX) return null;
   if (bytes[28] === 1 || isAnimatedPng(bytes)) return null;
   try {
-    const offThread = await encodeFullSizeJpegOffThread(bytes, quality);
+    const offThread = await encodeFullSizeJpegOffThread(bytes, quality, maxBytes);
     if (offThread && !offThread.ok) throw offThread.error;
-    const copy = offThread ? offThread.result : await encodeFullSizeJpeg(bytes, quality, yieldToEventLoop);
+    const copy = offThread ? offThread.result : await encodeFullSizeJpeg(bytes, quality, yieldToEventLoop, maxBytes);
     return copy && copy.width === dims.width && copy.height === dims.height ? { ...copy, mediaType: "image/jpeg" } : null;
   } catch (error) {
     // The PNG goes as it is. Reported, so a codec that fails on real pictures shows.

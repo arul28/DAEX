@@ -5402,8 +5402,15 @@ export function createMultiProjectRpcRequestHandler(
       const verifiedUserClient = options.runtimeProfile !== "embedded"
         && caller.userClient
         && callerHasRoleAtLeast(caller.role, "cto");
-      return verifiedUserClient
-        ? await personalChatScope.call(params.action, params.args, { userClient: true })
+      // The chat this connection runs in, from its own identity: a row report
+      // (`daex chat note`) is held to it.
+      const chatSessionId = callerIdentity()?.chatSessionId;
+      const callerSessionId = typeof chatSessionId === "string" ? chatSessionId.trim() : "";
+      return verifiedUserClient || callerSessionId
+        ? await personalChatScope.call(params.action, params.args, {
+          ...(verifiedUserClient ? { userClient: true } : {}),
+          ...(callerSessionId ? { callerSessionId } : {}),
+        })
         : await personalChatScope.call(params.action, params.args);
     }
 
