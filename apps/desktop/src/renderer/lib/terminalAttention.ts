@@ -354,8 +354,8 @@ export function sessionFilingBucket(
 
 /**
  * Resolve relationship-aware filing without changing a child session's real
- * runtime state. A non-chat helper attached to a settled chat files with its
- * parent unless it currently needs the user's attention.
+ * runtime state. A non-chat helper attached to a settled or snoozed chat files
+ * with its parent unless it currently needs the user's attention.
  */
 export function effectiveSessionFilingBuckets(
   sessions: readonly TerminalSessionSummary[],
@@ -371,16 +371,27 @@ export function effectiveSessionFilingBuckets(
   for (const session of sessions) {
     const parentId = session.chatSessionId;
     if (!parentId || parentId === session.id || isChatToolType(session.toolType)) continue;
-    const parent = byId.get(parentId);
-    if (
-      !parent
-      || parent.laneId !== session.laneId
-      || !isChatToolType(parent.toolType)
-      || buckets.get(session.id) === "snoozed"
-      || buckets.get(parent.id) !== "settled"
-      || sessionNeedsYou(canonicalInputFromSummary(session))
-    ) continue;
-    buckets.set(session.id, "settled");
+    const ownBucket = buckets.get(session.id);
+    if (ownBucket === "snoozed" || ownBucket === "settled") continue;
+    if (sessionNeedsYou(canonicalInputFromSummary(session))) continue;
+    // Walk up same-lane subagent chat parents so a shell attached to an ended
+    // nested subagent inherits its snoozed/settled root chat's quietness too.
+    let parent = byId.get(parentId);
+    const seen = new Set<string>([session.id]);
+    let inheritedBucket: "settled" | "snoozed" | null = null;
+    while (parent && !seen.has(parent.id)) {
+      seen.add(parent.id);
+      if (parent.laneId !== session.laneId || !isChatToolType(parent.toolType)) break;
+      const parentBucket = buckets.get(parent.id);
+      if (parentBucket === "settled" || parentBucket === "snoozed") {
+        inheritedBucket = parentBucket;
+        break;
+      }
+      if (parent.spawnKind !== "subagent") break;
+      const nextParentId = parent.orchestrationParentSessionId?.trim() ?? "";
+      parent = nextParentId ? byId.get(nextParentId) : undefined;
+    }
+    if (inheritedBucket) buckets.set(session.id, inheritedBucket);
   }
 
   return buckets;

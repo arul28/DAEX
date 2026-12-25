@@ -20,6 +20,7 @@ import type {
 } from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
+import { isBotsScopePin } from "../shared/botScreen";
 import { doesChatEventMutateSummaryCache } from "../shared/chatEventFilter";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
@@ -3490,6 +3491,7 @@ async function listDevServersForPin(
   args: DevServersArgs,
   pin: OpenProjectBinding | null | undefined,
 ): Promise<DevServersResult> {
+  if (isBotsScopePin(pin)) return { servers: [] };
   const remote = await resolveRemoteBindingForPin(pin);
   const [runtimeServers, localServers] = await Promise.all([
     callPinnedOrBoundRuntimeActionOr<DevServersResult>(
@@ -11698,26 +11700,38 @@ const adeBridge = {
     getStatus: async (
       pin?: OpenProjectBinding | null,
       args: Pick<IosSimulatorStatusArgs, "known"> = {},
-    ): Promise<IosSimulatorStatus> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorStatus> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          platform: process.platform,
+          supported: false,
+          tools: [],
+          activeDevice: null,
+          activeSession: null,
+        };
+      }
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
             { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args }));
+    },
     listDevices: async (
       pin?: OpenProjectBinding | null,
-    ): Promise<IosSimulatorDevice[]> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorDevice[]> => {
+      if (isBotsScopePin(pin)) return [];
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorDevice[]>(
             pin,
             "ios_simulator",
             "listDevices",
             {},
           )
-        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices")),
+        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices"));
+    },
     listLaunchTargets: async (
       args: IosSimulatorListLaunchTargetsArgs = {},
       pin?: OpenProjectBinding | null,
@@ -13358,6 +13372,7 @@ const adeBridge = {
      */
     probePort: async (port: number, pin?: OpenProjectBinding | null): Promise<boolean> => {
       if (await resolveRemoteBindingForPin(pin)) {
+        if (isBotsScopePin(pin)) return false;
         try {
           return Boolean(await callPinnedOrBoundRuntimeActionOr<boolean>(
             pin,

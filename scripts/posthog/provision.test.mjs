@@ -103,6 +103,18 @@ test("dashboard queries match the bounded instrumentation semantics", () => {
     .flatMap((dashboard) => dashboard.insights)
     .filter((managedInsight) => managedInsight.key.startsWith("monthly-analytics-volume"));
   assert.equal(volumeCards.at(-1).query.source.series.at(-1).event, "$identify");
+  const allVolumeEvents = volumeCards.flatMap((card) => card.query.source.series.map((series) => series.event));
+  assert.equal(allVolumeEvents.includes("$anomaly_score"), false);
+
+  const mauCard = findInsight("mau-goal-active-users");
+  const mauHogql = mauCard.query.source.series[0].properties
+    .filter((prop) => prop.type === "hogql")
+    .map((prop) => prop.key)
+    .join(" AND ");
+  assert.match(mauHogql, /'\$anomaly_score'/);
+  assert.match(mauHogql, /distinct_id not like 'ade_user_%'/);
+  assert.match(mauHogql, /'ade_work_session_completed'/);
+  assert.match(mauHogql, /'ade_error'/);
 });
 
 test("config requires HTTPS and a numeric project ID", () => {

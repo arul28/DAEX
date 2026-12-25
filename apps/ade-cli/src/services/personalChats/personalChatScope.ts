@@ -853,9 +853,17 @@ export class PersonalChatScope {
         // its agent saved and viewed in its own workspace or artifact store.
         // Nothing else on the machine.
         // A relative name is one the agent used in its own workspace.
-        const requestedPath = await fs.promises.realpath(
-          path.resolve(runtime.workspaceRoot, requiredString(args.path, "path")),
-        );
+        const resolvedInput = path.resolve(runtime.workspaceRoot, requiredString(args.path, "path"));
+        let requestedPath: string;
+        try {
+          requestedPath = await fs.promises.realpath(resolvedInput);
+        } catch (error) {
+          const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+          if (code === "ENOENT" || code === "ENOTDIR") {
+            throw new AdeExpectedError("That picture is no longer on this computer.", "user");
+          }
+          throw error;
+        }
         const roots = await Promise.all([
           projectAttachmentsDir(runtime.projectRoot),
           resolveAdeLayout(runtime.projectRoot).artifactsDir,
@@ -866,7 +874,15 @@ export class PersonalChatScope {
         if (!inside) {
           throw new Error("Personal chat image path is outside the attachment store and the chat's workspace.");
         }
-        result = await readImageFileAsDataUrl(requestedPath, { logger: runtime.logger });
+        try {
+          result = await readImageFileAsDataUrl(requestedPath, { logger: runtime.logger });
+        } catch (error) {
+          const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+          if (code === "ENOENT" || code === "ENOTDIR") {
+            throw new AdeExpectedError("That picture is no longer on this computer.", "user");
+          }
+          throw error;
+        }
         break;
       }
       // The agent's own row reports. A personal chat's `ade chat activity`

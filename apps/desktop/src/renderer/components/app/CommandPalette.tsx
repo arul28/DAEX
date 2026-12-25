@@ -52,6 +52,7 @@ import { isChatToolType } from "../../lib/sessions";
 import { goalOpAllowed } from "../../../shared/chatGoals";
 import { chatProfileFor } from "../../../shared/providerCapabilities";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { restartAgentSession, setChatGoal as setChatGoalFromPalette } from "../terminals/sessionLifecycleActions";
 import {
   appendWorkSearchFilter,
@@ -758,6 +759,10 @@ function CommandPaletteBody({
     // desktop and Android reads below: a closed palette shows no tools, and
     // keying on the tab alone read the simulator status on every switch.
     if (!open || !tabCopyPin) return undefined;
+    if (isBotsScopePin(tabCopyPin)) {
+      setSupportsIosSimulator(false);
+      return undefined;
+    }
     let cancelled = false;
     void window.ade?.iosSimulator?.getStatus(tabCopyPin, { known: true })?.then((status) => {
       if (!cancelled && typeof status.supported === "boolean") {

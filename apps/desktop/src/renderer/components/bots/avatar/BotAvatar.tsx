@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { captureError } from "../../../../shared/sentry/capture";
 import type { BotAvatarState, BotLook } from "../../../../shared/types/bots";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { cn } from "../../ui/cn";
 import {
   BOT_AVATAR_STILL_MAX_SIZE,
@@ -18,7 +19,13 @@ import {
   type BotClip,
   type BotSheet,
 } from "./botSprites";
-import { botSkinHue, loadSkinnedUrl, peekSkinnedUrl } from "./botSkinArt";
+import {
+  botSkinHue,
+  invalidateSkinnedSheetUrl,
+  loadSkinnedUrl,
+  peekSkinnedUrl,
+  retainSkinnedSheetUrl,
+} from "./botSkinArt";
 import "./botAvatar.css";
 
 /**
@@ -189,10 +196,39 @@ type Active = {
   /** The one-shot request this plays, or null for a loop. */
   oneShotId: number | null;
   sheet: BotSheet | null;
+  /** The unskinned source sheet URL, kept for cache invalidation on a blob decode retry. */
+  sourceUrl: string | null;
   /** The sheet is decoded and its keyframes are applied. */
   running: boolean;
   delayMs: number;
 };
+
+function isImageEncodingError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  const message = (error as { message?: unknown }).message;
+  return name === "EncodingError"
+    || (typeof message === "string" && /source image cannot be decoded/i.test(message));
+}
+
+function isChunkLoadError(error: unknown): boolean {
+  if (!error) return false;
+  const name = typeof error === "object" ? String((error as { name?: unknown }).name ?? "") : "";
+  const message = error instanceof Error ? error.message : String(error);
+  return name === "ChunkLoadError"
+    || /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i.test(message);
+}
+
+/**
+ * Stale hashed `/assets/*.webp` sheets or chunks after a Web deploy reject
+ * `image.decode()` with `EncodingError` or a chunk-load error; resting on the
+ * still image is the expected fallback rather than a Sentry error.
+ */
+function shouldReportBotAvatarError(error: unknown): boolean {
+  if (isChunkLoadError(error)) return false;
+  if (isWebClientMode() && isImageEncodingError(error)) return false;
+  return true;
+}
 
 type Gate = "unknown" | "yes" | "no";
 
@@ -309,7 +345,7 @@ function BotAvatarLive({
     const current = activeRef.current;
     const start = () => {
       activeKeyRef.current = desiredKey;
-      setActive(desired ? { id: nextPlaybackId++, clip: desired, oneShotId: desiredOneShotId, sheet: null, running: false, delayMs: 0 } : null);
+      setActive(desired ? { id: nextPlaybackId++, clip: desired, oneShotId: desiredOneShotId, sheet: null, sourceUrl: null, running: false, delayMs: 0 } : null);
     };
     if (activeKeyRef.current === desiredKey) return undefined;
     // Nothing playing, or it may no longer be seen (off screen, hidden,
@@ -333,9 +369,12 @@ function BotAvatarLive({
   // Load the sheet for what plays (the URL table chunk on the first playback).
   const activeId = active?.id ?? null;
   const activeClip = active?.clip ?? null;
+  const [sheetRetryNonce, setSheetRetryNonce] = useState(0);
+  const retriedPlaybackIdRef = useRef<number | null>(null);
   useEffect(() => {
     if (activeId == null || !activeClip) return undefined;
     let cancelled = false;
+    let releaseRetainedUrl: (() => void) | null = null;
     loadBotSheet(look.animal, activeClip, tier)
       .then(async (sheet) => {
         if (cancelled) return;
@@ -344,27 +383,37 @@ function BotAvatarLive({
         // in this window; a failed recolour plays nothing (never the wrong colours).
         const url = skinHue === 0 ? sheet.url : await loadSkinnedUrl(sheet.url, skinHue, "sheet");
         if (cancelled) return;
-        setActive((current) => (current && current.id === activeId ? { ...current, sheet: { ...sheet, url } } : current));
+        releaseRetainedUrl = retainSkinnedSheetUrl(url);
+        setActive((current) => (current && current.id === activeId
+          ? { ...current, sheet: { ...sheet, url }, sourceUrl: sheet.url, running: false, delayMs: 0 }
+          : current));
       })
       .catch((error: unknown) => {
         if (cancelled) return;
         // Keep `activeKeyRef.current` set to the failed key so a loop clip does not
         // re-trigger an infinite retry loop until state or visibility actually changes.
-        captureError(error, { tags: { area: "bot-avatar", action: "sheet-load", animal: look.animal, clip: activeClip, tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-load"], handled: true });
+        if (shouldReportBotAvatarError(error)) {
+          captureError(error, { tags: { area: "bot-avatar", action: "sheet-load", animal: look.animal, clip: activeClip, tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-load"], handled: true });
+        }
         setActive((current) => (current && current.id === activeId ? null : current));
         setOneShot(null);
       });
     return () => {
       cancelled = true;
+      releaseRetainedUrl?.();
+      releaseRetainedUrl = null;
     };
-  }, [activeId, activeClip, look.animal, skinHue, tier]);
+  }, [activeId, activeClip, look.animal, skinHue, tier, sheetRetryNonce]);
 
   // Decode before it shows: the keyframes go on only once the image is ready.
   const sheetUrl = active?.sheet?.url ?? null;
+  const sheetSourceUrl = active?.sourceUrl ?? null;
   useLayoutEffect(() => {
     const image = sheetRef.current;
     if (!image || !sheetUrl || activeId == null) return undefined;
     let cancelled = false;
+    // Restore `src` if a prior Suspense re-suspend or cleanup cleared it.
+    if (image.getAttribute("src") !== sheetUrl) image.setAttribute("src", sheetUrl);
     image
       .decode()
       .then(() => {
@@ -376,9 +425,28 @@ function BotAvatarLive({
       })
       .catch((error: unknown) => {
         if (cancelled) return;
+        // If a recoloured `blob:` sheet failed to decode, drop its cache entry
+        // and regenerate it once cleanly before falling back to the still.
+        if (
+          sheetUrl.startsWith("blob:")
+          && sheetSourceUrl
+          && skinHue !== 0
+          && isImageEncodingError(error)
+          && retriedPlaybackIdRef.current !== activeId
+        ) {
+          retriedPlaybackIdRef.current = activeId;
+          invalidateSkinnedSheetUrl(sheetSourceUrl, skinHue, sheetUrl);
+          setActive((current) => (current && current.id === activeId
+            ? { ...current, sheet: null, running: false, delayMs: 0 }
+            : current));
+          setSheetRetryNonce((nonce) => nonce + 1);
+          return;
+        }
         // Keep `activeKeyRef.current` set so a failed decode does not spin in a loop,
         // and clear any failed one-shot so the avatar can resume normal animation / hovers.
-        captureError(error, { tags: { area: "bot-avatar", action: "sheet-decode", animal: look.animal, clip: activeClip ?? "", tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-decode"], handled: true });
+        if (shouldReportBotAvatarError(error)) {
+          captureError(error, { tags: { area: "bot-avatar", action: "sheet-decode", animal: look.animal, clip: activeClip ?? "", tier: String(tier) }, fingerprint: ["bot-avatar", "sheet-decode"], handled: true });
+        }
         setActive((current) => (current && current.id === activeId ? null : current));
         setOneShot(null);
       });
@@ -387,7 +455,7 @@ function BotAvatarLive({
       // Dropping the source lets the decoded sheet go (3.5 MB at 160 px).
       image.removeAttribute("src");
     };
-  }, [sheetUrl, activeId]);
+  }, [sheetUrl, sheetSourceUrl, skinHue, activeId, activeClip, look.animal, tier]);
 
   // The still shows whenever no sheet frame is up (same frame as the swap).
   const running = active?.running === true;
@@ -456,6 +524,7 @@ function BotAvatarLive({
         {sheet ? (
           <span className="bot-av-window">
             <img
+              key={sheet.url}
               ref={sheetRef}
               className="bot-av-sheet"
               src={sheet.url}

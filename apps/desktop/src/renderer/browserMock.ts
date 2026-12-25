@@ -11685,6 +11685,44 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       get: async (sessionId: string) =>
         MOCK_SESSIONS.find((session) => session.id === sessionId) ?? null,
+      setWorkGroup: async (sessionId: string, group: any) => {
+        const row = MOCK_SESSIONS.find((session) => session.id === sessionId);
+        if (!row) return false;
+        row.workGroup = group ?? null;
+        for (const listener of browserMockSessionListeners) {
+          listener({ sessionId, reason: "meta-updated" });
+        }
+        return true;
+      },
+      updateWorkGroup: async (groupId: string, patch: { name?: string | null; icon?: string | null; color?: string | null }) => {
+        let updated = 0;
+        for (const row of MOCK_SESSIONS) {
+          if (row.workGroup?.id !== groupId) continue;
+          row.workGroup = {
+            ...row.workGroup,
+            ...(patch.name !== undefined ? { name: patch.name ?? row.workGroup.name } : {}),
+            ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+            ...(patch.color !== undefined ? { color: patch.color } : {}),
+          };
+          updated += 1;
+          for (const listener of browserMockSessionListeners) {
+            listener({ sessionId: row.id, reason: "meta-updated" });
+          }
+        }
+        return { updated };
+      },
+      dissolveWorkGroup: async (groupId: string) => {
+        let updated = 0;
+        for (const row of MOCK_SESSIONS) {
+          if (row.workGroup?.id !== groupId) continue;
+          row.workGroup = null;
+          updated += 1;
+          for (const listener of browserMockSessionListeners) {
+            listener({ sessionId: row.id, reason: "meta-updated" });
+          }
+        }
+        return { updated };
+      },
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();
         const lines = getMockChatTranscriptEvents(sessionId).map((entry) =>

@@ -15,6 +15,7 @@ import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import {
   buildCrossMachineLaneRows,
   cancelCrossMachineOptimisticChatSession,
+  patchCrossMachineSessionsWorkGroup,
   reconcileCrossMachineOptimisticSessions,
   resetCrossMachineLaneSyncForTest,
   retainCrossMachineHydratedSession,
@@ -656,6 +657,32 @@ describe("a chat after its ADE Cloud computer moved", () => {
     publishAccountStatus({ signedIn: true, userId: "user-a", email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
     publishAccountStatus({ signedIn: false, userId: null, email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
     expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
+  });
+
+  it("patches foreign workGroup optimistically, holds over stale polls, and rolls back on clearPending", () => {
+    const binding = bindingOf("target-studio");
+    const group = { id: "grp-1", name: "Release", icon: "rocket", color: "blue" };
+    const grouped = makeSession({ id: "grouped-1", workGroup: group });
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [makeLane()],
+      sessions: [grouped],
+    });
+
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), { writing: true });
+    expect(useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions[0]?.workGroup).toBeNull();
+    // Stale pre-mutation poll must not snap the ungrouped row back.
+    expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toBeNull();
+
+    // Rollback on RPC failure restores confirmed group and releases pending hold.
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", group]]), { clearPending: true });
+    expect(useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions[0]?.workGroup).toEqual(group);
+    expect(reconcileCrossMachineOptimisticSessions(binding, [{ ...grouped, workGroup: null }])[0]?.workGroup).toBeNull();
   });
 
   it("isolates crossMachineMeta, LaneCatalog, and Prs sibling slices from foreign session-only ticks", () => {

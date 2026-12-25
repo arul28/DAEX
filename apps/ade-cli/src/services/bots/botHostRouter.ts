@@ -144,7 +144,7 @@ export class BotCallError extends Error {
   constructor(message: string, readonly code: string, readonly kind: "policy" | "role" | "params" | "route" = "route") {
     super(message);
     this.name = "BotCallError";
-    if (code === "no_session" || code === "bot_deleted" || code === "bot_not_hosted_here") {
+    if (code === "no_session" || code === "bot_deleted" || code === "bot_not_hosted_here" || code === "not_found") {
       markExpected(this, "user");
     }
   }
@@ -1074,7 +1074,21 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       }
       case "getImageDataUrl": {
         // The scout's attachments, its artifacts and its own workspace; nothing else on the machine.
-        const requested = await fs.promises.realpath(path.resolve(host.runtime.workspaceRoot, requiredArg(args, "path", name)));
+        const candidate = path.resolve(host.runtime.workspaceRoot, requiredArg(args, "path", name));
+        const missingPictureError = (cause: unknown): BotCallError | null => {
+          const errno = (cause as NodeJS.ErrnoException | null)?.code;
+          return errno === "ENOENT" || errno === "ENOTDIR"
+            ? new BotCallError("That picture is no longer on this computer.", "not_found")
+            : null;
+        };
+        let requested: string;
+        try {
+          requested = await fs.promises.realpath(candidate);
+        } catch (cause) {
+          const missing = missingPictureError(cause);
+          if (missing) throw missing;
+          throw cause;
+        }
         const roots = await Promise.all([
           projectAttachmentsDir(host.runtime.projectRoot),
           resolveAdeLayout(host.runtime.projectRoot).artifactsDir,
@@ -1082,7 +1096,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         ].map((root) => fs.promises.realpath(root).catch(() => null)));
         const inside = roots.some((root) => root !== null && (requested === root || requested.startsWith(`${root}${path.sep}`)));
         if (!inside) throw new BotCallError(`That picture isn't in this ${BRAND.BOT_NOUN}'s attachments or workspace.`, "refused", "policy");
-        return await readImageFileAsDataUrl(requested, { logger: host.runtime.logger });
+        try {
+          return await readImageFileAsDataUrl(requested, { logger: host.runtime.logger });
+        } catch (cause) {
+          const missing = missingPictureError(cause);
+          if (missing) throw missing;
+          throw cause;
+        }
       }
       case "archive":
         await chat.archiveSession({ sessionId });
