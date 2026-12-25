@@ -3211,6 +3211,8 @@ function createBuiltInBrowserWindowService(args: {
   const agentMayTakeFront = (input: BrowserCaller & { openPanel?: boolean }): boolean => {
     const front = activeTab();
     if (!front) return true;
+    // The person signs in there, also when the agent asked for it.
+    if (front.handoff) return false;
     const outside = isOutsideAppCall(input);
     if (outside && input.openPanel === true) return true;
     return (outside ? isOutsideAppTab(front) : isAgentWorkTab(front) && tabMatchesOwnerInput(front, input))

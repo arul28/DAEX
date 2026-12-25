@@ -61,19 +61,24 @@ async function readWithBoundedRetry<T>(
   for (let attempt = 1; attempt <= options.maxAttempts; attempt += 1) {
     const value = await readBoundedOnce(
       (overdue) => {
-        reads.push(read(overdue));
-        // Every read failed: this attempt's error is the last one.
-        return Promise.any(reads).catch((failed: AggregateError) => { throw failed.errors.at(-1); });
+        reads.push(read(overdue).catch((error: unknown) => {
+          if (!overdue.aborted) options.onError(error, attempt);
+          throw error;
+        }));
+        return Promise.any(reads);
       },
       options.timeoutMs,
-      (error) => options.onError(error, attempt),
+      // Each read reports its own failure above; only the time limit is left.
+      (error) => { if (!(error instanceof AggregateError)) options.onError(error, attempt); },
     );
     if (value !== null) return value;
     if (attempt < options.maxAttempts && options.retryDelayMs > 0) {
-      await new Promise<void>((resolve) => {
-        const delayTimer = setTimeout(resolve, options.retryDelayMs);
+      const delay = new Promise<null>((resolve) => {
+        const delayTimer = setTimeout(() => resolve(null), options.retryDelayMs);
         delayTimer.unref?.();
       });
+      const late = await Promise.race([Promise.any(reads).catch(() => delay), delay]);
+      if (late !== null) return late;
     }
   }
   return null;

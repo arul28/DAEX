@@ -395,6 +395,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       ) {
         return cloneConditionalCacheValue(instancesCache.instances);
       }
+      const askedAt = Date.now();
       const data = record(await request("GET", INSTANCES, {
         conditional: true,
         coalesce: true,
@@ -405,10 +406,12 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
       const instances = data.map(readInstance);
-      if (combinedWriteEpoch() === readWriteEpoch) {
+      // A slow read can answer after a later one: its older list never replaces the newer.
+      const newerKept = instancesCache?.writeEpoch === readWriteEpoch && instancesCache.fetchedAt > askedAt;
+      if (combinedWriteEpoch() === readWriteEpoch && !newerKept) {
         instancesCache = {
           instances: cloneConditionalCacheValue(instances),
-          fetchedAt: Date.now(),
+          fetchedAt: askedAt,
           writeEpoch: readWriteEpoch,
         };
       }

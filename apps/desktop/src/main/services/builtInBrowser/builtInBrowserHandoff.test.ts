@@ -526,6 +526,11 @@ describe("built-in browser — agents beside the person", () => {
       await service.createTab({ ...caller, url: "https://agent.test/2", openPanel: false });
       await service.navigate({ ...caller, tabId: opened.targetTabId, url: "https://agent.test/3", openPanel: false });
       expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // Nor in front of the page it asked the person to sign in on.
+      await service.switchTab({ tabId: opened.targetTabId! });
+      service.startHandoff({ ...caller, tabId: opened.targetTabId, reason: "sign in" });
+      await service.createTab({ ...caller, url: "https://agent.test/4", openPanel: false });
+      expect(service.getStatus().activeTabId).toBe(opened.targetTabId);
     } finally {
       service.dispose();
     }
