@@ -60,16 +60,57 @@ const stash = createLinkStash<DeeplinkTarget>({
     : null),
 });
 
-/** A page of DAEX Upstream has no deeplink target: its address is the link. */
-const upstreamPage = createLinkStash<string>({
+/** The shape of a Settings tab id and of a card's anchor (`settingsManifest.ts`). */
+const SETTINGS_SLUG = /^[a-z]+(?:-[a-z0-9]+)*$/;
+const SETTINGS_SLUG_MAX = 48;
+
+function settingsSlug(value: string | null): string | null {
+  return value && value.length <= SETTINGS_SLUG_MAX && SETTINGS_SLUG.test(value) ? value : null;
+}
+
+/**
+ * The page of the app `address` names, when it is one that needs no project
+ * and has no deeplink target: Upstream, Settings, the Scouts list or Activity.
+ * Null for any other address.
+ *
+ * The answer is built from known parts, never copied from the address. So it
+ * is always a path of this app, and no other query or hash value (an OAuth
+ * code, a token, an invite) can reach storage.
+ */
+export function pendingPageOf(address: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(address, "https://web-shell.invalid");
+  } catch {
+    return null;
+  }
+  if (isUpstreamRoute(url.pathname)) return url.pathname;
+  switch (url.pathname.replace(/\/+$/, "")) {
+    case "/settings": {
+      const tab = settingsSlug(url.searchParams.get("tab"));
+      const anchor = settingsSlug(url.hash.slice(1));
+      return `/settings${tab ? `?tab=${tab}` : ""}${anchor ? `#${anchor}` : ""}`;
+    }
+    case "/bots":
+      return "/bots";
+    case "/activity":
+    case "/attention":
+      return "/activity";
+    default:
+      return null;
+  }
+}
+
+const pendingPage = createLinkStash<string>({
+  // The first name of the key: a page saved just before a deploy still opens.
   key: "ade-web:pending-upstream-page",
   ttlMs: PENDING_TARGET_TTL_MS,
-  parse: (value) => (typeof value === "string" && isUpstreamRoute(value) ? value : null),
+  parse: (value) => (typeof value === "string" ? pendingPageOf(value) : null),
 });
 
-/** Keeps this link and forgets the one before it, an Upstream page too. */
+/** Keeps this link and forgets the one before it, a page too. */
 export function stashPendingTarget(target: DeeplinkTarget | null, nowMs = Date.now()): void {
-  upstreamPage.remove();
+  pendingPage.remove();
   try {
     // Links stashed before the move to localStorage must not resurface later.
     sessionStorage.removeItem(PENDING_TARGET_KEY);
@@ -89,11 +130,13 @@ export function pendingTargetSavedAtMs(): number | null {
   return stash.savedAtMs();
 }
 
-export function stashPendingUpstreamPage(path: string): void {
+/** Keeps the page a signed-out visitor asked for, and forgets the link before it. */
+export function stashPendingPage(address: string, nowMs = Date.now()): void {
   stashPendingTarget(null);
-  upstreamPage.write(path);
+  const page = pendingPageOf(address);
+  if (page) pendingPage.write(page, nowMs);
 }
 
-export function readPendingUpstreamPage(): string | null {
-  return upstreamPage.read();
+export function readPendingPage(nowMs = Date.now()): string | null {
+  return pendingPage.read(nowMs);
 }

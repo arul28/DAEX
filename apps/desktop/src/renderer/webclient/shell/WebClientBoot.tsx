@@ -22,8 +22,7 @@ import {
 import { isAppRoute, WELCOME_PATH } from "./appRoutes";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
-import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
-import { readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
+import { readPendingPage, readPendingTarget, stashPendingPage, stashPendingTarget } from "./pendingTarget";
 import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
@@ -259,8 +258,7 @@ export function WebClientBoot() {
             const parsed = path === "/open"
               ? parseOpenTarget(searchAtBoot)
               : parseWebPath(`${path}${searchAtBoot}`);
-            if (isUpstreamRoute(path)) stashPendingUpstreamPage(path);
-            else stashPendingTarget(parsed);
+            stashPendingTarget(parsed);
             return parsed;
           })
         : Promise.resolve(readPendingTarget());
@@ -272,6 +270,9 @@ export function WebClientBoot() {
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
+        // A page with no deeplink target (Settings, Scouts, Activity, Upstream)
+        // waits for the sign-in too. Signed in, the address itself opens it.
+        if (linkInUrl && !pendingTarget) stashPendingPage(landingUrl);
         if (inviteInUrl) holdPendingInvite(inviteInUrl, { linked: true });
         captureWebClientOpened(null);
         // Prune any previous account's cached catalogs and account-owned
@@ -287,13 +288,15 @@ export function WebClientBoot() {
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
         // A link waits for the sign-in; the card says so.
-        const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingUpstreamPage()) != null || peekCloudLink() != null;
+        const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingPage()) != null || peekCloudLink() != null;
+        // The sign-in came back and failed: the card says why.
+        const callbackFailure = wasCallback && snapshot.state === "auth_expired" ? snapshot.message : null;
         const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
         captureWebPreConnectStep("gate_viewed", null);
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} callbackFailure={callbackFailure} invite />;
           },
         });
         return;

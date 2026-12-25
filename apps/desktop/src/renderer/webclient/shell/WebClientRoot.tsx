@@ -24,7 +24,7 @@ import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager"
 import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from "../workspace/webWorkspaceModel";
 import { machineCatalogKey } from "../workspace/machineIdentity";
 import { isAppRoute, WELCOME_PATH } from "./appRoutes";
-import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
+import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
 import { hasGithubCloudConnectIntent, peekGithubReturn } from "../../lib/githubCloudReturn";
 import {
@@ -836,18 +836,22 @@ export function WebClientRoot({
         const settingsVisit = !restoredTarget && path === "/settings";
         // So are Scouts: the list and a resting cloud scout read from the account.
         const scoutsVisit = !restoredTarget && (path === "/bots" || path.startsWith("/bots/"));
-        // And DAEX Upstream: its projects and tasks come from the account. After a sign-in, its page waits in storage.
-        const upstreamPage = restoredTarget ? null : isUpstreamRoute(path) ? path : readPendingUpstreamPage();
+        // And DAEX Upstream: its projects and tasks come from the account. After a
+        // sign-in, the page the person first asked for waits in storage; a page in
+        // the address goes first.
+        const accountPage = restoredTarget || settingsVisit || scoutsVisit
+          ? null
+          : isUpstreamRoute(path) ? path : readPendingPage();
         const machineFreeTarget = restoredTarget?.kind === "lane-share"
           || restoredTarget?.kind === "lane-share-link"
           || restoredTarget?.kind === "bot"
           || (restoredTarget?.kind === "call" && restoredTarget.targetKind === "bot")
           || restoredTarget?.kind === "settings"
-          || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit || upstreamPage != null;
+          || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit || accountPage != null;
         initialPath = restored || machineFreeTarget
           ? restoredTarget
             ? targetToWebPath(restoredTarget)
-            : upstreamPage ?? (isAppRoute(path)
+            : accountPage ?? (isAppRoute(path)
               ? `${path}${window.location.search}${settingsVisit ? window.location.hash : ""}`
               : WELCOME_PATH)
           : WELCOME_PATH;
