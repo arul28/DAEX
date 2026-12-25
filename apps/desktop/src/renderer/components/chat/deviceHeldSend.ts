@@ -1,5 +1,4 @@
 import type { AgentChatFileRef, OpenProjectBinding } from "../../../shared/types";
-import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import { chatSendReach, isCloudChatPin, SAVED_CHAT_COMPUTER_GONE_MESSAGE } from "../../state/cloudSavedChats";
 import type { AgentChatApi } from "./agentChatApi";
@@ -72,7 +71,7 @@ function rememberCopyForSend(key: string, copy: Promise<string>): void {
  *   account's queue without waiting for the wake, and they go with the first
  *   send once it is awake.
  *
- * A send that carries comments to a resting computer then reads its list
+ * A send that carries comments to a DAEX Cloud computer then reads its list
  * again, so the pane checks and names the comments as they are now.
  *
  * Throws a sentence when either can't reach the machine: nothing is sent,
@@ -128,11 +127,11 @@ export async function prepareDeviceHeldForSend(args: {
     return withChatPin(pin, (chatPin) => (reach && sessionId ? reach(sessionId, chatPin, writeThere) : writeThere(chatPin)));
   };
 
-  // The list shown is from before the computer went to sleep: a guest's edit or
-  // another device's send may be missing from it. Marked before the first call
-  // below that wakes the computer: when one fails, the next send owes the read
-  // too, with the computer awake.
-  if (sessionId && args.carriesComments && (args.machineRests || isAccountAnsweredPin(pin))) markThreadCommentsUnread(sessionId);
+  // The list shown may be from before the computer went to sleep, also when it
+  // still reads as awake here: a guest's edit or another device's send may be
+  // missing from it. Marked before the first call below that wakes the computer:
+  // when one fails, the next send owes the read too.
+  if (sessionId && args.carriesComments && isCloudTarget) markThreadCommentsUnread(sessionId);
 
   let attachments = args.attachments;
   let stagedHeldPaths: string[] = [];
