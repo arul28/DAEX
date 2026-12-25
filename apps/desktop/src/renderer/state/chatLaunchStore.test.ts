@@ -345,6 +345,15 @@ describe("chat launch stand-ins", () => {
       settleChatLaunchWorkGroupFlush(back, true);
       expect(hostGroup()).toBeNull();
       expect(getChatLaunchPendingWorkGroup("launch-1")).toBeUndefined();
+
+      // Another client's change that a lookup reads before the answer to ours stays.
+      setChatLaunchPendingWorkGroup("launch-1", b!);
+      const overtaken = claim()!;
+      host = c!;
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 62_000, new Set());
+      settleChatLaunchWorkGroupFlush(overtaken, true);
+      expect(shown()).toEqual(c);
+      expect(claim()).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }

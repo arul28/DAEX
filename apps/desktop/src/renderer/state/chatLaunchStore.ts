@@ -546,7 +546,17 @@ export function getChatLaunchPendingWorkGroup(launchId: string): { workGroup: Se
 }
 
 /** One send of a launch's deferred group edit to the host (`claimChatLaunchWorkGroupFlush`). */
-export type ChatLaunchWorkGroupFlush = { launchId: string; workGroup: SessionWorkGroup | null };
+export type ChatLaunchWorkGroupFlush = {
+  launchId: string;
+  workGroup: SessionWorkGroup | null;
+  /** The group in the row kept from the by-id lookup, before this send. */
+  keptRowGroup: SessionWorkGroup | null;
+};
+
+function keptRowWorkGroup(launchId: string): SessionWorkGroup | null {
+  const entry = getChatLaunchEntry(launchId);
+  return (entry && currentUnlistedCheck(entry)?.row?.workGroup) ?? null;
+}
 
 /**
  * The newest send of each launch's deferred group edit that has no answer yet.
@@ -575,7 +585,7 @@ export function claimChatLaunchWorkGroupFlush(
     if (!sending) clearChatLaunchPendingWorkGroup(launchId);
     return null;
   }
-  const flush = { launchId, workGroup };
+  const flush = { launchId, workGroup, keptRowGroup: keptRowWorkGroup(launchId) };
   workGroupFlushes.set(launchId, flush);
   return flush;
 }
@@ -583,20 +593,23 @@ export function claimChatLaunchWorkGroupFlush(
 /**
  * Ends a send. A landed one goes into the row kept from the by-id lookup, so
  * the edit no longer has to cover that row: an edit that stays would hide the
- * next change from another client, and overwrite it. A failed one shows the
- * last group the host confirmed. An edit made meanwhile stays.
+ * next change from another client, and overwrite it. A lookup during the send
+ * that read another group read a newer change, so that group stays. A failed one
+ * shows the last group the host confirmed. An edit made meanwhile stays.
  */
 export function settleChatLaunchWorkGroupFlush(flush: ChatLaunchWorkGroupFlush, landed: boolean): void {
   const { launchId, workGroup } = flush;
-  const newest = workGroupFlushes.get(launchId) === flush;
+  const sending = workGroupFlushes.get(launchId);
+  const newest = sending === flush;
   if (newest) workGroupFlushes.delete(launchId);
   chatLaunchStore.setState((state) => {
     const entry = state.entries[launchId];
     const check = entry && currentUnlistedCheck(entry);
     const next: Partial<ChatLaunchState> = {};
     if (landed && entry && check?.row) {
+      const row = sameSessionWorkGroupValue(check.row.workGroup, flush.keptRowGroup) ? { ...check.row, workGroup } : check.row;
       // A new check object: a lookup already on its way can predate this write, so its answer is dropped.
-      next.entries = { ...state.entries, [launchId]: { ...entry, unlistedCheck: { ...check, row: { ...check.row, workGroup } } } };
+      next.entries = { ...state.entries, [launchId]: { ...entry, unlistedCheck: { ...check, row } } };
     }
     const waits = Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId);
     if (newest && waits && sameSessionWorkGroupValue(state.pendingWorkGroups[launchId], workGroup)) {
@@ -605,6 +618,8 @@ export function settleChatLaunchWorkGroupFlush(flush: ChatLaunchWorkGroupFlush, 
     }
     return next.entries || next.pendingWorkGroups ? next : state;
   });
+  // The newer send goes over what this one left.
+  if (sending && !newest) sending.keptRowGroup = keptRowWorkGroup(launchId);
 }
 
 /**
