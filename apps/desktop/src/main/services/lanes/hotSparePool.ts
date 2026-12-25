@@ -19,6 +19,7 @@ import {
   scanDepTreeSafety,
   verifyDepTreeManifest,
   type DepTreeManifest,
+  type DepTreeManifestEntry,
 } from "./depTreeManifest";
 import { patchGitIndexStats } from "./gitIndexStatPatcher";
 import {
@@ -124,23 +125,50 @@ const MANIFEST_ENTRY_FIELDS = new Map<unknown, readonly string[]>([
   ["l", ["string", "string", "string", "string", "string", "number", "string"]],
 ]);
 
-function isManifestEntry(entry: unknown): boolean {
+function isManifestEntry(entry: unknown): entry is DepTreeManifestEntry {
   if (!Array.isArray(entry)) return false;
   const fields = MANIFEST_ENTRY_FIELDS.get(entry[0]);
   return fields !== undefined && entry.length === fields.length && fields.every((type, i) => typeof entry[i] === type);
 }
 
+/** Whether `file` is a plain path at or below one of `roots`. A name may have a backslash in it, except on Windows. */
+function isPathInRoots(file: string, roots: readonly string[]): boolean {
+  const hasOddPart = /(?:^|\/)\.{0,2}(?:\/|$)/.test(file) || (path.sep === "\\" && file.includes("\\"));
+  return !hasOddPart && roots.some((root) => file === root || file.startsWith(`${root}/`));
+}
+
 /** Whether a saved manifest has the form that `buildDepTreeManifest` gives it, down to each entry. */
 function isDepTreeManifest(value: unknown): value is DepTreeManifest {
   const manifest = value as Partial<Record<keyof DepTreeManifest, unknown>> | null;
-  return manifest?.version === 1
-    && Array.isArray(manifest.roots) && manifest.roots.every((root) => typeof root === "string" && root !== "")
-    && Array.isArray(manifest.entries) && manifest.entries.every(isManifestEntry);
+  if (manifest?.version !== 1 || !isListOf(manifest.roots, isDepRootPath)) return false;
+  const { roots, entries } = manifest;
+  return isListOf(entries, isManifestEntry) && entries.every((entry) => isPathInRoots(entry[1], roots));
+}
+
+function isListOf<T>(value: unknown, isItem: (item: unknown) => item is T): value is T[] {
+  return Array.isArray(value) && value.every(isItem);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
 }
 
 /** The pool moves the folders of unused copies: each must be a path below the lane. */
 function isDepRootPath(root: unknown): root is string {
-  return typeof root === "string" && normalizeDepRootRelPath(root) === root;
+  return isString(root) && normalizeDepRootRelPath(root) === root;
+}
+
+/** Whether a lane's record has the form that the pool gives it. It leaves out a field that has no value. */
+function isLaneProvenance(value: unknown, laneId: string): value is LaneSpareProvenance {
+  const meta = value as Partial<Record<keyof LaneSpareProvenance, unknown>> | null;
+  const hasPath = (entry: unknown): entry is SpareVerifiedInstall => isString((entry as SpareVerifiedInstall | null)?.path);
+  return meta?.version === 1 && meta.laneId === laneId && isString(meta.worktreePath)
+    && isListOf(meta.depRoots, isString)
+    && (meta.unusedInstalls === undefined || isListOf(meta.unusedInstalls, isDepRootPath))
+    && (meta.verifiedInstalls === undefined || isListOf(meta.verifiedInstalls, hasPath))
+    && (meta.depManifestFile === undefined || (isString(meta.depManifestFile) && meta.depManifestFile !== ""))
+    && typeof meta.lockfileHashes === "object" && meta.lockfileHashes !== null && !Array.isArray(meta.lockfileHashes)
+    && Object.values(meta.lockfileHashes).every(isString);
 }
 
 function errnoCodeOf(error: unknown): string | null {
@@ -1270,21 +1298,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    */
   const readProvenanceForCleanup = (laneId: string): LaneSpareProvenance | null => {
     const file = laneMetaPath(laneId);
-    let meta: Partial<Record<keyof LaneSpareProvenance, unknown>> | null | undefined = null;
+    let meta: unknown = null;
     try {
       meta = readJsonFile(file);
     } catch {
       // A program holds it.
     }
     if (meta === undefined) return null;
-    const isListOf = (value: unknown, isItem: (item: unknown) => boolean): boolean => Array.isArray(value) && value.every(isItem);
-    if (
-      meta?.version === 1 && meta.laneId === laneId && typeof meta.worktreePath === "string"
-      && isListOf(meta.depRoots, (root) => typeof root === "string")
-      && isListOf(meta.unusedInstalls ?? [], isDepRootPath)
-      && isListOf(meta.verifiedInstalls ?? [], (entry) => typeof (entry as SpareVerifiedInstall | null)?.path === "string")
-      && typeof (meta.depManifestFile ?? "") === "string"
-    ) return meta as LaneSpareProvenance;
+    if (isLaneProvenance(meta, laneId)) return meta;
     throw new Error(`DAEX can't read its record of the packages in this lane: ${file}. Close any program that has this file open, or delete the file, then run the lane's setup again.`);
   };
 

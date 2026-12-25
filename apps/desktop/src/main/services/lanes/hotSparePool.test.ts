@@ -1207,9 +1207,9 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       expect({ ran, unused: pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls }).toEqual({ ran: false, unused: ["apps/web/node_modules"] });
     };
     // Whether the copy is there, or still is the copy, can't be told: that is not the same as gone or changed.
-    const [record, manifest] = [{ version: 1, laneId: "00000011-1111-4111-8111-111111111111", worktreePath: "", depRoots: [] }, { version: 1, roots: ["apps/web/node_modules"], entries: [] }];
-    const manifests = [{}, { ...manifest, version: 9 }, { ...manifest, roots: [...manifest.roots, null] }, ...[null, ["d", "a"], ["d", "a", "1"], ["d", "a", 1, 1], ["x", "a", 1], ["f", "a", 1]].map((entry) => ({ ...manifest, entries: [entry] }))];
-    const records = [{}, { ...record, version: 9 }, { ...record, unusedInstalls: "bad" }, { ...record, unusedInstalls: ["../a"] }, { ...record, depRoots: [1] }, { ...record, verifiedInstalls: [null] }, { ...record, depManifestFile: 1 }];
+    const [record, manifest, a] = [{ version: 1, laneId: "00000011-1111-4111-8111-111111111111", worktreePath: "", depRoots: [], lockfileHashes: {} }, { version: 1, roots: ["apps/web/node_modules"], entries: [] }, "apps/web/node_modules/a"];
+    const manifests = [{}, { ...manifest, version: 9 }, { ...manifest, roots: ["./apps/web/node_modules"] }, ...[null, "../a"].map((root) => ({ ...manifest, roots: [...manifest.roots, root] })), ...[null, ["d", a], ["d", a, "1"], ["d", a, 1, 1], ["x", a, 1], ["f", a, 1], ["d", "", 1], ["d", "apps/api/a", 1], ["d", `${a}/../b`, 1], ["d", `/${a}`, 1], ["d", "apps/web/node_modules\\a", 1]].map((entry) => ({ ...manifest, entries: [entry] }))];
+    const records = [{}, ...Object.entries({ version: [9], unusedInstalls: ["bad", ["../a"], null], depRoots: [[1], null], verifiedInstalls: [[null], null], depManifestFile: [1, null, ""], lockfileHashes: [null, undefined, [], { a: 1 }] }).flatMap(([key, values]) => values.map((value) => ({ ...record, [key]: value })))];
     const damaged = [[".dep-manifest.json", "close it, or delete the folder", manifests], ["111111111111.meta.json", `${record.laneId}.meta.json. Close any program that has this file open, or delete the file`, records]] as const;
     for (const [name, hint, values] of damaged) for (const text of [undefined, "{", ...values.map((value) => JSON.stringify(value))]) {
       await failsWithout(held, name, text);
