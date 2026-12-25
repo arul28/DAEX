@@ -67,6 +67,7 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `renderer/components/app/updateRestartAction.ts`: macOS fast signed-layer
   updates (Wave 3) — built-in `shell-compat.json`, `zstd` dictionary delta
   patches, the six local gates, staging, apply paths and the one-button UX.
+  A layer download fails after 60 s without a byte, or after 5 minutes in all.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
   transaction (including `verifyRegisteredDatabasesHealth`).
 - `installOnQuit.ts`, `windowsInstallProgress.ts`, `remoteUpdateInstall.ts`,

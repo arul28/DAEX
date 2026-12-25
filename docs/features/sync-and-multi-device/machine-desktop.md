@@ -166,20 +166,18 @@ Browsers, lane-share guests and physical sessions are refused.
 
 ### Permission
 
-On Mac and Windows the desktop sign-in screen explains how paired iPhones
-and iPads on the same account can view and control the computer and hear system audio. The first
-interactive sign-in with that disclosure enables access for that account
-if the computer has no previous sharing decision. Existing sessions and
-token refreshes do not enable sharing. Signing out ends account-bound access.
-A phone paired by PIN alone cannot use an account-bound grant.
+On personal Macs and Windows PCs, signing in (or launching after updating an
+already-signed-in computer with no previous sharing decision) automatically
+enables screen sharing with control and system audio for paired iPhones and
+iPads on that account. Signing out ends account-bound access. A phone paired
+by PIN alone cannot use an account-bound grant.
 
-If you were already signed in when you updated, check **Connections → Phone** on
-the computer. It shows the current access even without an open project. You
-can change it without signing out. Use **Screen Sharing…** there, the **DAEX**
-menu on Mac, or **Ctrl + Shift + F12** in DAEX on Windows. Choose **View Only**,
-**View and Control** or **Turn Off**. Later sign-ins respect a previous
-restriction, expiry or stop. When signed out, a manual local grant applies
-to locally paired devices.
+Use **Connections → Phone → Screen Sharing…** (available even without an open
+project), the **DAEX** menu on Mac, or **Ctrl + Shift + F12** in DAEX on
+Windows to change access at any time without signing out. Choose **View Only**,
+**View and Control** or **Turn Off**. Later launches and sign-ins respect any
+previous restriction, expiry, Turn Off, or native Stop. When signed out, a
+manual local grant applies to locally paired devices.
 
 The Mac also supports these commands. Status and off work on Windows too.
 

@@ -71,6 +71,8 @@ export async function sweepDeletingTrash(
   opts: {
     /** Narrows the trash names this sweep owns. */
     accept?: (name: string) => boolean;
+    /** A trash name an older version of the caller used; swept too. */
+    legacyName?: RegExp;
     keep: (trashPath: string) => Promise<boolean>;
     removeInBackground: (trashPath: string) => void;
   },
@@ -83,7 +85,8 @@ export async function sweepDeletingTrash(
     return;
   }
   for (const entry of entries) {
-    if (!entry.isDirectory() || !DELETING_TRASH_NAME.test(entry.name)) continue;
+    if (!entry.isDirectory()) continue;
+    if (!DELETING_TRASH_NAME.test(entry.name) && !opts.legacyName?.test(entry.name)) continue;
     if (opts.accept && !opts.accept(entry.name)) continue;
     const trashPath = path.join(parentDir, entry.name);
     if (await opts.keep(trashPath)) continue;

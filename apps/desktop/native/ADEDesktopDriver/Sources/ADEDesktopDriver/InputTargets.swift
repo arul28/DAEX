@@ -28,7 +28,10 @@ extension DriverRuntime {
     /// working in that app: their own window keeps the keyboard.
     func makeKeyWindow(of record: ObservedElement) {
         guard let windowId = record.windowId, !isAppActive(record.pid) else { return }
-        backgroundInput.makeKeyWindow(BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame))
+        backgroundInput.makeKeyWindow(
+            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame),
+            replacing: accessibility.keyWindowId(pid: record.pid)
+        )
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {

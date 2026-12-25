@@ -858,20 +858,21 @@ func workHeaderlessLaneInputs(
   archivedSessionIds: Set<String> = [],
   now: Date
 ) -> [WorkHeaderlessLaneInput] {
-  let rosterIds = Set(sessions.map(\.id))
-  let spawn = workIndexNestedSubagents(
+  let rosterById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  let nesting = workIndexNestedSubagents(
     sessions: sessions,
     chatSummaries: chatSummaries,
     now: now,
-    visibleParentIds: rosterIds
+    visibleParentIds: Set(rosterById.keys)
   )
   var topLevelByLaneId: [String: Int] = [:]
   for session in sessions {
     if !workIsTopLevelWorkSession(
       session: session,
-      rosterIds: rosterIds,
-      nestedChildIds: spawn.nestedChildIds,
-      nestedChildToRootParentId: spawn.nestedChildToRootParentId
+      rosterById: rosterById,
+      nesting: nesting,
+      chatSummaries: chatSummaries,
+      now: now
     ) {
       continue
     }
