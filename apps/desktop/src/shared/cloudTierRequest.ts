@@ -68,6 +68,15 @@ const ROW = {
 
 const TIER_REQUEST_CARD_PREFIX = "cloud-tier-request:";
 
+/** How long a request waits for the person, and an answer stands for a repeat of it: past it, it is history. */
+const TIER_REQUEST_CURRENT_MS = 24 * 60 * 60_000;
+
+/** Whether a request's time (its card's `createdAt`, or `updatedAt` at the answer) still counts; an unknown one does. */
+export function isCloudTierRequestCurrent(at: string | null | undefined, now = Date.now()): boolean {
+  const ms = at ? Date.parse(at) : Number.NaN;
+  return !Number.isFinite(ms) || now - ms <= TIER_REQUEST_CURRENT_MS;
+}
+
 /** The `cardId` of a request's card: the chat's machine reads the card back by it. */
 export function cloudTierRequestCardId(requestId: string): string {
   return `${TIER_REQUEST_CARD_PREFIX}${requestId}`;
@@ -76,8 +85,13 @@ export function cloudTierRequestCardId(requestId: string): string {
 /**
  * `labels.rate` is the size row's words, rates now and after
  * (`cloudTierRequestRateText`: "1 credit an hour on Medium (4 now)").
+ * `askedAt` makes a repeat of the same words a new emit of the card, so a
+ * client that holds only the end of a long chat has it.
  */
-export function buildCloudTierRequestCard(request: CloudTierRequest, labels: { from: string | null; rate: string | null }): AdeCardPayload {
+export function buildCloudTierRequestCard(
+  request: CloudTierRequest,
+  labels: { from: string | null; rate: string | null; askedAt?: string | null },
+): AdeCardPayload {
   const to = request.toLabel;
   const rows: AdeCardRow[] = [
     { key: ROW.computer, icon: "info", text: request.computerName, detail: request.instanceId },
@@ -85,7 +99,7 @@ export function buildCloudTierRequestCard(request: CloudTierRequest, labels: { f
     { key: ROW.size, icon: "info", text: labels.rate ?? `To ${to}`, detail: request.toSizeId },
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
-    { key: ROW.reason, icon: "info", text: request.reason, detail: null },
+    { key: ROW.reason, icon: "info", text: request.reason, detail: labels.askedAt ?? null },
   ];
   return {
     cardId: cloudTierRequestCardId(request.requestId),
@@ -333,8 +347,10 @@ export function createTierRequestTelling<End extends string = string>(options: {
  * Row keys the answered card carries: the answer, how the change ended, and
  * what ADE told the agent of it (so the chat's machine tells it once, from
  * the card itself, however often and from wherever it is reported).
+ * `closed` marks one the person never answered (`buildCloudTierRequestClosedCard`).
  */
-const ANSWER_ROW = { answer: "tier_request_answer", outcome: "tier_request_outcome", told: "tier_request_told" } as const;
+const ANSWER_ROW = { answer: "tier_request_answer", outcome: "tier_request_outcome", told: "tier_request_told", closed: "tier_request_closed" } as const;
+const ANSWER_ROW_KEYS: ReadonlySet<string> = new Set(Object.values(ANSWER_ROW));
 
 /** What the card says the person answered, and how the change ended; null while it still asks. */
 export function cloudTierRequestAnswerOfCard(card: AdeCardPayload): { answer: CloudTierRequestAnswer; outcome: CloudTierRequestOutcome | null } | null {
@@ -343,6 +359,11 @@ export function cloudTierRequestAnswerOfCard(card: AdeCardPayload): { answer: Cl
   if (!isCloudTierRequestAnswer(answer)) return null;
   const outcome = card.rows?.find((entry) => entry.key === ANSWER_ROW.outcome)?.detail;
   return { answer, outcome: isCloudTierRequestOutcome(outcome) ? outcome : null };
+}
+
+/** Whether another request or answer closed this card, not the person's own answer to it. */
+export function isCloudTierRequestClosed(card: AdeCardPayload): boolean {
+  return card.rows?.some((entry) => entry.key === ANSWER_ROW.closed) ?? false;
 }
 
 /** The key of one thing ADE tells the agent: an answer, or an answer and how its change ended. */
@@ -416,6 +437,18 @@ export function cloudTierRequestAgentMessage(
   return tierRequestWords(request, answerInput(input)).agent;
 }
 
+/** A card that no longer asks: no buttons, `sentence` wherever it is read, and the `ended` rows in place of the ones it had. */
+function endedCard(card: AdeCardPayload, request: CloudTierRequest, sentence: string, ended: AdeCardRow[]): AdeCardPayload {
+  return {
+    ...card,
+    state: "terminal",
+    subtitle: sentence,
+    rows: [...(card.rows ?? []).filter((entry) => !ANSWER_ROW_KEYS.has(entry.key ?? "")), ...ended],
+    actions: [],
+    fallbackText: `The agent asked to change ${request.computerName} to ${request.toLabel}. ${sentence}`,
+  };
+}
+
 /**
  * The card once the person answered (and again once the change ended): no
  * buttons, the answer in its subtitle and rows, so every surface (another
@@ -429,16 +462,24 @@ export function buildCloudTierRequestAnsweredCard(
 ): AdeCardPayload {
   const { answer, outcome, error } = answerInput(input);
   const { sentence } = tierRequestWords(request, { answer, outcome, error });
-  const rows = (card.rows ?? []).filter((entry) => entry.key !== ANSWER_ROW.answer && entry.key !== ANSWER_ROW.outcome && entry.key !== ANSWER_ROW.told);
-  rows.push({ key: ANSWER_ROW.answer, icon: "info", text: sentence, detail: answer });
+  const rows: AdeCardRow[] = [{ key: ANSWER_ROW.answer, icon: "info", text: sentence, detail: answer }];
   if (outcome) rows.push({ key: ANSWER_ROW.outcome, icon: outcome === "online" ? "pass" : outcome === "failed" ? "fail" : "skipped", text: sentence, detail: outcome });
   if (input.told) rows.push({ key: ANSWER_ROW.told, icon: "info", text: "Told the agent", detail: input.told });
-  return {
-    ...card,
-    state: "terminal",
-    subtitle: sentence,
-    rows,
-    actions: [],
-    fallbackText: `The agent asked to change ${request.computerName} to ${request.toLabel}. ${sentence}`,
-  };
+  return endedCard(card, request, sentence, rows);
+}
+
+/**
+ * An open card that needs no answer any more: the agent asked for another
+ * size of the same computer, or the person answered another card about it.
+ * It carries `dismiss` as its answer, so a client that doesn't know the
+ * `closed` row stops asking too, and as told, so the agent hears nothing.
+ * The phone shows its sentence alone.
+ */
+export function buildCloudTierRequestClosedCard(card: AdeCardPayload, request: CloudTierRequest): AdeCardPayload {
+  const sentence = `${BRAND.NAME} closed the ${request.toLabel} request, because the agent asked more than once.`;
+  return endedCard(card, request, sentence, [
+    { key: ANSWER_ROW.answer, icon: "info", text: sentence, detail: "dismiss" },
+    { key: ANSWER_ROW.told, icon: "info", text: sentence, detail: cloudTierRequestToldKey("dismiss", null) },
+    { key: ANSWER_ROW.closed, icon: "skipped", text: sentence, detail: null },
+  ]);
 }

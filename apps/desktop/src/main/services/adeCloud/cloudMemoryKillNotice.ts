@@ -86,9 +86,10 @@ export function cloudMemoryKillResizeHint(totalGb: number, type: CloudTier["type
   const { next, ask } = cloudSizeWithMoreMemory(type, totalGb);
   if (!ask) return "There is no bigger size to ask for: use less memory (fewer parallel jobs) and tell the person.";
   const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${ask} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
-  return ask === next
-    ? request
-    : `${request} That size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it.`;
+  const full = ask === next
+    ? ""
+    : " That size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it.";
+  return `${request}${full} If they already kept the size in this chat, don't ask again: tell them what you can't do at this size.`;
 }
 
 const SIGKILL_TEXT = [/\b(?:exit(?:ed with)? (?:code|status)|code)[\s:=]*137\b/i, /^Killed\s*$|\s\d+\s+Killed\s/m];

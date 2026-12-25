@@ -120,6 +120,61 @@ final class MachineDesktopLifecycleTests: XCTestCase {
     XCTAssertFalse(session.wantsVirtualDisplay)
   }
 
+  /// The mode in the subscribe reply decides what Take Control asks for. A wrong
+  /// value resizes the display under another viewer.
+  @MainActor
+  func testStreamStartTakesDisplayModeFromHostReply() throws {
+    let baseURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    let service = SyncService(database: database)
+    defer {
+      service.disconnect(clearCredentials: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    func session(_ platform: String) -> MacDesktopLiveSession {
+      let desktop = MachineDisplaySession(
+        sessionId: "screen", kind: "physical", label: "Screen", state: "running", platform: platform,
+        display: nil, viewOnly: false, locked: false, displayMode: "shared"
+      )
+      return MachineDesktopPlayerController(
+        target: MachineDesktopTarget(host: .init(key: "host"), id: "screen"),
+        desktop: desktop, name: "Computer", routingKey: "screen", service: service
+      ).session
+    }
+
+    // A stale "shared" snapshot joins a display that another viewer made virtual.
+    let windows = session("win32")
+    XCTAssertFalse(windows.wantsVirtualDisplay)
+    windows.joinHostDisplayMode("virtual")
+    XCTAssertEqual(windows.displayMode, "virtual")
+    XCTAssertTrue(windows.wantsVirtualDisplay)
+    // Windows went back to shared while this viewer was paused.
+    windows.pause(using: service)
+    windows.joinHostDisplayMode("shared")
+    XCTAssertEqual(windows.displayMode, "shared")
+    XCTAssertFalse(windows.wantsVirtualDisplay)
+    // Another viewer made it virtual during a dropped connection.
+    windows.markDisconnected(using: service)
+    windows.joinHostDisplayMode("virtual")
+    XCTAssertTrue(windows.wantsVirtualDisplay)
+
+    // A Mac still offers Virtual Display on the first join of a shared screen.
+    let mac = session("darwin")
+    mac.joinHostDisplayMode("shared")
+    XCTAssertTrue(mac.wantsVirtualDisplay)
+    // "Share Screen" stays chosen across a resume, until the display is virtual again.
+    mac.wantsVirtualDisplay = false
+    mac.pause(using: service)
+    mac.joinHostDisplayMode("shared")
+    XCTAssertFalse(mac.wantsVirtualDisplay)
+    mac.markDisconnected(using: service)
+    mac.joinHostDisplayMode("virtual")
+    XCTAssertTrue(mac.wantsVirtualDisplay)
+  }
+
   func testBriefInactivePreservesSingleConnectionWithoutReload() {
     var policy = MachineDesktopStreamPolicy()
     XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)

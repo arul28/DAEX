@@ -53,7 +53,7 @@ import {
   SYSTEM_SETTINGS_PANE_URLS,
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
-import { folderMayBeThere } from "../../../shared/projectFolderState";
+import { folderPresenceOf } from "../../../shared/projectFolderState";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
 import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
 import type {
@@ -5210,9 +5210,14 @@ export function registerIpc({
       // machine of the account opens there. Connected machines' project lists
       // first (their brains read the origin), then the recents this app kept.
       const copies: RepoProjectCopyOnMachine[] = [];
+      // Where a connected machine says each of its folders stands. The recents do not know.
+      const folderOf = new Map<string, Pick<RepoProjectCopyOnMachine, "exists" | "folderState" | "worktreeOf">>();
+      const copyKey = (targetId: string, projectId: string) => JSON.stringify([targetId, projectId]);
       for (const connection of runtimeBridge.snapshot().connections) {
         if (connection.state !== "connected") continue;
         for (const project of connection.projects ?? []) {
+          const folder = { ...folderPresenceOf(project), worktreeOf: project.worktreeOf };
+          folderOf.set(copyKey(connection.target.id, project.projectId), folder);
           copies.push({
             targetId: connection.target.id,
             machineName: connection.target.name,
@@ -5220,7 +5225,8 @@ export function registerIpc({
             rootPath: project.rootPath,
             displayName: project.displayName || path.basename(project.rootPath),
             gitOriginUrl: project.gitOriginUrl,
-            ...(project.isMain && folderMayBeThere(project) ? { isMain: true } : {}),
+            ...(project.isMain ? { isMain: true } : {}),
+            ...folder,
           });
         }
       }
@@ -5233,6 +5239,7 @@ export function registerIpc({
           rootPath: recent.rootPath,
           displayName: recent.displayName,
           gitOriginUrl: recent.remote.gitOriginUrl ?? recent.gitOriginUrl,
+          ...folderOf.get(copyKey(recent.remote.targetId, recent.remote.projectId)),
         });
       }
       return await findProjectCopyOnMachineForRepo(copies, { repoOwner, repoName });

@@ -226,9 +226,10 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   expect(new Set(registered)).toEqual(new Set([main]));
 });
 
-it.each(["the other folder", "it"])("says that a clone here was not read while its disk does not answer, when the command names %s", async (named) => {
+it.each(["the other folder", "it", "its path"])("says that a clone here was not read while its disk does not answer, when the command names %s", async (named) => {
   const { main, second, registered, list } = await serveClones({ slow: "second" });
-  expect((await list("--project-root", named === "it" ? secondId : main)).filter(([machine]) => machine === "Here")).toEqual([
+  const target = { "the other folder": main, it: secondId, "its path": second }[named]!;
+  expect((await list("--project-root", target)).filter(([machine]) => machine === "Here")).toEqual([
     ["Here", "repo", "here-main"],
     ["Here", "repo", "shared"],
     ["Here", `repo (${second})`, `the disk of ${second} is not answering; try again`],
@@ -295,6 +296,20 @@ it("reads the clone that is here, and every other machine, while the main folder
   expect(await list("--project-root", goneId)).toEqual([...here, unpluggedRow(), box, ["Nas", goneId, "box-main"]]);
   expect(await list("--project-root", main)).toEqual([...here, box, ["Nas", null, "box-main"]]);
   expect((await list("--project-root", "example/repo")).slice(0, 3)).toEqual([...here, box]);
+  // Its path, a lane in it, a link to it and a shell that stands there name the same folder. None is looked at.
+  const gone = path.join(dir, "gone");
+  const byPath = [...here, unpluggedRow(), box, ["Nas", null, "box-main"]];
+  expect(await list("--project-root", gone)).toEqual(byPath);
+  expect(await list("--project-root", path.join(gone, ".ade", "worktrees", "lane"))).toEqual(byPath);
+  const link = path.join(dir, "link-to-gone");
+  fs.symlinkSync(gone, link, "junction");
+  expect(await list("--project-root", link)).toEqual(byPath);
+  vi.stubEnv("ADE_PROJECT_ROOT", gone);
+  try {
+    expect(await list()).toEqual(byPath);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it.each(["only", "every"] as const)("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in (%s folder)", async (unplugged) => {
@@ -303,6 +318,7 @@ it.each(["only", "every"] as const)("reads the other machine's only clone while 
   expect((await list("--project-root", "example/repo")).slice(0, 2)).toEqual(read);
   // Nas sent no project list, and the id means nothing there: it is asked by the repository's address.
   expect(await list("--project-root", goneId)).toEqual([...read, ["Nas", goneId, "box-main"]]);
+  expect(await list("--project-root", path.join(dir, "gone"))).toEqual([...read, ["Nas", null, "box-main"]]);
 });
 
 it("runs a command that names a repository in its clone here, never in a Git worktree registered as a project", async () => {

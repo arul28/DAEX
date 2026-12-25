@@ -1122,6 +1122,65 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertNotEqual(asleepPlan.message, awakePlan.message)
   }
 
+  @MainActor
+  func testGenerateLeadAvatarGuardsAgainstDemotedLocalAndRosterResurrection() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ade-lead-w51-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let db = DatabaseService(baseURL: dir)
+    let sync = SyncService(database: db)
+    defer {
+      sync.disconnect(clearCredentials: false)
+      db.close()
+      try? FileManager.default.removeItem(at: dir)
+    }
+
+    try db.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at) values
+      ('proj-1', '/tmp/p', 'P', 'main', '2026-12-24T09:00:00.000Z', '2026-12-24T09:00:00.000Z');
+    """)
+    db.setActiveProjectId("proj-1")
+    let lane = RemoteRosterLane(id: "lane-1", name: "Main", color: "#3b82f6", icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    try db.replaceLaneSnapshots([lane])
+    let initialLead = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
+    var generatedLead = initialLead
+    generatedLead.avatar.color = "#3ecf8e"
+    try db.replaceTerminalSessions([makeSession(id: "lead-1", laneId: "lane-1", lead: initialLead)])
+
+    // Active Lead accepts generated avatar update.
+    XCTAssertTrue(try db.updateSessionLeadIfNonNil(sessionId: "lead-1", to: generatedLead))
+    XCTAssertEqual(db.fetchSession(id: "lead-1")?.lead?.avatar.color, "#3ecf8e")
+
+    // After demote (`lead_json = NULL`), late generated avatar MUST NOT resurrect the Lead.
+    try db.updateSessionMeta(sessionId: "lead-1", lead: nil, clearLead: true)
+    XCTAssertNil(db.fetchSession(id: "lead-1")?.lead)
+    var lateGeneratedLead = generatedLead
+    lateGeneratedLead.avatar.color = "#f97316"
+    XCTAssertFalse(try db.updateSessionLeadIfNonNil(sessionId: "lead-1", to: lateGeneratedLead))
+    XCTAssertNil(db.fetchSession(id: "lead-1")?.lead)
+
+    // Same non-nil guard on focused roster (`ifNonNil: true`) scoped to projectId.
+    let demotedChat = RemoteRosterChat(
+      id: "lead-1", laneId: "lane-1", title: "Lead", provider: "claude", model: nil,
+      toolType: "claude-chat", status: .idle, lead: nil
+    )
+    let project = RemoteRosterProject(
+      projectId: "proj-1", rootPath: "/tmp/p", displayName: "P", iconDataUrl: nil,
+      lastOpenedAt: nil, booted: true, runningCount: 0, attentionCount: 0,
+      lanes: [], chats: [demotedChat]
+    )
+    sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
+    XCTAssertFalse(
+      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+    )
+    XCTAssertNil(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead)
+    sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: initialLead, projectId: "proj-1")
+    XCTAssertTrue(
+      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+    )
+    XCTAssertEqual(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead?.avatar.color, "#f97316")
+  }
+
   private var leadThreadJSONL: String {
     let events = [
       #"{"type":"user_message","text":"Ship the release","turnId":"t1"}"#,

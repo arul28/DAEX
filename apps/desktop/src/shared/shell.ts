@@ -61,11 +61,13 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
 /**
  * One word of a command that is printed for a person or an agent to run: bare
  * when no shell on `platform` acts on it, so a plain command reads as typed. A
- * `\` separates folders on Windows only; a POSIX shell takes it off.
+ * `\` separates folders on Windows only; a POSIX shell takes it off. On Windows
+ * every other word gets double quotes, spaces or not: `C:\r&d` is two commands
+ * to cmd.exe, and `a,b` two arguments to PowerShell (`WINDOWS_PLAIN_VALUE`).
  */
 export function quotePrintedWord(word: string, platform: ShellPlatform = currentShellPlatform()): string {
-  const plain = isWindowsPlatform(platform) ? /^(?!=)[\w@%+=:,./\\-]+$/ : /^(?!=)[\w@%+=:,./-]+$/;
-  return plain.test(word) ? word : quoteShellArg(word, { platform });
+  if (isWindowsPlatform(platform)) return WINDOWS_PLAIN_WORD.test(word) ? word : quoteWindowsArg(word, true);
+  return /^(?!=)[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform });
 }
 
 /**
@@ -89,6 +91,9 @@ export function isCommandId(value: string): boolean {
  * splits a batch file's arguments at `=`.
  */
 const WINDOWS_PLAIN_VALUE = /^[\p{L}\p{N}_.\\/][\p{L}\p{M}\p{N}_.:@+~\\/ -]*$/u;
+
+/** The same marks in one bare word, which can also be a flag. */
+const WINDOWS_PLAIN_WORD = /^[\p{L}\p{N}_.\\/-][\p{L}\p{M}\p{N}_.:@+~\\/-]*$/u;
 
 /** A terminal acts on these before any shell quoting counts. */
 const CONTROL_CHARACTER = /\p{Cc}/u;

@@ -1224,13 +1224,15 @@ final class MachineFleet: ObservableObject {
     lead: SessionLeadConfig?,
     machineKey: String,
     projectId: String,
-    ifStill expectedLead: SessionLeadConfig?? = nil
+    ifStill expectedLead: SessionLeadConfig?? = nil,
+    ifNonNil: Bool = false
   ) -> Bool {
     guard connections[machineKey]?.applyLocalSessionLeadUpdate(
       sessionId: sessionId,
       lead: lead,
       projectId: projectId,
-      ifStill: expectedLead
+      ifStill: expectedLead,
+      ifNonNil: ifNonNil
     ) == true else { return false }
     publish()
     return true

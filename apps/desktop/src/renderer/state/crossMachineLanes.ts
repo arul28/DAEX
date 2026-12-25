@@ -73,7 +73,7 @@ import {
 } from "../../shared/machineIdentity";
 import { normalizeGitRemoteIdentity, pickCtoCheckoutOf } from "../../shared/crossMachineHandoff";
 import { isLinkedWorktree } from "../../shared/linkedWorktree";
-import { preferFoldersThatMayBeThere } from "../../shared/projectFolderState";
+import { folderMayBeThere, preferFoldersThatMayBeThere } from "../../shared/projectFolderState";
 import { lastOpenedMs } from "../../shared/repositoryTab";
 import {
   EMPTY_MACHINE_BRANCH_STATES,
@@ -513,7 +513,8 @@ function accountCopiesOnMachineKey(list: AccountProjectListState, machineKey: st
 
 /**
  * This computer's checkouts of the repository, other than `exceptRootPath`.
- * Lane worktrees and folders that are gone are not checkouts.
+ * Lane worktrees and folders that are gone are not checkouts, and one on a
+ * drive that is not plugged in has no lanes or chats to read.
  */
 function resolveThisMachineCheckoutsForOrigin(
   projects: readonly RecentProjectSummary[],
@@ -526,6 +527,7 @@ function resolveThisMachineCheckoutsForOrigin(
   return projects
     .filter((candidate) =>
       !sameLocalPath(candidate.rootPath, exceptRootPath)
+      && folderMayBeThere(candidate)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
     .map(localBindingOf)
     .sort((a, b) => a.rootPath.localeCompare(b.rootPath));
