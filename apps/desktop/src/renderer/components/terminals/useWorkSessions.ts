@@ -4041,8 +4041,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const timer = window.setTimeout(() => setUnseenOpenRowGraceOver(true), UNSEEN_OPEN_ROW_GRACE_MS);
     return () => window.clearTimeout(timer);
   }, [projectStateKey]);
+  const wakeCarryPendingRef = useRef(false);
   const canPruneSessionIndex = useCallback(
-    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current,
+    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current && !wakeCarryPendingRef.current,
     [],
   );
 
@@ -4062,10 +4063,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (pendingProjectSwitchRef.current != null) return;
     // When the active remote cloud tab wakes up, `crossMachineLanes.ts` drops
     // its resting saved-copy slice so live RPCs take over immediately. Carry any
-    // open/active saved chat from that dropped slice into local hydrated rows
-    // (and remap open saved terminal tabs to their live session ID) and
+    // open/active/grid saved chat from that dropped slice into local hydrated rows
+    // (and remap open/grid saved terminal tabs to their live session ID) and
     // revalidate against the woken computer so older settled rows outside
     // page 1 are never closed on wake.
+    wakeCarryPendingRef.current = false;
     const wakeProtectedIds = new Set<string>();
     const wakeSwaps = new Map<string, string>();
     const boundRestingSlice = boundRemoteTargetId
@@ -4091,14 +4093,25 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const openState = appStore.getState().workViewByProject[projectStateKey];
       if (openState && droppedRows.size > 0) {
         // Add selected/active tabs last so LRU eviction keeps them protected.
+        const seenCandidateIds = new Set<string>();
         const orderedOpenIds: string[] = [];
+        const addCandidate = (id: string | null | undefined) => {
+          if (!id || seenCandidateIds.has(id)) return;
+          seenCandidateIds.add(id);
+          orderedOpenIds.push(id);
+        };
         for (const id of openState.openItemIds) {
-          if (id !== openState.activeItemId && id !== openState.selectedItemId) orderedOpenIds.push(id);
+          if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+        }
+        for (const set of openState.gridSets ?? []) {
+          for (const id of set.sessionIds) {
+            if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+          }
         }
         if (openState.selectedItemId && openState.selectedItemId !== openState.activeItemId) {
-          orderedOpenIds.push(openState.selectedItemId);
+          addCandidate(openState.selectedItemId);
         }
-        if (openState.activeItemId) orderedOpenIds.push(openState.activeItemId);
+        addCandidate(openState.activeItemId);
         const carriedRows: TerminalSessionSummary[] = [];
         for (const id of orderedOpenIds) {
           if (sessionsById.has(id)) continue;
@@ -4114,6 +4127,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           touchLruMapEntry(hydratedLocalSessionsRef.current, targetId, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
           pendingHydratedRevalidationIdsRef.current.add(targetId);
           carriedRows.push(carried);
+        }
+        if (carriedRows.length > 0 || wakeSwaps.size > 0) {
+          // Hold downstream grid pruning in this same commit until the carried
+          // rows and remapped grid sets land in the next render.
+          wakeCarryPendingRef.current = true;
         }
         if (carriedRows.length > 0) {
           setHostSessions((prev) => carriedRows.reduce((acc, row) => upsertSessionByStartedAt(acc, row), prev));
@@ -4241,7 +4259,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, gridSets, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
