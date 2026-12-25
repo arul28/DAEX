@@ -1129,10 +1129,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   --ignore-ownership. Ask before you stop a device another chat uses.
 
     $ daex apple stop --text
-    $ daex apple stop --udid <udid> --text
 
   Flags:
-    --udid, --device <id>  Power off this simulator instead of the lane's.
+    --udid, --device <id>  Another device of this lane (one from "device-create
+                           --extra"). A simulator that is not this lane's is
+                           refused.
     --chat-session <id>    Caller chat session; defaults to $DAEX_CHAT_SESSION_ID.
     --force, -f            Also release a session another chat owns.
     --ignore-ownership     Stop without the owner check, in your own name.

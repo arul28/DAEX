@@ -930,6 +930,7 @@ func cloudIphoneEndLine(_ phone: CloudIphoneStatus.Phone?) -> String? {
   // No per-phone billing mode reaches the app, and a phone started before
   // credits keeps its minutes: one line that is true for both.
   case "spend_cap": return "It reached its spend limit."
+  case "phone_server_exited": return "The phone's own server stopped working. Start it again."
   default: return "It ended."
   }
 }

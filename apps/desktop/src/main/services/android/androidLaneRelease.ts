@@ -145,7 +145,7 @@ async function endAndroidLaneDeviceOnDisk(
     // delete right after a stop is tried a few times.
     for (let attempt = 1; ; attempt += 1) {
       try {
-        deleteAdeAndroidAvd(avdHome, device.avdName, []);
+        deleteAdeAndroidAvd(avdHome, device.avdName, [], options.logger);
         break;
       } catch (error) {
         if (attempt >= DELETE_ATTEMPTS || !/in use/u.test(error instanceof Error ? error.message : "")) throw error;

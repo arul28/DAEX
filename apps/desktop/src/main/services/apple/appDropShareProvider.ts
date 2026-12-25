@@ -54,7 +54,7 @@ export const APPDROP_IPHONE_SETUP_STEPS: readonly string[] = [
   "Sign in with any free Apple ID when AppDrop signs the app for your iPhone (free Apple ID builds refresh every 7 days).",
 ];
 
-export type EntitlementWarningKind = "push" | "iap" | "appGroups" | "widgets" | "icloud";
+export type EntitlementWarningKind = "push" | "iap" | "signInWithApple" | "associatedDomains" | "appGroups" | "widgets" | "icloud";
 
 export type EntitlementWarning = {
   kind: EntitlementWarningKind;
@@ -1098,6 +1098,14 @@ export const ENTITLEMENT_WARNING_TEMPLATES: Record<EntitlementWarningKind, { tit
     title: "iCloud / CloudKit",
     detail: "iCloud and CloudKit containers are unavailable on free Apple ID signing and will fail at runtime.",
   },
+  associatedDomains: {
+    title: "Associated Domains (universal links, passkeys)",
+    detail: "Associated Domains needs a paid Apple Developer account — universal links open in Safari and passkeys or shared web logins for the domain fail on AppDrop installs signed with a free Apple ID.",
+  },
+  signInWithApple: {
+    title: "Sign in with Apple",
+    detail: "Sign in with Apple needs a paid Apple Developer account — the sign-in sheet fails on AppDrop installs signed with a free Apple ID, so give testers another way to sign in.",
+  },
 };
 
 function addEvidence(map: Map<EntitlementWarningKind, Set<string>>, kind: EntitlementWarningKind, source: string): void {
@@ -1114,6 +1122,8 @@ function scanEntitlementText(map: Map<EntitlementWarningKind, Set<string>>, text
   if (/com\.apple\.security\.application-groups/i.test(text)) addEvidence(map, "appGroups", source);
   if (/com\.apple\.developer\.icloud|com\.apple\.developer\.ubiquity/i.test(text)) addEvidence(map, "icloud", source);
   if (/com\.apple\.developer\.in-app-payments/i.test(text)) addEvidence(map, "iap", source);
+  if (/com\.apple\.developer\.associated-domains/i.test(text)) addEvidence(map, "associatedDomains", source);
+  if (/com\.apple\.developer\.applesignin/i.test(text)) addEvidence(map, "signInWithApple", source);
 }
 
 async function readRegularFileUtf8Bounded(filePath: string, maxBytes: number): Promise<string | null> {
@@ -1162,8 +1172,7 @@ async function collectProjectEntitlementFiles(projectRoot: string, maxDepth = 4)
 
 /**
  * Scans both the `.ipa` archive AND optional `projectRoot` for capabilities
- * (`push`, `iap`, `appGroups`, `widgets`, `icloud`) that won't work on a free
- * Apple ID install.
+ * (each `EntitlementWarningKind`) that won't work on a free Apple ID install.
  */
 export async function scanEntitlementWarnings(args: {
   ipaBuffer?: Buffer | null;
@@ -1227,6 +1236,9 @@ export async function scanEntitlementWarnings(args: {
           if (dep.includes("icloud") || dep.includes("cloudkit")) {
             addEvidence(evidence, "icloud", `package.json (${dep})`);
           }
+          if (["expo-apple-authentication", "@invertase/react-native-apple-authentication"].includes(dep)) {
+            addEvidence(evidence, "signInWithApple", `package.json (${dep})`);
+          }
         }
       } catch {
         // Ignore invalid package.json.
@@ -1238,10 +1250,16 @@ export async function scanEntitlementWarnings(args: {
       if (/"usesIcloudStorage"\s*:\s*true/i.test(appJsonRaw)) {
         addEvidence(evidence, "icloud", "app.json (usesIcloudStorage)");
       }
+      if (/"associatedDomains"\s*:\s*\[\s*"/i.test(appJsonRaw)) {
+        addEvidence(evidence, "associatedDomains", "app.json (associatedDomains)");
+      }
+      if (/"usesAppleSignIn"\s*:\s*true/i.test(appJsonRaw)) {
+        addEvidence(evidence, "signInWithApple", "app.json (usesAppleSignIn)");
+      }
     }
   }
 
-  const orderedKinds: EntitlementWarningKind[] = ["push", "iap", "appGroups", "widgets", "icloud"];
+  const orderedKinds: EntitlementWarningKind[] = ["push", "iap", "signInWithApple", "associatedDomains", "appGroups", "widgets", "icloud"];
   const warnings: EntitlementWarning[] = [];
   for (const kind of orderedKinds) {
     const sources = evidence.get(kind);

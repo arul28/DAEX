@@ -1,10 +1,12 @@
 import type { IosScreenElement } from "../../../shared/types/iosSimulator";
-import { isUnplacedElement } from "./iosSemanticActions";
+import { isEditableField, isUnplacedElement } from "./iosSemanticActions";
 
 /** Controls that answer a tap themselves, wherever on them it falls. */
 const PRESS_ROLE_RE = /button|link|tabitem|menuitem|switch|toggle|checkbox|radio|segment|popup/iu;
 /** Other things a tap is meant for: a row can hold its own button, a field its own controls. */
 const TAP_TARGET_ROLE_RE = /cell|slider|stepper|combobox|textfield|searchfield|textarea|statictext|heading/iu;
+/** Of those, and beside them, what a tap changes: a row opens, a field takes the focus, a web page can do anything. */
+const ACTIVE_ROLE_RE = /cell|slider|stepper|combobox|textfield|searchfield|textarea|textview|picker|incrementor|webview|webarea/iu;
 /** Bars and keyboard keys take the touch; what is behind them does not. */
 const BAR_ROLE_RE = /toolbar|tabbar|navigationbar/iu;
 const KEY_ROLE_RE = /^(?:key|keyboard\w*)$/iu;
@@ -12,6 +14,9 @@ const FRAME_SLACK = 2;
 
 const hasRole = (element: IosScreenElement, pattern: RegExp): boolean =>
   [element.role, element.elementType].some((value) => Boolean(value && pattern.test(value.trim())));
+
+/** Whether an element answers a tap itself. */
+export const isPressControl = (element: IosScreenElement): boolean => hasRole(element, PRESS_ROLE_RE);
 
 const labelOf = (element: IosScreenElement): string =>
   (element.label ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -27,7 +32,13 @@ function frameHolds(outer: IosScreenElement["frame"], inner: IosScreenElement["f
 export const holdsPoint = (element: IosScreenElement, point: { x: number; y: number }): boolean =>
   frameHolds(element.frame, { ...point, width: 0, height: 0 });
 
-const nested = (a: IosScreenElement, b: IosScreenElement): boolean =>
+/** Whether a tap at `point` falls on no control, so it does nothing but close the keyboard. */
+export const isInertPoint = (elements: IosScreenElement[], point: { x: number; y: number }): boolean =>
+  !elements.some((element) =>
+    (hasRole(element, PRESS_ROLE_RE) || hasRole(element, KEY_ROLE_RE) || hasRole(element, ACTIVE_ROLE_RE)) && holdsPoint(element, point));
+
+/** Whether one of the two frames holds the other. */
+export const nested = (a: IosScreenElement, b: IosScreenElement): boolean =>
   frameHolds(a.frame, b.frame) || frameHolds(b.frame, a.frame);
 
 /**
@@ -57,7 +68,8 @@ const sameBranch = (a: IosScreenElement, b: IosScreenElement): boolean =>
  * words are the target's own. When one frame holds the other, the two can be
  * a row and its own button, so that counts only between two controls that each
  * answer a tap themselves. A bar that holds the target can be the target's own
- * unless the snapshot shows the target outside it; a key never holds a target.
+ * unless the snapshot shows the target outside it, and so can a button that
+ * holds a field; a key never holds a target.
  */
 export function coveringElement(
   target: IosScreenElement,
@@ -92,5 +104,6 @@ export function coveringElement(
     && frameHolds(hit.frame, element.frame));
   if (inTree && sameBranch(inTree, target)) return null;
   if (isKey || !nested(hit, target)) return hit;
-  return (isBar ? inTree : targetPresses) ? hit : null;
+  if (isBar) return inTree ? hit : null;
+  return targetPresses || (inTree && isEditableField(target) && frameHolds(hit.frame, target.frame)) ? hit : null;
 }

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AdeStartedEmulators, androidDiscoveryDirs, readAndroidDiscoveryFiles, waitForAndroidBoot, type AndroidEmulatorLaunch } from "./androidEmulatorProcess";
 import type { AndroidEmulatorFailure } from "./androidEmulatorErrors";
+import { hasAndroidAvdTrash, sweepAndroidAvdTrash } from "./androidAvds";
 import { assertAndroidDiskForStart } from "./androidDiskGuard";
 import { parseAndroidLowDisk } from "../../../shared/androidDisk";
 import { AndroidEmulatorOwnersStore, type AndroidEmulatorOwnerRecord } from "./androidEmulatorOwners";
@@ -530,5 +531,34 @@ describe("the disk check before a device's first start", () => {
     // A partition that fits starts; so does a device whose partition exists (a cold boot reuses it).
     expect(refusalOf(device("fits", "1M", false))).toBeNull();
     expect(refusalOf(device("already_made", "100T", true))).toBeNull();
+  });
+});
+
+describe("the sweep of deleted AVD folders", () => {
+  it("removes what a held file kept, and never a person's AVD or a link", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-avd-trash-"));
+    try {
+      const avdHome = path.join(root, "avd");
+      const folder = (name: string) => {
+        fs.mkdirSync(path.join(avdHome, name), { recursive: true });
+        fs.writeFileSync(path.join(avdHome, name, "userdata-qemu.img.qcow2"), "disk");
+      };
+      const trash = ["ade_lane_pixel.avd.deleting-4242-1766600000000", ".ade_lane_pixel.avd.ade-deleting-0a1b2c3d"];
+      const kept = ["ade_lane_pixel.avd", "Pixel_8.avd", "Pixel_8.avd.deleting-notes", ".backup.ade-deleting-0a1b2c3d"];
+      for (const name of [...trash, ...kept]) folder(name);
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
+      const link = "linked.avd.deleting-4242-1766600000001";
+      fs.symlinkSync(outside, path.join(avdHome, link), "junction");
+
+      expect(hasAndroidAvdTrash(avdHome)).toBe(true);
+      await sweepAndroidAvdTrash(avdHome, null);
+      await vi.waitFor(() => expect(fs.readdirSync(avdHome).sort()).toEqual([...kept, link].sort()), { timeout: 10_000 });
+      expect(hasAndroidAvdTrash(avdHome)).toBe(false);
+      expect(fs.readdirSync(outside)).toEqual(["keep.txt"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

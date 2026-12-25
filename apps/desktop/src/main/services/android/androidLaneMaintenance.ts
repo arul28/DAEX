@@ -18,8 +18,9 @@ import { BRAND } from "../../../shared/brand";
  * - The cleanup pass: release the devices of lanes that ended, stop
  *   emulators ADE started that no lane holds (an emulator handed off by an
  *   earlier brain whose lane is gone is one of them; the service's own
- *   orphan stop, the same one its start-up reconcile uses), and drop lane
- *   rows whose AVD is gone from disk. One minute after it is armed, then
+ *   orphan stop, the same one its start-up reconcile uses), drop lane rows
+ *   whose AVD is gone from disk, and finish deleted AVD folders that a held
+ *   file kept on disk. One minute after it is armed, then
  *   every 15 minutes.
  * - The idle stop is not here: the brain's machine-wide sweep owns it
  *   (`androidEmulatorSweep.ts`, through `androidEmulatorUse.ts`), so one
@@ -36,8 +37,8 @@ import { BRAND } from "../../../shared/brand";
  *
  * The pass does not run for a project that does not use Android. Every
  * project's brain builds this service, so its timers are armed only while
- * there is something to keep: a lane holds an Android device or an emulator
- * ADE started runs. `refresh` checks this again. The service calls it after
+ * there is something to keep: a lane holds an Android device, an emulator
+ * ADE started runs, or a deleted AVD's folder is still on disk. `refresh` checks this again. The service calls it after
  * each lifecycle event, and each pass calls it when it ends, so the timers
  * stop when the last device goes.
  *
@@ -125,6 +126,10 @@ export type AndroidLaneMaintenanceDeps = {
   avdHome: () => string | null;
   /** The AVD's files are on disk. Only asked when `avdHome` answers. */
   avdExists: (avdHome: string, avdName: string) => boolean;
+  /** A deleted AVD's folder is still on disk (one folder listing). */
+  hasAvdTrash: (avdHome: string) => boolean;
+  /** Removes those folders in the background. */
+  sweepAvdTrash: (avdHome: string) => Promise<void>;
   /** ADE-made AVDs on disk with the lane their marker names. */
   adeAvds: () => Promise<Array<{ avdName: string; markerLaneId: string | null }>>;
   /** Releases an ended lane's device on its queue (`endLaneLocked`). */
@@ -260,6 +265,7 @@ export function createAndroidLaneMaintenance(deps: AndroidLaneMaintenanceDeps) {
         result.forgottenRows.push({ laneId: device.laneId, avdName: device.avdName });
         if (!dryRun) deps.forgetRow(device);
       }
+      if (!dryRun) await deps.sweepAvdTrash(avdHome);
     }
     try {
       for (const avd of await deps.adeAvds()) {
@@ -322,13 +328,16 @@ export function createAndroidLaneMaintenance(deps: AndroidLaneMaintenanceDeps) {
     return handle;
   };
 
-  /** What the timers have to keep now: lane rows, and emulators ADE started. */
-  const wanted = (): boolean =>
-    deps.listRows().length > 0 || deps.discovered().some((emulator) => deps.ownsEmulator(emulator));
+  /** What the timers have to keep now: lane rows, emulators ADE started, and deleted AVD folders to finish. */
+  const wanted = (): boolean => {
+    if (deps.listRows().length > 0 || deps.discovered().some((emulator) => deps.ownsEmulator(emulator))) return true;
+    const avdHome = deps.avdHome();
+    return avdHome !== null && deps.hasAvdTrash(avdHome);
+  };
 
   /**
    * Arms the timers that have work and stops the ones that have none. Cheap
-   * (the lane rows and the emulator discovery files), so the service calls it
+   * (the lane rows, the emulator discovery files and one folder listing), so the service calls it
    * on each lifecycle event. Never throws.
    */
   const refresh = (): void => {

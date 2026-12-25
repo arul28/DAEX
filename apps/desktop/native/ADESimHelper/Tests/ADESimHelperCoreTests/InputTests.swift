@@ -199,6 +199,41 @@ final class InputPacingAndEffectTests: XCTestCase {
         XCTAssertGreaterThan(abs(last.x - penult.x), 5.0)
     }
 
+    /// A foldable's scroll is a finger drag. Its deltas arrive in pixels, as on
+    /// every other device, and the finger moves in points.
+    func testAFoldableScrollMovesPixelsAsPointsAndStopsBeforeTheLift() {
+        let duo = DeviceMetrics(pointWidth: 700, pointHeight: 500, scale: 3)
+        func travel(_ strokes: [[DevicePoint]]) -> (x: Double, y: Double) {
+            strokes.reduce((0, 0)) { ($0.0 + $1.last!.x - $1[0].x, $0.1 + $1.last!.y - $1[0].y) }
+        }
+        let down = ScrollDrag.plan(deltaX: 0, deltaY: 480, anchor: nil, metrics: duo)
+        XCTAssertEqual(down.count, 1)
+        XCTAssertEqual(travel(down).y, -160, accuracy: 0.01)
+        XCTAssertEqual(travel(down).x, 0, accuracy: 0.01)
+        let last = down[0].suffix(2).map(\.y)
+        XCTAssertLessThan(abs(last[1] - last[0]), 4, "the finger still moves when it lifts")
+
+        // Longer than the panel, from an anchor at its edge: several strokes,
+        // the whole distance, never a finger outside the content area.
+        for anchor in [nil, DevicePoint(x: 2, y: 2), DevicePoint(x: 699, y: 499)] {
+            let long = ScrollDrag.plan(deltaX: 0, deltaY: -3_000, anchor: anchor, metrics: duo)
+            XCTAssertGreaterThan(long.count, 1)
+            XCTAssertEqual(travel(long).y, 1_000, accuracy: 0.01)
+            XCTAssertTrue(long.joined().allSatisfy { (24...676).contains($0.x) && (96...436).contains($0.y) })
+        }
+        XCTAssertEqual(ScrollDrag.plan(deltaX: 0, deltaY: 0, anchor: nil, metrics: duo).count, 0)
+
+        // The finger lands on the anchor, on the sheet and not on the map
+        // behind it, and a scroll the panel is too short for takes more strokes.
+        for deltaY in [-300.0, -1_200] {
+            let sheet = ScrollDrag.plan(deltaX: 0, deltaY: deltaY, anchor: DevicePoint(x: 350, y: 300), metrics: duo)
+            XCTAssertTrue(sheet.allSatisfy { $0[0] == DevicePoint(x: 350, y: 300) })
+            XCTAssertEqual(travel(sheet).y, -deltaY / 3, accuracy: 0.01)
+        }
+        // A short scroll still moves further than a tap may.
+        XCTAssertGreaterThan(-travel(ScrollDrag.plan(deltaX: 0, deltaY: 24, anchor: nil, metrics: duo)).y, 10)
+    }
+
     func testAdvanceIndexDropsStaleIntermediateMovesButNeverFinalPoint() {
         let waypoints = [
             ScheduledTouchPoint(x: 0, y: 0, atMs: 0),

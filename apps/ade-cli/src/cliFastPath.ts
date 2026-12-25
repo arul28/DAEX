@@ -285,7 +285,8 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     // The full CLI words the refusal (and its did-you-mean).
     return { handled: false };
   }
-  if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs) return { handled: false };
+  // (The full CLI also checks that the planner took a named scheme or configuration.)
+  if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs || plan.scheme || plan.configuration) return { handled: false };
   if (plan.projectRoot && leadingProjectRoot) return { handled: false };
   // `--project-root <folder>` names the app folder wherever it is typed (before
   // `apple` or after `plan`), as `applePlanFolderRoot` reads it. A folder that

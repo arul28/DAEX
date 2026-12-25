@@ -4,6 +4,9 @@
 
 - When several elements match, the answer says which one it used and why, lists the others with their points, and names the `--index` that picks the next. A control holding the matching text wins over static text inside it.
 - Offscreen elements in long lists: run `"$DAEX_CLI_PATH" apple scroll-to --label "<text>" --max-steps 8 --text` (alias `scroll-to-element`, `--max-scrolls`) before tapping.
+- **A miss sends nothing.** When the keyboard is open, the answer says so: the keyboard can hide the element. Close it or scroll, then look again.
+- **Covered element:** a tap, a long press and a fill on an element that another control covers are refused, and the answer names both. Close what covers it.
+- `snapshot --text` prints `#identifier` after a label: use it with `--identifier`.
 - **Switches:** use `tap-element` with the row's label, not a point: it taps the end that holds the switch and says `the switch is now on` or `off`. Exit 1 with `still reads off` means it did not flip (or the app disabled it).
 - **Fields with no label:** `fill-element --label "<placeholder>"` finds the one field that shows that placeholder. Taps and waits need its real label or identifier.
 - `effect: unconfirmed — no change seen yet` after a tap means 800 ms passed with no change; take a snapshot before you tap again.
