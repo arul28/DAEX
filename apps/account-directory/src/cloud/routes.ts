@@ -44,10 +44,11 @@ import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
 import { tryOwedDelete } from "./owedDeletes";
 import {
-  LIVE_RUNNER_COMPUTER_SQL,
+  LAUNCH_RUNNER_CHAT_SQL,
+  LIVE_RUNNER_OF_LAUNCH_SQL,
   RUNNER_HAS_COMPUTER_MESSAGE,
   handleRunnerChatMove,
-  liveRunnerComputerBinds,
+  liveRunnerOfLaunchBinds,
   markBorrowedComputerOwed,
   releaseBorrowedComputersForDeletedComputer,
   releaseBorrowedComputersForLane,
@@ -1038,7 +1039,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const runnerChatId = args.runner?.chatId ?? null;
   const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
   const liveRunner = runnerChatId
-    ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
+    ? { sql: LIVE_RUNNER_OF_LAUNCH_SQL, binds: liveRunnerOfLaunchBinds(args.requestId, account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
     : null;
   const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
@@ -1078,10 +1079,9 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
   }
   if (liveRunner && runnerChatId) {
-    // The chat its launch names now: it can have moved to a new id since the launch was claimed (`handleRunnerChatMove`).
     batchStatements.push(env.DB.prepare(`
       insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
-      select ?, ?, coalesce((select runner_chat_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner'), ?), ?, ?
+      select ?, ?, ${LAUNCH_RUNNER_CHAT_SQL}, ?, ?
       where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
     `).bind(pendingId, account.user_id, args.requestId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
   }
@@ -2714,7 +2714,7 @@ export async function deleteComputerAsAsked(
   // A borrowed computer goes with its chat, often when nobody looks any more: its delete is owed before the provider
   // is asked (no charge from here, gone for the person), so one the provider refuses is the sweep's to finish.
   if (computer.runner_chat_id && !keepLane && !onlyIfSaved) {
-    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now);
+    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now, { asked: true });
     if (owed) {
       if (await tryOwedDelete(env, provider, computer, owed, now)) await runAfterSteps(env, provider, computer, after, now, reason);
       else await dropSavedData();

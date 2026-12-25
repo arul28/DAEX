@@ -19,7 +19,7 @@ import type { CloudWaitUntil } from "./analytics";
 import { CLOUD_CHATS_ENDED_QUERY, CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudRunnerChatMoveResponse } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { isMacRow, type MacDeleteAfterSave } from "./macProvider";
-import { DELETE_OWED_FREE_MS, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
+import { tryOwedDelete, type DeleteOwed } from "./owedDeletes";
 import { isRestingStatus, type CloudSize } from "./plans";
 import type { CloudProvider } from "./provider";
 import {
@@ -43,16 +43,24 @@ export type CloudRunnerFacts = {
 export const RUNNER_HAS_COMPUTER_MESSAGE = `This chat already has a ${BRAND.CLOUD_NAME} runner for that OS.`;
 
 /**
- * `exists (a live runner computer owned by this chat for this OS)`: not deleted,
- * not failed/deleting, not a launch's Mac waiting only for its delete, and made
- * or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
+ * A runner whose own launch failed before it ever joined: the sweep deletes it (`leftByCancel` in `launches.ts`), so
+ * the chat's next start never gets it and isn't refused for it. `c`: the `cloud_computers` name or alias.
  */
-export const LIVE_RUNNER_COMPUTER_SQL = `exists (select 1 from cloud_chat_runners rr join cloud_computers cr on cr.instance_id = rr.instance_id
-  where rr.user_id = ? and rr.chat_id = ? and cr.instance_id <> ? and cr.user_id = rr.user_id
+const leftByFailedLaunchSql = (c: string): string => `(${c}.machine_key is null and exists (select 1 from cloud_launches fl
+  where fl.launch_id = ${c}.request_id and fl.user_id = ${c}.user_id and fl.kind = 'runner' and fl.state = 'failed' and fl.join_used_at is null))`;
+
+/**
+ * `exists (a live runner computer owned by this chat for this OS)`: not deleted,
+ * not failed/deleting, not a launch's Mac waiting only for its delete nor what a
+ * failed launch left, and made or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
+ */
+const liveRunnerSql = (chatIdSql: string): string => `exists (select 1 from cloud_chat_runners rr join cloud_computers cr on cr.instance_id = rr.instance_id
+  where rr.user_id = ? and rr.chat_id = ${chatIdSql} and cr.instance_id <> ? and cr.user_id = rr.user_id
   and cr.deleted_at is null and cr.mac_delete_after_save_at is null
-  and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted')
+  and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted') and not ${leftByFailedLaunchSql("cr")}
   and ((? = 'mac' and cr.type = 'mac') or (? = 'linux' and cr.type <> 'mac'))
   and (cr.instance_id not like 'pending:%' or cr.created_at > ?))`;
+export const LIVE_RUNNER_COMPUTER_SQL = liveRunnerSql("?");
 export const liveRunnerComputerBinds = (
   userId: string,
   chatId: string,
@@ -60,6 +68,22 @@ export const liveRunnerComputerBinds = (
   except: string | null,
   now: number,
 ): unknown[] => [userId, chatId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
+
+/**
+ * The chat a runner launch is for as its row says now: the chat can have moved to a new id since the launch was
+ * claimed (`handleRunnerChatMove`). Binds: launchId, userId, the chat it was claimed for.
+ */
+export const LAUNCH_RUNNER_CHAT_SQL = "coalesce((select runner_chat_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner'), ?)";
+/** `LIVE_RUNNER_COMPUTER_SQL` for that chat: what a launch's reservation is refused by. */
+export const LIVE_RUNNER_OF_LAUNCH_SQL = liveRunnerSql(LAUNCH_RUNNER_CHAT_SQL);
+export const liveRunnerOfLaunchBinds = (
+  launchId: string,
+  userId: string,
+  chatId: string,
+  os: CloudComputerOs,
+  except: string | null,
+  now: number,
+): unknown[] => [userId, launchId, userId, chatId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
 
 /** Whether a runner of size `has` does what one of size `wants` would: as full, with as much CPU and memory. The four tiers are in order by it. */
 export const runnerHolds = (has: CloudSize, wants: CloudSize): boolean =>
@@ -94,7 +118,7 @@ export async function liveRunnerComputerForChat(
       where instance_id in (select instance_id from cloud_chat_runners where user_id = ? and chat_id = ?)
         and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
         and coalesce(status, '') not in ('failed', 'error', 'deleting', 'deleted')
-        and instance_id not like 'pending:%'
+        and instance_id not like 'pending:%' and not ${leftByFailedLaunchSql("cloud_computers")}
       order by
         case
           when status = 'running' then 0
@@ -358,31 +382,40 @@ export async function isBorrowedBy(env: CloudDb, computer: Pick<ComputerRow, "in
  * Marks a borrowed computer's delete owed (`owedDeletes.ts`), before the
  * provider is asked: from this write it charges nothing and is gone for the
  * person, its unfinished launch ended, and the sweep deletes it whatever the
- * provider says to the first try. Null when another delete took it meanwhile.
- * Throws when it can't be written: nothing changed then.
+ * provider says to the first try. `asked`: the computer itself was deleted, so
+ * it goes whichever chat holds it; without it, it goes only while the chat it
+ * was read with still holds it. Null when another delete took it meanwhile, or
+ * that chat moved on. Throws when it can't be written: nothing changed then.
  */
-export async function markBorrowedComputerOwed(env: CloudEnv, computer: ComputerRow, why: MacDeleteAfterSave, now: number): Promise<DeleteOwed | null> {
+export async function markBorrowedComputerOwed(env: CloudEnv, computer: ComputerRow, why: MacDeleteAfterSave, now: number, { asked }: { asked: boolean }): Promise<DeleteOwed | null> {
   const owed: DeleteOwed = {
     ...why,
     owed: true,
     launchId: null,
     ...(computer.runner_chat_id ? { runnerChatId: computer.runner_chat_id } : {}),
+    ...(asked ? { asked: true } : {}),
     tries: 0,
     code: "pending",
     triedAt: now,
   };
   const mark = JSON.stringify(owed);
-  const results = await env.DB.batch([
-    ...deleteOwedMeterStatements(env, computer, now, now + DELETE_OWED_FREE_MS),
-    endLaunchOfComputerStatement(env, computer.instance_id, now),
-    env.DB.prepare(`
-      update cloud_computers set mac_delete_after_save_at = ?, mac_delete_after_save_json = ?
-      where instance_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
-    `).bind(now, mark, computer.instance_id, computer.user_id),
-  ]);
-  if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) return null;
+  // The mark first and alone: from it on the computer can't move to another chat (`handleRunnerChatMove`), and one that
+  // moved before it keeps its meter and its launch.
+  const marked = await env.DB.prepare(`
+    update cloud_computers set mac_delete_after_save_at = ?, mac_delete_after_save_json = ?
+    where instance_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
+      and (? = 1 or exists (select 1 from cloud_chat_runners r where r.instance_id = cloud_computers.instance_id and r.user_id = cloud_computers.user_id and r.chat_id = ?))
+  `).bind(now, mark, computer.instance_id, computer.user_id, asked ? 1 : 0, computer.runner_chat_id ?? null).run();
+  if ((marked.meta?.changes ?? 0) !== 1) return null;
   computer.mac_delete_after_save_at = now;
   computer.mac_delete_after_save_json = mark;
+  try {
+    await env.DB.batch([...deleteOwedMeterStatements(env, computer, now), endLaunchOfComputerStatement(env, computer.instance_id, now)]);
+  } catch (error) {
+    // Marked all the same: the sweep's next try frees its time (`tryOwedDelete`), and its close ends the launch.
+    reportCloudFailure("cloud.delete_owed_update_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+    return null;
+  }
   return owed;
 }
 
@@ -460,18 +493,16 @@ export async function releaseBorrowedComputersForChats(
 
     const claimed: Array<{ runner: ComputerRow; owed: DeleteOwed }> = [];
     for (const runner of runnerRows) {
+      // Its chat moved on since the read above: another chat's now.
+      if (!runner.runner_chat_id || !releasable.includes(runner.runner_chat_id)) continue;
       // What its own brain saved at rest (backups, shells, Git summaries, `@` menus) goes with it: the next tick runs `after`.
       const after = { personDeletedLane: false, laneId: runner.lane_id ?? null, machineKey: runner.machine_key ?? null };
-      const owed = await markBorrowedComputerOwed(env, runner, { ...OWNER_DELETED, after }, now);
+      const owed = await markBorrowedComputerOwed(env, runner, { ...OWNER_DELETED, after }, now, { asked: false });
       if (owed) claimed.push({ runner, owed });
     }
 
     if (claimed.length > 0 && provider) {
-      const finish = Promise.all(claimed.map(async ({ runner, owed }) => {
-        // Its chat moved on between the read and the mark, or this can't be read: the sweep looks again (`deleteStillOwed`).
-        if (!owed.runnerChatId || !await isBorrowedBy(env, runner, owed.runnerChatId).catch(() => false)) return;
-        await tryOwedDelete(env, provider, runner, owed, now);
-      }));
+      const finish = Promise.all(claimed.map(({ runner, owed }) => tryOwedDelete(env, provider, runner, owed, now)));
       if (waitUntil) waitUntil(finish);
       else await finish;
     }

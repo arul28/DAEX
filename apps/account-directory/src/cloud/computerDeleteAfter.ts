@@ -71,7 +71,7 @@ export async function afterComputerDeleted(
   // When a launched scout is deleted, also purge saved chats and backups kept from earlier
   // `bot_moved` launched computers of the same scout (never legacy `ade_cto_home` rows).
   const earlierOk = options.botDeleted && !options.keepChats && !options.keepBackups
-    ? await deleteEarlierScoutComputersData(env, computer)
+    ? await deleteEarlierScoutComputersData(env, computer, runtime)
     : true;
   return backupsOk && dataOk && menusOk && earlierOk;
 }
@@ -92,15 +92,18 @@ async function deleteBackupsOrReport(
 
 /**
  * Purges backups, saved data and `@` menus kept for an already-deleted
- * computer (unless another live computer shares its `machine_key`). Never
- * throws: returns false when any step fails so a later sweep retries.
+ * computer (unless another live computer shares its `machine_key`), and gives
+ * back what its chats borrowed first: their saved copies are how it is found.
+ * Never throws: returns false when any step fails so a later sweep retries.
  */
 export async function purgeDeletedComputerSavedData(
   env: CloudEnv,
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
+  runtime?: RunnerReleaseRuntime,
 ): Promise<boolean> {
   let ok = await deleteBackupsOrReport(env, computer, false);
-  if (!await deleteSavedDataWithComputer(env, computer, false)) ok = false;
+  if (!await releaseBorrowedComputersForDeletedComputer(env, computer, false, runtime)
+    || !await deleteSavedDataWithComputer(env, computer, false)) ok = false;
   if (!await deleteMenusWithComputer(env, computer)) ok = false;
   return ok;
 }
@@ -114,6 +117,7 @@ export async function purgeDeletedComputerSavedData(
 async function deleteEarlierScoutComputersData(
   env: CloudEnv,
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key">,
+  runtime?: RunnerReleaseRuntime,
 ): Promise<boolean> {
   try {
     const link = await env.DB.prepare(
@@ -136,7 +140,7 @@ async function deleteEarlierScoutComputersData(
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       const target = { user_id: computer.user_id, instance_id: prior.instance_id, machine_key: prior.machine_key, lane_id: prior.lane_id };
-      if (!await purgeDeletedComputerSavedData(env, target)) ok = false;
+      if (!await purgeDeletedComputerSavedData(env, target, runtime)) ok = false;
     }
     return ok;
   } catch (error) {

@@ -74362,12 +74362,14 @@ export function createAgentChatService(args: {
    * The end of every arrival here (a first accept, a retried one, a moved
    * CLI, a chat come home), run once its arrival turn was handed over, in one
    * order: chats here that reported to the copy it left report to it, the
-   * move's forwarding grant is stored so that copy passes the rest on, and
-   * only then does what it carried start, so a PR watch links into the chat's
-   * tree here and a held message's turn reports to its parent here. A CLI
-   * carries no PR watches or held messages. Safe to repeat. `result` goes
-   * into the accept's answer; `record` comes back with the receipts of what
-   * started (`startCarriedArrivalWork`).
+   * move's forwarding grant is stored so that copy passes the rest on, the
+   * cloud computers it borrowed are its own here (the machine it left says so
+   * too, but can go offline before it does), and only then does what it
+   * carried start, so a PR watch links into the chat's tree here and a held
+   * message's turn reports to its parent here. A CLI carries no PR watches or
+   * held messages. Safe to repeat. `result` goes into the accept's answer;
+   * `record` comes back with the receipts of what started
+   * (`startCarriedArrivalWork`).
    */
   const finishCrossMachineArrival = async (
     capsule: AgentChatCrossMachineHandoffCapsule,
@@ -74379,6 +74381,9 @@ export function createAgentChatService(args: {
   }> => {
     relinkAfterCrossMachineArrival(capsule, sessionId);
     const forwardingSupported = recordMovedParentGrantFor(capsule, sessionId, projectRoot);
+    if (record?.state !== "complete") {
+      tellCloudRunners(sessionId, (runners) => runners.moved(capsule.source.sessionId, sessionId));
+    }
     const carried = capsule.cli
       ? { prWatchIds: [], heldMessageIds: [], record }
       : await crossMachineCarriedWork.startCarriedArrivalWork(capsule, sessionId, record);
@@ -74404,8 +74409,10 @@ export function createAgentChatService(args: {
     reusedLane: boolean;
     reusedSession: boolean;
     arrival: AgentChatCrossMachineCliArrival;
+    /** As it was before this accept: a repeat of a complete one claims no borrowed computers again. */
+    record: CrossMachineHandoffRecord;
   }): Promise<AgentChatAcceptCrossMachineHandoffResult> => {
-    const finished = await finishCrossMachineArrival(args.capsule, args.sessionId, null);
+    const finished = await finishCrossMachineArrival(args.capsule, args.sessionId, args.record);
     return {
       handoffId: args.handoffId,
       laneId: args.laneId,
@@ -74465,6 +74472,7 @@ export function createAgentChatService(args: {
         reusedLane: args.reusedLane,
         reusedSession: true,
         arrival: { continuation: existing.resumeMetadata?.targetId ? "resume" : "fresh", notice: cli.freshReason ?? null },
+        record: args.record,
       });
     }
     const notices: string[] = [];
@@ -74556,6 +74564,7 @@ export function createAgentChatService(args: {
       reusedLane: args.reusedLane,
       reusedSession: false,
       arrival: { continuation: launched.mode, notice: notices.join(" ") || null },
+      record: args.record,
     });
   };
 
@@ -74646,6 +74655,7 @@ export function createAgentChatService(args: {
         reusedLane: true,
         reusedSession: true,
         arrival: { continuation: row.resumeMetadata?.targetId ? "resume" : "fresh", notice: capsule.cli.freshReason ?? null },
+        record: priorRecord,
       });
     }
     if (

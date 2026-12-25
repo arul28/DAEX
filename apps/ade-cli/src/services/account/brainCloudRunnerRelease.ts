@@ -79,11 +79,14 @@ export function startBrainCloudRunnerRelease(args: {
   });
   setCloudRunnerReleaser(releaser);
   const stopAccessWatch = onCloudAccessAnswerChanged(() => releaser.kick());
+  // Signed out, nothing is due and no timer runs; the access answer does not always change at the next sign-in.
+  const stopSignInWatch = auth.onSignedIn(() => releaser.kick());
   releaser.kick();
 
   return {
     stop() {
       stopAccessWatch();
+      stopSignInWatch();
       releaser.dispose();
       setCloudRunnerReleaser(null);
     },
