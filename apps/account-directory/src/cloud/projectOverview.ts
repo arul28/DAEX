@@ -12,6 +12,7 @@ import { listSavedChats } from "./chats";
 import { laneWorkOfRow, lastActiveAtOf } from "./diskUsage";
 import { countsOf, listGitSummaries } from "./gitSummaries";
 import { launchOriginOf, fail, jsonWithEtag } from "./http";
+import { deleteClaimCutoff } from "./jobs";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneSizeOf } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
@@ -33,9 +34,9 @@ import type { CloudEnv, ComputerRow } from "./store";
 const OVERVIEW_CHATS = 50;
 const OVERVIEW_SESSIONS = 100;
 
-/** A computer's state from its own row. A delete the idle cleanup claimed outranks the status. */
-export function computerStateOf(computer: Pick<ComputerRow, "status" | "idle_deleting_at">): CloudComputerState {
-  if (computer.idle_deleting_at != null) return "deleting";
+/** A computer's state from its own row. A delete on its way outranks the status; a claim past `deleteClaimCutoff` died with its request, so the computer is what its status says. */
+export function computerStateOf(computer: Pick<ComputerRow, "status" | "idle_deleting_at">, now: number): CloudComputerState {
+  if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return "deleting";
   switch (computer.status) {
     case "running":
     case "restarting":
@@ -53,12 +54,12 @@ export function computerStateOf(computer: Pick<ComputerRow, "status" | "idle_del
   }
 }
 
-export function computerTruthOf(computer: ComputerRow): CloudComputerTruth {
+export function computerTruthOf(computer: ComputerRow, now: number): CloudComputerTruth {
   return {
     instanceId: computer.instance_id,
     machineKey: computer.machine_key,
     laneId: computer.lane_id ?? null,
-    state: computerStateOf(computer),
+    state: computerStateOf(computer, now),
     stateAt: computer.status_changed_at,
     idleSaving: computer.idle_claimed_at != null,
     lastActiveAt: lastActiveAtOf(computer),
@@ -249,7 +250,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
       laneColor: laneColors.get(computer.lane_id) ?? null,
       branch: computer.lane_branch ?? null,
       machineKey: computer.machine_key,
-      computer: computerTruthOf(computer),
+      computer: computerTruthOf(computer, now),
       withoutComputer: null,
       prState: laneWorkOfRow(computer)?.prState ?? null,
     });

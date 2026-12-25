@@ -59,7 +59,14 @@ import { createQueuedMessageDelivery, type QueuedDeliveryState } from "./chatLau
 import { cloudLaneRestoreInstalled, prepareCloudLaneBranch, restoreCloudLaneWork } from "../lanes/cloudLaneRestoreHook";
 import { createLaneSetupTranscriptCard, type LaneSetupCardState } from "./chatLaunchTranscriptCard";
 import { isDiskFullText, isLaneSetupOutOfMemoryText, LANE_SETUP_NO_ROOM_TO_SAVE_ERROR } from "../../../shared/types/storage";
-import { CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import {
+  CLOUD_AUTO_SIZE_STEPS,
+  CLOUD_LAUNCH_ENV,
+  CLOUD_SNAPSHOT_ENV,
+  cloudAutoSizeSentence,
+  cloudAutoSizeStepTo,
+  type CloudAutoSizeStep,
+} from "../../../../../account-directory/src/cloud/contract";
 import type {
   BackgroundSetupAnalyticsValue,
   CloudSnapshotAnalyticsValue,
@@ -182,6 +189,9 @@ export type ChatLaunchEnvironmentRoom =
   | { state: "growing"; detail: string; ready: Promise<boolean> }
   | { state: "refused"; error: string };
 
+/** The move a room mark (or a host) names; one that names none is an older brain's, which knew only Small to Medium. */
+const memoryStep = (to: string | undefined): CloudAutoSizeStep => cloudAutoSizeStepTo(to) ?? CLOUD_AUTO_SIZE_STEPS[0]!;
+
 /**
  * A host that can make room on its disk for a lane's setup (an ADE Cloud
  * computer grows its disk: `cloudDiskGrow.ts`). Every call is per launch.
@@ -208,11 +218,12 @@ export type ChatLaunchEnvironmentDisk = {
   /**
    * The run was stopped by the memory guard (`error`, its sentence). A host
    * that can move the computer up a size (an ADE Cloud launch whose size was
-   * ADE's default, on a Small: `cloudSetupUpsize.ts`) says whether it will,
-   * once per launch; otherwise the sentence the stage fails with. Unset: the
-   * stage fails with the guard's sentence.
+   * ADE's default: `cloudSetupUpsize.ts`) says whether it will, and to which
+   * step's size (`CloudAutoSizeStep.to`; none: Medium), each step once per launch; otherwise
+   * the sentence the stage fails with. Unset: the stage fails with the
+   * guard's sentence.
    */
-  outOfMemory?(args: { launchId: string; error: string }): { upsize: true } | { upsize: false; error: string };
+  outOfMemory?(args: { launchId: string; error: string }): { upsize: true; to?: string } | { upsize: false; error: string };
   /** Moves the computer up, once the launch's mark is on disk, as `makeRoom` grows its disk (a resize restarts the computer too). */
   moreMemory?(args: { launchId: string; laneId: string; signal: AbortSignal; onAsking?: (detail: string) => void }): Promise<ChatLaunchEnvironmentRoom | null>;
 };
@@ -1016,10 +1027,12 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   const runEnvironmentOnce = async (record: LaunchRecord): Promise<EnvironmentOutcome | SetupShort> => {
     const laneId = record.snapshot.laneId;
     const resumes = record.roomMark?.resumes ?? 0;
+    // Kept from here on, also through a later run after the disk grew: the person sees why the computer is bigger.
+    const step = record.roomMark?.kind === "memory" ? memoryStep(record.roomMark.to) : null;
     setStage(record, "environment", "running", {
-      // Kept once setup is done: the person sees why the computer is bigger.
-      detail: record.roomMark?.kind === "memory"
-        ? cloudAutoSizeSentence("setup_memory")
+      ...(step ? { autoSize: { why: "setup_memory" as const, to: step.to } } : {}),
+      detail: step
+        ? cloudAutoSizeSentence("setup_memory", step)
         : resumes > 0
           ? `${record.snapshot.templateName ?? "Setup"}: running again after the disk grew (restart ${resumes})`
           : record.snapshot.templateName,
@@ -1192,11 +1205,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (!host || record.startNowRequested) return full.error;
     const launchId = record.snapshot.launchId;
     const memory = full.short === "memory";
+    let step: CloudAutoSizeStep | null = null;
     if (memory) {
       // A host that can't move the computer up (not ADE Cloud, an older brain): the guard's sentence.
       if (!host.outOfMemory || !host.moreMemory) return full.error;
       const verdict = host.outOfMemory({ launchId, error: full.error });
       if (!verdict.upsize) return verdict.error;
+      step = memoryStep(verdict.to);
     } else {
       const verdict = host.diskFull({ launchId, error: full.error });
       if (!verdict.grow) return verdict.error;
@@ -1206,10 +1221,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // A new grow, a new mark: its own clock and restart count (a regrow during a
     // rerun never spends the last grow's resumes; the grow cap bounds the grows).
     const previousMark = record.roomMark ?? null;
-    record.roomMark = { at: nowIso(), resumes: 0, ...(memory ? { kind: "memory" as const } : {}) };
+    record.roomMark = { at: nowIso(), resumes: 0, ...(step ? { kind: "memory" as const, to: step.to } : {}) };
     setStage(record, "environment", "running", {
       // Not "moving" yet: the server may keep the size (it was picked), and says so.
-      detail: memory ? cloudAutoSizeSentence("checking") : "The disk filled up during setup. Making room…",
+      detail: step ? cloudAutoSizeSentence("checking", step) : "The disk filled up during setup. Making room…",
       steps: full.steps,
     });
     if (!store.persist(record)) {

@@ -55,9 +55,10 @@ export type ChatLaunchRecord = {
 /**
  * `kind`: what the host is making room in. Absent is the disk (a grow);
  * `memory` is an ADE Cloud computer moving up a size for its setup
- * (`cloudSetupUpsize.ts`). Either restarts the computer.
+ * (`cloudSetupUpsize.ts`), to the size `to` names (`CloudAutoSizeStep.to`;
+ * absent from an older brain: Medium). Either restarts the computer.
  */
-export type ChatLaunchRoomMark = { at: string; resumes: number; kind?: "memory" };
+export type ChatLaunchRoomMark = { at: string; resumes: number; kind?: "memory"; to?: string };
 
 /** A launch waiting for room is resumed after this many restarts at most; the next one reads as interrupted. */
 export const CHAT_LAUNCH_ROOM_MAX_RESUMES = 3;
@@ -72,7 +73,7 @@ export const CHAT_LAUNCH_ROOM_MAX_AGE_MS = 60 * 60_000;
 function roomMarkOf(record: ChatLaunchRecord): ChatLaunchRoomMark | null {
   const mark = record.roomMark;
   if (mark && typeof mark.at === "string" && typeof mark.resumes === "number") {
-    return { at: mark.at, resumes: mark.resumes, ...(mark.kind === "memory" ? { kind: "memory" as const } : {}) };
+    return { at: mark.at, resumes: mark.resumes, ...(mark.kind === "memory" ? { kind: "memory" as const, ...(typeof mark.to === "string" ? { to: mark.to } : {}) } : {}) };
   }
   if (record.awaitingRoom === true) return { at: record.snapshot.updatedAt, resumes: 0 };
   return null;

@@ -1,7 +1,8 @@
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import type { SessionWorkGroup } from "../../shared/workGroups";
+import { BindingKeyMap, bindingComparisonKey, sameBindingKey } from "../lib/pathUtils";
 import { patchSessionListCacheWorkGroups, sameSessionWorkGroupValue, withSessionWorkGroups } from "../lib/sessionListCache";
-import { rootAppStoreApi, selectActiveProjectStateKey, workViewStoreForProject, type AppState, type AppStoreApi } from "./appStore";
+import { rootAppStoreApi, selectActiveProjectStateKey, surfaceStoresForProjectKey, type AppState, type AppStoreApi } from "./appStore";
 
 /**
  * Workstream Group changes shown before the machine that owns each chat has
@@ -72,13 +73,14 @@ export function machineOutsideTab(
   origin: WorkGroupWriteOrigin,
   binding: OpenProjectBinding | null,
 ): OpenProjectBinding | null {
-  return binding && binding.key !== origin.binding?.key ? binding : null;
+  return binding && !sameBindingKey(binding.key, origin.binding?.key) ? binding : null;
 }
 
 /**
  * Puts changed groups in every list kept for `owner`'s tab: the cached reads,
- * the tab's live store while it is open (another tab can make the change), and
- * the root store, which keeps the list of a tab that was dropped from memory.
+ * the tab's live stores while it is open (another tab can make the change, and
+ * an Upstream chat can be in front of it), and the root store, which keeps the
+ * list of a tab that was dropped from memory.
  */
 export function keepWorkGroups(
   tabStore: AppStoreApi,
@@ -87,7 +89,7 @@ export function keepWorkGroups(
 ): void {
   patchSessionListCacheWorkGroups(binding, key, changes);
   if (!key) return;
-  for (const store of new Set([tabStore, workViewStoreForProject(key), rootAppStoreApi])) {
+  for (const store of new Set([tabStore, ...surfaceStoresForProjectKey(key), rootAppStoreApi])) {
     store.setState((prev) => {
       const rows = prev.sessionsCacheByProject[key];
       const next = rows && withSessionWorkGroups(rows, changes);
@@ -141,7 +143,7 @@ function showOnPage(page: WorkGroupPage, origin: WorkGroupWriteOrigin, rows: Rea
   const tabRows = new Map(rows
     .filter(({ target }) => {
       const machine = target.binding ?? origin.binding;
-      return machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey;
+      return machine ? sameBindingKey(machine.key, tab.binding?.key) : tab.projectStateKey === origin.projectStateKey;
     })
     .map(({ target, workGroup }) => [target.sessionId, workGroup]));
   if (tabRows.size > 0) page.showTabRows(tabRows, state);
@@ -149,7 +151,7 @@ function showOnPage(page: WorkGroupPage, origin: WorkGroupWriteOrigin, rows: Rea
 
 /** One copy of a chat: a chat that moved to another computer has the same id on both. */
 const chatCopyKey = (origin: WorkGroupWriteOrigin, { sessionId, binding }: WorkGroupWriteTarget): string =>
-  `${(binding ?? origin.binding)?.key ?? ""}\0${sessionId}`;
+  `${bindingComparisonKey((binding ?? origin.binding)?.key ?? "")}\0${sessionId}`;
 
 /**
  * Sends group changes to the machines that own the chats. Changes to one chat
@@ -169,8 +171,8 @@ export function createWorkGroupWriter(view: WorkGroupPage & {
    */
   const show = (origin: WorkGroupWriteOrigin, rows: ReadonlyArray<Row>, state: WorkGroupHoldState): void => {
     if (rows.length === 0) return;
-    const kept = new Map<string, { owner: WorkGroupWriteOrigin; changes: Map<string, SessionWorkGroup | null> }>();
-    const foreign = new Map<string, { machine: OpenProjectBinding; changes: Map<string, SessionWorkGroup | null> }>();
+    const kept = new BindingKeyMap<{ owner: WorkGroupWriteOrigin; changes: Map<string, SessionWorkGroup | null> }>();
+    const foreign = new BindingKeyMap<{ machine: OpenProjectBinding; changes: Map<string, SessionWorkGroup | null> }>();
     for (const { target: { sessionId, binding }, workGroup } of rows) {
       const machine = binding ?? origin.binding;
       // The list of the machine that owns the chat, which can be another tab's.

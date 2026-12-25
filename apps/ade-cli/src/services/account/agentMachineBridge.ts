@@ -18,6 +18,7 @@
 import os from "node:os";
 import { isSecretBearingAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { pickLiveCheckout } from "../../../../desktop/src/shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
 import { peerGitRemoteIdentity } from "../../../../desktop/src/main/services/github/githubSshAlias";
 import type { AccountProjectView } from "../../../../desktop/src/shared/accountProject";
 import { sameRepository } from "../../../../desktop/src/shared/repositoryAliases";
@@ -190,7 +191,7 @@ export type AgentMachineRosterEntry = {
     catalogVisibility?: "recent" | "system";
     exists?: boolean;
     isMain?: boolean;
-    /** A Git worktree of another checkout there, not a checkout of its own. */
+    /** A Git worktree of another checkout there, not a checkout of its own. False: that machine looked. */
     isWorktree?: boolean;
     /** The account project the folder is a copy of: it joins two folders of a renamed repository. */
     accountProjectId?: string;
@@ -449,11 +450,14 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     scope: MachineCallScope,
     aliases = false,
   ): RemoteProjectRecord => {
+    // A Git worktree registered as a project is not a copy of the repository:
+    // only its own id, path or name (below) picks it.
+    const checkouts = records.filter((record) => !isLinkedWorktree(record));
     const holdsRepository = (record: RemoteProjectRecord, origin: string) => holdsRepositoryVia(record, origin, aliases);
     if (scope.kind === "anyProject") {
       const origin = scope.originUrl ? peerGitRemoteIdentity(scope.originUrl) : null;
       const sameRepo = origin
-        ? pickLiveCheckout(records.filter((record) => holdsRepository(record, origin)))
+        ? pickLiveCheckout(checkouts.filter((record) => holdsRepository(record, origin)))
         : null;
       const match = sameRepo ?? pickLiveCheckout(records);
       if (match) return match;
@@ -467,8 +471,15 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
         );
       }
       // Several checkouts of one repository: the same pick as the desktop's.
-      const match = pickLiveCheckout(records.filter((record) => holdsRepository(record, origin)));
+      const match = pickLiveCheckout(checkouts.filter((record) => holdsRepository(record, origin)));
       if (match) return match;
+      const worktree = records.find((record) => holdsRepository(record, origin));
+      if (worktree) {
+        throw new Error(
+          `${machineName(machine)} has this repository (${origin}) only as a Git worktree, ${worktree.rootPath}. `
+          + `Pass --project ${worktree.projectId} to use the worktree. ${CLONE_HINT}`,
+        );
+      }
       throw new Error(
         `${machineName(machine)} doesn't have this repository (${origin}). ${CLONE_HINT} Or pass --project <name|path|id>.`,
       );
@@ -483,12 +494,12 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     const account = parseAccountProjectSelector(selector);
     if (account) {
       const listedProject = account.kind === "id" ? options.resolveAccountProjectId?.(account.id) ?? null : null;
-      const copy = pickLiveCheckout(records.filter((record) =>
+      const copy = pickLiveCheckout(checkouts.filter((record) =>
         account.kind === "id"
           ? record.accountProjectId === account.id
           : githubRepoIdentityFromOrigin(record.gitOriginUrl)?.repoKey.toLowerCase() === account.repoKey))
         // By the account's own view of the id: a merged-from link or the origin.
-        ?? (listedProject ? pickLiveCheckout(records.filter((record) => recordMatchesAccountProject(record, listedProject))) : null);
+        ?? (listedProject ? pickLiveCheckout(checkouts.filter((record) => recordMatchesAccountProject(record, listedProject))) : null);
       if (copy) return copy;
       if (account.kind === "id") {
         throw new Error(`${machineName(machine)} has no copy of ${selector}. ${CLONE_HINT} \`daex projects list --account\` shows where its copies are.`);
@@ -940,7 +951,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
             if (!originUrl) throw error;
             scope = { kind: "repo", originUrl };
             const origin = peerGitRemoteIdentity(originUrl);
-            if (origin) project = pickLiveCheckout(records.filter((row) => row.exists !== false && holdsRepositoryVia(row, origin, aliases)));
+            if (origin) project = pickLiveCheckout(records.filter((row) => row.exists !== false && !isLinkedWorktree(row) && holdsRepositoryVia(row, origin, aliases)));
           }
           if (!project && ((!input.clone && !allowAutoClone) || scope.kind !== "repo")) throw error;
         }
@@ -968,15 +979,16 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       ...(input.caller.childReportMode ? { childReportMode: input.caller.childReportMode } : {}),
       ...(input.caller.turnId ? { turnId: input.caller.turnId } : {}),
     } satisfies RemoteCallerClaim;
-    if (project && scope.kind === "repo") {
-      project = await preferCheckoutWithCopy(machine, entry, records, project, peerGitRemoteIdentity(scope.originUrl), callerClaim, aliases);
+    // `anyProject` too: a call on a terminal goes where the chat's work copy, and so its shell, is.
+    const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
+    const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
+    if (project && callerIdentity) {
+      project = await preferCheckoutWithCopy(machine, entry, records, project, callerIdentity, callerClaim, aliases);
     }
     if (project) params.projectId = project.projectId;
     else delete params.projectId;
     // Picked under another address of the caller's repository: the machine
     // there runs it only if its own proof says that checkout is that repository.
-    const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
-    const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
     if (project && callerIdentity && peerGitRemoteIdentity(project.gitOriginUrl) !== callerIdentity
       && sameRepository(peerGitRemoteIdentity(project.gitOriginUrl), callerIdentity, options.accountProjects?.() ?? null)) {
       params[EXPECTED_REPOSITORY_PARAM] = `repo:${callerIdentity}`;
@@ -1075,7 +1087,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
             ...(record.catalogVisibility ? { catalogVisibility: record.catalogVisibility } : {}),
             ...(record.exists !== undefined ? { exists: record.exists } : {}),
             ...(record.isMain ? { isMain: true } : {}),
-            ...(record.isWorktree ? { isWorktree: true } : {}),
+            ...(record.isWorktree !== undefined ? { isWorktree: record.isWorktree } : {}),
             ...(record.accountProjectId ? { accountProjectId: record.accountProjectId } : {}),
           })),
         };

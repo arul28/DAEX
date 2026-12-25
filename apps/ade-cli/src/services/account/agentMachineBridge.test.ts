@@ -628,11 +628,11 @@ describe("agent machine bridge", () => {
   it("lands a chat's calls in the checkout holding its work copy, and keeps that pick", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     const bridge = createAgentMachineBridge({ appVersion: "test" });
-    const callFrom = async (chatSessionId: string) => {
+    const callFrom = async (chatSessionId: string, kind: "repo" | "anyProject" = "repo") => {
       target.received.length = 0;
       await bridge.call({
         machine: "Studio",
-        scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+        scope: { kind, originUrl: "git@github.com:example/repo.git" },
         method: "ade/actions/call",
         params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
         caller: { chatSessionId },
@@ -650,6 +650,11 @@ describe("agent machine bridge", () => {
     // Kept: not asked again, even once the other checkout holds a copy too.
     target.copyRoots["chat-copy"] = ["/srv/repo", "/srv/sandbox/repo"];
     expect(await callFrom("chat-copy")).toEqual({ landedIn: "project-sandbox", asked: 0 });
+
+    // A call any project there may answer (closing a shell by its id) goes there too, also as the chat's first.
+    expect(await callFrom("chat-copy", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 0 });
+    target.copyRoots["chat-close"] = ["/srv/sandbox/repo"];
+    expect(await callFrom("chat-close", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 1 });
 
     // An older ADE there has no such lookup: the usual pick, kept from then on.
     target.copyRoots["chat-old"] = "refuse";

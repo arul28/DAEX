@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Client, ConnectConfig, SFTPWrapper } from "ssh2";
 import type { ProjectIcon } from "../../../shared/types/core";
+import { worktreeParentOf } from "../../../shared/linkedWorktree";
 import { DESKTOP_CLIENT_NAMES } from "../../../shared/runtimeClientNames";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import type {
@@ -2171,13 +2172,6 @@ export function coerceProjectIcon(value: unknown): ProjectIcon | null {
   return { dataUrl, sourcePath, mimeType };
 }
 
-function coerceWorktreeParent(value: unknown): RemoteRuntimeProjectRecord["worktreeOf"] {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { rootPath, displayName } = value as Record<string, unknown>;
-  if (typeof rootPath !== "string" || !rootPath) return undefined;
-  return { rootPath, displayName: typeof displayName === "string" ? displayName : path.basename(rootPath) };
-}
-
 export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry) => {
@@ -2186,7 +2180,7 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
     const projectId = typeof record.projectId === "string" ? record.projectId : "";
     const rootPath = typeof record.rootPath === "string" ? record.rootPath : "";
     if (!projectId || !rootPath) return [];
-    const worktreeOf = coerceWorktreeParent(record.worktreeOf);
+    const worktreeOf = worktreeParentOf({ rootPath, worktreeOf: record.worktreeOf });
     return [{
       projectId,
       rootPath,
@@ -2207,7 +2201,8 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
           ? record.registrationSource
           : undefined,
       ...(typeof record.exists === "boolean" ? { exists: record.exists } : {}),
-      ...(worktreeOf ? { worktreeOf } : {}),
+      // The host's own "no" is kept: a list is read through here more than once.
+      ...(worktreeOf || record.worktreeOf === null ? { worktreeOf } : {}),
       ...(record.isMain === true ? { isMain: true } : {}),
       ...(record.holdsCto === true ? { holdsCto: true } : {}),
       ...(typeof record.accountProjectId === "string" && ACCOUNT_PROJECT_ID_PATTERN.test(record.accountProjectId)

@@ -1,0 +1,215 @@
+import { useMemo } from "react";
+import type { AccountProjectView } from "../../../shared/accountProject";
+import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { sameRepository } from "../../../shared/repositoryAliases";
+import type { OpenProjectBinding, RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
+import { logRendererDebugEvent } from "../../lib/debugLog";
+import { sameBindingKey } from "../../lib/pathUtils";
+import { useAccountProjectList, useThisMachineKey } from "../../state/accountProjectListStore";
+import { localProjectBindingForRoot, rootAppStoreApi } from "../../state/appStore";
+import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { originUrlForBinding } from "../lanes/laneMachines";
+import { isLiveLaneShare } from "./laneShareModel";
+
+/**
+ * Which project of which computer answers for a lane share: the open tabs, the
+ * connected computers, and every checkout a computer has of one repository.
+ */
+
+/** A project this window can reach now, and the computer and repository it is on. */
+export type ReachablePin = {
+  pin: OpenProjectBinding;
+  /** The account machine key of its computer, when known. */
+  machineKey: string | null;
+  /** The repository it holds (`repo:<host>/<owner>/<name>`), when known. */
+  repoKey: string | null;
+};
+
+export type LaneShareTopology = {
+  activePin: OpenProjectBinding | null;
+  thisMachineKey: string | null;
+  connections: readonly RemoteRuntimeConnectionStatus[];
+  projects: readonly AccountProjectView[] | null;
+  machineNames: Readonly<Record<string, string>>;
+};
+
+export function connectionOf(connections: readonly RemoteRuntimeConnectionStatus[], targetId: string): RemoteRuntimeConnectionStatus | null {
+  return connections.find((entry) => entry.target.id === targetId) ?? null;
+}
+
+export function connectionForMachine(connections: readonly RemoteRuntimeConnectionStatus[], machineKey: string): RemoteRuntimeConnectionStatus | null {
+  return connections.find((entry) => sameMachineKey(entry.target.pairedMachine?.machineKey, machineKey)) ?? null;
+}
+
+/** This window's open projects (every tab, local and remote) whose computer answers now. */
+export function openTabPins(topology: LaneShareTopology): ReachablePin[] {
+  const root = rootAppStoreApi.getState();
+  const bindings: OpenProjectBinding[] = [];
+  if (topology.activePin) bindings.push(topology.activePin);
+  if (root.projectBinding) bindings.push(root.projectBinding);
+  bindings.push(...root.openRemoteProjectTabs);
+  for (const rootPath of root.openProjectTabRoots) {
+    const info = root.projectInfoByRoot[rootPath];
+    const binding = localProjectBindingForRoot(rootPath, info?.displayName ?? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath);
+    const origin = originUrlForBinding(binding);
+    bindings.push(origin ? { ...binding, gitOriginUrl: origin } : binding);
+  }
+  const pins: ReachablePin[] = [];
+  for (const binding of bindings) {
+    // DAEX Cloud's tab answers through the account, not a computer's lane store.
+    if (isAdeCloudBinding(binding)) continue;
+    if (pins.some((entry) => entry.pin.key === binding.key)) continue;
+    if (binding.kind === "local") {
+      pins.push({ pin: binding, machineKey: topology.thisMachineKey, repoKey: accountRepoScopeKey(originUrlForBinding(binding)) });
+      continue;
+    }
+    const connection = connectionOf(topology.connections, binding.targetId);
+    if (connection?.state !== "connected") continue;
+    const project = connection.projects.find((entry) => entry.projectId === binding.projectId);
+    pins.push({
+      pin: binding,
+      machineKey: connection.target.pairedMachine?.machineKey ?? null,
+      repoKey: accountRepoScopeKey(originUrlForBinding(binding) ?? project?.gitOriginUrl ?? null),
+    });
+  }
+  return pins;
+}
+
+/**
+ * Every copy of `request`'s project on its computer (main copy first) when no
+ * open tab holds it, or all matching copies on that machine when multiple
+ * checkouts exist so approve can fall back past a checkout that lacks the lane.
+ */
+export function pinsForRequest(
+  request: { machineKey: string; repoKey: string; projectLabel?: string | null },
+  topology: LaneShareTopology,
+): ReachablePin[] {
+  const projects = topology.projects;
+  const project = projects?.find((entry) => sameRepository(entry.repoKey, request.repoKey, projects)) ?? null;
+  if (topology.thisMachineKey && sameMachineKey(request.machineKey, topology.thisMachineKey)) {
+    const copies = (project?.copies ?? [])
+      .filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey))
+      .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+    return copies.map((copy) => ({
+      pin: localProjectBindingForRoot(copy.rootPath, project?.name ?? request.projectLabel ?? "Project"),
+      machineKey: topology.thisMachineKey,
+      repoKey: project?.repoKey ?? request.repoKey,
+    }));
+  }
+  const connection = connectionForMachine(topology.connections, request.machineKey);
+  if (connection?.state !== "connected") return [];
+  const candidates = connection.projects
+    .filter((entry) => entry.exists !== false && (
+      (project != null && entry.accountProjectId === project.id)
+      || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
+    ))
+    .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+  const target = connection.target;
+  return candidates.map((found) => ({
+    pin: {
+      kind: "remote" as const,
+      key: remoteProjectBindingKey(target.id, found.projectId),
+      targetId: target.id,
+      runtimeName: target.name,
+      transport: target.transport ?? "paired",
+      ...(target.hostname ? { hostname: target.hostname } : {}),
+      projectId: found.projectId,
+      rootPath: found.rootPath,
+      displayName: found.displayName,
+      gitOriginUrl: found.gitOriginUrl,
+    },
+    machineKey: target.pairedMachine?.machineKey ?? request.machineKey,
+    repoKey: accountRepoScopeKey(found.gitOriginUrl) ?? request.repoKey,
+  }));
+}
+
+/** The computer and the repository of `pin`, or null while either is not known. */
+function homeOfPin(pin: OpenProjectBinding, topology: LaneShareTopology): { machineKey: string; repoKey: string } | null {
+  const connection = pin.kind === "remote" ? connectionOf(topology.connections, pin.targetId) : null;
+  const machineKey = pin.kind === "local" ? topology.thisMachineKey : connection?.target.pairedMachine?.machineKey ?? null;
+  const listed = pin.kind === "remote" ? connection?.projects.find((entry) => entry.projectId === pin.projectId) : null;
+  const repoKey = accountRepoScopeKey(originUrlForBinding(pin) ?? listed?.gitOriginUrl ?? null);
+  return machineKey && repoKey ? { machineKey, repoKey } : null;
+}
+
+/** The other checkouts of `pin`'s repository on its computer. */
+export function siblingCheckoutPins(pin: OpenProjectBinding, topology: LaneShareTopology): OpenProjectBinding[] {
+  const home = homeOfPin(pin, topology);
+  if (!home) return [];
+  const pins: OpenProjectBinding[] = [];
+  for (const route of [...openTabPins(topology), ...pinsForRequest(home, topology)]) {
+    if (!route.machineKey || !sameMachineKey(route.machineKey, home.machineKey)) continue;
+    if (!route.repoKey || !sameRepository(route.repoKey, home.repoKey, topology.projects)) continue;
+    if (sameBindingKey(route.pin.key, pin.key) || pins.some((entry) => sameBindingKey(entry.key, route.pin.key))) continue;
+    pins.push(route.pin);
+  }
+  return pins;
+}
+
+/** The shares a person gave, and the checkout that holds each one this window can change. */
+export type OwnedShares = {
+  shares: LaneShareGivenEntry[];
+  /** By grant id. A share with no owner here is changed at the account only. */
+  owners: ReadonlyMap<string, OpenProjectBinding>;
+};
+
+/** `shares` as `pin`'s own list gives them, before any other checkout is asked. */
+export function ownSharesHere(shares: LaneShareGivenEntry[], pin: OpenProjectBinding | null): OwnedShares {
+  return {
+    shares,
+    owners: new Map(pin ? shares.filter((entry) => entry.local).map((entry) => [entry.grantId, pin] as const) : []),
+  };
+}
+
+/**
+ * Finds the checkout that holds each share `pin`'s own list does not. Every
+ * checkout enforces its own shares and refuses another's, so an edit, a resend
+ * or a revoke has to reach that one. The siblings are asked only while this
+ * computer has a live share of the repository that none asked so far holds: an
+ * ended one stays listed for weeks, and nothing on it can change.
+ */
+export async function ownSharesAcrossCheckouts(
+  pin: OpenProjectBinding,
+  shares: LaneShareGivenEntry[],
+  topology: LaneShareTopology,
+): Promise<OwnedShares> {
+  const owners = new Map(ownSharesHere(shares, pin).owners);
+  const home = homeOfPin(pin, topology);
+  const held = new Map(shares.map((entry) => [entry.grantId, entry] as const));
+  const unowned = () => home != null && shares.some((entry) => isLiveLaneShare(entry) && !owners.has(entry.grantId)
+    && sameMachineKey(entry.machineKey, home.machineKey)
+    && entry.repoKey != null && sameRepository(entry.repoKey, home.repoKey, topology.projects));
+  for (const sibling of siblingCheckoutPins(pin, topology)) {
+    if (!unowned()) break;
+    try {
+      const listed = await window.ade.laneShare.list({ scope: "account" }, sibling);
+      for (const entry of listed?.shares ?? []) {
+        if (!entry.local || owners.has(entry.grantId)) continue;
+        owners.set(entry.grantId, sibling);
+        held.set(entry.grantId, entry);
+      }
+    } catch (error) {
+      // Its shares stay listed; they stop at the account instead of on that checkout.
+      logRendererDebugEvent("lane_share.by_me_sibling_list_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { shares: [...held.values()], owners };
+}
+
+/** What this window can reach now, for the calls above. */
+export function useLaneShareTopology(activePin: OpenProjectBinding | null): LaneShareTopology {
+  const thisMachineKey = useThisMachineKey(true);
+  const { snapshot } = useRemoteConnectionSnapshot(true);
+  const accountList = useAccountProjectList();
+  return useMemo(() => ({
+    activePin,
+    thisMachineKey,
+    connections: snapshot?.connections ?? [],
+    projects: accountList.state === "ready" ? accountList.projects : null,
+    machineNames: accountList.machineNames ?? {},
+  }), [accountList, activePin, snapshot, thisMachineKey]);
+}

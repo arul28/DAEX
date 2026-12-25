@@ -14,7 +14,16 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { CloudComputerOs, CloudLaunchRecord, CloudRunnerLaunchRequest, CloudTierId } from "../../../../../account-directory/src/cloud/contract";
+import {
+  cloudShapeHolds,
+  cloudShapeLacksKind,
+  type CloudCatalog,
+  type CloudComputerOs,
+  type CloudComputerShape,
+  type CloudLaunchRecord,
+  type CloudRunnerLaunchRequest,
+  type CloudTierId,
+} from "../../../../../account-directory/src/cloud/contract";
 import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   cloudCatalogOf,
@@ -57,13 +66,6 @@ type InFlightRunnerPromise = Promise<CloudRunnerSummary & { created: boolean; wo
 const sharedInFlightByAccount = new Map<string, InFlightRunnerPromise>();
 const fallbackInFlightByMachines = new WeakMap<object, Map<string, InFlightRunnerPromise>>();
 
-const TIER_RANK: Readonly<Record<CloudTierId, number>> = {
-  small: 0,
-  medium: 1,
-  large: 2,
-  xlarge: 3,
-};
-
 export type CloudRunnerApproveFn = (approval: CloudApproval, card: CloudRunnerCard) => Promise<{
   maker: CloudAgentMaker | null;
   choice: "confirm" | "alternative";
@@ -95,7 +97,10 @@ export type CloudRunnerSummary = {
   machineKey: string | null;
   name: string;
   os: CloudComputerOs;
+  /** Its lane size; null for a Mac, and for a Linux size with no tier (`shape` says it). */
   size: CloudTierId | null;
+  /** A Linux runner's own kind, CPU and memory; absent on a Mac, or when the server doesn't say. */
+  shape?: CloudComputerShape;
   state: CloudMachine["state"];
   status: string;
   projectOrigin: string | null;
@@ -128,12 +133,16 @@ function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunn
   const os: CloudComputerOs = box.os === "mac" ? "mac" : "linux";
   const tiers = cloudTiers(cloudCatalogOf(all.account));
   const tier = os === "mac" ? null : (cloudTierOfMachine(box, tiers)?.id ?? null);
+  const shape: CloudComputerShape | null = os === "mac" || !box.resources
+    ? null
+    : { type: box.type === "vm" ? "vm" : "default", cpu: box.resources.cpu, memoryGb: box.resources.memoryGb };
   return {
     instanceId: box.instanceId,
     machineKey: box.machineKey,
     name: box.name?.trim() || (os === "mac" ? CLOUD_MAC_NAME : BRAND.CLOUD_NAME),
     os,
     size: tier,
+    ...(shape ? { shape } : {}),
     state: box.state,
     status: box.status,
     projectOrigin: box.runnerProjectOrigin ?? null,
@@ -141,22 +150,43 @@ function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunn
 }
 
 /**
- * The kind of device work the runner is for, when the command said it. A
- * Linux size above the one Android's card names costs more than the person
- * agreed to there, so it asks on its own card.
+ * Why a chat's Linux runner can't stand in for the size asked for, or null
+ * when it can: the size is a minimum, by kind, CPU and memory. A runner whose
+ * shape isn't known is the server's to refuse.
  */
-function deviceWorkOf(
-  args: Record<string, unknown>,
-  os: CloudComputerOs,
-  size: CloudTierId | null,
-): CloudDeviceWork | null {
+function runnerTooSmall(runner: CloudRunnerSummary, wanted: CloudTierId | null): string | null {
+  // A tier's shape is the same for every account, so the catalog this app was built with has it.
+  const wants = wanted ? cloudTier(cloudCatalogOf(null), wanted) : null;
+  if (!wants || !runner.shape || cloudShapeHolds(runner.shape, wants)) return null;
+  const { type, cpu, memoryGb } = runner.shape;
+  const name = runner.size ?? `${type === "vm" ? "full" : "standard"} ${cpu} CPU, ${memoryGb} GB`;
+  const kindOnly = cloudShapeLacksKind(runner.shape, wants);
+  const why = kindOnly ? `which isn't a full computer like ${wanted}` : `which is smaller than ${wanted}`;
+  // No resize changes a kind.
+  return `This chat already has a ${name} ${BRAND.CLOUD_NAME} runner, ${why}. ${kindOnly ? "Delete it" : "Resize it in the chat header or delete it"} (\`${BRAND.CLI} cloud runner delete\`) before starting a ${wanted} runner.`;
+}
+
+/** A Linux shape's rate, in thousandths of a credit an hour; null when the catalog lacks it. */
+const rateOfShape = (shape: CloudComputerShape, catalog: CloudCatalog): number | null =>
+  catalog.sizes.find((size) => size.type === shape.type && size.cpu === shape.cpu && size.memoryGb === shape.memoryGb)?.multiplierMilli ?? null;
+
+/**
+ * The kind of device work the runner is for, when the command said it. A
+ * Linux size that costs more than the one Android's card names is more than
+ * the person agreed to there, so it asks on its own card; so does one whose
+ * rate the catalog lacks. No shape at all (a server that doesn't say, a tier
+ * the catalog lacks) names nothing to compare, and asks nothing more.
+ */
+function deviceWorkOf(args: Record<string, unknown>, os: CloudComputerOs, shape: CloudComputerShape | null, catalog: CloudCatalog): CloudDeviceWork | null {
   const kind = text(args, "deviceKind");
   if (!isDevicePickKind(kind) || (kind === "android") !== (os === "linux")) return null;
+  const agreed = cloudTier(catalog, ANDROID_CLOUD_SIZE)?.multiplierMilli ?? null;
+  const rate = shape ? rateOfShape(shape, catalog) : null;
   return {
     kind,
     place: os === "mac" ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX,
     why: text(args, "why"),
-    ...(os === "linux" && size && TIER_RANK[size] > TIER_RANK[ANDROID_CLOUD_SIZE] ? { asksItself: true } : {}),
+    ...(os === "linux" && shape && agreed != null && (rate == null || rate > agreed) ? { asksItself: true } : {}),
   };
 }
 
@@ -258,19 +288,16 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       .filter(({ summary }) => summary.os === os)
       .sort((a, b) => runnerStatePriority(a.box.state) - runnerStatePriority(b.box.state));
     const existing = candidates[0] ?? null;
+    const catalogBefore = cloudCatalogOf(before.account);
 
     if (existing) {
       // One Linux runner per chat; treat requested size as a minimum so
       // app-control followed by android never silently boots a second billed VM.
-      if (os === "linux" && requestedSize && existing.summary.size && TIER_RANK[existing.summary.size] < TIER_RANK[requestedSize]) {
-        throw new AdeExpectedError(
-          `This chat already has a ${existing.summary.size} ${BRAND.CLOUD_NAME} runner, which is smaller than ${requestedSize}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${requestedSize} runner.`,
-          "user",
-        );
-      }
+      const tooSmall = runnerTooSmall(existing.summary, requestedSize);
+      if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
       if (existing.box.state === "running" && existing.box.machineKey) {
         await assertNotPlanMode(approval, `Use ${existing.summary.name} runner`);
-        const deviceWork = deviceWorkOf(args, os, existing.summary.size);
+        const deviceWork = deviceWorkOf(args, os, existing.summary.shape ?? null, catalogBefore);
         if (deviceWork) {
           // Started for something else: where this kind of work runs is still the person's pick.
           await deps.approve(approval, {
@@ -303,7 +330,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (approval.by === "agent" && card.usesHours !== false && cloudOutOfHours(before.account)) {
         throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
       }
-      await deps.approve(approval, { ...card, deviceWork: deviceWorkOf(args, os, existing.summary.size) });
+      await deps.approve(approval, { ...card, deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)) });
       if (isChatEnded(chatSessionId)) throw chatEndedError();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
       const wakeResult = await deps.machines.run({
@@ -333,6 +360,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     await deps.outsideAgentCheck(approval, account);
     const cardContext = { account, onCloud, projectOrigin };
     let card: CloudRunnerCard;
+    let shape: CloudComputerShape | null = null;
     if (os === "mac") {
       const offer = cloudMacOfferOf(account);
       if (!offer) {
@@ -349,9 +377,10 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (!tier) {
         throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
       }
+      shape = tier;
       card = startLinuxRunnerCard(tier, cardContext);
     }
-    const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, effectiveSize ?? null) });
+    const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)) });
     if (isChatEnded(chatSessionId)) throw chatEndedError();
 
     const existedBefore = new Set(before.machines.map((machine) => machine.instanceId));
@@ -434,12 +463,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       chatSessionId,
     );
     const summary = summarizeRunner(ready.box, ready.all);
-    if (os === "linux" && requestedSize && summary.size && TIER_RANK[summary.size] < TIER_RANK[requestedSize]) {
-      throw new AdeExpectedError(
-        `This chat already has a ${summary.size} ${BRAND.CLOUD_NAME} runner, which is smaller than ${requestedSize}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${requestedSize} runner.`,
-        "user",
-      );
-    }
+    const tooSmall = runnerTooSmall(summary, requestedSize);
+    if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
     logger.info?.("cloud.runner_launch_ready", { launchId: recordNow.launchId, instanceId: ready.box.instanceId, machineKey: ready.box.machineKey, created });
     return { ...summary, created, woke: false };
   };
@@ -499,12 +524,9 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       const existingFlight = inFlightEnsure.get(key);
       if (existingFlight) {
         const result = await existingFlight;
-        if (os === "linux" && requestedSize && result.size && TIER_RANK[result.size] < TIER_RANK[requestedSize]) {
-          throw new AdeExpectedError(
-            `This chat already has a ${result.size} ${BRAND.CLOUD_NAME} runner, which is smaller than ${requestedSize}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${requestedSize} runner.`,
-            "user",
-          );
-        }
+        // The start in flight may have been for a smaller size.
+        const tooSmall = runnerTooSmall(result, requestedSize);
+        if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
         return result;
       }
       const run = ensureOnce(args, approval, chatSessionId, os, requestedSize)

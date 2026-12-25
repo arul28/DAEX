@@ -2522,9 +2522,9 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
 - **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **UI:** The chat header shows the chat's own cloud computer first, then one pill + `CloudMachineCard` per borrowed one ("Mac · borrowed · On"; `CloudLaneHeaderButton`, `useCloudRunnersForChat`), and its tools stream inside the Work tools pane (`workToolCatalog.ts`). The iPhone app shows the same pair (`CloudLaneHeaderStateButton.swift`) and names a borrowed computer on its Cloud page.
 - **Pricing v3 ads: one ad covers one computer.** In a chat on the person's own machine, a message counts for the computer it borrowed (`adProof.ts`, `useActiveCloudRunnerForChat`). In a chat on a DAEX Cloud computer it counts for that computer only, so the borrowed one is full price: the approval card, the header card and `cloudAdPriceWords.ts` (`cloudChatRunner`) say so. The bottom-left sidebar card (`sponsoredCards.ts`) is a separate ad for one other awake computer, a borrowed one included.
-- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; a Lead deleted without its threads takes only what it borrowed itself (`DeleteLeadDialog`, `WorkLeadActions.swift`); archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, made into a scout, or reopened from Recently deleted) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`). The delete questions on desktop, web and iPhone, and the approval cards an agent's delete shows, name the borrowed computer first (`cloudRunnerDeleteWords.ts`, `cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`).
-  - The machine the chat lives on does it: `cloudRunnerRelease.ts` (one per brain) writes the delete to `cloud/runner-releases.json` in the brain's home first, so it survives a restart or a lost connection, and keeps watching until a launch still in flight could no longer add one. Signed out, what waits is for the account that was signed in last (a brain that started signed out doesn't know it: the idle cleanup removes that computer); an account with no DAEX Cloud access keeps its waiting deletes and is asked again hours later. Only a delete DAEX Cloud itself keeps refusing for a week is given up. A chat's move to its new id waits in the same file and goes first: a chat deleted before its computer reached it takes the computer along, one reopened again keeps it.
-  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`owedDeletes.ts`, `deleteOwedComputers`). It skips a chat that also lives on another computer, one a size change moved it to included (the new computer saves a chat only after new work; the old one's `moved` delete says so). A freed lane that comes back on a new computer isn't that: a CLI copy the old one left behind ends there. Deleting saved chats or CLI copies whose computer is already gone releases too, only when the request says they end there (`?ended=1`, `CLOUD_CHATS_ENDED_QUERY`, `releaseComputersOfEndedCopies`); a move clears the same copies without it, and a chat that moved to the person's own machine keeps what it borrowed whatever copy is deleted. A borrowed computer deleted by itself is marked owed first too, so a refusal never keeps charging.
+- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; a Lead deleted without its threads takes only what it borrowed itself (`DeleteLeadDialog`, `WorkLeadActions.swift`); archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, made into a scout, or reopened from Recently deleted) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`); the machine it arrives on says so too (`finishCrossMachineArrival`), since the one it left can go offline first. The delete questions on desktop, web and iPhone, and the approval cards an agent's delete shows, name the borrowed computer first (`cloudRunnerDeleteWords.ts`, `cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`).
+  - The machine the chat lives on does it: `cloudRunnerRelease.ts` (one per brain) writes the delete to `cloud/runner-releases.json` in the brain's home first, so it survives a restart or a lost connection, and keeps watching until a launch still in flight could no longer add one. Signed out, what waits is for the account that was signed in last (a brain that started signed out doesn't know it: the idle cleanup removes that computer), and a sign-in starts it again at once; an account with no DAEX Cloud access keeps its waiting deletes and is asked again hours later. Only a delete DAEX Cloud itself keeps refusing for a week is given up. A chat's move to its new id waits in the same file and goes first: a chat deleted before its computer reached it takes the computer along, one reopened again keeps it.
+  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`owedDeletes.ts`, `deleteOwedComputers`). It skips a chat that also lives on another computer, one a size change moved it to included (the new computer saves a chat only after new work; the old one's `moved` delete says so). A freed lane that comes back on a new computer isn't that: a CLI copy the old one left behind ends there. Deleting saved chats or CLI copies whose computer is already gone releases too, only when the request says they end there (`?ended=1`, `CLOUD_CHATS_ENDED_QUERY`, `releaseComputersOfEndedCopies`); a move clears the same copies without it, and a chat that moved to the person's own machine keeps what it borrowed whatever copy is deleted. A borrowed computer deleted by itself is marked owed first too, so a refusal never keeps charging: from the mark on its time costs nothing, whoever closes it (`stretchChargeEnd`, and `cronReconcile.ts` for the day's check). When a cloud computer or a saved chat goes, what it borrowed is released first, and the saved copy stays until that worked. What a failed runner launch left is deleted too, and the chat's next start never gets it.
   - A move, a size change, freeing a lane's computer and the idle cleanup leave the borrowed computer alone.
 
 ### A new lane
@@ -2902,6 +2902,65 @@ never a pin.
   sends through the account queue (files and comments wait in the box), shows one
   slim job bar above the prompt (`CloudLaneChatStatus`), and Cancel works until
   the copy starts.
+  - One at a time. While a computer moves (either end) or is part of any server
+    job, a resize, a disk grow and an update, the computer's own too, answer 409
+    `computer_busy` (`computerJobBusy`): each would restart it in the middle of
+    the copy. A grow and a size change both claim the computer
+    (`disk_reserved_at`) in one write under the same rule (`notInJobSql`), and a
+    move is recorded only while no such claim is there, so whichever comes first
+    wins. A resize that is refused gives the computer back as it found it, still
+    held by another resize on its way unless that one is done by then: landed, or
+    refused too (`resize_refused` in `cloud_power_log`). A claim
+    whose answer was lost ends within 10 minutes (`cron.ts`). A move in turn
+    doesn't start on a computer in a job, being updated, resized or held by a
+    delete (`moveCollision`, and again in the write that starts it); a copy or
+    Free up space doesn't start on one being resized (`NO_RESIZE_SQL`).
+  - A move that waits for the agents (`wait_idle`, up to a day) still lets the
+    computer grow its disk, and makes nothing until that grow is over. A wake
+    during any move or job never updates the computer first (`startCloudUpdate`).
+  - From then on, a person's Delete of either end of a server's move or copy, and
+    a Sleep or Stop of either end of its move, answer the same 409
+    (`serverJobHolds`), also while a failed move's undo still runs: the files may
+    be half on each. A delete claims the
+    computer in the write that checks this (`claimComputerDelete`,
+    `idle_deleting_at`) and gives it back when the provider refuses, so a move
+    and a delete never run on one computer at once, nor two deletes (409
+    `computer_deleting`). A delete runs to its end when its caller goes away; a
+    claim left by one that died counts for nothing after 20 minutes
+    (`deleteClaimCutoff`), and the computer reads as its own status again. The
+    move is over once it ends, also when its old computer stays: the new one can be resized, updated
+    or moved again at once (`notMovingSql`).
+  - A move to a size whose disk is smaller than the computer's goes by what it
+    copies, not by the disk (`moveFit.ts`): the files its last usage report
+    counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
+    maximum. No report from its last time awake, or no room, refuses with the
+    numbers, the sizes that fit and Clear caches. The report can be old, so after
+    the wake, before any chat stops, the `fit` step measures the files that would
+    be copied and the free disk of the new computer; no room there undoes the
+    move: the new computer goes and the old one stays as it was, awake. The size
+    it then names is always bigger than the one that had no room.
+  - Docker images, containers and volumes, and files outside the home folder,
+    aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
+    computer to a standard one says so when it is refused and when it is done.
+  - The old computer goes only after the copy is checked (`moveCopyProblem`): both
+    ends count what they packed and unpacked, and a file that couldn't be read,
+    or a count that differs, fails the move and keeps the old computer. If the old
+    one is gone by then (deleted at the provider, say), a failed
+    move keeps the new one with what arrived, and says so (`keepTarget`); one no
+    file reached goes too. While the provider can't say whether the old one is
+    there, or a delete of it is still on its way, nothing is deleted and the undo
+    asks again; the old one's DAEX runs again meanwhile. An undo that never gets
+    an answer (about an hour) leaves both computers, free of the move, and says so
+    (`undoGaveUp`). A new one gone mid-copy ends the move at once.
+  - Only the old computer uses credits while both run: the new one's time is free
+    until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`). That
+    holds for the first 3 computers an account's moves make in a UTC day
+    (`FREE_MOVES_PER_DAY`; a move that still waits takes no place); a later one
+    runs the same and charges both. A move an app runs itself
+    (`moveFromInstanceId`) charges both from the start.
+  - An undone move deletes its new computer. While the provider refuses that delete
+    the computer is stopped, gone from every list and free, and the minute sweep
+    tries again until it goes (`markDeleteOwed`, as for a cancelled start).
 - **An agent asks**: `daex cloud resize --request --size large --reason "..."`
   (`cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
@@ -2947,7 +3006,7 @@ the server gives it the idle update (`updateKeptAwakeByTimer` in `cron.ts`): aft
 6 hours awake with no agent at work, when the computer itself says that only a
 timer keeps it awake and no question waits for the person. A person's use, a queued
 message, a move or a disk that grows puts it off. The update's free minutes of a day
-are written before that day's reconcile (`recordEndedFreeWindow`), also while the
+are written before that day's reconcile (`recordPastFreeTime`), also while the
 computer stays awake.
 While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
@@ -3244,6 +3303,12 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`asleepForUse`, `remoteCloudAsleepChecks.ts`); if asleep the link closes
   quietly and lists show saved chats. Only machines known as cloud computers are
   asked (`knowsBox`).
+- **The open tab's own computer** has no rows in the machine list while it is
+  awake, so no row dims when it falls asleep. The account's "asleep" answer
+  starts the read of its saved chats (`crossMachineLanes.ts`); a dropped
+  connection alone only starts that question. A comment written before those
+  chats arrive stays on this device (`shouldHoldThreadCommentOnDevice`), because
+  a comment sent to a sleeping computer wakes it.
 - **Saved rows give way to live rows** once the computer answers
   (`reconcileAgentChatSavedCopies` in `shared/chatHistoryMerge.ts`).
 - **Waking**: a send wakes it (15-30 s); the pane shows "Waking the computer...";
@@ -3438,15 +3503,27 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   disk a repository needed during setup-or from an automatic `system` grow within 2
   hours of computer creation (capped at 16 GB)-is remembered 90 days
   (`cloud_repo_disks`).
-- **Memory** (no swap; out of memory restarts the computer): setup runs beside a
-  guard that stops it below a tenth of memory (`laneSetupMemoryGuard.ts`); a
-  machine-wide guard (`cloudMemoryGuard.ts`) kills the biggest process below a
-  twentieth, never the brain, and tells the chat named by that process's
-  `ADE_CHAT_SESSION_ID` (`reportCloudMemoryKill`; agent CLIs in terminals get no
-  notice).
-- **A launch that needs more memory** on the default size moves Small -> Medium
-  once (`cloudSetupUpsize.ts`, `launchAutoSizeCheck`); remembered 90 days
-  (`cloud_repo_sizes`). A picked size is never moved.
+- **Memory** (a standard computer has no swap, and out of memory restarts it):
+  setup runs beside a guard that stops it below a tenth of memory
+  (`laneSetupMemoryGuard.ts`); a machine-wide guard (`cloudMemoryGuard.ts`) kills
+  the biggest process below a twentieth, never the brain, and tells the chat
+  named by that process's `ADE_CHAT_SESSION_ID` (`reportCloudMemoryKill`; agent
+  CLIs in terminals get no notice). A full computer has zram, compressed swap in
+  its own memory (half of it, `ade-entrypoint.sh`): both guards count its free
+  part for what compression saves (`cloudMemoryHeadroom.ts`), so a build it has
+  room for goes on.
+- **A launch that needs more memory** on the default size moves up by itself while
+  it sets up the lane: Small -> Medium, then Medium -> a standard 16 GB computer
+  (`c-4x16`), each once, never further and never to a full computer
+  (`CLOUD_AUTO_SIZE_STEPS`, `cloudSetupUpsize.ts`, `launchAutoSizeCheck`). Credits,
+  the plan and the disk are checked as for any resize. The size is remembered 90
+  days (`cloud_repo_sizes`); when the provider has no room at it, the launch starts
+  at the size asked for. A picked size, and a launch whose agent started, are
+  never moved: the agent asks on a card. The 16 GB size has no tier, so the launch
+  record names it in `shapeId` and `autoSizeShape`, and the setup stage in
+  `autoSize`; `sizeId` holds the nearest tier (Medium), so a released app shows a
+  size that uses credits. Released apps match the Medium sentence word for word, so
+  that one never changes.
 - The image adds build tools, a `bwrap` wrapper for Codex's sandbox under gVisor,
   the GitHub CLI with DAEX's `gh` shim, and a login-shell PATH fix
   (`infra/ade-cloud/README.md`).

@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readCheckoutOrigins } from "./recentProjectSummary";
+import { readLinkedWorktreeParentRoot } from "./worktreeParent";
 import { browseProjectDirectories } from "./projectBrowserService";
 import { absoluteFolder, getDefaultFolder, setDefaultFolder } from "./defaultProjectsFolder";
 import { isInsideTempFolder, pathKey } from "../shared/pathCompare";
@@ -239,7 +240,10 @@ export function createProjectCopyService(deps: {
       const known = aliases.has(parseCodeHostRemote(canonicalGitOriginUrl(record.gitOriginUrl))?.repoKey ?? "");
       if (known && (!exact || pathKey(record.rootPath) === pathKey(target))) {
         if (await matches(record.rootPath, aliases).catch(() => false)) return finish("registered", record.rootPath);
-        unavailable = true;
+        // A Git worktree is no copy to use, and its main folder may be a project nobody opened: look beside that.
+        const main = await readLinkedWorktreeParentRoot(record.rootPath);
+        if (!main) unavailable = true;
+        else if (parents.size < 21) parents.add(path.dirname(main));
       }
       if (parents.size < 21 && (await stat(record.rootPath).catch(() => {
         logger?.warn("project_copy.registry_stat_failed");

@@ -159,6 +159,9 @@
     "apps/desktop/src/main/services/ai/tools/ctoCrossMachineTools.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts": {
+      "ade-ui/no-cross-app-relative-import": 1
+    },
     "apps/desktop/src/main/services/analytics/machineTelemetryId.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },

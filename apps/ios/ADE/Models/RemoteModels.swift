@@ -8893,13 +8893,20 @@ func createDefaultLeadConfig(
   )
 }
 
-/// What a new Lead starts as: a violet pebble (mirroring `DEFAULT_LEAD_DRAFT_AVATAR`
-/// on desktop), upgraded automatically by the host once the chat has enough context.
-func newLeadStartConfig() -> SessionLeadConfig {
-  createDefaultLeadConfig(
-    color: "#8b5cf6",
-    material: .flat,
-    definition: lookupLeadCatalogItem("pebble")?.spec
+/// What a new Lead starts as: violet fluffy with no locked starter definition
+/// so the host runs Stage 1 Jev quick-pick on the first message and upgrades
+/// automatically once the chat has enough context.
+func newLeadStartConfig(promotedAt: String? = nil) -> SessionLeadConfig {
+  SessionLeadConfig(
+    v: 1,
+    promotedAt: promotedAt ?? ISO8601DateFormatter().string(from: Date()),
+    avatar: LeadAvatarConfig(
+      definition: nil,
+      color: "#8b5cf6",
+      material: .fluffy
+    ),
+    quietBackgroundWakes: true,
+    childReportMode: .onMilestone
   )
 }
 

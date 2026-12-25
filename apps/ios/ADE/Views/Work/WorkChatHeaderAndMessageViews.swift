@@ -3603,15 +3603,34 @@ struct WorkAdeMessageRow: View {
 
 /// What a Lead's footer says, or nil when nothing works. The Lead's own step
 /// wins; between its turns the line is about the threads it waits for.
+/// Mirrors desktop `LeadWorkingFooter.tsx`.
 func workLeadStatusLine(isLeadRunning: Bool, activity: String?, crewNames: [String]) -> String? {
+  let namedCrew = crewNames
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { !$0.isEmpty }
+  let crewCount = crewNames.count
   if isLeadRunning {
     let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return activity.isEmpty ? "Working" : activity
+    if !activity.isEmpty {
+      return crewCount > 0
+        ? "\(activity) · \(crewCount) \(crewCount == 1 ? "thread" : "threads")"
+        : activity
+    }
+    if crewCount == 0 { return "Working" }
   }
-  switch crewNames.count {
+  switch crewCount {
   case 0: return nil
-  case 1: return "\(crewNames[0]) is working"
-  default: return "\(crewNames.count) threads working"
+  case 1:
+    if let only = namedCrew.first {
+      return "\(only) is working"
+    }
+    return "1 thread working"
+  default:
+    let summary = "\(crewCount) threads working"
+    guard !namedCrew.isEmpty else { return summary }
+    let preview = namedCrew.prefix(2).joined(separator: ", ")
+    let more = namedCrew.count > 2 ? " +\(namedCrew.count - 2) more" : ""
+    return "\(summary) · \(preview)\(more)"
   }
 }
 

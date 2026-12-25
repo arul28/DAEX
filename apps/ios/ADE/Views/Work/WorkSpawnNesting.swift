@@ -471,6 +471,9 @@ func workIsTopLevelWorkSession(
 
 /// Nested status, highest first: failed > needs you > running > nothing.
 /// Declared lowest to highest so `Comparable` ranks them.
+/// Matches desktop `NESTED_SUBAGENT_STATUS_RANK` for ordinary Work rows and
+/// shell drawers. Leads apply their own `needsYou > running > failed`
+/// precedence using `WorkNestedSubagentMark.needsYouCount` and `runningCount`.
 enum WorkNestedStatus: Int, Comparable {
   case none
   case running
@@ -549,21 +552,29 @@ func workAttachedShellGroupsByParentId(
 
 /// Each root parent's one mark for the subagents the index files under it,
 /// folded with `settledSubagentCount` when a compact list omits settled
-/// subagents. Mirrors desktop `nestedSubagentMark`.
+/// subagents. Mirrors desktop `nestedSubagentMark`. Pass `onlyParentIds` to
+/// skip computing marks for parents the caller does not need (e.g. non-Lead
+/// rows outside `.byLane`).
 func workNestedSubagentMarks(
   from index: WorkSpawnNestingIndex,
   sessions: [TerminalSessionSummary] = [],
   chatSummaries: [String: AgentChatSessionSummary],
+  onlyParentIds: Set<String>? = nil,
   now: Date
 ) -> [String: WorkNestedSubagentMark] {
+  if let onlyParentIds, onlyParentIds.isEmpty { return [:] }
   var hostSettledCountByParentId: [String: Int] = [:]
   for session in sessions {
+    if let onlyParentIds, !onlyParentIds.contains(session.id) { continue }
     if let count = session.settledSubagentCount, count > 0 {
       hostSettledCountByParentId[session.id] = count
     }
   }
   var parentIds = Set(index.childrenByRootParentId.keys)
   parentIds.formUnion(hostSettledCountByParentId.keys)
+  if let onlyParentIds {
+    parentIds.formIntersection(onlyParentIds)
+  }
   var marks: [String: WorkNestedSubagentMark] = [:]
   for parentId in parentIds {
     let children = index.childrenByRootParentId[parentId] ?? []
@@ -572,6 +583,8 @@ func workNestedSubagentMarks(
     var inListSettled = 0
     var worst = WorkNestedStatus.none
     var statusCount = 0
+    var runningCount = 0
+    var needsYouCount = 0
     for child in children {
       let row = workSessionRowPresentation(
         session: child,
@@ -587,6 +600,11 @@ func workNestedSubagentMarks(
       } else {
         status = .none
       }
+      if status == .running {
+        runningCount += 1
+      } else if status == .needsYou {
+        needsYouCount += 1
+      }
       if status > worst {
         worst = status
         statusCount = 1
@@ -600,7 +618,9 @@ func workNestedSubagentMarks(
     marks[parentId] = WorkNestedSubagentMark(
       count: totalCount,
       status: worst,
-      statusCount: statusCount
+      statusCount: statusCount,
+      runningCount: runningCount,
+      needsYouCount: needsYouCount
     )
   }
   return marks
@@ -636,13 +656,32 @@ private func workNestedChildSort(_ lhs: TerminalSessionSummary, _ rhs: TerminalS
 }
 
 /// The one mark a parent's Work row shows for its nested subagents: how many,
-/// and the worst state among them (failed > needs you > running). The children
-/// themselves are listed only in the parent's Chat Info.
+/// the worst state among them (`failed > needsYou > running` for ordinary Work
+/// rows), plus exact `runningCount` and `needsYouCount` so Lead surfaces can
+/// apply desktop's `needsYou > running > failed` precedence.
 struct WorkNestedSubagentMark: Hashable {
   let count: Int
   let status: WorkNestedStatus
   /// Children in `status`; 0 when `status` is `.none`.
   let statusCount: Int
+  /// Active running children count, even when another child is `.needsYou` or `.failed`.
+  let runningCount: Int
+  /// Children waiting on user input, even when another child is `.failed`.
+  let needsYouCount: Int
+
+  init(
+    count: Int,
+    status: WorkNestedStatus,
+    statusCount: Int,
+    runningCount: Int,
+    needsYouCount: Int
+  ) {
+    self.count = count
+    self.status = status
+    self.statusCount = statusCount
+    self.runningCount = runningCount
+    self.needsYouCount = needsYouCount
+  }
 
   /// "2 subagents, 1 needs you". Mirrors desktop `nestedSubagentMarkLabel`.
   var accessibilityLabel: String {

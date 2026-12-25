@@ -4,19 +4,16 @@ import {
   AgentChatEventEnvelope,
   CODEX_REPLAY_MAX_CHARS,
   COMPACT_REPLAY_HEADER,
-  EventEmitter,
   claudeInputText,
   claudeNoticeMessages,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
-  createAgentChatService,
   createHash,
   createService,
   detectAllAuth,
   enforceCrossMachineForkEncodedBudget,
   fs,
   gunzipFromBase64,
-  gzipSync,
   installClaudeResponseFixture,
   installRealTranscriptParser,
   makeLaneLinearIssue,
@@ -30,14 +27,13 @@ import {
   streamText,
   tmpHomeRoot,
   tmpRoot,
-  waitFor,
   waitForEvent,
   writeTestTranscriptEnvelopes,
   zlib,
   dedicatedTranscriptPath,
   settleSteppingTimeouts,
 } from "./agentChatService.testHarness";
-import { describe, expect, it, test, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { crossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
 import { setExternalParentRouter, type MovedParentGrant } from "./externalChats";
@@ -262,27 +258,6 @@ function seedContinuedCrossMachineMove(
     },
     request: {},
   });
-}
-
-
-function installCliCaptureMock(
-  responseForArgs: (args: string[]) => { stdout: string | Buffer; stderr?: string; exitCode?: number },
-): void {
-  vi.mocked(spawn).mockImplementation(((_bin: string, args: string[]) => {
-    const proc = new EventEmitter() as any;
-    proc.stdin = { end: vi.fn(), write: vi.fn(), writable: true };
-    proc.stdout = new EventEmitter();
-    proc.stderr = new EventEmitter();
-    proc.kill = vi.fn();
-    proc.pid = 99_999;
-    queueMicrotask(() => {
-      const response = responseForArgs(args);
-      if (response.stdout) proc.stdout.emit("data", response.stdout);
-      if (response.stderr) proc.stderr.emit("data", response.stderr);
-      proc.emit("close", response.exitCode ?? 0);
-    });
-    return proc;
-  }) as any);
 }
 
 
@@ -4190,9 +4165,15 @@ describe("createAgentChatService", () => {
         getJson: vi.fn((key: string) => values.get(key) ?? null),
         setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
       };
+      const borrowedComputersMoved: string[][] = [];
       const { service, laneService, sessionService } = createService({
         db,
         getLocalGitHubToken: () => destinationToken,
+        cloudRunnerChats: {
+          ended: () => {},
+          reopened: () => {},
+          moved: (from: string, to: string) => borrowedComputersMoved.push([from, to]),
+        },
       });
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
@@ -4226,6 +4207,8 @@ describe("createAgentChatService", () => {
       expect(second.reusedSession).toBe(true);
       expect(laneService.importBranch).toHaveBeenCalledTimes(1);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
+      // The cloud computers it borrowed are this copy's, also when the machine it left never says so.
+      expect(borrowedComputersMoved).toEqual([["source-session", first.session.id]]);
       const expectedAuthorization = `AUTHORIZATION: basic ${Buffer.from(
         `x-access-token:${destinationToken}`,
         "utf8",

@@ -7,10 +7,10 @@ import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "..
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
-import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
+import { AppStoreProvider, createProjectAppStore, useAppStore, type CrossMachineMachineLanes } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
-import { rowShowsConnected } from "./cloudRestingRows";
-import { refreshCloudSavedChats } from "./cloudSavedChatsSync";
+import { rowShowsConnected, sessionOwnerBindings } from "./cloudRestingRows";
+import { machineOnline, refreshCloudSavedChats, shouldHoldThreadCommentOnDevice } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import {
   buildCrossMachineLaneRows,
@@ -21,6 +21,8 @@ import {
   retainCrossMachineHydratedSession,
   selectOtherMachineBranchStates,
   startCrossMachineLaneSync,
+  unionSlotIdForBinding,
+  useCloudViewOnScreen,
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
 } from "./crossMachineLanes";
@@ -189,6 +191,51 @@ describe("selectOtherMachineBranchStates", () => {
     });
   });
 
+  // Two clones on one computer both have a `primary` lane.
+  it.each<[string, "a" | "b", string]>([
+    ["the tab's own clone", "a", "b"],
+    ["the other clone, from a chat pinned to it", "b", "a"],
+  ])("warns %s about the unpushed clone beside it, never about itself", (_label, pushing, other) => {
+    const binding = (name: string): OpenProjectBinding =>
+      ({ kind: "local", key: `local:/repo-${name}`, rootPath: `/repo-${name}`, displayName: name });
+    const primary = (ahead: number) => makeLane({
+      id: "primary",
+      branchRef: "main",
+      status: { dirty: false, ahead, behind: 0, remoteBehind: 0, rebaseInProgress: false },
+    });
+    const aheadOf = { a: 2, b: 3 };
+    useAppStore.setState({
+      projectBinding: binding("a"),
+      lanes: [primary(aheadOf.a)],
+      crossMachineLanesByMachineId: {
+        "this-mac#checkout:/repo-b": {
+          machineId: "this-mac#checkout:/repo-b", machineName: "This computer", targetId: null, projectId: null, online: true,
+          binding: binding("b"), lanes: [primary(aheadOf.b)], sessions: [], prs: [], lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+        },
+      },
+    });
+    const guard = binding(pushing);
+    const others = selectOtherMachineBranchStates(useAppStore.getState(), "primary", guard);
+    expect(others.map((entry) => entry.ahead)).toEqual([aheadOf[other as "a" | "b"]]);
+    expect(detectPushDivergence({
+      current: { machineId: unionSlotIdForBinding(guard), machineName: "This computer", branchRef: "main", headSha: null, ahead: aheadOf[pushing], behind: 0 },
+      others,
+    })).toMatchObject({ aheadBy: aheadOf[other as "a" | "b"] });
+  });
+});
+
+describe("sessionOwnerBindings", () => {
+  it("keeps the tab's own chat on the tab when a clone with a copied .ade lists the same id", () => {
+    const own: OpenProjectBinding = { kind: "local", key: "local:/repo-a", rootPath: "/repo-a", displayName: "a" };
+    const clone: OpenProjectBinding = { kind: "local", key: "local:/repo-b", rootPath: "/repo-b", displayName: "b" };
+    const slice: CrossMachineMachineLanes = {
+      machineId: "this-mac#checkout:/repo-b", machineName: "This computer", targetId: null, projectId: null, online: true, binding: clone,
+      lanes: [], sessions: [makeSession({ id: "copied" }), makeSession({ id: "clone-only" })], prs: [], lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+    };
+    const owners = sessionOwnerBindings([slice], { binding: own, sessionIds: new Set(["copied"]) });
+    expect(owners.get("copied")).toBe(own);
+    expect(owners.get("clone-only")).toBe(clone);
+  });
 });
 
 /** One pinned machine read, as the union issues it: which list, with what arguments. */
@@ -433,6 +480,91 @@ describe("believing a drop before a machine dims", () => {
     stop();
   });
 
+});
+
+describe("the open tab's own ADE Cloud computer falls asleep", () => {
+  // It has no slice while awake, so no row dims. Its saved chats must still take
+  // over: the chat pane and a send read the computer as asleep only from them.
+  it.each([
+    { name: "while its relay stays connected", dropped: null, TARGET: "target-relay", startsAt: "2027-01-01T10:00:00Z" },
+    { name: "and its connection drops", dropped: "connecting", TARGET: "target-drops", startsAt: "2027-01-01T12:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, TARGET, startsAt }) => {
+    vi.useFakeTimers({ now: new Date(startsAt) });
+    const connection = (state: string, connectedAt: string) => ({
+      connections: [{
+        state,
+        connectedAt,
+        target: { id: TARGET, name: "Cloud", hostname: null, pairedMachine: { machineKey: "key-cloud" } },
+        projects: [{ projectId: "proj", rootPath: "/repo", displayName: "repo", gitOriginUrl: "git@github.com:acme/repo.git" }],
+      }],
+      connectedCount: 1,
+    });
+    let boxState = "running";
+    let emit!: (next: unknown) => void;
+    const pin = { kind: "remote", key: `${TARGET}:proj`, targetId: TARGET, runtimeName: "Cloud", transport: "paired", projectId: "proj", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding;
+    // A comment wakes a computer, so it must stay here before the saved chats arrive.
+    let commentHeldAtRead: boolean | null = null;
+    window.ade = {
+      cloudAccess: { read: async () => ({ enabled: true, state: "on" }), onChanged: () => () => undefined },
+      cloud: {
+        onStatusChanged: () => () => undefined,
+        listMachines: async () => ({ state: "ok", machines: [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
+        savedChats: {
+          list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), {
+            nextCursor: null,
+            chats: [{
+              machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
+              laneId: "lane-1", laneName: "Lane One", status: "active", toolType: "claude-chat", provider: null, model: null,
+              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: "exists" },
+            }],
+          }),
+        },
+      },
+      remoteRuntime: {
+        callAction: vi.fn(async () => ({ result: {} })),
+        getConnectionSnapshot: async () => connection("connected", "first"),
+        onConnectionSnapshotChanged: (listener: typeof emit) => {
+          emit = listener;
+          return () => undefined;
+        },
+      },
+    } as unknown as typeof window.ade;
+    useAppStore.setState({ projectBinding: pin });
+    const stop = startCrossMachineLaneSync({
+      scopeKey: `remote:${TARGET}:proj`,
+      repoDisplayName: "repo",
+      repoOriginUrl: "git@github.com:acme/repo.git",
+      boundTargetId: TARGET,
+      boundProjectId: "proj",
+    });
+    const savedCopies = () => useAppStore.getState().crossMachineLanesByMachineId[TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(machineOnline(TARGET)).toBe(true);
+    expect(savedCopies()).toBeUndefined();
+    // The open chat counts as a cloud view once the first read named its computer.
+    const view = renderHook(() => useCloudViewOnScreen(true));
+
+    // The saved chats were just read, so only a forced read comes within 30 seconds.
+    await vi.advanceTimersByTimeAsync(50_000);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(savedCopies()).toBeUndefined();
+
+    boxState = "asleep";
+    if (dropped) emit(connection(dropped, "first"));
+    await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 12_000);
+    expect(machineOnline(TARGET)).toBe(false);
+    expect(savedCopies()).toEqual(["chat-1"]);
+    expect(commentHeldAtRead).toBe(true);
+
+    boxState = "running";
+    emit(connection("connected", "second"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(machineOnline(TARGET)).toBe(true);
+    expect(savedCopies()).toBeUndefined();
+    stop();
+    view.unmount();
+  });
 });
 
 describe("pinned lane resolution reads the store that owns the union", () => {

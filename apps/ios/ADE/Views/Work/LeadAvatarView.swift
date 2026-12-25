@@ -39,6 +39,69 @@ func deriveLeadAvatarAppearance(
   return .resting
 }
 
+/// Urgency of a Lead and its crew, matching desktop `summarizeLeadCrew`
+/// precedence (`needsYou > running > failed`): an active crew or actionable
+/// prompt outranks an older failed child.
+enum WorkLeadUrgency: Equatable, Hashable, Sendable {
+  case none
+  case failed
+  case needsYou
+}
+
+/// Consolidated Lead avatar appearance and urgency derived once from one clock
+/// and one canonical state read, mirroring desktop `summarizeLeadCrew`.
+struct WorkLeadStatus: Equatable, Hashable, Sendable {
+  let appearance: LeadAvatarAppearance
+  let urgency: WorkLeadUrgency
+
+  static let resting = WorkLeadStatus(appearance: .resting, urgency: .none)
+}
+
+/// Derives both avatar appearance and urgency for a Lead and its crew in one
+/// pass. Applies Lead precedence (`needsYou > running > failed`) from
+/// `crew.needsYouCount` and `crew.runningCount` without altering global
+/// `WorkNestedStatus` rank for non-Lead rows or shell drawers.
+func workLeadStatus(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  crew: WorkNestedSubagentMark? = nil,
+  now: Date = Date()
+) -> WorkLeadStatus {
+  let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
+  let phase = canonical.phase
+  // A Lead that only watches a pull request counts as `running` too.
+  let isLeadRunning = (phase == .running || phase == .starting) && !canonical.restingOnPrWatch
+  let interrupted = session.lastTurnInterrupted == true || summary?.lastTurnInterrupted == true
+  let neverPrompted = session.awaitingFirstPrompt == true
+    || workChatAwaitingFirstPrompt(session: session, summary: summary)
+  let activeCrewCount = crew?.runningCount ?? 0
+  let atWork = isLeadRunning || activeCrewCount > 0
+  let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
+  // Matches desktop `summarizeLeadCrew`: `needsYou > running > failed`, so an
+  // active crew or actionable prompt outranks an older failed child.
+  let hasFailed = (phase == .failed || crew?.status == .failed) && !needsYou && !atWork
+  let appearance = deriveLeadAvatarAppearance(
+    isLeadRunning: isLeadRunning,
+    activeCrewCount: activeCrewCount,
+    needsYou: needsYou,
+    hasFailed: hasFailed,
+    isWaiting: canonical.restingOnPrWatch
+      || session.isSnoozed(now: now)
+      || workScheduledWakeIsPending(summary?.nextWakeAt, now: now),
+    isDone: !atWork && !needsYou && !hasFailed
+      && (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
+  )
+  let urgency: WorkLeadUrgency
+  if needsYou {
+    urgency = .needsYou
+  } else if hasFailed {
+    urgency = .failed
+  } else {
+    urgency = .none
+  }
+  return WorkLeadStatus(appearance: appearance, urgency: urgency)
+}
+
 /// The appearance of a Lead's row or shelf tile. The crew's own trouble shows on
 /// the Lead, because the Lead is where the person looks.
 func leadAvatarAppearance(
@@ -47,23 +110,16 @@ func leadAvatarAppearance(
   crew: WorkNestedSubagentMark? = nil,
   now: Date = Date()
 ) -> LeadAvatarAppearance {
-  let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
-  let phase = canonical.phase
-  // A Lead that only watches a pull request counts as `running` too.
-  let isLeadRunning = (phase == .running || phase == .starting) && !canonical.restingOnPrWatch
-  let interrupted = session.lastTurnInterrupted == true || summary?.lastTurnInterrupted == true
-  let neverPrompted = session.awaitingFirstPrompt == true
-    || workChatAwaitingFirstPrompt(session: session, summary: summary)
-  return deriveLeadAvatarAppearance(
-    isLeadRunning: isLeadRunning,
-    activeCrewCount: crew?.status == .running ? (crew?.statusCount ?? 0) : 0,
-    needsYou: phase == .needsYou || crew?.status == .needsYou,
-    hasFailed: phase == .failed || crew?.status == .failed,
-    isWaiting: canonical.restingOnPrWatch
-      || session.isSnoozed(now: now)
-      || workScheduledWakeIsPending(summary?.nextWakeAt, now: now),
-    isDone: (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
-  )
+  workLeadStatus(session: session, summary: summary, crew: crew, now: now).appearance
+}
+
+func workLeadUrgency(
+  session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  crew: WorkNestedSubagentMark? = nil,
+  now: Date = Date()
+) -> WorkLeadUrgency {
+  workLeadStatus(session: session, summary: summary, crew: crew, now: now).urgency
 }
 
 /// Native SwiftUI `Canvas` renderer for Lead `open-bot-avatar` identities (zero `WKWebView`).

@@ -139,9 +139,11 @@ Why each setting:
   DAEX public port: anyone who reaches it controls Windows. There is no RDP
   port.
 - `RAM_SIZE`: at most half the computer's memory (4G on a Large with 8 GB, 8G
-  on an X-Large with 16 GB). The computer has no swap, so when memory runs out
-  DAEX kills the biggest user process and Linux OOM-kills QEMU. Windows then
-  stops at once, and `docker ps -a` shows the container as `Exited`.
+  on an X-Large with 16 GB). The computer's only swap is zram: compressed
+  memory, up to half of the computer's own. It absorbs a short spike, not a
+  Windows that is too big. When that runs out too, DAEX kills the biggest user
+  process or Linux OOM-kills QEMU. Windows then stops at once, and
+  `docker ps -a` shows the container as `Exited`.
 - `CPU_CORES=3` of the 4 leaves one core for DAEX and you.
 - `DISK_SIZE=64G` is the size Windows sees. With `ALLOCATE=N` the image file is
   sparse and grows only as Windows writes, so what is really used must fit in

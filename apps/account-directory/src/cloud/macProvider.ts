@@ -772,7 +772,7 @@ const MAC_SESSION_READ_CLIENT_MS = 1_500;
 const MAC_CLIENT_READ_HOLD_MS = 10_000;
 
 export async function bootMac(env: CloudEnv, row: ComputerRow, sessionId: string, now: number, waitSeconds = 50): Promise<"booted" | "taken" | "failed"> {
-  const claimed = await env.DB.prepare("update cloud_computers set mac_booted_session = ?, mac_boot_job_id = ? where instance_id = ? and mac_session_id = ? and coalesce(mac_booted_session, '') <> ?")
+  const claimed = await env.DB.prepare("update cloud_computers set mac_booted_session = ?, mac_boot_job_id = ? where instance_id = ? and mac_session_id = ? and coalesce(mac_booted_session, '') <> ? and mac_delete_after_save_at is null")
     .bind(sessionId, `${MAC_BOOT_PENDING}${now}`, row.instance_id, sessionId, sessionId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return "taken";
   await followAccountTrack(env, row, now);

@@ -9,11 +9,12 @@ import {
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneWorkOfRow } from "./diskUsage";
+import { claimComputerDelete, serverJobHolds, unclaimComputerDelete } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
 import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { deleteComputer, listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { ComputerCloseError, deleteComputer, listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * Delete the cloud computers of one project (C10, plan-final decision 5):
@@ -142,6 +143,9 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
   if (!computer) return settle(env, row, "gone", null);
   try {
+    // A server move or copy works on it: deleting one end while the other holds half the files could lose both.
+    const busy = await serverJobHolds(env, computer.instance_id);
+    if (busy) return settle(env, row, "kept", busy);
     const work = await saveBeforeDelete(env, provider, computer, "project_delete");
     if (!work.ok) {
       logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: work.code });
@@ -149,7 +153,16 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
     }
     // A start since the check takes it out of rest: its lanes may have changed.
     if (work.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return settle(env, row, "kept", "Someone started this computer while DAEX saved it.");
-    await deleteComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, Date.now());
+    // The save took minutes, so a move may have begun meanwhile.
+    const now = Date.now();
+    const held = await claimComputerDelete(env, computer.instance_id, now);
+    if (held) return settle(env, row, "kept", held.message);
+    try {
+      await deleteComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, now);
+    } catch (error) {
+      if (!(error instanceof ComputerCloseError)) await unclaimComputerDelete(env, computer.instance_id, now);
+      throw error;
+    }
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {

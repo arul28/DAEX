@@ -150,4 +150,13 @@ describe("createParentWakeBatcher", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(disposing.wakes).toEqual([]);
   });
+
+  it("cancels pending timers and rejects held wakes when a parent is deleted via forgetParent", async () => {
+    const { batcher, wakes } = setup({ busy: true, holdsWhileBusy: true });
+    const held = batcher.wake("deleted-lead", "child-a", "A done", completion("child-a"));
+    batcher.forgetParent("deleted-lead");
+    await expect(held).rejects.toThrow("Parent session was deleted.");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toEqual([]);
+  });
 });

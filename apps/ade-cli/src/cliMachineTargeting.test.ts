@@ -17,6 +17,7 @@ import {
   peekCloudRunnerOs,
 } from "./cliMachineTargeting";
 import type { GlobalOptions } from "./cli";
+import { commandFlag } from "../../desktop/src/shared/shell";
 
 /**
  * A request sent to another machine through this machine's brain. The brain is
@@ -112,7 +113,8 @@ async function serveBrain(answer: (method: string, params: Record<string, any>) 
   return socketPath;
 }
 
-it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
+/** A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here. */
+async function serveClones() {
   const origin = "https://github.com/example/repo.git";
   const main = path.join(dir, "main");
   const second = path.join(dir, "second");
@@ -121,8 +123,10 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   execFileSync("git", ["-C", main, "remote", "add", "origin", origin]);
   const registered: string[] = [];
   const chatsByProject: Record<string, string[]> = {
+    "example/box-only": ["box-only"],
+    "p-other": ["here-other"],
     "p-main": ["here-main", "shared"],
-    "p-second": ["shared", "here-second"],
+    [secondId]: ["shared", "here-second"],
     "p-worktree": ["here-worktree"],
     "r-main": ["box-main"],
     "r-second": ["box-second"],
@@ -145,7 +149,9 @@ it("lists the chats of every clone of the repository on each machine, once, thro
     }
     if (method === "projects.list") {
       return [
-        project("p-second", second, { lastOpenedAt: 9 }),
+        project(secondId, second, { lastOpenedAt: 9 }),
+        // An older brain says nothing of a lane's worktree but its path.
+        project("p-lane", path.join(main, ".ade", "worktrees", "lane")),
         project("p-main", main, { isMain: true }),
         project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
         project("p-gone", path.join(dir, "gone"), { exists: false }),
@@ -159,7 +165,7 @@ it("lists the chats of every clone of the repository on each machine, once, thro
         state: "ok",
         machines: [
           { machineKey: "here", name: "Here", isThisMachine: true, online: true },
-          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-worktree", { isWorktree: true }), there("r-main", { isMain: true })] },
+          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-worktree", { isWorktree: true, lastOpenedAt: 99 }), there("r-main", { isMain: true })] },
         ],
       };
     }
@@ -170,10 +176,19 @@ it("lists the chats of every clone of the repository on each machine, once, thro
     if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
     return {};
   });
+  const list = async (...project: string[]) => {
+    const answer = await runCli(["--socket", socketPath, ...project, "chat", "list", "--all-machines", "--json"]);
+    const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
+    return rows.map((row) => [row.machine, row.machineProject, row.sessionId]);
+  };
+  return { main, second, registered, list };
+}
 
-  const answer = await runCli(["--socket", socketPath, "--project-root", main, "chat", "list", "--all-machines", "--json"]);
-  const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
-  expect(rows.map((row) => [row.machine, row.machineProject, row.sessionId])).toEqual([
+const secondId = `project_${"2".repeat(24)}`;
+
+it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
+  const { main, second, registered, list } = await serveClones();
+  expect(await list("--project-root", main)).toEqual([
     ["Here", "repo", "here-main"],
     ["Here", "repo", "shared"],
     ["Here", `repo (${second})`, "here-second"],
@@ -182,6 +197,108 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   ]);
   // Reading the other clone must not mark it as just opened.
   expect(new Set(registered)).toEqual(new Set([main]));
+});
+
+// The shell stands in another repository (this one). A command that names a
+// project reads that project's folders here, never the shell's.
+it("reads the named project with --all-machines, not the current folder", async () => {
+  const { main, second, registered, list } = await serveClones();
+  const box = [["Box", "repo", "box-main"], ["Box", "repo (/box/r-second)", "box-second"]];
+  const mainFirst = [
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Here", `repo (${second})`, "here-second"],
+    ...box,
+  ];
+  expect(await list("--project-root", "example/repo")).toEqual(mainFirst);
+  expect(await list("--project-root", secondId)).toEqual([
+    ["Here", "repo", "shared"],
+    ["Here", "repo", "here-second"],
+    ["Here", `repo (${main})`, "here-main"],
+    ...box,
+  ]);
+  // No folder of it here: nothing here is read, and the other machine is asked by name.
+  expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
+  expect(registered).toEqual([]);
+
+  // The registry holds real paths; the shell can stand in a link to one.
+  const link = path.join(dir, "link");
+  fs.symlinkSync(main, link, "junction");
+  expect(await list("--project-root", link)).toEqual(mainFirst);
+});
+
+// Another computer sends its key, its project ids, its chats' ids and their cards' ids,
+// and a person or an agent pastes the suggested command into a shell here.
+it.each<[string, { machineKey?: string; projectId?: string; sessionId?: string; itemId?: string }, { here: string[]; box: string[] }]>([
+  ["ordinary ids: each answer names the folder the command named", {}, {
+    here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`],
+    box: ["daex chat respond chat-1 --item item:1 --approve --machine box --machine-project p-box"],
+  }],
+  ["a project id that reads as a flag", { projectId: "--machine=evil" }, { here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`], box: ["<this folder> chat respond chat-1 --item item:1 --approve --machine box"] }],
+  ["a project id with a command in it", { projectId: "p;touch x" }, { here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`], box: ["<this folder> chat respond chat-1 --item item:1 --approve --machine box"] }],
+  ["a machine key with a command in it", { machineKey: "$(touch x)" }, {
+    here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`],
+    box: process.platform === "win32" ? [] : ['daex chat respond chat-1 --item item:1 --approve --machine "\\$(touch x)" --machine-project p-box'],
+  }],
+  ["a machine key that reads as a flag", { machineKey: "-x" }, { here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`], box: [] }],
+  ["a chat id with a command in it", { sessionId: "chat-1 && touch x" }, { here: [], box: [] }],
+  ["a chat id that reads as a flag", { sessionId: "--help" }, { here: [], box: [] }],
+  ["a card id with a command in it", { itemId: "`touch x`" }, {
+    here: [`daex --project-root ${secondId} chat pending chat-1 --text`],
+    box: ["daex chat pending chat-1 --text --machine box --machine-project p-box"],
+  }],
+])("suggests only safe answer commands for %s", async (_label, sent, expected) => {
+  const { machineKey = "box", projectId = "p-box", sessionId = "chat-1", itemId = "item:1" } = sent;
+  const root = path.join(dir, "repo");
+  execFileSync("git", ["init", "-q", root]);
+  execFileSync("git", ["-C", root, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const answerTo = (action: unknown) => ({
+    structuredContent: {
+      domain: "chat",
+      action,
+      result: action === "list"
+        ? [{ id: sessionId, toolType: "claude-chat", title: "Chat", laneId: "lane-1", pendingInputItemId: itemId }]
+        : action === "listPendingInputs"
+          ? { ok: true, requests: [{ requestId: itemId, itemId, kind: "approval", title: "Run it?" }] }
+          : [],
+    },
+  });
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    const here = { projectId: secondId, rootPath: root, displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", exists: true };
+    if (method === "projects.add") return here;
+    if (method === "projects.list") return [here];
+    if (method === "machines.list") {
+      return { state: "ok", machines: [
+        { machineKey: "here", name: "Here", isThisMachine: true, online: true },
+        { machineKey, name: "Box", isThisMachine: false, online: true, projects: [{ projectId, name: "repo", rootPath: "/box/repo", origin: "github.com/example/repo", exists: true }] },
+      ] };
+    }
+    if (method === "machines.call") return { machine: { name: "Box" }, result: answerTo(params.request?.params?.arguments?.action) };
+    return method === "ade/actions/call" ? answerTo(params.arguments?.action) : {};
+  });
+  const { output } = await runCli(["--socket", socketPath, "--project-root", root, "chat", "inbox", "--all-machines", "--json"]);
+  const items = JSON.parse(output).items as Array<{ machine: string; respond: string[] }>;
+  const first = (machine: string) => items.find((item) => item.machine === machine)!.respond.slice(0, 1)
+    // A machine that names no usable folder is reached through this one's path.
+    .map((command) => command.replace(/^daex --project-root (?:"[^"]*"|\/\S+|[A-Za-z]:\S+)/, "<this folder>"));
+  expect({ here: first("Here"), box: first("Box") }).toEqual(expected);
+});
+
+it.each<[string, NodeJS.Platform, string | null]>([
+  ["project_1", "win32", "--machine project_1"],
+  ["Mac Studio", "win32", '--machine "Mac Studio"'],
+  // cmd.exe and PowerShell quote in different ways, and the shell is not known.
+  ["a&calc", "win32", null],
+  ["%PATH%", "win32", null],
+  ["$(calc)", "win32", null],
+  ["$(touch x)", "linux", '--machine "\\$(touch x)"'],
+  // `!` recalls history inside double quotes at a prompt.
+  ["Box !x", "darwin", "--machine 'Box !x'"],
+  ["-rf", "linux", null],
+  ["--machine", "win32", null],
+])("quotes %s for a command on %s, or drops the command", (value, platform, expected) => {
+  expect(commandFlag("--machine", value, platform)).toBe(expected);
 });
 
 const createChat = (args: Record<string, unknown>) => ({
@@ -216,6 +333,91 @@ it("preserves refused PR and raw action payloads and returns failure to scripts"
   const install = await runCli(["--socket", options.socketPath!, "actions", "run", "ios_simulator.installApp", "--json"]);
   expect(install.exitCode).toBe(1);
   expect(JSON.parse(install.output)).toEqual({ domain: "ios_simulator", action: "installApp", result: { ok: false } });
+});
+
+describe("shell start --wait", () => {
+  const PAGE = 220_000;
+  const follow = async (read: (since: number | undefined, maxBytes?: number) => Record<string, unknown>, ...flags: string[]) => {
+    const reads: Array<number | undefined> = [];
+    const readScopes: unknown[] = [];
+    const socketPath = await serveBrain(async (method, params) => {
+      if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+      const call = params.request?.params?.arguments ?? {};
+      const there = (result: unknown) => ({ machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result } } });
+      if (call.action === "create") return { ...there({ sessionId: "term-1", ptyId: "pty-1" }), project: { projectId: "project-2" } };
+      if (call.action !== "read") return there({});
+      reads.push(call.args.since);
+      readScopes.push(params.scope);
+      return there({ terminalId: "term-1", ...read(call.args.since, call.args.maxBytes) });
+    });
+    const answer = await runCli(["--socket", socketPath, "--project-root", dir, "shell", "start", "--machine", "Box", "--no-code", ...(flags.length ? flags : ["--wait", "--json"]), "--", "build"]);
+    const result = flags.length ? { output: answer.output } : JSON.parse(answer.output) as { output: string; missingChars?: number };
+    return { reads, readScopes, exitCode: answer.exitCode, ...result };
+  };
+
+  it.each([
+    ["more than the service's own page size", "line", 90_000, true],
+    ["long output that is not plain ASCII", "✓✓✓✓✓✓✓✓✓✓", 20_000, true],
+    ["more of it than one read reaches", "✓✓✓✓✓✓✓✓✓✓", 60_000, false],
+    ["more than the answer keeps", "line", 150_000, false],
+  ])("gives all the output of a command that ended, or says how much is missing: %s", async (_name, word, lines, whole) => {
+    const printed = Array.from({ length: lines }, (_, line) => `${word} ${line}\n`).join("");
+    // As the terminal service answers: a page is found by characters, but read from the kept file by bytes.
+    const { output, missingChars, exitCode } = await follow((since = Math.max(0, printed.length - PAGE), maxBytes = PAGE) => {
+      const kept = Buffer.from(printed).subarray(-Math.max(maxBytes, printed.length - since)).toString("utf8").replace(/^\uFFFD+/, "");
+      const keptFrom = printed.length - kept.length;
+      const from = Math.max(since, keptFrom);
+      const data = kept.slice(from - keptFrom, from - keptFrom + maxBytes);
+      const nextSince = from + data.length;
+      return { data, nextSince, droppedBytes: from - since, truncated: nextSince < printed.length || from > since, status: "exited", exitCode: 3 };
+    });
+    expect(printed.endsWith(output)).toBe(true);
+    expect(output.length + (missingChars ?? 0)).toBe(printed.length);
+    expect(missingChars === undefined).toBe(whole);
+    expect(exitCode).toBe(3);
+  });
+
+  const ended = () => ({ data: "", nextSince: 0, truncated: false, status: "exited", exitCode: 0 });
+
+  it("names the project that took a --no-code shell in the command to read it", async () => {
+    expect((await follow(ended, "--text")).output).toContain("--terminal term-1 --machine Box --machine-project project-2");
+  });
+
+  it("reads a --no-code shell in the project that took it", async () => {
+    const { readScopes } = await follow(ended);
+    expect(new Set(readScopes.map((scope) => JSON.stringify(scope)))).toEqual(new Set([JSON.stringify({ kind: "project", selector: "project-2" })]));
+  });
+
+  it("ends even when the reads never move on", async () => {
+    const { reads, exitCode } = await follow(() => ({ data: "x", nextSince: 1, truncated: true, status: "exited", exitCode: 0 }));
+    expect(exitCode).toBe(0);
+    expect(reads).toEqual([0, 1, 1]);
+  });
+});
+
+it("reaches a terminal by its id on a machine without this repository, where a --no-code shell runs", async () => {
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const scopes: Record<string, unknown> = {};
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    const call = params.request?.params?.arguments ?? {};
+    if (method === "machines.call") scopes[`${call.domain}.${call.action}`] = params.scope;
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result: { id: "term-1", ptyId: "pty-1", disposed: true, data: "", sessions: [] } } } };
+  });
+  const there = ["--socket", socketPath, "--project-root", dir];
+  await runCli([...there, "shell", "close", "pty-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "read", "--terminal", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "resume", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "unwatch", "watch-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "close", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "list", "--machine", "Box", "--json"]);
+  const repo = { kind: "repo", originUrl: "https://github.com/example/repo.git" };
+  // A list is this repository's, so it still says when that machine has no copy.
+  const { "terminal.list": listed, ...byId } = scopes;
+  expect(listed).toEqual(repo);
+  expect(Object.keys(byId)).toEqual(expect.arrayContaining(["pty.dispose", "terminal.read", "terminal.unwatch", "pty.resumeSession", "session.get"]));
+  for (const [call, scope] of Object.entries(byId)) expect({ call, scope }).toEqual({ call, scope: { ...repo, orAnyProject: true } });
 });
 
 describe("a chat created on another machine", () => {

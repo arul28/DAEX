@@ -1,6 +1,7 @@
-function normalizeSeparators(value: string): string {
-  return value.replace(/\\/g, "/");
-}
+import { isWindowsAbsolutePath, normalizePath, normalizePathForComparison, normalizeSeparators } from "../../shared/pathNormalize";
+import { rendererHostPlatform } from "./platform";
+
+export { isWindowsAbsolutePath, isWindowsDrivePath, isWindowsUncPath, normalizePath, normalizePathForComparison } from "../../shared/pathNormalize";
 
 /** Abbreviate the user's home directory to `~` for compact local paths. */
 export function abbreviateHome(value: string): string {
@@ -16,108 +17,6 @@ export function abbreviateHome(value: string): string {
     return `~${normalized.slice(home.length)}`;
   }
   return value;
-}
-
-function isWindowsDriveRoot(value: string): boolean {
-  return /^[A-Za-z]:\/$/.test(value);
-}
-
-function isWindowsUncRoot(value: string): boolean {
-  return /^\/\/[^/]+\/[^/]+$/.test(value);
-}
-
-function isRootPath(value: string): boolean {
-  return value === "/" || isWindowsDriveRoot(value) || isWindowsUncRoot(value);
-}
-
-export function isWindowsDrivePath(value: string): boolean {
-  const trimmed = value.trim();
-  return /^\/?[A-Za-z]:[\\/]/.test(trimmed) || /^[A-Za-z]:$/.test(trimmed);
-}
-
-export function isWindowsUncPath(value: string): boolean {
-  const trimmed = value.trim();
-  return /^(?:\\\\|\/\/)[^/\\]/.test(trimmed);
-}
-
-export function isWindowsAbsolutePath(value: string): boolean {
-  return isWindowsDrivePath(value) || isWindowsUncPath(value);
-}
-
-function splitNormalizedPath(value: string): { root: string; segments: string[] } {
-  if (!value.length) return { root: "", segments: [] };
-
-  if (value.startsWith("//")) {
-    const match = value.match(/^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/);
-    if (!match) return { root: value, segments: [] };
-    const [, server, share, rest = ""] = match;
-    return {
-      root: `//${server}/${share}`,
-      segments: rest.split("/").filter(Boolean),
-    };
-  }
-
-  if (/^[A-Za-z]:\//.test(value)) {
-    return {
-      root: `${value.slice(0, 2)}/`,
-      segments: value.slice(3).split("/").filter(Boolean),
-    };
-  }
-
-  if (value.startsWith("/")) {
-    return {
-      root: "/",
-      segments: value.slice(1).split("/").filter(Boolean),
-    };
-  }
-
-  return {
-    root: "",
-    segments: value.split("/").filter(Boolean),
-  };
-}
-
-function collapsePathSegments(root: string, segments: string[]): string[] {
-  const collapsed: string[] = [];
-
-  for (const segment of segments) {
-    if (!segment.length || segment === ".") continue;
-
-    if (segment === "..") {
-      if (collapsed.length > 0 && collapsed[collapsed.length - 1] !== "..") {
-        collapsed.pop();
-        continue;
-      }
-      if (!root.length) {
-        collapsed.push("..");
-      }
-      continue;
-    }
-
-    collapsed.push(segment);
-  }
-
-  return collapsed;
-}
-
-export function normalizePath(value: string): string {
-  const normalizedInput = normalizeSeparators(value);
-  if (!normalizedInput.length) return "";
-
-  const collapsed = normalizedInput.startsWith("//")
-    ? `//${normalizedInput.slice(2).replace(/\/+/g, "/")}`
-    : normalizedInput.replace(/\/+/g, "/");
-  const normalizedDrivePrefix = collapsed.replace(/^\/([A-Za-z]:)(?=\/|$)/, "$1");
-
-  if (/^[A-Za-z]:$/.test(normalizedDrivePrefix)) return `${normalizedDrivePrefix}/`;
-  if (isRootPath(normalizedDrivePrefix)) return normalizedDrivePrefix;
-
-  const { root, segments } = splitNormalizedPath(normalizedDrivePrefix.replace(/\/+$/g, ""));
-  const normalizedSegments = collapsePathSegments(root, segments);
-
-  if (!root.length) return normalizedSegments.join("/");
-  if (!normalizedSegments.length) return root;
-  return root === "/" ? `/${normalizedSegments.join("/")}` : `${root}${root.endsWith("/") ? "" : "/"}${normalizedSegments.join("/")}`;
 }
 
 /** POSIX temp folders: macOS (`/tmp` is `/private/tmp`, `$TMPDIR` is under `/var/folders`) and Linux. */
@@ -141,9 +40,34 @@ export function isSystemTempPath(value: string): boolean {
   return POSIX_TEMP_ROOTS.some((root) => normalized === root || normalized.startsWith(`${root}/`));
 }
 
-export function normalizePathForComparison(value: string): string {
-  const normalized = normalizePath(value);
-  return isWindowsAbsolutePath(normalized) ? normalized.toLowerCase() : normalized;
+/** `normalizePathForComparison` for a folder on this computer: macOS and Windows fold case, Linux does not. */
+export function localPathKey(value: string): string {
+  return normalizePathForComparison(value, rendererHostPlatform());
+}
+
+/** True when both paths name one folder on this computer, however each writer spelled it. */
+export function sameLocalPath(left: string | null | undefined, right: string | null | undefined): boolean {
+  return !!left && !!right && (left === right || localPathKey(left) === localPathKey(right));
+}
+
+const LOCAL_BINDING_PREFIX = "local:";
+
+/**
+ * `OpenProjectBinding.key` as a comparison key. A local key carries a folder
+ * path, which two writers can spell in two ways; a remote key is ids only.
+ */
+export function bindingComparisonKey(key: string): string {
+  return key.startsWith(LOCAL_BINDING_PREFIX)
+    ? `${LOCAL_BINDING_PREFIX}${localPathKey(key.slice(LOCAL_BINDING_PREFIX.length))}`
+    : key;
+}
+
+/** True when both binding keys name one checkout. */
+export function sameBindingKey(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (left === right) return left != null;
+  // Two different remote keys are two checkouts; only local keys carry a path.
+  return !!left?.startsWith(LOCAL_BINDING_PREFIX) && !!right?.startsWith(LOCAL_BINDING_PREFIX)
+    && bindingComparisonKey(left) === bindingComparisonKey(right);
 }
 
 export function normalizePathForWorkspaceComparison(value: string, workspaceRoot?: string | null): string {
@@ -193,4 +117,31 @@ export function remapPathForRename(filePath: string, oldPath: string, newPath: s
     : `${normalizedOldComparable}/`;
   if (!normalizedPathComparable.startsWith(prefix)) return normalizedPath;
   return `${normalizedNew}${normalizedPath.slice(normalizedOld.length)}`;
+}
+
+/**
+ * A map by `OpenProjectBinding.key` that finds one checkout however its folder
+ * is spelled. Reading it back gives each key as it was last set, never the
+ * folded comparison key, which names no folder on a disk that keeps case.
+ */
+export class BindingKeyMap<V> implements ReadonlyMap<string, V> {
+  readonly #byComparisonKey = new Map<string, [key: string, value: V]>();
+
+  get size(): number { return this.#byComparisonKey.size; }
+  get(key: string): V | undefined { return this.#byComparisonKey.get(bindingComparisonKey(key))?.[1]; }
+  has(key: string): boolean { return this.#byComparisonKey.has(bindingComparisonKey(key)); }
+  set(key: string, value: V): this {
+    this.#byComparisonKey.set(bindingComparisonKey(key), [key, value]);
+    return this;
+  }
+  delete(key: string): boolean { return this.#byComparisonKey.delete(bindingComparisonKey(key)); }
+  clear(): void { this.#byComparisonKey.clear(); }
+
+  entries() { return this.#byComparisonKey.values(); }
+  keys() { return new Map(this.entries()).keys(); }
+  values() { return new Map(this.entries()).values(); }
+  [Symbol.iterator]() { return this.entries(); }
+  forEach(visit: (value: V, key: string, map: ReadonlyMap<string, V>) => void): void {
+    for (const [key, value] of this.entries()) visit(value, key, this);
+  }
 }

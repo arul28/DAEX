@@ -524,26 +524,49 @@ func buildWorkRootSessionPresentation(
     now: now
   )
   let displaySessionIds = Set(displaySessions.map(\.id))
-  let spawnIndex = organization == .byLane
-    ? workIndexNestedSubagents(
+  // Compute full subagent nesting in `.byLane`, or outside `.byLane` only when
+  // at least one Lead is visible so Leads keep live crew marks (active rings,
+  // counts, needs-you/failed badges) while visual row nesting stays `.byLane`-only.
+  let leadIds = organization == .byLane
+    ? Set<String>()
+    : Set(displaySessions.lazy.filter(\.isLead).map(\.id))
+  let fullSpawnIndex: WorkSpawnNestingIndex
+  if organization == .byLane || !leadIds.isEmpty {
+    fullSpawnIndex = workIndexNestedSubagents(
       sessions: displaySessions,
       chatSummaries: chatSummaries,
       now: now,
       visibleParentIds: displaySessionIds
     )
-    : WorkSpawnNestingIndex.empty
+  } else {
+    fullSpawnIndex = .empty
+  }
+  let spawnIndex = organization == .byLane ? fullSpawnIndex : WorkSpawnNestingIndex.empty
   let shellFiling = workAttachedShellGroupsByParentId(
     sessions: displaySessions,
     nestedChildToRootParentId: spawnIndex.nestedChildToRootParentId,
     chatSummaries: chatSummaries,
     now: now
   )
-  let subagentMarkByParentId = workNestedSubagentMarks(
-    from: spawnIndex,
-    sessions: displaySessions,
-    chatSummaries: chatSummaries,
-    now: now
-  )
+  let subagentMarkByParentId: [String: WorkNestedSubagentMark]
+  if organization == .byLane {
+    subagentMarkByParentId = workNestedSubagentMarks(
+      from: fullSpawnIndex,
+      sessions: displaySessions,
+      chatSummaries: chatSummaries,
+      now: now
+    )
+  } else if leadIds.isEmpty {
+    subagentMarkByParentId = [:]
+  } else {
+    subagentMarkByParentId = workNestedSubagentMarks(
+      from: fullSpawnIndex,
+      sessions: displaySessions,
+      chatSummaries: chatSummaries,
+      onlyParentIds: leadIds,
+      now: now
+    )
+  }
   // Nested subagents (listed nowhere; the parent row carries their mark) and
   // every filed shell, archived ones included: those are filed under their
   // chat but not listed, so they must not surface as top-level rows either.

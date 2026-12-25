@@ -101,12 +101,12 @@ import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
 import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudTierId } from "../../../shared/cloudTiers";
-import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
+import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
-import { CLOUD_AUTO_SIZE } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_AUTO_SIZE_STEPS } from "../../../../../account-directory/src/cloud/contract";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
@@ -306,6 +306,23 @@ export class CloudDeclined extends AdeExpectedError {
 /** Where a person starts a lane on ADE Cloud when the caller has no chat to ask in. */
 const CLOUD_LANE_PERSON_PLACE =
   `Start it in the ${BRAND.NAME} app (pick ${BRAND.CLOUD_NAME} under Run on in a new chat), or ask for it in a ${BRAND.NAME} chat, where ${BRAND.NAME} can ask you.`;
+
+/**
+ * The sizes ADE may move a default-size launch to by itself
+ * (`CLOUD_AUTO_SIZE_STEPS`), with the catalog's rate for each, for the card
+ * that starts it; null when no step starts at its size. No full stop.
+ */
+function moveUpWords(startSize: CloudTierId, catalog: CloudCatalog, words: CloudUnitWords): string | null {
+  const steps = CLOUD_AUTO_SIZE_STEPS.slice(Math.max(0, CLOUD_AUTO_SIZE_STEPS.findIndex((step) => step.from === startSize)));
+  if (steps[0]?.from !== startSize) return null;
+  const said = steps.map((step) => {
+    const size = cloudTier(catalog, step.to) ?? catalog.sizes.find((entry) => entry.id === step.to) ?? null;
+    const name = isCloudTierId(step.to) ? cloudTier(catalog, step.to)?.label ?? step.toLabel : `a ${step.toLabel} computer`;
+    return { step, name: `${name} (it ${size ? cloudTierRateLabel(size, words) : "uses more credits"})` };
+  });
+  const [first, ...later] = said;
+  return `If this repository's setup needs more than ${first!.step.fromMemoryGb} GB, ${BRAND.NAME} uses ${first!.name} instead${later.map(({ step, name }) => `, or ${name} if it needs more than ${step.fromMemoryGb} GB`).join("")}`;
+}
 
 /**
  * A chat an Auto or full-auto chat starts on DAEX Cloud with no access mode
@@ -1235,8 +1252,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new AdeExpectedError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex chat create --machine cloud) or the lane alone (daex lanes create --machine cloud).`, "user");
       }
       // No size asked for: the size the person saved for new lanes, then Small.
-      // That is ADE's default for this launch, so a Small may move to Medium
-      // when its setup needs more memory (`CLOUD_AUTO_SIZE`); a size asked for stays.
+      // That is ADE's default for this launch, so ADE may move it up when its
+      // setup needs more memory (`CLOUD_AUTO_SIZE_STEPS`); a size asked for stays.
       const askedSize = record(asked.cloud).sizeId;
       // A Mac only when this start asks for one (`os: "mac"`, `--os mac`): a saved
       // Mac default is never read here, so agents, automations and the CLI start Linux.
@@ -1293,8 +1310,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const savedSize = saved?.cloud?.sizeId;
       const startSize = isCloudTierId(savedSize) ? savedSize : sizeId;
       const startChoice = saved ? saved.cloud?.sizeChoice ?? "picked" : launch.cloud!.sizeChoice!;
-      // The one step a default Small may take, said before the yes (it may also start there, for a repository that needed it).
-      const mayMoveUp = startChoice === "default" && startSize === CLOUD_AUTO_SIZE.from;
       const startsLaneOnly = saved ? saved.kind === "lane" : laneOnly;
       // A retry starts again as what it was: a Mac stays a Mac.
       const startsMac = saved ? saved.cloud?.os === "mac" : mac;
@@ -1417,18 +1432,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (!tier) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
       const kind: CloudMachineKind = tier.type === "vm" ? "vm" : "box";
       const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
-      // The size a default Small may move to, in the catalog's own words (Medium uses hours, Small none).
-      const moveUpTier = mayMoveUp ? cloudTier(catalog, CLOUD_AUTO_SIZE.to) : null;
       const words = cloudUnitWords(account);
-      const moveUpRate = moveUpTier ? cloudTierRateLabel(moveUpTier, words) : null;
+      // The steps a default size may take, said before the yes (it may also start at one, for a repository that needed it).
+      const moveUp = startChoice === "default" ? moveUpWords(startSize, catalog, words) : null;
       const linuxSpecsLine = `${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB).${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
-      const linuxDetailLine = mayMoveUp
-        ? `If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, ${BRAND.NAME} uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead.`
-        : null;
+      const linuxDetailLine = moveUp ? `${moveUp}.` : null;
       const yes = await approve(approval, {
         action: "spend",
         title: `Start a lane on ${BRAND.CLOUD_NAME}`,
-        body: `${targetPrefix}${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${mayMoveUp ? ` If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, DAEX uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead and remembers that.` : ""}`,
+        body: `${targetPrefix}${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${moveUp ? ` ${moveUp}, and remembers that.` : ""}`,
         confirm: "Start it",
         newMachine: true,
         launchId: launchId || null,

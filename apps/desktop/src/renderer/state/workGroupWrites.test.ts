@@ -254,6 +254,33 @@ describe("createWorkGroupWriter", () => {
     expect(useAppStore.getState().sessionsCacheByProject[studio.key]?.[0]?.workGroup).toEqual(group("second"));
   });
 
+  it.each([
+    ["a local tab while another machine's copy with the same folder is in front", {
+      kind: "local", key: "/repo", rootPath: "/repo", displayName: "repo",
+    } as OpenProjectBinding, "/repo"],
+    ["a tab behind an Upstream chat that has its key", studio, studio.key],
+  ])("changes the rows of %s", (_label, owner, key) => {
+    // The root store has the studio's copy in front, also at "/repo".
+    useAppStore.setState({ project: { rootPath: "/repo", displayName: "repo", baseRef: "main" } });
+    const rows = { [key]: [chat("own", group("start"))] };
+    const open = (on: OpenProjectBinding) => {
+      const store = createProjectAppStore({ rootPath: on.rootPath, displayName: "repo", baseRef: "main" }, on, { register: false });
+      registerProjectSurfaceStore(on.key, store);
+      store.setState({ sessionsCacheByProject: rows });
+      return store;
+    };
+    const tab = open(owner);
+    const front = open(studio);
+    try {
+      keepWorkGroups(front, new Map([["own", group("next")]]), { projectStateKey: key, binding: owner });
+      expect(tab.getState().sessionsCacheByProject[key]?.[0]?.workGroup).toEqual(group("next"));
+    } finally {
+      releaseProjectAppStore(front, studio);
+      releaseProjectAppStore(tab, owner);
+      useAppStore.setState({ project: null });
+    }
+  });
+
   it("shows a change on its way in a page that opens meanwhile, over what its first read says", async () => {
     const slow = deferred();
     const moved = openTab().move(group("next"), async () => { await slow.promise; throw new Error("offline"); });

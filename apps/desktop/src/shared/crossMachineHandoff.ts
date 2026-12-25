@@ -16,6 +16,7 @@ import type {
   RemoteRuntimeHandoffStoragePreflightResult,
 } from "./types";
 import { BRAND } from "./brand";
+import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
 
 /**
  * The code a destination's definitive return refusal carries (it never
@@ -313,7 +314,7 @@ export function isHostedRepositoryOrigin(origin: string | null | undefined): ori
 }
 
 /** The fields of a registered project that say which checkout is the one in use. */
-export type RegisteredCheckoutRank = {
+export type RegisteredCheckoutRank = LinkedWorktreeFlags & {
   lastOpenedAt?: number | null;
   /** "system" is a folder something ran ADE in, not one the person opened. */
   catalogVisibility?: "recent" | "system" | null;
@@ -338,11 +339,12 @@ export type RegisteredCheckoutRank = {
  * machine often registers a repository several times (a moved checkout, release
  * copies in a temp folder, another tool's worktrees), and every caller that
  * routes by repository must land on the same one: a folder that is there beats
- * one that is gone, the repository's main folder beats another copy of it, a
- * project the person opened beats one ADE registered on its own, then the most
- * recently opened wins, then registry order. A folder that is
- * gone still wins when nothing else matches, so the caller hears why it can't
- * be opened (an unplugged drive) instead of "not found".
+ * one that is gone, a real checkout beats a Git worktree registered as a
+ * project, the repository's main folder beats another copy of it, a project the
+ * person opened beats one ADE registered on its own, then the most recently
+ * opened wins, then registry order. A folder that is gone still wins when
+ * nothing else matches, so the caller hears why it can't be opened (an
+ * unplugged drive) instead of "not found".
  *
  * `candidates` are the records that already match the repository.
  */
@@ -366,6 +368,8 @@ export function pickCtoCheckout<T extends RegisteredCheckoutRank>(candidates: re
 function checkoutOutranks(candidate: RegisteredCheckoutRank, current: RegisteredCheckoutRank): boolean {
   const candidatePresent = candidate.exists !== false;
   if (candidatePresent !== (current.exists !== false)) return candidatePresent;
+  const candidateWorktree = isLinkedWorktree(candidate);
+  if (candidateWorktree !== isLinkedWorktree(current)) return !candidateWorktree;
   if ((candidate.isMain === true) !== (current.isMain === true)) return candidate.isMain === true;
   const candidateOpened = candidate.catalogVisibility !== "system";
   if (candidateOpened !== (current.catalogVisibility !== "system")) return candidateOpened;

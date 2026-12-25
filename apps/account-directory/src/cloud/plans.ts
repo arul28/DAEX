@@ -182,6 +182,10 @@ export const smallestSizeWith = (type: CloudComputerType, memoryGb: number): Clo
   CLOUD_SIZES.filter((size) => size.type === type && size.memoryGb >= memoryGb && !isLegacySize(size))
     .sort((a, b) => a.memoryGb - b.memoryGb || a.cpu - b.cpu)[0] ?? null;
 
+/** The sizes of a kind apps list whose disk grows to at least `diskGb`, smallest first: what a refusal may tell the person to pick. */
+export const offeredSizesHolding = (type: CloudComputerType, diskGb: number): CloudSize[] =>
+  CLOUD_SIZES.filter((size) => size.type === type && size.offered && size.diskMaxGb >= diskGb);
+
 /** One of the four sizes of the main list by its id (`small`…`xlarge`), or null. */
 export function cloudSizeForTier(tier: unknown): CloudSize | null {
   return typeof tier === "string" ? CLOUD_SIZES.find((size) => size.tier === tier) ?? null : null;

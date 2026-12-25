@@ -5668,6 +5668,7 @@ export function createMultiProjectRpcRequestHandler(
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
       const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
+      const requestedAt = Date.now();
       // Propagate the parent's Workstream Group (or auto-plan one for a
       // cross-machine spawn) so parent and remote child share the exact same
       // group id instead of splitting into duplicate groups.
@@ -5817,6 +5818,7 @@ export function createMultiProjectRpcRequestHandler(
             machineName: answer.machine.name,
             ...(spawned.spawnKind === "peer" ? { peer: true as const } : {}),
             wakeToken,
+            requestedAt,
           });
           // Emit `subagent_started` into the parent immediately so desktop and
           // iOS show the remote child card while it runs.
@@ -6021,7 +6023,8 @@ export function createMultiProjectRpcRequestHandler(
         ? getMachineAccountStores(machineProjectLogger).accountUserId()
         : null;
       // Additive: older callers ignore `exists`, `worktreeOf`, `isMain`, `holdsCto`,
-      // `accountProjectId` and `githubRepoId`, and an unknown answer is left out.
+      // `accountProjectId` and `githubRepoId`, and an unknown answer is left out
+      // (`worktreeOf: null` is an answer: the folder is no worktree).
       return withMainFolders(decorated, accountUserId).map((record, index) => {
         const linked = publicProjectRecord(record, accountUserId);
         const sharedName = projectRecords?.name(record) ?? null;
