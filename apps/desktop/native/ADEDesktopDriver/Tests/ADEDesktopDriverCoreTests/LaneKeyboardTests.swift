@@ -144,7 +144,7 @@ final class LaneKeyboardTests: XCTestCase {
         [laneA, laneB].forEach { place($0, isPrimary: true) }
         let sheet = Self.window(), users = Self.window(), usersSheet = Self.window(), palette = Self.window()
         ofA.setAccessibilityChildren([Self.sheetElement(of: sheet)])
-        // The user dragged a window onto the display. No lane holds it.
+        // The user dragged a window onto the display.
         users.setAccessibilityChildren([Self.sheetElement(of: usersSheet)])
         NSApplication.shared.setAccessibilityWindows([ofA, ofB, users, palette])
         entries = [
@@ -157,46 +157,72 @@ final class LaneKeyboardTests: XCTestCase {
         XCTAssertTrue(runtime.windows.listWindows(laneId: laneA).map(\.id).contains(id(palette)))
         NSApplication.shared.setAccessibilityFocusedWindow(sheet)
         assertRefusesEveryCommand(of: laneB)
-        for (sheet, window) in [(sheet, ofA), (usersSheet, users)] {
+        func assertHangs(_ sheet: NSWindow, from window: NSWindow, line: UInt = #line) {
             let byId = runtime.windows.window(withId: id(sheet))
-            XCTAssertEqual(byId?.sheetOf, id(window))
-            XCTAssertNotNil(byId.flatMap { runtime.windows.axWindow(for: $0) }, "observe cannot read it")
+            XCTAssertEqual(byId?.sheetOf, id(window), line: line)
+            XCTAssertNotNil(byId.flatMap { runtime.windows.axWindow(for: $0) }, "observe cannot read it", line: line)
             // A release moves the windows of an app when nobody watches it any more.
-            XCTAssertEqual(runtime.windows.listWindows(pid: getpid()).first { $0.id == id(sheet) }?.sheetOf, id(window))
+            let listed = runtime.windows.listWindows(pid: getpid()).first { $0.id == id(sheet) }
+            XCTAssertEqual(listed?.sheetOf, id(window), line: line)
         }
+        assertHangs(sheet, from: ofA)
+        // A key that names no target stays in the window of the lane: the sheet of the
+        // user is no dialog of it.
+        entries.insert(entries.removeLast(), at: 0)
+        XCTAssertEqual(DriverRuntime.keyTarget(in: runtime.windows.listWindows(laneId: laneB))?.id, id(ofB))
+        XCTAssertEqual(DriverRuntime.keyTarget(in: runtime.windows.listWindows(laneId: laneA))?.id, id(sheet))
+        // No lane needs to hold a window of the app.
+        [ofA, ofB].forEach { runtime.windows.ownership.unpark(windowId: $0.windowNumber) }
+        assertHangs(usersSheet, from: users)
         // The claim picker lists every app of the Mac, and asks none for its sheets.
         XCTAssertNil(runtime.windows.listWindows().first { $0.id == id(sheet) }?.sheetOf)
     }
 
     /// The app of two lanes was watched for the last one only. When that lane let go of
     /// it, nobody parked the next windows of the other lane.
-    func testTheWatchOfAnAppGoesToALaneThatStillHoldsAWindow() {
-        [laneA, laneB].forEach { place($0, isPrimary: true) }
-        let users = Self.window(), pid = getpid()
-        entries.append(entry(users, at: CGPoint(x: 0, y: 500)))
-        let tracker = runtime.windows.newWindows
+    func testTheWatchOfAnAppGoesToALaneThatStillHoldsAWindow() throws {
+        let laneC = "lane-c", ofC = Self.window(), users = Self.window(), pid = getpid()
+        entries += [entry(ofC, at: CGPoint(x: 700, y: 500)), entry(users, at: CGPoint(x: 0, y: 500))]
+        let windows = runtime.windows, tracker = windows.newWindows
+        func hold(_ window: NSWindow, by lane: String) throws {
+            _ = try windows.ownership.park(laneId: lane, windowId: window.windowNumber, bundleId: nil, singleInstance: false)
+        }
+        try hold(ofC, by: laneC)
         func newWindows() -> [UInt32] {
             let all = entries.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
             return tracker.candidates(
                 pid: pid, current: all, unowned: Set(all.filter { runtime.windows.ownership.owner(ofWindow: Int($0)) == nil })
             )
         }
-        for release in [{ [self] in runtime.windows.clearPlacement(laneId: laneB) },
-                        { [self] in _ = runtime.windows.release(windowId: id(ofB)) }] {
+        // A lane can take back an app that it launched while another lane has a window of it.
+        for (isLaunched, isRelease) in [(false, false), (false, true), (true, true)] {
+            [laneA, laneB, laneC].forEach { place($0, isPrimary: true) }
+            try hold(ofB, by: laneB)
             tracker.unwatch(pid: pid)
-            tracker.watch(pid: pid, laneId: laneA, launched: false, existing: [id(ofA), id(ofB), id(users)])
-            runtime.windows.startWatching(pid: pid, laneId: laneB, launched: false)
-            XCTAssertEqual(tracker.laneId(forPid: pid), laneB)
+            tracker.watch(pid: pid, laneId: laneA, launched: false, existing: [id(ofA), id(ofB), id(ofC), id(users)])
+            windows.startWatching(pid: pid, laneId: laneB, launched: false)
             XCTAssertEqual(newWindows(), [], "a claim of one window took the others of the user")
+            if isLaunched {
+                windows.launchedApps.record(pid: pid, laneId: laneB, appName: "Demo", bundleId: nil, wasRunningBefore: false)
+                windows.startWatching(pid: pid, laneId: laneB, launched: true)
+            }
             // One that opened just before is not of the other lane either.
-            let latest = Self.window()
-            entries.append(entry(latest, at: CGPoint(x: 400, y: 500)))
-            release()
-            XCTAssertEqual(tracker.laneId(forPid: pid), laneA)
+            entries.append(entry(Self.window(), at: CGPoint(x: 400, y: 500)))
+            if isRelease { windows.release(windowId: id(ofB)) } else { windows.clearPlacement(laneId: laneB) }
+            XCTAssertEqual(tracker.laneId(forPid: pid), laneC, "the last one that took a window")
             XCTAssertEqual(newWindows(), [], "the user keeps the windows that were there")
-            entries.removeLast()
+            let next = Self.window()
+            entries.append(entry(next, at: CGPoint(x: 400, y: 500)))
+            XCTAssertEqual(newWindows(), [id(next)])
+            entries.removeLast(2)
         }
-        runtime.windows.release(windowId: id(ofA))
+        windows.release(windowId: id(ofC))
+        XCTAssertEqual(tracker.laneId(forPid: pid), laneA)
+        // A lane that waits for its first window of the app, and never gets it, has none.
+        var released: WindowControl.ReleaseResult?
+        DispatchQueue.main.async { [self] in released = windows.release(windowId: id(ofA)) }
+        XCTAssertThrowsError(try windows.park(laneId: laneB, windowId: id(users)))
+        XCTAssertNotNil(released, "the release did not run in the wait")
         XCTAssertFalse(tracker.isWatching(pid: pid), "no lane holds a window of it")
     }
 
@@ -234,27 +260,33 @@ final class LaneKeyboardTests: XCTestCase {
         func hit(_ lane: String) -> CGWindowID? { runtime.pointerHit(laneId: lane, at: at)?.windowId }
         try show([(nested, 410), (popover, 400)])
         XCTAssertEqual(hit(laneB), id(ofB))
-        XCTAssertEqual(runtime.pointerHit(laneId: laneB, at: at)?.passed, [id(nested), id(popover)])
+        XCTAssertEqual(runtime.pointerHit(laneId: laneB, at: at)?.isBehindItsApp, true)
         XCTAssertEqual(hit(laneA), id(nested))
         // Its own popover, also when the app finds the one of the other lane in front.
         try show([(popover, 400), (ownPopover, 440)])
         XCTAssertEqual(hit(laneB), id(ownPopover))
         // Below that one, nothing tells whose it is.
         try show([(popover, 440), (ownPopover, 440)])
-        XCTAssertNil(hit(laneB))
+        assertRefusesEveryCommand(of: laneB)
         // An entry of a menu can name only the window below.
         found = [(display.bounds, try axElement(of: ofB))]
         entries.removeAll { $0[kCGWindowNumber as String] as? CGWindowID == id(popover) }
         XCTAssertEqual(hit(laneB), id(ownPopover))
         XCTAssertNil(hit(laneA))
+        // What is at a corner is no answer for the point, and one that names no window
+        // of a lane is none at all. A drag could end in the popover of another lane.
+        for frame in [CGRect(x: 455, y: 130, width: 10, height: 200), .zero] {
+            found[0].frame = frame
+            assertRefusesEveryCommand(of: laneB)
+            assertRefuses("drag", of: laneB, ["from": point(410), "to": point(450)])
+        }
 
         // An app that hangs is not asked again, and the click goes to no window.
         asked = 0
         runtime.windows.stalls.noteStall(pid: getpid())
-        XCTAssertNil(hit(laneB))
-        XCTAssertEqual(asked, 0)
-        // The app of one lane alone is never asked.
-        runtime.windows.ownership.unpark(windowId: ofA.windowNumber)
+        assertRefusesEveryCommand(of: laneB)
+        // Nor is one with no window of another lane on the display.
+        place(laneA, isPrimary: false, on: users.id)
         XCTAssertEqual(hit(laneB), id(ownPopover))
         XCTAssertEqual(asked, 0)
     }
@@ -262,7 +294,6 @@ final class LaneKeyboardTests: XCTestCase {
     // MARK: -
 
     private func assertRefusesEveryCommand(of lane: String, line: UInt = #line) {
-        func point(_ x: Double) -> JSONValue { .object(["x": .double(x), "y": .double(150)]) }
         let at = point(450)
         let commands: [(mode: String, command: String, payload: [String: JSONValue])] = [
             ("accessibility", "click", ["at": at, "count": .int(2)]),
@@ -271,15 +302,21 @@ final class LaneKeyboardTests: XCTestCase {
             ("background", "scroll", ["at": at]),
             ("background", "drag", ["from": at, "to": point(460)]),
         ]
-        for (mode, command, payload) in commands {
-            let request = DriverRequest(id: "1", op: "input", fields: [
-                "laneId": .string(lane), "mode": .string(mode), "command": .string(command), "payload": .object(payload),
-            ])
-            XCTAssertThrowsError(try runtime.input(request), "\(mode) \(command) \(payload)", line: line) {
-                XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.inputLeaseRequired, line: line)
-            }
+        for (mode, command, payload) in commands { assertRefuses(command, of: lane, mode: mode, payload, line: line) }
+    }
+
+    private func assertRefuses(
+        _ command: String, of lane: String, mode: String = "background", _ payload: [String: JSONValue], line: UInt = #line
+    ) {
+        let request = DriverRequest(id: "1", op: "input", fields: [
+            "laneId": .string(lane), "mode": .string(mode), "command": .string(command), "payload": .object(payload),
+        ])
+        XCTAssertThrowsError(try runtime.input(request), "\(mode) \(command) \(payload)", line: line) {
+            XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.inputLeaseRequired, line: line)
         }
     }
+
+    private func point(_ x: Double) -> JSONValue { .object(["x": .double(x), "y": .double(150)]) }
 
     private func axElement(of window: NSWindow) throws -> AXUIElement {
         NSApplication.shared.setAccessibilityFocusedWindow(window)
@@ -292,10 +329,10 @@ final class LaneKeyboardTests: XCTestCase {
         runtime.canMoveKeyboard(of: getpid(), from: runtime.accessibility.keyWindowIds(pid: getpid()), laneId: lane)
     }
 
-    private func place(_ lane: String, isPrimary: Bool = false) {
+    private func place(_ lane: String, isPrimary: Bool = false, on displayId: CGDirectDisplayID = 1) {
         runtime.windows.setPlacement(
             laneId: lane, placement: DisplayPlacement(origin: .zero, width: 1000, height: 800, scale: 1),
-            displayId: display.id, isPrimaryDisplay: isPrimary
+            displayId: displayId, isPrimaryDisplay: isPrimary
         )
     }
 

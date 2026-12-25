@@ -396,8 +396,12 @@ final class AccessibilityDriverTests: XCTestCase {
         native.front = native.windowElement
         native.window.setAccessibilityParent(popover.contentView)
         assertKeyboardRefused { try native.click {} }
-        native.passed = [service]
+        native.isBehindItsApp = true
         assertLeftToThePointer(native)
+        // What covers the field in its own window takes that click.
+        native.window.setAccessibilityParent(below.contentView)
+        assertKeyboardRefused { try native.click {} }
+        native.window.setAccessibilityParent(popover.contentView)
         native.pointerWindow = behind
         assertKeyboardRefused { try native.click {} }
         XCTAssertEqual(native.field.presses, 0)
@@ -637,8 +641,8 @@ private final class WebKitWindow {
     /// The window that the caller's pointer click goes to.
     var pointerWindow: CGWindowID? = 1
     var onScreen: Set<CGWindowID> = []
-    /// The windows of the app that the pointer click goes past.
-    var passed: Set<CGWindowID> = []
+    /// Whether the pointer click goes past another window of the app.
+    var isBehindItsApp = false
     /// False while something else in the window keeps the keyboard.
     var pageTakesFocus = true
     let windowElement: AXUIElement, element: AXUIElement
@@ -680,7 +684,7 @@ private final class WebKitWindow {
 
     func click(_ makeKeyWindow: (() -> Void)?) throws {
         try driver.click(element, record: record, makeKeyWindow: makeKeyWindow) { [unowned self] _ in
-            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, drawnBy: drawnBy, passed: passed) }
+            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, drawnBy: drawnBy, isBehindItsApp: isBehindItsApp) }
         }
     }
 

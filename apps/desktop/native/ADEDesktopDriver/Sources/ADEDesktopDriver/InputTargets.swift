@@ -18,9 +18,12 @@ extension DriverRuntime {
         if let openSavePanel = visible.last(where: { WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }) {
             return openSavePanel
         }
+        // Every app on the display of a Cloud Mac is listed: the sheet of one that the
+        // lane does not hold gets no key that names no target.
+        let held = Set(laneWindows.filter { $0.laneId != nil }.map(\.id))
         return visible.last {
             $0.layer >= WindowLayerPolicy.modalPanel
-                || $0.sheetOf != nil
+                || $0.sheetOf.map(held.contains) == true
         } ?? laneWindows.first
     }
 
@@ -63,23 +66,27 @@ extension DriverRuntime {
         }
     }
 
-    /// Whether a window that a lane does not list, such as a popover or a menu, is of
-    /// another lane, which holds the window that it belongs to. Nil when the app does not
-    /// tell. Only an app with a window of another lane is asked.
+    /// Whether a window that a lane does not list (`listed`), such as a popover or a menu,
+    /// is of another lane, which holds the window that it belongs to. The app is asked
+    /// only when it has a window of another lane on the same display. Throws when the app
+    /// does not tell: the click could go to the wrong lane.
     func isOfAnotherLane(
-        _ window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow], laneId: String
-    ) -> Bool? {
-        guard windows.windowHolds(ofApp: window.pid).contains(where: { $0.laneId != laneId }) else { return false }
+        _ window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow],
+        laneId: String, listed: Set<CGWindowID>
+    ) throws -> Bool {
         if windows.isHeldByAnotherLane([window.windowId], than: laneId) { return true }
-        guard !windows.stalls.isStalled(pid: window.pid) else { return nil }
-        guard let ids = accessibility.windowIds(around: window, at: point) else {
-            windows.noteStall(pid: window.pid, during: "telling whose popover is at a point")
-            return nil
+        guard windows.sharesApp(window.pid, onDisplayOf: laneId) else { return false }
+        // This read notes an app that hangs, and does not ask it again for a while.
+        if windows.axWindowElements(pid: window.pid) != nil {
+            let ids = accessibility.windowIds(around: window, at: point, rows: rows)
+            if windows.isHeldByAnotherLane(ids, than: laneId) { return true }
+            if !listed.isDisjoint(with: ids) { return false }
         }
-        // What a window in front of this one belongs to says nothing about this one.
-        guard ids.contains(window.windowId)
-                || WindowHitTest.passed(by: window, at: point, in: rows).isDisjoint(with: ids) else { return nil }
-        return windows.isHeldByAnotherLane(ids, than: laneId)
+        let appName = NSRunningApplication(processIdentifier: window.pid)?.localizedName ?? "The app"
+        throw DriverError(
+            code: DriverErrorCode.inputLeaseRequired,
+            message: "\(appName) does not tell which window the menu or panel at (\(Int(point.x)), \(Int(point.y))) belongs to, and another lane has a window of it on this display too. Try again, or ask for the lease and repeat with --real."
+        )
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {

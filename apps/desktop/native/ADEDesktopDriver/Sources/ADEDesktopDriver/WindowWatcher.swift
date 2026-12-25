@@ -51,17 +51,17 @@ extension WindowControl {
     }
 
     /// Ends a lane's watch of an app that it holds no window of any more. A watch
-    /// names one lane only: another lane that still holds a window of the app gets
-    /// it, the last one that took a window first.
+    /// names one lane only: another lane that still holds a window of the app gets it.
     func stopWatching(pid: pid_t, forLane laneId: String) {
-        guard newWindows.laneId(forPid: pid) == laneId else { return }
-        let next = windowHolds(ofApp: pid).filter { $0.laneId != laneId }.max { $0.holdSerial < $1.holdSerial }
-        // No other lane can hold a window of an app that this one launched.
-        guard let next, !newWindows.isLaunched(pid: pid) else { return stopWatching(pid: pid) }
-        startWatching(pid: pid, laneId: next.laneId, launched: false)
         lock.lock()
-        defer { lock.unlock() }
         offLaneWindows = offLaneWindows.filter { $0.value.pid != pid || $0.value.laneId != laneId }
+        lock.unlock()
+        guard newWindows.laneId(forPid: pid) == laneId else { return }
+        // An app that the lane launched ends with the lane.
+        guard !newWindows.isLaunched(pid: pid), let next = lastHolder(ofApp: pid, besides: laneId) else {
+            return stopWatching(pid: pid)
+        }
+        startWatching(pid: pid, laneId: next, launched: false)
     }
 
     private func installObserver(pid: pid_t) {

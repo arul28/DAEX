@@ -67,13 +67,12 @@ public enum WindowHitTest {
         }
     }
 
-    /// The windows of the same app in front of a window at a point. A background event
-    /// for that window goes past them, because they are not of its lane.
-    public static func passed(
-        by window: WindowHitCandidate, at point: CGPoint, in rows: [WindowServerRow]
-    ) -> Set<UInt32> {
-        Set(rows.prefix { $0.windowId != window.windowId }
-            .filter { $0.pid == window.pid && $0.frame.contains(point) }.map(\.windowId))
+    /// Whether another window of the same app is in front of a window at a point. The app
+    /// finds what is in that one, and a background event can go past it.
+    public static func isBehindItsApp(
+        _ window: WindowHitCandidate, at point: CGPoint, in rows: [WindowServerRow]
+    ) -> Bool {
+        rows.prefix { $0.windowId != window.windowId }.contains { $0.pid == window.pid && $0.frame.contains(point) }
     }
 
     /// Where keys go: the frontmost window of the lane, or nil for none.

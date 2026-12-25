@@ -186,8 +186,9 @@ struct PointerHit {
     let onScreen: Set<CGWindowID>
     /// The process that draws the window at the point.
     let drawnBy: pid_t
-    /// The windows of its app that the click goes past; see `WindowHitTest.passed`.
-    var passed: Set<CGWindowID> = []
+    /// Whether the click goes past another window of its app, such as the popover of
+    /// another lane. See `WindowHitTest.isBehindItsApp`.
+    var isBehindItsApp = false
 }
 
 /// One walk's attribute reads: a memory of whether any read timed out, and
@@ -710,46 +711,50 @@ final class AccessibilityDriver {
     /// the app does not tell, also when it stops answering on the way: a popover with
     /// no known window can be of any lane.
     func keyWindowIds(pid: pid_t) -> [CGWindowID] {
-        guard let key = focusedWindow(pid: pid), AXWindowBridge.windowId(of: key) != nil else { return [] }
-        return Self.windowIds(from: key) ?? []
+        guard let key = focusedWindow(pid: pid) else { return [] }
+        let ids = Self.windowIds(from: key)
+        return ids.first == AXWindowBridge.windowId(of: key) ? ids : []
     }
 
     /// The windows that a window belongs to, itself included. The window server does not
     /// tell whose popover or menu it is, so its app is asked what is in it. The app
-    /// finds only its front window at a point, and another one that covers the point
-    /// leaves a corner free, or hides the whole window. When no point shows the window,
-    /// this answers for the point itself: a menu can name only the window below. Nil when
-    /// the app does not answer.
-    func windowIds(around window: WindowHitCandidate, at point: CGPoint) -> [CGWindowID]? {
-        let deadline = Date().addingTimeInterval(AXTimeouts.dialogButtonSearch)
-        // An app that hangs costs one short timeout here, and not one for each point.
-        var reader = AXWalkReader(deadline: deadline)
-        _ = reader.string(Self.shortReadApp(window.pid), kAXRoleAttribute)
-        guard !reader.timedOut else { return nil }
-        // Inside the round corners and the arrow of a popover, where its app finds nothing.
-        let inner = window.frame.insetBy(dx: min(20, window.frame.width / 2), dy: min(20, window.frame.height / 2))
-        let corners = [inner.minX, inner.maxX].flatMap { x in [inner.minY, inner.maxY].map { CGPoint(x: x, y: $0) } }
-        var atPoint: [CGWindowID]?
-        for point in [point] + corners {
-            guard Date() < deadline else { return nil }
-            guard let found = hitTest(window.pid, point) else { continue }
-            guard let ids = Self.windowIds(from: found) else { return nil }
-            if ids.contains(window.windowId) { return ids }
-            atPoint = atPoint ?? ids
+    /// finds only its front window at a point: another one that covers the point leaves
+    /// a corner free, or hides the whole window. What is at the point also counts when
+    /// it does not name the window, because a menu can name only the window below. Empty
+    /// when the app does not tell in time.
+    func windowIds(
+        around window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
+    ) -> [CGWindowID] {
+        // The time of one short timeout: an app that hangs at one point is not asked again.
+        let deadline = Date().addingTimeInterval(TimeInterval(AXTimeouts.walkRead))
+        func ids(at point: CGPoint) -> [CGWindowID] {
+            guard Date() < deadline, let found = hitTest(window.pid, point) else { return [] }
+            return Self.windowIds(from: found, deadline: deadline)
         }
-        return atPoint ?? []
+        let atPoint = ids(at: point)
+        if atPoint.contains(window.windowId) { return atPoint }
+        // Inside the round corners and the arrow of a popover, where its app finds nothing.
+        let inner = window.frame.insetBy(dx: min(20, window.frame.width / 4), dy: min(20, window.frame.height / 4))
+        for corner in [inner.minX, inner.maxX].flatMap({ x in [inner.minY, inner.maxY].map { CGPoint(x: x, y: $0) } }) {
+            let atCorner = ids(at: corner)
+            if atCorner.contains(window.windowId) { return atCorner }
+        }
+        // What is in a window in front says nothing about this one.
+        return WindowHitTest.isBehindItsApp(window, at: point, in: rows) ? [] : atPoint
     }
 
     /// The window of an element, then the windows that it belongs to: a popover or a
-    /// sheet names the window that it hangs from, which can be a popover too. A few
-    /// steps reach the last one, and a wrong tree can lead back to its start. Nil after
-    /// one short timeout.
-    private static func windowIds(from element: AXUIElement) -> [CGWindowID]? {
-        var reader = AXWalkReader(deadline: Date().addingTimeInterval(AXTimeouts.dialogButtonSearch))
+    /// sheet names the window that it hangs from, which can be a popover too. Each menu
+    /// of a menu is two steps, and a wrong tree can lead back to its start. Empty when
+    /// the app does not answer in time.
+    private static func windowIds(
+        from element: AXUIElement, deadline: Date = Date().addingTimeInterval(AXTimeouts.dialogButtonSearch)
+    ) -> [CGWindowID] {
+        var reader = AXWalkReader(deadline: deadline)
         AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
         var ids = AXWindowBridge.windowId(of: element).map { [$0] } ?? []
         var step = [element], seen = Set(step)
-        for _ in 0..<4 {
+        for _ in 0..<10 where !step.isEmpty {
             var next: [AXUIElement] = []
             for node in step {
                 for attribute in [kAXParentAttribute, kAXWindowAttribute, kAXTopLevelUIElementAttribute] {
@@ -759,7 +764,7 @@ final class AccessibilityDriver {
                     AXUIElementSetMessagingTimeout(owner, AXTimeouts.walkRead)
                     next.append(owner)
                 }
-                guard !reader.timedOut, !reader.outOfTime else { return nil }
+                guard !reader.timedOut, !reader.outOfTime else { return [] }
             }
             for id in next.compactMap(AXWindowBridge.windowId(of:)) where !ids.contains(id) { ids.append(id) }
             step = next
@@ -1058,9 +1063,10 @@ final class AccessibilityDriver {
             // some of the app's own, such as the one of Siri beside a text field.
             // Only the window that the pointer click goes to tells what covers.
             var drawnBy = Self.windowId(around: found, onScreen: front.onScreen) ?? record.windowId
-            if let id = drawnBy, front.passed.contains(id) {
+            if front.isBehindItsApp, drawnBy != front.windowId {
                 // The app finds only its front window there, such as the popover of
-                // another lane, and the click goes past that to the one below.
+                // another lane, and the click goes past that to the one below. An
+                // entry of a menu names the window that the menu belongs to.
                 drawnBy = record.windowId
             } else if !Self.isInside(found, element) {
                 return false
@@ -1091,8 +1097,8 @@ final class AccessibilityDriver {
             guard let node = current else { return nil }
             if let id = AXWindowBridge.windowId(of: node) {
                 guard !rows.contains(where: { $0.windowId == id }),
-                      WindowHitTest.passed(by: panel, at: point, in: rows).isEmpty
-                        || Self.windowIds(from: node)?.contains(panel.windowId) == true else { return nil }
+                      !WindowHitTest.isBehindItsApp(panel, at: point, in: rows)
+                        || Self.windowIds(from: node).contains(panel.windowId) else { return nil }
                 return id
             }
             AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)

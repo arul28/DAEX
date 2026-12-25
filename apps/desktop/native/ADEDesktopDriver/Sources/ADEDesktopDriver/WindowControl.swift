@@ -194,6 +194,8 @@ final class WindowControl {
     /// `LanePlacement`: a park compares it across its wait.
     private var placementGenerations: [String: UInt64] = [:]
     private var nextPlacementGeneration: UInt64 = 1
+    /// The windows that a park waits for. Their lane does not have them yet.
+    private var parking: Set<CGWindowID> = []
     let lock = NSRecursiveLock()
     /// Each app's sheets, kept while it shows the same windows. See `knownSheets`.
     private var sheetMaps: [pid_t: SheetMap] = [:]
@@ -347,7 +349,7 @@ final class WindowControl {
         // The apps a lane launched or holds a window of: only theirs are
         // listed at a panel layer. See `WindowLayerPolicy`. The watch alone does not
         // tell: it can end while a lane still holds a window of the app.
-        let lanePids = Set(newWindows.watchedPids.keys).union(windowHolds(in: raw).map(\.pid))
+        let lanePids = Set(newWindows.watchedPids.keys).union(Self.apps(of: ownership.all, in: raw).map(\.pid))
         var windows: [DesktopWindow] = []
         // One AX read per app, at most, and only for apps that have an entry the
         // window server says is not on screen. See `axWindowMinimizedState`.
@@ -807,15 +809,36 @@ final class WindowControl {
         return WindowHitCandidate(pid: owner, frame: frame, minimized: false, windowId: id)
     }
 
-    /// The windows of an app that lanes hold.
-    func windowHolds(ofApp pid: pid_t) -> [WindowOwnership] {
-        windowHolds(in: windowInfo([.optionAll, .excludeDesktopElements])).filter { $0.pid == pid }.map(\.hold)
+    /// Whether another lane with the same display holds a window of an app. Only then can
+    /// a popover of the app on that display be of another lane.
+    func sharesApp(_ pid: pid_t, onDisplayOf laneId: String) -> Bool {
+        lock.lock()
+        let displays = displayIds
+        lock.unlock()
+        let others = ownership.all.filter { $0.laneId != laneId && displays[$0.laneId] == displays[laneId] }
+        return !holds(others, ofApp: pid).isEmpty
     }
 
-    /// The windows that lanes hold, each with its app. A hold does not know its app,
-    /// but the window server's entry does.
-    private func windowHolds(in entries: [[String: Any]]) -> [(pid: pid_t, hold: WindowOwnership)] {
-        let holds = Dictionary(uniqueKeysWithValues: ownership.all.map { (UInt32($0.windowId), $0) })
+    /// The lane, besides one, that took a window of an app last and still holds it.
+    func lastHolder(ofApp pid: pid_t, besides laneId: String) -> String? {
+        lock.lock()
+        let taken = ownership.all.filter { $0.laneId != laneId && !parking.contains(CGWindowID($0.windowId)) }
+        lock.unlock()
+        return holds(taken, ofApp: pid).max { $0.holdSerial < $1.holdSerial }?.laneId
+    }
+
+    private func holds(_ holds: [WindowOwnership], ofApp pid: pid_t) -> [WindowOwnership] {
+        guard !holds.isEmpty else { return [] }
+        return Self.apps(of: holds, in: windowInfo([.optionAll, .excludeDesktopElements]))
+            .filter { $0.pid == pid }.map(\.hold)
+    }
+
+    /// The app of each held window. A hold does not know it, but the window server's
+    /// entry does.
+    private static func apps(
+        of holds: [WindowOwnership], in entries: [[String: Any]]
+    ) -> [(pid: pid_t, hold: WindowOwnership)] {
+        let holds = Dictionary(uniqueKeysWithValues: holds.map { (UInt32($0.windowId), $0) })
         guard !holds.isEmpty else { return [] }
         return entries.compactMap { entry in
             guard let hold = (entry[kCGWindowNumber as String] as? UInt32).flatMap({ holds[$0] }),
@@ -1091,10 +1114,15 @@ final class WindowControl {
         }
         windowOrigins[windowId] = origin
         reparkAttempts[windowId] = 0
+        parking.insert(windowId)
         lock.unlock()
 
         let element: AXUIElement
-        switch axWindowWhenReady(for: window) {
+        let ready = axWindowWhenReady(for: window)
+        lock.lock()
+        parking.remove(windowId)
+        lock.unlock()
+        switch ready {
         case .success(let resolved):
             element = resolved
         case .failure(let failure):
@@ -1219,6 +1247,10 @@ final class WindowControl {
                 released.insert(windowId, at: 0)
             }
             log("released \(window.appName) (pid \(pid)) to the user with \(released.count) window(s); lane \(laneId) no longer watches or quits it")
+            // A lane can take a window of the app before this one adopts the app back.
+            if let next = lastHolder(ofApp: pid, besides: laneId) {
+                startWatching(pid: pid, laneId: next, launched: false)
+            }
             emitWindowsChanged(laneId: laneId)
             var now = self.window(withId: windowId) ?? window
             now.laneId = nil
