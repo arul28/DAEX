@@ -492,8 +492,9 @@ type ShellLine = {
 };
 
 function shellWords(lines: string): ShellLine {
-  // With a here-document, a line that ends with a backslash stays as it is, and counts as text.
-  const command = lines.includes("<<") ? lines : withJoinedShellLines(lines);
+  // A shell joins no lines in a comment and in some here-documents. When the command can have one, the backslash stays,
+  // and the line end after it counts as text.
+  const command = /<<|#/u.test(lines) ? lines : withJoinedShellLines(lines);
   const line: ShellLine = { command, words: [], begins: [], ends: [], marks: shellTextMarks(command).text, text: new Set(), inDoubleQuotes: new Set() };
   const { words, marks } = line;
   const isWindows = process.platform === "win32";
@@ -765,14 +766,14 @@ function namesItsFolder(command: string): boolean {
 }
 
 function folderMovesOf(lines: string): FolderMoves {
-  const command = withJoinedShellLines(lines);
+  const commands = [...new Set([lines, withJoinedShellLines(lines)])];
   // Also without quotes and escapes: `c""d "."."` is `cd ..`.
-  const texts = [command, command.replace(/["'`\\^]/gu, "")];
+  const texts = commands.flatMap((command) => [command, command.replace(/["'`\\^]/gu, "")]);
   return {
     // `cd..` goes up in cmd and PowerShell. A range of git does not: `@{u}..`, `HEAD^..`.
     goesUp: texts.some((text) => /(?:^|[^\w.]|\b(?:cd|chdir|pushd))(?<!@\{[\w./-]+\}|\w[~^]+)\.\.(?!@\{)(?:$|[^\w.])/iu.test(text)),
     namesLink: texts.some((text) => /\$\{?_(?!\w)/u.test(text.replace(PIPELINE_ITEM_BLOCK, " "))),
-    namesFolder: namesItsFolder(command),
+    namesFolder: commands.some(namesItsFolder),
     changes: Math.max(...texts.map((text) =>
       text.match(/(?<![\w%-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)(?![\w-])/giu)?.length ?? 0)),
   };

@@ -489,6 +489,7 @@ describe("Cursor SDK policy", () => {
         `cd -P ${sub} && rm -f $_`, `make -C ${app} && rm -f "\${_}"`, `cd ${sub} && rm -f "$(/bin/pwd)"`, `cd ${sub}; { pwd; } | xargs rm -f`,
         `pushd ${app} | xargs rm -f`, `cd ${app}; cd src; rm -f "$(cd -)"`, `cd ${sub} && rm -f $PWD/`,
         `xargs rm -f <<E\n\tE\ncd ${app}\nE`, `rm -f x >&| cd ${app}`, `a=(cd ${app}); rm -f "\${a[@]}"`, `env -S "rm -f" cd ${app}`,
+        `ls # x\\\n${app}/../notes`, `: # x\\\nrm -f ${app}`, `cd ${sub} # x\\\npwd | xargs rm -f`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
       const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`, `cd ${sub} && git log @{u}..`, `echo ';' && cd ${sub}`, `cd -P ${sub} && ls $PWD`,
