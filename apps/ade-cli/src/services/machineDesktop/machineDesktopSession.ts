@@ -64,12 +64,12 @@ export function sessionView(
     /** Asked only for a physical session. */
     physicalViewOnly: () => boolean;
     /** Asked only for a physical session. */
-    physicalDisplayMode?: () => "virtual" | "shared" | undefined;
+    physicalDisplayMode: () => "virtual" | "shared" | undefined;
   },
 ): MachineDesktopSession {
   const live = leaseLiveAt(session.lease, host.now) ? session.lease : null;
   const idle = session.state === "running" && session.subscriptions.size === 0 && !live;
-  const displayMode = session.kind === "physical" ? host.physicalDisplayMode?.() : undefined;
+  const displayMode = session.kind === "physical" ? host.physicalDisplayMode() : undefined;
   return {
     sessionId: session.id,
     kind: session.kind,

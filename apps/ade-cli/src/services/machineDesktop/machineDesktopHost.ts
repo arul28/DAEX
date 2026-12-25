@@ -94,6 +94,7 @@ export type MachineDesktopStreamFanout = {
     connectionId: string;
     viewerLabel?: string | null;
     acknowledgements?: boolean;
+    highRefresh?: boolean;
     sink: MacDesktopSyncStreamSink;
   }): Promise<SyncMacDesktopStreamSubscribeResult>;
   unsubscribe(subscriptionId: string, connectionId?: string | null): { ok: boolean };
@@ -782,7 +783,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
         const changed = await physicalOf().changeDisplay(
           session.id,
           subscriptionId,
-          sink,
+          sink.connectionId,
           holder,
           size.kind === "fit" ? size.size : undefined,
         );

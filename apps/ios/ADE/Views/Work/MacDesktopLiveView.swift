@@ -228,8 +228,20 @@ final class MacDesktopLiveSession: ObservableObject {
   /// mode switch (e.g. 1280×800 virtual → 1440×900 shared) waits for the new frame.
   private var pictureChangeCount: UInt64 = 0
   private var pictureCountBeforeDisplayChange: UInt64?
-  var requestedFit: CGSize?
-  var fitDeadline: TimeInterval = 0
+  private(set) var hostReportsDisplayMode = false
+  private(set) var requestedFit: CGSize?
+  private(set) var fitDeadline: TimeInterval = 0
+
+  var hasActiveDisplayChangeDeadline: Bool {
+    fitDeadline > ProcessInfo.processInfo.systemUptime
+  }
+
+  func syncHostDisplayMode(_ mode: String) {
+    hostReportsDisplayMode = true
+    guard displayMode != nil, displayMode != mode, !displayChanges.isChanging, requestedFit == nil else { return }
+    displayMode = mode
+    wantsVirtualDisplay = (mode == "virtual")
+  }
 
   func beginDisplayChange(virtualFit: CGSize?) {
     requestedFit = virtualFit
@@ -239,31 +251,35 @@ final class MacDesktopLiveSession: ObservableObject {
 
   func clearPendingDisplayChange() {
     requestedFit = nil
+    fitDeadline = 0
     pictureCountBeforeDisplayChange = nil
   }
 
   /// Both switching back and falling back to sharing are requested changes.
   /// Keep input suspended until status confirms the host's actual point bounds.
-  func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
+  func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult, previousDisplay: CGSize? = nil) {
     displayMode = reply.displayMode
-    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
-    if reply.displayUnchanged == true {
-      pictureCountBeforeDisplayChange = nil
+    if reply.displayUnchanged != nil { hostReportsDisplayMode = true }
+    let nextBounds: CGSize? = if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+      CGSize(width: width, height: height)
+    } else {
+      nil
     }
-    if let width = reply.width, let height = reply.height, width > 0, height > 0 {
-      requestedFit = CGSize(width: width, height: height)
-      if reply.displayUnchanged != true && pictureCountBeforeDisplayChange == nil {
-        pictureCountBeforeDisplayChange = pictureChangeCount
-      }
+    if let nextBounds {
+      requestedFit = nextBounds
     } else if reply.displayMode != "virtual" {
       clearPendingDisplayChange()
+      return
     }
+    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
+    let unchanged = reply.displayUnchanged == true || (
+      !hostReportsDisplayMode && reply.displayUnchanged == nil
+        && nextBounds.map { previousDisplay == $0 && pictureMatchesDisplayShape($0) } == true
+    )
+    pictureCountBeforeDisplayChange = unchanged ? nil : (pictureCountBeforeDisplayChange ?? pictureChangeCount)
   }
 
-  func hasPictureForDisplay(_ size: CGSize) -> Bool {
-    if let before = pictureCountBeforeDisplayChange, pictureChangeCount == before {
-      return false
-    }
+  private func pictureMatchesDisplayShape(_ size: CGSize) -> Bool {
     guard size.width > 0, size.height > 0, let width = pictureWidth, let height = pictureHeight,
           width > 0, height > 0 else { return false }
     // Virtual mode uses one encoded pixel per desktop point. A shared Retina or
@@ -271,6 +287,13 @@ final class MacDesktopLiveSession: ObservableObject {
     guard displayMode == "shared" else { return width == Int(size.width) && height == Int(size.height) }
     let error = abs(CGFloat(height) * size.width - CGFloat(width) * size.height)
     return error <= 2 * max(size.width, size.height)
+  }
+
+  func hasPictureForDisplay(_ size: CGSize) -> Bool {
+    if let before = pictureCountBeforeDisplayChange, pictureChangeCount == before {
+      return false
+    }
+    return pictureMatchesDisplayShape(size)
   }
 
   @Published private(set) var displaySubscription: String?
@@ -604,6 +627,7 @@ final class MacDesktopLiveSession: ObservableObject {
     displaySubscription = nil
     pendingPictureSize = nil
     clearPendingDisplayChange()
+    hostReportsDisplayMode = false
     remappingInput = false
     displayMode = nil
     cursorSubscription = nil
