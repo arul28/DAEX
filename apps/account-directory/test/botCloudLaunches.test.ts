@@ -25,6 +25,7 @@ import {
   type Row,
 } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
+import { memoryBucket } from "./memoryBucket";
 
 const LAUNCH = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
 const OTHER_LAUNCH = "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a";
@@ -156,6 +157,44 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     cloudHomes = [];
     harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, MADE);
     expect(await kept()).toBe(0);
+  });
+
+  // "Gone" makes the asker clear the scout's home and start a second computer, so it is only said when it is true.
+  it.each([
+    ["another scout's computer", { bot_id: BOT }],
+    ["a lane's computer", { lane_id: "11111111-1111-4111-8111-111111111111" }],
+  ])("an ask reaches a second scout that lives on %s while it rests, and says gone only when the account does", async (_where, row) => {
+    let homes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }> | null = [{ botId: OTHER_BOT, instanceId: INSTANCE, machineKey: "key-a" }];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: { fetch: async () => (homes ? Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: homes }] }) : Response.json({ ok: false }, { status: 503 })) },
+      CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 9).toString("base64"),
+      CLOUD_CHATS: memoryBucket(),
+    });
+    seedComputer(harness, { status: "sleeping", awake_since: null, machine_key: "key-a", ade_features: "chat_queue", ...row });
+    provide(harness, INSTANCE, "sleeping");
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "key-a", chat_id: "chat-1", instance_id: INSTANCE, r2_key: "chats/chat-1", updated_at: NOW });
+    const ask = async (messageId: string, botId: string) => {
+      const response = await harness.send(OWNER, "POST", "/cloud/chats/key-a/chat-1/messages", {
+        messageId, text: "What's the status?", origin: "bot",
+        botAsk: { botId, requestId: messageId, hops: 1, from: { kind: "chat", sessionId: "s-1", machineKey: "key-b", botId: null }, replyTo: null },
+      });
+      return [response.status, ((await response.json()) as { error?: { code?: string } }).error?.code ?? null];
+    };
+
+    expect(await ask("unrelated", `bot_${"d".repeat(26)}`)).toEqual([409, "bot_computer_gone"]);
+    const read = homes;
+    homes = null;
+    expect(await ask("unread", OTHER_BOT)).toEqual([503, "unavailable"]);
+    // Its move has written the home for the new computer, and this one still holds the messages.
+    homes = [{ botId: OTHER_BOT, instanceId: MADE, machineKey: "key-new" }];
+    harness.insert("cloud_jobs", { job_id: LAUNCH, user_id: OWNER, kind: "move", state: "finishing", step: "scouts_handoff", source_instance_id: INSTANCE, target_instance_id: MADE, params_json: JSON.stringify({ to: "full" }), facts_json: "{}", next_at: NOW, created_at: NOW, updated_at: NOW, expires_at: NOW + DAY });
+    expect(await ask("held", OTHER_BOT)).toEqual([503, "unavailable"]);
+    harness.exec("delete from cloud_jobs");
+    homes = read;
+    expect(await ask("sent", OTHER_BOT)).toEqual([201, null]);
+    expect(harness.rows("select message_id, instance_id from cloud_chat_messages")).toEqual([{ message_id: "sent", instance_id: INSTANCE }]);
   });
 
   it("supports Pricing v3 adProof, active discovery, cancel copy, and resting wake for bot launches", async () => {
