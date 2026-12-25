@@ -752,7 +752,8 @@ The events:
   (`src/lifecycleEmail/engine.ts`), at most one per account, campaign and
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
   for the campaign's ~10% holdout that gets no email; the one-time
-  `launch_live` letter has no holdout). Never the address.
+  `launch_live` and `no_github_unlocked` letters have no holdout). Never the
+  address.
 - `ade_free_models_refused` for a DAEX Free Models call refused with a 403,
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),

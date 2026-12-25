@@ -100,7 +100,7 @@ Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign sta
   lifecycle-status                       every campaign, on or off, and its send log by outcome
   lifecycle-set <campaign> <on|off>      turns a campaign on or off (winback, no_computer_day1, no_chat_day1,
                                          no_computer_day3, weekly_digest, first_success_next_step,
-                                         winback_whats_new, launch_live, no_github_day1)
+                                         winback_whats_new, launch_live, no_github_day1, no_github_unlocked)
   winback <recipients.csv> [--confirm]   the win-back email for the CSV's user_id column, 50 accounts a request.
                                          A dry run unless --confirm: answers what each account would get
                                          and sends nothing. --confirm needs: lifecycle-set winback on
@@ -111,7 +111,13 @@ Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign sta
                                          replaces [PH_LINK]) and: lifecycle-set launch_live on. --confirm ends
                                          with a catch-up pass and exits 1 if any account is still failed or
                                          waiting. --offset resumes a stopped run at that page. A re-run never
-                                         emails anyone twice and retries a failed send after 10 minutes
+                                         emails anyone twice and retries a failed send from 10 minutes to 12 hours later
+  no-github-unlocked [--confirm]         the one-time "No GitHub needed" letter to the Free accounts the old GitHub
+                                         rule stopped and that never came back, 50 a request, no holdout. A dry run
+                                         unless --confirm: prints the email and how many would get it, sends nothing.
+                                         --confirm needs: lifecycle-set no_github_unlocked on. While free_github_gate
+                                         isn't open, or new computers are paused, it sends nothing and the accounts
+                                         wait. Ends as launch-live does
 
 Environment: CLOUD_OWNER_TOKEN (required), ADE_ACCOUNT_ORIGIN (default https://account.ade-app.dev).`;
 
@@ -133,9 +139,20 @@ const origin = (process.env.ADE_ACCOUNT_ORIGIN || "https://account.ade-app.dev")
 }
 const token = process.env.CLOUD_OWNER_TOKEN?.trim();
 
+/** Ends the run with its message alone. Not `process.exit()`: right after a request that crashes Node on Windows. */
+class Stop extends Error {}
+process.on("uncaughtException", (error) => {
+  console.error(error instanceof Stop ? error.message : error);
+  process.exitCode = 1;
+});
 function fail(message) {
+  throw new Stop(message);
+}
+
+/** The run is over and something is still open. */
+function endUnfinished(message) {
   console.error(message);
-  process.exit(1);
+  process.exitCode = 1;
 }
 
 /** The options each command takes; any other is refused before a request goes. */
@@ -150,6 +167,7 @@ const COMMAND_OPTIONS = {
   "mac-template": ["drive", "min-version"],
   winback: ["confirm"],
   "launch-live": ["confirm", "ph-link", "offset"],
+  "no-github-unlocked": ["confirm"],
   ledger: ["note"],
   promo: ["credits", "max-uses"],
   "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json", "include-resolved"],
@@ -214,6 +232,63 @@ async function call(path, body) {
   }
   if (!response.ok) fail(`${response.status}: ${typeof parsed === "object" ? parsed?.error?.message ?? text : text}`);
   return parsed;
+}
+
+/** Outcomes that a run of the same command minutes later can still change. */
+const OPEN_OUTCOME = /^(failed|retry_later)|^skipped:already_(failed|sending)$/;
+/** Held back by the email limit; a second try can ask about it again (frequency_cap). */
+const CAPPED = /^skipped:(already_skipped_cap|frequency_cap)$/;
+const GAVE_UP = /^skipped:already_gave_up$/;
+/** How many accounts ended with an outcome like `pattern`. */
+const tally = (outcomes, pattern) => [...outcomes.values()].filter((outcome) => pattern.test(outcome)).length;
+/** What is still open after both passes. The run ends with 1 while the same command can still reach someone. */
+function endCampaign(outcomes) {
+  const [open, capped, gaveUp] = [OPEN_OUTCOME, CAPPED, GAVE_UP].map((pattern) => tally(outcomes, pattern));
+  if (gaveUp) console.log(`${gaveUp} accounts are not tried again: 3 tries failed, or the last one is over 12 hours old and may have gone out.`);
+  if (capped) endUnfinished(`${capped} accounts got another DAEX email in the last days. Run the same command again in 3 days to reach them.`);
+  if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
+  if (!capped && !open) console.log("Done: there is nobody left to send it to.");
+}
+
+/**
+ * One pass of an owner campaign that pages, from `start`. `outcomes` gets
+ * each account's last outcome of this run; one that got the email keeps `sent`.
+ * `cursor` is the page's name in the request ("offset" or "after"), `nextKey`
+ * the next one's in the answer.
+ */
+async function campaignPass({ campaign, body = {}, outcomes, cursor, nextKey, start, label, preview, resume }) {
+  if (!token) fail("CLOUD_OWNER_TOKEN is not set. Run it as: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs …");
+  const totals = {};
+  let listed = 0;
+  for (let page = start; page !== null;) {
+    const response = await fetch(`${origin}/cloud/owner/lifecycle`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "send", campaign, ...body, ...(page === undefined ? {} : { [cursor]: page }) }),
+    }).catch(() => null);
+    const answer = response ? await response.json().catch(() => null) : null;
+    if (!response?.ok || !answer?.ok) {
+      fail(`Stopped after ${listed} accounts (${label}): ${response?.status ?? "unreachable"} ${answer?.error?.message ?? ""}\n${resume(page)}`);
+    }
+    if (preview && answer.preview) {
+      console.log(`Campaign ${answer.campaign} ${answer.enabled ? "on" : "off"} · sender ${answer.sender} · from ${answer.from} · holdout ${answer.holdout ? "on" : "off"}`);
+      console.log(`\nSubject: ${answer.preview.subject}\n\n${answer.preview.text}\n`);
+      if (answer.preview.html) {
+        const links = [...new Set([...answer.preview.html.matchAll(/href="([^"]+)"/g)].map((match) => match[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")))];
+        console.log(`HTML: ${(Buffer.byteLength(answer.preview.html) / 1024).toFixed(1)} KB, links to:\n${links.map((link) => `  ${link}`).join("\n")}\n`);
+      }
+    }
+    for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
+    for (const { userId, result, reason } of answer.recipients) {
+      if (outcomes.get(userId) !== "sent") outcomes.set(userId, reason ? `${result}:${reason}` : result);
+    }
+    // A cohort that ends on a full page has an empty one after it.
+    if (answer.listed) console.log(`  ${label} · accounts ${listed + 1} to ${listed + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ")}`);
+    listed += answer.listed;
+    page = answer[nextKey] ?? null;
+  }
+  console.log(`${label}: ${listed} accounts read`);
+  console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
 }
 
 const when = (ms) => (ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "never");
@@ -532,46 +607,49 @@ switch (command) {
     const confirm = options.confirm === true;
     const phLink = options["ph-link"];
     if (confirm && (!phLink || phLink.includes("PH_LINK"))) fail("--confirm needs --ph-link <the Product Hunt link>.");
-    if (!token) fail("CLOUD_OWNER_TOKEN is not set. Run it as: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs …");
-    /** One pass over every Clerk account from `start`; the outcome counts. */
-    const pass = async (start, label) => {
-      const totals = {};
-      let listed = 0;
-      for (let offset = start; offset !== null;) {
-        const response = await fetch(`${origin}/cloud/owner/lifecycle`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-          body: JSON.stringify({ action: "send", campaign: "launch_live", offset, confirm, ...(phLink ? { phLink } : {}) }),
-        }).catch(() => null);
-        const answer = response ? await response.json().catch(() => null) : null;
-        if (!response?.ok || !answer?.ok) {
-          fail(`Stopped at offset ${offset} (${label}): ${response?.status ?? "unreachable"} ${answer?.error?.message ?? ""}\nResume with the same command and --offset ${offset}.`);
-        }
-        if (answer.preview && label === "pass 1") {
-          console.log(`Campaign ${answer.campaign} ${answer.enabled ? "on" : "off"} · sender ${answer.sender} · from ${answer.from} · holdout ${answer.holdout ? "on" : "off"}`);
-          console.log(`\nSubject: ${answer.preview.subject}\n\n${answer.preview.text}\n`);
-        }
-        listed += answer.listed;
-        for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
-        console.log(`  ${label} · accounts ${offset + 1} to ${offset + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
-        offset = typeof answer.nextOffset === "number" ? answer.nextOffset : null;
-      }
-      console.log(`${label}: ${listed} Clerk accounts read`);
-      console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
-      return totals;
-    };
+    const outcomes = new Map();
+    const pass = (start, label, preview = false) => campaignPass({
+      campaign: "launch_live", outcomes, body: { confirm, ...(phLink ? { phLink } : {}) }, cursor: "offset", nextKey: "nextOffset", start, label, preview,
+      resume: (offset) => `Resume with the same command and --offset ${offset}.`,
+    });
     console.log(confirm ? "SENDING the launch letter" : "Dry run (nothing is sent)");
-    await pass(whole("offset", options.offset) ?? 0, "pass 1");
+    await pass(whole("offset", options.offset) ?? 0, "pass 1", true);
     if (confirm) {
       // Offset pages shift when an account is deleted mid-run: one more pass from the start reaches
       // anyone that skipped. Accounts already settled cost one database read and get nothing.
-      const catchUp = await pass(0, "catch-up");
-      const open = Object.entries(catchUp)
-        .filter(([key]) => /^(failed|retry_later)|^skipped:already_(failed|sending)$/.test(key))
-        .reduce((sum, [, value]) => sum + value, 0);
-      if (open) fail(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
-      console.log("Done: every eligible account has the email.");
+      await pass(0, "catch-up");
+      endCampaign(outcomes);
     }
+    break;
+  }
+  case "no-github-unlocked": {
+    const confirm = options.confirm === true;
+    const outcomes = new Map();
+    const pass = (label, preview = false) => campaignPass({
+      campaign: "no_github_unlocked", outcomes, body: { confirm }, cursor: "after", nextKey: "nextAfter", start: undefined, label, preview,
+      resume: () => "Run the same command again: nobody gets it twice.",
+    });
+    console.log(confirm ? "SENDING the No GitHub needed letter" : "Dry run (nothing is sent)");
+    const sentNow = () => tally(outcomes, /^sent$/);
+    /** Whether the owner's own switches make the letter untrue now, and says which. */
+    const isHeldBack = () => {
+      const held = [[/^retry_later:github_gate_closed$/, "free_github_gate isn't open"], [/^retry_later:creates_paused$/, "new cloud computers are paused (CLOUD_CREATES_PAUSED)"]]
+        .find(([reason]) => tally(outcomes, reason));
+      if (held) endUnfinished(`${tally(outcomes, held[0])} accounts wait: ${held[1]}, so the letter would be untrue. ${sentNow() ? `${sentNow()} got it before that.` : "Nothing was sent."}`);
+      return held !== undefined;
+    };
+    await pass("pass 1", true);
+    if (isHeldBack()) break;
+    if (!confirm) {
+      console.log(`Eligible now: ${tally(outcomes, /^would_send$/)} accounts would get this email.`);
+      break;
+    }
+    // A second pass sends to anyone Clerk couldn't answer for, and says what is still open.
+    await pass("catch-up");
+    const already = tally(outcomes, /^skipped:already_sent$/);
+    const skipped = tally(outcomes, /^skipped:(?!already_(sent|failed|sending|gave_up)$)/);
+    console.log(`This run: sent ${sentNow()}, skipped ${skipped}, failed or waiting ${tally(outcomes, OPEN_OUTCOME)}.${already ? ` ${already} already had it.` : ""}`);
+    if (!isHeldBack()) endCampaign(outcomes);
     break;
   }
   case "ledger": {
