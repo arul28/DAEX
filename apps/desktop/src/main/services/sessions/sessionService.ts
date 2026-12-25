@@ -52,6 +52,12 @@ import {
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
 import {
+  normalizeSessionLeadConfig,
+  parseSessionLeadConfigJson,
+  serializeSessionLeadConfig,
+  type SessionLeadConfig,
+} from "../../../shared/lead";
+import {
   isSessionActivityValue,
   nextAgentActivityReport,
   nextDetectedActivityReport,
@@ -98,6 +104,7 @@ type SessionRow = {
   settledAt: string | null;
   statusNote: string | null;
   workGroupJson: string | null;
+  leadJson: string | null;
   activityStatusJson: string | null;
   activityStatusChangedAt: string | null;
   attentionRequestedAt: string | null;
@@ -179,6 +186,7 @@ const SESSION_COLUMNS = `
   s.settled_at as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
+  s.lead_json as leadJson,
   s.activity_status_json as activityStatusJson,
   s.activity_status_changed_at as activityStatusChangedAt,
   s.attention_requested_at as attentionRequestedAt,
@@ -1077,6 +1085,7 @@ export function createSessionService({
       settledAt: normalizeIsoTimestamp(row.settledAt),
       statusNote: normalizeSessionStatusNote(row.statusNote),
       workGroup: parseSessionWorkGroupJson(row.workGroupJson),
+      lead: parseSessionLeadConfigJson(row.leadJson),
       prFollowUpVerdict: prFollowUpVerdicts.get(row.id) ?? null,
       activityStatus,
       activityStatusChangedAt: normalizeIsoTimestamp(row.activityStatusChangedAt) ?? activityStatus?.updatedAt ?? null,
@@ -3598,6 +3607,49 @@ export function createSessionService({
         );
         statusNoteUpdatedAtById.set(id, new Date().toISOString());
       });
+    },
+
+    setLead(sessionId: string, lead: SessionLeadConfig | null): TerminalSessionSummary | null {
+      const trimmed = sessionId.trim();
+      if (!trimmed) return null;
+      const normalized = lead ? normalizeSessionLeadConfig(lead) : null;
+      if (lead && !normalized) {
+        throw new Error("Invalid lead configuration.");
+      }
+      const resolvedRow = db.get<{ id: string }>(
+        "select id from terminal_sessions where id = ? or chat_session_id = ? order by case when id = ? then 0 else 1 end, started_at desc limit 1",
+        [trimmed, trimmed, trimmed],
+      );
+      if (!resolvedRow) return null;
+      const targetId = resolvedRow.id;
+      const serialized = serializeSessionLeadConfig(normalized);
+      mutateSessionMeta(targetId, (id) => {
+        db.run(
+          "update terminal_sessions set lead_json = ? where id = ?",
+          [serialized, id],
+        );
+      });
+      return this.get(targetId);
+    },
+
+    /**
+     * At startup: no avatar is being drawn yet, so a Lead still marked as
+     * drawing lost its drawing to a restart. Only chats `runsHere` accepts are
+     * touched: another machine's Lead may really be drawing, and this write
+     * would sync over its result.
+     */
+    clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+      );
+      let cleared = 0;
+      for (const row of rows) {
+        const lead = parseSessionLeadConfigJson(row.leadJson);
+        if (!lead?.avatar.generating || !runsHere(row.id)) continue;
+        this.setLead(row.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
+        cleared += 1;
+      }
+      return cleared;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

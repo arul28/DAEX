@@ -4135,20 +4135,38 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // and later leaves is not misclassified as an unseen row in its grace window.
     const seen = seenSessionIdsRef.current;
     for (const sessionId of sessionsById.keys()) seen.add(sessionId);
+    const remapGridSets = (gridSets: typeof projectViewState.gridSets) => {
+      if (!gridSets?.length || wakeSwaps.size === 0) return gridSets;
+      let changed = false;
+      const next = gridSets.map((set) => {
+        if (!set.sessionIds.some((id) => wakeSwaps.has(id))) return set;
+        changed = true;
+        return { ...set, sessionIds: Array.from(new Set(set.sessionIds.map((id) => wakeSwaps.get(id) ?? id))) };
+      });
+      return changed ? next : gridSets;
+    };
     if (!hasAuthoritativeSessionsRef.current) {
       if (wakeSwaps.size > 0) {
         setProjectViewState((prev) => {
           const nextOpen = Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)));
           const nextActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
           const nextSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+          const nextGridSets = remapGridSets(prev.gridSets);
           if (
             arraysEqual(prev.openItemIds, nextOpen)
             && prev.activeItemId === nextActive
             && prev.selectedItemId === nextSelected
+            && nextGridSets === prev.gridSets
           ) {
             return prev;
           }
-          return { ...prev, openItemIds: nextOpen, activeItemId: nextActive, selectedItemId: nextSelected };
+          return {
+            ...prev,
+            openItemIds: nextOpen,
+            activeItemId: nextActive,
+            selectedItemId: nextSelected,
+            ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
+          };
         });
       }
       return;
@@ -4186,6 +4204,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         : prev.openItemIds;
       const mappedActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
       const mappedSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+      const nextGridSets = remapGridSets(prev.gridSets);
       if (!unseenOpenRowGraceOver) {
         for (const id of mappedOpen) if (!seen.has(id)) validIds.add(id);
         if (mappedSelected && !seen.has(mappedSelected)) validIds.add(mappedSelected);
@@ -4208,7 +4227,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (
         arraysEqual(prev.openItemIds, nextOpen) &&
         prev.activeItemId === nextActive &&
-        prev.selectedItemId === nextSelected
+        prev.selectedItemId === nextSelected &&
+        nextGridSets === prev.gridSets
       ) {
         return prev;
       }
@@ -4218,6 +4238,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         openItemIds: nextOpen,
         activeItemId: nextActive,
         selectedItemId: nextSelected,
+        ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
   }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);

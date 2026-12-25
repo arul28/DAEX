@@ -8,15 +8,16 @@ import {
   captureGestureChord,
   supportsCaptureGesturePlatform,
 } from "../../lib/platform";
+import { isWebClientMode } from "../../lib/webClientMode";
 import {
   captureGestureBridgeAvailable,
   onCaptureGestureEnabledChanged,
   readCaptureGestureEnabled,
   writeCaptureGestureEnabled,
 } from "../capture/captureGestureLocalSettings";
-import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "./primitives";
+import { ModernRow, SettingsToggle } from "./primitives";
 import { SharedSettingsButton } from "./where/SharedSettingsButton";
-import "./machineSettings.css";
+import { KeyCaps } from "./keyboard/keyboardParts";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -26,12 +27,12 @@ import { BRAND } from "../../../shared/brand";
  * Health is shown rather than hidden because the two interesting failures are
  * both things only the user can fix: macOS has not been told ADE may record the
  * screen, or the helper is missing from the install. A bare toggle that is on
- * while the gesture does nothing is the state this card exists to prevent.
+ * while the gesture does nothing is the state this row exists to prevent.
  */
-export function CaptureGestureSection() {
+export function CaptureGestureSection({ web = isWebClientMode() }: { web?: boolean } = {}) {
   const supported = supportsCaptureGesturePlatform();
   const bridgePresent = captureGestureBridgeAvailable();
-  const available = supported && bridgePresent;
+  const available = !web && supported && bridgePresent;
   const [enabled, setEnabled] = useState(() => readCaptureGestureEnabled());
   const [health, setHealth] = useState<CaptureGestureHealth | null>(null);
   const [busy, setBusy] = useState(false);
@@ -50,8 +51,7 @@ export function CaptureGestureSection() {
       const next = await window.ade?.captureGesture?.getHealth();
       if (mounted.current && next) setHealth(next);
     } catch {
-      // The card degrades to "no health line", which is better than an error
-      // banner about a diagnostic.
+      // Degrade to "no health line", which is better than an error banner about a diagnostic.
     }
   }, [available]);
 
@@ -134,62 +134,66 @@ export function CaptureGestureSection() {
   const chord = captureGestureChord();
   const blocker = captureGestureBlocker();
 
+  if (web) {
+    return (
+      <ModernRow
+        anchor="capture-gesture"
+        title="Screen capture"
+        hint={<span className="ade-kbp-unavailable">Only in the desktop app.</span>}
+        control={(
+          <SettingsToggle
+            id="capture-gesture-toggle"
+            label="Screen capture"
+            checked={false}
+            disabled
+            onChange={() => {}}
+          />
+        )}
+      />
+    );
+  }
+
   return (
-    <ModernSection
-      group="Screen capture"
+    <ModernRow
       anchor="capture-gesture"
       title="Screen capture"
-      actions={available ? <SharedSettingsButton group="capture" setting="Screen capture" /> : null}
       hint={
-        supported
-          ? "Grab the window in front and hand it to the CTO, from anywhere on this computer."
-          // Two different reasons land here, and only one of them is the
-          // platform: a desktop build on Linux, and the hosted web client,
-          // which has no main process to run a helper in at all.
-          : blocker ?? "The capture gesture is not available on this computer."
+        available
+          ? `Capture the frontmost window from anywhere. Over ${BRAND.NAME}, its tab, lane, PR and open file come along.`
+          : (
+            <span className="ade-kbp-unavailable">
+              {blocker ?? `This ${BRAND.NAME} surface cannot run the native capture helper.`}
+            </span>
+          )
       }
+      control={(
+        <>
+          {available ? <SharedSettingsButton group="capture" setting="Screen capture" /> : null}
+          {available ? <KeyCaps keys={[chord]} /> : null}
+          <SettingsToggle
+            id="capture-gesture-toggle"
+            label="Screen capture"
+            checked={enabled && available}
+            disabled={!available || busy}
+            onChange={(next) => void toggle(next)}
+          />
+        </>
+      )}
     >
-      <div style={{ opacity: available ? 1 : 0.6 }}>
-        <ModernRows>
-          <ModernRow
-            title={(
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                Capture with a key gesture
-                {available ? <kbd className="ade-ms-kbd">{chord}</kbd> : null}
-              </span>
-            )}
-            hint={
-              available
-                ? `Press ${chord} anywhere to capture the window in front. Over ${BRAND.NAME}, its tab, lane, PR and open file come along with the image.`
-                : blocker ?? `This ${BRAND.NAME} surface cannot run the native capture helper.`
-            }
-            control={
-              <SettingsToggle
-                id="capture-gesture-toggle"
-                label="Capture with a key gesture"
-                checked={enabled && available}
-                disabled={!available || busy}
-                onChange={(next) => void toggle(next)}
-              />
-            }
-          >
-            {available && health && health.state !== "running" && health.state !== "disabled" ? (
-              <div className="ade-modern-note" data-tone="warn">
-                <WarningCircle size={14} weight="fill" />
-                <div className="ade-modern-note-body">
-                  <strong style={{ fontWeight: 600, color: "var(--color-fg)" }}>{health.title}</strong>
-                  <span>{health.message}</span>
-                </div>
-                {health.recovery === "retry" ? (
-                  <button type="button" className="ade-modern-btn" data-size="sm" disabled={busy} onClick={() => void retry()}>
-                    Try again
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </ModernRow>
-        </ModernRows>
-      </div>
-    </ModernSection>
+      {available && health && health.state !== "running" && health.state !== "disabled" ? (
+        <div className="ade-modern-note" data-tone="warn" aria-live="polite">
+          <WarningCircle size={14} weight="fill" />
+          <div className="ade-modern-note-body">
+            <strong style={{ fontWeight: 600, color: "var(--color-fg)" }}>{health.title}</strong>
+            <span>{health.message}</span>
+          </div>
+          {health.recovery === "retry" ? (
+            <button type="button" className="ade-modern-btn" data-size="sm" disabled={busy} onClick={() => void retry()}>
+              Try again
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </ModernRow>
   );
 }

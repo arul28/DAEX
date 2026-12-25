@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../account-directory/src/cloud/contract";
 import { CLOUD_COMPUTER_SLEEPING_SENTENCE } from "./services/power/cloudDeleteFreeze";
@@ -242,7 +243,7 @@ const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "he
 /** Project-scoped calls can ask the target to set up a GitHub or DAEX checkout. */
 const MACHINE_CLONE_PRIMARIES = new Set([...MACHINE_TARGETABLE_PRIMARIES].filter((name) =>
   !["projects", "usage", "providers"].includes(name)));
-const CLOUD_LANE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link"]);
+const CLOUD_LANE_PRIMARIES: ReadonlySet<string> = new Set(["new", "chat", "lanes", "lane", "link"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
 
@@ -464,6 +465,10 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const workCopyVerb = runsCode && commandFlags.has("--machine");
   // This shell's lane (a lane on THIS machine), for the source-lane check below.
   const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
+  // Known before the flags are read: `--no-wait` belongs to a cloud launch only, and other verbs keep their own.
+  const startsCloudLane = CLOUD_LANE_PRIMARIES.has(primary) && command.some((token, index) =>
+    isCloudLaneMachineSelector(token.startsWith("--machine=") ? token.slice("--machine=".length) : token === "--machine" ? command[index + 1] : null));
+  let cloudNoWait = false;
   let codeChosen: string | null = null;
   for (let index = 0; index < command.length; index += 1) {
     const token = command[index]!;
@@ -506,6 +511,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (flag === "--size" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudSize = takeValue(); continue; }
     // Linux or a DAEX Cloud Mac for the new computer; without it, Linux (a saved Mac default is the app's, for a person's own picks).
     if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
+    // The launch is the brain's: answer once it started, for several at once.
+    if ((flag === "--no-wait" || flag === "--async") && inline == null && startsCloudLane) { cloudNoWait = true; continue; }
     if (flag === "--code" && workCopyVerb) {
       const value = takeValue();
       const sync = workCopySyncFromCode(value);
@@ -652,7 +659,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       ...(machineClone ? { cloneDir, cloneDestinations: new Map<string, string>() } : {}),
       ...(machineNoWake ? { machineNoWake: true } : {}),
       // No --size stays null: the brain picks the person's saved size for new lanes.
-      ...(cloudLane ? { cloudSize: sizeId, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}) } : {}),
+      ...(cloudLane ? { cloudSize: sizeId, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}) } : {}),
       ...(primary === "shell" && !usesWorkCopy && terminatorArgs?.length ? { machineShellArgv: terminatorArgs } : {}),
       ...(usesWorkCopy
         ? {
@@ -2885,22 +2892,13 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
   // prompt and every choice, so the id alone is enough.
   if (!prompt && draft.launchId) return { kind: "chat", mode: "background", launchId: draft.launchId };
   if (!prompt) throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} starts with its first message: pass --prompt or --prompt-file.`);
-  // The lane is the launch's; a parent on this machine can't follow a chat on another computer.
-  const {
-    laneId: _laneId,
-    sessionId: _sessionId,
-    orchestrationParentSessionId: parent,
-    spawnKind,
-    ...create
-  } = draft.create;
+  // The lane is the launch's. The parent goes along: this machine's brain makes
+  // the new chat report back to it, as `--machine <name>` does.
+  const { laneId: _laneId, sessionId: _sessionId, ...create } = draft.create;
   const provider = asString(create.provider) ?? "codex";
-  const ambientChat = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
-  const parentId = asString(parent);
-  // Explicit `--parent <other>` targets another session, not the ambient caller:
-  // prevent the cloud launch from inheriting or minting a group on the caller.
-  const explicitOtherParent = Boolean(parentId && parentId !== ambientChat);
-  if (ambientChat && (parent || spawnKind)) {
-    process.stderr.write(`note: a chat on ${BRAND.CLOUD_NAME} starts as its own chat, so it doesn't report back to you. Read it with daex chat read --machine <its computer>.\n`);
+  const parent = asString(create.orchestrationParentSessionId);
+  if (parent && parent !== process.env.ADE_CHAT_SESSION_ID?.trim()) {
+    throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} reports back only to the chat that starts it: leave out --parent, or run this from that chat.`);
   }
   const modelId = asString(create.modelId) ?? asString(create.model);
   // A name given here is the lane's one name: the lane, its computer and the
@@ -2917,12 +2915,7 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
     ...(laneName ? { laneName } : {}),
     ...(linearIssue || laneName ? { laneConfig: { mode: "new", ...(linearIssue ? { linearIssue } : {}) } } : {}),
     chat: {
-      create: {
-        ...create,
-        ...(explicitOtherParent ? { noParent: true } : {}),
-        provider,
-        model: asString(create.model) ?? "",
-      },
+      create: { ...create, provider, model: asString(create.model) ?? "" },
       message: { text: prompt },
     },
   };
@@ -2948,6 +2941,34 @@ function cloudLaneResult(status: JsonObject): JsonObject {
     approvalUrl: asString(status.approvalUrl),
     launch,
   };
+}
+
+/**
+ * What the person has only on this computer, in one sentence, or null: a new
+ * cloud lane is a clone of the pushed repository, so none of it goes along.
+ * Best effort, and quick: a slow or odd checkout says nothing.
+ */
+async function localWorkLeftBehind(folder: string): Promise<string | null> {
+  const git = (...args: string[]) => new Promise<string | null>((resolve) => {
+    execFile("git", ["--no-optional-locks", ...args], { cwd: folder, timeout: 2_500, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+      resolve(error ? null : stdout.trim());
+    });
+  });
+  const [status, ahead, branch] = await Promise.all([
+    git("status", "--porcelain"),
+    // A branch with no upstream counts what no remote has.
+    git("rev-list", "--count", "@{u}..HEAD").then((count) => count ?? git("rev-list", "--count", "HEAD", "--not", "--remotes")),
+    git("rev-parse", "--abbrev-ref", "HEAD"),
+  ]);
+  const files = status ? status.split("\n").length : 0;
+  const commits = Number.parseInt(ahead ?? "", 10) || 0;
+  if (!files && !commits) return null;
+  const parts = [
+    ...(commits ? [`${commits} unpushed commit${commits === 1 ? "" : "s"}`] : []),
+    ...(files ? [`${files} uncommitted file${files === 1 ? "" : "s"}`] : []),
+  ];
+  const where = branch && branch !== "HEAD" ? ` on ${branch}` : "";
+  return `${BRAND.CLOUD_NAME} clones the pushed repository, so the new lane does NOT have your ${parts.join(" and ")}${where}. If the work needs them, commit and push first, and name the branch in the prompt.`;
 }
 
 /** One connection to this machine's brain for a run of `cloud` actions, in the project the CLI runs in. */
@@ -3073,6 +3094,13 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
         }, 3_000);
         approvalHintTimer.unref?.();
       }
+      // Always, --json too: work that isn't there is found out late and at a cost.
+      const leftBehind = held ? null : await localWorkLeftBehind(roots.workspaceRoot);
+      if (leftBehind) process.stderr.write(`\nWARNING: ${leftBehind}\n\n`);
+      const resultOf = async (answer: unknown): Promise<JsonObject> => {
+        const result = cloudLaneResult(answer as JsonObject);
+        return { ...result, ...(leftBehind ? { warning: leftBehind } : {}), link: cloudLaneLaunchLink(result, await accountProjectId()) };
+      };
       let lastLine = "";
       const { outcome, status, answer } = await followCloudLaneLaunch({
         start: () => call("lane_launch", { launch, originUrl }).finally(() => {
@@ -3089,16 +3117,15 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
         },
         onApprovalLink: (link) => say(`Approve the new computer joining your ${BRAND.NAME} account: open ${link} on your phone or in a browser signed in to ${BRAND.NAME}.`),
         pollMs: CLOUD_LANE_POLL_MS,
-        waitMs: CLOUD_LANE_WAIT_MS,
+        // The brain answers once the person said yes and the launch is on its way: with --no-wait that is enough.
+        waitMs: options.cloudNoWait ? -1 : CLOUD_LANE_WAIT_MS,
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       });
       switch (outcome) {
         case "missing":
           throw new CliExecutionError(`This computer's ${BRAND.NAME} no longer has the ${BRAND.CLOUD_NAME} lane launch.`, { launchId });
-        case "succeeded": {
-          const result = cloudLaneResult(answer as JsonObject);
-          return { ...result, link: cloudLaneLaunchLink(result, await accountProjectId()) };
-        }
+        case "succeeded":
+          return await resultOf(answer);
         case "failed":
           throw new CliExecutionError(status?.launch.error?.trim() || `The lane didn't start on ${BRAND.CLOUD_NAME}.`, {
             launchId,
@@ -3108,6 +3135,10 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
         case "cancelled":
           throw new CliExecutionError("The lane launch was cancelled, and its computer deleted.", { launchId, phase: "cancelled" });
         case "timeout":
+          if (options.cloudNoWait) {
+            say(`the lane is starting. Check it: daex chat launch-status ${launchId} --machine cloud`);
+            return await resultOf(answer);
+          }
           throw new CliExecutionError(`The lane is still starting on ${BRAND.CLOUD_NAME} after ${CLOUD_LANE_WAIT_MS / 60_000} minutes.`, {
             launchId,
             nextAction: `daex chat launch-status ${launchId} --machine cloud`,
@@ -3157,7 +3188,7 @@ async function executePlanOnCloudLane(plan: CliPlan & { kind: "execute" }, optio
     return options.text ? formatChatLaunch(result) : result;
   }
   throw new CliUsageError(
-    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex chat create, daex chat launch, or daex lanes create (the lane alone). `
+    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex new chat, daex chat create, daex chat launch, or daex lanes create (the lane alone). `
     + "To reach a lane already there, use --machine with its computer's name.",
   );
 }

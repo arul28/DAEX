@@ -1,204 +1,14 @@
 /* ---------------------------------------------------------------------------
- * Settings → Voice and the composer's live voice bar (Bar D).
- * Built on the modern settings look (settingsModern.css) and surface-kit
- * tokens: neutral fg tints for surfaces and selection, kit-ok / kit-warn for
- * status, the accent only for a live call. Every colour is a theme token.
+ * Settings → Voice: the voice tiles and their picker, the Gemini key and the
+ * speech model's download. The page itself is the shared settings shape
+ * (settingsLead.css, settingsModern.css). Theme tokens only. The composer's
+ * call bar has its own file, chat/voiceCallBar.css.
  * --------------------------------------------------------------------------- */
 
-.ade-voice-page {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  padding-bottom: 32px;
-  min-width: 0;
-}
-
-/* ── The two option cards ─────────────────────────────────────────────── */
-
-.ade-voice-modes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.ade-voice-mode {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  padding: 14px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--kit-panel-edge);
-  background: var(--kit-panel-bg);
-  color: var(--color-fg);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  scroll-margin-top: 16px;
-  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
-}
-
-.ade-voice-mode:hover {
-  border-color: color-mix(in srgb, var(--color-fg) 18%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 3.5%, transparent);
-}
-
-.ade-voice-mode[data-active="true"] {
-  border-color: color-mix(in srgb, var(--color-fg) 55%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 4.5%, transparent);
-}
-
-.ade-voice-mode-glyph {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  color: var(--kit-text-3);
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.ade-voice-mode[data-active="true"] .ade-voice-mode-glyph {
-  background: color-mix(in srgb, var(--color-fg) 11%, transparent);
-  color: var(--color-fg);
-}
-
-.ade-voice-mode-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.ade-voice-mode-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--color-fg);
-}
-
-.ade-voice-mode-detail {
-  font-size: 12px;
-  color: var(--kit-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ade-voice-mode-tag {
-  flex: none;
-  gap: 5px;
-}
-
-.ade-voice-mode-tag > i {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: currentColor;
-}
-
-/* ── The picked feature's panel ───────────────────────────────────────── */
-
-.ade-voice-panel {
-  min-width: 0;
-  animation: ade-voice-panel-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.ade-voice-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.ade-voice-lede {
-  margin: 0;
-  padding: 0 2px;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--color-muted-fg);
-}
-
-/* Rows inside a collapse wrapper keep the grouped panel's hairlines. */
-.ade-modern-rows .ade-voice-collapse-inner > .ade-ap-rowcard,
-.ade-modern-rows .ade-voice-collapse-inner > .ade-voice-disclosure {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent);
-}
-
-/* Smooth grid-row collapse. Content inside stays out of the tab order via
-   aria-hidden + visibility while closed. */
-.ade-voice-collapse {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-  transition:
-    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease,
-    visibility 0ms linear 220ms;
-}
-
-.ade-voice-collapse[data-open="true"] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  visibility: visible;
-  transition:
-    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 180ms ease 40ms,
-    visibility 0ms linear 0ms;
-}
-
-.ade-voice-collapse-inner {
-  overflow: hidden;
-  min-height: 0;
-}
-
-/* Status line under the Engine title. */
-.ade-voice-status {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-
-/* A long status keeps its dot beside the first line. */
-.ade-voice-status:has(> .ade-voice-status-dot) {
-  flex-wrap: nowrap;
-}
-
-.ade-voice-status .ade-modern-btn[data-variant="link"] {
-  flex: none;
-  font-size: inherit;
-}
-
-.ade-voice-status-dot {
-  align-self: flex-start;
-  width: 6px;
-  height: 6px;
-  margin-top: 0.5em;
-  border-radius: 999px;
-  flex: none;
-  background: var(--color-muted-fg);
-  opacity: 0.6;
-}
-
-.ade-voice-status-dot[data-tone="ready"] {
-  background: var(--kit-ok);
-  opacity: 1;
-}
-
-.ade-voice-status-dot[data-tone="amber"] {
-  background: var(--kit-warn);
-  opacity: 1;
-}
+/* A strip of choices goes under its title when both do not fit on one line. */
+.ade-voice-page .ade-ap-rowcard:has(.ade-settings-segmented) { flex-wrap: wrap; }
+.ade-voice-page .ade-ap-rowcontrol { max-width: 100%; }
+.ade-voice-page .ade-settings-segmented { flex-wrap: wrap; max-width: 100%; }
 
 /* Gemini key. */
 .ade-voice-key-body {
@@ -210,13 +20,14 @@
 
 .ade-voice-key-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
 .ade-voice-key-input {
-  flex: 1;
+  flex: 1 1 200px;
   height: 30px;
 }
 
@@ -245,8 +56,9 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 2px;
 }
+.ade-voice-grid[data-dim="true"] { opacity: 0.5; }
+.ade-voice-grid[data-dim="true"] button { cursor: not-allowed; }
 
 .ade-voice-tile {
   position: relative;
@@ -496,83 +308,19 @@
   color: var(--kit-text-3);
 }
 
-/* ── Style & behavior ─────────────────────────────────────────────────── */
+/* ── Dictation download progress ──────────────────────────────────────── */
 
-.ade-voice-disclosure {
-  width: 100%;
+.ade-voice-model-ask {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 13px 14px;
-  border: 0;
-  background: transparent;
-  color: var(--color-fg);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease;
-}
-
-.ade-modern-rows .ade-voice-collapse-inner > .ade-voice-disclosure:hover {
-  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
-}
-
-.ade-voice-disclosure-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 500;
-  flex: none;
-}
-
-.ade-voice-disclosure-chevron {
-  color: var(--kit-text-3);
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.ade-voice-disclosure[aria-expanded="true"] .ade-voice-disclosure-chevron {
-  transform: rotate(90deg);
-}
-
-.ade-voice-disclosure-summary {
-  min-width: 0;
-  font-size: 12px;
-  color: var(--kit-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ade-voice-tuning {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 4px 14px 16px 33px;
-}
-
-.ade-voice-tuning-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
   flex-wrap: wrap;
-}
-
-.ade-voice-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.ade-voice-field-label {
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
   font-size: 12px;
-  font-weight: 500;
+  line-height: 1.45;
   color: var(--kit-text-2);
 }
-
-/* ── Dictation download progress ──────────────────────────────────────── */
+.ade-voice-model-ask > span { flex: 1 1 220px; min-width: 0; }
 
 .ade-voice-progress {
   display: flex;
@@ -598,92 +346,16 @@
 
 /* ── Focus: rings for keyboard only, never on a mouse click ───────────── */
 
-.ade-voice-page :is(button, [role="radio"], [role="tab"]):focus:not(:focus-visible),
+.ade-voice-page :is(button, [role="radio"]):focus:not(:focus-visible),
 .ade-voice-picker :is(button, input):focus:not(:focus-visible) {
   outline: none;
 }
 
-.ade-voice-mode:focus-visible,
 .ade-voice-tile-select:focus-visible,
 .ade-voice-tile-play:focus-visible,
-.ade-voice-disclosure:focus-visible,
 .ade-voice-picker-select:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: -2px;
-}
-
-.ade-voice-mode:focus-visible {
-  outline-offset: 2px;
-}
-
-/* ---------------------------------------------------------------------------
- * Composer Bar D: a calm connecting state. A soft scanning waveform and one
- * thin hairline sweep; the call button gets a quiet ring that turns instead
- * of a pulsing halo, and only lights with the accent once the call is live.
- * --------------------------------------------------------------------------- */
-.ade-voice-bar-shell {
-  position: relative;
-  overflow: hidden;
-}
-
-.ade-voice-bar-shell[data-connecting="true"]::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 30%;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--color-fg) 35%, transparent),
-    transparent
-  );
-  animation: ade-voice-shimmer-sweep 2.2s steps(66) infinite;
-  pointer-events: none;
-}
-
-.ade-voice-wave-bar-connecting {
-  height: 12px;
-  transform-origin: center;
-  background: color-mix(in srgb, var(--color-fg) 55%, transparent);
-  animation: ade-voice-wave-scan 1.2s steps(36) infinite;
-}
-
-.ade-voice-btn-connecting {
-  position: relative;
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
-  color: color-mix(in srgb, var(--color-fg) 80%, transparent);
-}
-
-.ade-voice-btn-connecting::after {
-  content: "";
-  position: absolute;
-  inset: 1px;
-  border-radius: 999px;
-  border: 1.5px solid transparent;
-  border-top-color: color-mix(in srgb, var(--color-fg) 55%, transparent);
-  border-right-color: color-mix(in srgb, var(--color-fg) 20%, transparent);
-  animation: ade-voice-spin 0.9s steps(27) infinite;
-  pointer-events: none;
-}
-
-.ade-voice-btn-connecting:hover {
-  background: color-mix(in srgb, var(--color-fg) 11%, transparent);
-}
-
-@keyframes ade-voice-spin {
-  to { transform: rotate(360deg); }
-}
-
-@keyframes ade-voice-wave-scan {
-  0%, 100% { transform: scaleY(0.22); opacity: 0.35; }
-  45% { transform: scaleY(1); opacity: 0.9; }
-}
-
-@keyframes ade-voice-shimmer-sweep {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(340%); }
 }
 
 @keyframes ade-voice-eq-bar {
@@ -696,33 +368,15 @@
   100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-@keyframes ade-voice-panel-in {
-  0% { opacity: 0; transform: translateY(4px); }
-  100% { opacity: 1; transform: translateY(0); }
-}
-
-@media (max-width: 680px) {
+@container modernpage (max-width: 560px) {
   .ade-voice-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ade-voice-fields { grid-template-columns: minmax(0, 1fr); }
-  .ade-voice-tuning { padding-left: 14px; }
-}
-
-@media (max-width: 520px) {
-  .ade-voice-modes { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ade-voice-collapse,
-  .ade-voice-disclosure-chevron,
   .ade-voice-caret,
-  .ade-voice-mode,
   .ade-voice-tile {
     transition: none;
   }
-  .ade-voice-panel,
-  .ade-voice-bar-shell[data-connecting="true"]::before,
-  .ade-voice-wave-bar-connecting,
-  .ade-voice-btn-connecting::after,
   .ade-voice-eq span,
   .ade-voice-verified,
   .ade-voice-picker {

@@ -138,7 +138,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isJevBonusRequest(url)) return handleJevBonusRequest(request, env, Date.now(), held.waitUntil);
   // DAEX Voice (`gemini-live-1`): account bearer, no CORS — desktop main & iOS
   // mint ephemeral Live Interactions tokens and settle call usage here.
-  if (isDaexVoiceRequest(url)) return handleDaexVoiceRequest(request, env, Date.now(), held.waitUntil);
+  if (isDaexVoiceRequest(url)) return handleDaexVoiceRequest(request, env, Date.now, held.waitUntil);
   // The newest ADE build on each track, for the phone's and the web's
   // "Update & restart" on other machines: account bearer, GET only, the
   // directory's exact-origin CORS for the web client.

@@ -23,32 +23,13 @@ import {
 } from "../../../lib/lobeIcons";
 import { ArrowsLeftRight, Command, Key, PlugsConnected, Robot, ShareNetwork } from "@phosphor-icons/react";
 import type { RemoteMcpKnownApp } from "../../../../shared/types/remoteMcp";
-import type { IntegrationHeroBrand } from "../integrations/integrationBrand";
 import { CodexAvatarMark, DroidLogo } from "../../shared/ProviderLogos";
 import vscodeLogoSrc from "../../../assets/editor-logos/vscode.svg";
 import zedLogoSrc from "../../../assets/editor-logos/zed.svg";
 import { BRAND } from "../../../../shared/brand";
 
-/** ADE MCP wears ADE's violet, the way an integration page wears its maker's colour. */
-export const ADE_MCP_ACCENT = "#8B7CF6";
-
 /** Dialogs portal outside the page, so they set the page's accent on their own panel. */
-export const ADE_MCP_DIALOG_VARS: CSSProperties = { ["--ig-accent" as string]: ADE_MCP_ACCENT };
-
-/** The ADE MCP banner, drawn by the integration pages' hero. */
-export const ADE_MCP_BRAND: IntegrationHeroBrand = {
-  label: `${BRAND.NAME} MCP`,
-  tagline: `One address for your ${BRAND.NAME} account. An AI app that signs in with it can use ${BRAND.NAME} on every computer you include.`,
-  accent: ADE_MCP_ACCENT,
-  banner: {
-    background: [
-      "radial-gradient(55% 130% at 72% 10%, rgba(167, 139, 250, 0.42), transparent 62%)",
-      "radial-gradient(45% 120% at 0% 110%, rgba(56, 189, 248, 0.20), transparent 60%)",
-      "linear-gradient(120deg, #17123F 0%, #251A61 50%, #33227E 100%)",
-    ].join(", "),
-  },
-  logo: { kind: "solid", mark: (size) => <ShareNetwork size={size} weight="fill" />, face: "#FFFFFF", side: "#3A2A8C", size: 72 },
-};
+export const ADE_MCP_DIALOG_VARS: CSSProperties = { ["--ig-accent" as string]: "var(--color-accent)" };
 
 /** Grok Bot's badge: Grok, working in your team's chat. */
 const GROK_BOT_BADGE = { background: "#2563EB", color: "#FFFFFF" } as const;

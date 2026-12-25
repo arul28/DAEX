@@ -282,6 +282,29 @@ describe("cross-scope chat wakes", () => {
     ]);
   });
 
+  it("never holds one parent's reports behind another parent that is slow to take its own", async () => {
+    let finishSlow: (() => void) | null = null;
+    const delivered: string[] = [];
+    const personal = fakeRuntime(["busy-lead", "other-parent"]);
+    personal.chats.deliverExternalChildCompletion.mockImplementation((async (report: ExternalParentWake) => {
+      if (report.parentSessionId === "busy-lead" && !finishSlow) await new Promise<void>((resolve) => { finishSlow = resolve; });
+      delivered.push(`${report.parentSessionId}:${report.childSessionId}`);
+      return "delivered";
+    }) as never);
+    const { service } = setup({ personal });
+    for (const id of ["busy-lead", "other-parent"]) {
+      rememberExternalChat(id, { scope: { kind: "personal" }, machineKey: null, machineName: null, permissionLevel: null });
+    }
+    service.router.route(wake("busy-lead", "turn-1", "child-1"));
+    service.router.route(wake("busy-lead", "turn-1", "child-2"));
+    service.router.route(wake("other-parent", "turn-1", "child-3"));
+    await vi.waitFor(() => expect(delivered).toEqual(["other-parent:child-3"]));
+
+    finishSlow!();
+    await service.pump();
+    expect(delivered).toEqual(["other-parent:child-3", "busy-lead:child-1", "busy-lead:child-2"]);
+  });
+
   it("accepts a wake from another machine only for its own child with that child's token", async () => {
     const personal = fakeRuntime(["parent-a"]);
     const { service } = setup({ personal });

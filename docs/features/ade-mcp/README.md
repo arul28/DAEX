@@ -18,7 +18,7 @@ Add `--text` for a compact list. Add `--screenshot` when you need an image
 file on the computer running the command. Apple snapshot JSON omits inline
 image bytes.
 
-Settings › DAEX MCP shows the account's state; its **Computers** card shows
+Settings › DAEX MCP shows the account's state; its **Computers** row under **More** shows
 which computers answer (with **Check again**).
 
 ## Source file map
@@ -408,7 +408,7 @@ and return address replaces the old connection.
    subject is this computer's account (`verifyClerkAccountAttestation`). The
    person picks **Read & write** or **Read only** and allows; the token is minted
    at the code exchange. A per-machine URL grants `onlyMachine`.
-2. **Token**: Settings › New token, or
+2. **Token**: Settings › DAEX MCP › **Use a token**, or
    `daex mcp token create --read-only|--full-access` (access required). Shown once.
 
 The relay cannot mint access: it never holds the PKCE verifier and never issues

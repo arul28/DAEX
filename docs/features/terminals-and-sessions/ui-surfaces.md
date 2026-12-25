@@ -382,10 +382,17 @@ uses it too.
 
 ## Context menu: `SessionContextMenu.tsx`
 
-Groups: **Name & status** (Rename, Generate title / lane name / status line /
-all three), **Lifecycle** (stop, snooze/wake, settle/un-settle), **Go to**,
-**Copy**, **Hand off…** (Local, Another machine, Auto handoff…), then the
-destructive block.
+Compact 8–10 top-level rows with at most two submenu levels.
+- **Lead:** **Customize Lead…**, **Name & status ▸** (Rename, Set tag, Generate…),
+  **Pin** (+ grid toggle), then **Lead ▸** (Save as Scout…, Demote to normal chat),
+  **Lane ▸** (Go to lane + lane actions/Open in/Copy/Color), **Organize ▸**
+  (Change status, Workstream group, Notifications), **Session ▸** (Hand off section,
+  Fallback chain…, Pop out, Open in web, Copy ▸, Restart), then **Delete Lead…**.
+- **Normal chat / CLI / shell:** **Name & status ▸** (plain Rename for CLI/shell),
+  **Pin**, **Promote to Lead** (live chats), then **Change status ▸**,
+  **Workstream group ▸**, **Lane ▸** (top-level), **Notifications ▸**,
+  **Session ▸** (Hand off section, Fallback chain…, parent reporting, Pop out,
+  Open in web, Copy ▸, Archive / Restart), then the destructive block.
 
 **Change status** offers Working, Needs you, Done, snooze presets and
 Unsettle / Keep active. Columns call `session.moveOnBoard` through

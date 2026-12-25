@@ -7,6 +7,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { hiddenChatMarker, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
+import { isLeadSession } from "../../../shared/lead";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
@@ -467,7 +468,7 @@ export async function rescueTruncatedSubagentParents(
       if (rescuedVisible.length + rawCandidates.length >= maxRescueCount) break;
       const persisted = services.sessionService.get(parentId);
       if (!persisted) continue;
-      if (persisted.laneId !== expectedLaneId) continue;
+      if (persisted.laneId !== expectedLaneId && !isLeadSession(persisted)) continue;
       if (laneId && persisted.laneId !== laneId) continue;
       if (!isChatToolType(persisted.toolType)) continue;
       // Archived parents never render as active sidebar cards, so rescuing one

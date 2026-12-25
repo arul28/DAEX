@@ -5145,6 +5145,8 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["setFallbackChain", "mesh"],
   ["requestSessionAttention", "self"],
   ["clearAsk", "self"],
+  ["leadUpdate", "self"],
+  ["leadSilent", "self"],
   // `ade devices use|current`: a chat picks and reads its own device sources.
   ["getDeviceSources", "self"],
   ["setDeviceSource", "self"],

@@ -1971,6 +1971,93 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  // MARK: Lead
+
+  /// The chat's row with its newest Lead config and title, for the Lead sheets and calls.
+  private var leadRow: TerminalSessionSummary? {
+    guard var row = session ?? initialSession ?? syncService.localSession(id: sessionId) else { return nil }
+    row.lead = syncService.currentLead(sessionId: sessionId) ?? row.lead
+    if let title = composerChatSummary?.title, !title.isEmpty { row.title = title }
+    return row
+  }
+
+  /// The header's Lead avatar opens its editor, where the computer takes changes.
+  var customizeLeadAction: (() -> Void)? {
+    guard chatLead != nil, syncService.supportsLeadActions(sessionId: sessionId) else { return nil }
+    return { customizeLeadTarget = leadRow }
+  }
+
+  var makeScoutAction: (() -> Void)? {
+    if personalChat { return { makeScoutPresented = true } }
+    guard chatLead != nil, syncService.canSaveLeadAsScout(sessionId: sessionId) else { return nil }
+    return { scoutLeadTarget = leadRow }
+  }
+
+  var leadPresentations: WorkLeadPresentations {
+    WorkLeadPresentations(
+      customizing: $customizeLeadTarget,
+      savingAsScout: $scoutLeadTarget,
+      deleting: $leadDeletePlan,
+      errorMessage: $leadErrorMessage,
+      onChanged: { await refreshChatStateAfterAction(forceRemote: false) },
+      onDelete: { plan, keepsThreads in Task { await deleteCurrentLead(plan, keepsThreads: keepsThreads) } },
+      // The Lead's chat is gone: leave it.
+      onMadeScout: leaveDeletedChat
+    )
+  }
+
+  /// What the promotion card offers; nil when there is nothing to offer.
+  var leadPromotion: WorkLeadPromotionOffer? {
+    let count = effectiveChatChildRoster.managed.count
+    guard count >= WorkLeadPromotionCard.threadThreshold, chatLead == nil, !personalChat,
+          syncService.supportsLeadActions(sessionId: sessionId) else { return nil }
+    return WorkLeadPromotionOffer(title: composerChatSummary?.title ?? session?.title, threadCount: count)
+  }
+
+  @MainActor
+  func makeLead() async {
+    do {
+      try await syncService.promoteToLead(sessionId: sessionId, title: leadRow?.title)
+      ADEHaptics.success()
+    } catch {
+      ADEHaptics.error()
+      leadErrorMessage = error.localizedDescription
+    }
+    await refreshChatStateAfterAction(forceRemote: false)
+  }
+
+  /// A thread's lane as every list names it: the main checkout never reads "Primary".
+  func threadLaneName(_ thread: TerminalSessionSummary) -> String {
+    let plainId = workParseRemoteLaneId(thread.laneId)?.laneId ?? thread.laneId
+    let lane = lanes.first { $0.id == thread.laneId || $0.id == plainId }
+    if syncService.laneShareLaneIsPrimary(laneId: thread.laneId, laneName: thread.laneName, loaded: lane) {
+      return "Main checkout"
+    }
+    return lane?.displayName ?? laneShareDisplayLaneName(thread.laneName)
+  }
+
+  @MainActor
+  private func deleteCurrentLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
+    do {
+      try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
+      leaveDeletedChat()
+    } catch {
+      ADEHaptics.error()
+      leadErrorMessage = error.localizedDescription
+    }
+  }
+
+  /// A column chat has nothing to dismiss: hand the empty column back to the
+  /// wide layout, which is what Back does.
+  @MainActor
+  private func leaveDeletedChat() {
+    if let onDuoBack {
+      onDuoBack()
+    } else {
+      dismiss()
+    }
+  }
+
   @MainActor
   func deleteCurrentChatSession(confirmed: Bool = false) async {
     // With its computer deleted there is no Recently deleted to come back from.
@@ -1978,19 +2065,26 @@ extension WorkSessionDestinationContent {
       savedCopyDeleteConfirmPresented = true
       return
     }
+    // A Lead's delete is also about its threads: ask what happens to them.
+    if !confirmed, let lead = leadRow {
+      let listed = (try? await syncService.fetchSessions()) ?? []
+      if let plan = syncService.leadDeletePlan(
+        for: lead,
+        sessions: Array(effectiveChatChildRoster.childrenById.values) + listed,
+        chatSummaries: effectiveChatChildRoster.summaries,
+        listedCount: lead.settledSubagentCount ?? 0
+      ) {
+        leadDeletePlan = plan
+        return
+      }
+    }
     do {
       try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
       errorMessage = nil
-      // A column chat has nothing to dismiss: hand the empty column back to the
-      // wide layout, which is what Back does.
-      if let onDuoBack {
-        onDuoBack()
-      } else {
-        dismiss()
-      }
+      leaveDeletedChat()
     } catch {
       ADEHaptics.error()
       errorMessage = error.localizedDescription

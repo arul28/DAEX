@@ -13,6 +13,7 @@ export const JEV_FEATURES = [
   "settle_nudge",
   "palette",
   "lane_emoji",
+  "lead_avatar",
   "model_hint",
   "status_line",
   "title_drift",

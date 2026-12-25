@@ -107,6 +107,9 @@ export function SettingsMoreRow({
   useEffect(() => {
     if (holdsLinked) setOpen(true);
   }, [holdsLinked, key]);
+  useEffect(() => {
+    if (startOpen) setOpen(true);
+  }, [startOpen]);
   return (
     <div className="ade-more-row" data-open={open ? "true" : undefined} id={anchor} data-settings-anchor={anchor}>
       <button type="button" className="ade-more-head" aria-expanded={open} aria-controls={open ? panelId : undefined} onClick={() => setOpen((now) => !now)}>
