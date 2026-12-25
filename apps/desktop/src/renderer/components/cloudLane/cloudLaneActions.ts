@@ -14,7 +14,7 @@ import type { CloudSizeId } from "../../../shared/cloudTiers";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { rootAppStoreApi } from "../../state/appStore";
-import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, noteCloudLaneMachines, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { resolveAdeCloudLaneBinding } from "../chat/adeCloudLaneBinding";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { connectMachine } from "../../lib/machineConnect";
@@ -140,19 +140,31 @@ export async function changeCloudLaneTier(input: {
   return await call("changeTier", input);
 }
 
+/** The lane this computer was made for: from the lane index, read again when it doesn't know the computer yet. */
+async function laneIdOnComputer(machineKey: string): Promise<string | null> {
+  const known = adeCloudLaneComputerForMachine({ machineKey });
+  if (known) return known.laneId;
+  const result = await window.ade.cloud?.listMachines?.().catch(() => null);
+  if (result?.state !== "ok" || result.computersUnread) return null;
+  noteCloudLaneMachines(result.machines);
+  return adeCloudLaneComputerForMachine({ machineKey })?.laneId ?? null;
+}
+
 /**
  * Opens the lane on the new computer a failed move kept (`keptTarget`): wakes
- * and connects it first. One that never came online shows in Settings › DAEX
- * Cloud, where it can be started. Throws the plain reason it can't connect.
+ * and connects it first. A move ADE Web follows names no lane, so the computer
+ * says which. One that never came online, or has no lane, shows in Settings ›
+ * DAEX Cloud, where it can be started. Throws the plain reason it can't connect.
  */
 export async function openKeptMoveTarget(job: Pick<CloudLaneJobSnapshot, "laneId" | "keptTarget">): Promise<void> {
   const machineKey = job.keptTarget?.machineKey;
-  if (!machineKey || !job.laneId) {
+  const laneId = machineKey ? job.laneId ?? await laneIdOnComputer(machineKey) : null;
+  if (!machineKey || !laneId) {
     navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" });
     return;
   }
   const address = await connectMachine(machineKey);
-  navigateToAppTarget({ kind: "lane", laneId: job.laneId, machineId: address.kind === "remote" ? address.targetId : null });
+  navigateToAppTarget({ kind: "lane", laneId, machineId: address.kind === "remote" ? address.targetId : null });
 }
 
 export async function listCloudLaneJobs(): Promise<CloudLaneJobSnapshot[]> {
