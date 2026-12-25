@@ -180,6 +180,20 @@ const modelStatement = (env: GravityEnv, day: string, userId: string, alias: str
 type SpendRow = { user_id: string; micros: number; gravity_micros: number };
 
 /**
+ * What a call cost whose account is deleted by now, on the spending backstop's hourly total: `spendStatements` counts
+ * live accounts only, and deleting the account must not hide the money from it. The total names no account. One that
+ * had GitHub or a card stays out, as it would have; that claim went under the hold's hash too (`accountDeletion.ts`).
+ */
+const deletedSpendStatement = (env: GravityEnv, micros: number, holdId: string, now: number) => env.DB.prepare(`
+  insert into cloud_unverified_spend_buckets (bucket_hour, kind, micros, updated_at)
+  select ?1, 'free_models', ?2, ?3 from cloud_free_model_holds h where h.id = ?4 and ?2 > 0
+    and not exists (select 1 from cloud_accounts a where a.user_id = h.user_id and a.deleted_at is null and not exists (select 1 from account_erasures e where e.user_id = a.user_id))
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = h.user_id)
+    and not exists (select 1 from cloud_free_card_claims c where c.user_id = h.user_id)
+  on conflict do update set micros = micros + excluded.micros, updated_at = excluded.updated_at
+`).bind(Math.floor(now / 3_600_000), micros, now, holdId);
+
+/**
  * A call on DAEX's key ended: its hold becomes `realMicros` of spent money,
  * in one transaction, once: a hold already settled (two runs of the minute
  * cron at once) or gone charges nothing. Answers what every account together
@@ -195,6 +209,7 @@ export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: st
     meterOwnKeyStatement(env, hold.userId, micros, hold.id),
     ...spendStatements(env, hold.userId, "free_models", micros, now, undefined,
       { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, hold.userId] }),
+    deletedSpendStatement(env, micros, hold.id, now),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),
   ]);
   if (mine?.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);

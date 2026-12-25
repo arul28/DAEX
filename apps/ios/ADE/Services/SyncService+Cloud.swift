@@ -593,11 +593,13 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let bigDiskGb: Double?
     /// A timer woke it or will, and on the plan that isn't use. An older server leaves it out.
     let timersDontCount: Bool?
+    /// A scout's own computer: what the scout is lives in the account. An older server leaves it out.
+    let scout: Bool?
     let ignoredFiles: IgnoredFiles?
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, ignoredFiles, held
+      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -611,6 +613,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       usualDays = c.lenient(Int.self, forKey: .usualDays)
       bigDiskGb = c.lenient(Double.self, forKey: .bigDiskGb)
       timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
+      scout = c.lenient(Bool.self, forKey: .scout)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
       held = c.lenient(Held.self, forKey: .held)
     }

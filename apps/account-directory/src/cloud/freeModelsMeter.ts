@@ -44,8 +44,8 @@ import type { CloudDb } from "./store";
 // one long reply can cost more than a dollar, and it did ask for its ad.
 //
 // A second rule, for accounts that do ask but whose network never gets an ad:
-// `no_fill_streak` counts the turns in a row whose card request Gravity answered
-// with no ad. One real ad, for any request of the account, sets it back to 0,
+// `no_fill_streak` counts the card requests in a row, one a turn and each timed
+// one of a long turn, that Gravity answered with no ad. One real ad, for any request of the account, sets it back to 0,
 // so a person who gets ads, on a VPN or not, never gets near the line. At
 // `NO_FILL_PAUSE_STREAK` the models only DAEX's own key runs are refused
 // (`free_models_no_ads`) until a real ad; Gravity's models go on, and each of
@@ -70,7 +70,7 @@ const SLOW_AFTER_OWN_KEY_MICROS = 500_000;
 const PAUSE_AFTER_OWN_KEY_MICROS = 1_000_000;
 /** A call on DAEX's own key that starts within this time of a card request is that request's: a long reply runs on. */
 const CARD_COVERS_MS = 30 * 60_000;
-/** Turns in a row with no ad to show that pause the models only DAEX's own key runs (`free_models_no_ads`). */
+/** Card requests in a row with no ad to show that pause the models only DAEX's own key runs (`free_models_no_ads`). */
 const NO_FILL_PAUSE_STREAK = 10;
 
 export type FreeModelMeter = {
@@ -99,7 +99,7 @@ export function throttleOf(meter: Pick<FreeModelMeter, "calls" | "input_tokens" 
 /** Whether the account's network gets no ads, so the models only DAEX's own key runs wait for one. A quiet day doesn't end it: only a real ad does. */
 export const noAdsHere = (meter: Pick<FreeModelMeter, "no_fill_streak"> | null): boolean => (meter?.no_fill_streak ?? 0) >= NO_FILL_PAUSE_STREAK;
 
-/** A turn's card request that Gravity answered with no ad, while `guard` holds. The meter's clock stays: this is no model call. */
+/** A turn's card request, or a timed one, that Gravity answered with no ad, while `guard` holds. The meter's clock stays: this is no model call. */
 export function noFillTurnStatement(env: CloudDb, userId: string, now: number, guard: { sql: string; binds: readonly unknown[] }): D1PreparedStatement {
   return env.DB.prepare(`
     insert into cloud_free_model_meters (user_id, since_at, updated_at, no_fill_streak) select ?, ?, ?, 1 where ${guard.sql}
@@ -125,7 +125,11 @@ export function meterOwnKeyStatement(env: CloudDb, userId: string, micros: numbe
   `).bind(micros, userId, holdId, CARD_COVERS_MS);
 }
 
-/** One model call, whoever answers it; after a quiet day, the first of a new stretch. */
+/**
+ * One model call, whoever answers it; after a quiet day, the first of a new stretch. A call that started before the one
+ * counted first moves the stretch's start back, so its own cost is this stretch's too (`meterOwnKeyStatement`); a card
+ * request since then still covers it (`card_at`).
+ */
 export function meterCallStatement(env: CloudDb, userId: string, now: number): D1PreparedStatement {
   const quiet = `cloud_free_model_meters.updated_at < ${now - METER_QUIET_RESET_MS}`;
   return env.DB.prepare(`
@@ -133,7 +137,7 @@ export function meterCallStatement(env: CloudDb, userId: string, now: number): D
     on conflict (user_id) do update set calls = case when ${quiet} then 1 else calls + 1 end,
       input_tokens = case when ${quiet} then 0 else input_tokens end,
       own_key_micros = case when ${quiet} then 0 else own_key_micros end,
-      since_at = case when ${quiet} then excluded.since_at else since_at end,
+      since_at = case when ${quiet} then excluded.since_at else min(since_at, excluded.since_at) end,
       slowed_at = case when ${quiet} then null else slowed_at end,
       paused_at = case when ${quiet} then null else paused_at end,
       updated_at = excluded.updated_at

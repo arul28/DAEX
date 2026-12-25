@@ -8,7 +8,7 @@ import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from ".
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { cloudChatFreeDefaultModelId, daexFreeDayHasRoom, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -26531,6 +26531,7 @@ function AgentChatPaneContent({
       && !free.locked
       && free.throttle !== "paused"
       && free.consent === "granted"
+      && daexFreeDayHasRoom(free)
       && freeModelSendSeenRef.current,
     );
     const pool = adeCloudFreeDraft && adeCloudModelIds ? adeCloudModelIds : effectiveAvailableModelIds;
@@ -28393,8 +28394,10 @@ function AgentChatPaneContent({
     <ChatLifecyclePill sessionId={composerSessionId} runtimePin={renderedChatRuntimePin} />
   ) : null;
   // The usage-limit chip sits in the composer's status row with the other
-  // chips, so a limit, a branch drift and a compact offer can show at once.
-  const usageLimitChip = usageLimitResume && composerSessionId ? (
+  // chips, so a limit, a branch drift and a compact offer can show at once. Not
+  // on a DAEX Free Model: the failed turn's card says which limit it was, when
+  // it is over and what to do, and the chip knows none of that.
+  const usageLimitChip = usageLimitResume && composerSessionId && !isAdeFreeModelId(renderedSession?.modelId) ? (
     <UsageLimitChip
       sessionId={composerSessionId}
       resume={usageLimitResume}

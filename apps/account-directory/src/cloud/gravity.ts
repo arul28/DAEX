@@ -1308,7 +1308,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // over for a request that never went. One that fails twice loses only the start over (the owner hears of it).
     if (free) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
     const answer = await askGravity(env, request, { ...ask, kind: "card" }, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
-    await saveTurn(env, userId, chatId, key, now, answer);
+    // One more card request in a row with no ad, as a turn's own is (below): a turn that runs for hours asks only here.
+    const withIt = free && live && !answer.ad && answer.reason !== "unavailable"
+      ? (saved: { sql: string; binds: unknown[] }) => [noFillTurnStatement(env, userId, now, saved)] : undefined;
+    await saveTurn(env, userId, chatId, key, now, answer, { withIt });
     return json({ ...answer, key } satisfies CloudSponsoredAdAnswer);
   }
   // One request per turn: the ask at the reply's end after the one at the send, a reload or a

@@ -23,7 +23,7 @@ import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
 import { endSignInFreeAt, reportNamesWork } from "./signInWait";
-import { noteUsed, usedStatement } from "./timerIdle";
+import { noteTimerWake, noteUsed, usedStatement } from "./timerIdle";
 import { freeRuleCharges, noteComputerNetwork, rateMilliFor, smallUsesNoHours, smallUsesNoHoursToday } from "./sponsoredSmall";
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
@@ -944,6 +944,8 @@ export function linuxTimedWakeCheck(env: CloudEnv): LinuxTimedWakeCheck {
       if (live.status === "failed" || live.status === "provisioning") return "refused:computer_unavailable";
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
+      // Its idle clock is kept only now that the row says it rests, before anything below wakes it.
+      await noteTimerWake(env, row, now);
     }
     if (computer.update_state === "failed") return wakeRestingComputer(env, row.user_id, row.instance_id, now, "timed_wake");
     if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";

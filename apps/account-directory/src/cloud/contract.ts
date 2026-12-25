@@ -1067,6 +1067,8 @@ export type CloudIdleCleanupEntry = {
   usualDays?: number;
   /** A timer (a scheduled message, an automation, a routine) woke it or will, and on the account's plan that isn't use: the notice says so. */
   timersDontCount?: boolean;
+  /** A scout's own computer: it holds no lane, and its memory, skills and routines stay in the account. */
+  scout?: true;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**

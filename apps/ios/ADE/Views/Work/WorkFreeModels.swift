@@ -341,12 +341,14 @@ func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
 /// The free model a new DAEX Cloud chat starts on when the account has
 /// nothing to run one with there, or nil (`cloudChatFreeDefaultModelId` in
 /// `shared/freeModels.ts`): the first of `workAdeFreeDefaultAliases` DAEX Cloud
-/// lists while they run for this person and they have not said no (the first message
-/// asks, in `submitOnCloud`), else OpenCode Zen's (`workZenFreeDefaultModelId`).
+/// lists while they run for this person, their day has room left and they have not
+/// said no (the first message asks, in `submitOnCloud`), else OpenCode Zen's
+/// (`workZenFreeDefaultModelId`).
 func workCloudFreeDefaultModelId(freeModels: CloudFreeModelsState?, listedModelIds: [String]) -> String? {
   if let freeModels, freeModels.available, freeModels.locked == nil,
      freeModels.throttle != CloudFreeModelsState.paused,
-     freeModels.consent != CloudSponsoredState.declined {
+     freeModels.consent != CloudSponsoredState.declined,
+     freeModels.usage.map({ $0.at(Date()).leftPercent > 0 }) ?? true {
     for alias in workAdeFreeDefaultAliases {
       if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }) { return id }
     }

@@ -5157,7 +5157,8 @@ function renderEvent(
     // The account's day is over for every DAEX Free Model, so the next one is from OpenCode Zen.
     const daexDayUsed = freeModelsRefusal === "used_up";
     const switchFreeModel = options?.onSwitchFreeModel
-      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      // Also where the server's sentence sends the person there: in the UK and Australia one limit stops every DAEX Free Model.
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || (freeModelsRefusal != null && /OpenCode Zen free model/.test(event.message)) })
       : options?.onChooseProviderFailureModel;
     const turnModelId = options?.turnModel?.modelId ?? options?.turnModel?.model ?? null;
     const failureMark = freeModelFailureMark(freeModelsRefusal, turnModelId);

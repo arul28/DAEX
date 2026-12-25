@@ -84,7 +84,8 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
       return { title: held?.title ?? "", body: message, technicalDetail };
     }
     case "model_day_over":
-      return { title: "Today's free use is over", body: message, technicalDetail };
+      // The reset in the person's own time, as the day's card above says it.
+      return { title: "Today's free use is over", body: message.replace(/at midnight UTC/i, `at ${adeFreeResetTime(adeFreeNextReset(at))}`), technicalDetail };
     case "other":
       return message
         ? { title: `${BRAND.NAME} Free Models can't answer right now`, body: message, technicalDetail }

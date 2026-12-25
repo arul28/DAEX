@@ -324,7 +324,7 @@ function nextEmailAt(lastEmailDue: number, emailed: number, daily: boolean): num
   return lastEmailDue - Math.max(0, slotsBack) * DAY;
 }
 
-/** The account read's warnings: each computer warned about or kept after a failed save, soonest first. Rows read through `withTimerIdle`. */
+/** The account read's warnings: each computer warned about or kept after a failed save, soonest first. Rows read through `withBotLinks` and `withTimerIdle`. */
 export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[], liveUsed: number, now: number): CloudIdleCleanupEntry[] {
   return computers
     .flatMap((computer): CloudIdleCleanupEntry[] => {
@@ -341,6 +341,7 @@ export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[]
         ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
         ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
         ...(timersDontCount(computer, state.rule) ? { timersDontCount: true } : {}),
+        ...(computer.bot_id ? { scout: true as const } : {}),
         ignoredFiles: ignoredFilesOf(computer),
         held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
       }];

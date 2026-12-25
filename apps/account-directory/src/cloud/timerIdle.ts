@@ -23,8 +23,8 @@ const PERSON_USE_FEATURE: CloudComputerFeature = "person_use";
 /** SQL: the computer `alias` tells the server while a person works on it. */
 const reportsUseSql = (alias: string): string => `instr(',' || coalesce(${alias}.ade_features, '') || ',', ',${PERSON_USE_FEATURE},') > 0`;
 
-/** An observed wake this long after a timer's is taken as that timer's own (a Mac takes minutes to boot). */
-const TIMER_WAKE_SEEN_WITHIN_MS = 60 * 60_000;
+/** An observed wake this long after a timer's is taken as that timer's own: a Mac may wait an hour for its turn, then takes minutes to boot. */
+const TIMER_WAKE_SEEN_WITHIN_MS = 90 * 60_000;
 /** Wakes that leave the kept clock as it is: a timer's (`noteTimerWake` kept it), and the server's or the computer's own power changes. */
 const SERVER_WAKES: ReadonlySet<string> = new Set(["timed_wake", "auto_resize", "update", "free", "free_undone", "blocked"]);
 

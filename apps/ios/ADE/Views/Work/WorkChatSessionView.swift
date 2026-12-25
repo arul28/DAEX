@@ -722,7 +722,9 @@ struct WorkChatSummaryRenderContext: Equatable {
       effortChange: summary.reasoningEffortChange,
       heldSettings: summary.pendingSettingsAfterBackground
     )
-    self.usageLimitResume = workUsageLimitResumeModel(for: summary)
+    // Not on a DAEX Free Model: the failed turn's card says which limit it was,
+    // when it is over and what to do, and the pill knows none of that.
+    self.usageLimitResume = workIsAdeFreeModel(summary.modelId) ? nil : workUsageLimitResumeModel(for: summary)
     self.crossMachineHandoff = summary.crossMachineHandoff
     self.crossMachineBatchApproval = summary.crossMachineBatchApproval
     self.isSideChat = summary.sideChatParentSessionId?
