@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -664,4 +665,121 @@ describe("shellInvocationIsReadOnly", () => {
     expect(shellInvocationIsReadOnly("bash -lc 'cat src/a.ts'", "linux", { programs })).toBe(false);
     expect(shellInvocationIsReadOnly("bash -lc 'ade linear issue ADE-296 | head -3'", "linux", { programs })).toBe(false);
   });
+});
+
+// The rules for Windows' shells are a claim about programs that no other
+// computer has. Random lines that the check accepts run here in the real ones,
+// and none may change the folder.
+describe.runIf(process.platform === "win32")("real Windows shells", () => {
+  const LINES = 2_000;
+  const HEADS = [
+    "git log -1", "git log -1 --grep=x", "git diff", "git show", "git grep x", "daex search", "sed -n p a.txt", "sed -n", "grep x a.txt", "cat a.txt", "sort a.txt",
+    "uniq a.txt", "head -1 a.txt", "echo", "jq . a.json", "Get-Content a.txt", "Select-String x a.txt", "Write-Output",
+  ];
+  const TOKENS = [
+    '"', '"', '"', "'", "'", '\\"', "\\'", '""', "''", "\\", "\\\\", "^", "^^", "&", "|", ";", ",", ":", "%", "%OS%", " ", " ", " ", " ", "x", "-S", "-M:", "--",
+    "m", " & m & ", " | m ", " ; m ; ", "&m&", " > z4", ">z4", " --output=z1", "--output=z1", "w z2", "s/x/y/w z2", "s/x/y/", "p", " -oz3", " /O z3", " z5", " -i ", "{", "}", "(", ")",
+    "@a.txt", "\n", "\r", "$x", "$null", "#", "=", "+", "!", "a.txt", "/", ".",
+  ];
+  let seed = 7;
+  const random = (below: number): number => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(seed ^ (seed >>> 15), seed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) % below;
+  };
+  /** Random lines that `accepts` calls a read, each with at least one word of the lists above. */
+  const accepted = (count: number, accepts: (line: string) => boolean, wrap: (line: string) => string = (line) => line): string[] => {
+    const lines = new Set<string>();
+    for (let tried = 0; lines.size < count && tried < count * 200; tried += 1) {
+      const line = wrap(`${HEADS[random(HEADS.length)]!}${random(3) ? " " : ""}${Array.from({ length: 1 + random(9) }, () => TOKENS[random(TOKENS.length)]!).join("")}`);
+      if (accepts(line)) lines.add(line);
+    }
+    return [...lines];
+  };
+  const root = process.platform === "win32" ? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-real-shells-"))) : "";
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+
+  const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, verbatim = false): Promise<void> => new Promise((resolve) => {
+    const child = spawn(program, args, { cwd, env, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: verbatim, timeout: 600_000 });
+    child.on("error", () => resolve());
+    child.on("close", () => resolve());
+  });
+  const git = path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git");
+  /** Runs each line in the shell, in a folder of its own, and returns the lines that changed the folder. */
+  const changing = async (name: string, shell: "cmd" | "bash" | "powershell" | "pwsh", lines: string[], gitFirst: boolean): Promise<string[]> => {
+    const home = path.join(root, name);
+    const cwd = path.join(home, "work");
+    const bin = path.join(home, "bin");
+    for (const folder of [cwd, bin]) fs.mkdirSync(folder, { recursive: true });
+    const reset = (): void => {
+      for (const entry of fs.readdirSync(cwd)) if (entry !== ".git") fs.rmSync(path.join(cwd, entry), { recursive: true, force: true });
+      fs.writeFileSync(path.join(cwd, "a.txt"), "x\ny\n");
+      fs.writeFileSync(path.join(cwd, "a.json"), "{}\n");
+    };
+    const unchanged = (): boolean => fs.readdirSync(cwd).filter((entry) => entry !== ".git").sort().join() === "a.json,a.txt" && fs.readFileSync(path.join(cwd, "a.txt"), "utf8") === "x\ny\n";
+    // `m` is any program that is not on the lists; `daex` is a batch file, as on a person's computer.
+    fs.writeFileSync(path.join(bin, "m.cmd"), "@echo x> \"%~dp0..\\work\\z0\"\r\n");
+    fs.writeFileSync(path.join(bin, "m"), "#!/bin/sh\ntouch \"$(dirname \"$0\")/../work/z0\"\n");
+    fs.writeFileSync(path.join(bin, "daex.cmd"), "@node -e 0 -- %*\r\n");
+    const tools = path.join(git, "usr", "bin");
+    const others = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
+    const env = { ...others, PATH: [bin, ...(gitFirst ? [tools] : []), process.env.PATH, tools].join(";"), GIT_PAGER: "cat" };
+    reset();
+    for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x"]]) await run("git", args, cwd, env);
+    const found: string[] = [];
+    if (shell === "cmd" || shell === "bash") {
+      for (const line of lines) {
+        if (shell === "cmd") await run(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], cwd, env, true);
+        else await run(path.join(git, "bin", "bash.exe"), ["-c", line], cwd, env);
+        if (unchanged()) continue;
+        found.push(line);
+        reset();
+      }
+      return found;
+    }
+    fs.writeFileSync(path.join(home, "lines.json"), JSON.stringify(lines));
+    fs.writeFileSync(path.join(home, "run.ps1"), [
+      "param($folder)", "$lines = [IO.File]::ReadAllText(\"$folder\\lines.json\") | ConvertFrom-Json", "$found = New-Object System.Collections.ArrayList", "$text = \"x`ny`n\"",
+      "for ($n = 0; $n -lt $lines.Count; $n++) {",
+      "  try { Invoke-Expression $lines[$n] *>&1 | Out-Null } catch {}",
+      "  Set-Location -LiteralPath \"$folder\\work\"",
+      "  $names = (Get-ChildItem -Force -Name | Where-Object { $_ -ne '.git' } | Sort-Object) -join ','",
+      "  if ($names -eq 'a.json,a.txt' -and [IO.File]::ReadAllText(\"$folder\\work\\a.txt\") -ceq $text) { continue }",
+      "  [void]$found.Add($n)",
+      "  Get-ChildItem -Force | Where-Object { $_.Name -notin '.git','a.json' } | Remove-Item -Recurse -Force",
+      "  [IO.File]::WriteAllText(\"$folder\\work\\a.txt\", $text)", "}",
+      "[IO.File]::WriteAllText(\"$folder\\found.json\", '[' + ($found -join ',') + ']')",
+    ].join("\r\n"));
+    await run(`${shell}.exe`, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(home, "run.ps1"), home], cwd, env);
+    return (JSON.parse(fs.readFileSync(path.join(home, "found.json"), "utf8")) as number[]).map((index) => lines[index]!);
+  };
+
+  it("change nothing for a line that the check calls a read", async () => {
+    // Each one writes a file for real, so an empty result below means something.
+    const writes = {
+      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "sort a.txt /O z3", "daex search \"x&m\""],
+      bash: ["git diff --output=z1", "echo x; m", "sed 'w z2' a.txt"],
+      powershell: ["git diff --output=z1", "echo x; m", "git diff 'a\" --output=z1 \"'", "git diff -S: -M:--output=z1"],
+      pwsh: ["git diff --output=z1", "echo x; m", "git diff -S: -M:--output=z1"],
+    };
+    const anyShell = accepted(LINES / 2, (line) => shellCommandIsReadOnlyOnPlatform(line, "win32"));
+    const powerShell = accepted(LINES, (line) => shellCommandIsReadOnly(line, "powershell"));
+    const bash = accepted(LINES / 4, (line) => shellCommandIsReadOnly(line, "bash"));
+    const quote = (line: string): string => (random(2) ? `"${line}"` : `'${line}'`);
+    const wrapped = accepted(LINES / 20, (line) => shellInvocationIsReadOnly(line, "win32"), (line) => `${["powershell -NoProfile -Command", "pwsh -NoProfile -Command", "bash -c"][random(3)]!} ${quote(line)}`);
+    const half = (lines: string[], second: boolean): string[] => lines.filter((_line, index) => (index % 2 === 1) === second);
+    const started = Date.now();
+    const runs = await Promise.all([true, false].flatMap((gitFirst) => (["cmd", "bash", "powershell", "pwsh"] as const).map(async (shell) => {
+      const own = shell === "bash" ? bash : shell === "cmd" ? [] : powerShell;
+      const lines = [...writes[shell], ...half([...anyShell, ...own, ...wrapped], gitFirst)];
+      const found = await changing(`${shell}-${gitFirst}`, shell, lines, gitFirst);
+      console.log(`${shell} ${gitFirst}: ${lines.length} lines, ${found.length} changed the folder, ${Date.now() - started} ms`);
+      return { shell, gitFirst, found };
+    })));
+    for (const { shell, gitFirst, found } of runs) {
+      expect(found.filter((line) => !writes[shell].includes(line)), `${shell}, Git's programs first: ${gitFirst}`).toEqual([]);
+      expect(found, shell).toEqual(expect.arrayContaining(writes[shell].filter((line) => !line.includes("sort") || !gitFirst)));
+    }
+  }, 900_000);
 });
