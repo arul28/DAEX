@@ -113,7 +113,10 @@ export function readSharedProcChildren(): ProcChildren {
 
 type PtyForeground = { atPrompt: boolean; name: string | null; args: string[] | null };
 
-const PROMPT_SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+/** Programs a terminal can start to type at (`terminalShells.ts` lists `/etc/shells`, where tmux and screen are too). */
+const PROMPT_SHELLS: ReadonlySet<string> = new Set([
+  "sh", "bash", "rbash", "zsh", "dash", "ash", "ksh", "ksh93", "mksh", "csh", "tcsh", "fish", "nu", "elvish", "xonsh", "pwsh", "tmux", "screen",
+]);
 
 /**
  * Whether a terminal's own process is one command (`bash -c "npm test"`, `node build.js`: a run on a borrowed
@@ -123,7 +126,8 @@ const PROMPT_SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash",
 function isOneCommand(args: readonly string[] | null | undefined): boolean {
   if (!args?.length) return false;
   if (!PROMPT_SHELLS.has(path.basename(args[0]!).replace(/^-/, ""))) return true;
-  return args.slice(1).some((arg) => /^-[A-Za-z]*c$/.test(arg));
+  // A shell to type at gets options only (`-l`); `-c <line>` and a script are a command.
+  return args.slice(1).some((arg) => arg !== "" && !arg.startsWith("-"));
 }
 
 /** The foreground of a terminal that runs one command: what its `bash -c` started, else its own process. */

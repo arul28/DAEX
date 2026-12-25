@@ -2841,6 +2841,7 @@ describe("what a terminal runs (macOS `ps`), for the sleep of a cloud computer",
     ["a typed command", ["100 1 100 105 Ss /bin/zsh", "105 100 105 105 S+ /usr/bin/env xcodebuild test"], { atPrompt: false, name: "env", args: ["/usr/bin/env", "xcodebuild", "test"] }],
     // `daex shell start --machine cloud -- npm test`: the terminal's own process, in the foreground like a prompt.
     ["one command, for a chat on another computer", ["100 1 100 100 Ss+ /bin/bash --noprofile --norc -c npm test", "105 100 100 100 S+ npm test"], { atPrompt: false, name: "npm", args: ["npm", "test"] }],
+    ["a script", ["100 1 100 100 Ss+ bash build.sh", "105 100 100 100 S+ make"], { atPrompt: false, name: "make", args: ["make"] }],
     ["one command its shell gave way to", ["100 1 100 100 Ss+ node build.js"], { atPrompt: false, name: "node", args: ["node", "build.js"] }],
   ])("%s", (_label, ps, answer) => {
     expect(readDarwinPtyForeground(100, parseDarwinPsOutput(ps.join("\n")))).toEqual(answer);
