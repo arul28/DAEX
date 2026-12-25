@@ -564,7 +564,7 @@ describe("DAEX Voice account-directory routes", () => {
     vi.restoreAllMocks();
     vi.spyOn(console, "log").mockImplementation(() => {});
 
-    // 6. Legacy pre-0155 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging.
+    // 6. Legacy pre-0156 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging.
     const legacyEnv = makeEnv();
     await legacyEnv.setPaidPlan("user_legacy", "pro");
     await legacyEnv.DB.batch([

@@ -92,7 +92,7 @@ const EXPIRED_HOLD_MS = (DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS + 5 * 60) * 1000;
 const SESSION_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
 
 // Initial admission hold for a session row (legacy rows minted before migration
-// 0155 have initial_hold_micros = 0 and fall back to reserved/provisional).
+// 0156 have initial_hold_micros = 0 and fall back to reserved/provisional).
 const SQL_INITIAL_HOLD = "case when initial_hold_micros > 0 then initial_hold_micros else max(reserved_cost_micros, provisional_cost_micros) end";
 // Minimum spend floor (micro-dollars) for a token confirmed revoked at
 // `revokedExpr`: pro-rated across the 10-minute call window, capped at the
@@ -785,7 +785,7 @@ export async function handleDaexVoiceRequest(
       // an open request body to freeze an early `revoked_at` timestamp.
       const revokedAtMs = readNow();
       const revokedFloor = sqlRevokedFloor("?");
-      // Legacy rows already settled before migration 0155 have `initial_hold_micros = 0`
+      // Legacy rows already settled before migration 0156 have `initial_hold_micros = 0`
       // and no recorded `settled_cost_micros`; release their residual hold without double-charging.
       const extraCharge = `case
         when initial_hold_micros > 0 then min(reserved_cost_micros, max(0, (${revokedFloor}) - settled_cost_micros))
