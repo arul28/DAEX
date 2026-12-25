@@ -153,7 +153,15 @@ export async function collectCdpSupplementalElements(
 ): Promise<BuiltInBrowserElementSnapshot[]> {
   const { sendDebuggerCommand, ensurePageEnabled, normalizeDomWithContext, logger, preserveAutoAttach } = deps;
   const extras: BuiltInBrowserElementSnapshot[] = [];
-  const remaining = () => Math.max(0, maxElements - baseSnapshot.elements.length - extras.length);
+  // Only what is on screen counts against the list: the rest of a whole-page
+  // read comes after it, and must not take the room of a control in view.
+  const inViewCount = baseSnapshot.elements.filter((element) => !element.offscreen).length;
+  const offscreenExtras: BuiltInBrowserElementSnapshot[] = [];
+  const remaining = () => Math.max(0, maxElements - inViewCount - extras.length);
+  const addExtra = (element: Omit<BuiltInBrowserElementSnapshot, "index">): void => {
+    if (!element.offscreen) extras.push({ ...element, index: inViewCount + extras.length + 1 });
+    else if (offscreenExtras.length < maxElements) offscreenExtras.push({ ...element, index: 0 });
+  };
   if (remaining() <= 0) return extras;
   const viewportW = baseSnapshot.viewport.width || 1280;
   const viewportH = baseSnapshot.viewport.height || 800;
@@ -175,7 +183,7 @@ export async function collectCdpSupplementalElements(
       b.tagName === tagName
       && Math.abs(b.center.x - center.x) < 4
       && Math.abs(b.center.y - center.y) < 4;
-    return baseSnapshot.elements.some(matches) || extras.some(matches);
+    return baseSnapshot.elements.some(matches) || extras.some(matches) || offscreenExtras.some(matches);
   };
 
   // 1. Sandboxed `about:srcdoc` child frames (same renderer, opaque origin).
@@ -229,10 +237,9 @@ export async function collectCdpSupplementalElements(
             if (!place) continue;
             const center = { x: el.center.x + offsetX, y: el.center.y + offsetY };
             if (isNearDuplicate(el.tagName, center)) continue;
-            extras.push({
+            addExtra({
               ...el,
               ...place,
-              index: baseSnapshot.elements.length + extras.length + 1,
               cdpFrameId: frameId,
               cdpFrameOrigin: { x: offsetX, y: offsetY },
               frame: { x: fx, y: fy, width: el.frame.width, height: el.frame.height },
@@ -399,10 +406,9 @@ export async function collectCdpSupplementalElements(
                 const place = placeInPage(mappedFrame);
                 if (!place) continue;
                 if (isNearDuplicate(el.tagName, mappedCenter)) continue;
-                extras.push({
+                addExtra({
                   ...el,
                   ...place,
-                  index: baseSnapshot.elements.length + extras.length + 1,
                   cdpFrameId: frameInfo.frameId,
                   ...(frameBox ? { cdpFrameOrigin: { x: frameBox.x, y: frameBox.y } } : {}),
                   frame: mappedFrame,
@@ -446,8 +452,7 @@ export async function collectCdpSupplementalElements(
             || item.text
             || null;
           const editable = tagName === "input" || tagName === "textarea";
-          extras.push({
-            index: baseSnapshot.elements.length + extras.length + 1,
+          addExtra({
             tagName,
             role: item.attrs.role || null,
             label: label ? label.slice(0, 300) : null,
@@ -474,5 +479,5 @@ export async function collectCdpSupplementalElements(
       });
     }
   }
-  return extras;
+  return [...extras, ...offscreenExtras];
 }

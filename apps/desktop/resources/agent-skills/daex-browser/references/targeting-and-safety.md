@@ -13,6 +13,7 @@ daex browser close --tab <tab-id> --text
 
 - **Pin `--tab <id>`** (copied from `opened:`/`navigated:`) on follow-up calls. Use `--new-tab` only when a second tab is needed, `--active-tab` for intentional same-tab navigation, `--panel` to show the Browser pane (your `open`, `new-tab` and `switch` keep it closed without it), `--background` (`--bg`) when it must open in DAEX Desktop's browser out of sight, or fail.
 - The tab the user is looking at stays in front. `switch` picks the tab your next commands use; `--panel` shows it where this chat is open, or when the user next opens this chat.
+- `open` never loads over a tab the user opened or used: it starts a tab of your own. The exception is a tab they attached to this chat, or handed back after a sign-in, and have not used since. `--background --tab <id>` on a tab of theirs is refused.
 - **Owner column rules:**
   - `this chat` — yours; reuse and `close` when done.
   - `free` — unclaimed (or idle 10 min); `claim --tab <id>` (`--lane` defaults to `DAEX_LANE_ID`).

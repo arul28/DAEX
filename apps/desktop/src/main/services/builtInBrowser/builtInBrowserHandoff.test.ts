@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuiltInBrowserEventPayload } from "../../../shared/types";
 import type { AdeCardPayload } from "../../../shared/adeCard";
@@ -344,6 +347,76 @@ describe("built-in browser — agents beside the person", () => {
       expect((await service.navigate({ url: "https://typed.test" })).targetTabId).toBe(user.targetTabId);
     } finally {
       service.dispose();
+    }
+  });
+
+  it("leaves a page the person used alone until they give it back to the chat", async () => {
+    const { service, collector } = attachedService();
+    const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+    const open = async (named = {}) =>
+      (await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true, ...named })).targetTabId!;
+    const type = () => fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown" });
+    try {
+      const first = await open();
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      expect(await open()).toBe(first);
+      type();
+      await expect(open({ tabId: first, background: true })).rejects.toThrow(/used by the person/);
+      const second = await open();
+      expect(second).not.toBe(first);
+      // Asked for with no tab named, the pane shows the agent's own page.
+      expect(service.getStatus().activeTabId).toBe(first);
+      await service.showPanel(agent);
+      expect(collector.events.at(-1)).toMatchObject({ type: "open-request", tabId: second });
+      // Attached to the chat, it may be loaded over, until the person uses it again.
+      service.handTabToChat({ tabId: first, ...agent });
+      expect(await open()).toBe(first);
+      type();
+      expect(await open()).toBe(second);
+      // A sign-in is refused while it lasts, not begun again in another tab, and the agent goes on there after.
+      await service.switchTab({ tabId: first });
+      service.startHandoff({ tabId: first, ...agent, reason: "sign in" });
+      type();
+      await expect(open()).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+      service.endHandoff({ tabId: first });
+      expect(await open()).toBe(first);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("lists what is on screen first in a whole-page read, and keeps each handle on its own control", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-whole-page-"));
+    const url = "https://long.test/";
+    const at = (y: number) => ({ frame: { x: 0, y, width: 100, height: 20 }, center: { x: 50, y: y + 10 } });
+    const row = (index: number) => ({ index, tagName: "button", label: `row ${index}`, selector: "button", offscreen: index > 2, ...at(index * 30 + (index > 2 ? 2_000 : 0)) });
+    let located: Record<string, unknown> | null = null;
+    fakes.setSendCommand(async (method, params) => {
+      if (method === "DOM.getDocument" && params?.depth === -1) {
+        const button = { nodeType: 1, localName: "button", backendNodeId: 7, attributes: ["aria-label", "closed"] };
+        return { root: { nodeType: 1, localName: "x-card", shadowRoots: [{ nodeType: 11, shadowRootType: "closed", children: [button] }] } };
+      }
+      if (method === "DOM.getBoxModel") return { model: { border: [300, 300, 400, 300, 400, 320, 300, 320] } };
+      const payload = method === "Runtime.evaluate" ? String(params?.expression).match(/\)\((\{[\s\S]*\})\)$/) : null;
+      if (!payload) return {};
+      located = (JSON.parse(payload[1]!) as { locate?: Record<string, unknown> }).locate ?? located;
+      const elements = Array.from({ length: 200 }, (_, nth) => row(nth + 1));
+      return { result: { value: { snapshot: { url, timeOrigin: 1, viewport: { x: 0, y: 0, width: 640, height: 480 }, elementCount: 200, elements }, target: row(5), targetReachable: true } } };
+    });
+    fakes.setUserDataPath(root);
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.createTab({ url });
+      const { dom } = await service.observe({ tabId: targetTabId!, wholePage: true, includeScreenshot: false });
+      expect(dom!.elements).toHaveLength(200);
+      expect(dom!.elements.slice(0, 4).map((element) => [element.index, element.label]))
+        .toEqual([[1, "row 1"], [2, "row 2"], [3, "closed"], [4, "row 3"]]);
+      const fifth = dom!.elements.find((element) => element.label === "row 5")!;
+      await service.click({ tabId: targetTabId!, handle: fifth.handle!, observe: false, waitAfterMs: 0 });
+      expect(located).toMatchObject({ matchIndex: 5 });
+    } finally {
+      service.dispose();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 

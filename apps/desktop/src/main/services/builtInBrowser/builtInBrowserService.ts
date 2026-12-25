@@ -723,6 +723,12 @@ export type BrowserTabState = {
    */
   keptByPerson: boolean;
   /**
+   * A person gave this tab to its present owner, by attaching it to that chat
+   * or handing it back after a sign-in, and has not used the page since. The
+   * owner may load over it, as over a tab of its own.
+   */
+  givenToOwner: boolean;
+  /**
    * When ADE will close this agent tab on its own: its chat went idle (or
    * ended) and nobody kept the tab. Null while the chat is working, for a
    * person's tab, and for a kept one. See `chatBrowserLifecycle`.
@@ -3691,6 +3697,7 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return false;
     assertTabLeaseAvailable(tab, input);
+    if (!tabMatchesOwnerInput(tab, input)) tab.givenToOwner = false;
     let changed = false;
     let ownerChanged = false;
     if (laneId && laneId !== tab.ownerLaneId) {
@@ -3763,6 +3770,7 @@ function createBuiltInBrowserWindowService(args: {
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
     to.keptByPerson = from.keptByPerson;
+    to.givenToOwner = from.givenToOwner;
     if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
   };
 
@@ -3821,6 +3829,7 @@ function createBuiltInBrowserWindowService(args: {
     outsideAppTabs.delete(tab);
     if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
     tab.keptByPerson = true;
+    tab.givenToOwner = false;
     tab.autoCloseAtMs = null;
     tab.ownerLaneId = null;
     tab.ownerChatSessionId = null;
@@ -5351,6 +5360,7 @@ function createBuiltInBrowserWindowService(args: {
       if (tab.lastAgentInputAtMs != null && Date.now() - tab.lastAgentInputAtMs < AGENT_INPUT_QUIET_MS) return;
       lastBrowserInput = Date.now();
       if (!win || win.isDestroyed() || !win.isFocused()) return;
+      tab.givenToOwner = false;
       if (tab.openedBy === "chat" || outsideAppTabs.has(tab)) keepTabForPerson(tab, "input");
     };
     wc.on("before-input-event", (_event, input) => {
@@ -5616,6 +5626,7 @@ function createBuiltInBrowserWindowService(args: {
       openedByChatSessionId: null,
       openedByLaneId: null,
       keptByPerson: false,
+      givenToOwner: false,
       autoCloseAtMs: null,
       lastAgentInputAtMs: null,
       agentActionsInFlight: 0,
@@ -7458,6 +7469,7 @@ function createBuiltInBrowserWindowService(args: {
 
   /** The person keeps a tab: ADE will not close it on its own. */
   function keepTabForPerson(tab: BrowserTabState, reason: "input" | "keep"): void {
+    tab.givenToOwner = false;
     if (tab.keptByPerson) return;
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
@@ -7863,6 +7875,8 @@ function createBuiltInBrowserWindowService(args: {
       tab.ownerClaimedAt = restoredAt;
       tab.ownerLastActiveAt = restoredAt;
       tab.ownerLeaseExpiresAt = new Date(Date.now() + normalizeLeaseTtlMs(null)).toISOString();
+      // Nobody gave it back when the time ran out: they may be typing still.
+      tab.givenToOwner = endedBy !== "timeout";
     }
     const traceDraft = beginActionTrace(tab, "handoff-end", {
       reason: handoff.reason,
@@ -8165,9 +8179,13 @@ function createBuiltInBrowserWindowService(args: {
 
   const requestOpenPanel = (input: BuiltInBrowserOpenPanelArgs = {}): BuiltInBrowserStatus => {
     const status = getStatus();
-    const requestedTab = tabById(input.tabId) ?? activeTab();
-    const tabId = stringOrNull(input.tabId) ?? requestedTab?.id ?? status.activeTabId;
-    const url = stringOrNull(input.url) ?? (requestedTab && !requestedTab.webContents.isDestroyed() ? emptyToNull(requestedTab.webContents.getURL()) : null) ?? status.url;
+    // An agent that names no tab means its own page, not the person's in front.
+    const byPerson = isPersonCall(input);
+    const requestedTab = tabById(input.tabId) ?? (byPerson ? activeTab() : reusableOwnedTabForInput(input));
+    const tabId = stringOrNull(input.tabId) ?? requestedTab?.id ?? (byPerson ? status.activeTabId : null);
+    const url = stringOrNull(input.url)
+      ?? (requestedTab && !requestedTab.webContents.isDestroyed() ? emptyToNull(requestedTab.webContents.getURL()) : null)
+      ?? (byPerson ? status.url : null);
     emit({
       type: "open-request",
       status,
@@ -8309,11 +8327,14 @@ function createBuiltInBrowserWindowService(args: {
       (tab.isolation?.partition ?? null) === (isolation?.partition ?? null)
     );
     const isBackground = input.background === true;
-    // A background open never lands in a tab the person opened or took over,
-    // even one attached to this chat: they may be reading or typing in it.
-    // An outside app only ever loads over what it opened.
-    const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab)
-      && (isOutsideAppCall(input) ? isOutsideAppTab(tab) : !isBackground || isAgentWorkTab(tab));
+    // An agent never loads over a tab the person opened or took over: they may
+    // be reading or typing in it. One they gave to its chat it may, except from
+    // a background open. A tab they are signing in on counts as given, so the
+    // open is refused below and does not start a second tab beside it.
+    const mayLoadOver = (tab: BrowserTabState): boolean => (isOutsideAppCall(input)
+      ? isOutsideAppTab(tab)
+      : isAgentWorkTab(tab) || (!isBackground && (tab.givenToOwner || tab.handoff !== null)));
+    const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab) && mayLoadOver(tab);
     const reusableOwnedTab = reuseOwnedTab ? reusableOwnedTabForInput(input, mayReuse) : null;
     // With no tab named, the page in front is loaded over. That is right for
     // the person's address bar. An agent may only do it to a tab of its own,
@@ -8338,6 +8359,12 @@ function createBuiltInBrowserWindowService(args: {
       if (isolation && existingTab.isolation?.partition !== isolation.partition) {
         throw new Error(
           `Browser tab ${input.tabId} is not in the isolated profile "${isolation.profile}". A tab's sign-in is fixed when it opens; open a new tab with that profile instead.`,
+        );
+      }
+      if (isBackground && !isPersonCall(input) && !existingTab.handoff && !mayLoadOver(existingTab)) {
+        throw new AdeExpectedError(
+          `Browser tab ${input.tabId} was opened or used by the person, so a background open does not load over it. Leave out --tab to get a tab of your own, or leave out --background if they want the page in that tab.`,
+          "user",
         );
       }
     } else if (reusableOwnedTab) {
@@ -8496,6 +8523,7 @@ function createBuiltInBrowserWindowService(args: {
     const laneId = chatSessionId ? stringOrNull(input.laneId) : null;
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
+    tab.givenToOwner = chatSessionId !== null;
     tab.ownerChatSessionId = chatSessionId;
     tab.ownerLaneId = laneId;
     tab.ownerClaimedAt = chatSessionId ? new Date().toISOString() : null;
@@ -10446,7 +10474,9 @@ function createBuiltInBrowserWindowService(args: {
     const record = isRecord(result) ? result : {};
     let snapshot = normalizeDomWithContext(record.snapshot);
     const baseSnapshot = snapshot;
-    if (baseSnapshot && baseSnapshot.elements.length < maxElements) {
+    const isInView = (element: BuiltInBrowserElementSnapshot): boolean => element.offscreen !== true;
+    const inView = baseSnapshot?.elements.filter(isInView) ?? [];
+    if (baseSnapshot && inView.length < maxElements) {
       const supplemental = await withTemporaryDebugger(
         wc,
         () => collectCdpSupplementalElements(
@@ -10470,11 +10500,18 @@ function createBuiltInBrowserWindowService(args: {
         return [] as BuiltInBrowserElementSnapshot[];
       });
       if (supplemental.length > 0) {
-        snapshot = {
-          ...baseSnapshot,
-          elementCount: baseSnapshot.elementCount + supplemental.length,
-          elements: [...baseSnapshot.elements, ...supplemental],
-        };
+        // What is on screen comes first and keeps its numbers, so a long page
+        // never cuts off a control the default list has.
+        const extra = supplemental.filter(isInView);
+        const elements = [
+          ...inView,
+          ...extra,
+          ...baseSnapshot.elements.filter((element) => !isInView(element))
+            .map((element) => ({ ...element, index: element.index + extra.length })),
+          ...supplemental.filter((element) => !isInView(element))
+            .map((element, nth) => ({ ...element, index: baseSnapshot.elements.length + extra.length + nth + 1 })),
+        ].slice(0, maxElements);
+        snapshot = { ...baseSnapshot, elementCount: baseSnapshot.elementCount + supplemental.length, elements };
       }
     }
     return {
@@ -11030,8 +11067,9 @@ function createBuiltInBrowserWindowService(args: {
   ): Promise<{ locate: Record<string, unknown>; observed: ObservedHandleBinding | null }> => {
     let binding: ObservedHandleBinding | null = null;
     const resolved = await resolveAgentElementLocator(input, async (handle) => {
-      binding = await readObservationElementHandle(tab, handle);
-      return binding.element;
+      const { pageIndex, ...found } = await readObservationElementHandle(tab, handle);
+      binding = found;
+      return { ...found.element, index: pageIndex };
     });
     return { locate: resolved.locate, observed: resolved.observed ? binding : null };
   };
@@ -11039,7 +11077,7 @@ function createBuiltInBrowserWindowService(args: {
   const readObservationElementHandle = async (
     tab: BrowserTabState,
     handle: string,
-  ): Promise<ObservedHandleBinding> => {
+  ): Promise<ObservedHandleBinding & { pageIndex: number }> => {
     const parsed = parseObservationElementHandle(handle);
     if (!parsed) {
       throw new Error("Browser element handle must look like obs-...:e:<index>.");
@@ -11071,8 +11109,11 @@ function createBuiltInBrowserWindowService(args: {
     if (!element) {
       throw new Error("Browser element handle no longer points to a saved element.");
     }
+    // The page does not count what was read from outside it.
+    const readOutsidePage = elements.filter((entry) => entry.index < element.index && (entry.cdpBackendNodeId || entry.cdpFrameId));
     return {
       element,
+      pageIndex: element.index - readOutsidePage.length,
       url: stringOrNull(dom.url) ?? stringOrNull(observation.url),
       timeOrigin: typeof dom.timeOrigin === "number" && Number.isFinite(dom.timeOrigin) ? dom.timeOrigin : null,
     };
