@@ -327,6 +327,47 @@ describe("headless Linear credential service", () => {
       }
     });
 
+    it.each([
+      { from: "the account", token: null, refreshToken: null },
+      { from: "this computer, with a refresh token of the account", token: "access-1", refreshToken: null },
+      { from: "this computer", token: "access-2", refreshToken: "refresh-2" },
+    ])("a DAEX sign-out during the exchange, with the drive away, ends only what came from the account: $from", async ({ from, token, refreshToken }) => {
+      const { root, vault, linear, start, cleanUp } = setUp();
+      try {
+        const service = start();
+        if (from === "this computer") service.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) });
+        else {
+          await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) }), { refreshOwner: "this-device" });
+          await service.hydrateFromVault();
+        }
+        if (from.includes("with a refresh token")) {
+          new EncryptedFileCredentialStore({ secretsDir: path.join(root, ".ade", "secrets"), projectRoot: root })
+            .setSync("linear.credentialProvenance.v1", JSON.stringify({ "linear.refreshToken.v1": { source: "account", accountUserId: "user_ada" } }));
+        }
+        vault.set.mockClear();
+        linear.mockImplementation(async () => {
+          fs.renameSync(root, `${root}-away`);
+          service.purgeAccountCredentials();
+          return new Response(JSON.stringify({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 86_399 }));
+        });
+        const renewal = service.ensureFreshToken();
+        // Only a renewal that must be kept reports that the store did not take it.
+        if (from === "this computer") await expect(renewal).rejects.toThrow("isn't there");
+        else {
+          await renewal;
+          expect(vault.set).not.toHaveBeenCalled();
+        }
+        fs.renameSync(`${root}-away`, root);
+        // The next request finishes the purge, or saves the renewal.
+        await service.ensureFreshToken();
+        expect(linear).toHaveBeenCalledTimes(1);
+        expect([service.getToken(), service.getRefreshToken()]).toEqual([token, refreshToken]);
+        expect([start().getToken(), start().getRefreshToken()]).toEqual([token, refreshToken]);
+      } finally {
+        cleanUp();
+      }
+    });
+
     it("does not put a refused sign-in over a newer one of the account", async () => {
       const { vault, start, cleanUp } = setUp();
       try {
@@ -371,7 +412,7 @@ describe("headless Linear credential service", () => {
       fs.writeFileSync(path.join(root, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/renamed.git\n');
       openLocalProjectHome(root, null);
       /** `absent`: what a computer knows while `userId` is null. */
-      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true };
+      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string };
       const items = new Map<string, { value: string | null; refreshOwner: string | null; updatedAt: string; revision: string }>();
       const save = (scope: string, value: string | null, refreshOwner: string | null = null) => {
         items.set(scope, { value, refreshOwner, updatedAt: new Date().toISOString(), revision: `r${items.size}-${Date.now()}` });
@@ -384,7 +425,11 @@ describe("headless Linear credential service", () => {
           return { ok: true as const, value: item ? [{ ...item, scope, kind: "integration", key: "linear", value: null, deleted: item.value === null }] : [] };
         },
         get: async (scope: string) => ({ ok: true as const, value: items.get(scope)?.value ?? null }),
-        set: async (scope: string, _kind: string, _key: string, value: string, options?: { refreshOwner?: string | null }) => save(scope, value, options?.refreshOwner),
+        set: async (scope: string, _kind: string, _key: string, value: string, options?: { refreshOwner?: string | null; expectedRevision?: string }) => {
+          if (account.takesSignIns !== true && account.takesSignIns !== scope) return { ok: false as const, message: "offline" };
+          if (options?.expectedRevision && options.expectedRevision !== items.get(scope)?.revision) return { ok: false as const, rejected: true, stale: true, message: "stale" };
+          return save(scope, value, options?.refreshOwner);
+        },
         remove: async (scope: string, _kind: string, _key: string, options?: { expectedAccountUserId?: string; expectedRevision?: string }) => {
           if (!account.takesRemovals || options?.expectedAccountUserId !== account.userId) return { ok: false as const, message: "offline" };
           if (options?.expectedRevision && options.expectedRevision !== items.get(scope)?.revision) return { ok: false as const, rejected: true, stale: true, message: "stale" };
@@ -538,6 +583,157 @@ describe("headless Linear credential service", () => {
         save(NEW, connection(2), "this-device");
         await service.hydrateFromVault();
         expect(service.getToken()).toBe("access-2");
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each([
+      { during: "another computer signs in", madeHere: false, then: "access-2" },
+      { during: "another computer signs in", madeHere: true, then: "access-2" },
+      { during: "another computer disconnects", madeHere: false, then: null },
+      { during: "nothing happens", madeHere: false, then: "access-9" },
+      { during: "nothing happens, and the account missed the turn before", madeHere: false, then: "access-9" },
+    ])("a renewed turn replaces only the ones before it: $during (made here: $madeHere)", async ({ during, madeHere, then }) => {
+      const { save, connection, saved, linear, service, allTries, cleanUp } = await setUp("this-device");
+      try {
+        if (madeHere) {
+          service.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: new Date(Date.now() - 60_000).toISOString() });
+          await allTries();
+        }
+        if (during.includes("missed")) {
+          const older = JSON.stringify({ v: 1, authMode: "oauth", token: "access-0", refreshToken: "refresh-0", expiresAt: new Date(Date.now() - 86_400_000).toISOString() });
+          for (const scope of [OLD, NEW]) save(scope, older, "this-device");
+        }
+        vi.advanceTimersByTime(60_000);
+        linear.mockImplementation(async () => {
+          if (during.startsWith("another")) for (const scope of [OLD, NEW]) save(scope, then && connection(2), "other-device");
+          return new Response(JSON.stringify({ access_token: "access-9", refresh_token: "refresh-9", expires_in: 86_399 }));
+        });
+        await service.ensureFreshToken({ force: true });
+        await service.hydrateFromVault();
+        expect(linear).toHaveBeenCalledTimes(1);
+        expect([service.getToken(), ...saved().map((value) => value && JSON.parse(value).token)]).toEqual([then, then, then]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each([
+      "the brain finished the disconnect first",
+      "the account did not take the sign-in at first",
+      "the account did not take it, and another computer renewed the old one",
+      "the process starts again before the account is back",
+      "only one address of the repository took it at first",
+    ])("shares a new sign-in after a disconnect when %s", async (order) => {
+      const { root, account, save, connection, saved, service, start, allTries, cleanUp } = await setUp();
+      try {
+        const isBrainFirst = order.startsWith("the brain");
+        account.takesRemovals = false;
+        if (isBrainFirst || order.startsWith("the process")) Object.assign(account, { userId: null, absent: "user_ada" });
+        else account.takesSignIns = order.startsWith("only one") ? NEW : false;
+        service.clearToken();
+        vi.advanceTimersByTime(1_000);
+        if (order.includes("renewed")) for (const scope of [OLD, NEW]) save(scope, connection(2), "other-device");
+        vi.advanceTimersByTime(1_000);
+        service.setToken("lin_new");
+        await allTries();
+        Object.assign(account, { userId: "user_ada", takesRemovals: true, takesSignIns: true });
+        if (isBrainFirst) {
+          // The other process has its own store, and shares only DAEX's own folder with this one.
+          const store = path.join(root, ".ade", "secrets");
+          fs.renameSync(store, `${store}-desktop`);
+          await start().hydrateFromVault();
+          await allTries();
+          expect(saved()).toEqual([null, null]);
+          fs.rmSync(store, { recursive: true, force: true });
+          fs.renameSync(`${store}-desktop`, store);
+        }
+        const later = order.startsWith("the process") ? start() : service;
+        await later.hydrateFromVault();
+        await allTries();
+        expect([later.getToken(), saved().every((value) => value?.includes("lin_new"))]).toEqual(["lin_new", true]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    /** A connection made on this computer that the account has too. */
+    const madeHere = async () => {
+      const project = await setUp("this-device");
+      project.service.setOAuthToken({ accessToken: "access-own", refreshToken: "refresh-own", expiresAt: new Date(Date.now() - 1).toISOString() });
+      await project.allTries();
+      expect(project.saved().every((value) => value?.includes("access-own"))).toBe(true);
+      vi.advanceTimersByTime(60_000);
+      return {
+        ...project,
+        store: () => new EncryptedFileCredentialStore({ secretsDir: path.join(project.root, ".ade", "secrets"), projectRoot: project.root }),
+        expire: () => Object.assign(project.account, { userId: null, absent: "user_ada" }),
+      };
+    };
+    const PROVENANCE = "linear.credentialProvenance.v1";
+
+    it.each([true, false])("a disconnect with the drive away also ends a connection made here, after a restart (the account took it: %s)", async (taken) => {
+      const { root, account, saved, start, service, allTries, cleanUp } = await madeHere();
+      try {
+        account.takesRemovals = taken;
+        fs.renameSync(root, `${root}-away`);
+        expect(() => service.clearToken()).toThrow("isn't there");
+        await allTries();
+        const restarted = start();
+        fs.renameSync(`${root}-away`, root);
+        account.takesRemovals = true;
+        expect(restarted.getToken()).toBeNull();
+        for (let sync = 0; sync < 2; sync += 1) {
+          await restarted.hydrateFromVault();
+          await allTries();
+        }
+        expect([restarted.getToken(), start().getToken(), saved()]).toEqual([null, null, [null, null]]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each(["the list is not here yet", "the item can't be read", "it was shared before DAEX recorded that", "only its refresh token is from the account"])("a shared connection made here does not spend its token when %s", async (state) => {
+      const { items, save, store, expire, linear, service, cleanUp } = await madeHere();
+      try {
+        if (state.startsWith("the list")) items.clear();
+        if (state.startsWith("the item")) for (const scope of [OLD, NEW]) save(scope, "a newer format", "this-device");
+        if (state.startsWith("it was")) {
+          store().setSync(PROVENANCE, "{}");
+          await service.ensureFreshToken({ force: true });
+          expect(linear).toHaveBeenCalledTimes(1);
+          linear.mockClear();
+          expire();
+        }
+        if (state.startsWith("only")) {
+          store().setSync(PROVENANCE, JSON.stringify({ "linear.refreshToken.v1": { source: "account", accountUserId: "user_ada" } }));
+          expire();
+        }
+        await service.ensureFreshToken({ force: true });
+        expect(linear).not.toHaveBeenCalled();
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it("another account does not stop a connection made here, and a finished disconnect forgets its account", async () => {
+      const { root, home, account, store, linear, service, start, allTries, cleanUp } = await madeHere();
+      try {
+        Object.assign(account, { userId: null, absent: null });
+        service.purgeAccountCredentials();
+        Object.assign(account, { userId: null, absent: "user_bo" });
+        await service.ensureFreshToken({ force: true });
+        expect([linear.mock.calls.length, service.getToken()]).toEqual([1, "access-9"]);
+
+        service.clearToken();
+        await allTries();
+        expect(store().getSync(PROVENANCE)).not.toContain("user_ada");
+        const owed = () => fs.readdirSync(findProjectHome(root, home)!).filter((name) => name.startsWith("linear-owed"));
+        const before = owed();
+        Object.assign(account, { userId: null, absent: undefined });
+        start().clearToken();
+        expect(owed()).toEqual(before);
       } finally {
         cleanUp();
       }
