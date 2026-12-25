@@ -11,7 +11,7 @@ import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
-import { readShellText, readShellTextOfEachShell, readShellTexts, shellTextMarks, withJoinedShellLines, type DocumentScript, type ExecutableText, type ShellText, type ShellWord } from "./shellTextMarks";
+import { readShellText, readShellTextOfEachShell, readShellTexts, shellTextMarks, withJoinedShellLines, type DocumentScript, type ExecutableText, type ShellText } from "./shellTextMarks";
 import type {
   CursorSdkAgentMode,
   CursorSdkApprovalPolicy,
@@ -810,7 +810,7 @@ function namesItsFolder(command: string): boolean {
 }
 
 /** `hash -p ./x git` (bash) and `hash git=./x` (zsh): `git` then runs `./x`. */
-const HASH_DEFINES_COMMAND = /(?<![\w-])hash\s+(?:(?:-\w+|\d?>\S+)\s+)*(?:-[a-z]*p|(?:--\s+)?[\w.-]+=)/iu;
+const HASH_DEFINES_COMMAND = /(?<![\w-])hash\s+(?:(?:-\w+|\d?>{1,2}\s*\S+)\s+)*(?:-[a-z]*p|(?:--\s+)?[\w.-]+=)/iu;
 /** The tables of a shell with the meaning of each name: `aliases[git]=…`, `BASH_CMDS[git]=…`, and `commands[git]=…` in zsh. */
 const COMMAND_TABLE = /(?<!\w)(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[["']?(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\b))/iu;
 /** `cd() { …; }`, `alias git=…`, `git config alias.x …`: a name that no longer runs its own program. For a text that a shell runs later. */
@@ -854,15 +854,6 @@ function definesFunction({ command, text, files }: ExecutableText): boolean {
   return false;
 }
 
-/** Whether the words after `hash` can give a name another program: `-r -p ./x git`, `-rp./x git`, `$x`, and `git=./x` in zsh. */
-function hashDefinesCommand(words: ShellWord[], from: number): boolean {
-  for (const { text, isOperator } of words.slice(from, from + 40)) {
-    if (isOperator && SHELL_OPERATOR.test(text)) return false;
-    if (/^-[A-Za-z]*p|^[^-]*[=${]/u.test(text)) return true;
-  }
-  return false;
-}
-
 /** Whether `cd`, `git` and the like can be something else in this command line. A search text or a commit message is no definition. */
 function redefinesCommand(read: ExecutableText): boolean {
   const { command, words, text, files } = read;
@@ -874,11 +865,16 @@ function redefinesCommand(read: ExecutableText): boolean {
   /** The program that gets the words here, or null when DAEX does not know it. */
   let program: string | null = null;
   let isBegin = true;
+  /** The words of `hash`, which can give a name another program. */
+  let isHash = false;
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index]!;
     const before = words[index - 1];
     if (word.isOperator) {
-      if (SHELL_OPERATOR.test(word.text)) isBegin = true;
+      if (SHELL_OPERATOR.test(word.text)) {
+        isBegin = true;
+        isHash = false;
+      }
       continue;
     }
     // After a `(` or in a `$(…)`, another command starts.
@@ -895,7 +891,9 @@ function redefinesCommand(read: ExecutableText): boolean {
     if (CHANGES_COMMANDS.test(word.text)) return true;
     if (text[word.begin]) continue;
     if (GIT_ALIAS.test(word.text) && (program === null || /(?:^|[\\/])git(?:\.exe)?$/iu.test(program))) return true;
-    if (/^hash$/iu.test(word.text) && (program === null || program === word.text) && hashDefinesCommand(words, index + 1)) return true;
+    // `-r -p ./x git`, `-rp./x git`, `$x`, and `git=./x` in zsh.
+    if (isHash && /^-[A-Za-z]*p|^[^-]*[=${]/u.test(word.text)) return true;
+    if (/^hash$/iu.test(word.text) && (program === null || program === word.text)) isHash = true;
     if (program !== null) continue;
     if (DEFINES_NAME.test(word.text)) return true;
     if (RUNS_TEXT.test(word.text)) return [command, withoutQuotes(command)].some((line) => REDEFINES_COMMAND.test(line));

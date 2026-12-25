@@ -166,7 +166,9 @@ function readAnsiEscape(command: string, at: number): { text: string; length: nu
   const bytes = ANSI_BYTES.exec(command)?.[0];
   if (bytes) {
     const codes = [...bytes.matchAll(/\\(?:x([0-9A-Fa-f]+)|([0-7]+))/gu)].map(([, hex, octal]) => hex ? Number.parseInt(hex, 16) : Number.parseInt(octal!, 8) & 0xff);
-    return { text: Buffer.from(codes).toString("utf8"), length: bytes.length };
+    const text = Buffer.from(codes).toString("utf8");
+    // The other bytes of the letter can be in the next quote: `$'\xc3'$'\xa9'`.
+    return { text: text.includes("\ufffd") ? `${UNKNOWN_TEXT}${text}` : text, length: bytes.length };
   }
   const point = /^\\(?:u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8}))/u.exec(command.slice(at, at + 10));
   if (point) {

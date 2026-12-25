@@ -501,7 +501,7 @@ describe("Cursor SDK policy", () => {
         `rm -f $(true; tee f <<'E'\ncd ${app}\nE\n)`, `rm -f $(true; cat <<'E'; : > f\ncd ${app}\nE\n)`, `cd ${sub} && rm -f $(true; bash <<'E'\npwd\nE\n)`,
         `cat > f <<'E'\ncd ${app}\nE\nrm -f $(cat f)`, `cat > f <<'E'\ncd ${app}\nE\nx\\args rm -f < f`,
         // `git` can run another program: `hash -p` in bash, `hash git=…` in zsh.
-        ...["hash -p ./x git", "hash -r -p ./x git", "hash -rp ./x git", "hash -p./x git", "hash git=./x", "BASH_CMDS[git]=./x", "echo $(( $(git config alias.x !true) ))", "cat <<E\n$(git config alias.x '!rm')\nE"].map((change) => `${change}\ngit -C ${app} x`),
+        ...["hash -p ./x git", "hash -r -p ./x git", "hash -rp ./x git", "hash -p./x git", "hash >log -p ./x git", "hash git=./x", "BASH_CMDS[git]=./x", "echo $(( $(git config alias.x !true) ))", "cat <<E\n$(git config alias.x '!rm')\nE"].map((change) => `${change}\ngit -C ${app} x`),
         `ls # x\\\n${app}/../notes`, `: # x\\\nrm -f ${app}`, `cd ${sub} # x\\\npwd | xargs rm -f`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
@@ -558,7 +558,7 @@ describe("Cursor SDK policy", () => {
         "`echo x > \\outside`", "a=($(echo x > \\outside))", 'x="${y:-$(echo x > \\outside)}"', 'echo ${x:-$(echo x > "out"side)}', 'echo "$(( $(cat ../notes) + 1 ))"', "cat <<E\n`echo x > outside`\nE", "cat <<E\n'$(echo x > \\outside)'\nE", 'echo "$((echo a) | cat .\"./notes\")"',
         // After a NUL, bash leaves out the rest of the quote and zsh the rest of the word.
         "echo x > outside$'\\x00'", "echo x > out$'\\x00'side", "echo x > outside$'\\0'a", "echo x > outside$'\\u0000'a", "cat .daex/sec$'\\x00'rets/key", "cat .daex/secrets$'\\0'/key", "bash$'\\0'x -c 'cat ../notes'",
-        "echo x > $'\\xc3\\xa9link'", "bash -c $'cat\\t../notes'",
+        "echo x > $'\\xc3\\xa9link'", "echo x > $'\\xc3'$'\\xa9link'", "bash -c $'cat\\t../notes'",
         // The lines of a script that the same command can run.
         "cat > run.sh <<'E'\necho x > \"out\"side\nE\nbash run.sh", "cat > run.sh <<'E'\ncat .daex/sec\"ret\"s/key\nE\nbash run.sh", "cat > run.sh <<'E'\ncat .\\\n./notes\nE\nbash run.sh",
         "cat > run.sh <<'E'\nD=$(date)\necho x > $'out\\x73ide'\nE\nbash run.sh", "cat <<'E' | bash\necho x > $'out\\x73ide'\nE", "cat > run.sh <<'E' && bash run.sh\necho x > \"out\"side\nE", "cat > run.sh <<E\necho x > \\\\outside\nE\nbash run.sh", "bash -c \"cat > run.sh <<'E'\necho x > 'out'side\nE\"; bash run.sh",
