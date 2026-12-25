@@ -475,9 +475,9 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         for (const box of own.length ? own : boxes.filter((entry) => hasMachineKey(entry, computerKey))) on.add(box.instanceId);
       }
       // A size change leaves copies under the key of the computer before it, but that one can still be there with its own.
-      const former = boxes.flatMap((box) => (on.has(box.instanceId) ? [box.machineKey, ...(box.formerMachineKeys ?? [])] : []))
-        .filter((key) => !boxes.some((box) => !on.has(box.instanceId) && sameMachineKey(box.machineKey, key)));
-      const keys = [computerKey, ...former].flatMap((key) => key ?? [])
+      const keys = [computerKey, ...boxes.flatMap((box) => (on.has(box.instanceId) ? [box.machineKey, ...(box.formerMachineKeys ?? [])] : []))]
+        .flatMap((key) => key ?? [])
+        .filter((key) => !boxes.some((box) => !on.has(box.instanceId) && sameMachineKey(box.machineKey, key)))
         .filter((key, index, all) => all.findIndex((other) => sameMachineKey(other, key)) === index);
       const rows: Array<{ sessionId: string; laneId: string | null; machineKey: string; parentChatId?: string | null; spawnKind?: string | null }> = [];
       try {

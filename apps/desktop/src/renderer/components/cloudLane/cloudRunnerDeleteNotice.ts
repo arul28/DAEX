@@ -190,8 +190,9 @@ export async function readWarningForLaneWithoutComputer(laneId: string, listed: 
       }),
       readPages(async (cursor) => {
         const list = await window.ade.adeCloud?.savedSessions({ laneId, cursor });
-        for (const row of list?.sessions ?? []) if (row.laneId === laneId) sessions.push(savedTerminalSession(row));
-        return list?.nextCursor ?? null;
+        if (!list) throw new Error("no answer");
+        for (const row of list.sessions) if (row.laneId === laneId) sessions.push(savedTerminalSession(row));
+        return list.nextCursor ?? null;
       }),
     ]),
     new Promise<void>((resolve) => { timer = window.setTimeout(() => { failed("too slow"); resolve(); }, LANE_READ_MS); }),
