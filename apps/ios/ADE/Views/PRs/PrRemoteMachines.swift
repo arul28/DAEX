@@ -297,7 +297,10 @@ final class PrRemoteMachinesModel: ObservableObject {
       lastRead[key] = rows
     }
     var next: [Machine] = []
-    let ids = sync.copyLaneIds(of: current)
+    // A PR's lane can be an archived one, which no roster lists.
+    let ids = sync.copyLaneIds(of: current) { [lastRead] repo in
+      (lastRead[repo.id] ?? []).compactMap(\.laneId).map { workParseRemoteLaneId($0)?.laneId ?? $0 }
+    }
     let folders = ProjectCopyMachine.secondCopyFolders(of: current, focusedMachineKey: sync.focusedMachineKey)
     for repo in current {
       let isFocused = repo.machineKey == sync.focusedMachineKey

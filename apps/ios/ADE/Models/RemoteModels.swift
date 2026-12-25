@@ -9210,6 +9210,10 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// `RosterChatLiveMetaStore` without waiting for a roster publish. Never on
   /// the wire — not in `CodingKeys`.
   var isRosterProjected: Bool = false
+  /// Client-only: the project of the copy this row came from, when that is not
+  /// the open project. Two copies can have chats with the same ids. Never on
+  /// the wire — not in `CodingKeys`.
+  var checkoutProjectId: String? = nil
 
   /// True when this row is a chat the CTO spawned. The host only stamps
   /// `parentIdentityKey` when there genuinely is a parent, so the key alone is
@@ -9298,7 +9302,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.awaitingOwnWorkAt == rhs.awaitingOwnWorkAt,
       lhs.turnOpenWorkCount == rhs.turnOpenWorkCount,
       lhs.launchRail == rhs.launchRail,
-      lhs.isRosterProjected == rhs.isRosterProjected
+      lhs.isRosterProjected == rhs.isRosterProjected,
+      lhs.checkoutProjectId == rhs.checkoutProjectId
     else { return false }
     return true
   }

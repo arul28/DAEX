@@ -112,33 +112,35 @@ extension SyncService {
     guard copies.count > 1 else { return .one(first) }
     guard let laneId = nonEmptyTrimmed(laneId) else { return .unknown(machineName: first.name) }
     let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let open = activeProject.flatMap { rosterProject(for: $0) }
-    let checkouts = Dictionary(
-      (focusedMachineOtherCheckouts() + remoteReposForActiveProject()).map { ($0.id, $0) },
-      uniquingKeysWith: { first, _ in first }
-    )
-    var holding = copies.filter { copy in
-      (copy.isFocused ? open?.lanes : checkouts[copy.id]?.lanes)?.contains { $0.id == plainLaneId } == true
-    }
-    if holding.isEmpty {
-      // An archived lane, or one made a moment ago: its chats or a reply name
-      // it, and the phone's own rows for the open project. Each copy that
-      // answered counts, not only the last.
-      holding = copies.filter { copy in
-        if copy.isFocused {
-          return hasLocalLane(id: plainLaneId) || open?.chats.contains { $0.laneId == plainLaneId } == true
-        }
-        guard let checkout = checkouts[copy.id] else { return false }
-        let taggedId = workRemoteLaneId(machineKey: checkout.machineKey, laneId: plainLaneId)
-        return checkout.chats.contains { $0.laneId == plainLaneId }
-          || SyncLaneCheckouts.shared.allProjectIds(laneId: taggedId).contains(checkout.projectId)
-      }
-    }
+    // Every copy known to have it counts: one can list the lane while another
+    // has it archived.
+    let holding = copies.filter { copyHasLane($0, plainLaneId: plainLaneId) }
     switch holding.count {
     case 0: return .unknown(machineName: first.name)
     case 1: return .one(holding[0])
     default: return .ambiguous(machineName: first.name)
     }
+  }
+
+  /// Whether a copy of the open project is known to have the lane, an archived
+  /// one or one made a moment ago too.
+  private func copyHasLane(_ copy: ProjectCopyMachine, plainLaneId: String) -> Bool {
+    if copy.isFocused { return openProjectLaneIds().contains(plainLaneId) }
+    return (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+      .first { $0.id == copy.id }
+      .map { workKnownLaneIds($0).contains(plainLaneId) } ?? false
+  }
+
+  /// Where the owner of a link goes to open its lane now. A link does not say
+  /// its project's folder, so a copy of the open project counts only when it is
+  /// known to have the lane, or when the link names this project.
+  func laneShareOwnerCopy(_ visit: LaneShareLinkVisit) -> ProjectCopyMachine? {
+    guard let laneId = nonEmptyTrimmed(visit.ownerLaneId),
+          let copy = laneShareLiveCopy(accountMachineKey: visit.ownerMachineKey, laneId: laneId).machine
+    else { return nil }
+    if copyHasLane(copy, plainLaneId: workParseRemoteLaneId(laneId)?.laneId ?? laneId) { return copy }
+    let linked = nonEmptyTrimmed(visit.projectLabel)
+    return linked != nil && linked == nonEmptyTrimmed(activeProject?.displayName) ? copy : nil
   }
 
   /// The machine a lane lives on, for its share sheet. Nil when the phone
@@ -186,8 +188,11 @@ extension SyncService {
         .compactMap { repo in repo.lanes.first { $0.id == remote.laneId }?.laneType }
       if !types.isEmpty { return types.contains("primary") }
     } else {
+      // The open project's own lane first; another project's when a push or the
+      // Hub opened its chat.
       let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-      for project in rosterProjects {
+      let open = activeProject.flatMap { rosterProject(for: $0) }
+      for project in [open].compactMap({ $0 }) + rosterProjects {
         if let lane = project.lanes.first(where: { $0.id == plain }), let type = lane.laneType {
           return type == "primary"
         }
@@ -195,6 +200,19 @@ extension SyncService {
     }
     let name = (laneName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return name == "primary" || name == "main checkout"
+  }
+
+  /// The same for a directory row, whose plain lane id is of the copy `on`. With
+  /// no one copy known, any that lists the lane as its main checkout counts.
+  func laneShareLaneIsPrimary(laneId: String, laneName: String?, on copy: LaneShareLiveCopy) -> Bool {
+    if let machine = copy.machine {
+      return laneShareLaneIsPrimary(laneId: machine.navigationLaneId(laneId), laneName: laneName, loaded: nil)
+    }
+    let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    return laneShareLaneIsPrimary(laneId: plain, laneName: laneName, loaded: nil)
+      || (focusedMachineOtherCheckouts() + remoteReposForActiveProject()).contains { repo in
+        repo.lanes.contains { $0.id == plain && $0.laneType == "primary" }
+      }
   }
 
   /// `laneId`'s row in `lanes`. The open project's row with the same plain id
@@ -578,6 +596,15 @@ final class LaneShareStatusStore {
   /// Counts the lists stored per key: a background read drops its answer
   /// when a newer list (the sheet's, Settings') was stored while it waited.
   @ObservationIgnored private var storeCount: [String: Int] = [:]
+
+  /// An account left: its shares are not the next one's, also in a read that
+  /// is still running.
+  func clear() {
+    byMachine = [:]
+    revokePending = []
+    failedAt = [:]
+    for key in reading { storeCount[key, default: 0] += 1 }
+  }
 
   /// One key per machine and project: a project switch never shows another project's shares.
   static func key(_ machine: ProjectCopyMachine, sync: SyncService) -> String {

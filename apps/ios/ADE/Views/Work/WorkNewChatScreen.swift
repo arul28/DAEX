@@ -2273,8 +2273,10 @@ struct WorkNewChatScreen: View {
       guard isCurrent() else { return }
       let read = syncService.pickerLanes(snapshots.map(\.lane), in: repo)
       remoteLanes = read
-      // The picked lane's id names its copy only while another one has it too.
-      if let picked = workParseRemoteLaneId(selectedLaneId), picked.checkoutProjectId == repo.projectId,
+      // The picked lane's id names its copy only while another one has it too:
+      // it can gain or lose that name in this read.
+      if let picked = workParseRemoteLaneId(selectedLaneId), picked.machineKey == key,
+         picked.checkoutProjectId == nil || picked.checkoutProjectId == repo.projectId,
          let now = read.first(where: { workParseRemoteLaneId($0.id)?.laneId == picked.laneId }) {
         selectedLaneId = now.id
       }

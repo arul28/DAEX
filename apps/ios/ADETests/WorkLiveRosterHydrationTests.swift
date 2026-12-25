@@ -54,7 +54,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     func owner(
       _ laneIds: [String],
       named: String? = nil,
-      answeredBy: [String: String] = [:],
+      answeredBy: [String: Set<String>] = [:],
       openProject: Set<String>? = nil
     ) throws -> String? {
       let ids = laneIds.map { id in
@@ -68,15 +68,19 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
         for: target,
         in: checkouts,
         namedProjectId: named,
-        answeredBy: { answeredBy[$0] },
+        answeredBy: { answeredBy[$0] ?? [] },
         openProject: openProject.map { held in (ids: ["open"], holds: { held.contains($0) }) }
       )?.projectId
     }
 
     XCTAssertEqual(try owner(["lane-clone"]), "clone")
-    XCTAssertEqual(try owner(["lane-clone"], named: "main"), "clone", "The lane decides over the project the caller named.")
+    XCTAssertEqual(try owner(["lane-clone"], named: "main"), "main", "The caller knows of an archived lane no roster lists.")
     let archived = workRemoteLaneId(machineKey: "mac-b", laneId: "lane-archived")
-    XCTAssertEqual(try owner(["lane-archived"], answeredBy: [archived: "clone"]), "clone")
+    XCTAssertEqual(try owner(["lane-archived"], answeredBy: [archived: ["clone"]]), "clone")
+    XCTAssertThrowsError(try owner(["lane-archived"], answeredBy: [archived: ["clone", "main"]]))
+    let listed = workRemoteLaneId(machineKey: "mac-b", laneId: "lane-main")
+    XCTAssertThrowsError(try owner(["lane-main"], answeredBy: [listed: ["clone"]]), "Listed in one copy, archived in the other.")
+    XCTAssertThrowsError(try owner(["lane-new"], named: "gone"), "Another copy never stands in for the named one.")
     XCTAssertEqual(try owner(["lane-new"], named: "clone"), "clone")
     XCTAssertEqual(try owner(["lane-new"]), "main")
     XCTAssertThrowsError(try owner(["lane-main", "lane-clone"]), "No one project can serve both.")
