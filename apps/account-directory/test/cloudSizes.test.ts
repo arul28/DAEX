@@ -243,7 +243,10 @@ describe("DAEX Cloud big disks, asleep", () => {
     seedStopped(XLARGE, 100);
     // Gone before the run that reports the day.
     harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW + HOUR, INSTANCE);
-    harness.insert("cloud_disk_days", { user_id: OWNER, day, peak_gb: 100, plan_gb: 0, billable: 100, free: 0 });
+    // Asleep too, and missing from the provider's bill below: its disk is estimated, never dropped.
+    seedComputer(harness, { instance_id: "unbilled1234", disk_gb: 20, status: "stopped", awake_since: null, last_awake_at: NOW - HOUR });
+    provide(harness, "unbilled1234", "stopped").resources = { cpu: 2, memory: 4, disk: 20 };
+    harness.insert("cloud_disk_days", { user_id: OWNER, day, peak_gb: 120, plan_gb: 0, billable: 120, free: 0 });
     seedAccount(harness, OTHER);
     // Every revision bills until its template is gone, a failed refresh's too; a first build that never stored one bills nothing.
     const gb = (size: number | null, revision: number) => ({ revision, snapshot_id: `snap_${revision}`, size_bytes: size == null ? null : size * 1024 ** 3 });
@@ -280,7 +283,7 @@ describe("DAEX Cloud big disks, asleep", () => {
 
     expect(harness.row(`select cost_micros, compute_cost_micros, disk_cost_micros, snapshot_cost_micros, snapshot_unknown_count, container_count, vm_count
       from cloud_account_days where user_id = ? and day = ?`, OWNER, day)).toEqual({
-      cost_micros: 297_340, compute_cost_micros: 0, disk_cost_micros: 250_000, snapshot_cost_micros: 47_340, snapshot_unknown_count: 1, container_count: 0, vm_count: 1,
+      cost_micros: 349_940, compute_cost_micros: 0, disk_cost_micros: 302_600, snapshot_cost_micros: 47_340, snapshot_unknown_count: 1, container_count: 1, vm_count: 1,
     });
     // A deleted account's snapshot still counts, under its hash: its ID is never written again.
     expect(harness.rows("select snapshot_cost_micros, user_id like 'deleted:%' as hashed from cloud_account_days where day = ? and user_id not in (?, ?)", day, OWNER, OTHER)).toEqual([{ snapshot_cost_micros: 5_260, hashed: 1 }]);

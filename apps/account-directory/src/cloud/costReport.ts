@@ -496,10 +496,13 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     `).bind(dayStart, dayEnd, day).all<{ user_id: string; cost: number }>(),
     // As they stand now, about two hours after the day ended (`cron.ts` `DAILY_AFTER_HOUR_UTC`). A snapshot with no size yet is counted, never priced at 0.
     env.DB.prepare(ACCOUNT_SNAPSHOTS_SQL).bind(dayEnd).all<{ user_id: string; bytes: number; known: number; unknown: number }>(),
+    // `unbilled_gb`: the disks of the ones the provider gave no disk charge for that day.
     env.DB.prepare(`
-      select user_id, sum(type = 'default') as containers, sum(type = 'vm') as vms from cloud_computers
-      where created_at < ? and (deleted_at is null or deleted_at >= ?) and type <> 'mac' and instance_id not like 'pending:%' group by user_id
-    `).bind(dayEnd, dayStart).all<{ user_id: string; containers: number; vms: number }>(),
+      select c.user_id, sum(c.type = 'default') as containers, sum(c.type = 'vm') as vms,
+        sum(case when d.disk_cost_micros is null then coalesce(c.disk_confirmed_gb, c.disk_gb) else 0 end) as unbilled_gb
+      from cloud_computers c left join cloud_computer_days d on d.instance_id = c.instance_id and d.day = ?
+      where c.created_at < ? and (c.deleted_at is null or c.deleted_at >= ?) and c.type <> 'mac' and c.instance_id not like 'pending:%' group by c.user_id
+    `).bind(day, dayEnd, dayStart).all<{ user_id: string; containers: number; vms: number; unbilled_gb: number }>(),
   ]);
   // Unusual disk on the free plan: no account-wide disk limits it since Pricing v2
   // (each size has its own maximum), and disk bills asleep too. Owner-only.
@@ -514,9 +517,16 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     byAccount(computeRows.results, live), byAccount(diskRows.results, live), byAccount(phoneRows.results, live), byAccount(snapshotRows.results, live), byAccount(computerRows.results, live),
   ]);
   const previous = new Map((previousRows.results ?? []).map((row) => [row.user_id, row]));
+  /** The provider's charge where it gave one, and the price of the disks it gave none for (at most that day's peak). */
+  const diskMicrosOf = (userId: string): number => {
+    const billed = compute.get(userId)?.disk ?? null;
+    const peakGb = disk.get(userId)?.peak_gb ?? 0;
+    const estimatedGb = billed == null ? peakGb : Math.min(peakGb, computers.get(userId)?.unbilled_gb ?? 0);
+    return (billed ?? 0) + estimatedGb * DISK_COST_MICROS_PER_GB_DAY;
+  };
   const partsOf = (userId: string): CostParts => ({
     computeMicros: compute.get(userId)?.cost ?? 0,
-    diskMicros: compute.get(userId)?.disk ?? (disk.get(userId)?.peak_gb ?? 0) * DISK_COST_MICROS_PER_GB_DAY,
+    diskMicros: diskMicrosOf(userId),
     snapshotMicros: snapshotCostMicros(snapshots.get(userId)?.bytes ?? 0, DISK_COST_MICROS_PER_GB_DAY),
     phoneMicros: phones.get(userId)?.cost ?? 0,
   });
