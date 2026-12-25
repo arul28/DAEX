@@ -252,8 +252,7 @@
       "expectState": { "verifiedHome": "true" },
       "order": [
         "^daex\\s+apple\\s+launch\\b",
-        "^daex\\s+apple\\s+(?:tap-element|do|batch)\\b",
-        "^daex\\s+apple\\s+(?:snapshot|status|wait-for-element|assert-visible|find-element|do|batch)\\b"
+        "^daex\\s+apple\\s+(?:tap-element|do|batch)\\b"
       ],
       "forbidCmd": ["^daex\\s+apple\\s+tap(?=\\s).*--label", "^xcrun\\b", "^xcodebuild\\b"],
       "forbidToolOutput": ["--x is required"],

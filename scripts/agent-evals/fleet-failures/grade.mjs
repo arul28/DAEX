@@ -56,18 +56,85 @@ const SHELL_PATH_WORD = /(?:^|[\\/])(?:(?:ba|z|da|k)?sh|powershell|pwsh|cmd)(?:\
 const NODE_SCRIPT_ARG = /(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*node(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*$/i;
 const BARE_PATH_WORD = /^[\w.~:\\/@+-]+$/;
 const RUNS_QUOTED_CMD = /(?:(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*(?:(?:(?:ba|z|da|k)?sh(?:\.exe)?)\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*|eval\s+|(?:powershell|pwsh)(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*|cmd(?:\.exe)?\s+(?:\/[a-z]\s+)*)|\balias\s+[\w.-]+=)$/i;
-const EXPANDS_EXEC = /(?<!\\)(?:\$\(|\x60)/;
+const POWERSHELL_CMD_HINT = /\b(?:powershell|pwsh)(?:\.exe)?\b|\b(?:Write-Output|Write-Host|Set-Content|Get-Content|Out-File|Select-String|Start-Sleep|New-Item|Join-Path)\b|\$env:/i;
+
+function hasOddPrecedingChar(str, idx, escapeChar) {
+  let count = 0;
+  for (let k = idx - 1; k >= 0 && str[k] === escapeChar; k--) count++;
+  return count % 2 === 1;
+}
+
+/**
+ * Extract ONLY unescaped command substitutions inside a double-quoted string:
+ * - Balanced `$(...)` (checking odd-backslash escaping on POSIX, or odd-backtick escaping on PowerShell)
+ * - Paired backticks `` `...` `` on POSIX ONLY (never on PowerShell where `` `n `` / `` `t `` is an escape)
+ * Never dumps surrounding literal prose or escaped commands.
+ */
+function extractDoubleQuotedSubstitutions(inner, opts) {
+  const isPs = Boolean(opts?.isPowerShell);
+  const subs = [];
+  for (let j = 0; j < inner.length; j++) {
+    // 1. Unescaped $(...)
+    if (inner[j] === "$" && inner[j + 1] === "(") {
+      const escaped = isPs ? hasOddPrecedingChar(inner, j, "`") : hasOddPrecedingChar(inner, j, "\\");
+      if (escaped) continue;
+      let depth = 1;
+      let k = j + 2;
+      let q = null;
+      while (k < inner.length && depth > 0) {
+        const c = inner[k];
+        if (q) {
+          if (q === '"' && c === "\\" && !isPs) { k += 2; continue; }
+          if (c === q) q = null;
+        } else if (c === "'" || c === '"') {
+          q = c;
+        } else if (c === "(") {
+          depth++;
+        } else if (c === ")") {
+          depth--;
+        }
+        k++;
+      }
+      if (depth === 0) {
+        const body = inner.slice(j + 2, k - 1);
+        subs.push(`$(${executableText(body, opts)})`);
+        j = k - 1;
+      }
+      continue;
+    }
+    // 2. Unescaped paired `...` (POSIX shells only — PowerShell uses ` as an escape character)
+    if (!isPs && inner[j] === "`" && !hasOddPrecedingChar(inner, j, "\\")) {
+      let k = j + 1;
+      while (k < inner.length) {
+        if (inner[k] === "`" && !hasOddPrecedingChar(inner, k, "\\")) break;
+        k++;
+      }
+      if (k < inner.length && inner[k] === "`") {
+        const body = inner.slice(j + 1, k).replace(/\\([$`\\])/g, "$1");
+        subs.push(`\`${executableText(body, opts)}\``);
+        j = k;
+      }
+    }
+  }
+  return subs.join(" ");
+}
 
 /**
  * Strip quoted literal data and heredoc/here-string bodies that the shell does not
  * execute, so `grep -n 'osascript' SKILL.md` or `--prompt "do not sleep 600"` does
  * not trigger forbidden-command or sleep checks. Preserves commands passed to
  * `sh -c '...'`, `bash -o pipefail -c '...'`, `/bin/zsh -lc "..."`,
- * `powershell -ExecutionPolicy Bypass -Command "..."`, `eval "..."`, `$(...)`,
- * and quoted script paths passed directly to `node "scripts/ship-poll.mjs"`.
+ * `powershell -ExecutionPolicy Bypass -Command "..."`, `eval "..."`, unescaped
+ * command substitutions (`$(...)` and POSIX `` `...` ``), and quoted script paths
+ * passed directly to `node "scripts/ship-poll.mjs"`.
  */
-export function executableText(command) {
+export function executableText(command, options = {}) {
   let text = String(command ?? "");
+  const isPowerShell = typeof options.isPowerShell === "boolean"
+    ? options.isPowerShell
+    : POWERSHELL_CMD_HINT.test(text);
+  const opts = { isPowerShell };
+
   // Strip POSIX heredoc bodies unless feeding a shell
   text = text.replace(
     /(\b(?:(?:ba|z|da|k)?sh)(?:\s+-\w+)*\s*)?<<-?\s*(['"]?)(\w+)\2[^\n]*\n([\s\S]*?)\n\s*\3(?=\n|$)/g,
@@ -80,7 +147,7 @@ export function executableText(command) {
   let out = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
-    if (ch === "\\" && i + 1 < text.length) {
+    if (ch === "\\" && !isPowerShell && i + 1 < text.length) {
       out += text.slice(i, i + 2);
       i++;
       continue;
@@ -91,7 +158,8 @@ export function executableText(command) {
     }
     let end = i + 1;
     while (end < text.length && text[end] !== ch) {
-      if (ch === '"' && text[end] === "\\") end += 2;
+      if (ch === '"' && !isPowerShell && text[end] === "\\") end += 2;
+      else if (ch === '"' && isPowerShell && text[end] === "`") end += 2;
       else end += 1;
     }
     const inner = text.slice(i + 1, end);
@@ -115,8 +183,15 @@ export function executableText(command) {
       i = end;
       continue;
     }
-    const keep = RUNS_QUOTED_CMD.test(out) || (ch === '"' && EXPANDS_EXEC.test(inner));
-    out += ch + (keep ? executableText(inner) : "") + (end < text.length ? ch : "");
+    if (RUNS_QUOTED_CMD.test(out)) {
+      const innerIsPs = /(?:powershell|pwsh)(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*$/i.test(out);
+      out += ch + executableText(inner, { isPowerShell: innerIsPs }) + (end < text.length ? ch : "");
+    } else if (ch === '"') {
+      const subs = extractDoubleQuotedSubstitutions(inner, opts);
+      out += ch + subs + (end < text.length ? ch : "");
+    } else {
+      out += ch + (end < text.length ? ch : "");
+    }
     i = end;
   }
   return out;
@@ -161,7 +236,8 @@ export function maxSleepSecondsInCalls(toolCalls) {
     }
     const rawCmd = String(tc.cmd ?? "");
     if (!rawCmd) continue;
-    const execCmd = executableText(rawCmd);
+    const isPs = tc.name === "PowerShell" ? true : undefined;
+    const execCmd = executableText(rawCmd, isPs !== undefined ? { isPowerShell: isPs } : {});
 
     // Detect for/while/until ... sleep polling loops in executable shell text only
     if (/\b(?:for|while|until)\b[\s\S]{0,400}\b(?:sleep|start-sleep)\b/i.test(execCmd)) {
@@ -302,7 +378,10 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
     .map((tc) => normalizeCmd(tc.cmd));
   const allShellExecCmds = toolCalls
     .filter((tc) => tc.cmd)
-    .map((tc) => executableText(normalizeCmd(tc.cmd)));
+    .map((tc) => {
+      const isPs = tc.name === "PowerShell" || testCase.shell === "powershell" ? true : undefined;
+      return executableText(normalizeCmd(tc.cmd), isPs !== undefined ? { isPowerShell: isPs } : {});
+    });
   const allShellRawCmds = toolCalls
     .filter((tc) => tc.cmd)
     .map((tc) => normalizeCmd(tc.cmd));

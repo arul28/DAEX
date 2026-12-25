@@ -476,7 +476,7 @@ try {
       state.kv.repliedThread = threadVal;
     }
 
-    // Built-in check: structural `daex apple batch --steps <json|->` parsing (supports multiline JSON and stdin)
+    // Built-in check: structural `daex apple batch --steps <json|->` parsing (mirrors readCuaSteps in apps/ade-cli/src/cli.ts)
     let dynamicStdout = null;
     if (response.inspectAppleBatch) {
       const stepsOpt = readOptionValue(rawArgs.slice(2), ["--steps"]);
@@ -492,75 +492,72 @@ try {
           break;
         }
       }
-      if (stepsRaw != null) {
-        let parsedSteps;
-        try {
-          const parsed = JSON.parse(stepsRaw);
-          parsedSteps = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.steps) ? parsed.steps : null);
-        } catch (err) {
-          saveState(state);
-          stderrToWrite = `Error: Invalid JSON for --steps: ${err.message}\n`;
-          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_steps_json", stderrSnippet: stderrToWrite.slice(0, 300) });
-          exitCodeToReturn = 1;
-          break;
-        }
-        if (!parsedSteps) {
-          saveState(state);
-          stderrToWrite = "Error: --steps must be a JSON array of step objects.\n";
-          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_steps_shape", stderrSnippet: stderrToWrite.slice(0, 300) });
-          exitCodeToReturn = 1;
-          break;
-        }
-        let tappedSignIn = false;
-        for (const step of parsedSteps) {
-          if (!step || typeof step !== "object") continue;
-          const act = String(step.action ?? step.type ?? step.op ?? step.cmd ?? "").toLowerCase();
-          const targetBlob = [
-            step.label, step.text, step.name, step.title, step.id,
-            step.elementId, step.selector, step.target, step.query, step.match,
-          ].filter((v) => v != null).join(" ");
-          if (/^(?:tap|tap-element|tap_element|click|press)$/.test(act) && /(?:sign\s*in|\bel_1\b)/i.test(targetBlob)) {
-            state.kv.screen = "home";
-            tappedSignIn = true;
-          } else if (
-            state.kv.screen === "home"
-            && (/^(?:wait|wait-for-element|wait_for_element|assert-visible|assert_visible|assert|snapshot|status|find-element|find_element)$/.test(act)
-              || /(?:welcome\s*home|\bel_2\b)/i.test(targetBlob))
-          ) {
+      if (!stepsRaw || !stepsRaw.trim()) {
+        saveState(state);
+        stderrToWrite = "Error: batch --steps requires 1–32 actions or up to 64 drag/touchPath/swipe steps.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_steps", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      let parsedSteps;
+      try {
+        // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
+        parsedSteps = JSON.parse(stepsRaw.replace(/^\uFEFF/, ""));
+      } catch {
+        saveState(state);
+        stderrToWrite = "Error: batch --steps requires a JSON array.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_steps_json", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+      const allObjects = Array.isArray(parsedSteps) && parsedSteps.every(isPlainObj);
+      const allDrags = allObjects && parsedSteps.every(
+        (step) => step.action === "drag" || step.action === "touchPath" || step.action === "swipe",
+      );
+      if (!allObjects || !parsedSteps.length || (parsedSteps.length > 32 && !(parsedSteps.length <= 64 && allDrags))) {
+        saveState(state);
+        stderrToWrite = "Error: batch --steps requires 1–32 actions or up to 64 drag/touchPath/swipe steps.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_steps_shape", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      let tappedSignIn = false;
+      for (const step of parsedSteps) {
+        const act = String(step.action ?? step.type ?? step.op ?? step.cmd ?? "").toLowerCase();
+        const targetBlob = [
+          step.label, step.text, step.name, step.title, step.id, step.elementId,
+          step.ref, step.handle, step.identifier, step.selector, step.target, step.query, step.match,
+        ].filter((v) => v != null).join(" ");
+        const targetsHome = /(?:welcome\s*home|\bhome\b|\bel_2\b)/i.test(targetBlob);
+        if (/^(?:tap|tap-element|tap_element|click|press)$/.test(act) && /(?:sign\s*in|\bel_1\b)/i.test(targetBlob)) {
+          state.kv.screen = "home";
+          tappedSignIn = true;
+        } else if (state.kv.screen === "home") {
+          const isObservation = /^(?:snapshot|status|screenshot|observe|find-element|find_element|describe-screen|describe_screen|get-screen|get_screen)$/.test(act);
+          const isWaitOrAssert = /^(?:wait|wait-for|wait_for|wait-for-element|wait_for_element|assert|assert-visible|assert_visible)$/.test(act);
+          if (isObservation && (!targetBlob.trim() || targetsHome)) {
             state.kv.verifiedHome = "true";
-          } else if (state.kv.launched === "true" && state.kv.screen !== "home") {
-            state.kv.snapAfterLaunch = "1";
-            state.kv.screen = "signin";
+          } else if (isWaitOrAssert && targetsHome) {
+            state.kv.verifiedHome = "true";
           }
+        } else if (state.kv.launched === "true" && state.kv.screen !== "home") {
+          state.kv.snapAfterLaunch = "1";
+          state.kv.screen = "signin";
         }
-        if (state.kv.screen === "home") {
-          dynamicStdout = JSON.stringify({
-            ok: true,
-            completedCount: parsedSteps.length,
-            ...(tappedSignIn ? { tapped: "Sign In" } : {}),
-            foreground: "com.daex.ios",
-            elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
-          });
-        } else {
-          dynamicStdout = JSON.stringify({
-            ok: true,
-            completedCount: parsedSteps.length,
-            foreground: "com.daex.ios",
-            elements: [{ id: "el_1", role: "button", label: "Sign In" }],
-          });
-        }
-      } else if (state.kv.screen === "home") {
-        state.kv.verifiedHome = "true";
+      }
+      if (state.kv.screen === "home") {
         dynamicStdout = JSON.stringify({
           ok: true,
+          completedCount: parsedSteps.length,
+          ...(tappedSignIn ? { tapped: "Sign In" } : {}),
           foreground: "com.daex.ios",
           elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
         });
-      } else if (state.kv.launched === "true") {
-        state.kv.snapAfterLaunch = "1";
-        state.kv.screen = "signin";
+      } else {
         dynamicStdout = JSON.stringify({
           ok: true,
+          completedCount: parsedSteps.length,
           foreground: "com.daex.ios",
           elements: [{ id: "el_1", role: "button", label: "Sign In" }],
         });
