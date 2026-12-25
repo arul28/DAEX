@@ -70,7 +70,7 @@ export function AnchoredTooltip({
         className={className}
         style={{
           ...style,
-          // The host is a viewport-sized layer, so these are viewport coordinates.
+          // Relative to the host: the window, or the transformed dialog around it.
           position: "absolute",
           left: placement?.x ?? 0,
           top: placement?.y ?? 0,
