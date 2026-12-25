@@ -408,9 +408,9 @@ describe("texting a scout from its home computer", () => {
     scout.emit(starts, app("a4", "delivered"), text("App answer.", "m8"), done("turn-24"));
     await quiet();
     expect(scout.words().slice(4)).toEqual([]);
-    // One that joins a retry doesn't take the text's answer away.
+    // One that joins a retry doesn't take the text's answer away, nor does a shell command run in it.
     await scout.arrive({ id: "t11", text: "once more" });
-    scout.emit(read("t11"), done("turn-19", "failed"), starts, app("a3", "inline"), claudeStarts("a3"), text("Both done.", "m7"), done("turn-20"));
+    scout.emit(read("t11"), done("turn-19", "failed"), starts, app("a3", "inline"), claudeStarts("a3"), { ...app("a5", "delivered"), text: "!git status" }, text("Both done.", "m7"), done("turn-20"));
     await quiet();
     expect(scout.words().slice(4)).toEqual(["Both done."]);
 

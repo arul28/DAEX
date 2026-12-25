@@ -30,6 +30,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import { stageAttachmentBytes } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
 import { isDroppedSteerDeliveryState, isParentVisibleTranscriptEnvelope, steerReachedModel } from "../../../../desktop/src/shared/chatTranscript";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { parseCodexShellSlashCommand, parseCodexUserShellDraft } from "../../../../desktop/src/shared/codexComposerCommands";
 import { buildDeeplink } from "../../../../desktop/src/shared/deeplinks";
 import { isRedirectablePendingRequest, optionsForQuestion } from "../../../../desktop/src/shared/pendingInputAnswers";
 import { pendingInputIsAnswerable, pendingInputItemId, resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../../desktop/src/shared/pendingInputCommand";
@@ -915,7 +916,9 @@ export function createBotTexting(deps: BotTextingDeps) {
       state.lastFrom = "app";
       if (event.steerId) state.typedInApp = [...state.typedInApp, event.steerId].slice(-HANDED_MAX);
       // It has a turn of its own, which Codex can report before it. They go on in DAEX, where they see that the last one failed: the answer stays there.
-      if (!event.steerId || event.deliveryState === "delivered" || state.turnIn !== runId) state.snag = null;
+      // (A shell command is `delivered` too, into the turn that runs.)
+      const ownTurn = event.deliveryState === "delivered" && !parseCodexUserShellDraft(event.text) && !parseCodexShellSlashCommand(event.text);
+      if (!event.steerId || ownTurn || state.turnIn !== runId) state.snag = null;
       save();
     }
   };
