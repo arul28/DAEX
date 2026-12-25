@@ -2153,7 +2153,7 @@ export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | 
 /**
  * Pro and Max are sold only once their Stripe prices are set
  * (`scripts/stripe-setup.mjs`). Extra disk is no longer sold (Pricing v2):
- * each size has its own disk maximum instead of a disk the account shares.
+ * each size has its own disk maximum.
  */
 export function cloudOffers(env: Pick<CloudEnv, "STRIPE_PLAN_PRICE_ID" | "STRIPE_PRO_PRICE_ID" | "STRIPE_MAX_PRICE_ID">): CloudOffers {
   const pro = Boolean(env.STRIPE_PLAN_PRICE_ID?.trim() && env.STRIPE_PRO_PRICE_ID?.trim());
@@ -2180,7 +2180,7 @@ export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_pla
 
 /**
  * The most disk the account's computers may hold together
- * (`accountDiskSql`), or null for no limit: only the Free plan has one. It
+ * (`planDiskSql`), or null for no limit: only the Free plan has one. It
  * follows the plan the computer limit does, so a `past_due` account has none.
  */
 export const accountDiskLimitOf = (account: Parameters<typeof computerLimitPlanOf>[0]): number | null =>
@@ -2275,10 +2275,13 @@ export function freeShareSql(userIdSql: string, costSql: string): string {
  * about to change size). `billable` counts only disk the provider made: a
  * create or copy not yet adopted (`pending:`) counts nothing, and a computer
  * whose grow it hasn't confirmed (`disk_reserved_at`) counts its confirmed size.
- * `largest`: the biggest of those disks, not their sum.
+ * `largest`: the biggest of those disks, not their sum. `eitherEnd`: a running
+ * move counts the larger of its two disks, not its new computer's.
  */
-export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean } = {}): string {
-  const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end" : "dc.disk_gb";
+export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean; eitherEnd?: boolean } = {}): string {
+  const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end"
+    : options.eitherEnd ? "max(dc.disk_gb, coalesce((select ds.disk_gb from cloud_computers ds where ds.instance_id = dc.moving_from and ds.deleted_at is null and ds.type <> 'mac'), 0))"
+    : "dc.disk_gb";
   return `(select coalesce(${options.largest ? "max" : "sum"}(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
     // A Mac's drive comes with the Mac (its minute price); it is no disk of the plan.
     + " and dc.type <> 'mac'"
@@ -2292,10 +2295,17 @@ export function countedDiskGb(computers: Pick<ComputerRow, "instance_id" | "disk
   return computers.reduce((sum, computer) => (moving.has(computer.instance_id) || computer.type === "mac" ? sum : sum + computer.disk_gb), 0);
 }
 
-/** Disk the account's computers hold now, reservations included; `except` leaves one computer out. */
-export async function accountDiskGb(env: CloudDb, userId: string, except = ""): Promise<number> {
-  const row = await env.DB.prepare(`select ${accountDiskSql("?", { except: true })} as gb`)
-    .bind(userId, except).first<{ gb: number }>();
+/**
+ * SQL for the disk that counts toward `accountDiskLimitOf`: reservations
+ * included, and a move onto a smaller disk at its old one's until it ends, as
+ * a cancel gives the old computer back. Takes the account, then a computer to
+ * leave out ("" for none).
+ */
+export const planDiskSql = accountDiskSql("?", { except: true, eitherEnd: true });
+
+/** `planDiskSql`, read now. */
+export async function planDiskGb(env: CloudDb, userId: string, except = ""): Promise<number> {
+  const row = await env.DB.prepare(`select ${planDiskSql} as gb`).bind(userId, except).first<{ gb: number }>();
   return row?.gb ?? 0;
 }
 

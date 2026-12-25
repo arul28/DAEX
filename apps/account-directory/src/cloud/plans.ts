@@ -264,8 +264,8 @@ export const SNAPSHOT_MIN_HEADROOM_GB = 2;
 /**
  * Pure: the disk a new computer starts at. 4 GB, or the disk this
  * repository's setup grew to before (`rememberedGb`, `cloud_repo_disks`),
- * in whole steps, inside the size's limit. What doesn't fit starts at the
- * most that does.
+ * in whole steps, inside `diskMaxGb` (the size's limit, or the room the Free
+ * plan has left). What doesn't fit starts at the most that does.
  */
 export function setupStartDiskGb(size: Pick<CloudSize, "diskMaxGb">, rememberedGb: number | null | undefined): number {
   if (typeof rememberedGb !== "number" || !Number.isFinite(rememberedGb)) return DISK_ON_CREATE_GB;

@@ -2603,7 +2603,7 @@ export type CloudChatTranscriptPage = {
 export const CLOUD_REFUSAL_CODES = {
   account_blocked: 403,
   out_of_hours: 402,
-  /** Older servers only (Pricing v2 has no account-wide disk). */
+  /** Older servers only: since Pricing v2 no disk stops a wake. */
   over_plan_disk: 402,
   plan_past_due: 402,
   too_many_awake: 429,

@@ -520,11 +520,11 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     env.DB.prepare(`select user_id, micros as cost from cloud_free_model_spend where day = ? and user_id <> '${ALL}'`)
       .bind(day).all<{ user_id: string; cost: number }>(),
   ]);
-  // Free accounts over the plan's disk: the limit holds new disk only, and disk bills asleep too. Owner-only.
+  // Free accounts over the plan's disk (`accountDiskLimitOf`): it stops new disk only, and disk bills asleep too. Owner-only.
   const bigFreeDiskRows = await env.DB.prepare(`
     select * from (
       select a.user_id, ${accountDiskSql("a.user_id")} as disk_gb
-      from cloud_accounts a where a.deleted_at is null and not ${PAID_RULES_SQL}
+      from cloud_accounts a where a.deleted_at is null and a.plan = 'free' and not ${COMP_PLAN_SQL}
     ) where disk_gb > ?
   `).bind(FREE_PLAN_DISK_GB).all<{ user_id: string; disk_gb: number }>();
   const live = new Set((accountRows.results ?? []).map((row) => row.user_id));

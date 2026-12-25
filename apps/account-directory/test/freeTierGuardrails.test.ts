@@ -193,6 +193,11 @@ describe("the Free plan's 60 GB of disk", () => {
     },
     "size change": () => resize({ cpu: 4, memory: 8 }),
     move: () => post("/cloud/instances", { type: "vm", resources: XLARGE, moveFromInstanceId: INSTANCE }),
+    // A Mac's drive isn't the plan's disk, so this one adds some.
+    "move off a Mac": () => {
+      harness.exec("update cloud_computers set type = 'mac' where instance_id = ?", INSTANCE);
+      return asks.move();
+    },
   };
 
   it.each<[string, Row, number[], keyof typeof asks, number, number?]>([
@@ -202,6 +207,7 @@ describe("the Free plan's 60 GB of disk", () => {
     ["a copy past it", {}, [32], "copy", 403, 64],
     ["a disk grow that just fits", {}, [40, 16], "grow", 200],
     ["a disk grow past it", {}, [44, 16], "grow", 403, 64],
+    ["a move off a Mac past it", {}, [20, 44], "move off a Mac", 403, 64],
     // What an account from before the limit has goes on working.
     ["a size change of an account already over it", {}, [48, 16], "size change", 200],
     ["a move by an account already over it", {}, [48, 16], "move", 201],
@@ -223,7 +229,8 @@ describe("the Free plan's 60 GB of disk", () => {
     if (status !== 403) return;
     const { error } = (await response.json()) as { error: Row };
     expect(error).toMatchObject({ code: "disk_limit", reason: "plan_disk" });
-    expect(error.message).toMatch(new RegExp(`\\b60 GB\\b.*\\b${wouldBe} GB\\b`));
+    // The iPhone drops whole sentences that name a paid plan (`cloudPhoneWords`): what to do stays in its own.
+    expect(error.message).toMatch(new RegExp(`\\b60 GB\\b.*\\b${wouldBe} GB\\. Free up [^.]*\\. Paid plans`));
     expect([held(), harness.rows("select launch_id from cloud_launches")]).toEqual([before, []]);
   });
 
@@ -243,10 +250,43 @@ describe("the Free plan's 60 GB of disk", () => {
     expect(held().reduce((sum, row) => sum + Number(row.disk_gb), 0)).toBe(60);
   });
 
-  it("the owner's daily report lists a Free account over it, not one at it nor a paid one", async () => {
+  it("a launch's head start takes only the room that is left", async () => {
+    seedDisks({}, [52]);
+    harness.insert("cloud_repo_disks", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", disk_gb: 12, launch_id: "earlier", recorded_at: NOW - DAY });
+
+    expect((await asks.launch()).status).toBe(201);
+
+    expect(providerCalls(harness, /POST .*\/instances$/)[0]?.body?.resources).toMatchObject({ disk: 8 });
+  });
+
+  it("a smaller grow sent while a bigger one runs gives back none of its room", async () => {
+    seedDisks({}, [4, 4]);
+    let other: Response | undefined;
+    harness.net.after.push(
+      { match: /POST .*\/resize$/, run: async () => { await resize({ disk: 8 }); } },
+      { match: /POST .*\/resize$/, run: async () => { other = await post("/cloud/instances/other1/resize", { ...XLARGE, disk: 48 }); } },
+    );
+
+    expect((await resize({ disk: 56 })).status).toBe(200);
+
+    expect(other?.ok ?? false).toBe(false);
+    expect(held().find((row) => row.instance_id === "other1")?.disk_gb).toBe(4);
+  });
+
+  it("a move onto a smaller disk counts at the old one until it ends: a cancel gives the old computer back", async () => {
+    seedDisks({}, [4, 56]);
+    seedComputer(harness, { instance_id: "smaller", moving_from: "other1", disk_gb: 20 });
+
+    expect((await resize({ disk: 8 })).status).toBe(403);
+
+    harness.exec("update cloud_computers set deleted_at = ? where instance_id = 'other1'", NOW);
+    expect((await resize({ disk: 40 })).status).toBe(200);
+  });
+
+  it("the owner's daily report lists a Free account over it, not one at it nor a paid one, a failed payment included", async () => {
     Object.assign(harness.env, { RESEND_API_KEY: "resend-key", CLOUD_ALERT_EMAIL: "owner@example.test" });
     seedDisks({}, [44, 16]);
-    for (const [userId, plan] of [[OTHER, {}], ["user_plus", PLUS]] as const) {
+    for (const [userId, plan] of [[OTHER, {}], ["user_plus", PLUS], ["user_past_due", { ...PLUS, stripe_status: "past_due" }]] as const) {
       seedAccount(harness, userId, plan);
       for (const disk of [48, 16]) seedComputer(harness, { user_id: userId, instance_id: `${userId}-${disk}`, disk_gb: disk, status: "stopped", awake_since: null });
     }
