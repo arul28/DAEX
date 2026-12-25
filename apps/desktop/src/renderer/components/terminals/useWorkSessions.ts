@@ -148,11 +148,11 @@ import {
 import { assignSessionWorkGroup } from "./WorkGroupUi";
 import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
 import {
+  beginSavedChatRead,
   cloudMachineKeyAtRest,
   currentSavedChatsAccountGeneration,
   hydrateSavedChatRowInUnion,
   machineOnline,
-  savedChatsDeleteTick,
 } from "../../state/cloudSavedChatsSync";
 import { savedChatLocation } from "../../state/cloudSavedChats";
 import { scoutsByChatId } from "../../state/botsStore";
@@ -3062,13 +3062,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const requestedStateKey = projectStateKeyRef.current;
     const requestedAccount = accountReadStamp();
     const requestedSavedChatsGen = currentSavedChatsAccountGeneration();
-    const requestedDeleteTick = savedChatsDeleteTick();
+    const savedRead = beginSavedChatRead();
     const requestedGen = sessionHydrationGenRef.current.get(sessionId) ?? 0;
     const activePin = tabCopyPinRef.current;
     const resolvedHintPin = binding
       ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null });
     const targetPin = resolvedHintPin ?? activePin;
-    if (!targetPin) return Promise.resolve(null);
+    if (!targetPin) {
+      savedRead.end();
+      return Promise.resolve(null);
+    }
     const isForeignTarget = !sameBindingKey(targetPin.key, activePin?.key);
     // When no explicit binding or lane hint resolved the owner, fall back to
     // probing online foreign machines if the active checkout returns null.
@@ -3274,7 +3277,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           if (!isAccountReadCurrent(requestedAccount)) return null;
           return hydrateSavedChatRowInUnion(found.row, {
             accountGeneration: requestedSavedChatsGen,
-            startDeleteTick: requestedDeleteTick,
+            startDeleteTick: savedRead.tick,
             computerGone: found.computerGone,
           });
         }
@@ -3294,6 +3297,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return found.detail;
       })
       .finally(() => {
+        savedRead.end();
         savedLookupAbort.abort();
         resolveTargetUnsupported?.(false);
         resolveTargetUnsupported = null;

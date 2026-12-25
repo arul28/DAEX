@@ -18,6 +18,7 @@ import { rootAppStoreApi } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 import { isAdeAvailable } from "./adeAvailability";
 import { isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
+import { savedChatLocationForSession } from "../state/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { adeCloudLaneComputersNow, cloudLaneIndexFresh, noteCloudLaneMachines } from "../state/adeCloudLaneIndex";
 import { sameRepositoryNow } from "../state/accountProjectListStore";
@@ -535,13 +536,19 @@ function unionListsSession(
   ownerMachineKey?: string | null,
 ): boolean {
   const key = ownerMachineKey?.trim() || null;
+  const movedLocation = key ? savedChatLocationForSession(sessionId) : null;
+  const routedMachineKey = movedLocation && sameMachineKey(movedLocation.readMachineKey, key)
+    ? movedLocation.machineKey
+    : null;
   return Object.entries(machines ?? {}).some(([machineId, machine]) => {
     if (key) {
-      const matchesOwner = sameMachineKey(machine.accountMachineKey, key)
-        || sameMachineKey(savedChatsMachineKey(machineId), key)
-        || sameMachineKey(machine.targetId, key)
-        || sameMachineKey(machineId, key);
-      if (!matchesOwner) return false;
+      const matchesKey = (candidate: string | null) => Boolean(candidate) && (
+        sameMachineKey(machine.accountMachineKey, candidate)
+        || sameMachineKey(savedChatsMachineKey(machineId), candidate)
+        || sameMachineKey(machine.targetId, candidate)
+        || sameMachineKey(machineId, candidate)
+      );
+      if (!matchesKey(key) && !matchesKey(routedMachineKey)) return false;
     }
     return machine.sessions.some((session) => session.id === sessionId);
   });
@@ -565,9 +572,11 @@ export async function waitForSavedCopyListing(
   sessionId: string,
   requestRead: () => void,
   onWaitChange: (waiting: boolean) => void,
-  ownerMachineKey?: string | null,
+  ownerMachineKey?: string | null | (() => string | null | undefined),
 ): Promise<boolean> {
-  if (unionListsSession(rootAppStoreApi.getState().crossMachineLanesByMachineId, sessionId, ownerMachineKey)) return true;
+  const resolveOwner = (): string | null | undefined =>
+    typeof ownerMachineKey === "function" ? ownerMachineKey() : ownerMachineKey;
+  if (unionListsSession(rootAppStoreApi.getState().crossMachineLanesByMachineId, sessionId, resolveOwner())) return true;
   onWaitChange(true);
   requestRead();
   try {
@@ -582,7 +591,7 @@ export async function waitForSavedCopyListing(
       const timer = window.setTimeout(() => finish(false), SAVED_COPY_LOOKUP_MS);
       const nudge = window.setTimeout(requestRead, SAVED_COPY_READ_NUDGE_MS);
       unsubscribe = rootAppStoreApi.subscribe((state) => {
-        if (unionListsSession(state.crossMachineLanesByMachineId, sessionId, ownerMachineKey)) finish(true);
+        if (unionListsSession(state.crossMachineLanesByMachineId, sessionId, resolveOwner())) finish(true);
       });
     });
   } finally {

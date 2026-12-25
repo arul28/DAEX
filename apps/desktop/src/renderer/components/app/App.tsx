@@ -337,7 +337,7 @@ import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplas
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { scoutsByChatId } from "../../state/botsStore";
 import { scoutRoute } from "../bots/useMainScout";
-import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
+import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion, routedSavedChatMachineKey } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
@@ -1984,16 +1984,19 @@ function AppNavigationBridge() {
         navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
         return true;
       }
+      let waitOwnerMachineKey = openOptions.ownerMachineKey ?? ownerMachineKey;
       if (openOptions.savedRow) {
+        waitOwnerMachineKey = routedSavedChatMachineKey(openOptions.savedRow) ?? waitOwnerMachineKey;
         hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
       } else {
         // Trigger a paginated single-session lookup in parallel with sidebar sync
         // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
         void lookupSavedCopyForSession({
           sessionId,
-          accountMachineKey: openOptions.ownerMachineKey ?? ownerMachineKey,
+          accountMachineKey: waitOwnerMachineKey,
         }).then((found) => {
           if (found?.row && !isAbandoned()) {
+            waitOwnerMachineKey = routedSavedChatMachineKey(found.row) ?? waitOwnerMachineKey;
             hydrateSavedChatRowInUnion(found.row, { accountGeneration });
           }
         }).catch(() => undefined);
@@ -2002,7 +2005,7 @@ function AppNavigationBridge() {
         sessionId,
         requestCloudSavedChatsRead,
         onOtherMachineWait,
-        openOptions.ownerMachineKey ?? ownerMachineKey,
+        () => waitOwnerMachineKey,
       );
       if (isAbandoned()) return true;
       if (!listed) {

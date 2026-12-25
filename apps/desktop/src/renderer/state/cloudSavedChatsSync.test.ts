@@ -6,14 +6,16 @@ import { WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../shared/wokenMachine";
 import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import {
+  beginSavedChatRead,
   cloudMachineKeyAtRest,
   hydrateSavedChatRowInUnion,
   machineOnline,
   markCloudWakeForSend,
   noteCloudConnectionStates,
   noteCloudSavedChatsDeleted,
+  patchCloudSavedChatRows,
   refreshCloudSavedChats,
-  savedChatsDeleteTick,
+  routedSavedChatMachineKey,
   sendWithCloudWakeMark,
   shouldHoldThreadCommentOnDevice,
 } from "./cloudSavedChatsSync";
@@ -795,7 +797,7 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(interruptedCli.status).toBe("disposed");
   });
 
-  it("hydrates deleted-computer rows as computerGone, routes moved lanes, and skips rows deleted mid-lookup", () => {
+  it("hydrates deleted-computer rows as computerGone, lets existence clear gone, routes moved lanes, and preserves deletes/edits across concurrent refreshes", async () => {
     const baseRow = {
       machineKey: "key-del-hydrate",
       chatId: "chat-del-1",
@@ -820,17 +822,46 @@ describe("settling a saved cloud chat with no live computer", () => {
     const hydratedDeleted = hydrateSavedChatRowInUnion(baseRow);
     expect(hydratedDeleted).not.toBeNull();
     expect(hydratedDeleted?.status).toBe("disposed");
-    const deletedSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-del-hydrate`];
-    expect(deletedSlice?.computerGone).toBe(true);
+    expect(useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-del-hydrate`]?.computerGone).toBe(true);
 
-    // 2. A chat deleted while lookup was in flight must not be revived.
-    const tickBeforeDelete = savedChatsDeleteTick();
-    noteCloudSavedChatsDeleted({ chatIds: ["chat-del-race"] });
-    const revived = hydrateSavedChatRowInUnion(
-      { ...baseRow, chatId: "chat-del-race", computer: { state: "exists" } },
-      { startDeleteTick: tickBeforeDelete },
-    );
-    expect(revived).toBeNull();
+    // 1b. Fresh existence evidence (`computer.state === "exists"`) clears an earlier `computerGone: true` on the slice.
+    const hydratedExists = hydrateSavedChatRowInUnion({
+      ...baseRow,
+      chatId: "chat-del-1",
+      computer: { state: "exists" as const },
+    });
+    expect(hydratedExists?.status).toBe("completed");
+    expect(useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-del-hydrate`]?.computerGone).not.toBe(true);
+
+    // 2. Active on-demand read retains deletion and edit markers even if a newer bulk refresh runs before hydration commits.
+    const savedRead = beginSavedChatRead();
+    try {
+      noteCloudSavedChatsDeleted({ chatIds: ["chat-del-race"] });
+      patchCloudSavedChatRows(new Set(["chat-edit-race"]), { settledAt: "2026-12-25T11:00:00.000Z", pinned: true });
+      window.ade = {
+        ...originalAde,
+        cloud: {
+          ...originalAde?.cloud,
+          savedChats: { list: vi.fn().mockResolvedValue({ chats: [], nextCursor: null }) },
+        },
+      } as unknown as Window["ade"];
+      await refreshCloudSavedChats({ projectKey: "github.com/acme/repo", isActive: () => true, connections: [] as never });
+
+      const revived = hydrateSavedChatRowInUnion(
+        { ...baseRow, chatId: "chat-del-race", computer: { state: "exists" } },
+        { startDeleteTick: savedRead.tick },
+      );
+      expect(revived).toBeNull();
+
+      const patched = hydrateSavedChatRowInUnion(
+        { ...baseRow, chatId: "chat-edit-race", settledAt: null, pinned: false, computer: { state: "exists" } },
+        { startDeleteTick: savedRead.tick },
+      );
+      expect(patched?.settledAt).toBe("2026-12-25T11:00:00.000Z");
+      expect(patched?.pinned).toBe(true);
+    } finally {
+      savedRead.end();
+    }
 
     // 3. A chat whose lane moved to a new computer routes to the new computer and is NOT marked computerGone by the old box's deleted answer.
     noteCloudLaneMachines([{
@@ -843,15 +874,14 @@ describe("settling a saved cloud chat with no live computer", () => {
         projectOrigin: "github.com/acme/repo",
       },
     } as never]);
-    const hydratedMoved = hydrateSavedChatRowInUnion(
-      {
-        ...baseRow,
-        machineKey: "key-old-box",
-        chatId: "chat-moved-1",
-        laneId: "lane-moved-1",
-      },
-      { computerGone: true },
-    );
+    const movedRow = {
+      ...baseRow,
+      machineKey: "key-old-box",
+      chatId: "chat-moved-1",
+      laneId: "lane-moved-1",
+    };
+    expect(routedSavedChatMachineKey(movedRow)).toBe("key-new-box");
+    const hydratedMoved = hydrateSavedChatRowInUnion(movedRow, { computerGone: true });
     expect(hydratedMoved?.status).toBe("completed");
     const movedSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-new-box`];
     expect(movedSlice?.computerGone).not.toBe(true);
