@@ -20,6 +20,7 @@ import {
   CLOUD_LAUNCH_ENV,
   CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_SNAPSHOT_ENV,
+  snapshotInfoFor,
   type CloudLaunchSnapshotInfo,
   CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
@@ -91,8 +92,8 @@ import { freePlanGithubOf } from "./freePlanGithub";
 import { FILE_ID, handleGetFile, handlePutFile, r2KeyOf, r2PrefixOf } from "./launchFiles";
 import { LAUNCH_AGENT_STAGE, launchComputerInUse } from "./launchComputerUse";
 import {
-  adoptedLaunchSnapshotSql,
   boughtPlanIdOf,
+  linkAdoptedLaunchStatement,
   LAUNCH_COMPUTER_DELETED,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
@@ -117,7 +118,7 @@ import {
 } from "./store";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
-import { repoSnapshotsEnabled, resolveLaunchSnapshot, snapshotInfoFor } from "./repoSnapshots";
+import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
 import { afterComputerDeleted, afterDeleteOptionsFor, type AfterDeleteOptions } from "./computerDeleteAfter";
 import { macReaches } from "./macSwitch";
@@ -566,7 +567,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED;
   const computerInUse = !retrying && row.state !== "cancelled" && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
   const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : row.error;
-  const snapshot = parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
+  const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
   return {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
@@ -1166,7 +1167,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   }
   const claim = () => env.DB.prepare(`
     update cloud_launches set state = 'retrying', join_expires_at = null, join_used_at = null, join_rejoins = 0,
-      join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, snapshot_info_json = null, updated_at = ?, expires_at = ?
+      join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, updated_at = ?, expires_at = ?
     where launch_id = ? and user_id = ? and updated_at = ? and state = ? and (? or computer_used_at is ?)
   `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state, keep ? 1 : 0, row.computer_used_at ?? null).run();
   let claimed: Awaited<ReturnType<typeof claim>>;
@@ -1198,7 +1199,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   }
   // Released for the start below; a cancel that landed meanwhile keeps the launch cancelled.
   const released = await env.DB.prepare(`
-    update cloud_launches set state = 'making', instance_id = null, sign_in_free_at = null, sign_in_used_at = null, computer_used_at = null, updated_at = ?
+    update cloud_launches set state = 'making', instance_id = null, sign_in_free_at = null, sign_in_used_at = null, computer_used_at = null, snapshot_info_json = null, updated_at = ?
     where launch_id = ? and user_id = ? and state = 'retrying'
   `).bind(deps.now, launchId, userId).run();
   if ((released.meta?.changes ?? 0) !== 1) return null;
@@ -1437,16 +1438,17 @@ export async function startServerLaunch(
   const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
   const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
   // Strictly server-side snapshot lookup scoped to authenticated `userId`. Clients NEVER pass a snapshot name.
+  const snapshotInstanceType = size.type === "default" || size.type === "vm" ? size.type : null;
   const snapshotsEligible = !isMac
     && (parsed.kind === "chat" || parsed.kind === "lane")
-    && (size.type === "default" || size.type === "vm")
+    && snapshotInstanceType != null
     && await repoSnapshotsEnabled(env);
-  const resolvedSnapshot = snapshotsEligible
+  const resolvedSnapshot = snapshotsEligible && snapshotInstanceType
     ? await resolveLaunchSnapshot(env, {
       userId,
       repoOrigin: parsed.project.origin,
       setupKey: setupKeyOf(parsed),
-      instanceType: size.type as "default" | "vm",
+      instanceType: snapshotInstanceType,
       channel: effectiveChannel,
       activeTemplateVersion,
       maxDiskGb: size.diskMaxGb,
@@ -2198,16 +2200,17 @@ async function handleRunnerStart(
   const requestedChannel = isMac ? channelRequested ?? "stable" : launchChannel(targets, channelRequested);
   const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
   const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
+  const snapshotInstanceType = size.type === "default" || size.type === "vm" ? size.type : null;
   const snapshotsEligible = !isMac
     && projectOrigin != null
-    && (size.type === "default" || size.type === "vm")
+    && snapshotInstanceType != null
     && await repoSnapshotsEnabled(env);
-  const resolvedSnapshot = snapshotsEligible && projectOrigin
+  const resolvedSnapshot = snapshotsEligible && projectOrigin && snapshotInstanceType
     ? await resolveLaunchSnapshot(env, {
       userId,
       repoOrigin: projectOrigin,
       setupKey: "default",
-      instanceType: size.type as "default" | "vm",
+      instanceType: snapshotInstanceType,
       channel: effectiveChannel,
       activeTemplateVersion,
       maxDiskGb: size.diskMaxGb,
@@ -3208,32 +3211,9 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
       if (current.state === "making" && !current.instance_id && deps.now - current.updated_at >= 10_000 && deps.adoptMakingLaunch) {
         const adoptedInstance = await deps.adoptMakingLaunch(current.launch_id);
         if (adoptedInstance) {
-          // `lostStartLinkStatement` links `chat`/`lane` launches inside the adoption batch;
-          // also link `machine`/`bot` launches (and any previously adopted row) that hit an upstream create timeout.
-          const snapshot = adoptedLaunchSnapshotSql(env, adoptedInstance);
-          await env.DB.prepare(`
-            update cloud_launches
-               set instance_id = coalesce(instance_id, ?),
-                   join_expires_at = coalesce(
-                     join_expires_at,
-                     case
-                       when exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
-                       else ?
-                     end
-                   ),
-                   snapshot_info_json = ${snapshot.sql},
-                   state = case when state = 'making' then 'joining' else state end,
-                   updated_at = ?
-             where launch_id = ? and state = 'making' and instance_id is null
-          `).bind(
-            adoptedInstance.id,
-            adoptedInstance.id,
-            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS + MAC_QUEUE_JOIN_GRACE_MS,
-            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS,
-            ...snapshot.binds,
-            deps.now,
-            current.launch_id,
-          ).run();
+          // `lostStartLinkStatement` links `chat`/`lane`/`runner`/`bot` launches inside the adoption batch;
+          // also link `machine` launches (and any previously adopted row) that hit an upstream create timeout.
+          await linkAdoptedLaunchStatement(env, current.launch_id, adoptedInstance, deps.now).run();
         }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }

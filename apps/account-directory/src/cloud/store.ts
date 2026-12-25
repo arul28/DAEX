@@ -1660,6 +1660,18 @@ export async function deleteComputer(
   }
 }
 
+export const REPO_SNAPSHOTS_SETTING_KEY = "repo_snapshots";
+
+/** Whether per-repo snapshots are enabled in Worker env config. */
+export function isRepoSnapshotsEnvEnabled(env: Pick<CloudEnv, "CLOUD_REPO_SNAPSHOTS_DISABLED">): boolean {
+  return env.CLOUD_REPO_SNAPSHOTS_DISABLED?.trim() !== "1";
+}
+
+/** Whether the D1 `repo_snapshots` setting allows per-repo snapshots. */
+export function isRepoSnapshotsSettingEnabled(value: string | null | undefined): boolean {
+  return value?.trim().toLowerCase() !== "off";
+}
+
 /**
  * A reservation becoming the real row. `not exists`: a deleted row keeps its id,
  * and a clash here must adopt nothing. The log line needs the row this update
@@ -1667,13 +1679,26 @@ export async function deleteComputer(
  */
 export function adoptionStatements(
   env: CloudEnv,
-  args: { pendingId: string; instance: CloudInstance; machineKey: string | null; now: number; reason: string },
+  args: { pendingId: string; instance: CloudInstance; machineKey: string | null; now: number; reason: string; snapshotId?: string },
 ): D1PreparedStatement[] {
   const { pendingId, instance, machineKey, now, reason } = args;
   // A reservation made before the row kept lane facts gets them from the instance.
   const lane = laneFactsOf(instance.metadata);
   const usedSnapshot = instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1";
-  const snapshotName = usedSnapshot ? instance.template?.split("@")[0]?.trim() || "" : "";
+  const snapshotId = usedSnapshot ? args.snapshotId : undefined;
+  const snapshotName = usedSnapshot && !snapshotId ? instance.template?.split("@")[0]?.trim() || "" : "";
+  const snapshotMatch = snapshotId
+    ? { column: "id", value: snapshotId }
+    : snapshotName
+      ? { column: "snapshot_name", value: snapshotName }
+      : null;
+  const touchSnapshot = snapshotMatch
+    ? env.DB.prepare(`
+        update cloud_repo_snapshots set last_used_at = ?
+        where ${snapshotMatch.column} = ? and status in ('ready', 'saving')
+          and user_id in (select user_id from cloud_computers where instance_id = ? and status_changed_at = ? and deleted_at is null)
+      `).bind(now, snapshotMatch.value, instance.id, now)
+    : null;
   return [
     env.DB.prepare(`
       update cloud_computers set instance_id = ?, machine_key = coalesce(?, machine_key), status = ?, status_changed_at = ?,
@@ -1721,54 +1746,87 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    ...(snapshotName
-      ? [env.DB.prepare(`
-          update cloud_repo_snapshots set last_used_at = ?, updated_at = ?
-          where snapshot_name = ?
-            and user_id in (select user_id from cloud_computers where instance_id = ? and deleted_at is null)
-        `).bind(now, now, snapshotName, instance.id)]
-      : []),
+    ...(touchSnapshot ? [touchSnapshot] : []),
     lostStartLinkStatement(env, instance, now),
   ];
 }
 
 /**
- * SQL fragment + binds computing `snapshot_info_json` when linking an adopted
- * computer to its `cloud_launches` row. Matches `startServerLaunch`'s
- * eligibility rule (`chat`/`lane`, non-Mac `default`/`vm`, snapshots enabled)
- * so 524/replay/tick/list adoptions still queue warm snapshot builds when done.
+ * Private SQL fragment + binds computing `snapshot_info_json` when linking an
+ * adopted computer to its `cloud_launches` row. Matches `startServerLaunch`'s
+ * eligibility rule (`chat`/`lane`, non-Mac `default`/`vm`, snapshots enabled
+ * for cold launches; warm launches always keep `used: true` since `buildQueued`
+ * is false) so 524/replay/tick/list adoptions still queue warm snapshot builds.
  */
-export function adoptedLaunchSnapshotSql(
+function adoptedLaunchSnapshotSql(
   env: Pick<CloudEnv, "CLOUD_REPO_SNAPSHOTS_DISABLED">,
   instance: Pick<CloudInstance, "id" | "metadata" | "os">,
 ): { sql: string; binds: unknown[] } {
-  const snapshotsEnvEnabled = env.CLOUD_REPO_SNAPSHOTS_DISABLED?.trim() !== "1" ? 1 : 0;
-  const isMac = instance.os === "mac" ? 1 : 0;
+  if (instance.os === "mac") return { sql: "snapshot_info_json", binds: [] };
   const usedSnapshot = instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1";
+  if (!usedSnapshot && !isRepoSnapshotsEnvEnabled(env)) return { sql: "snapshot_info_json", binds: [] };
+  const settingGate = usedSnapshot
+    ? ""
+    : "\n          and not exists (select 1 from cloud_settings where key = ? and lower(trim(value)) = 'off')";
+  const binds: unknown[] = usedSnapshot
+    ? [instance.id, JSON.stringify(snapshotInfoFor(true))]
+    : [instance.id, REPO_SNAPSHOTS_SETTING_KEY, JSON.stringify(snapshotInfoFor(false))];
   return {
     sql: `coalesce(
       snapshot_info_json,
       case
         when state = 'making'
           and kind in ('chat', 'lane')
-          and ? = 1
-          and ? = 0
           and exists (
             select 1 from cloud_computers c
             where c.instance_id = ? and c.deleted_at is null
               and c.type in ('default', 'vm')
               and coalesce(c.os, 'linux') <> 'mac'
-          )
-          and not exists (
-            select 1 from cloud_settings
-            where key = 'repo_snapshots' and lower(trim(value)) = 'off'
-          )
+          )${settingGate}
         then ?
         else null
       end
     )`,
-    binds: [snapshotsEnvEnabled, isMac, instance.id, JSON.stringify(snapshotInfoFor(usedSnapshot))],
+    binds,
   };
+}
+
+function adoptedLaunchJoinExpiresSql(
+  instance: Pick<CloudInstance, "id" | "os">,
+  now: number,
+): { sql: string; binds: unknown[] } {
+  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
+  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
+  if (instance.os === "mac") return { sql: "?", binds: [macExpiresAt] };
+  return {
+    sql: "case when exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ? else ? end",
+    binds: [instance.id, macExpiresAt, linuxExpiresAt],
+  };
+}
+
+/**
+ * Links a single `making` launch row to an already-adopted computer (for
+ * `GET /cloud/launches/:id` fallback linking of `machine` launches or rows
+ * whose computer was adopted earlier). Shares the Mac join-window and
+ * `snapshot_info_json` rules with `lostStartLinkStatement`.
+ */
+export function linkAdoptedLaunchStatement(
+  env: CloudEnv,
+  launchId: string,
+  instance: Pick<CloudInstance, "id" | "metadata" | "os">,
+  now: number,
+): D1PreparedStatement {
+  const joinExpires = adoptedLaunchJoinExpiresSql(instance, now);
+  const snapshot = adoptedLaunchSnapshotSql(env, instance);
+  return env.DB.prepare(`
+    update cloud_launches
+       set instance_id = coalesce(instance_id, ?),
+           join_expires_at = coalesce(join_expires_at, ${joinExpires.sql}),
+           snapshot_info_json = ${snapshot.sql},
+           state = case when state = 'making' then 'joining' else state end,
+           updated_at = ?
+     where launch_id = ? and state = 'making' and instance_id is null
+  `).bind(instance.id, ...joinExpires.binds, ...snapshot.binds, now, launchId);
 }
 
 /**
@@ -1786,25 +1844,17 @@ export function adoptedLaunchSnapshotSql(
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
 function lostStartLinkStatement(env: CloudEnv, instance: Pick<CloudInstance, "id" | "metadata" | "os">, now: number): D1PreparedStatement {
-  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
-  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
-  const isMac = instance.os === "mac";
+  const joinExpires = adoptedLaunchJoinExpiresSql(instance, now);
   const snapshot = adoptedLaunchSnapshotSql(env, instance);
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
-      join_expires_at = case
-        when state = 'making' then case
-          when ? = 1 or exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
-          else ?
-        end
-        else join_expires_at
-      end,
+      join_expires_at = case when state = 'making' then ${joinExpires.sql} else join_expires_at end,
       snapshot_info_json = ${snapshot.sql},
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
     where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner', 'bot')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instance.id, isMac ? 1 : 0, instance.id, macExpiresAt, linuxExpiresAt, ...snapshot.binds, now, instance.id);
+  `).bind(instance.id, ...joinExpires.binds, ...snapshot.binds, now, instance.id);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {

@@ -5,8 +5,6 @@ import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,
   SNAPSHOT_REFRESH_COMMIT_DRIFT,
-  snapshotInfoFor,
-  type CloudLaunchSnapshotInfo,
   type CloudRepoSnapshot,
   type CloudRepoSnapshotDeleteResult,
   type CloudRepoSnapshotList,
@@ -31,7 +29,10 @@ import {
 } from "./repoSnapshotJob";
 import {
   CLOUD_ENV_METADATA,
+  REPO_SNAPSHOTS_SETTING_KEY,
   cloudEnvironmentOf,
+  isRepoSnapshotsEnvEnabled,
+  isRepoSnapshotsSettingEnabled,
   logCloud,
   ownedComputer,
   readForTick,
@@ -120,10 +121,10 @@ export type ResolvedLaunchSnapshot = {
  * Fails closed on D1 setting read error so an operator's `off` switch is respected.
  */
 export async function repoSnapshotsEnabled(env: CloudEnv): Promise<boolean> {
-  if (env.CLOUD_REPO_SNAPSHOTS_DISABLED?.trim() === "1") return false;
+  if (!isRepoSnapshotsEnvEnabled(env)) return false;
   try {
-    const setting = await readSetting(env, "repo_snapshots");
-    return setting?.trim().toLowerCase() !== "off";
+    const setting = await readSetting(env, REPO_SNAPSHOTS_SETTING_KEY);
+    return isRepoSnapshotsSettingEnabled(setting);
   } catch (error) {
     logCloud("cloud.repo_snapshots_setting_read_failed", {
       error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
@@ -131,8 +132,6 @@ export async function repoSnapshotsEnabled(env: CloudEnv): Promise<boolean> {
     return false;
   }
 }
-
-export { snapshotInfoFor };
 
 /**
  * Generates an opaque, valid Agent 37 workspace template name (`ade-rs-<24 hex>`).
@@ -193,8 +192,7 @@ export async function resolveLaunchSnapshot(
   },
 ): Promise<ResolvedLaunchSnapshot | null> {
   if (!args.activeTemplateVersion) return null;
-  if (args.enabled === false) return null;
-  if (args.enabled === undefined && !await repoSnapshotsEnabled(env)) return null;
+  if (!(args.enabled ?? await repoSnapshotsEnabled(env))) return null;
   const repoKey = launchOriginOf(args.repoOrigin);
   if (!repoKey) return null;
   const guard = hostedRepoGuard(env, args.userId, repoKey);
@@ -227,12 +225,6 @@ export async function resolveLaunchSnapshot(
     };
   }
   return null;
-}
-
-/** D1 statement that updates `last_used_at` when a snapshot-born launch adopts its computer. */
-export function touchSnapshotUsedStatement(env: CloudEnv, userId: string, snapshotId: string, now: number): D1PreparedStatement {
-  return env.DB.prepare("update cloud_repo_snapshots set last_used_at = ?, updated_at = ? where id = ? and user_id = ?")
-    .bind(now, now, snapshotId, userId);
 }
 
 /** Marks a snapshot missing on provider fallback (e.g. deleted externally) so next cold launch rebuilds it. */
