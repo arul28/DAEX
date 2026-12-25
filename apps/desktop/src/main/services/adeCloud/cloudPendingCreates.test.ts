@@ -480,7 +480,7 @@ describe("a push on a Mac it just started", () => {
     vi.restoreAllMocks();
   });
 
-  it("caches cloudServerProvider.listInstances() within its TTL and invalidates on writes", async () => {
+  it("keeps default listInstances() fresh while opt-in maxAgeMs caches within TTL and invalidates on writes", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
     const fake = fakeCloud([
@@ -489,25 +489,32 @@ describe("a push on a Mac it just started", () => {
     const provider = createProvider({ fetch: fake.fetch });
 
     const [first, second, third] = await Promise.all([
-      provider.listInstances(),
-      provider.listInstances(),
-      provider.listInstances(),
+      provider.listInstances({ maxAgeMs: 20_000 }),
+      provider.listInstances({ maxAgeMs: 20_000 }),
+      provider.listInstances({ maxAgeMs: 20_000 }),
     ]);
     expect(first.map((item) => item.id)).toEqual(["box-1"]);
     expect(second.map((item) => item.id)).toEqual(["box-1"]);
     expect(third.map((item) => item.id)).toEqual(["box-1"]);
     expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(1);
 
-    // A write invalidates the TTL cache immediately.
-    await provider.deleteInstance("box-1");
-    const afterDelete = await provider.listInstances();
-    expect(afterDelete).toEqual([]);
+    // Sequential opt-in read within TTL is served from cache; default read hits the server.
+    const cached = await provider.listInstances({ maxAgeMs: 20_000 });
+    expect(cached.map((item) => item.id)).toEqual(["box-1"]);
+    expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(1);
+    await provider.listInstances();
     expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(2);
 
-    // After the 20s TTL expires, the next read hits the server again.
-    vi.advanceTimersByTime(21_000);
-    await provider.listInstances();
+    // A write invalidates the TTL cache immediately.
+    await provider.deleteInstance("box-1");
+    const afterDelete = await provider.listInstances({ maxAgeMs: 20_000 });
+    expect(afterDelete).toEqual([]);
     expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(3);
+
+    // After the 20s TTL expires, the next opt-in read hits the server again.
+    vi.advanceTimersByTime(21_000);
+    await provider.listInstances({ maxAgeMs: 20_000 });
+    expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(4);
   });
 
   it("retries cloudBrainAccess.checkRemoteWorkTarget once on transient list failure and fails closed if both attempts fail", async () => {
@@ -552,6 +559,15 @@ describe("a push on a Mac it just started", () => {
       );
       expect(ok).toEqual({ allowAutoClone: false });
       expect(instanceCalls).toBe(2);
+
+      // A directory-marked cloud machine missing from the warm TTL cache forces an uncached re-read and fails closed.
+      await expect(
+        access.checkRemoteWorkTarget(
+          { machineKey: "mk-new-cloud", name: "Fresh Cloud Lane", cloud: { provider: "daex", instanceId: "inst-new", region: "us-east", size: "2x4" } as never },
+          "chat-1",
+        ),
+      ).rejects.toThrow(/lane's own computer/);
+      expect(instanceCalls).toBe(3);
 
       // Fail closed when both attempts fail.
       const alwaysFail = vi.fn(async (input: string | URL): Promise<Response> => {

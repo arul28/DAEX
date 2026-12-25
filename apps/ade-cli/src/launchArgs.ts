@@ -60,6 +60,10 @@ import {
 } from "../../desktop/src/shared/cliLaunch";
 import { chatRunsAutoPermission } from "../../desktop/src/shared/providerCapabilityTables";
 
+const CHAT_PROVIDER_ALIASES = new Map<string, ChatProviderId>([
+  ["gemini", "antigravity"],
+]);
+
 /**
  * Parent chat-session lineage for spawned chat and agent-provider CLI
  * sessions. Defaults to the spawning agent's own session — ADE injects
@@ -572,10 +576,6 @@ export function normalizeLaunchArgs(
   assertMergedLaunchArgs(merged, options);
   return merged;
 }
-
-const CHAT_PROVIDER_ALIASES = new Map<string, ChatProviderId>([
-  ["gemini", "antigravity"],
-]);
 
 /** Validate a persistent chat provider, including chat-only providers and approved aliases. */
 export function requireChatProvider(raw: unknown): ChatProviderId | null {

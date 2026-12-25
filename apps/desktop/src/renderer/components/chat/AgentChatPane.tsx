@@ -7218,6 +7218,11 @@ function AgentChatPaneContent({
   /** When each chat last re-read its history to find a lost paging position. */
   const olderHistoryCursorRecoveryAtRef = useRef<Map<string, number>>(new Map());
   const olderHistoryRequestSequenceRef = useRef(0);
+  // Globally unique per mounted pane across Electron windows and web clients so
+  // panes in different React roots never share a supersession scope (`pane::r1:`).
+  const [paneHistorySupersessionScope] = useState(
+    () => `pane:${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`,
+  );
   // Pending silent-retry waits for older-history paging. Tracked so a session
   // switch or unmount can cancel them instead of stranding a timer that
   // resumes work for a chat nobody is looking at.
@@ -12130,6 +12135,7 @@ function AgentChatPaneContent({
               maxEvents: openTail ? LOCAL_CHAT_OPEN_TAIL_EVENTS : INITIAL_SELECTED_CHAT_HISTORY_EVENTS,
               maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
               resumeFrom,
+              supersessionScope: paneHistorySupersessionScope,
               includeSummary: true,
               onSummary: (summary) => {
                 bundledSummarySeen = true;
@@ -12517,6 +12523,7 @@ function AgentChatPaneContent({
           sessionId,
           beforeOffset,
           maxBytes: options?.backfill ? CHAT_HISTORY_BACKFILL_PAGE_MAX_BYTES : CHAT_HISTORY_PAGE_MAX_BYTES,
+          supersessionScope: paneHistorySupersessionScope,
         }, chatPin)),
       });
       if (!batch || !isCurrentRequest()) return false;
@@ -12773,6 +12780,7 @@ function AgentChatPaneContent({
         beforeOffset: Math.max(0, olderHistoryCursorRef.current[sessionId] ?? 0),
         aroundSequence: Math.floor(eventSeq),
         maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
+        supersessionScope: paneHistorySupersessionScope,
       }, chatPin));
       if (!isCurrentRequest()) return;
       if (page.unavailable === true || page.sessionId !== sessionId || page.sessionFound === false) {
@@ -12835,6 +12843,7 @@ function AgentChatPaneContent({
         beforeOffset: 0,
         afterOffset: cursor,
         maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
+        supersessionScope: paneHistorySupersessionScope,
       }, chatPin));
       if (!isCurrentRequest()) return;
       if (page.unavailable === true) throw new Error("Chat runtime is temporarily unavailable.");

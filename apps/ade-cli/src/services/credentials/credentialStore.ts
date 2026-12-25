@@ -1083,8 +1083,10 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     }
     // Fallback for legacy OS-key recovery, quarantine merge, or persistent write
     // races: acquire lock synchronously and retry Windows rename outside lock.
+    let quarantinedInFallback = false;
     await retryWindowsRenameAsync(() => this.withLockAsync(() => {
-      const values = this.readAll({ forWrite: true });
+      const values = this.readAll({ forWrite: !quarantinedInFallback, retryOnWindows: false });
+      if (this.lastReadState === "unreadable") quarantinedInFallback = true;
       if (!mutate(values)) return;
       this.writeAll(values, { machineKey, retryOnWindows: false });
     }));
@@ -1405,35 +1407,41 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     });
   }
 
+  private applyKeyMutator(
+    values: Record<string, string>,
+    normalized: string,
+    mutator: (current: string | null) => string | null | undefined,
+  ): boolean {
+    const next = mutator(values[normalized] ?? null);
+    if (next === undefined) return false;
+    if (next === null) {
+      if (!(normalized in values)) return false;
+      delete values[normalized];
+      return true;
+    }
+    const trimmed = next.trim();
+    if (!trimmed.length) {
+      if (!(normalized in values)) return false;
+      delete values[normalized];
+      return true;
+    }
+    values[normalized] = trimmed;
+    return true;
+  }
+
   updateKeySync(
     key: string,
     mutator: (current: string | null) => string | null | undefined,
   ): void {
     const normalized = normalizeCredentialKey(key);
-    this.updateSync((values) => {
-      const next = mutator(values[normalized] ?? null);
-      if (next === undefined) return false;
-      if (next === null) {
-        if (!(normalized in values)) return false;
-        delete values[normalized];
-        return true;
-      }
-      const trimmed = next.trim();
-      if (!trimmed.length) {
-        if (!(normalized in values)) return false;
-        delete values[normalized];
-        return true;
-      }
-      values[normalized] = trimmed;
-      return true;
-    });
+    this.updateSync((values) => this.applyKeyMutator(values, normalized, mutator));
   }
 
   /**
-   * Atomically updates ONE key without blocking the event loop on lock waits
-   * or Windows antivirus/indexer rename contention (`ADE-BRAIN-CW`/`AB`).
-   * The lock is acquired and released synchronously inside each attempt while
-   * lock and rename backoff waits happen asynchronously between attempts.
+   * Atomically updates ONE key without blocking the event loop on disk reads,
+   * lock waits, or Windows antivirus/indexer rename contention (`ADE-BRAIN-CW`/`AB`).
+   * Uses the same optimistic off-loop read+stage + bounded locked fallback as
+   * `setAsync`/`deleteAsync`.
    */
   async updateKeyAsync(
     key: string,
@@ -1441,26 +1449,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
   ): Promise<void> {
     const normalized = normalizeCredentialKey(key);
     this.assertProjectFolderPresent();
-    await retryWindowsRenameAsync(() => this.withLockAsync(() => {
-      const values = this.readAll({ forWrite: true, retryOnWindows: false });
-      const next = mutator(values[normalized] ?? null);
-      if (next === undefined) return;
-      if (next === null) {
-        if (!(normalized in values)) return;
-        delete values[normalized];
-        this.writeAll(values, { retryOnWindows: false });
-        return;
-      }
-      const trimmed = next.trim();
-      if (!trimmed.length) {
-        if (!(normalized in values)) return;
-        delete values[normalized];
-        this.writeAll(values, { retryOnWindows: false });
-        return;
-      }
-      values[normalized] = trimmed;
-      this.writeAll(values, { retryOnWindows: false });
-    }));
+    await this.mutateValuesAsync((values) => this.applyKeyMutator(values, normalized, mutator));
   }
 
   credentialStoreIdentity(): string {

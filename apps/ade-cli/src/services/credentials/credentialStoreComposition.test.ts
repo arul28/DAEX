@@ -502,5 +502,20 @@ describe("updateCredentialKeySync ladder", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it("refuses updateKeyAsync with project_data_missing when the project folder is gone", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cred-missing-proj-"));
+      const projectDir = path.join(root, "deleted-project");
+      const secretsDir = path.join(projectDir, ".ade", "secrets");
+      try {
+        const store = new EncryptedFileCredentialStore({ secretsDir, projectRoot: projectDir });
+        await expect(
+          store.updateKeyAsync("github.app.auth", () => "secret-val"),
+        ).rejects.toMatchObject({ code: "project_data_missing" });
+        expect(fs.existsSync(projectDir)).toBe(false);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 });

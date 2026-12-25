@@ -691,7 +691,9 @@ export async function defaultQueryServiceStatusAsync(): Promise<ServiceManagerSt
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      void terminateProcessTreeAsync(child, "SIGKILL").catch(() => {
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      });
       finish(null);
     }, LOCAL_RUNTIME_SERVICE_STATUS_TIMEOUT_MS);
     timer.unref?.();
@@ -1391,11 +1393,8 @@ function serviceHealthState(
   status: ServiceManagerStatusResult,
 ): LocalRuntimeStatus["serviceHealth"]["state"] {
   if (!status.ok) {
-    if (status.timedOut) return "unknown";
     if (status.unsupported === true || /\bnot supported\b/i.test(status.message)) return "unsupported";
-    if (status.installed == null && /\bcould not be read\b|\btimed out\b/i.test(status.message)) {
-      return "unknown";
-    }
+    if (status.timedOut || status.installed == null) return "unknown";
     return "error";
   }
   if (status.installed === false) return "not_installed";
@@ -3464,6 +3463,7 @@ export class LocalRuntimeConnectionPool {
     if (this.disposed) return;
     this.disposed = true;
     this.clearIsolatedRecoveryTimer();
+    this.activeRepair = null;
     this.markIsolatedMode(false, { notify: false });
     this.clearAppFallback("stopped");
     const ownedChild = this.ownedRuntimeChild;

@@ -3560,6 +3560,8 @@ export type AgentChatEventHistoryPageArgs = {
   maxBytes?: number;
   aroundSequence?: number;
   afterOffset?: number;
+  /** Per-pane viewer scope so rapid switching supersedes stale `.gz` inflations without cancelling sibling panes or CLI reads. */
+  supersessionScope?: string;
 };
 
 /**
@@ -8985,6 +8987,8 @@ export type AgentChatOpenBundleArgs = {
   includeSlashCommands?: boolean;
   includeThreadComments?: boolean;
   provider?: AgentChatProvider;
+  /** Per-pane viewer scope so rapid switching supersedes stale `.gz` inflations without cancelling sibling panes or CLI reads. */
+  supersessionScope?: string;
 };
 
 export type AgentChatOpenBundleResult = {

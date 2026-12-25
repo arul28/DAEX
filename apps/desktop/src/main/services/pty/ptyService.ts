@@ -12,7 +12,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { gunzip } from "node:zlib";
+import { StringDecoder } from "node:string_decoder";
+import { createGunzip, gunzip } from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
@@ -1217,10 +1218,10 @@ type PtyEntry = {
   recentOutputChunks: string[];
   recentOutputHead: number;
   recentOutputChars: number;
-  /** Monotonic char count emitted by this PTY run before `recentOutputChunks[recentOutputHead]`. */
+  /** Monotonic UTF-16 char count emitted by this PTY run before `recentOutputChunks[recentOutputHead]`. */
   recentOutputStartOffset: number;
-  /** Existing transcript size on disk before this PTY run started (0 for fresh runs). */
-  initialTranscriptBytes: number;
+  /** Existing transcript length (UTF-16 code units) on disk before this PTY run started (0 for fresh runs). */
+  initialTranscriptChars: number;
   shellPromptVisible: boolean;
   cliStatusLastTailHash: string | null;
   runtimeWindowTitleScanBuffer: string;
@@ -1803,7 +1804,7 @@ const REMOTE_RUN_ONCE_SCRIPT_DIR_NAME = "daex-remote-shell-scripts";
 const REMOTE_RUN_ONCE_SCRIPT_STALE_MS = 6 * 60 * 60_000;
 const REMOTE_RUN_ONCE_SCRIPT_SWEEP_LIMIT = 32;
 const REMOTE_RUN_ONCE_STAGED_FILENAME_RE = /^run-\d+-[0-9a-zA-Z_-]+\.(?:ps1|sh)$/i;
-const POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE = /^\s*(?:#[^\r\n]*\r?\n\s*)*(?:using\s+|param\s*\(|\[cmdletbinding\b)/i;
+const POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE = /^\s*(?:(?:#[^\r\n]*\r?\n|<#[\s\S]*?#>)\s*)*(?:using\s+|param\s*\(|\[cmdletbinding\b)/i;
 
 function defaultRemoteRunOnceScriptDir(): string {
   return path.join(os.tmpdir(), REMOTE_RUN_ONCE_SCRIPT_DIR_NAME);
@@ -1843,12 +1844,15 @@ function stageWindowsRemoteRunOnceScript(
   sweepStaleRemoteRunOnceScripts(stagingDir);
   const scriptPath = path.join(stagingDir, `run-${process.pid}-${randomUUID()}.${extension}`);
   if (extension === "ps1") {
-    // Wrap in try/finally so the staged file is removed as soon as PowerShell
-    // finishes (including explicit `exit N`), unless top-of-file directives
-    // (`using`, `param(...)`, `[CmdletBinding()]`) disallow wrapping.
+    // PowerShell parses the entire file before executing line 1, so deleting
+    // `$PSCommandPath` on line 1 cleans up the staged file immediately without
+    // wrapping user code in `try/finally` (which would swallow terminating
+    // errors on the last statement into exit code 0). Skip prepending when
+    // top-of-file directives (`using`, `param(...)`, `[CmdletBinding()]`) must
+    // appear first; `cleanupPaths` still removes the file on PTY exit.
     const stagedBody = POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE.test(body)
       ? `${script}\r\n`
-      : `try {\r\n${script}\r\n} finally {\r\n  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n}\r\n`;
+      : `Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n${script}\r\n`;
     // Windows PowerShell 5.1 reads UTF-8 `-File` scripts as Windows-1252 ANSI
     // unless prefixed with a UTF-8 BOM.
     fs.writeFileSync(scriptPath, `\uFEFF${stagedBody}`, { encoding: "utf8", mode: 0o600 });
@@ -1860,13 +1864,12 @@ function stageWindowsRemoteRunOnceScript(
 }
 
 function stagedRemoteRunOnceScriptPathFromArgs(args: readonly string[]): string | null {
-  const stagingRoot = path.resolve(defaultRemoteRunOnceScriptDir()).toLowerCase();
+  const stagingRoot = path.resolve(defaultRemoteRunOnceScriptDir());
   const matchesStagedPath = (candidate: string | undefined): string | null => {
     if (!candidate) return null;
     const base = path.basename(candidate);
     if (!REMOTE_RUN_ONCE_STAGED_FILENAME_RE.test(base)) return null;
-    const resolvedDir = path.resolve(path.dirname(candidate)).toLowerCase();
-    return resolvedDir === stagingRoot ? candidate : null;
+    return pathsEqual(path.dirname(candidate), stagingRoot) ? candidate : null;
   };
   for (let index = 0; index < args.length; index += 1) {
     if (args[index]?.toLowerCase() === "-file") {
@@ -3705,10 +3708,11 @@ export function createPtyService({
     text: string;
     startOffset: number;
     endOffset: number;
-    initialTranscriptBytes: number;
+    initialTranscriptChars: number;
   };
   const exitedTerminalSnapshots = new Map<string, ExitedTerminalReadSnapshot>();
   const exitedTerminalEndOffsets = new Map<string, number>();
+  const transcriptCharCountCache = new Map<string, number>();
   const captureExitedTerminalReadState = (entry: PtyEntry) => {
     const liveTail = readRecentOutputTail(entry);
     const endOffset = entry.recentOutputStartOffset + liveTail.length;
@@ -3724,42 +3728,95 @@ export function createPtyService({
         text: kept,
         startOffset,
         endOffset,
-        initialTranscriptBytes: entry.initialTranscriptBytes,
+        initialTranscriptChars: entry.initialTranscriptChars,
       },
       MAX_EXITED_TERMINAL_SNAPSHOTS,
     );
     setBoundedMapEntry(
       exitedTerminalEndOffsets,
       entry.sessionId,
-      entry.initialTranscriptBytes + endOffset,
+      entry.initialTranscriptChars + endOffset,
       MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
     );
   };
-  const readTranscriptOverflowBytesBestEffort = (transcriptPath: string, maxBytes: number): number => {
+  const countUtf16CharsInFileAsync = async (filePath: string, compressed: boolean): Promise<number> => {
+    const decoder = new StringDecoder("utf8");
+    let chars = 0;
+    const fileStream = fs.createReadStream(filePath);
+    const gunzipStream = compressed ? createGunzip() : null;
+    const source: NodeJS.ReadableStream = gunzipStream ? fileStream.pipe(gunzipStream) : fileStream;
+    return await new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        fileStream.destroy();
+        gunzipStream?.destroy();
+        reject(err);
+      };
+      fileStream.on("error", fail);
+      gunzipStream?.on("error", fail);
+      source.on("data", (chunk: Buffer) => {
+        chars += decoder.write(chunk).length;
+      });
+      source.on("end", () => {
+        if (settled) return;
+        settled = true;
+        chars += decoder.end().length;
+        resolve(chars);
+      });
+    });
+  };
+  const readTranscriptTotalCharsAsync = async (transcriptPath: string, maxBytes: number): Promise<number> => {
     if (!transcriptPath) return 0;
     try {
-      const plainExists = fs.existsSync(transcriptPath);
-      if (plainExists) {
-        const stat = fs.statSync(transcriptPath);
+      let targetPath = transcriptPath;
+      let compressed = false;
+      let stat: fs.Stats | null = null;
+      try {
+        stat = await fs.promises.stat(transcriptPath);
         if (!stat.isFile()) return 0;
-        const rollover = loadTranscriptRolloverStateSync(transcriptPath, stat.size);
-        if (rollover.baseOffset > 0 || stat.size > maxBytes) {
-          return rollover.baseOffset + stat.size;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") return 0;
+        const gzPath = `${transcriptPath}.gz`;
+        try {
+          stat = await fs.promises.stat(gzPath);
+          if (!stat.isFile()) return 0;
+          targetPath = gzPath;
+          compressed = true;
+        } catch {
+          return 0;
         }
+      }
+      const cacheKey = `${targetPath}\0${stat.mtimeMs}\0${stat.size}`;
+      const cached = transcriptCharCountCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      let logicalBytes = stat.size;
+      if (compressed) {
+        const uncompressed = readGzipUncompressedSizeSync(targetPath);
+        if (uncompressed == null) return 0;
+        logicalBytes = uncompressed;
+      }
+      const rollover = loadTranscriptRolloverStateSync(transcriptPath, logicalBytes);
+      if (rollover.baseOffset === 0 && logicalBytes <= maxBytes) {
         return 0;
       }
-      const gzPath = `${transcriptPath}.gz`;
-      if (fs.existsSync(gzPath)) {
-        const uncompressed = readGzipUncompressedSizeSync(gzPath);
-        if (uncompressed != null && uncompressed > maxBytes) {
-          const rollover = loadTranscriptRolloverStateSync(transcriptPath, uncompressed);
-          return rollover.baseOffset + uncompressed;
-        }
-      }
+      const retainedChars = await countUtf16CharsInFileAsync(targetPath, compressed);
+      const totalChars = rollover.baseOffset + retainedChars;
+      setBoundedMapEntry(transcriptCharCountCache, cacheKey, totalChars, MAX_EXITED_TERMINAL_SNAPSHOTS);
+      return totalChars;
     } catch {
-      // best effort
+      return 0;
     }
-    return 0;
+  };
+  const sliceUtf16Safe = (text: string, limit: number): string => {
+    if (text.length <= limit) return text;
+    let end = limit;
+    if (end > 1) {
+      const lastCode = text.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    }
+    return text.slice(0, end);
   };
   const missingResumeTargetBackfillFailures = new Map<string, { toolType: TerminalToolType | null; checkedAtMs: number }>();
   const claudeTitleCaptureKeys = new Set<string>();
@@ -10448,6 +10505,7 @@ export function createPtyService({
 
       let transcriptStream: fs.WriteStream | null = null;
       let transcriptBytesWritten = 0;
+      let initialTranscriptChars = 0;
       let transcriptBaseOffset = 0;
       let transcriptRetainedBytes = 0;
       let transcriptJournalRecovered = false;
@@ -10477,8 +10535,15 @@ export function createPtyService({
             transcriptBaseOffset = rolloverState.baseOffset;
             transcriptBytesWritten = transcriptBaseOffset + transcriptRetainedBytes;
             transcriptJournalRecovered = rolloverState.recoveredJournal;
+            if (transcriptRetainedBytes > 0) {
+              const retainedChars = await countUtf16CharsInFileAsync(transcriptPath, false).catch(() => transcriptRetainedBytes);
+              initialTranscriptChars = transcriptBaseOffset + retainedChars;
+            } else {
+              initialTranscriptChars = transcriptBaseOffset;
+            }
           } catch {
             transcriptBytesWritten = 0;
+            initialTranscriptChars = 0;
             transcriptBaseOffset = 0;
             transcriptRetainedBytes = 0;
           }
@@ -11657,7 +11722,7 @@ export function createPtyService({
         recentOutputHead: 0,
         recentOutputChars: 0,
         recentOutputStartOffset: 0,
-        initialTranscriptBytes: transcriptBytesWritten,
+        initialTranscriptChars,
         shellPromptVisible: false,
         cliStatusLastTailHash: null,
         runtimeWindowTitleScanBuffer: "",
@@ -13676,16 +13741,28 @@ export function createPtyService({
       const maxBytes = typeof args.maxBytes === "number" && Number.isFinite(args.maxBytes)
         ? Math.max(1, Math.min(MAX_TRANSCRIPT_BYTES, Math.floor(args.maxBytes)))
         : DEFAULT_TERMINAL_READ_MAX_BYTES;
-      const diskTail = await sessionService.readTranscriptTail(session.transcriptPath, maxBytes, { raw: true });
+      // Only touch the disk transcript when the in-memory ring hasn't wrapped
+      // past the beginning of this run (or when no in-memory snapshot exists).
+      // Decide before awaiting, then capture live/exited in-memory state AFTER
+      // `readTranscriptTail` settles so output emitted during the disk read
+      // never makes `diskTail` newer than `streamText`.
+      const preEntry = liveEntryBySessionId(terminalId)?.[1];
+      const preSnapshot = preEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
+      const skipDiskRead = preEntry
+        ? (preEntry.recentOutputChars > 0 && preEntry.recentOutputStartOffset > 0)
+        : Boolean(preSnapshot && preSnapshot.text.length > 0 && preSnapshot.startOffset > 0);
+      const diskTail = skipDiskRead
+        ? ""
+        : await sessionService.readTranscriptTail(session.transcriptPath, maxBytes, { raw: true });
       const liveEntry = liveEntryBySessionId(terminalId)?.[1];
       const exitedSnapshot = liveEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
       const streamText = liveEntry ? readRecentOutputTail(liveEntry) : (exitedSnapshot?.text ?? "");
       const streamStartOffset = liveEntry
         ? liveEntry.recentOutputStartOffset
         : (exitedSnapshot?.startOffset ?? 0);
-      const initialTranscriptBytes = liveEntry
-        ? liveEntry.initialTranscriptBytes
-        : (exitedSnapshot?.initialTranscriptBytes ?? 0);
+      const initialTranscriptChars = liveEntry
+        ? liveEntry.initialTranscriptChars
+        : (exitedSnapshot?.initialTranscriptChars ?? 0);
 
       let windowText: string;
       let windowStart: number;
@@ -13693,7 +13770,7 @@ export function createPtyService({
       if (streamText.length > 0) {
         let preRunPrefix = "";
         if (diskTail.length > 0 && streamStartOffset === 0) {
-          const diskAlreadyCovered = initialTranscriptBytes === 0 && (
+          const diskAlreadyCovered = initialTranscriptChars === 0 && (
             streamText.startsWith(diskTail)
             || streamText.endsWith(diskTail)
             || streamText.includes(diskTail)
@@ -13705,16 +13782,18 @@ export function createPtyService({
           }
         }
         windowText = preRunPrefix ? `${preRunPrefix}${streamText}` : streamText;
-        const preRunBaseOffset = initialTranscriptBytes > 0
-          ? Math.max(0, initialTranscriptBytes - preRunPrefix.length)
+        const preRunBaseOffset = initialTranscriptChars > 0
+          ? Math.max(0, initialTranscriptChars - preRunPrefix.length)
           : 0;
         windowStart = preRunPrefix
           ? preRunBaseOffset
-          : (initialTranscriptBytes + streamStartOffset);
+          : (initialTranscriptChars + streamStartOffset);
         windowEnd = windowStart + windowText.length;
       } else {
         const knownExitedEndOffset = exitedTerminalEndOffsets.get(terminalId) ?? 0;
-        const diskOverflowEndOffset = readTranscriptOverflowBytesBestEffort(session.transcriptPath, maxBytes);
+        const diskOverflowEndOffset = knownExitedEndOffset > 0
+          ? 0
+          : await readTranscriptTotalCharsAsync(session.transcriptPath, maxBytes);
         windowText = diskTail;
         windowEnd = Math.max(diskTail.length, knownExitedEndOffset, diskOverflowEndOffset);
         windowStart = Math.max(0, windowEnd - windowText.length);
@@ -13749,7 +13828,7 @@ export function createPtyService({
         droppedBytes = effectiveStart - since;
         const available = windowText.slice(effectiveStart - windowStart);
         if (available.length > maxBytes) {
-          data = available.slice(0, maxBytes);
+          data = sliceUtf16Safe(available, maxBytes);
           nextSince = effectiveStart + data.length;
           truncated = true;
         } else {

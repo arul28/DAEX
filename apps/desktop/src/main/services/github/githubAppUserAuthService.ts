@@ -421,7 +421,6 @@ export function createGitHubAppUserAuthService(args: {
     mutator: (stored: StoredAppUserAuth) => { next: StoredAppUserAuth | null | undefined; result: T },
   ): Promise<T> => {
     let result!: T;
-    let pendingMemory: StoredAppUserAuth | null | undefined;
     const parseCurrent = (current: string | null): StoredAppUserAuth => {
       if (!current?.trim()) return { token: null, refresh: emptyLedger() };
       try {
@@ -437,7 +436,6 @@ export function createGitHubAppUserAuthService(args: {
       const stored = parseCurrent(current);
       const decision = mutator(stored);
       result = decision.result;
-      pendingMemory = decision.next;
       if (decision.next === undefined) return undefined;
       if (decision.next === null) return null;
       return serializeStoredAppUserAuth(decision.next);
@@ -450,7 +448,6 @@ export function createGitHubAppUserAuthService(args: {
     }
     try {
       await updateCredentialKeyAsync(store, GITHUB_APP_USER_TOKEN_KEY, applyRaw);
-      if (pendingMemory !== undefined) appUserTokenMemory = pendingMemory;
       return result;
     } catch (error) {
       args.logger.warn("github.app_user_token_write_failed", {
@@ -1111,73 +1108,73 @@ export function createGitHubAppUserAuthService(args: {
   ): Promise<AppUserAuthHandOverOutcome> => {
     const coordinator = coordinatorFor(storeIdentity);
     if (coordinator.inFlight || coordinator.handingOver) return "held";
-    type Attempt = { outcome: "missing" | "not_renewable" | "held" } | { outcome: "acquired"; record: UsableRefreshRecord };
-    let attempt: Attempt;
-    try {
-      attempt = await updateStoredAuth<Attempt>((stored) => {
-        const nowMs = now();
-        const token = stored.token;
-        if (!token?.accessToken) return { next: undefined, result: { outcome: "missing" } };
-        if (stored.refresh.dead || !hasUsableRefreshToken(token, nowMs)) {
-          return { next: undefined, result: { outcome: "not_renewable" } };
-        }
-        if (leaseActive(stored.refresh.leaseUntil, nowMs) && stored.refresh.leaseHolder !== coordinator.leaseHolderId) {
-          return { next: undefined, result: { outcome: "held" } };
-        }
-        const leaseUntil = new Date(nowMs + REFRESH_LEASE_MS).toISOString();
-        return {
-          next: { token, refresh: { ...stored.refresh, leaseUntil, leaseHolder: coordinator.leaseHolderId } },
-          result: { outcome: "acquired", record: token },
-        };
-      });
-    } catch {
-      return "held";
-    }
-    if (attempt.outcome !== "acquired") return attempt.outcome;
-    const record = attempt.record;
     coordinator.handingOver = true;
-    let decision: "delete" | "keep" = "keep";
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      decision = await Promise.race([
-        handOver(record),
-        new Promise<"keep">((resolve) => {
-          timer = setTimeout(() => resolve("keep"), HAND_OVER_TIMEOUT_MS);
-          timer.unref?.();
-        }),
-      ]);
-    } catch {
-      decision = "keep";
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    try {
-      if (decision === "delete") {
-        let deleted = false;
-        await updateStoredAuth<void>((stored) => {
-          if (
-            !stored.token
-            || stored.token.refreshToken !== record.refreshToken
-            || stored.refresh.leaseHolder !== coordinator.leaseHolderId
-          ) {
-            return { next: undefined, result: undefined };
+      type Attempt = { outcome: "missing" | "not_renewable" | "held" } | { outcome: "acquired"; record: UsableRefreshRecord };
+      let attempt: Attempt;
+      try {
+        attempt = await updateStoredAuth<Attempt>((stored) => {
+          const nowMs = now();
+          const token = stored.token;
+          if (!token?.accessToken) return { next: undefined, result: { outcome: "missing" } };
+          if (stored.refresh.dead || !hasUsableRefreshToken(token, nowMs)) {
+            return { next: undefined, result: { outcome: "not_renewable" } };
           }
-          deleted = true;
-          return { next: null, result: undefined };
+          if (leaseActive(stored.refresh.leaseUntil, nowMs) && stored.refresh.leaseHolder !== coordinator.leaseHolderId) {
+            return { next: undefined, result: { outcome: "held" } };
+          }
+          const leaseUntil = new Date(nowMs + REFRESH_LEASE_MS).toISOString();
+          return {
+            next: { token, refresh: { ...stored.refresh, leaseUntil, leaseHolder: coordinator.leaseHolderId } },
+            result: { outcome: "acquired", record: token },
+          };
         });
-        if (deleted) {
-          authEpoch += 1;
-          coordinator.unpersisted = null;
-          deviceFlow.clearSessions();
-          return "handed_over";
+      } catch {
+        return "held";
+      }
+      if (attempt.outcome !== "acquired") return attempt.outcome;
+      const record = attempt.record;
+      let decision: "delete" | "keep" = "keep";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        decision = await Promise.race([
+          handOver(record),
+          new Promise<"keep">((resolve) => {
+            timer = setTimeout(() => resolve("keep"), HAND_OVER_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        decision = "keep";
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      try {
+        if (decision === "delete") {
+          const deleted = await updateStoredAuth<boolean>((stored) => {
+            if (
+              !stored.token
+              || stored.token.refreshToken !== record.refreshToken
+              || stored.refresh.leaseHolder !== coordinator.leaseHolderId
+            ) {
+              return { next: undefined, result: false };
+            }
+            return { next: null, result: true };
+          });
+          if (deleted) {
+            authEpoch += 1;
+            coordinator.unpersisted = null;
+            deviceFlow.clearSessions();
+            return "handed_over";
+          }
+          return "kept";
         }
+        await releaseRefreshLeaseQuietly();
+        return "kept";
+      } catch {
+        await releaseRefreshLeaseQuietly();
         return "kept";
       }
-      await releaseRefreshLeaseQuietly();
-      return "kept";
-    } catch {
-      await releaseRefreshLeaseQuietly();
-      return "kept";
     } finally {
       coordinator.handingOver = false;
     }

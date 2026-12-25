@@ -752,7 +752,7 @@ export async function readHistoryFileRange(
   signalOrOptions?: AbortSignal | ReadHistoryFileRangeOptions,
 ): Promise<Buffer> {
   const { signal, supersessionScope } = normalizeReadHistoryFileRangeArgs(signalOrOptions);
-  if (signal || supersessionScope) {
+  if (signal || (supersessionScope && filePath.endsWith(".gz"))) {
     return await readHistoryFileRangeUncoalesced(filePath, position, length, signal, supersessionScope);
   }
   const readKey = `${path.resolve(filePath)}\0${position}\0${length}`;

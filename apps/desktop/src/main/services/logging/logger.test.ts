@@ -182,10 +182,10 @@ describe("createFileLogger", () => {
         if (lockHeld && from === logPath) throw locked("EPERM");
         return await realRename(from, to);
       });
-      const realTruncate = fs.promises.truncate.bind(fs.promises);
-      vi.spyOn(fs.promises, "truncate").mockImplementation(async (file, len) => {
+      const realTruncate = fs.truncateSync.bind(fs);
+      vi.spyOn(fs, "truncateSync").mockImplementation((file, len) => {
         if (lockHeld && file === logPath) throw locked("EBUSY");
-        return await realTruncate(file, len);
+        return realTruncate(file, len);
       });
 
       logger.info("while.locked");

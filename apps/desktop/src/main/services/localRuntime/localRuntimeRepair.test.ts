@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appFallbackReason } from "./appFallbackPolicy";
 import { LocalRuntimeConnectionPool } from "./localRuntimeConnectionPool";
 
 type RepairPoolInternals = {
@@ -55,7 +56,9 @@ describe("LocalRuntimeConnectionPool Windows repair diagnostics & bounded state"
     try {
       pool.getStatus();
       await new Promise((resolve) => setImmediate(resolve));
-      expect(pool.getStatus().serviceHealth.state).toBe("unknown");
+      const status = pool.getStatus();
+      expect(status.serviceHealth.state).toBe("unknown");
+      expect(appFallbackReason(status)).toBe("service_status_unreadable");
     } finally {
       pool.dispose();
     }

@@ -173,7 +173,7 @@ export function secretsExecRawOutput(value: unknown): { stdout: string; stderr: 
     warnings.push("[daex secrets exec: timed out]\n");
   }
   const rawStderr = text(result.stderr);
-  const separator = rawStderr.length > 0 && warnings.length > 0 && !rawStderr.endsWith("\n") && !unmasked.length ? "\n" : "";
+  const separator = rawStderr.length > 0 && warnings.length > 0 && !rawStderr.endsWith("\n") ? "\n" : "";
   return { stdout: text(result.stdout), stderr: `${rawStderr}${separator}${warnings.join("")}` };
 }
 

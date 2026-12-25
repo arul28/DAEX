@@ -306,7 +306,7 @@ export function evaluateCtoSpawn(args: {
   // so commit-before-reserve races cannot slip past concurrent limits.
   let recentCommittedWorkers = 0;
   let recentCommittedHelpers = 0;
-  const recentCommittedTitles: Array<{ title: string | null; label: string; sessionId: string | null }> = [];
+  const recentCommittedTitles: Array<{ title: string | null; label: string }> = [];
   for (const item of recentlyCommitted) {
     if (item.remote || item.tool !== "spawnChat") continue;
     if (item.sessionId && liveIds.has(item.sessionId)) continue;
@@ -317,7 +317,6 @@ export function evaluateCtoSpawn(args: {
     recentCommittedTitles.push({
       title: item.title,
       label: item.sessionId ? `chat ${item.sessionId}` : "a recently started chat",
-      sessionId: item.sessionId,
     });
   }
   // Lanes the CTO made with createLane and has put no live chat in yet
@@ -373,7 +372,8 @@ export function evaluateCtoSpawn(args: {
     if (requestedInstanceId) {
       for (const child of facts.liveChildren) {
         if (!child.usageLimitBlocked) continue;
-        if (normalizeInstanceId(child.instanceId) !== requestedInstanceId) {
+        const childInstanceId = normalizeInstanceId(child.instanceId);
+        if (childInstanceId !== null && childInstanceId !== requestedInstanceId) {
           exemptUsageLimitChildIds.add(child.sessionId);
         }
       }
@@ -408,10 +408,7 @@ export function evaluateCtoSpawn(args: {
       && !(targetLaneId && spawn.tool === "createLane" && spawn.laneId === targetLaneId)
       && ((spawn.sessionId && liveIds.has(spawn.sessionId)) || (spawn.tool === "createLane" && spawn.laneId && liveLaneIds?.has(spawn.laneId))));
     const twinPending = pending.find((item) => normalizeCtoSpawnTitle(item.title) === title);
-    const twinRecent = recentCommittedTitles.find(
-      (item) => !(item.sessionId && exemptUsageLimitChildIds.has(item.sessionId))
-        && normalizeCtoSpawnTitle(item.title) === title,
-    );
+    const twinRecent = recentCommittedTitles.find((item) => normalizeCtoSpawnTitle(item.title) === title);
     const twin = twinChat
       ? `chat ${twinChat.sessionId}`
       : twinLane ? `lane ${twinLane.id}`

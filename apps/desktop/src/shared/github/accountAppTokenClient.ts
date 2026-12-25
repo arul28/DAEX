@@ -670,14 +670,22 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     };
   };
 
+  const clearNegativeMutator = (current: string | null): string | null | undefined => {
+    const entry = parseAccountAppCacheEntry(current);
+    return !entry || entry.state === "active" ? undefined : null;
+  };
+  const clearCacheMutator = (current: string | null): string | null | undefined =>
+    current == null ? undefined : null;
+  const foreignEntryChecker = (userId: string | null) => (current: string | null): boolean => {
+    if (current == null) return false;
+    const entry = parseAccountAppCacheEntry(current);
+    return !(entry && userId && entry.accountUserId === userId);
+  };
+
   /** Drops a negative answer, so the next read asks. A cached token stays. */
   const clearNegative = (): void => {
     try {
-      update((current) => {
-        const entry = parseAccountAppCacheEntry(current);
-        if (!entry || entry.state === "active") return undefined;
-        return null;
-      });
+      update(clearNegativeMutator);
     } catch {
       // Nothing to clear.
     }
@@ -685,11 +693,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
 
   const clearNegativeAsync = async (): Promise<void> => {
     try {
-      await updateAsync((current) => {
-        const entry = parseAccountAppCacheEntry(current);
-        if (!entry || entry.state === "active") return undefined;
-        return null;
-      });
+      await updateAsync(clearNegativeMutator);
     } catch {
       // Nothing to clear.
     }
@@ -698,7 +702,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
   /** Drops the cache entry, token included (sign-out, account switch, disconnect). */
   const clearCache = (): void => {
     try {
-      update((current) => (current == null ? undefined : null));
+      update(clearCacheMutator);
     } catch (error) {
       options.logger?.warn?.("github.account_app_cache_clear_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -708,7 +712,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
 
   const clearCacheAsync = async (): Promise<void> => {
     try {
-      await updateAsync((current) => (current == null ? undefined : null));
+      await updateAsync(clearCacheMutator);
     } catch (error) {
       options.logger?.warn?.("github.account_app_cache_clear_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -718,12 +722,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
 
   /** Drops an entry that belongs to another account (an account switch). */
   const dropForeignEntry = (): void => {
-    const userId = options.getAccountUserId()?.trim() || null;
-    const isForeign = (current: string | null): boolean => {
-      if (current == null) return false;
-      const entry = parseAccountAppCacheEntry(current);
-      return !(entry && userId && entry.accountUserId === userId);
-    };
+    const isForeign = foreignEntryChecker(options.getAccountUserId()?.trim() || null);
     try {
       // The vault tick calls this every 30 s, and nearly always there is
       // nothing to drop. The plain read answers that from the settled cache;
@@ -738,12 +737,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
   };
 
   const dropForeignEntryAsync = async (): Promise<void> => {
-    const userId = options.getAccountUserId()?.trim() || null;
-    const isForeign = (current: string | null): boolean => {
-      if (current == null) return false;
-      const entry = parseAccountAppCacheEntry(current);
-      return !(entry && userId && entry.accountUserId === userId);
-    };
+    const isForeign = foreignEntryChecker(options.getAccountUserId()?.trim() || null);
     try {
       if (!isForeign(readRaw())) return;
       await updateAsync((current) => (isForeign(current) ? null : undefined));

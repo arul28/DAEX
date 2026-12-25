@@ -165,6 +165,7 @@ export function createFileLogger(
   let pendingStreamClose: Promise<void> | null = null;
   let idleCloseTimer: NodeJS.Timeout | null = null;
   let rotationBlockedUntil = 0;
+  let syncFlushEpoch = 0;
 
   const shouldCheckRotation = (): boolean => {
     if (writesSinceRotateCheck >= rotationCheckWriteInterval) return true;
@@ -258,8 +259,16 @@ export function createFileLogger(
       if (!code || !LOCKED_FILE_CODES.has(code)) throw err;
     }
     try {
+      const beforeEpoch = syncFlushEpoch;
+      const beforeStat = await fs.promises.stat(logFilePath);
       await fs.promises.copyFile(logFilePath, stagingLogFilePath);
-      await fs.promises.truncate(logFilePath, 0);
+      // Verify synchronously before truncating so an exit-time `flushSync()`
+      // (or concurrent append) that landed during the async copy is never
+      // wiped by `truncateSync`.
+      if (syncFlushEpoch !== beforeEpoch || fs.statSync(logFilePath).size !== beforeStat.size) {
+        throw Object.assign(new Error("Active log changed during rotation copy"), { code: "EAGAIN" });
+      }
+      fs.truncateSync(logFilePath, 0);
       return true;
     } catch (err) {
       try {
@@ -316,8 +325,8 @@ export function createFileLogger(
     estimatedFileSize = 0;
   };
 
-  const getLogStream = async (): Promise<fs.WriteStream | null> => {
-    if (!(await ensureLogDirAsync())) return null;
+  const getLogStream = (): fs.WriteStream | null => {
+    if (!logDirReady) return null;
     if (logStream) return logStream;
     const stream = fs.createWriteStream(logFilePath, { flags: "a" });
     stream.on("error", () => {
@@ -332,7 +341,7 @@ export function createFileLogger(
   };
 
   const writePayload = async (payload: string): Promise<boolean> => {
-    const stream = await getLogStream();
+    const stream = getLogStream();
     if (!stream) return false;
     return await new Promise<boolean>((resolve) => {
       let settled = false;
@@ -452,6 +461,7 @@ export function createFileLogger(
     try {
       if (!ensureLogDirSync()) return;
       fs.appendFileSync(logFilePath, payload);
+      syncFlushEpoch += 1;
       if (inFlightPayload === pending) inFlightPayload = null;
       if (estimatedFileSize !== null) estimatedFileSize += Buffer.byteLength(payload, "utf8");
     } catch {

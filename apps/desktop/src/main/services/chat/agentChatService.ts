@@ -21542,7 +21542,8 @@ export function createAgentChatService(args: {
     const cached = cachedTranscriptHistoryTail(sessionId, transcriptPath, stat, maxBytes);
     if (cached) return cached;
     const readKey = `${sessionId}\0${transcriptPath}\0${stat.size}\0${stat.mtimeMs}\0${maxBytes}`;
-    const existingRead = signal || supersessionScope ? null : transcriptHistoryReadInFlight.get(readKey);
+    const bypassCoalescing = Boolean(signal || (supersessionScope && transcriptPath.endsWith(".gz")));
+    const existingRead = bypassCoalescing ? null : transcriptHistoryReadInFlight.get(readKey);
     if (existingRead) return await existingRead;
     const read = (async () => {
       const tail = await readTranscriptTailForHistoryAsync(
@@ -21554,11 +21555,11 @@ export function createAgentChatService(args: {
       );
       return buildTranscriptHistoryCacheEntry({ sessionId, transcriptPath, stat, maxBytes, tail });
     })();
-    if (!signal && !supersessionScope) transcriptHistoryReadInFlight.set(readKey, read);
+    if (!bypassCoalescing) transcriptHistoryReadInFlight.set(readKey, read);
     try {
       return await read;
     } finally {
-      if (!signal && !supersessionScope && transcriptHistoryReadInFlight.get(readKey) === read) {
+      if (!bypassCoalescing && transcriptHistoryReadInFlight.get(readKey) === read) {
         transcriptHistoryReadInFlight.delete(readKey);
       }
     }
@@ -21822,7 +21823,7 @@ export function createAgentChatService(args: {
       // A large child row or run of child rows can fill the physical tail.
       // Recover the newest parent page while keeping the original end cursor.
       const page = await readParentTranscriptPage({
-        transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal,
+        transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal, supersessionScope,
       });
       const envelopeStartOffsetByIdentity = new WeakMap<AgentChatEventEnvelope, number | null>();
       page.envelopes.forEach((entry, index) => {
@@ -23080,6 +23081,7 @@ export function createAgentChatService(args: {
       afterOffset?: number;
       maxBytes?: number;
       signal?: AbortSignal;
+      supersessionScope?: string | null;
     },
   ): Promise<AgentChatEventHistoryPage> => {
     const trimmedId = sessionId.trim();
@@ -23124,7 +23126,13 @@ export function createAgentChatService(args: {
     const readPage = async (
       readPath: string,
     ): Promise<TranscriptHistoryPageRead | TranscriptHistoryNewerPageRead | TranscriptHistoryWindowRead> => {
-      const common = { transcriptPath: readPath, sessionId: trimmedId, maxBytes: options?.maxBytes, signal: options.signal };
+      const common = {
+        transcriptPath: readPath,
+        sessionId: trimmedId,
+        maxBytes: options?.maxBytes,
+        signal: options.signal,
+        supersessionScope: options?.supersessionScope,
+      };
       if (aroundSequence != null) return await readTranscriptHistoryWindowAroundSequence({ ...common, aroundSequence });
       if (afterOffset != null) return await readTranscriptHistoryPageAfterOffset({ ...common, afterOffset });
       if (beforeSequence != null) {

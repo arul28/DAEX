@@ -13,6 +13,7 @@ import { createCtoOpenWork } from "./ctoOpenWork";
 export type { CtoLinkedWorkResolver, CtoOpenWorkResult } from "./ctoOpenWork";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { clipText, nowIso, redactSecrets, writeTextAtomic } from "../shared/utils";
+import { pathKey } from "../shared/pathCompare";
 import { knowsTrackedFiles, repositoryTracks } from "../projects/trackedDataFiles";
 import { resolveAdeHomeForOwnership } from "../chat/chatRuntimeOwnership";
 import type { CtoStoryRecord } from "./ctoStory";
@@ -173,10 +174,14 @@ function notesFullMessage(bytes: number, limit: number): string {
   return `Notes are full (${bytes} of ${limit} bytes). Merge or forget notes first.`;
 }
 
+const inFlightV1Resets = new Set<string>();
+
 /**
  * Moves a v1 file/folder aside on the same volume synchronously, or returns
  * `{ source, target }` for an async copy+remove fallback when Windows refuses
- * rename across volumes or on a held folder (never blocking with `fs.cpSync`).
+ * rename on a held directory (never blocking with `fs.cpSync`). Single files
+ * (such as `MEMORY.md`) always finish synchronously before the service opens
+ * so a deferred `rm` can never delete newly-written v2 notes.
  */
 function tryRenameAsideSync(source: string, targetDir: string): { source: string; target: string } | null {
   if (!fs.existsSync(source)) return null;
@@ -188,6 +193,11 @@ function tryRenameAsideSync(source: string, targetDir: string): { source: string
     fs.renameSync(source, target);
     return null;
   } catch {
+    if (!fs.lstatSync(source).isDirectory()) {
+      fs.copyFileSync(source, target);
+      fs.unlinkSync(source);
+      return null;
+    }
     return { source, target };
   }
 }
@@ -845,6 +855,8 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
   const resetFromV1 = (): void => {
     const markerPath = path.join(ctoDir, V2_MIGRATION_MARKER);
     if (fs.existsSync(markerPath)) return;
+    const resetKey = pathKey(ctoDir);
+    if (inFlightV1Resets.has(resetKey)) return;
     const legacyDir = path.join(ctoDir, LEGACY_DIR);
     try {
       const entries = fs.existsSync(ctoDir) ? fs.readdirSync(ctoDir) : [];
@@ -864,27 +876,26 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
           warn("cto_memory.reset_move_failed", error, { entry });
         }
       }
-      const finishReset = (): void => {
-        fs.mkdirSync(ctoDir, { recursive: true });
-        writeTextAtomic(markerPath, `${nowIso()}\n`);
-        if (hasV1) logger?.info?.("cto_memory.reset_from_v1", { movedTo: LEGACY_DIR });
-      };
-      if (deferredCopies.length === 0) {
-        finishReset();
-        return;
-      }
+      // Single files (including v1 MEMORY.md) have already been moved aside
+      // synchronously above. Write the migration marker now so a held legacy
+      // directory that cannot be moved never causes the next startup to sweep
+      // newly-written v2 MEMORY.md notes into legacy-v1/.
+      fs.mkdirSync(ctoDir, { recursive: true });
+      writeTextAtomic(markerPath, `${nowIso()}\n`);
+      if (hasV1) logger?.info?.("cto_memory.reset_from_v1", { movedTo: LEGACY_DIR });
+      if (deferredCopies.length === 0) return;
+      inFlightV1Resets.add(resetKey);
       void (async () => {
-        for (const item of deferredCopies) {
-          try {
-            await copyAndRemoveAsideAsync(item.source, item.target);
-          } catch (error) {
-            warn("cto_memory.reset_move_failed", error, { entry: item.entry });
-          }
-        }
         try {
-          finishReset();
-        } catch (error) {
-          warn("cto_memory.reset_failed", error);
+          for (const item of deferredCopies) {
+            try {
+              await copyAndRemoveAsideAsync(item.source, item.target);
+            } catch (error) {
+              warn("cto_memory.reset_move_failed", error, { entry: item.entry });
+            }
+          }
+        } finally {
+          inFlightV1Resets.delete(resetKey);
         }
       })();
     } catch (error) {

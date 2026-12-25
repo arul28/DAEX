@@ -11311,6 +11311,7 @@ const adeBridge = {
         /** Resume from a held snapshot; see `AgentChatEventHistorySnapshot.tailEndOffset`. */
         afterOffset?: number;
         historyGeneration?: number;
+        supersessionScope?: string;
       },
       pin?: OpenProjectBinding | null,
     ): Promise<AgentChatEventHistorySnapshot> => {
@@ -11320,6 +11321,9 @@ const adeBridge = {
         ...(args.maxBytes != null ? { maxBytes: args.maxBytes } : {}),
         ...(args.afterOffset != null && args.historyGeneration != null
           ? { afterOffset: args.afterOffset, historyGeneration: args.historyGeneration }
+          : {}),
+        ...(typeof args.supersessionScope === "string" && args.supersessionScope.trim().length > 0
+          ? { supersessionScope: args.supersessionScope.trim() }
           : {}),
       };
       if (pin) {
@@ -11369,6 +11373,9 @@ const adeBridge = {
         ...(args.maxBytes != null ? { maxBytes: args.maxBytes } : {}),
         ...(args.aroundSequence != null ? { aroundSequence: args.aroundSequence } : {}),
         ...(args.afterOffset != null ? { afterOffset: args.afterOffset } : {}),
+        ...(typeof args.supersessionScope === "string" && args.supersessionScope.trim().length > 0
+          ? { supersessionScope: args.supersessionScope.trim() }
+          : {}),
       };
       if (pin) {
         return callPinnedRuntimeAction<AgentChatEventHistoryPage>(pin, "chat", "getChatEventHistoryPage", {

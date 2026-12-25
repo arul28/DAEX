@@ -198,6 +198,44 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
     expect(second.nextSince).toBe(102_000);
   });
 
+  it("does not duplicate output or overshoot nextSince when PTY emits data during an in-flight disk read", async () => {
+    const { service, sessionService, createdPtys } = createHarness();
+    const created = await service.create({
+      laneId: "lane-1",
+      title: "Concurrent Output",
+      cols: 80,
+      rows: 24,
+      chatSessionId: "chat-concurrent",
+    });
+    const fakePty = createdPtys[0]!;
+    let fullStream = "line-1\n";
+    fakePty._emitter.emit("data", "line-1\n");
+
+    let releaseDiskRead!: () => void;
+    const diskReadGate = new Promise<void>((resolve) => { releaseDiskRead = resolve; });
+    sessionService.readTranscriptTail.mockImplementationOnce(async () => {
+      await diskReadGate;
+      return fullStream;
+    });
+
+    const pendingRead = service.readTerminal({ terminalId: created.sessionId, since: 0 });
+    // New output arrives on the live PTY while `readTranscriptTail` is awaiting disk I/O.
+    fullStream += "line-2\n";
+    fakePty._emitter.emit("data", "line-2\n");
+    releaseDiskRead();
+
+    const first = await pendingRead;
+    expect(first.data).toBe("line-1\nline-2\n");
+    expect(first.nextSince).toBe("line-1\nline-2\n".length);
+
+    sessionService.readTranscriptTail.mockImplementation(async () => fullStream);
+    fullStream += "line-3\n";
+    fakePty._emitter.emit("data", "line-3\n");
+    const second = await service.readTerminal({ terminalId: created.sessionId, since: first.nextSince });
+    expect(second.data).toBe("line-3\n");
+    expect(second.nextSince).toBe(fullStream.length);
+  });
+
   it("stages large Windows PowerShell scripts (>8 KB) into a UTF-8 BOM .ps1 file and cleans it up on PTY exit", async () => {
     const { service, createdPtys } = createHarness();
     const longPayload = `hello-’curly’-é-${"z".repeat(13_000)}`;
@@ -217,10 +255,11 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
     const written = fs.readFileSync(stagedPath, "utf8");
     expect(written.startsWith("\uFEFF")).toBe(true);
     expect(written).toContain("Remove-Item -LiteralPath $PSCommandPath -Force");
+    expect(written).not.toContain("try {\r\n");
     expect(written).toContain(longPayload);
 
     // Passing the staged launch into ptyService.create registers it in cleanupPaths
-    // so even an abrupt exit (where PowerShell's finally block never ran) unlinks it.
+    // so even an abrupt exit before PowerShell runs line 1 still unlinks it.
     await service.create({
       laneId: "lane-1",
       title: "Staged Remote Shell",
@@ -247,6 +286,16 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
     const stagedPath = launch.args[fileFlagIndex + 1]!;
     expect(fs.existsSync(stagedPath)).toBe(true);
 
+    // Verify top-level `param(...)` directives (including after block comments) are not preceded by Remove-Item.
+    const paramLaunch = remoteRunOnceShellLaunch(
+      { line: `<# doc comment #>\nparam()\nWrite-Output '${"p".repeat(10_000)}'` },
+      null,
+      "win32",
+      { stagingDir },
+    );
+    const paramPath = paramLaunch.args[paramLaunch.args.indexOf("-File") + 1]!;
+    expect(fs.readFileSync(paramPath, "utf8")).not.toContain("Remove-Item -LiteralPath $PSCommandPath");
+
     if (process.platform === "win32") {
       const result = spawnSync(launch.command, launch.args, {
         env: { ...process.env, ...launch.env },
@@ -256,16 +305,22 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
       expect(result.status, result.stderr).toBe(7);
       expect(result.stdout).toBe(longPayload);
       expect(fs.existsSync(stagedPath)).toBe(false);
-    } else {
-      // Non-Windows CI: verify top-level `param(...)` directives are not wrapped in try/finally.
-      const paramLaunch = remoteRunOnceShellLaunch(
-        { line: `param()\nWrite-Output '${"p".repeat(10_000)}'` },
+
+      // Terminating PowerShell errors on the last statement must keep exit code 1 (not 0).
+      const errorLaunch = remoteRunOnceShellLaunch(
+        { line: `$pad = '${"e".repeat(10_000)}'\n[int]::Parse('not-a-number')` },
         null,
         "win32",
         { stagingDir },
       );
-      const paramPath = paramLaunch.args[paramLaunch.args.indexOf("-File") + 1]!;
-      expect(fs.readFileSync(paramPath, "utf8")).not.toContain("try {\r\nparam()");
+      const errorPath = errorLaunch.args[errorLaunch.args.indexOf("-File") + 1]!;
+      const errorResult = spawnSync(errorLaunch.command, errorLaunch.args, {
+        env: { ...process.env, ...errorLaunch.env },
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      expect(errorResult.status).toBe(1);
+      expect(fs.existsSync(errorPath)).toBe(false);
     }
   });
 });

@@ -7,7 +7,8 @@
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { cloudStatusAwake, type CloudStatus } from "../../../shared/adeCloud";
 import { clearCloudApiEtagCache } from "../../../shared/cloudApiClient";
-import { setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
+import { adeWithheldAgentSkills, setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
+import { adePromptAgentSkillRoots, warmFilteredAgentSkillRootsAsync } from "../skills/agentSkillRuntimeService";
 import type { AccountVaultResult } from "../../../shared/types/accountVault";
 import {
   getSignedInAccountAccessToken,
@@ -306,12 +307,25 @@ export async function readCloudAccessView(deps: CloudAccessDeps): Promise<CloudA
   return { state: "blocked", reason: accessReason?.key === key ? accessReason.reason : null, account: key };
 }
 
+let lastWarmedWithheldSkillsKey: string | null = null;
+
+function warmWithheldSkillMirrors(): void {
+  if (process.env.VITEST) return;
+  const withheld = adeWithheldAgentSkills();
+  if (!withheld.length) return;
+  const key = [...withheld].sort().join(",");
+  if (lastWarmedWithheldSkillsKey === key) return;
+  lastWarmedWithheldSkillsKey = key;
+  void warmFilteredAgentSkillRootsAsync(adePromptAgentSkillRoots({ includeWithheld: true }), withheld);
+}
+
 /**
  * Hands the skill roots the account this process serves, so a chat launched
  * after the answer went stale (or the account changed) asks again on its own.
  * Installed once by whatever owns the account here: the brain, the desktop main.
  */
 export function watchCloudAccessForSkills(deps: CloudAccessDeps): void {
+  warmWithheldSkillMirrors();
   setAgentSkillAccessRefresh(() => {
     const fresh = accessCache?.key === accessKey(deps) && Date.now() - accessCache.at < ACCESS_TTL_MS;
     if (fresh || accessAsking) return;
@@ -368,6 +382,7 @@ export async function readCloudAccess(deps: CloudAccessDeps, options?: CloudAcce
     access.state === "ready" || (access.state === "unreadable" && rememberedCloudAccess(accessKey(deps)) === true),
   );
   refreshIphoneSkill(deps, access);
+  warmWithheldSkillMirrors();
   return access;
 }
 
@@ -386,12 +401,14 @@ function refreshIphoneSkill(deps: CloudAccessDeps, access: CloudAccess): void {
   if (access.state === "signed_out" || access.state === "no_access") {
     iphoneCache = null;
     setAdeCloudIphoneSkillVisible(false);
+    warmWithheldSkillMirrors();
     return;
   }
   if (access.state !== "ready") return;
   const key = accessKey(deps);
   if (iphoneCache?.key === key && Date.now() - iphoneCache.at < ACCESS_TTL_MS) {
     setAdeCloudIphoneSkillVisible(iphoneCache.on);
+    warmWithheldSkillMirrors();
     return;
   }
   const phoneState = access.provider.phoneState?.bind(access.provider);
@@ -408,6 +425,7 @@ function refreshIphoneSkill(deps: CloudAccessDeps, access: CloudAccess): void {
       if (!deps.signedIn() || accessKey(deps) !== key) return;
       iphoneCache = { key, on: (state as { access: string }).access === "on", at: Date.now() };
       setAdeCloudIphoneSkillVisible(iphoneCache.on);
+      warmWithheldSkillMirrors();
     })
     .catch((error: unknown) => deps.logger?.warn("cloud.iphone_skill_read_failed", { error: getErrorMessage(error) }))
     .finally(() => {

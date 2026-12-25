@@ -153,6 +153,19 @@ describe("CTO spawn guard", () => {
     });
     expect(noAccount.allowed ? null : noAccount.reason).toBe("duplicate");
 
+    // A usage-limit-blocked child without an instanceId does not bypass the duplicate guard.
+    const unattributedBlocked = child(3, {
+      title: "Fix: login bug",
+      startedAtMs: T0,
+      usageLimitBlocked: true,
+    });
+    const unattributedDecision = guard.check({
+      ctoSessionId: CTO,
+      request: work("fix login-bug", { instanceId: "claude-acct-2" }),
+      facts: facts({ liveChildren: [unattributedBlocked], personAskedThisTurn: true }),
+    });
+    expect(unattributedDecision.allowed ? null : unattributedDecision.reason).toBe("duplicate");
+
     // A healthy child with the same title still blocks even when a different instanceId is passed.
     const healthyBlocked = guard.check({
       ctoSessionId: CTO,

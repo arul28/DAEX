@@ -165,7 +165,7 @@ export function isLocalBrainRepairActive(
 ): boolean {
   const repair = localRuntime?.repairing;
   if (!repair) return false;
-  if (localRuntime.serviceInstall.state === "failed") return false;
+  if (localRuntime.serviceInstall?.state === "failed") return false;
   const startedAtMs = Date.parse(repair.startedAt);
   const deadlineAtMs = Date.parse(repair.deadlineAt);
   if (!Number.isFinite(startedAtMs) || !Number.isFinite(deadlineAtMs)) return false;
@@ -343,11 +343,19 @@ export function runFirstLoadWithRetry(args: {
     };
     // The attempt that just failed may have hung across the reconnect itself,
     // before anything was listening for it.
-    void readConnection(targetId).then((connection) => {
-      if (connection?.state !== "connected" || targetWasConnected) return;
-      targetWasConnected = true;
-      wake();
-    });
+    if (targetId) {
+      void readConnection(targetId).then((connection) => {
+        if (cancelled || loaded || connection?.state !== "connected" || targetWasConnected) return;
+        targetWasConnected = true;
+        wake();
+      });
+    } else {
+      void readLocalRuntimeStatus().then((localRuntime) => {
+        if (cancelled || loaded || localRuntime?.connectionState !== "connected" || targetWasConnected) return;
+        targetWasConnected = true;
+        wake();
+      });
+    }
   };
 
   const onLoaded = () => {

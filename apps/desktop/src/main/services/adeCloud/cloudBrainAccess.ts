@@ -16,6 +16,8 @@ const ASLEEP_READ_TIMEOUT_MS = 5_000;
 /** Bounded retry settings for fail-closed remote-work target verification (`shell-start-parallel-verify`). */
 const REMOTE_WORK_VERIFY_MAX_ATTEMPTS = 2;
 const REMOTE_WORK_VERIFY_RETRY_DELAY_MS = 250;
+/** Opt-in in-memory TTL for remote-work `listInstances` bursts; misses for directory-marked cloud boxes always force a fresh uncached read. */
+const REMOTE_WORK_LIST_CACHE_MAX_AGE_MS = 15_000;
 
 async function readBoundedOnce<T>(
   read: () => Promise<T>,
@@ -23,14 +25,19 @@ async function readBoundedOnce<T>(
   onError?: (error: unknown) => void,
 ): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
   try {
     return await Promise.race([
       read().catch((error: unknown) => {
-        onError?.(error);
+        if (!timedOut) onError?.(error);
         return null;
       }),
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer = setTimeout(() => {
+          timedOut = true;
+          onError?.(new Error(`Timed out after ${timeoutMs}ms`));
+          resolve(null);
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);
@@ -133,9 +140,10 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         // for blocked accounts), failing closed if unreadable.
         if (machine.cloud != null) throw privateLaneError();
         const direct = server();
-        if (!direct?.listCloudMachineKeys) throw unverifiableError();
+        const listCloudMachineKeys = direct?.listCloudMachineKeys;
+        if (!listCloudMachineKeys) throw unverifiableError();
         const cloudKeys = await readWithBoundedRetry(
-          () => direct.listCloudMachineKeys!(),
+          () => listCloudMachineKeys(),
           {
             timeoutMs: ASLEEP_READ_TIMEOUT_MS,
             maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
@@ -156,8 +164,8 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         throw unverifiableError();
       }
       const cloud = access.provider;
-      const instances = await readWithBoundedRetry(
-        () => cloud.listInstances(),
+      const readInstances = (maxAgeMs: number) => readWithBoundedRetry(
+        () => cloud.listInstances(maxAgeMs > 0 ? { maxAgeMs } : { maxAgeMs: 0 }),
         {
           timeoutMs: ASLEEP_READ_TIMEOUT_MS,
           maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
@@ -170,10 +178,25 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
           },
         },
       );
+      const instances = await readInstances(REMOTE_WORK_LIST_CACHE_MAX_AGE_MS);
       if (!instances) {
         throw unverifiableError();
       }
-      const instance = cloudInstanceForMachine(instances, machine.machineKey, machine.name);
+      let instance = cloudInstanceForMachine(instances, machine.machineKey, machine.name);
+      if (!instance && machine.cloud != null) {
+        // The Account Directory marks this machine as a DAEX Cloud computer, so
+        // a miss in the short TTL cache may mean another process just created it
+        // (for instance a freshly provisioned runner for this chat). Force an
+        // uncached read and fail closed if the instance still cannot be found.
+        const freshInstances = await readInstances(0);
+        if (!freshInstances) {
+          throw unverifiableError();
+        }
+        instance = cloudInstanceForMachine(freshInstances, machine.machineKey, machine.name);
+        if (!instance) {
+          throw privateLaneError();
+        }
+      }
       if (!instance) return { allowAutoClone: false };
       // Require the authoritative server-side runner link (`cloud_chat_runners`),
       // never untrusted provider metadata.

@@ -94,41 +94,192 @@ async function ensurePrivateMirrorParentAsync(dir: string): Promise<void> {
   if ((stat.mode & 0o077) !== 0) await fs.promises.chmod(dir, 0o700);
 }
 
-/** Mirror path per (canonical root, withheld set), so one process copies a root once. */
+/** Latest mirror path per (canonical root, withheld set) in this process. */
 const filteredSkillRootMirrors = new Map<string, string>();
-/** In-flight async mirror builds keyed by `(canonical, withheldKey)` to deduplicate work. */
+/** In-flight async mirror builds keyed by versioned mirror path to deduplicate work. */
 const pendingFilteredSkillRootMirrors = new Map<string, Promise<string>>();
+const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [25, 75, 150] as const;
+const MAX_SKILL_FINGERPRINT_DEPTH = 6;
+/** Only prune superseded mirror directories on startup once they are at least 7 days old so live or recently-launched chats never lose their plugin root. */
+const STALE_MIRROR_PRUNE_AGE_MS = 7 * 24 * 60 * 60_000;
+let startupMirrorPruneDone = false;
 
-function mirrorFingerprintPath(mirror: string): string {
-  return `${mirror}.fingerprint`;
+function mirrorBaseHash(key: string): string {
+  return createHash("sha256").update(key).digest("hex").slice(0, 16);
+}
+
+function versionedMirrorPath(mirrorParent: string, baseHash: string, fingerprint: string): string {
+  return path.join(mirrorParent, `${baseHash}-${fingerprint.slice(0, 12)}`);
+}
+
+function collectSkillTreeFingerprintSync(
+  dir: string,
+  relPrefix: string,
+  withheldSet: ReadonlySet<string> | null,
+  parts: string[],
+  depth = 0,
+): void {
+  if (depth > MAX_SKILL_FINGERPRINT_DEPTH) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    parts.push(`${relPrefix}:?`);
+    return;
+  }
+  const names = entries
+    .map((entry) => entry.name)
+    .filter((name) => !withheldSet || !withheldSet.has(name))
+    .sort();
+  for (const name of names) {
+    const fullPath = path.join(dir, name);
+    const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) {
+        parts.push(`${relPath}:l:${Math.floor(stat.mtimeMs)}:${stat.size}`);
+      } else if (stat.isDirectory()) {
+        parts.push(`${relPath}:d`);
+        collectSkillTreeFingerprintSync(fullPath, relPath, null, parts, depth + 1);
+      } else {
+        parts.push(`${relPath}:f:${Math.floor(stat.mtimeMs)}:${stat.size}`);
+      }
+    } catch {
+      parts.push(`${relPath}:?`);
+    }
+  }
+}
+
+async function collectSkillTreeFingerprintAsync(
+  dir: string,
+  relPrefix: string,
+  withheldSet: ReadonlySet<string> | null,
+  parts: string[],
+  depth = 0,
+): Promise<void> {
+  if (depth > MAX_SKILL_FINGERPRINT_DEPTH) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    parts.push(`${relPrefix}:?`);
+    return;
+  }
+  const names = entries
+    .map((entry) => entry.name)
+    .filter((name) => !withheldSet || !withheldSet.has(name))
+    .sort();
+  for (const name of names) {
+    const fullPath = path.join(dir, name);
+    const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+    try {
+      const stat = await fs.promises.lstat(fullPath);
+      if (stat.isSymbolicLink()) {
+        parts.push(`${relPath}:l:${Math.floor(stat.mtimeMs)}:${stat.size}`);
+      } else if (stat.isDirectory()) {
+        parts.push(`${relPath}:d`);
+        await collectSkillTreeFingerprintAsync(fullPath, relPath, null, parts, depth + 1);
+      } else {
+        parts.push(`${relPath}:f:${Math.floor(stat.mtimeMs)}:${stat.size}`);
+      }
+    } catch {
+      parts.push(`${relPath}:?`);
+    }
+  }
 }
 
 function computeSkillRootFingerprintSync(
   canonical: string,
-  entries: readonly fs.Dirent[],
   withheldSet: ReadonlySet<string>,
 ): string {
   const parts: string[] = [];
-  const names = entries
-    .map((entry) => entry.name)
-    .filter((name) => !withheldSet.has(name))
-    .sort();
-  for (const name of names) {
-    try {
-      const stat = fs.statSync(path.join(canonical, name));
-      parts.push(`${name}:${stat.isDirectory() ? "d" : "f"}:${Math.floor(stat.mtimeMs)}:${stat.size}`);
-    } catch {
-      parts.push(`${name}:?`);
-    }
-  }
+  collectSkillTreeFingerprintSync(canonical, "", withheldSet, parts);
   return createHash("sha256").update(parts.join("\n")).digest("hex");
 }
 
-function readMirrorFingerprintSync(mirror: string): string | null {
+async function computeSkillRootFingerprintAsync(
+  canonical: string,
+  withheldSet: ReadonlySet<string>,
+): Promise<string> {
+  const parts: string[] = [];
+  await collectSkillTreeFingerprintAsync(canonical, "", withheldSet, parts);
+  return createHash("sha256").update(parts.join("\n")).digest("hex");
+}
+
+function findExistingVersionedMirrorSync(mirrorParent: string, baseHash: string): string | null {
   try {
-    return fs.readFileSync(mirrorFingerprintPath(mirror), "utf8").trim() || null;
+    const prefix = `${baseHash}-`;
+    let bestPath: string | null = null;
+    let bestMtime = -1;
+    for (const entry of fs.readdirSync(mirrorParent, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (!entry.name.startsWith(prefix) || entry.name.endsWith(".tmp")) continue;
+      const candidate = path.join(mirrorParent, entry.name);
+      try {
+        const mtime = fs.statSync(candidate).mtimeMs;
+        if (mtime > bestMtime) {
+          bestMtime = mtime;
+          bestPath = candidate;
+        }
+      } catch {
+        // best effort
+      }
+    }
+    return bestPath;
   } catch {
     return null;
+  }
+}
+
+async function pruneStaleFilteredMirrorsAsync(
+  mirrorParent: string,
+  keepBasenames: ReadonlySet<string>,
+): Promise<void> {
+  try {
+    const cutoff = Date.now() - STALE_MIRROR_PRUNE_AGE_MS;
+    const entries = await fs.promises.readdir(mirrorParent);
+    for (const name of entries) {
+      if (keepBasenames.has(name) || name.endsWith(".tmp")) continue;
+      const fullPath = path.join(mirrorParent, name);
+      try {
+        const stat = await fs.promises.lstat(fullPath);
+        if (stat.mtimeMs > 0 && stat.mtimeMs < cutoff) {
+          await fs.promises.rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } catch {
+        // Best effort: an older mirror still in use by another process will be pruned on a later startup.
+      }
+    }
+  } catch {
+    // Best effort.
+  }
+}
+
+async function renameMirrorWithRetryAsync(staging: string, mirror: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.promises.rename(staging, mirror);
+      return;
+    } catch (error) {
+      if (agentSkillRootExists(mirror)) {
+        // Another process finished staging the exact same content-addressed mirror.
+        await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+        return;
+      }
+      const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
+      if (
+        process.platform !== "win32"
+        || !WINDOWS_RENAME_RETRY_CODES.has(code)
+        || attempt >= WINDOWS_RENAME_RETRY_DELAYS_MS.length
+      ) {
+        throw error;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, WINDOWS_RENAME_RETRY_DELAYS_MS[attempt]!);
+        timer.unref?.();
+      });
+    }
   }
 }
 
@@ -136,27 +287,30 @@ async function stageFilteredSkillMirrorAsync(args: {
   root: string;
   canonical: string;
   key: string;
+  baseHash: string;
   mirrorParent: string;
   mirror: string;
+  fallbackMirror: string | null;
   withheldSet: ReadonlySet<string>;
-  fingerprint: string;
 }): Promise<string> {
-  const existing = pendingFilteredSkillRootMirrors.get(args.key);
+  const existing = pendingFilteredSkillRootMirrors.get(args.mirror);
   if (existing) return await existing;
   let run!: Promise<string>;
   run = (async (): Promise<string> => {
     let staging: string | null = null;
     try {
       await ensurePrivateMirrorParentAsync(args.mirrorParent);
+      if (agentSkillRootExists(args.mirror)) {
+        filteredSkillRootMirrors.set(args.key, args.mirror);
+        return args.mirror;
+      }
       staging = `${args.mirror}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
       await fs.promises.cp(args.canonical, staging, {
         recursive: true,
         filter: (source) => !args.withheldSet.has(path.relative(args.canonical, source).split(path.sep)[0] ?? ""),
       });
-      await fs.promises.rm(args.mirror, { recursive: true, force: true });
-      await fs.promises.rename(staging, args.mirror);
+      await renameMirrorWithRetryAsync(staging, args.mirror);
       staging = null;
-      await fs.promises.writeFile(mirrorFingerprintPath(args.mirror), `${args.fingerprint}\n`, { encoding: "utf8", mode: 0o600 }).catch(() => undefined);
       filteredSkillRootMirrors.set(args.key, args.mirror);
       return args.mirror;
     } catch (error) {
@@ -164,22 +318,31 @@ async function stageFilteredSkillMirrorAsync(args: {
       if (staging) {
         await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
       }
-      const usable = agentSkillRootExists(args.mirror) ? args.mirror : args.root;
-      filteredSkillRootMirrors.set(args.key, usable);
-      return usable;
+      if (agentSkillRootExists(args.mirror)) {
+        filteredSkillRootMirrors.set(args.key, args.mirror);
+        return args.mirror;
+      }
+      const cached = filteredSkillRootMirrors.get(args.key);
+      if (cached && cached !== args.root && agentSkillRootExists(cached)) return cached;
+      if (args.fallbackMirror && agentSkillRootExists(args.fallbackMirror)) {
+        filteredSkillRootMirrors.set(args.key, args.fallbackMirror);
+        return args.fallbackMirror;
+      }
+      return args.root;
     } finally {
-      if (pendingFilteredSkillRootMirrors.get(args.key) === run) {
-        pendingFilteredSkillRootMirrors.delete(args.key);
+      if (pendingFilteredSkillRootMirrors.get(args.mirror) === run) {
+        pendingFilteredSkillRootMirrors.delete(args.mirror);
       }
     }
   })();
-  pendingFilteredSkillRootMirrors.set(args.key, run);
+  pendingFilteredSkillRootMirrors.set(args.mirror, run);
   return await run;
 }
 
 /**
- * Async counterpart to {@link withoutAgentSkills} that stages filtered skill
- * mirrors via `fs.promises.cp` without blocking the event loop.
+ * Async counterpart to {@link withoutAgentSkills} that stages content-addressed
+ * filtered skill mirrors via `fs.promises.cp` without blocking the event loop
+ * or deleting mirrors still in use by active chats.
  */
 export async function withoutAgentSkillsAsync(
   roots: readonly string[],
@@ -190,19 +353,23 @@ export async function withoutAgentSkillsAsync(
   const withheldSet = new Set(withLegacyAgentSkillNames(withheld));
   const withheldKey = [...withheldSet].sort().join(",");
   return await Promise.all(roots.map(async (root) => {
-    let target: { key: string; mirror: string } | null = null;
+    let target: { key: string; mirror: string; fallbackMirror: string | null } | null = null;
     try {
       const entries = await fs.promises.readdir(root, { withFileTypes: true });
       if (!entries.some((entry) => withheldSet.has(entry.name))) return root;
       const canonical = await fs.promises.realpath(root);
       const key = `${canonical}\0${withheldKey}`;
+      const baseHash = mirrorBaseHash(key);
+      const fingerprint = await computeSkillRootFingerprintAsync(canonical, withheldSet);
+      const mirror = versionedMirrorPath(mirrorParent, baseHash, fingerprint);
       const cached = filteredSkillRootMirrors.get(key);
-      if (cached && agentSkillRootExists(cached)) return cached;
+      if (cached === mirror && agentSkillRootExists(mirror)) return mirror;
       await ensurePrivateMirrorParentAsync(mirrorParent);
-      const mirror = path.join(mirrorParent, createHash("sha256").update(key).digest("hex").slice(0, 16));
-      target = { key, mirror };
-      const fingerprint = computeSkillRootFingerprintSync(canonical, entries, withheldSet);
-      if (agentSkillRootExists(mirror) && readMirrorFingerprintSync(mirror) === fingerprint) {
+      const fallbackMirror = (cached && cached !== root && agentSkillRootExists(cached))
+        ? cached
+        : findExistingVersionedMirrorSync(mirrorParent, baseHash);
+      target = { key, mirror, fallbackMirror };
+      if (agentSkillRootExists(mirror)) {
         filteredSkillRootMirrors.set(key, mirror);
         return mirror;
       }
@@ -210,30 +377,42 @@ export async function withoutAgentSkillsAsync(
         root,
         canonical,
         key,
+        baseHash,
         mirrorParent,
         mirror,
+        fallbackMirror,
         withheldSet,
-        fingerprint,
       });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (target || (code !== "ENOENT" && code !== "ENOTDIR")) {
         console.warn("[skills] filtered skill mirror failed", error instanceof Error ? error.message : String(error));
       }
-      const usable = target && agentSkillRootExists(target.mirror) ? target.mirror : root;
-      if (target) filteredSkillRootMirrors.set(target.key, usable);
-      return usable;
+      if (target && agentSkillRootExists(target.mirror)) {
+        filteredSkillRootMirrors.set(target.key, target.mirror);
+        return target.mirror;
+      }
+      if (target?.fallbackMirror && agentSkillRootExists(target.fallbackMirror)) {
+        filteredSkillRootMirrors.set(target.key, target.fallbackMirror);
+        return target.fallbackMirror;
+      }
+      return root;
     }
   }));
 }
 
-/** Pre-warms filtered skill root mirrors off the event loop via `fs.promises.cp`. */
+/** Pre-warms filtered skill root mirrors off the event loop via `fs.promises.cp`, and prunes mirrors older than 7 days once at startup. */
 export async function warmFilteredAgentSkillRootsAsync(
   roots: readonly string[],
   withheld: readonly string[],
   mirrorParent: string = filteredAgentSkillMirrorParent(),
 ): Promise<void> {
-  await withoutAgentSkillsAsync(roots, withheld, mirrorParent).catch(() => undefined);
+  const warmed = await withoutAgentSkillsAsync(roots, withheld, mirrorParent).catch(() => [] as string[]);
+  if (!startupMirrorPruneDone) {
+    startupMirrorPruneDone = true;
+    const keepBasenames = new Set(warmed.map((entry) => path.basename(entry)));
+    void pruneStaleFilteredMirrorsAsync(mirrorParent, keepBasenames);
+  }
 }
 
 /**
@@ -244,9 +423,8 @@ export async function warmFilteredAgentSkillRootsAsync(
  * that holds a withheld skill is replaced by a private mirror that holds
  * everything else, `.claude-plugin/plugin.json` included, so the mirror is
  * still a valid Claude plugin. A root with nothing to withhold is returned as
- * is. The mirror is rebuilt once per process (the bundled catalog changes only
- * with ADE itself) and lives under the user's ADE home (owner-only), outside
- * any chat's cwd.
+ * is. Mirrors are content-addressed by a recursive tree fingerprint so edits
+ * invalidate cleanly and active chats never lose a mirror out from under them.
  *
  * A root that cannot be read or copied is returned unfiltered rather than
  * dropped: an extra skill the agent may not need costs less than no skills.
@@ -263,47 +441,59 @@ export function withoutAgentSkills(
   const withheldKey = [...withheldSet].sort().join(",");
   return roots.map((root) => {
     let staging: string | null = null;
-    let target: { key: string; mirror: string } | null = null;
+    let target: { key: string; mirror: string; fallbackMirror: string | null } | null = null;
     try {
       const entries = fs.readdirSync(root, { withFileTypes: true });
       if (!entries.some((entry) => withheldSet.has(entry.name))) return root;
       const canonical = fs.realpathSync(root);
       const key = `${canonical}\0${withheldKey}`;
+      const baseHash = mirrorBaseHash(key);
+      const fingerprint = computeSkillRootFingerprintSync(canonical, withheldSet);
+      const mirror = versionedMirrorPath(mirrorParent, baseHash, fingerprint);
       const cached = filteredSkillRootMirrors.get(key);
-      if (cached && agentSkillRootExists(cached)) return cached;
-      const mirror = path.join(mirrorParent, createHash("sha256").update(key).digest("hex").slice(0, 16));
-      target = { key, mirror };
+      if (cached === mirror && agentSkillRootExists(mirror)) return mirror;
       ensurePrivateMirrorParent(mirrorParent);
-      const fingerprint = computeSkillRootFingerprintSync(canonical, entries, withheldSet);
+      const fallbackMirror = (cached && cached !== root && agentSkillRootExists(cached))
+        ? cached
+        : findExistingVersionedMirrorSync(mirrorParent, baseHash);
+      target = { key, mirror, fallbackMirror };
       if (agentSkillRootExists(mirror)) {
         filteredSkillRootMirrors.set(key, mirror);
-        if (readMirrorFingerprintSync(mirror) !== fingerprint) {
-          // Existing mirror is usable right now; refresh it off the event loop
-          // with `fs.promises.cp` instead of blocking on a sync recursive copy.
-          void stageFilteredSkillMirrorAsync({
-            root,
-            canonical,
-            key,
-            mirrorParent,
-            mirror,
-            withheldSet,
-            fingerprint,
-          });
-        }
         return mirror;
       }
-      staging = `${mirror}.${process.pid}.${Date.now()}.tmp`;
-      fs.cpSync(canonical, staging, {
+      if (fallbackMirror) {
+        // Existing filtered mirror is usable right now; stage the updated
+        // content-addressed mirror off the event loop via `fs.promises.cp`
+        // without mutating or deleting the mirror currently in use.
+        filteredSkillRootMirrors.set(key, fallbackMirror);
+        void stageFilteredSkillMirrorAsync({
+          root,
+          canonical,
+          key,
+          baseHash,
+          mirrorParent,
+          mirror,
+          fallbackMirror,
+          withheldSet,
+        });
+        return fallbackMirror;
+      }
+      const stagingDir = `${mirror}.${process.pid}.${Date.now()}.tmp`;
+      staging = stagingDir;
+      fs.cpSync(canonical, stagingDir, {
         recursive: true,
         filter: (source) => !withheldSet.has(path.relative(canonical, source).split(path.sep)[0] ?? ""),
       });
-      fs.rmSync(mirror, { recursive: true, force: true });
-      fs.renameSync(staging, mirror);
-      staging = null;
       try {
-        fs.writeFileSync(mirrorFingerprintPath(mirror), `${fingerprint}\n`, { encoding: "utf8", mode: 0o600 });
-      } catch {
-        // Best effort; the mirror directory itself is ready.
+        fs.renameSync(stagingDir, mirror);
+        staging = null;
+      } catch (renameErr) {
+        if (agentSkillRootExists(mirror)) {
+          try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* best effort */ }
+          staging = null;
+        } else {
+          throw renameErr;
+        }
       }
       filteredSkillRootMirrors.set(key, mirror);
       return mirror;
@@ -318,11 +508,15 @@ export function withoutAgentSkills(
       if (staging) {
         try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* best effort */ }
       }
-      // A mirror held open (Windows) or rebuilt by another ADE process is still a good one.
-      const usable = target && agentSkillRootExists(target.mirror) ? target.mirror : root;
-      // Remembered either way: copying again on every prompt can't help.
-      if (target) filteredSkillRootMirrors.set(target.key, usable);
-      return usable;
+      if (target && agentSkillRootExists(target.mirror)) {
+        filteredSkillRootMirrors.set(target.key, target.mirror);
+        return target.mirror;
+      }
+      if (target?.fallbackMirror && agentSkillRootExists(target.fallbackMirror)) {
+        filteredSkillRootMirrors.set(target.key, target.fallbackMirror);
+        return target.fallbackMirror;
+      }
+      return root;
     }
   });
 }
