@@ -362,6 +362,7 @@ export function ContextMenuSurface({
         role={role}
         aria-label={label}
         data-testid={testId}
+        data-menu-surface=""
         className={`ade-liquid-glass-menu fixed py-1 outline-none ${className ?? ""}`}
         style={{
           zIndex: Z_LAYERS.contextMenu,

@@ -102,7 +102,7 @@ export function NotchDeskFeed(): null {
         }
         const area = focusDesk({
           sessions: roster.sessions,
-          isPinned: (laneId) => pinned.has(laneId) || pinned.has(roster.viewLaneId(laneId)),
+          isPinned: (laneId) => pinned.has(roster.viewLaneId(laneId)),
           seenAtBySessionId: view?.workSeenAtBySessionId ?? {},
           launching,
           nowMs,

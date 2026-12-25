@@ -166,9 +166,6 @@ export function DeleteLeadDialog({
     prsByLaneId,
   }), [cloudComputers, crossMachineSlices, localLanes, localSessions, prsByLaneId, projectBinding, session.id, session.laneId]);
 
-  const laneChecks = useLeadLaneChecks(session.id, liveRows);
-  const cloudChecks = useLeadCloudChecks(liveRows);
-
   const [preset, setPreset] = useState<DeleteLeadPreset>("cleanup_finished");
   /** What "Choose for each lane" starts from. */
   const [basePreset, setBasePreset] = useState<Exclude<DeleteLeadPreset, "individual">>("cleanup_finished");
@@ -188,6 +185,8 @@ export function DeleteLeadDialog({
   const handledThreadIdsRef = useRef(new Set<string>());
 
   const rows = runningRows ?? liveRows;
+  const laneChecks = useLeadLaneChecks(session.id, rows);
+  const cloudChecks = useLeadCloudChecks(rows);
   const threadCount = rows.reduce((count, row) => count + row.threads.length, 0);
   const cloudRowCount = rows.filter((row) => row.cloud != null).length;
   const laneRowCount = rows.length - cloudRowCount;
