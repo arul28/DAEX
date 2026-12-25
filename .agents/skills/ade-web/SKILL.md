@@ -114,6 +114,7 @@ daex browser proof --tab <tab-id> --caption "Work UI rendered" --text   # prints
 On Windows PowerShell 5.1, start Vite detached from the worktree root with hidden window + redirected logs and write a BOM-free PID file:
 
 ```powershell
+$WORKTREE_ROOT = (Get-Location).Path
 $port = (Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.port").Trim()
 $p = Start-Process node -WorkingDirectory "$WORKTREE_ROOT/apps/desktop" -ArgumentList 'node_modules/vite/bin/vite.js','--port',$port,'--strictPort' -WindowStyle Hidden -RedirectStandardOutput "$WORKTREE_ROOT/.ade/cache/ade-web-vite.log" -RedirectStandardError "$WORKTREE_ROOT/.ade/cache/ade-web-vite.err.log" -PassThru
 [IO.File]::WriteAllText("$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid", "$($p.Id)")

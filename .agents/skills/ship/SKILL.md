@@ -392,7 +392,7 @@ work), then when `next` is `wait`:
 
 - **CI or review bots still running:** ALWAYS arm a durable timer (and optionally `daex prs watch <pr>` for faster wakes) and **end the turn immediately**:
   - **Mandatory timer:** `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler). Preserve ALL original `/ship` arguments (including `--stack-ready --base <parent>` when in stack mode).
-  - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer, and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
+  - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer (cancel any superseded pending timer with `daex chat scheduled-work cancel <id>` before arming a new one), and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
   Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
   running, and `--in 30m` when only a person is left.
 - **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
