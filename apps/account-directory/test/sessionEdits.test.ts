@@ -172,6 +172,16 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.call("POST", "/applied", { applied: [{ sessionId: "elsewhere", updatedAt: waiting!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
+
+    // An old computer that stayed after a size change has the same deletes to do. The first answer takes all the copies, by which it would tell.
+    const left = "select session_id, deleted_with, taken_at is not null as taken from cloud_session_edits where machine_key = 'mk-2' order by session_id";
+    for (const [machineKey, sessionId, parent] of [["mk-1", "main", null], ["mk-2", "main", null], ["mk-2", "elsewhere", "main"], ["mk-2", "open", "main"]] as const) {
+      box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, deleted_with, other_project, updated_at) values ('user-1', ?, ?, ?, ?, ?, ?)", machineKey, sessionId, NOW, parent, sessionId === "elsewhere" ? 1 : null, NOW);
+    }
+    await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: NOW }] });
+    expect((await box.env.DB.prepare(left).all()).results).toEqual([
+      { session_id: "elsewhere", deleted_with: null, taken: 0 }, { session_id: "main", deleted_with: null, taken: 1 }, { session_id: "open", deleted_with: "main", taken: 0 },
+    ]);
   });
 
   it("hides and removes the old computer's copies too when the chat's lane moved to a new one", async () => {

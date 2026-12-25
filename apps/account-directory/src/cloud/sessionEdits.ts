@@ -481,10 +481,11 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
     `).bind(userId, machineKey, sessionId).all<{ session_id: string; keep: number | null }>()).results ?? [];
     // Saved before a copy goes: a second try, after a write that failed below, finds no copy to tell by.
     const kept = computerGone ? [] : subagents.filter((entry) => entry.keep === 1).map((entry) => entry.session_id);
-    if (kept.length) {
-      await env.DB.prepare("update cloud_session_edits set deleted_with = null where user_id = ? and machine_key = ? and deleted_with = ? and session_id in (select value from json_each(?))")
-        .bind(userId, machineKey, sessionId, JSON.stringify(kept)).run();
-    }
+    // Another computer that has this delete to do too (`movePendingEditsStatements`) could not tell any more: each of its own that can be in another project keeps one.
+    await env.DB.prepare(`
+      update cloud_session_edits set deleted_with = null where user_id = ?1 and deleted_with = ?3
+        and case when machine_key = ?2 then session_id in (select value from json_each(?4)) else other_project = 1 end
+    `).bind(userId, machineKey, sessionId, JSON.stringify(kept)).run();
     const ended = [...subagents.map((entry) => entry.session_id), sessionId];
     if (computerGone && !await releaseBorrowed(env, userId, ended, { instanceId: null, machineKey }, { now })) return;
     for (const id of ended) {
