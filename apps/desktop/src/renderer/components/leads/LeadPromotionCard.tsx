@@ -63,6 +63,7 @@ export const LeadPromotionCard = React.memo(function LeadPromotionCard({
     }
   };
   const promote = () => {
+    if (promoting) return;
     setPromoting(true);
     void promoteSessionToLead(session, binding).finally(() => setPromoting(false));
   };
@@ -98,7 +99,8 @@ export const LeadPromotionCard = React.memo(function LeadPromotionCard({
         <button
           type="button"
           className="ade-lead-promo-cta"
-          disabled={promoting}
+          // Not `disabled`: that would drop the keyboard focus while it works.
+          aria-disabled={promoting}
           onClick={promote}
           onFocus={() => setCtaFocused(true)}
           onBlur={() => setCtaFocused(false)}
@@ -106,7 +108,8 @@ export const LeadPromotionCard = React.memo(function LeadPromotionCard({
           {promoting ? "Making Lead…" : "Make Lead"}
         </button>
       </div>
-      <button type="button" className="ade-lead-promo-close" title="Not now" aria-label="Not now" onClick={dismiss}>
+      <span className="sr-only" role="status">{promoting ? "Making Lead…" : ""}</span>
+      <button type="button" className="ade-lead-promo-close" title="Not now" aria-label="Not now" disabled={promoting} onClick={dismiss}>
         <X size={13} weight="bold" aria-hidden />
       </button>
     </div>
