@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
@@ -49,6 +49,7 @@ import {
   lockfileHashesMatch,
   lockfilesDifferOnlyInLineEndings,
   MANIFEST_WRITING_SUFFIX,
+  manifestWritersInUse,
   NODE_MODULES_CACHE_NAMES,
   npmInstallTime,
   npmSettingsChangeInstall,
@@ -56,6 +57,7 @@ import {
   readJsonFileSafe,
   readSpareSlotMeta,
   readVerifiedInstalls,
+  removeFileWithRetry,
   removeGitAdminDirSafe,
   removeStaleLockFile,
   renameWithWindowsRetry,
@@ -1583,8 +1585,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (before && !existing) return;
     const unusedInstalls = existing?.unusedInstalls?.filter((root) => !isCopiedOver(root)) ?? [];
     const saved = existing ? readSavedManifest(existing) : "missing";
-    if (saved === "unreadable" && unusedInstalls.length > 0) {
-      // Without it nobody could tell any more whether these are still the spare's copies.
+    if (saved === "unreadable" && (unusedInstalls.length > 0 || existing?.depRoots.some((root) => !isCopiedOver(root)))) {
+      // Without it nobody could tell any more whether these are still the spare's copies. It may only be held for a
+      // moment, so the record keeps what it says of them.
       throw new Error("The lane's manifest of its packages can't be read.");
     }
     // The record has one hash for a lockfile. So another copy only stays in use when the record and the manifest
@@ -1620,12 +1623,16 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       depManifestFile: manifestFile,
     };
     let isSaved = false;
+    const token = randomUUID();
+    manifestWritersInUse.add(token);
     try {
-      writeFileAtomic(markerPath, JSON.stringify({ pid: process.pid }));
+      writeFileAtomic(markerPath, JSON.stringify({ pid: process.pid, token }));
       writeFileAtomic(manifestPath, JSON.stringify(manifest));
       saveLaneProvenance(provenance);
       isSaved = true;
     } finally {
+      // From here on maintenance may remove the marker, should a program hold it now.
+      manifestWritersInUse.delete(token);
       if (!isSaved) removeLaneFile(laneId, manifestPath);
       removeLaneFile(laneId, markerPath);
     }
@@ -1638,7 +1645,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   /** Never throws: a file that a program holds is left for maintenance, and nothing after it is held up. */
   const removeLaneFile = (laneId: string, file: string): void => {
     try {
-      fs.rmSync(file, { force: true });
+      removeFileWithRetry(file);
     } catch (error) {
       logger.warn("lane.hot_spare.lane_file_cleanup_failed", { laneId, file: path.basename(file), error: errorMessageOf(error) });
     }

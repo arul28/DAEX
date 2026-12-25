@@ -261,35 +261,49 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     return provenance !== null && provenance.depManifestFile !== name;
   };
   /**
-   * The deleted lanes that a worker, also one of another process, makes a spare of now: it still needs their files.
-   * It has its lock from before the lane leaves the database until it has removed them. Throws when a lock can't be read.
+   * The lanes that a worker, also one of another process, has a slot's lock for. One gives a spare to a new lane,
+   * which is not in the database yet. Another makes a spare of a deleted lane, and still needs its files: it has the
+   * lock from before the lane leaves the database until it has removed them. The "warm" and "evict" of other locks
+   * are no lane's id. Throws when a lock can't be read.
    */
-  const lanesBeingRecycled = (): Set<string> => {
+  const lanesInUse = (): Set<string> => {
     const locks = fs.existsSync(slotsDir) ? fs.readdirSync(slotsDir).filter((name) => name.endsWith(".claim.lock")) : [];
     return new Set(locks.flatMap((name) => {
       try {
         const { laneId } = JSON.parse(fs.readFileSync(path.join(slotsDir, name), "utf8")) as { laneId?: unknown };
-        return typeof laneId === "string" && laneId.startsWith("recycle:") ? [laneId.slice("recycle:".length)] : [];
+        return typeof laneId === "string" && laneId ? [laneId.replace(/^recycle:/, "")] : [];
       } catch (error) {
         if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
         throw error;
       }
     }));
   };
-  cleanupAbandonedTempFiles(laneManifestsDir);
+  /**
+   * Whether the file can be of a new lane that got its spare, but is not in the database yet. A manifest that came
+   * with the spare is as old as that one: only its `ctime` says when it was renamed.
+   */
+  const isJustMade = (file: string): boolean => {
+    const { mtimeMs, ctimeMs } = fs.statSync(file);
+    return Date.now() - Math.max(mtimeMs, ctimeMs) <= STALE_CLAIM_LOCK_MS;
+  };
+  for (const dir of [slotsDir, manifestsDir, laneManifestsDir]) cleanupAbandonedTempFiles(dir);
   const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
   const laneOfIndex = (name: string): string | null => /^(.+)\.index$/.exec(name)?.[1] ?? null;
   for (const [dir, laneOf] of [[laneManifestsDir, laneOfRecord], [recycleIndexDir, laneOfIndex]] as const) {
     if (!listActiveLaneIds || !fs.existsSync(dir)) continue;
     try {
+      // The files first, then the lanes: so a lane made meanwhile either has no file here, or is among the lanes.
+      const names = fs.readdirSync(dir);
       const activeIds = listActiveLaneIds();
-      // Only after the lanes: one that is no longer among them has its lock already.
-      const recycled = lanesBeingRecycled();
-      for (const name of fs.readdirSync(dir)) {
+      // Only after the lanes: a deleted one that is no longer among them has its lock already.
+      const inUse = lanesInUse();
+      for (const name of names) {
         const laneId = laneOf(name);
-        if (!laneId || recycled.has(laneId)) continue;
+        if (!laneId || inUse.has(laneId)) continue;
+        const file = path.join(dir, name);
         try {
-          if (!activeIds.has(laneId) || (dir === laneManifestsDir && isLeftBehind(laneId, name))) fs.rmSync(path.join(dir, name), { force: true });
+          const goes = activeIds.has(laneId) ? dir === laneManifestsDir && isLeftBehind(laneId, name) : !isJustMade(file);
+          if (goes) fs.rmSync(file, { force: true });
         } catch {
           // A program holds it: the next maintenance tries again.
         }
