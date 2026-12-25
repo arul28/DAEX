@@ -5,7 +5,12 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { AutomationRuleHome } from "../../../shared/types";
-import { AUTOMATION_HOME_LEASE_MS } from "../../../shared/automationHome";
+import {
+  AUTOMATION_HOME_KEY_PREFIX,
+  AUTOMATION_HOME_LEASE_MS,
+  AUTOMATION_RULE_KEY_PREFIX,
+  AUTOMATION_RUNS_KEY_PREFIX,
+} from "../../../shared/automationHome";
 import type { Logger } from "../logging/logger";
 import { pathKey } from "../shared/pathCompare";
 import { pathKeyAcrossDataFolderMove } from "../../../shared/adeDirNames";
@@ -48,9 +53,7 @@ export type AutomationRuleAccountBackend = {
   revision?(): number;
 };
 
-export const AUTOMATION_RULE_KEY_PREFIX = "automations.rule.";
-export const AUTOMATION_HOME_KEY_PREFIX = "automations.home.";
-export const AUTOMATION_RUNS_KEY_PREFIX = "automations.runs.";
+export { AUTOMATION_RULE_KEY_PREFIX, AUTOMATION_HOME_KEY_PREFIX, AUTOMATION_RUNS_KEY_PREFIX };
 
 /**
  * The relay's cap on one setting's JSON (`MAX_SETTING_VALUE_BYTES` in

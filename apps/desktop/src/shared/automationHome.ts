@@ -27,7 +27,25 @@ export const AUTOMATION_HOME_LEASE_MINUTES = Math.round(AUTOMATION_HOME_LEASE_MS
 export const ADE_CLOUD_HOME_DEVICE_ID = "ade-cloud";
 export const ADE_CLOUD_HOME_NAME = `${BRAND.CLOUD_NAME}`;
 
-/** True for the ADE Cloud home. */
-export function isAdeCloudHome(home: { deviceId?: string | null; kind?: string | null } | null | undefined): boolean {
-  return home?.kind === "cloud" || home?.deviceId === ADE_CLOUD_HOME_DEVICE_ID;
+/** Account-setting key prefixes reserved for synced automation rules and homes. */
+export const AUTOMATION_RULE_KEY_PREFIX = "automations.rule.";
+export const AUTOMATION_HOME_KEY_PREFIX = "automations.home.";
+export const AUTOMATION_RUNS_KEY_PREFIX = "automations.runs.";
+export const AUTOMATION_ACCOUNT_SETTING_PREFIXES = [
+  AUTOMATION_RULE_KEY_PREFIX,
+  AUTOMATION_HOME_KEY_PREFIX,
+  AUTOMATION_RUNS_KEY_PREFIX,
+] as const;
+
+/** Refusal when an agent tries to create, re-home, or edit a DAEX Cloud automation. */
+export const AGENT_CLOUD_HOME_FORBIDDEN =
+  `Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`;
+
+/** True for the ADE Cloud home (either the `"ade-cloud"` shorthand or an object home). */
+export function isAdeCloudHome(
+  home: string | { deviceId?: string | null; kind?: string | null } | null | undefined,
+): boolean {
+  if (typeof home === "string") return home.trim() === ADE_CLOUD_HOME_DEVICE_ID;
+  if (!home || typeof home !== "object") return false;
+  return home.kind?.trim() === "cloud" || home.deviceId?.trim() === ADE_CLOUD_HOME_DEVICE_ID;
 }
