@@ -751,7 +751,7 @@ also `*` with `!*/`. For `rg` the check reads the ignore files in and above the 
 folder, and the ones of git (`info/exclude`, `core.excludesFile`). `ugrep` reads only the
 `.gitignore` files from the searched folder down, but it compares a pattern with the path as the
 command line writes it. So only the last part of a pattern counts there (`ugrepPatternMayMatch`),
-and a line such as `!src/lib/**` refuses the `grep`. An ignore file in UTF-16 refuses both. It looks for a data folder in the searched
+and a line such as `!src/lib/**` or `!pro**` refuses the `grep`. An ignore file in UTF-16 refuses both. It looks for a data folder in the searched
 folder, and from there down to the chat's folder, but not in other folders below the searched
 one. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
 refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links

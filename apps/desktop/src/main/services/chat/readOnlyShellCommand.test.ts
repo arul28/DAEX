@@ -630,6 +630,8 @@ describe("folders on disk", () => {
     ["app/.gitignore", Buffer.from("\ufeff!.ade/", "utf16le"), true, true],
     ["app/.gitignore", "!**/app/**", false, true],
     ["app/.gitignore", "![^]ad[e]", false, true],
+    ["app/.gitignore", "!.**/ade", true, true],
+    ["app/.gitignore", "!**/ap**", false, true],
     ["app/.gitignore", "!.ade/skills/\n!*.png\n!/src/*.ts\n!.env.example\n!**/[Pp]ackages/build/\n.ade", false, false],
     ["app/src/.gitignore", "!.ade", false, false],
     // `ugrep` reads no ignore file above the searched folder, and only `.gitignore`.

@@ -76,7 +76,8 @@ export function ignorePatternMayMatch(line: string, place: string): boolean {
  * (`[Pp]`) is judged.
  */
 export function ugrepPatternMayMatch(line: string, name: string): boolean {
-  const plain = line.replace(/\[[\w.-]+\]/g, "?");
-  if (/[[{]/.test(plain)) return true;
-  return ignorePatternMayMatch(plain.replace(/[\s\\/\u0085]+$/, "").split("/").at(-1)!, name);
+  const plain = line.replace(/\[[\w.-]+\]/g, "?").replace(/[\s\\/\u0085]+$/, "");
+  // A `**` after a letter can stand for a path (`!**/pro**`) or for nothing (`!.**/ade`).
+  if (/[[{]|[^/]\*\*/.test(plain)) return true;
+  return ignorePatternMayMatch(plain.split("/").at(-1)!, name);
 }
