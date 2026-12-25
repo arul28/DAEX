@@ -542,12 +542,12 @@ async function sendStepEmail(
   now: number,
   idempotencyKey?: string,
 ): Promise<"sent" | "skipped" | "failed"> {
-  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, ...(idempotencyKey ? { idempotencyKey } : {}) }).catch((error: unknown) => {
+  const failure = { event: "cloud.idle_cleanup_email_failed", meta: { instanceId: computer.instance_id, emailKind: kind } };
+  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, failure, ...(idempotencyKey ? { idempotencyKey } : {}) }).catch((error: unknown) => {
     logCloud("cloud.idle_cleanup_email_threw", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     return "failed" as const;
   });
   if (result === "failed") {
-    reportCloudFailure("cloud.idle_cleanup_email_failed", { instanceId: computer.instance_id, emailKind: kind });
     await logStep(env, computer, "failed", `email_${kind}`, now);
     captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "failed", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: "email_failed" }, computer.instance_id, now);
   }

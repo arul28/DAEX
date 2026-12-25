@@ -798,7 +798,9 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
   if (now - lastAlert < OWNER_ALERT_REPEAT_MS) return;
   await writeSetting(env, "owner_alert_at", String(now), now);
   const server = isProductionCloud(env) ? "" : ` (${cloudEnvironmentOf(env)})`;
-  await sendCloudEmail(env, { owner: true, subject: `DAEX Cloud${server} needs attention`, text: alerts.join("\n") });
+  const sent = await sendCloudEmail(env, { owner: true, subject: `DAEX Cloud${server} needs attention`, text: alerts.join("\n"), failure: { event: "cloud.owner_alert_not_sent" } });
+  // Given back when it didn't go out, so the next check tries again.
+  if (sent === "failed") await writeSetting(env, "owner_alert_at", String(lastAlert), now);
 }
 
 /**

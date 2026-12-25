@@ -465,8 +465,10 @@ async function tellOver(env: CloudEnv, account: Pick<AccountRow, "user_id">, ove
   const claim = await env.DB.prepare("update cloud_accounts set plan_over_told_at = ? where user_id = ? and plan_over_told_at is null")
     .bind(now, account.user_id).run();
   if ((claim.meta?.changes ?? 0) !== 1) return;
+  const failure = { event: "cloud.plan_over_not_told", meta: { userId: account.user_id, email: "failed" } };
   const sent = await sendCloudEmail(env, {
     userId: account.user_id,
+    failure,
     subject: `You have more DAEX Cloud computers than ${CLOUD_PLAN_SENTENCE_NAMES[over.planId]} allows`,
     text: [
       `Your account is on ${CLOUD_PLAN_SENTENCE_NAMES[over.planId]} now and you have more cloud computers than it allows.`,
@@ -480,7 +482,7 @@ async function tellOver(env: CloudEnv, account: Pick<AccountRow, "user_id">, ove
     return;
   }
   await env.DB.prepare("update cloud_accounts set plan_over_told_at = null where user_id = ? and plan_over_told_at = ?").bind(account.user_id, now).run();
-  reportCloudFailure("cloud.plan_over_not_told", { userId: account.user_id, email: sent });
+  if (sent === "skipped") reportCloudFailure(failure.event, { ...failure.meta, email: sent });
 }
 
 /* ---- Freeing a pick ---- */
