@@ -8498,7 +8498,7 @@ function parseCliArgs(argv: string[]): ParsedCli {
       options.socketPath = restoreNamedPipePath(requireValue(token.slice("--socket=".length), "--socket"));
       continue;
     }
-    if (command[0] === "chat" && command[1] === "wait-event" && WAIT_VALUE_FLAGS.has(token)) {
+    if ((CLI_COMMAND_ALIASES[command[0] ?? ""] ?? command[0]) === "chat" && command[1] === "wait-event" && WAIT_VALUE_FLAGS.has(token)) {
       command.push(token);
       pendingWaitValue = true;
       continue;

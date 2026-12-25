@@ -482,5 +482,141 @@ describe("one-shot chat event delivery", () => {
       },
     );
     expect(slowDeadlineWait.status).toBe("waiting");
+
+    // Mixed stale+fresh buffer during failed initial read rejects stale attempt 1 and matches fresh attempt 2;
+    // post-503 late stale attempt 1 is also rejected; post-deadline buffered event does not mask a 404.
+    const mixedBufferWait = await registry.arm(
+      { sessionId: "chat8", event: "github.workflow_run_completed", runId: "51820141760" },
+      {
+        repo,
+        readWorkflowRuns: async () => {
+          registry.signal({
+            event: "github.workflow_run_completed", at: new Date(Date.now() - 86_400_000).toISOString(),
+            repo, headRepo: repo, runId: "51820141760", runAttempt: 1, conclusion: "failure",
+          });
+          registry.signal({
+            event: "github.workflow_run_completed", at: new Date().toISOString(),
+            repo, headRepo: repo, runId: "51820141760", runAttempt: 2, conclusion: "success",
+          });
+          throw Object.assign(new Error("GitHub 503"), { status: 503 });
+        },
+      },
+    );
+    expect(mixedBufferWait.status).toBe("ready");
+    expect(mixedBufferWait.matchedRun?.runAttempt).toBe(2);
+    expect(mixedBufferWait.matchedRun?.conclusion).toBe("success");
+
+    const post503Wait = await registry.arm(
+      { sessionId: "chat8", event: "github.workflow_run_completed", runId: "51820141761" },
+      {
+        repo,
+        readWorkflowRuns: async () => { throw Object.assign(new Error("GitHub 503"), { status: 503 }); },
+      },
+    );
+    expect(post503Wait.status).toBe("waiting");
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date(Date.now() - 86_400_000).toISOString(),
+      repo, headRepo: repo, runId: "51820141761", runAttempt: 1, conclusion: "failure",
+    })).toBe(false);
+
+    await expect(registry.arm(
+      { sessionId: "chat8", event: "github.workflow_run_completed", runId: "51820141762", timeoutSeconds: 1 },
+      {
+        repo,
+        readWorkflowRuns: async () => {
+          registry.signal({
+            event: "github.workflow_run_completed", at: new Date(Date.now() + 1_100).toISOString(),
+            repo, headRepo: repo, runId: "51820141762", runAttempt: 1, conclusion: "success",
+          });
+          throw Object.assign(new Error("Not Found"), { status: 404 });
+        },
+      },
+    )).rejects.toThrow(/was not found/i);
+
+    // Same-millisecond sibling waits both match via their pre-arm delivery snapshot even when the first delivers before the second REST finishes.
+    let resolveSecondSibling!: (result: { runs: Array<{
+      runId: string; runAttempt: number; status: string; conclusion: string;
+      workflowName: string; branch: string; sha: string; repo: string; headRepo: string; updatedAt: string;
+    }> }) => void;
+    const siblingSnapshot = {
+      runId: "51820141763", runAttempt: 1, status: "completed", conclusion: "success",
+      workflowName: "CI", branch: "main", sha: fullSha, repo, headRepo: repo, updatedAt: new Date().toISOString(),
+    };
+    const sibling1Promise = registry.arm(
+      { sessionId: "chat9", event: "github.workflow_run_completed", runId: "51820141763", prompt: "sib-1" },
+      { repo, readWorkflowRuns: async () => ({ runs: [siblingSnapshot] }) },
+    );
+    const sibling2Promise = registry.arm(
+      { sessionId: "chat9", event: "github.workflow_run_completed", runId: "51820141763", prompt: "sib-2" },
+      { repo, readWorkflowRuns: () => new Promise(resolve => { resolveSecondSibling = resolve; }) },
+    );
+    const sibling1 = await sibling1Promise;
+    expect(sibling1.status).toBe("ready");
+    await vi.advanceTimersByTimeAsync(0); // Deliver sibling1 within the same frozen millisecond.
+    resolveSecondSibling({ runs: [siblingSnapshot] });
+    const sibling2 = await sibling2Promise;
+    expect(sibling2.status).toBe("ready");
+
+    // Slow SHA initial lookup defers expiry while in flight (preserving the original updatedAt deadline),
+    // falls back from narrowed workflow-file query when no eligible run matched, and surfaces truncation warnings.
+    const slowShaStart = Date.now();
+    let resolveSlowSha!: (result: { runs: Array<{
+      runId: string; runAttempt: number; status: string; conclusion: string;
+      workflowName: string; workflowPath: string; branch: string; sha: string; repo: string; headRepo: string; updatedAt: string;
+    }>; narrowedByWorkflowFile?: boolean; truncated?: boolean }) => void;
+    const shaCalls: Array<{ skipWorkflowFileQuery?: boolean }> = [];
+    const slowShaPromise = registry.arm(
+      { sessionId: "chat10", event: "github.workflow_run_completed", sha: fullSha, workflow: "CI.yml", timeoutSeconds: 1 },
+      {
+        repo,
+        readWorkflowRuns: async (q) => {
+          shaCalls.push({ skipWorkflowFileQuery: q.skipWorkflowFileQuery });
+          if (!q.skipWorkflowFileQuery) {
+            return await new Promise(resolve => { resolveSlowSha = resolve; });
+          }
+          return {
+            runs: [{
+              runId: "51820141765", runAttempt: 1, status: "completed", conclusion: "success",
+              workflowName: "CI.yml", workflowPath: ".github/workflows/deploy.yml", branch: "main", sha: fullSha,
+              repo, headRepo: repo, updatedAt: new Date(slowShaStart + 500).toISOString(),
+            }],
+            narrowedByWorkflowFile: false,
+          };
+        },
+      },
+    );
+    await vi.advanceTimersByTimeAsync(1_200);
+    resolveSlowSha({
+      runs: [{
+        runId: "51820141764", runAttempt: 1, status: "completed", conclusion: "skipped",
+        workflowName: "CI", workflowPath: ".github/workflows/CI.yml", branch: "main", sha: fullSha,
+        repo, headRepo: repo, updatedAt: new Date(slowShaStart + 400).toISOString(),
+      }],
+      narrowedByWorkflowFile: true,
+    });
+    const slowShaWait = await slowShaPromise;
+    expect(shaCalls).toEqual([{ skipWorkflowFileQuery: undefined }, { skipWorkflowFileQuery: true }]);
+    expect(slowShaWait.status).toBe("ready");
+    expect(slowShaWait.matchedRun?.runId).toBe("51820141765");
+
+    const truncatedShaWait = await registry.arm(
+      { sessionId: "chat11", event: "github.workflow_run_completed", sha: fullSha },
+      { repo, readWorkflowRuns: async () => ({ runs: [], truncated: true }) },
+    );
+    expect(truncatedShaWait.status).toBe("waiting");
+    expect(truncatedShaWait.warning).toMatch(/1,000 workflow runs/i);
+
+    // Reconcile avoids false truncation warning when 1,000 fetched runs already reach back past wait.createdAt.
+    registry.dispose();
+    const olderCreatedAt = new Date(Date.now() - 3_600_000).toISOString();
+    registry = createChatEventWaitRegistry({
+      db, projectId: "project", logger, changed() {}, deliver,
+      recoverWorkflowRuns: async () => ({ runs: [], truncated: true, oldestCreatedAt: olderCreatedAt }),
+    });
+    registry.start(null);
+    const nonTruncatedWait = await registry.arm({ sessionId: "chat12", event: "github.workflow_run_completed", branch: "main" }, { repo });
+    await registry.reconcile(repo, "cursor-2");
+    expect(registry.list({ sessionId: "chat12" })[0]?.id).toBe(nonTruncatedWait.id);
+    expect(registry.list({ sessionId: "chat12" })[0]?.warning).toBeUndefined();
   });
 });
