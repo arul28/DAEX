@@ -3788,7 +3788,10 @@ struct WorkSessionDestinationContent: View {
       onWorkProjectionTick: {
         guard !column.wrappedValue.isRemoteOnlyChat else { return }
         column.wrappedValue.refreshLiveLeadChildren()
-        guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else { return }
+        guard column.wrappedValue.shouldRefreshSessionRowFromLocalStore() else {
+          column.wrappedValue.refreshLeadStatusNoteFromLocalStore()
+          return
+        }
         Task { await column.wrappedValue.refreshSessionRowFromLocalStore() }
       },
       onProofProjectionTick: {
@@ -4859,6 +4862,7 @@ struct WorkSessionDestinationContent: View {
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
     chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
+    chatView.onOpenLeadThread = openLeadThread
     chatView.leadPromotion = leadPromotion
     chatView.onMakeLead = makeLead
     chatView.livePillStore = livePillStore
@@ -5300,7 +5304,13 @@ struct WorkSessionDestinationContent: View {
   /// its transcript started since the list last built.
   @MainActor
   func refreshLiveLeadChildren(fleetMachines: [MachineFleet.Machine]? = nil) {
-    guard (session ?? initialSession)?.lead != nil else { return }
+    guard (session ?? initialSession)?.lead != nil else {
+      // No longer a Lead: these rows would stay as they were and hide newer ones.
+      guard !liveLeadChildren.isEmpty else { return }
+      liveLeadChildren = [:]
+      refreshSubagentSnapshots()
+      return
+    }
     let known = effectiveChatChildRoster.childrenById
     let ids = Set(known.keys).union(subagentSnapshots.compactMap(workChatInfoChildSessionId))
     var next: [String: TerminalSessionSummary] = [:]
@@ -5447,7 +5457,19 @@ struct WorkSessionDestinationContent: View {
     guard let refreshed = try? await syncService.fetchSession(id: sessionId) else { return }
     if refreshed != session {
       session = refreshed
+      refreshLiveLeadChildren()
     }
+  }
+
+  /// A Lead's status line lands a moment after its turn ends, inside the idle
+  /// wait between row reads, and nothing may change after it.
+  @MainActor
+  func refreshLeadStatusNoteFromLocalStore() {
+    guard var row = session, row.lead != nil,
+          let stored = syncService.localSession(id: sessionId), stored.statusNote != row.statusNote
+    else { return }
+    row.statusNote = stored.statusNote
+    session = row
   }
 
   /// After a chat action: summary, session row and proof artifacts. The
@@ -5470,6 +5492,7 @@ struct WorkSessionDestinationContent: View {
       }
     } else if let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
       session = refreshedSession
+      refreshLiveLeadChildren()
     }
   }
 
@@ -5926,12 +5949,26 @@ struct WorkSessionDestinationContent: View {
   /// a nested one is listed nowhere but here. Tapping it opens it.
   @MainActor
   func handleSubagentSelection(_ snapshot: WorkSubagentSnapshot) async {
-    let childId = workChatInfoRosterChildId(snapshot, roster: effectiveChatChildRoster)
-      ?? workChatInfoChildSessionId(snapshot)
-    if let childId, openChildChat(childId) {
-      return
-    }
+    if openChildChat(of: snapshot) { return }
     toggleExpandedSubagentDetail(snapshot.taskId)
+  }
+
+  /// Opens the thread a Lead's footer names, or Chat Info on it when there is
+  /// no lane to route by.
+  @MainActor
+  func openLeadThread(_ snapshot: WorkSubagentSnapshot) {
+    if openChildChat(of: snapshot) { return }
+    Task { await openSubagentDetail(snapshot) }
+  }
+
+  /// Opens the child chat a snapshot stands for; false when it is not a chat
+  /// or there is no lane to route by.
+  @MainActor
+  private func openChildChat(of snapshot: WorkSubagentSnapshot) -> Bool {
+    guard let childId = workChatInfoRosterChildId(snapshot, roster: effectiveChatChildRoster)
+      ?? workChatInfoChildSessionId(snapshot)
+    else { return false }
+    return openChildChat(childId)
   }
 
   /// Opens a child chat the way `openParentSession()` opens the parent: one

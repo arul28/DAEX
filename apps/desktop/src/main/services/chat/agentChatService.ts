@@ -7454,7 +7454,7 @@ type ManagedChatSession = {
   sessionMetadataGenerationVersion: number;
   /** Revision of any persisted title write, including same-text user edits. */
   sessionMetadataTitleRevision: number;
-  /** Counts the person's messages that opened a Lead's turn: a status line written for an earlier one is dropped. */
+  /** Counts the person's messages a Lead read: a status line written for an earlier one is dropped. */
   leadAskRevision?: number;
   runtimeTitleAdopted: boolean;
   /** Set on a lane share move's chat until its first send (`withLaneShareMoveFirstSend`). */
@@ -31280,9 +31280,12 @@ export function createAgentChatService(args: {
     // some runtimes mark the chat idle just before they emit the `done` that
     // says the turn was stopped (Codex).
     if (lastTurnWasStopped(managed)) return;
+    const idleSinceAt = managed.session.idleSinceAt;
     // Behind the turn's own end, when that waits for the drive.
     setTimeout(() => storageOwed.run(() => {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
+      // The next turn already runs: its own end writes the line.
+      if (managed.session.status !== "idle" || managed.session.idleSinceAt !== idleSinceAt) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
       if (noteUpdatedAt) {
         const noteMs = Date.parse(noteUpdatedAt);
@@ -33971,22 +33974,26 @@ export function createAgentChatService(args: {
             storageOwed.run(() => leadAvatars.personWrote(managed.session.id));
           }
         }
+        // A Lead's status line tells of the work before this message. A steer
+        // emits several states: only the one that says the model read it counts,
+        // so a line the Lead writes after that stays.
+        if (
+          (decoratedEvent.steerId
+            ? steerReachedModel(decoratedEvent.deliveryState)
+            : !isDroppedSteerDeliveryState(decoratedEvent.deliveryState))
+          && isPersonAuthoredUserMessage(decoratedEvent.metadata)
+          && getSessionLead(managed.session.id)
+        ) {
+          managed.leadAskRevision = (managed.leadAskRevision ?? 0) + 1;
+          storageOwed.run(() => {
+            if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null, { recordUpdatedAt: false });
+          });
+        }
         if (!decoratedEvent.steerId) {
           // The message that opens the turn decides; a report or a wake that
           // later steers in does not take the person's ask away.
           managed.turnPersonTyped = personTyped;
           managed.turnAskHops = askHopsAfter(decoratedEvent.metadata);
-          // A Lead's status line tells of the work before this message.
-          if (
-            !isDroppedSteerDeliveryState(decoratedEvent.deliveryState)
-            && isPersonAuthoredUserMessage(decoratedEvent.metadata)
-            && getSessionLead(managed.session.id)
-          ) {
-            managed.leadAskRevision = (managed.leadAskRevision ?? 0) + 1;
-            storageOwed.run(() => {
-              if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null, { recordUpdatedAt: false });
-            });
-          }
         } else if (personTyped) {
           managed.turnPersonTyped = true;
         }
