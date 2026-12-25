@@ -23,6 +23,7 @@ import {
   npmInstallTime,
   npmSettingsChangeInstall,
   readSpareSlotMeta,
+  removeGitAdminDirSafe,
   removeStaleLockFile,
   STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
@@ -788,6 +789,57 @@ describe("a lock that another worker takes over", () => {
       try { fs.chmodSync(outsideFile7, 0o666); } catch { /* ignore */ }
       try { fs.chmodSync(path.join(root7, "old-quarantine", "trash-ro-file", "readonly.txt"), 0o666); } catch { /* ignore */ }
     }
+    vi.restoreAllMocks();
+
+    // 8. removeGitAdminDirSafe refuses when .git/worktrees is linked elsewhere, while deleting a real admin dir.
+    const root8 = tempDir();
+    const elsewhere8 = tempDir();
+    const gitDir8 = path.join(root8, ".git");
+    fs.mkdirSync(gitDir8, { recursive: true });
+    const outsideAdmin8 = path.join(elsewhere8, "worktrees", "ade-spare-1");
+    fs.mkdirSync(outsideAdmin8, { recursive: true });
+    fs.writeFileSync(path.join(outsideAdmin8, "keep.txt"), "keep");
+    createTestDirectoryLink(path.join(elsewhere8, "worktrees"), path.join(gitDir8, "worktrees"));
+    removeGitAdminDirSafe(gitDir8, "ade-spare-1");
+    expect(fs.readFileSync(path.join(outsideAdmin8, "keep.txt"), "utf8")).toBe("keep");
+    fs.unlinkSync(path.join(gitDir8, "worktrees"));
+    const realAdmin8 = path.join(gitDir8, "worktrees", "ade-spare-1");
+    fs.mkdirSync(realAdmin8, { recursive: true });
+    fs.writeFileSync(path.join(realAdmin8, "HEAD"), "abc\n");
+    removeGitAdminDirSafe(gitDir8, "ade-spare-1");
+    expect(fs.existsSync(realAdmin8)).toBe(false);
+
+    // 9. cloneEntryPreservingSymlinks with stillInPlace aborts mid-copy if destination parent is redirected.
+    const root9 = tempDir();
+    const elsewhere9 = tempDir();
+    const src9 = path.join(root9, "src");
+    fs.mkdirSync(src9, { recursive: true });
+    fs.writeFileSync(path.join(src9, "a.txt"), "from-src-a");
+    fs.writeFileSync(path.join(src9, "b.txt"), "from-src-b");
+    const slotParent9 = path.join(root9, "slot");
+    fs.mkdirSync(slotParent9, { recursive: true });
+    const dst9 = path.join(slotParent9, "node_modules");
+    const outsideSlot9 = path.join(elsewhere9, "slot");
+    fs.mkdirSync(path.join(outsideSlot9, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(outsideSlot9, "node_modules", "a.txt"), "keep-outside-a");
+    fs.writeFileSync(path.join(outsideSlot9, "node_modules", "b.txt"), "keep-outside-b");
+    const realCopyFile = nonAsarFs.promises.copyFile;
+    let swappedMidCopy = false;
+    vi.spyOn(nonAsarFs.promises, "copyFile").mockImplementation((async (...args: Parameters<typeof realCopyFile>) => {
+      const res = await realCopyFile(...args);
+      if (!swappedMidCopy) {
+        swappedMidCopy = true;
+        fs.renameSync(slotParent9, path.join(root9, "old-slot"));
+        createTestDirectoryLink(outsideSlot9, slotParent9);
+      }
+      return res;
+    }) as never);
+    await expect(
+      cloneEntryPreservingSymlinks(src9, dst9, { concurrency: 1, stillInPlace: () => true }),
+    ).rejects.toThrow("no longer at its own place");
+    expect(swappedMidCopy).toBe(true);
+    expect(fs.readFileSync(path.join(outsideSlot9, "node_modules", "a.txt"), "utf8")).toBe("keep-outside-a");
+    expect(fs.readFileSync(path.join(outsideSlot9, "node_modules", "b.txt"), "utf8")).toBe("keep-outside-b");
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {

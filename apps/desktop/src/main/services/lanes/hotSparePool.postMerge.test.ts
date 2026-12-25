@@ -877,18 +877,24 @@ describe("the record of a lane whose setup copies packages itself", () => {
     expect(refusedQuarantineRename).toBe(true);
     expect(fs.existsSync(target9)).toBe(false);
 
-    // 10. If rollback cannot vacate targetWorktreePath (both renames & quick rm fail), claimSpare throws
-    //     and stops without destroying a second healthy spare.
+    // 10. If rollback cannot vacate targetWorktreePath (both renames fail), claimSpare logs the
+    //     original claim_rollback, does NOT run blocking in-process `fs.promises.rm`, throws
+    //     occupiedTargetError (preserving original error as cause), and keeps the second spare intact.
     expect(await sub9Pool.warmSpare({ depRootsToClone: [], racyWaitMs: 0 })).toMatchObject({ warmed: true });
     expect(await sub9Pool.warmSpare({ depRootsToClone: [], racyWaitMs: 0 })).toMatchObject({ warmed: true });
     const target10 = path.join(sub9WorktreesDir, "lane-10-occupied");
-    const realRmPromises = fs.promises.rm;
+    const loggedEvents10: Array<{ event: string; meta?: Record<string, unknown> }> = [];
     const sub10Pool = createLaneHotSparePool({
       projectRoot: sub8.root,
       worktreesDir: sub9WorktreesDir,
       defaultBaseRef: "main",
       getConfig: () => ({ targetCount: 2 }),
-      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      logger: {
+        debug: () => {},
+        info: () => {},
+        warn: (event: string, meta?: Record<string, unknown>) => { loggedEvents10.push({ event, meta }); },
+        error: (event: string, meta?: Record<string, unknown>) => { loggedEvents10.push({ event, meta }); },
+      } as never,
       getFreeDiskBytesFn: async () => null,
       renameSyncFn: (src, dst) => {
         if (src === target10) {
@@ -899,27 +905,47 @@ describe("the record of a lane whose setup copies packages itself", () => {
       sleepFn: async () => {},
       defaultRacyWaitMs: 0,
     });
-    vi.spyOn(fs.promises, "rm").mockImplementation((async (...args: Parameters<typeof realRmPromises>) => {
-      if (String(args[0]) === target10) {
-        throw Object.assign(new Error("EBUSY rm held"), { code: "EBUSY" });
-      }
-      return realRmPromises(...args);
-    }) as never);
-    await expect(sub10Pool.claimSpare({
-      laneId: "00000010-2222-4222-8222-222222222222",
-      branchRef: "daex/lane-10-occupied",
-      startPoint: "main",
-      targetWorktreePath: target10,
-      branchPreexisted: false,
-      onClaimStep: async (step) => {
-        if (step === "advance_branch") throw new Error("forced claim failure");
-      },
-    })).rejects.toThrow(/EBUSY|vacate/i);
+    const rmSpy10 = vi.spyOn(fs.promises, "rm");
+    let caught10: unknown = null;
+    try {
+      await sub10Pool.claimSpare({
+        laneId: "00000010-2222-4222-8222-222222222222",
+        branchRef: "daex/lane-10-occupied",
+        startPoint: "main",
+        targetWorktreePath: target10,
+        branchPreexisted: false,
+        onClaimStep: async (step) => {
+          if (step === "advance_branch") throw new Error("forced claim failure");
+        },
+      });
+    } catch (err) {
+      caught10 = err;
+    }
     vi.restoreAllMocks();
+    expect(caught10).toBeInstanceOf(Error);
+    expect((caught10 as Error).message).toMatch(/EBUSY|vacate/i);
+    expect(((caught10 as Error & { cause?: unknown }).cause as Error | undefined)?.message).toBe("forced claim failure");
+    expect(rmSpy10).not.toHaveBeenCalled();
+    expect(loggedEvents10.some((e) => e.event === "lane.hot_spare.claim_rollback" && e.meta?.error === "forced claim failure")).toBe(true);
     // Second healthy spare must still survive untouched!
     const remainingSlots10 = fs.readdirSync(path.join(sub8.pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"));
     expect(remainingSlots10).toHaveLength(1);
     fs.rmSync(target10, { recursive: true, force: true });
+
+    // 11. Pre-existing occupied targetWorktreePath stops the slot loop before locking, leaving both spares intact.
+    expect(await sub9Pool.warmSpare({ depRootsToClone: [], racyWaitMs: 0 })).toMatchObject({ warmed: true });
+    const target11 = path.join(sub9WorktreesDir, "lane-11-preexisting");
+    fs.mkdirSync(target11, { recursive: true });
+    const res11 = await sub9Pool.claimSpare({
+      laneId: "00000011-2222-4222-8222-222222222222",
+      branchRef: "daex/lane-11-preexisting",
+      startPoint: "main",
+      targetWorktreePath: target11,
+      branchPreexisted: false,
+    });
+    expect(res11.hit).toBe(false);
+    expect(fs.readdirSync(path.join(sub8.pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"))).toHaveLength(2);
+    fs.rmSync(target11, { recursive: true, force: true });
   });
 
   it("keeps surviving spare during an in-flight claimSpare and protects active cross-process claim in Step 2b", async () => {
