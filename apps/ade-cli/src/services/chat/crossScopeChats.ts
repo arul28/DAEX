@@ -989,8 +989,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * Returns `null` only when absence is confirmed (no scope on disk without
    * open-blocked projects, or the discovered scope booted cleanly without the
    * row). Returns `undefined` when reachability is indeterminate (open-blocked
-   * project or transient boot error) so callers like `resolveParentAfterCall`
-   * can fail open instead of mistaking an unbootable scope for a deleted chat.
+   * project or transient boot error) so callers (`resolveParentAfterCall` failing
+   * open, `acceptRemoteCardAnswer` returning `"failed"`, and
+   * `respondToExternalChildPendingInput` throwing a retryable error) never
+   * mistake an unbootable scope for a deleted chat.
    */
   const locateChatBootingIfFound = async (
     sessionId: string,
@@ -1618,20 +1620,23 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       logger?.warn("cross_scope_chats.remote_card_answer_refused", { childSessionId: answer?.childSessionId ?? null });
       return "refused";
     }
-    const located = await locateChatBootingIfFound(answer.childSessionId);
-    if (located === undefined) return "failed";
-    if (!located?.runtime.agentChatService) return "parent_gone";
     const key = `${answer.childSessionId}\0${answer.childItemId}`;
     let responding = cardAnswersRunning.get(key);
     if (!responding) {
-      responding = located.runtime.agentChatService.respondToInput({
-        ...answer.response,
-        sessionId: answer.childSessionId,
-        itemId: answer.childItemId,
-      }).then(() => "delivered" as const);
-      cardAnswersRunning.set(key, responding);
-      const settled = () => { cardAnswersRunning.delete(key); };
-      responding.then(settled, settled);
+      const located = await locateChatBootingIfFound(answer.childSessionId);
+      if (located === undefined) return "failed";
+      if (!located?.runtime.agentChatService) return "parent_gone";
+      responding = cardAnswersRunning.get(key);
+      if (!responding) {
+        responding = located.runtime.agentChatService.respondToInput({
+          ...answer.response,
+          sessionId: answer.childSessionId,
+          itemId: answer.childItemId,
+        }).then(() => "delivered" as const);
+        cardAnswersRunning.set(key, responding);
+        const settled = () => { cardAnswersRunning.delete(key); };
+        responding.then(settled, settled);
+      }
     }
     try {
       // Still running is not taken: the agent can refuse it yet, so the parent keeps the card open.

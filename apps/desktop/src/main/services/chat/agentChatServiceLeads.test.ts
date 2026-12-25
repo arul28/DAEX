@@ -335,8 +335,10 @@ describe("DAEX Leads runtime contracts", () => {
       "Restore fixed.",
       finalAnswer,
     ]);
-    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
     const leadId = await createLead(service);
+    const liveNotified: string[] = [];
+    sessionService.notifyChanged = (id: string) => { liveNotified.push(id); };
     const childA = await createChild(service, leadId, "Pump");
     const childB = await createChild(service, leadId, "Restore");
 
@@ -942,8 +944,10 @@ describe("DAEX Leads runtime contracts", () => {
   it("redacts isSecret answers and omits non-accepted answers on external mirrored cards", async () => {
     const events: AgentChatEventEnvelope[] = [];
     mockClaudeReplies([]);
-    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
     const leadId = await createLead(service);
+    const liveNotified: string[] = [];
+    sessionService.notifyChanged = (id: string) => { liveNotified.push(id); };
     const plainChat = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
     const makeSecretRequest = (itemId: string) => ({
       requestId: itemId, itemId, source: "claude" as const, kind: "question" as const,
@@ -964,6 +968,10 @@ describe("DAEX Leads runtime contracts", () => {
 
     // Non-Lead parent rejects mirrored external cards.
     expect(sendOpen(plainChat.id, "ignored-1")).toBe(false);
+    // Live Lead resolving an unshown card still notifies so host-backed badges recompute without emitting a close envelope.
+    liveNotified.length = 0;
+    expect(sendResolved(leadId, "never-opened", "accepted")).toBe(false);
+    expect(liveNotified).toContain(leadId);
 
     // 1. receiveExternalChildPendingInput accepted: keeps public answer, drops isSecret answer.
     const itemAccepted = mirroredChildCardItemId("ext-child", "secret-1");
@@ -1429,8 +1437,11 @@ describe("DAEX Leads runtime contracts", () => {
         const unshownItemId = `ext-summary-only-${targetParent}`;
         const unshownReq = { ...extReq, requestId: unshownItemId, itemId: unshownItemId };
         externalLiveCards = [{ parentSessionId: targetParent, childSessionId: "remote-child-2", childProjectRoot: "", childItemId: unshownItemId, request: unshownReq }];
-        if (targetParent === coldExtLeadId) {
-          expect((await coldSvc.getSessionSummary(targetParent))?.pendingInputItemId).toBe(unshownItemId);
+        if (targetParent === coldExtLeadId) expect((await coldSvc.getSessionSummary(targetParent))?.pendingInputItemId).toBe(unshownItemId);
+        else {
+          // Drive cold Scout status to needsYou: true from activeMirroredCards before resolving unshownItemId.
+          coldSvc.receiveExternalChildPendingInput({ kind: "resolved", parentSessionId: targetParent, childSessionId: "remote-child-2", childItemId: "unrelated", resolution: "cancelled" });
+          await vi.waitFor(() => expect(botStatuses.at(-1)?.needsYou).toBe(true));
         }
         externalLiveCards = [];
         coldNotified.length = 0;
@@ -1438,9 +1449,8 @@ describe("DAEX Leads runtime contracts", () => {
         expect(coldSvc.receiveExternalChildPendingInput({ kind: "resolved", parentSessionId: targetParent, childSessionId: "remote-child-2", childItemId: unshownItemId, resolution: "accepted" })).toBe(false);
         expect(eventsOf(coldEvents, targetParent, "pending_input_resolved")).toHaveLength(resolvedCountBefore);
         expect(coldNotified).toContain(targetParent);
-        if (targetParent === coldExtLeadId) {
-          expect((await coldSvc.getSessionSummary(targetParent))?.pendingInputItemId).toBeUndefined();
-        }
+        if (targetParent === coldExtLeadId) expect((await coldSvc.getSessionSummary(targetParent))?.pendingInputItemId).toBeUndefined();
+        else await vi.waitFor(() => expect(botStatuses.at(-1)?.needsYou).toBe(false));
       }
     } finally {
       unsubBotStatus();

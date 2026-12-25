@@ -12,6 +12,7 @@ import { MachineNotFoundError } from "../account/machineBridge";
 import {
   childWakeToken,
   configureExternalChatStore,
+  isChildCardNotWaitingError,
   movedChatOfDeletedCopy,
   rememberChildWakeToken,
   rememberExternalChat,
@@ -69,6 +70,10 @@ function setup(options: {
   deliverRemoteCard?: CrossScopeChatsDeps["deliverRemoteCard"];
   callRemote?: CrossScopeChatsDeps["callRemote"];
   cancelCloudLaunch?: CrossScopeChatsDeps["cancelCloudLaunch"];
+  onDeleteParents?: CrossScopeChatsDeps["onDeleteParents"];
+  projects?: Array<{ projectId: string; rootPath: string }>;
+  isOpenBlocked?: (projectId: string) => boolean;
+  scopeGet?: () => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }>;
   logger?: CrossScopeChatsDeps["logger"];
   stateDir?: string;
   ownerId?: string;
@@ -77,13 +82,13 @@ function setup(options: {
   const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));
   if (!options.stateDir) dirs.push(stateDir);
   configureExternalChatStore(path.join(stateDir, "external-chats.json"));
-  const scopeGet = vi.fn(async () => ({ runtime: options.project?.runtime ?? fakeRuntime([]).runtime }));
+  const scopeGet = vi.fn(options.scopeGet ?? (async () => ({ runtime: options.project?.runtime ?? fakeRuntime([]).runtime })));
   const service = createCrossScopeChats({
-    projectRegistry: { list: () => [{ projectId: "project-b", rootPath: "/projects/b" }] },
+    projectRegistry: { list: () => options.projects ?? [{ projectId: "project-b", rootPath: "/projects/b" }] },
     scopeRegistry: {
       get: scopeGet,
       getIfBooted: () => (options.project ? Promise.resolve({ runtime: options.project.runtime }) : null),
-      isOpenBlocked: () => false,
+      isOpenBlocked: options.isOpenBlocked ?? (() => false),
     },
     personalChatScope: options.personal
       ? {
@@ -102,6 +107,7 @@ function setup(options: {
     deliverRemoteCard: options.deliverRemoteCard ?? null,
     callRemote: options.callRemote ?? null,
     cancelCloudLaunch: options.cancelCloudLaunch ?? null,
+    ...(options.onDeleteParents ? { onDeleteParents: options.onDeleteParents } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
     stateDir,
     ...(options.ownerId ? { ownerId: options.ownerId } : {}),
@@ -1441,46 +1447,51 @@ describe("cross-scope chat wakes", () => {
     expect(reloaded.service.countActiveRemoteChildren("lead-del")).toBe(3);
   });
 
-  it("fails retryably on indeterminate child scope without dropping cards, and prunes cards on non-cascade delete", async () => {
+  it("fails retryably on open-blocked or unbootable child scopes without dropping cards, and prunes cards on non-cascade delete", async () => {
     const onDeleteParents = vi.fn();
     const cancelCloudLaunch = vi.fn();
-    const { stateDir } = setup({});
-    const blockedRoot = path.join(stateDir, "blocked-proj");
-    fs.mkdirSync(blockedRoot, { recursive: true });
-    const blockedService = createCrossScopeChats({
-      stateDir,
-      projectRegistry: { list: () => [{ projectId: "project-blocked", rootPath: blockedRoot }] },
-      scopeRegistry: {
-        getIfBooted: () => null,
-        get: async () => { throw new Error("scope blocked"); },
-        isOpenBlocked: (id) => id === "project-blocked",
-      },
-      personalChatScope: null,
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    let blocked = true;
+    const { service, stateDir } = setup({
+      projects: [{ projectId: "project-b", rootPath: "/projects/b" }],
+      isOpenBlocked: (id) => blocked && id === "project-b",
+      scopeGet: async () => { throw new Error("disk busy"); },
       onDeleteParents,
       cancelCloudLaunch,
+      logger,
     });
     const req = { requestId: "req-b", itemId: "item-b", source: "claude", kind: "approval", blocking: true, canProceedWithoutAnswer: false } as never;
     rememberChildWakeToken("child-b", "tok-b");
-    blockedService.router.mirrorChildPendingInput?.({
-      kind: "open", parentSessionId: "lead-keep", childSessionId: "child-b", childProjectRoot: blockedRoot, childItemId: "item-b",
+    service.router.mirrorChildPendingInput?.({
+      kind: "open", parentSessionId: "lead-keep", childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-b",
       eventKind: "tool_call", description: "Approve?", request: req,
     });
-    expect(await blockedService.acceptRemoteWake({
-      wakeToken: "tok-b", cardAnswer: { childSessionId: "child-b", childItemId: "item-b", response: { decision: "accept" } },
-    })).toBe("failed");
-    await expect(blockedService.router.respondToExternalChildPendingInput?.({
-      childSessionId: "child-b", childProjectRoot: blockedRoot, childItemId: "item-b", response: { sessionId: "child-b", itemId: "item-b", decision: "accept" },
-    })).rejects.toThrow(/couldn't reach that chat's project right now/i);
-    expect(blockedService.router.collectExternalChildPendingInputs?.("lead-keep")).toHaveLength(1);
+    for (const nextBlocked of [true, false]) {
+      blocked = nextBlocked;
+      if (blocked) {
+        expect(await service.acceptRemoteWake({
+          wakeToken: "tok-b", cardAnswer: { childSessionId: "child-b", childItemId: "item-b", response: { decision: "accept" } },
+        })).toBe("failed");
+      }
+      const err = await service.router.respondToExternalChildPendingInput?.({
+        childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-b",
+        response: { sessionId: "child-b", itemId: "item-b", decision: "accept" },
+      }).then(() => null, (caught: unknown) => caught);
+      expect(err).toBeInstanceOf(Error);
+      expect(isChildCardNotWaitingError(err)).toBe(false);
+    }
+    expect(logger.warn).toHaveBeenCalledWith("cross_scope_chats.locate_boot_failed", expect.objectContaining({ projectId: "project-b" }));
+    expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toHaveLength(1);
 
-    blockedService.recordRemoteChild({
-      parentChatSessionId: "lead-keep", parentScope: { kind: "project", projectId: "project-blocked" },
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-keep", parentScope: { kind: "project", projectId: "project-b" },
       childSessionId: "cloud-prov-1", machineKey: null, machineName: "DAEX Cloud", cloud: true, wakeToken: "tok-cloud-prov-1",
     });
-    blockedService.router.pruneMirroredCardsForDeletedParents?.(["lead-keep"]);
-    expect(blockedService.router.collectExternalChildPendingInputs?.("lead-keep")).toEqual([]);
-    expect(blockedService.countActiveRemoteChildren("lead-keep")).toBe(1);
+    service.router.pruneMirroredCardsForDeletedParents?.(["lead-keep"]);
+    expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toEqual([]);
+    expect(service.countActiveRemoteChildren("lead-keep")).toBe(1);
     expect(onDeleteParents).not.toHaveBeenCalled();
     expect(cancelCloudLaunch).not.toHaveBeenCalled();
+    void stateDir;
   });
 });
