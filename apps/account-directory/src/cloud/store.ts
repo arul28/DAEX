@@ -1288,16 +1288,21 @@ export function freeWakeStatements(env: CloudDb, computer: ComputerRow, closedAt
     `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds, ...window.binds));
 }
 
+/** How long an owed delete's free time may run before the meter would start again: never in practice (it is reported long before). */
+const DELETE_OWED_FREE_MS = 365 * 86_400_000;
+
 /**
  * A computer whose delete the person asked for but the provider refused (a
  * launch's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
- * the reconcile agree. Empty when nothing is metered.
+ * the reconcile agree. Empty when nothing is metered: one still starting opens
+ * its stretch free (`statusChangeStatements`).
  */
-export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number, until: number): D1PreparedStatement[] {
+export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number): D1PreparedStatement[] {
   if (computer.awake_since == null) return [];
+  const until = at + DELETE_OWED_FREE_MS;
   const guard = statusGuard(computer);
   const statements = [
     ...settleStatements(env, computer, at, guard),
@@ -1410,6 +1415,12 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     if (!freeWakeNotUse) computer.last_awake_at = now;
   } else if (!wasMetered && nextMetered) {
     computer.awake_since = now;
+    if (computer.mac_delete_after_save_at != null) {
+      // Deleted for the person while it started: it charges nothing until its delete closes it.
+      computer.awake_since = now + DELETE_OWED_FREE_MS;
+      computer.free_wake_started_at = now;
+      computer.free_wake_until = computer.awake_since;
+    }
     computer.last_awake_at = now;
     computer.delete_warned_7d_at = null;
     computer.delete_warned_1d_at = null;

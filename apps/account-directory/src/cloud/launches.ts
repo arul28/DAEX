@@ -121,7 +121,7 @@ import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readU
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
 import { finishAfterSteps, markSql, runAfterSteps, setMarkFacts, type AfterSteps } from "./computerDeleteAfter";
-import { DELETE_OWED_FREE_MS, providerCodeOf, stopOwedComputer, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
+import { providerCodeOf, stopOwedComputer, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
 import { macReaches } from "./macSwitch";
 import { markKeepLaneStatement, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import type { ServerGitCheck } from "./accountVault";
@@ -2761,7 +2761,7 @@ async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row: Launc
   const fresh = computer.mac_delete_after_save_at == null;
   await env.DB.batch([
     // Only one not marked yet starts its free time: a cancel sent again finds it marked.
-    ...(fresh ? deleteOwedMeterStatements(env, computer, now, now + DELETE_OWED_FREE_MS) : []),
+    ...(fresh ? deleteOwedMeterStatements(env, computer, now) : []),
     env.DB.prepare(`
       update cloud_computers set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?), mac_delete_after_save_json = coalesce(mac_delete_after_save_json, ?)
       where instance_id = ? and user_id = ? and deleted_at is null
@@ -2772,20 +2772,21 @@ async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row: Launc
 }
 
 /**
- * Whether an owed delete still may go: for a cancelled launch, its launch is
- * still cancelled and was never a keep and the computer is still that launch's
- * (`request_id` cleared on keep); for a borrowed runner whose owner went, the
- * computer is still that chat's runner in `cloud_chat_runners`.
+ * Whether an owed delete still may go. For a launch: it was cancelled, or was a
+ * borrowed computer's and failed (its delete is owed as well: `handleRunnerStart`,
+ * `leftByCancel`), it was never a keep, and the computer is still that launch's
+ * (`request_id` cleared on keep). For a borrowed computer whose chat went: it is
+ * still that chat's in `cloud_chat_runners`. One deleted itself (`asked`) always goes.
  */
 async function deleteStillOwed(env: CloudEnv, computer: ComputerRow, owed: DeleteOwed): Promise<boolean> {
   if (owed.launchId != null) {
     if (!launchOwnsComputer(computer, owed.launchId)) return false;
     const launch = await env.DB.prepare(`
-      select 1 as owed from cloud_launches where launch_id = ? and user_id = ? and state = 'cancelled' and coalesce(error, '') <> ?
+      select 1 as owed from cloud_launches where launch_id = ? and user_id = ? and (state = 'cancelled' or (state = 'failed' and kind = 'runner')) and coalesce(error, '') <> ?
     `).bind(owed.launchId, computer.user_id, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT).first<{ owed: number }>();
     return launch != null;
   }
-  return owed.runnerChatId != null && await isBorrowedBy(env, computer, owed.runnerChatId);
+  return owed.asked === true || owed.runnerChatId != null && await isBorrowedBy(env, computer, owed.runnerChatId);
 }
 
 /** An owed delete that may not go any more: the computer is the person's again, and its meter runs from now. */
@@ -2834,7 +2835,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
     `).bind(UNJOINED_PER_TICK).all<ComputerRow>(),
   ]);
   for (const computer of [...(macs.results ?? []), ...(owedRows.results ?? [])]) {
-    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; runnerChatId?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
+    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; runnerChatId?: unknown; asked?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
     // What the delete that marked it runs once the computer is gone (a Mac's or a borrowed computer's) runs here, once.
     const after = why?.after && typeof why.after === "object" ? why.after as AfterSteps : null;
     const args = {
@@ -2848,6 +2849,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
           owed: true,
           launchId: typeof why.launchId === "string" ? why.launchId : null,
           ...(typeof why.runnerChatId === "string" ? { runnerChatId: why.runnerChatId } : {}),
+          ...(why.asked === true ? { asked: true as const } : {}),
           tries: typeof why.tries === "number" ? why.tries : 1,
           code: "",
           triedAt: now,

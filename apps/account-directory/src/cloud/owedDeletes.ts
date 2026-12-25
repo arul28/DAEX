@@ -10,19 +10,20 @@
  */
 
 import { isMacRow, macStoppedForDelete, type MacDeleteAfterSave } from "./macProvider";
-import { isMeteredStatus } from "./plans";
+import { isRestingStatus } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
-import { ComputerCloseError, deleteComputer, logCloud, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow } from "./store";
+import { ComputerCloseError, deleteComputer, deleteOwedMeterStatements, logCloud, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow } from "./store";
 
-/** How long an owed delete's free time may run before the meter would start again: never in practice (it is reported long before). */
-export const DELETE_OWED_FREE_MS = 365 * 86_400_000;
 /** Failed tries after which an owed delete is reported, then every `DELETE_OWED_REPORT_EVERY` more (one try a tick, a minute). */
 const DELETE_OWED_REPORT_AFTER = 10;
 const DELETE_OWED_REPORT_EVERY = 60;
 const DELETE_OWED_STOP_REASON = "delete_owed";
 
-/** Who and why, what runs once it is gone (`after`), and who owes it: `launchId` for a cancelled launch, `runnerChatId` for a borrowed computer. */
-export type DeleteOwed = MacDeleteAfterSave & { owed: true; launchId: string | null; runnerChatId?: string; tries: number; code: string; triedAt: number };
+/**
+ * Who and why, what runs once it is gone (`after`), and who owes it: `launchId` for a cancelled launch, `runnerChatId`
+ * for a borrowed computer. `asked`: that computer was deleted itself, not with its chat, so it goes whoever holds it.
+ */
+export type DeleteOwed = MacDeleteAfterSave & { owed: true; launchId: string | null; runnerChatId?: string; asked?: true; tries: number; code: string; triedAt: number };
 
 export const providerCodeOf = (error: unknown): string => error instanceof CloudProviderError ? error.code : error instanceof Error ? error.name : "unknown";
 
@@ -34,7 +35,8 @@ export const providerCodeOf = (error: unknown): string => error instanceof Cloud
  * computer charges nothing either way, and the next tick tries again.
  */
 export async function stopOwedComputer(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, now: number): Promise<void> {
-  if (!isMeteredStatus(computer.status)) return;
+  // One that still starts is stopped too, or it finishes its start and runs until the provider takes the delete.
+  if (isRestingStatus(computer.status)) return;
   try {
     const status = await provider.stopInstance(computer.instance_id, DELETE_OWED_STOP_REASON);
     if (isMacRow(computer)) return;
@@ -68,6 +70,10 @@ export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, comp
   const tries = owed.tries + 1;
   const facts = { launchId: owed.launchId, runnerChatId: owed.runnerChatId ?? null, instanceId: computer.instance_id, tries };
   try {
+    // A tick that read the row before its mark can open the meter after it: that stretch is free too.
+    if (computer.awake_since != null && computer.awake_since <= now) {
+      await env.DB.batch(deleteOwedMeterStatements(env, computer, computer.awake_since));
+    }
     await deleteComputer(env, provider, computer, why, now);
     logCloud("cloud.delete_owed_done", facts);
     return true;
