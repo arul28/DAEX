@@ -4128,12 +4128,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           pendingHydratedRevalidationIdsRef.current.add(targetId);
           carriedRows.push(carried);
         }
-        if (carriedRows.length > 0 || wakeSwaps.size > 0) {
-          // Hold downstream grid pruning in this same commit until the carried
-          // rows and remapped grid sets land in the next render.
-          wakeCarryPendingRef.current = true;
-        }
         if (carriedRows.length > 0) {
+          // Hold downstream grid pruning in this same commit until the carried
+          // rows land in `sessionsById` on the next render (which re-runs this
+          // effect and clears the hold).
+          wakeCarryPendingRef.current = true;
           setHostSessions((prev) => carriedRows.reduce((acc, row) => upsertSessionByStartedAt(acc, row), prev));
           scheduleBackgroundRefresh(20);
         }
@@ -4259,7 +4258,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [appStore, boundRemoteTargetId, gridSets, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
