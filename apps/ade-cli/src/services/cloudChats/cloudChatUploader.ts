@@ -26,7 +26,9 @@ import {
 } from "../../../../desktop/src/shared/cloudSavedChats";
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
-import { redactedWorkGroup, type SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
+import { redactedSessionLead } from "../../../../desktop/src/shared/lead";
+import type { TerminalSessionSummary } from "../../../../desktop/src/shared/types";
+import { redactedWorkGroup } from "../../../../desktop/src/shared/workGroups";
 
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
@@ -51,11 +53,11 @@ const SENSITIVE_KEY = /^(?:api[_-]?key|secret|token|password|authorization)$/i;
  * `rowStale`: the chat's title, status or lane name changed after its last part; the next upload sends the row even with no new text.
  * `settings`: the composer settings the saved row last carried (`settingsKey`), so a setting changed with no turn after it still reaches the copy before a rest.
  * `marks`: the pin and snooze the saved row last carried (`marksKey`), sent again before a rest when they changed.
- * `group`: the Workstream Group the saved row last carried (`groupKey`), sent again before a rest when it changed.
+ * `group`, `lead`: the Workstream Group and the Lead role the saved row last carried (`groupKey`, `leadKey`), sent again before a rest when they changed.
  * `laneColor`: the lane color the saved row last carried, so a lane recolored (or a copy saved before rows carried it) gets its row again before a rest.
  * `generation`: counts the server copies this chat started over (`deleteAndRestart`): what went with an earlier copy (its proof) went with its delete.
  */
-type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
+type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; lead?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
 
 /** The settings of a row as one comparable string; "" when it has none. */
 function settingsKey(row: CloudSavedChatRowInput): string {
@@ -70,6 +72,23 @@ function marksKey(row: CloudSavedChatRowInput): string {
 /** The Workstream Group of a row as one comparable string; "" when it is in none. */
 function groupKey(row: Pick<CloudSavedChatRowInput, "workGroup">): string {
   return row.workGroup ? JSON.stringify(row.workGroup) : "";
+}
+
+/** The Lead role of a row as one comparable string; "" when it is no Lead. */
+function leadKey(row: Pick<CloudSavedChatRowInput, "lead">): string {
+  return row.lead ? JSON.stringify(row.lead) : "";
+}
+
+/** What the saved row has now, after an upload of `row` as part `seq`. */
+function noteRowSent(entry: Entry, seq: number, row: CloudSavedChatRowInput): void {
+  entry.seq = seq;
+  entry.laneId = row.laneId;
+  entry.settings = settingsKey(row);
+  entry.marks = marksKey(row);
+  entry.group = groupKey(row);
+  entry.lead = leadKey(row);
+  entry.laneColor = row.laneColor ?? null;
+  entry.settledAt = row.settledAt ?? null;
 }
 
 /**
@@ -145,8 +164,8 @@ export type CloudChatUploader = {
   noteTurnEnded(sessionId: string, turnStatus?: string): void;
   /** The chat's name changed (a title set after its turn ended): its saved copy gets the new row. */
   noteRowChanged(sessionId: string): void;
-  /** The chat's row was written while the computer is on: its saved copy gets the new row when its Workstream Group is another one than the copy has. */
-  noteWorkGroup(sessionId: string, group: SessionWorkGroup | null): void;
+  /** The chat's row was written while the computer is on: its saved copy gets the new row when its Workstream Group or its Lead role is another one than the copy has. */
+  noteFiling(sessionId: string, session: Pick<TerminalSessionSummary, "workGroup" | "lead">): void;
   /** When a client made the newest edit done here to a CLI or shell; undefined when none was. */
   sessionEditedAt(sessionId: string): number | undefined;
   /** A chat was deleted: its copy goes too. */
@@ -765,15 +784,9 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         persist();
         return sent;
       }
-      entry.seq = seq;
+      noteRowSent(entry, seq, row);
       entry.offset = delta.nextOffset;
       entry.dirty = delta.more || rowIsStale(entry);
-      entry.laneId = row.laneId;
-      entry.settings = settingsKey(row);
-      entry.marks = marksKey(row);
-      entry.group = groupKey(row);
-      entry.laneColor = row.laneColor ?? null;
-      entry.settledAt = row.settledAt ?? null;
       persist();
       sent = true;
       if (partCitesProof(delta.text)) noteCitedProof(sessionId);
@@ -819,14 +832,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       persist();
       return false;
     }
-    entry.seq = seq;
+    noteRowSent(entry, seq, row);
     entry.dirty = rowIsStale(entry);
-    entry.laneId = row.laneId;
-    entry.settings = settingsKey(row);
-    entry.marks = marksKey(row);
-    entry.group = groupKey(row);
-    entry.laneColor = row.laneColor ?? null;
-    entry.settledAt = row.settledAt ?? null;
     persist();
     return true;
   }
@@ -1040,8 +1047,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       // A pin or snooze the copy doesn't show yet, and a chat of the main checkout filed under the computer's lane.
       const marksChanged = marksKey(row) !== (entry.marks ?? "");
       const laneChanged = Boolean(row.laneId) && row.laneId !== entry.laneId;
-      const groupChanged = groupKey(row) !== (entry.group ?? "");
-      if (!colorChanged && !settleChanged && !marksChanged && !groupChanged && !laneChanged && entry.settings !== undefined && key === entry.settings) return;
+      const filingChanged = groupKey(row) !== (entry.group ?? "") || leadKey(row) !== (entry.lead ?? "");
+      if (!colorChanged && !settleChanged && !marksChanged && !filingChanged && !laneChanged && entry.settings !== undefined && key === entry.settings) return;
       entry.rowStale = true;
       entry.dirty = true;
       marked.push(sessionId);
@@ -1148,11 +1155,13 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       persist();
       void schedule(sessionId);
     },
-    noteWorkGroup(sessionId, group) {
+    noteFiling(sessionId, session) {
       const entry = state.chats[sessionId];
       if (disposed || !entry || entry.seq < 1) return;
-      // While an upload runs, `entry.group` is not what the copy gets: the row goes again.
-      if (!running.has(sessionId) && groupKey({ workGroup: redactedWorkGroup(group, deps.redactSecrets) }) === (entry.group ?? "")) return;
+      const sameFiling = () => groupKey({ workGroup: redactedWorkGroup(session.workGroup, deps.redactSecrets) }) === (entry.group ?? "")
+        && leadKey({ lead: redactedSessionLead(session.lead, deps.redactSecrets) }) === (entry.lead ?? "");
+      // While an upload runs, `entry` is not what the copy gets: the row goes again.
+      if (!running.has(sessionId) && sameFiling()) return;
       uploader.noteRowChanged(sessionId);
     },
     sessionEditedAt: (sessionId) => (disposed ? undefined : state.editedSessions?.[sessionId]),

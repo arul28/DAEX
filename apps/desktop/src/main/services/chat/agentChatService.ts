@@ -74238,6 +74238,8 @@ export function createAgentChatService(args: {
     title: string | null;
     /** The group its saved copy has; null: none. Undefined: the copy doesn't say, so the capsule's. */
     workGroup?: SessionWorkGroup | null;
+    /** The Lead role its saved copy has. */
+    lead?: SessionLeadConfig | null;
     /** The saved transcript, oldest first, each with its saved `sequence`. */
     envelopes: AgentChatEventEnvelope[];
     /** The fork capsule saved at rest; null replays the transcript. */
@@ -74293,6 +74295,9 @@ export function createAgentChatService(args: {
     // kept-lane move counts a chat whose row is here as restored. Only the
     // row: the saved copy is the chat's one full history, so it stays.
     try {
+      // Still the Lead it was: not a new one, so nothing is drawn or counted. A row that was here keeps its own role.
+      const lead = reused || restoreArgs.identity ? null : normalizeSessionLeadConfig(restoreArgs.lead);
+      if (lead) sessionService.setLead(sessionId, lead);
       return await finishSavedCloudChatRestore(session, restoreArgs, { sessionId, provider, descriptor, capsule, handoffId, reused });
     } catch (error) {
       if (!reused) {

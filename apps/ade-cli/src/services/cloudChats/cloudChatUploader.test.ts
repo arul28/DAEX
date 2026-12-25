@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudSavedChatRowInput } from "../../../../desktop/src/shared/cloudSavedChats";
+import { normalizeSessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import { createCloudChatUploader, savedSessionEditedAt } from "./cloudChatUploader";
 
 const dirs: string[] = [];
@@ -22,7 +23,8 @@ describe("the saved copy of a cloud chat", () => {
     let title = "";
     let settings: CloudSavedChatRowInput["settings"] = { reasoningEffort: "high" };
     let workGroup: CloudSavedChatRowInput["workGroup"] = null;
-    const puts: Array<{ url: string; text: string; title: string | null; settings?: unknown; workGroup?: unknown }> = [];
+    let lead: CloudSavedChatRowInput["lead"] = null;
+    const puts: Array<{ url: string; text: string; title: string | null; settings?: unknown; workGroup?: unknown; lead?: unknown }> = [];
     let duringPut: (() => void) | null = null;
     const uploader = createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
@@ -31,12 +33,12 @@ describe("the saved copy of a cloud chat", () => {
       directoryBaseUrl: () => "https://account.test",
       getAccessToken: async () => "token",
       getMachineKey: () => "machine1",
-      readChatRow: async () => ({ title, laneId: "lane1", laneName: "lane", status: "idle", settings, workGroup } as CloudSavedChatRowInput),
+      readChatRow: async () => ({ title, laneId: "lane1", laneName: "lane", status: "idle", settings, workGroup, lead } as CloudSavedChatRowInput),
       flushTranscript: async () => {},
       redactSecrets: (text) => text,
       fetch: (async (url: string, init?: RequestInit) => {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { text: string; row: { title: string | null; settings?: unknown; workGroup?: unknown } };
-        puts.push({ url, text: body.text, title: body.row.title, settings: body.row.settings, workGroup: body.row.workGroup });
+        const body = JSON.parse(String(init?.body ?? "{}")) as { text: string; row: { title: string | null; settings?: unknown; workGroup?: unknown; lead?: unknown } };
+        puts.push({ url, text: body.text, title: body.row.title, settings: body.row.settings, workGroup: body.row.workGroup, lead: body.row.lead });
         duringPut?.();
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }) as typeof fetch,
@@ -88,10 +90,21 @@ describe("the saved copy of a cloud chat", () => {
     expect(puts.slice(5).map((put) => put.workGroup)).toEqual([{ id: "wg-1", name: "Group" }, null]);
 
     // Awake, a group change is sent when it is made; any other write to the row sends nothing.
-    uploader.noteWorkGroup(sessionId, null);
+    uploader.noteFiling(sessionId, { workGroup: null });
     workGroup = { id: "wg-2", name: "Other" };
-    uploader.noteWorkGroup(sessionId, workGroup);
+    uploader.noteFiling(sessionId, { workGroup });
     await vi.waitFor(() => expect(puts.slice(7).map((put) => put.workGroup)).toEqual([workGroup]));
+
+    // Made a DAEX Lead while awake, then demoted at the rest: the copy that shows while the computer sleeps has both.
+    lead = normalizeSessionLeadConfig({ promotedAt: "2026-12-25T17:00:00.000Z", avatar: { color: "#336699" } })!;
+    uploader.noteFiling(sessionId, { workGroup, lead });
+    await vi.waitFor(() => expect(puts.slice(8).map((put) => put.lead)).toEqual([lead]));
+    uploader.noteFiling(sessionId, { workGroup, lead });
+    const made = lead;
+    lead = null;
+    await uploader.uploadPending(5_000);
+    await uploader.uploadPending(5_000);
+    expect(puts.slice(8).map((put) => put.lead)).toEqual([made, null]);
     uploader.dispose();
   });
 
