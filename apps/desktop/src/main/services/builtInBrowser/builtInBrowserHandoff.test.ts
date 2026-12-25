@@ -536,7 +536,7 @@ describe("built-in browser — agents beside the person", () => {
     }
   });
 
-  it.each<[string, (service: ReturnType<typeof attachedService>["service"], tabId: string) => void]>([
+  it.each<[string, (service: ReturnType<typeof attachedService>["service"], tabId: string) => unknown]>([
     ["attached it to a draft with no chat yet", (service, tabId) => service.handTabToChat({ tabId, chatSessionId: null })],
     ["kept it", (service, tabId) => service.keepTab({ tabId })],
     ["gave it to a chat whose lane is gone since", (service, tabId) => {
@@ -555,12 +555,18 @@ describe("built-in browser — agents beside the person", () => {
       service.claim({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
       service.startHandoff({ tabId, laneId: "lane-9", chatSessionId: "chat-9", reason: "sign in" });
     }],
+    ["kept it during its sign-in and never handed it back", async (service, tabId) => {
+      vi.useFakeTimers();
+      service.startHandoff({ agentCaller: true, tabId, reason: "sign in", timeoutMs: 60_000 });
+      service.keepTab({ tabId });
+      await vi.advanceTimersByTimeAsync(61_000);
+    }],
   ])("stops an outside app's commands on its tab once the person %s", async (_how, take) => {
     const { service } = attachedService();
     const app = { agentCaller: true };
     try {
       const { targetTabId } = await service.navigate({ ...app, url: "https://app.test/1" });
-      take(service, targetTabId!);
+      await take(service, targetTabId!);
       await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
       const next = await service.navigate({ ...app, url: "https://app.test/2" });
       expect(next.targetTabId).not.toBe(targetTabId);

@@ -906,6 +906,8 @@ type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {
   timer: ReturnType<typeof setTimeout> | null;
   /** Resolved by whichever path ends the handoff, so `waitForHandoff` can block. */
   waiters: Set<(outcome: { endedBy: BuiltInBrowserHandoffEndedBy; durationMs: number }) => void>;
+  /** The person loaded a page here or kept the tab: with no hand-back it stays theirs. */
+  takenByPerson: boolean;
 };
 
 type BrowserPendingNetworkRequest = {
@@ -3186,6 +3188,11 @@ function createBuiltInBrowserWindowService(args: {
     outsideAppTabs.delete(tab);
     if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
   };
+  /** The person made the tab theirs. During a sign-in that waits for its end: after a hand-back the app goes on there. */
+  const takeForPerson = (tab: BrowserTabState): void => {
+    if (tab.handoff) tab.handoff.takenByPerson = true;
+    else takeFromOutsideApp(tab);
+  };
   let lastCurrentOrder = 0;
   const makeCurrentTab = (tab: BrowserTabState, input: BrowserCaller = {}): void => {
     tab.currentOrder = ++lastCurrentOrder;
@@ -3841,8 +3848,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
-    // During a sign-in the app asked for, it still goes on there after.
-    if (!tab.handoff) takeFromOutsideApp(tab);
+    takeForPerson(tab);
     tab.keptByPerson = true;
     tab.ownerMayReplace = false;
     tab.autoCloseAtMs = null;
@@ -7762,8 +7768,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!tabId) throw new Error("Browser tab id is required.");
     const tab = tabs.find((entry) => entry.id === tabId);
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
-    // During a sign-in the app asked for, it still goes on there after.
-    if (!tab.handoff) takeFromOutsideApp(tab);
+    takeForPerson(tab);
     keepTabForPerson(tab, "keep");
     return scopeStatusForInput(getStatus(), input);
   }
@@ -7909,6 +7914,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     // Nobody gave it back when the time ran out: they may be typing still.
     if (endedBy !== "timeout") tab.ownerMayReplace = true;
+    else if (handoff.takenByPerson) takeFromOutsideApp(tab);
     const traceDraft = beginActionTrace(tab, "handoff-end", {
       reason: handoff.reason,
       endedBy,
@@ -8032,6 +8038,7 @@ function createBuiltInBrowserWindowService(args: {
       startedAtMs,
       timer: null,
       waiters: new Set(),
+      takenByPerson: false,
     };
     tab.handoff = handoff;
     if (!isHeldByNoAgent(tab)) takeFromOutsideApp(tab);
