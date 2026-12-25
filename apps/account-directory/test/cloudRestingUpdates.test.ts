@@ -214,7 +214,7 @@ describe("a wake update whose computer went to rest", () => {
     ["runs a command keeps its version", { reasons: ["schedule", "terminal"] }, [[7, 0]], []],
     ["has a question open to its person keeps its version", { reasons: ["schedule"], waitingOnPerson: true }, [[7, 0]], []],
     ["had an agent at work in the last hours isn't asked", null, [[7, 0], [6, 1], [5, 0], [0, 0]], []],
-    ["has a disk that grows isn't asked", null, [[7, 0]], [], `update cloud_computers set disk_gb = 8, disk_reserved_at = ${NOW}`],
+    ["has a disk that grows keeps its version", { reasons: ["schedule"] }, [[7, 0]], [], `update cloud_computers set disk_gb = 8, disk_reserved_at = ${NOW}`],
     ["was woken by its person a moment ago keeps its version", { reasons: ["schedule"] }, [[7, 0]], [],
       `insert into cloud_power_log (instance_id, user_id, action, reason, created_at) values ('${ID}', 'user_1', 'wake', 'user', ${NOW - 1_000})`],
   ])("a computer that never rests and %s", async (_label, says, reports, expected, first = "") => {

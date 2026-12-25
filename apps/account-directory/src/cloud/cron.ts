@@ -27,7 +27,6 @@ import { createComputerProvider } from "./computerProvider";
 import { runMacDriveUpkeep } from "./macDrives";
 import { isMacRow, runMacTick } from "./macProvider";
 import { runPlanLimitChecks } from "./planCleanup";
-import { inMoveOrUpdate, movingSourcesOf } from "./idleCleanup";
 import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
@@ -660,6 +659,18 @@ async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], n
 }
 
 /**
+ * What a computer's own note can't say, read after its answer (that can take a while): a sign-in asked for, a
+ * person's last act or a queued message (as for an idle sleep), and a move or a disk grow, which a restart would end.
+ */
+async function updateMustWait(env: CloudEnv, computer: ComputerRow, now: number): Promise<boolean> {
+  const settled = await env.DB.prepare(`
+    select 1 as ok from cloud_computers c where c.instance_id = ? and c.disk_reserved_at is null and c.moving_from is null
+      and not exists (select 1 from cloud_computers m where m.moving_from = c.instance_id and m.deleted_at is null)
+  `).bind(computer.instance_id).first<{ ok: number }>();
+  return !settled || (await computersSigningIn(env, now)).includes(computer.instance_id) || await idleSleepBusy(env, computer, now) != null;
+}
+
+/**
  * An update for a computer that never rests. A computer updates itself at a
  * wake or when it is idle, and a chat's timer that is always due within
  * minutes lets neither come: it stays on its old version for good, and a fault
@@ -670,11 +681,8 @@ async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], n
  */
 async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
   // Its brain checks in, so the note it wrote is what it sees now (versions before 1.2.153 write it on a change only).
-  const movingSources = movingSourcesOf(computers);
   const awake = computers.filter((computer) => !isMacRow(computer) && computer.status === "running" && computer.idle_claimed_at == null
-    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS && silentMs(computer, now) <= NO_CHECK_IN_MS
-    // A move or a disk that grows has no job row, and a restart would end it.
-    && computer.disk_reserved_at == null && !inMoveOrUpdate(computer, movingSources));
+    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS && silentMs(computer, now) <= NO_CHECK_IN_MS);
   if (awake.length === 0) return;
   const rows = (await env.DB.prepare(`
     select instance_id from cloud_computer_activity
@@ -695,9 +703,7 @@ async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, co
       const state = await provider.exec(computer.instance_id, KEEP_AWAKE_STATE_COMMAND, ASK_WHY_AWAKE_TIMEOUT_MS);
       const onlyTimer = state.exitCode === 0 && onlyTimerKeepsAwake(state.stdout);
       logCloud("cloud.long_awake_asked", { instanceId: computer.instance_id, awakeMs: now - computer.status_changed_at!, onlyTimer, target });
-      // The answer can take a while: a sign-in asked for meanwhile goes first. A person's last act or a queued message
-      // isn't in the note either, and waits as it does for an idle sleep.
-      if (!onlyTimer || (await computersSigningIn(env, now)).includes(computer.instance_id) || await idleSleepBusy(env, computer, now)) return;
+      if (!onlyTimer || await updateMustWait(env, computer, now)) return;
       await startCloudUpdate(env, provider, computer, {
         reason: "idle",
         target,
@@ -893,7 +899,11 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
 function recordEndedFreeWindow(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
   const start = computer.free_wake_started_at;
   if (start == null || computer.free_wake_until == null || computer.free_wake_until > now || utcDay(start) === utcDay(now)) return [];
-  const guard = statusGuard(computer);
+  // The window itself: a rate change moves `awake_since` and keeps it, and whoever closes it writes its time too.
+  const guard = {
+    sql: "exists (select 1 from cloud_computers where instance_id = ? and free_wake_started_at = ? and free_wake_until = ?)",
+    binds: [computer.instance_id, start, computer.free_wake_until],
+  };
   const statements = [
     ...freeWakeStatements(env, computer, now, guard),
     env.DB.prepare(`update cloud_computers set free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
