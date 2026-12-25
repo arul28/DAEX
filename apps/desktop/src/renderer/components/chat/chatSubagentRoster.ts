@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CanonicalSessionPhase } from "../../../shared/sessionCanonicalState";
+import { isLeadSession } from "../../../shared/lead";
 import {
   childChatPaneStatus,
   chatToolProvider,
@@ -185,20 +186,26 @@ export function buildChatChildRoster(
       filed.push(child);
     }
   }
-  // Every chat in another lane that reports back here. The Work list does not
-  // file these under ordinary parents, so without this list the pane would show
-  // only the ones the transcript still names.
+  // Every chat in another lane (or an active same-lane Lead that stays on the
+  // top Leads shelf) that reports back here. The Work list does not file these
+  // under ordinary parents, so without this list the pane would show only the
+  // ones the transcript still names. Uses persisted `isLeadSession` to match
+  // `filedSubagentsOf` so a Lead never vanishes transiently mid-demotion.
   if (parentLaneId) {
     const reporting = safeSessions.filter((session) => session.id !== id
       && !session.archivedAt
       && session.spawnKind === "subagent"
       && unwrapParentSessionId(session.orchestrationParentSessionId) === id
-      && inOtherLane(session, null)
+      && (inOtherLane(session, null) || isLeadSession(session))
       && !byId.has(session.id));
     for (const session of reporting.sort(compareStartedAt)) {
       const child = toChild(session);
       byId.set(session.id, child);
-      managed.push(child);
+      if (inOtherLane(session, null)) {
+        managed.push(child);
+      } else {
+        filed.push(child);
+      }
     }
   }
   // For DAEX Leads, also scan `crossMachineLanesByMachineId` (store read only,

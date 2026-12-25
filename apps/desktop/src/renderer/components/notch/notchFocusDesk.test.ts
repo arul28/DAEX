@@ -1155,20 +1155,50 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     expect(w64Asking.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
 
     // Same-machine attached CLI under a SETTLED nested Lead on M1:
-    // - Running: stays tucked under the quiet Lead and owned outside `lane-m1-other` (agrees with M2).
-    // - Asking: pulls up from the quiet Lead as a top-level asking row in `lane-m1-other` (reaching `desk`
-    //   and unfolding `lane-m1-other`, without falsely unfolding `outer`'s busy Workstream Group).
+    // - Ungrouped outer (`m1OuterUngrouped`): running CLI stays owned outside `lane-m1-other`
+    //   (pins both direct attached-parent inspection and Lead ownership when excluded on M1).
+    const w64SettledUngroupedRun = evaluateTwoMachines(
+      [m1OuterUngrouped, m1SettledNestedLead, m1SameMachineLeadCliRunning, m1OtherLaneDone],
+      [m2UngroupedDone],
+    );
+    expect(w64SettledUngroupedRun.m1Area.desk.has("m1-other-done")).toBe(true);
+    expect(w64SettledUngroupedRun.m1Area.desk.has("s1-nested-lead-cli")).toBe(false);
+
+    // - Busy outer Workstream Group + settled nested Lead: an overdue-wake subagent
+    //   (local M1 or remote M2) and remote asking CLI stop at the quiet Lead (never
+    //   falsely unfolding `outerGroup`) and reach `desk` via `rescuedNested`; a local
+    //   asking CLI pulls up cleanly in `lane-m1-other` while keeping `outerGroup` folded.
     const m1SettledUnderOuterGroup = makeSession({
       ...m1ActiveNestedLead,
       settledAt: "2026-12-25T11:58:00.000Z",
     });
-    const w64SettledM1Run = evaluateTwoMachines(
-      [m1OuterGroupedBusy, m1SettledUnderOuterGroup, m1SameMachineLeadCliRunning, m1OtherLaneDone],
-      [m2UngroupedDone],
+    const m1SubOverdueWake = makeSession({
+      id: "sub-overdue-m1",
+      laneId: "lane-m1-other",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "nested-lead-m1",
+      runtimeState: "idle",
+      nextWakeAt: "2026-12-25T11:50:00.000Z",
+    });
+    const m2SubOverdueWake = makeSession({
+      id: "sub-overdue-m2",
+      laneId: "lane-m2",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:mac-1:nested-lead-m1",
+      runtimeState: "idle",
+      nextWakeAt: "2026-12-25T11:50:00.000Z",
+    });
+    const w64SettledGroupOverdue = evaluateTwoMachines(
+      [m1OuterGroupedBusy, m1SettledUnderOuterGroup, m1SubOverdueWake, m1OtherLaneBusy, m1OtherLaneDone],
+      [m2SubOverdueWake, m2NestedLeadCliAsking, m2UnrelatedRunning, m2UngroupedDone],
     );
-    expect(w64SettledM1Run.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
-    expect(w64SettledM1Run.m1Area.desk.has("m1-other-done")).toBe(true);
-    expect(w64SettledM1Run.m1Area.desk.has("s1-nested-lead-cli")).toBe(false);
+    expect(w64SettledGroupOverdue.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
+    expect(w64SettledGroupOverdue.m1Area.desk.has("sub-overdue-m1")).toBe(true);
+    expect(w64SettledGroupOverdue.m1Area.desk.has("m1-other-done")).toBe(false);
+    expect(w64SettledGroupOverdue.m2Area.desk.has("sub-overdue-m2")).toBe(true);
+    expect(w64SettledGroupOverdue.m2Area.desk.has("s2-nested-lead-cli")).toBe(true);
+    expect(w64SettledGroupOverdue.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
+
     const w64SettledM1Ask = evaluateTwoMachines(
       [m1OuterGroupedBusy, m1SettledUnderOuterGroup, m1SameMachineLeadCliAsking, m1OtherLaneBusy, m1OtherLaneDone],
       [m2UngroupedDone],

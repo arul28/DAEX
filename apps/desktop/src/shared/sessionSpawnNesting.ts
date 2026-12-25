@@ -67,7 +67,7 @@ export type SpawnNestingSession = Pick<
   | "identityKey"
   | "sideChatParentSessionId"
   | "lead"
->;
+> & Partial<Pick<TerminalSessionSummary, "pinned">>;
 
 export type SpawnNestingIndex<T extends SpawnNestingSession = SpawnNestingSession> = {
   childrenByRootParentId: Map<string, T[]>;
@@ -222,8 +222,6 @@ function immediateSubagentParentId<T extends SpawnNestingSession>(
   return parent.id;
 }
 
-const EMPTY_NESTED_ROOT_MAP: ReadonlyMap<string, string> = new Map();
-
 /**
  * Walk through parents that themselves nest until a session that stays
  * top-level or an ancestor matched by `shouldStopAt` (e.g. a DAEX Lead that
@@ -241,14 +239,15 @@ function flattenToRootParentId(
 ): string | null {
   let parentId = nestUnderImmediate.get(sessionId) ?? null;
   if (!parentId) return null;
+  let stoppedAt: string | null = null;
   const seen = new Set<string>([sessionId]);
   while (parentId && nestUnderImmediate.has(parentId)) {
-    if (shouldStopAt?.(parentId)) break;
     if (seen.has(parentId)) return null;
+    if (!stoppedAt && shouldStopAt?.(parentId)) stoppedAt = parentId;
     seen.add(parentId);
     parentId = nestUnderImmediate.get(parentId) ?? null;
   }
-  return parentId;
+  return stoppedAt ?? parentId;
 }
 
 export function indexNestedSubagents<T extends SpawnNestingSession>(
@@ -268,9 +267,10 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
      */
     parentSessions?: ReadonlyMap<string, T>;
     /**
-     * Optional override for checking whether a parent session is a Lead (for
-     * example, to honor optimistic promote/demote state). Defaults to
-     * `isLeadSession`.
+     * Optional override for checking whether a session is an effective Lead
+     * (for example, to honor optimistic promote/demote state) when deciding
+     * Lead parents, active-Lead top-level exemption, and Lead flattening stops.
+     * Defaults to `isLeadSession`.
      */
     isLead?: (session: T) => boolean;
   },
@@ -289,12 +289,14 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
       : (localById.has(id) || Boolean(parentSessions?.has(id)))
   );
 
-  const isActiveEffectiveLead = (session: T): boolean => (
-    isLead(session)
-    && !session.archivedAt
-    && !isHiddenFromWork(session)
-    && !isQuietParent(session, nowMs)
-  );
+  const isActiveEffectiveLead = (session: T): boolean => {
+    if (!isLead(session) || session.archivedAt || isHiddenFromWork(session)) return false;
+    const phase = spawnNestingPhase(session, nowMs);
+    if (isSessionFiledAsSnoozed(session, phase, nowMs)) return false;
+    // Matches `filesAsSettled`: a pinned+settled unsnoozed Lead stays on the
+    // top Leads shelf instead of filing as quiet.
+    return phase !== "settled" || Boolean(session.pinned);
+  };
   const isEffectiveLeadId = (id: string): boolean => {
     const candidate = lookupParent(id);
     return Boolean(candidate && isLead(candidate));
@@ -302,6 +304,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
 
   const nestUnderImmediate = new Map<string, string>();
   for (const session of sessions) {
+    if (session.spawnKind !== "subagent") continue;
     // Active Leads render on the top Leads shelf and own their own subtree, so
     // they must not tuck under their spawner.
     if (isActiveEffectiveLead(session)) continue;
@@ -373,12 +376,12 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
  */
 export function attachedShellNestParentId(
   session: Pick<SpawnNestingSession, "id" | "chatSessionId" | "toolType">,
-  nestedChildToRootParentId: ReadonlyMap<string, string>,
+  nestedChildToRootParentId?: ReadonlyMap<string, string>,
 ): string | null {
   if (isChatToolType(session.toolType)) return null;
   const parentId = session.chatSessionId?.trim() ?? "";
   if (!parentId || parentId === session.id) return null;
-  return nestedChildToRootParentId.get(parentId) ?? parentId;
+  return nestedChildToRootParentId?.get(parentId) ?? parentId;
 }
 
 export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
@@ -391,16 +394,23 @@ export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
 ): Map<string, T[]> {
   const map = new Map<string, T[]>();
   if (sessions.length === 0) return map;
-  const localById = new Map<string, T>(sessions.map((session) => [session.id, session] as const));
+  let localById: Map<string, T> | null = null;
+  const getLocalById = (): Map<string, T> => {
+    if (!localById) {
+      localById = new Map<string, T>();
+      for (const candidate of sessions) localById.set(candidate.id, candidate);
+    }
+    return localById;
+  };
   const isParentVisible = (id: string): boolean => (
     visibleParentIds
       ? visibleParentIds.has(id)
-      : Boolean(localById.has(id) || parentSessions?.has(id))
+      : Boolean(getLocalById().has(id) || parentSessions?.has(id))
   );
   for (const session of sessions) {
-    const directParentId = attachedShellNestParentId(session, EMPTY_NESTED_ROOT_MAP);
+    const directParentId = attachedShellNestParentId(session);
     if (!directParentId) continue;
-    const directParent = localById.get(directParentId) ?? parentSessions?.get(directParentId);
+    const directParent = getLocalById().get(directParentId) ?? parentSessions?.get(directParentId);
     // Keep attached shells bound to an effective Lead (even if quiet/nested)
     // instead of hopping past the Lead to its outer spawner.
     const parentId = directParent && isLead(directParent)
@@ -408,7 +418,9 @@ export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
       : (nestedChildToRootParentId.get(directParentId) ?? directParentId);
     if (!isParentVisible(parentId)) continue;
     if (nowMs !== undefined) {
-      const parent = localById.get(parentId) ?? parentSessions?.get(parentId);
+      const parent = parentId === directParentId
+        ? directParent
+        : (getLocalById().get(parentId) ?? parentSessions?.get(parentId));
       if (parent && isQuietParent(parent, nowMs) && spawnNestingPhase(session, nowMs) === "needs_you") continue;
     }
     const list = map.get(parentId) ?? [];
@@ -492,25 +504,6 @@ export function subagentKeepsParentBusy(child: SpawnNestingSession, nowMs: numbe
       || scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
   }
   return (phase === "ready" || phase === "idle") && scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
-}
-
-/**
- * Chats with at least one nested subagent that keeps them busy, keyed by the
- * root parent each subagent files under. The board files such a parent in
- * Waiting rather than Done; attached shells are never subagents, so a dev
- * server left running cannot keep a chat busy.
- */
-export function parentsWithBusySubagents<T extends SpawnNestingSession>(
-  sessions: readonly T[],
-  nowMs: number = Date.now(),
-): Set<string> {
-  const parents = new Set<string>();
-  const byId = new Map(sessions.map((session) => [session.id, session] as const));
-  for (const [childId, parentId] of indexNestedSubagents(sessions, { nowMs }).nestedChildToRootParentId) {
-    const child = byId.get(childId);
-    if (child && subagentKeepsParentBusy(child, nowMs)) parents.add(parentId);
-  }
-  return parents;
 }
 
 /**

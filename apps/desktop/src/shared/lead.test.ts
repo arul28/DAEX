@@ -670,5 +670,22 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(settledNesting.nestedChildIds.has("grandchild-running")).toBe(false);
     expect(settledNesting.excludedTopLevelIds.has("cli-asking-settled-lead")).toBe(false);
     expect(settledNesting.attachedShellsByParentId.get("nested-lead-settled")?.map((s) => s.id)).toEqual(["cli-running-settled-lead"]);
+
+    // Optimistic demotion (`isLead: () => false`) forwards to `groupAttachedShellsByParentId` too.
+    const demotedNesting = buildWorkNesting([outer, settledNestedLead, runningCliOfSettledLead], { nowMs, isLead: () => false });
+    expect(demotedNesting.attachedShellsByParentId.get("outer")?.map((s) => s.id)).toEqual(["cli-running-settled-lead"]);
+    expect(demotedNesting.attachedShellsByParentId.has("nested-lead-settled")).toBe(false);
+
+    // Pinned + settled unsnoozed nested Lead stays top-level (matching `filesAsSettled`).
+    const pinnedSettledLead = makeSession({ ...settledNestedLead, id: "nested-lead-pinned-settled", pinned: true });
+    expect(buildWorkNesting([outer, pinnedSettledLead], { nowMs }).nestedChildIds.has("nested-lead-pinned-settled")).toBe(false);
+
+    // Corrupted parent cycle passing through a settled Lead refuses to nest either node.
+    const cycLead = makeSession({ ...settledNestedLead, id: "cyc-lead", orchestrationParentSessionId: "cyc-other" });
+    const cycOther = makeSession({
+      id: "cyc-other", laneId: "lane-main", spawnKind: "subagent",
+      orchestrationParentSessionId: "cyc-lead", settledAt: "2026-12-24T09:20:00.000Z",
+    });
+    expect(indexNestedSubagents([cycLead, cycOther], { nowMs }).nestedChildIds.size).toBe(0);
   });
 });

@@ -578,7 +578,7 @@ export function buildWorkBoardModel(args: {
   /** Lane → the PR-derived wait, if any. Injected so the model stays pure. */
   laneWaitingReason: (laneId: string) => WorkBoardWaitingReason | null;
   /**
-   * Chats whose subagent is still busy (`parentsWithBusySubagents`), from the
+   * Chats whose subagent is still busy (`parentsWithAnyBusySubagents`), from the
    * unfiltered roster so a search that hides the subagent cannot file its
    * parent as Done.
    */
