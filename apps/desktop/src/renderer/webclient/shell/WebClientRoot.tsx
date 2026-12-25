@@ -23,7 +23,7 @@ import type { WebMachineEntry } from "../workspace/webWorkspaceModel";
 import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
 import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from "../workspace/webWorkspaceModel";
 import { machineCatalogKey } from "../workspace/machineIdentity";
-import { isAppRoute, WELCOME_PATH } from "./appRoutes";
+import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
 import { isActivityRoute } from "../../lib/legacyRoutes";
 import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
@@ -247,6 +247,18 @@ export function WebClientRoot({
   const readHeldTargetSavedAtMs = useCallback((): number | null => (
     pendingTargetRef.current ? pendingTargetHeldAtRef.current : pendingTargetSavedAtMs()
   ), []);
+  /** Forgets the link that waits, a target or a page, here and in storage. */
+  const clearPendingTarget = useCallback(() => {
+    pendingTargetRef.current = null;
+    stashPendingTarget(null);
+  }, []);
+
+  /** Also stops a link that is opening and takes its banner down. */
+  const dismissOwnedLink = useCallback(() => {
+    ownedLinkRunRef.current += 1;
+    setOwnedLink(null);
+    clearPendingTarget();
+  }, [clearPendingTarget]);
   // Set by the signed-in boot, before the workspace mounts.
   const targetPathRef = useRef<((target: DeeplinkTarget) => string) | null>(null);
   const workspaceSnapshotRef = useRef(workspaceSnapshot);
@@ -265,8 +277,10 @@ export function WebClientRoot({
     // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
     if (browserAccountIsSignedIn(accountRef.current.state)) {
       resetWebClientAnalyticsIdentity();
+      // A link this account left waiting must not open for the next one.
+      dismissOwnedLink();
     }
-  }), [accountClient]);
+  }), [accountClient, dismissOwnedLink]);
   useEffect(() => {
     const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
     if (signedInUserId) void identifyWebClientAccount(signedInUserId);
@@ -432,11 +446,6 @@ export function WebClientRoot({
     forgottenMachines: accountClient.getSnapshot().forgotten,
     removedMachines: accountClient.getSnapshot().removed,
   }), [accountClient, sessionManager]);
-
-  const clearPendingTarget = useCallback(() => {
-    pendingTargetRef.current = null;
-    stashPendingTarget(null);
-  }, []);
 
   /**
    * Record an owned link's outcome. Returns the route to land on (its item,
@@ -797,7 +806,7 @@ export function WebClientRoot({
       // card. A connect started anywhere else (a chat's draft, Settings) comes back
       // there through the usual restore, with its toast.
       const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent()
-        && (path === "/" || path === WELCOME_PATH) && !window.location.search;
+        && isPlainStart(path, window.location.search);
       if (githubCloudReturn) {
         clearPendingTarget();
         initialPath = WELCOME_PATH;
@@ -814,7 +823,8 @@ export function WebClientRoot({
           setPhase({ kind: "booting", title: "Opening your link", message, done });
         });
         if (disposed) return;
-        const landing = result ? settleOwnedLink(result, linkSavedAtMs) : null;
+        // A sign-out while the link was opening already dropped it.
+        const landing = result && ownedLinkRunRef.current === runId ? settleOwnedLink(result, linkSavedAtMs) : null;
         if (landing) {
           initialPath = landing;
         } else {
@@ -841,7 +851,7 @@ export function WebClientRoot({
         // After a sign-in, the page the person first asked for waits in storage.
         // It opens only from the plain start address: any other address is where
         // this tab was, and goes first.
-        const plainStart = (path === "/" || path === WELCOME_PATH) && !window.location.search;
+        const plainStart = isPlainStart(path, window.location.search);
         const accountPage = restoredTarget
           ? null
           : isUpstreamRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
@@ -923,12 +933,6 @@ export function WebClientRoot({
     const match = matchOwnedProject(sessionManager.getSession(binding.targetId)?.projects ?? [], ownership, target);
     return match.kind === "found" && match.project.id === binding.projectId;
   }, [currentMachines, sessionManager]);
-
-  const dismissOwnedLink = useCallback(() => {
-    ownedLinkRunRef.current += 1;
-    setOwnedLink(null);
-    clearPendingTarget();
-  }, [clearPendingTarget]);
 
   /**
    * Try the pending link again with the app up: progress and failure ride the
@@ -1035,6 +1039,7 @@ export function WebClientRoot({
       signIn,
       async signOut() {
         resetWebClientAnalyticsIdentity();
+        dismissOwnedLink();
         clearDpopSecretHashCache();
         const snapshot = await accountClient.signOut();
         setAccount(snapshot);
