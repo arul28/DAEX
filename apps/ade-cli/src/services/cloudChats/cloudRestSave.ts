@@ -175,8 +175,9 @@ export type CloudRestSaveDeps = {
   /**
    * After each save's PR wake step: whether the server watches this
    * computer's PRs while it rests. False (no GitHub App sign-in, an older
-   * server, a failed send, or a watch list that could not be read) means no
-   * news of them wakes it: a computer at rest never wakes itself on a timer.
+   * server, a failed send, or a watch list that could not be read) means the
+   * server may not watch all of them. The computer never wakes on a timer just
+   * to poll.
    */
   onPrWakesSynced?: (serverWatched: boolean) => void;
   /**

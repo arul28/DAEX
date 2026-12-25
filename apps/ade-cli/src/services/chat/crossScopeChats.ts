@@ -3098,7 +3098,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * and arrive on their target cloud computer without this computer staying
    * awake or dropping them after 24 h asleep. Entries for non-cloud targets
    * (`not_cloud`) or transient failures stay in the local outbox, and
-   * the computer retries them the next time it is awake.
+   * the computer retries them the next time it is awake, until they are given
+   * up (`GIVE_UP_AFTER_MS`).
    * Quiet peer notices (`spawnKind === "peer"` or `routeQuietly`) never wake
    * a sleeping computer through the account queue.
    *
@@ -3123,7 +3124,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     let queued = 0;
     let remaining = 0;
     // Wakes still here first: one not taken stays for this computer's own
-    // retry (`remaining`, which schedules a rest wake).
+    // retry when it is awake (`remaining`).
     for (const entry of toHandOff) {
       if (!stillGoing()) {
         remaining += 1;
@@ -3149,8 +3150,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * Earliest retry timestamp among undelivered waking outbox entries: remote
    * ones (non-cloud targets like an offline laptop, or entries that could not
    * yet be handed off to the account queue) and local ones past the awake hold
-   * (`LOCAL_DELIVERY_HOLD_MS`), so a computer that sleeps still wakes to retry
-   * them. Null when none remain.
+   * (`LOCAL_DELIVERY_HOLD_MS`). No timer wakes a sleeping computer for them.
+   * Null when none remain.
    */
   const nextRemoteRetryAt = (): number | null => {
     let earliest: number | null = null;
