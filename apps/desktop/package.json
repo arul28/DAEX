@@ -461,6 +461,7 @@
       "publishAutoUpdate": true
     },
     "npmRebuild": false,
+    "allowMissingDependencies": false,
     "win": {
       "target": [
         {

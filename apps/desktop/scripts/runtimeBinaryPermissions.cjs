@@ -40,6 +40,32 @@ function ensureExecutable(filePath) {
   return true;
 }
 
+/**
+ * Replaces a file with new contents by renaming a finished copy over it. A
+ * file in node_modules can be a hard link, and a write into it would reach
+ * every other name it has. Windows refuses the rename while a virus scanner
+ * holds the file, so those errors get a few more tries.
+ */
+function replaceFile(filePath, contents) {
+  const tempPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, contents);
+    fs.chmodSync(tempPath, fs.statSync(filePath).mode & 0o777);
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        fs.renameSync(tempPath, filePath);
+        return;
+      } catch (error) {
+        if (attempt >= 10 || !["EACCES", "EBUSY", "EPERM"].includes(error.code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
+      }
+    }
+  } catch (error) {
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
 function normalizeFileSet(filePaths, label) {
   const normalized = [];
   for (const filePath of filePaths) {
@@ -152,7 +178,7 @@ function normalizeDesktopRuntimeBinaries(rootPath) {
       updated = updated.replace(patch.from, patch.to);
     }
     if (updated === original) continue;
-    fs.writeFileSync(filePath, updated, "utf8");
+    replaceFile(filePath, updated);
     normalized.push({
       filePath,
       label: "node-pty helper path patch",
@@ -168,5 +194,6 @@ function resolvePackagedRuntimeRoot(appBundlePath) {
 
 module.exports = {
   normalizeDesktopRuntimeBinaries,
+  replaceFile,
   resolvePackagedRuntimeRoot,
 };

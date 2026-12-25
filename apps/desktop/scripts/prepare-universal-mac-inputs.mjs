@@ -5,6 +5,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
+import runtimeBinaryPermissions from "./runtimeBinaryPermissions.cjs";
+
+const { replaceFile } = runtimeBinaryPermissions;
+
 const execFileAsync = promisify(execFile);
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -205,7 +209,7 @@ async function seedCpuFeaturesDarwinAddons() {
       console.log(`[release:mac] Seeded ${target.targetName} cpu-features native addon: ${path.relative(appDir, preparedPath)}`);
     }
   } finally {
-    await fs.copyFile(backupPath, addonPath);
+    replaceFile(addonPath, await fs.readFile(backupPath));
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 }
