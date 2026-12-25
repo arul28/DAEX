@@ -11,6 +11,9 @@ struct WorkSessionSettingsSheet: View {
   let laneName: String
   let summary: AgentChatSessionSummary
   let onSaved: @MainActor () async -> Void
+  /// Resolved in `init` so `body` stays free of SQLite and roster lookups on keystrokes.
+  let initialToolType: String?
+  let canBeLead: Bool
 
   @State var titleText: String
   @State var models: [AgentChatModelInfo] = []
@@ -42,6 +45,10 @@ struct WorkSessionSettingsSheet: View {
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
     _knownLead = State(initialValue: SyncService.shared?.currentLead(sessionId: sessionId))
+    let resolvedToolType = SyncService.shared?.localSession(id: sessionId)?.toolType
+      ?? SyncService.shared?.remoteMachineRosterChat(sessionId: sessionId)?.toolType
+    self.initialToolType = resolvedToolType
+    self.canBeLead = workCanBeLead(toolType: summary.provider) && workCanBeLead(toolType: resolvedToolType)
   }
 
   var selectedModel: AgentChatModelInfo? {
@@ -268,7 +275,8 @@ struct WorkSessionSettingsSheet: View {
             }
           }
 
-          if syncService.supportsLeadActions(sessionId: sessionId) {
+          if canBeLead,
+             syncService.supportsLeadActions(sessionId: sessionId, knownToolType: initialToolType ?? summary.provider) {
             leadCard
           }
 

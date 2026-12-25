@@ -578,7 +578,8 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      isLead: isLead
+      isLead: isLead,
+      endedTurnIds: isLead ? workEndedTurnIds(from: sparse) : []
     )
   }
 

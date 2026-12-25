@@ -1973,15 +1973,21 @@ extension WorkSessionDestinationContent {
 
   /// The chat's row with its newest Lead config and title, for the Lead sheets and calls.
   private var leadRow: TerminalSessionSummary? {
-    guard var row = session ?? initialSession ?? syncService.localSession(id: sessionId) else { return nil }
-    row.lead = syncService.currentLead(sessionId: sessionId) ?? row.lead
+    guard var row = session
+      ?? syncService.localSession(id: sessionId)
+      ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: "")
+      ?? initialSession
+    else { return nil }
+    row.lead = rawChatLead
     if let title = composerChatSummary?.title, !title.isEmpty { row.title = title }
     return row
   }
 
   /// The header's Lead avatar opens its editor, where the computer takes changes.
   var customizeLeadAction: (() -> Void)? {
-    guard chatLead != nil, syncService.supportsLeadActions(sessionId: sessionId) else { return nil }
+    guard chatLead != nil else { return nil }
+    let toolType = (session ?? initialSession)?.toolType
+    guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
     return { customizeLeadTarget = leadRow }
   }
 
@@ -1997,8 +2003,8 @@ extension WorkSessionDestinationContent {
       savingAsScout: $scoutLeadTarget,
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
-      onChanged: { await refreshChatStateAfterAction(forceRemote: false) },
-      onDelete: { plan, keepsThreads in Task { await deleteCurrentLead(plan, keepsThreads: keepsThreads) } },
+      onChanged: { _ in await refreshChatStateAfterAction(forceRemote: false) },
+      onDelete: { plan, keepsThreads in await deleteCurrentLead(plan, keepsThreads: keepsThreads) },
       // The Lead's chat is gone: leave it.
       onMadeScout: leaveDeletedChat
     )
@@ -2007,13 +2013,16 @@ extension WorkSessionDestinationContent {
   /// What the promotion card offers; nil when there is nothing to offer.
   var leadPromotion: WorkLeadPromotionOffer? {
     let count = effectiveChatChildRoster.managed.count
-    guard count >= WorkLeadPromotionCard.threadThreshold, chatLead == nil, !personalChat,
-          syncService.supportsLeadActions(sessionId: sessionId) else { return nil }
+    guard count >= WorkLeadPromotionCard.threadThreshold, chatLead == nil, !personalChat else { return nil }
+    let toolType = (session ?? initialSession)?.toolType
+    guard workCanBeLead(toolType: toolType),
+          syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
     return WorkLeadPromotionOffer(title: composerChatSummary?.title ?? session?.title, threadCount: count)
   }
 
   @MainActor
   func makeLead() async {
+    guard workCanBeLead(toolType: leadRow?.toolType) else { return }
     do {
       try await syncService.promoteToLead(sessionId: sessionId, title: leadRow?.title)
       ADEHaptics.success()
@@ -2059,13 +2068,21 @@ extension WorkSessionDestinationContent {
   @MainActor
   func deleteCurrentChatSession(confirmed: Bool = false) async {
     let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
-    // A Lead's delete is also about its threads: ask what happens to them (the question names what they borrowed too).
-    if !confirmed, let lead = leadRow {
+    // A Lead's delete is also about its threads: evaluate the Lead delete plan
+    // BEFORE the saved-copy shortcut so deleting a Lead from Hub, notifications,
+    // or deep links always surfaces the thread-cascade & permanent-loss warning
+    // (and any borrowed computers) across local, hub-roster, fleet, and resting
+    // Cloud threads.
+    if !confirmed, let lead = leadRow, lead.isLead {
       let listed = (try? await syncService.fetchSessions()) ?? []
+      let candidates = syncService.leadDeleteCandidateSessions(
+        additional: Array(effectiveChatChildRoster.childrenById.values) + listed
+      )
+      let summaries = syncService.chatSummaryCache.merging(effectiveChatChildRoster.summaries) { _, roster in roster }
       if let plan = syncService.leadDeletePlan(
         for: lead,
-        sessions: Array(effectiveChatChildRoster.childrenById.values) + listed,
-        chatSummaries: effectiveChatChildRoster.summaries,
+        sessions: candidates,
+        chatSummaries: summaries,
         listedCount: lead.settledSubagentCount ?? 0
       ) {
         leadDeletePlan = plan

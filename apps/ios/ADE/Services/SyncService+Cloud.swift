@@ -1486,9 +1486,36 @@ extension SyncService {
   }
 
   /// Why a Work row's own computer can't take a change now; nil when it can.
+  /// Prefer `cloudSessionRest(for:)` when a `TerminalSessionSummary` is on hand
+  /// so unrouted cross-machine rows resolve against their own machine rather
+  /// than falling back to `focusedMachineKey`.
   func cloudSessionRest(_ rowId: String) -> CloudSessionRest? {
     guard let saved = savedCloudSession(rowId) else { return nil }
     let fleetKey = cloudFleetKey(accountMachineKey: saved.accountKey)
+    return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
+  }
+
+  /// Why `session`'s own computer can't take a change now; nil when it can.
+  /// Resolves against the session's own fleet key (from its namespaced lane id,
+  /// active route, or focused machine) so unrouted cross-machine or resting
+  /// Cloud rows never inherit `focusedMachineKey`.
+  func cloudSessionRest(for session: TerminalSessionSummary) -> CloudSessionRest? {
+    if let copy = cloudSessionCopyRef(rowId: session.id) {
+      let fleetKey = cloudFleetKey(accountMachineKey: copy.machineKey)
+      return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
+    }
+    guard let machineKey = workParseRemoteLaneId(session.laneId)?.machineKey
+      ?? remoteChatMachineKey(sessionId: session.id)
+      ?? focusedMachineKey,
+      isCloudFleetKey(machineKey)
+    else { return nil }
+    if machineKey == focusedMachineKey {
+      guard connectionState != .connected else { return nil }
+    } else if machineFleet?.connection(for: machineKey)?.isLive == true {
+      return nil
+    }
+    guard let accountKey = cloudAccountMachineKey(fleetKey: machineKey) else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
     return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
   }
 

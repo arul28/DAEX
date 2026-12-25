@@ -89,22 +89,32 @@ extension WorkRootListScreen {
   /// Turns a regular Work chat into a DAEX Lead.
   @MainActor
   func promoteSessionToLead(_ session: TerminalSessionSummary) {
-    changeLead { try await syncService.promoteToLead(sessionId: session.id, title: session.title) }
+    guard workCanBeLead(toolType: session.toolType) else { return }
+    changeLead {
+      try await syncService.promoteToLead(sessionId: session.id, title: session.title)
+    }
   }
 
   /// Turns a Lead back into a regular Work chat.
   @MainActor
   func demoteSessionFromLead(_ session: TerminalSessionSummary) {
-    changeLead { try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true) }
+    changeLead {
+      try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
+    }
   }
 
   /// `keepsThreads`: the person's answer to the Lead's delete question.
   @MainActor
-  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) {
-    changeLead(refreshRemote: true) {
+  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
+    do {
       try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
       forgetArchivedSession(plan.lead.id)
+      ADEHaptics.success()
+    } catch {
+      ADEHaptics.error()
+      leadErrorMessage = error.localizedDescription
     }
+    await reloadAfterLeadChange(refreshRemote: true)
   }
 
   /// Shows a change at once (it is in this phone's database before the machine
@@ -132,7 +142,7 @@ extension WorkRootListScreen {
   func leadDeletePlan(for session: TerminalSessionSummary) -> WorkLeadDeletePlan? {
     syncService.leadDeletePlan(
       for: session,
-      sessions: mergedSessions,
+      sessions: syncService.leadDeleteCandidateSessions(additional: mergedSessions),
       chatSummaries: chatSummaries,
       listedCount: max(
         sessionPresentation.subagentMarkByParentId[session.id]?.count ?? 0,
@@ -147,7 +157,9 @@ extension WorkRootListScreen {
       savingAsScout: $scoutLeadTarget,
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
-      onChanged: { await reloadAfterLeadChange() },
+      onChanged: { _ in
+        await reloadAfterLeadChange()
+      },
       onDelete: deleteLead,
       onMadeScout: { Task { await reloadAfterLeadChange(refreshRemote: true) } }
     )
