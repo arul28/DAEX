@@ -171,6 +171,7 @@ export function createHeadlessLinearCredentialService(args: {
   };
 
   const clearStoredCredential = (): void => {
+    accountSync.connectionReplaced();
     replaceCredential(null, () => {
       writeCredentials({ [tokenKey]: null, [authModeKey]: null, [refreshTokenKey]: null, [tokenClientIdKey]: null, [tokenExpiresAtKey]: null });
       deleteCredentialProvenance(tokenKey);
@@ -266,10 +267,12 @@ export function createHeadlessLinearCredentialService(args: {
     }
     const purgeRefreshToken = (): void => {
       if (getCredentialProvenance(refreshTokenKey).source !== "account") return;
+      accountSync.connectionReplaced();
       writeCredentials({ [refreshTokenKey]: null, [tokenClientIdKey]: null });
       deleteCredentialProvenance(refreshTokenKey);
     };
     if (tokenSource !== "account") return purgeRefreshToken();
+    accountSync.connectionReplaced();
     replaceCredential(null, () => {
       writeCredentials({ [tokenKey]: null, [authModeKey]: null, [tokenExpiresAtKey]: null });
       purgeRefreshToken();
@@ -329,6 +332,7 @@ export function createHeadlessLinearCredentialService(args: {
   const saveDeviceCredential = (record: LinearAccountCredential): void => {
     if (!record.token) return disconnect();
     tokenRefresher.forgetOtherOwner();
+    accountSync.connectionReplaced();
     purgeWhenReadable = false;
     writeStoredCredential(record, () => {
       setCredentialProvenance(tokenKey, deviceCredentialProvenance());
@@ -343,7 +347,8 @@ export function createHeadlessLinearCredentialService(args: {
     logger: args.logger,
     accountSync,
     store: {
-      read: syncStoredCredential,
+      // No renewal while the project folder is away: the lock would make it again.
+      read: () => fs.existsSync(path.dirname(args.adeDir)) ? syncStoredCredential() : null,
       reload: syncStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: () => credentialStore.waitUntilWritable(refreshTokenKey),
