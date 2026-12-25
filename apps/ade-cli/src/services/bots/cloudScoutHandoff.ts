@@ -36,7 +36,7 @@ import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
-import { isCloudTierId, type CloudTierId } from "../../../../desktop/src/shared/cloudTiers";
+import { cloudSizeFields, cloudSizeIdOf, type CloudSizeId } from "../../../../desktop/src/shared/cloudTiers";
 import type { CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
 import { sameMachineKey } from "../../../../desktop/src/shared/machineAddress";
 import { isBotId, type BotHome, type BotId, type BotRegistryChange, type BotStatus, type BotSummary } from "../../../../desktop/src/shared/types/bots";
@@ -52,8 +52,8 @@ import { writeCloudBotHomeMarker } from "./cloudBootBot";
 export type CloudScoutHandoffAsk = {
   /** The computer whose Scouts this one takes over. */
   from: { instanceId: string; machineKey: string | null; deviceId: string | null };
-  /** This computer's size; null for one outside the four of the main list. */
-  sizeId: CloudTierId | null;
+  /** This computer's size; null when the server named none. */
+  sizeId: CloudSizeId | null;
   /** The Scout this computer is for from now on (`ownCloudScoutId`). */
   ownScoutId: BotId | null;
   /** The old computer is gone: what didn't arrive whole comes from the account copy. */
@@ -293,7 +293,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
         deviceId,
         machineKey,
         name: old.name ?? BRAND.CLOUD_NAME,
-        ...(ask.sizeId ? { sizeId: ask.sizeId } : {}),
+        ...(ask.sizeId ? cloudSizeFields(ask.sizeId) : {}),
         chosenAt,
       };
       writes.push({ part: "home", botId: bot.id, value: home });
@@ -387,7 +387,7 @@ export function readCloudScoutHandoffAsk(params: Record<string, unknown>): Cloud
   const own = text(params.ownScout);
   return {
     from: { instanceId, machineKey: text(params.fromKey), deviceId: text(params.fromDevice) },
-    sizeId: isCloudTierId(params.size) ? params.size : null,
+    sizeId: cloudSizeIdOf(params.size),
     ownScoutId: own && isBotId(own) ? own : null,
     sourceGone: params.sourceGone === true,
   };

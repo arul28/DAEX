@@ -137,7 +137,7 @@ import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, Clo
 import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
 import type { CloudMentionModelsAnswer } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
-import type { CloudSignInAsk } from "./cloudMachineActions";
+import type { CloudResizeResources, CloudSignInAsk } from "./cloudMachineActions";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
   CLOUD_EDGE_PATHS,
@@ -688,7 +688,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     signInComputer: (instanceId: string, ask: CloudSignInAsk) =>
       request<CloudComputerSignInAnswer>("POST", `${instancePath(instanceId)}/sign-in`, { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
     /** The server wakes a sleeping computer first. `computerIdle` is needed to grow the disk of a running one. */
-    resize: (instanceId: string, args: { cpu?: number; memory?: number; disk?: number; computerIdle?: boolean; origin?: "mcp" }) =>
+    resize: (instanceId: string, args: CloudResizeResources & { computerIdle?: boolean; origin?: "mcp" }) =>
       request<{ status: string }>("POST", `${instancePath(instanceId)}/resize`, { body: args, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
     /**
      * `keepLane.onlyIfSaved`: only while it rests with every lane's work saved (409 otherwise, nothing deleted).

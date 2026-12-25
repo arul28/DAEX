@@ -11,7 +11,7 @@
     "deploy:production": "wrangler deploy --env production",
     "preview": "vite preview",
     "test": "npm run test:analytics",
-    "test:analytics": "node --experimental-strip-types --test src/lib/marketingAnalytics.test.ts && vitest run --maxWorkers=2 src/lib/adVisitor.test.ts api/releaseAssets.test.ts",
+    "test:analytics": "node --experimental-strip-types --test src/lib/marketingAnalytics.test.ts && vitest run --maxWorkers=2 src/lib/adVisitor.test.ts src/lib/pricingView.test.ts api/releaseAssets.test.ts",
     "typecheck": "node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit && node ../../scripts/run-ts7-sized.mjs -p api/tsconfig.json --noEmit",
     "test:api": "vitest run api/releaseAssets.test.ts"
   },

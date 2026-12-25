@@ -31,7 +31,7 @@ import {
   type CloudTierRequestAnswer,
   type CloudTierRequestOutcome,
 } from "../../../shared/cloudTierRequest";
-import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierRequestRateText, cloudTiers, isCloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudMemoryDownText, cloudSizeOfWord, cloudTierOfMachine, cloudTierRequestRateText } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { getErrorMessage } from "../shared/utils";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
@@ -115,8 +115,9 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
 
   const actions = {
     /**
-     * An agent asks the person for a tier change (Android on a Small computer
-     * needs Large): a card in its chat with the size, the rate and its
+     * An agent asks the person for a size change (Android on a Small computer
+     * needs Large; `size` is a `cloudSizeWordOf` word, so a kind and memory
+     * too): a card in its chat with the size, the rate and its
      * reason. It changes nothing: the person confirms on the card, and the
      * app's main process runs the change. An agent never changes a tier
      * itself, attended or not.
@@ -134,21 +135,25 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       if (!chatSessionId || !postCard) {
         throw new Error("DAEX has no chat to show this request in. Ask the person to change the size in Settings › DAEX Cloud.");
       }
-      const sizeId = text(args, "size")?.toLowerCase() ?? null;
-      if (!isCloudTierId(sizeId)) throw new Error(`Pick a size: ${CLOUD_TIER_IDS.join(", ")}.`);
       const reason = text(args, "reason");
       if (!reason) throw new Error("Say why the lane needs it (--reason).");
       // On a cloud computer the agent asks for its own computer by default.
       const selector = text(args, "machine") ?? process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? null;
       const { box, all } = await resolveMachine(selector);
       const catalog = cloudCatalogOf(all.account);
-      const tiers = cloudTiers(catalog);
-      const to = cloudTier(catalog, sizeId);
-      if (!to) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
-      const from = cloudTierOfMachine(box, tiers);
+      // The size it has may be one no longer offered (or not yet).
+      const from = cloudTierOfMachine(box, cloudAllSizes(catalog));
+      const wanted = cloudSizeOfWord(catalog, text(args, "size"), from ?? { type: box.type, memoryGb: box.resources?.memoryGb });
+      if (!wanted.size) throw new Error(wanted.error);
+      const to = wanted.size;
       if (from?.id === to.id) throw new Error(`It's already ${to.label}.`);
       const computerName = (box as CloudLaneMachine).lane?.laneName ?? box.name ?? box.instanceId;
-      const waits = `Nothing changes until they confirm; keep working or end your turn. ${BRAND.NAME} tells you in this chat when they keep the size, or once the change is done.`;
+      // Standard to Full: the agent weighs it for the person, who sees the rate on the card.
+      const full = to.type === "vm" && box.type === "box"
+        ? " This size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it."
+        : "";
+      const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, to);
+      const waits = `${lessMemory ? `${lessMemory} ` : ""}Nothing changes until they confirm; keep working or end your turn. ${BRAND.NAME} tells you in this chat when they keep the size, or once the change is done.${full}`;
       return await oneAtATime(chatSessionId, async () => {
         const cards = await deps.approvals?.readCards?.(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT) ?? [];
         const asked = requestsForComputer(cards, chatSessionId, box.instanceId);
@@ -171,7 +176,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         const requestId = same?.request.requestId ?? randomUUID();
         await postCard(chatSessionId, buildCloudTierRequestCard(
           { requestId, instanceId: box.instanceId, computerName, fromSizeId: from?.id ?? null, toSizeId: to.id, toLabel: to.label, reason: clipReason(reason), chatSessionId },
-          { from: from?.label ?? null, rate: cloudTierRequestRateText(from, to, cloudUnitWords(all.account)), askedAt: new Date().toISOString() },
+          { from: from?.label ?? null, rate: cloudTierRequestRateText(from, to, cloudUnitWords(all.account)), lessMemory, askedAt: new Date().toISOString() },
         ));
         await closeRequests(chatSessionId, open.filter((entry) => entry !== same));
         logger.info?.("cloud.tier_requested", { instanceId: box.instanceId, toSizeId: to.id, fromSizeId: from?.id ?? null, repeated: same !== null });
@@ -210,6 +215,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         outcome = rawOutcome;
       }
       const error = text(args, "error")?.slice(0, 300) ?? null;
+      const keptTarget = args.keptTarget === true;
       const postCard = deps.approvals?.postCard;
       const readCards = deps.approvals?.readCards;
       if (!postCard || !readCards) throw new Error(`${BRAND.NAME} can't update cards in this chat here.`);
@@ -229,8 +235,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           const told = cloudTierRequestToldKey(answer, outcome);
           const toldBefore = cloudTierRequestToldOfCard(card);
           if (toldBefore === told) return null;
-          const message = cloudTierRequestAgentMessage(request, { answer, outcome, error });
-          const mark = (toldNow: string | null) => postCard(chatSessionId, buildCloudTierRequestAnsweredCard(card, request, { answer, outcome, error, told: toldNow }));
+          const message = cloudTierRequestAgentMessage(request, { answer, outcome, error, keptTarget });
+          const mark = (toldNow: string | null) => postCard(chatSessionId, buildCloudTierRequestAnsweredCard(card, request, { answer, outcome, error, keptTarget, told: toldNow }));
           // One answer covers every card of the chat that still asks about this computer.
           const closeOthers = async () => {
             if (answeredBefore) return;

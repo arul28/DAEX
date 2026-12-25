@@ -56,7 +56,7 @@ import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { cloudCatalogOf, cloudHoursLeftMilli } from "../../../shared/adeCloud";
-import { cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudTiers, type CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
@@ -463,7 +463,7 @@ export default function HomeComposer({
   const [aiStatusFailedScope, setAiStatusFailedScope] = useState<string | null>(null);
   const [machine, setMachine] = useState<HomeMachineChoice | null>(null);
   const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>(() => (selected?.kind === "new" ? "primary" : "new-lane"));
-  const [cloudTierId, setCloudTierId] = useState<CloudTierId>("small");
+  const [cloudTierId, setCloudTierId] = useState<CloudSizeId>("small");
   const [cloudOs, setCloudOs] = useState<CloudComputerOs>("linux");
   const [modelChoice, setModelChoice] = useState<{
     id: string;

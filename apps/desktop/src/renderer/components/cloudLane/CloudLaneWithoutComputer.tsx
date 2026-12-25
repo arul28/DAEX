@@ -4,7 +4,7 @@ import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud
 import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
 import { cloudLaunchOs, cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
-import { cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfShape, type CloudSizeId } from "../../../shared/cloudTiers";
 import { repositoryLabel } from "../../../shared/codeHost";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { sameRepositoryNow } from "../../state/useRepositoryCopies";
@@ -41,10 +41,13 @@ import { BRAND } from "../../../shared/brand";
  * (`CloudLaneComputerDeletedBanner`).
  */
 
-/** The size the old computer had, as a tier of today's catalog; the saved default when none matches. */
-export function cloudLaneRestartTier(lane: CloudLaneWithoutComputer, account: CloudAccountState | null, fallback: CloudTierId): CloudTierId {
-  const tiers = cloudTiers(cloudCatalogOf(account));
-  return tiers.find((tier) => tier.type === lane.type && tier.cpu === lane.cpu && tier.memoryGb === lane.memoryGb)?.id ?? fallback;
+/**
+ * The size the old computer had, offered or not: the server makes a lane's
+ * own last size again. The saved default when the catalog doesn't know it, or
+ * for a Mac.
+ */
+export function cloudLaneRestartTier(lane: CloudLaneWithoutComputer, account: CloudAccountState | null, fallback: CloudSizeId): CloudSizeId {
+  return (lane.type === "mac" ? null : cloudTierOfShape(lane, cloudAllSizes(cloudCatalogOf(account))))?.id ?? fallback;
 }
 
 /** Mac for a lane whose old computer was a Mac (`type: "mac"`, sent only while the server offers one); Linux otherwise. */

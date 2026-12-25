@@ -8,7 +8,7 @@ import path from "node:path";
 import { chatLaunchStatusLine } from "../../desktop/src/shared/chatLaunch";
 import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
-import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudSizeWordOf, isCloudSizeKindWord, isCloudTierId, type CloudSizeAsk } from "../../desktop/src/shared/cloudTiers";
 import { cloudRunnerSpecFor, type DeviceKind } from "../../desktop/src/shared/types/deviceSources";
 import { cloudRunnerSameOsRefusal } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_RUNNER_ENSURE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
@@ -242,6 +242,19 @@ const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "he
 /** Project-scoped calls can ask the target to set up a GitHub or DAEX checkout. */
 const MACHINE_CLONE_PRIMARIES = new Set([...MACHINE_TARGETABLE_PRIMARIES].filter((name) =>
   !["projects", "usage", "providers"].includes(name)));
+/**
+ * The size typed as `--size`, `--shape`, or `--type` with `--memory`, as the
+ * one word the brain reads against the account's sizes; null for none. Two
+ * ways at once is a usage error.
+ */
+export function cloudSizeWordArg(ask: CloudSizeAsk): string | null {
+  try {
+    return cloudSizeWordOf(ask);
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 const CLOUD_LANE_PRIMARIES: ReadonlySet<string> = new Set(["new", "chat", "lanes", "lane", "link"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
@@ -424,7 +437,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   let machineClone = false;
   let cloneDir: string | undefined;
   let machineNoWake = false;
-  let cloudSize: string | null = null;
+  const cloudSize: CloudSizeAsk = {};
   let cloudOs: string | null = null;
   let workCopySync: "none" | "discard" | null = null;
   let scratch = false;
@@ -506,8 +519,14 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (flag === "--no-wake" && inline == null) { machineNoWake = true; continue; }
     // A one-off command that needs no code: no copy of it, no repository there.
     if (flag === "--no-code" && inline == null && workCopyVerb && primary === "shell") { scratch = true; continue; }
-    // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size of its own.
-    if (flag === "--size" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudSize = takeValue(); continue; }
+    // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size, --shape or --memory of its own.
+    if (CLOUD_LANE_PRIMARIES.has(primary)) {
+      if (flag === "--size") { cloudSize.size = takeValue(); continue; }
+      if (flag === "--shape") { cloudSize.shape = takeValue(); continue; }
+      if (flag === "--memory") { cloudSize.memoryGb = takeValue(); continue; }
+      // `--type peer|subagent` is the chat's own (`SPAWN_TYPE_FLAGS`): only a computer's kind is read here, so both go together.
+      if (flag === "--type" && startsCloudLane && isCloudSizeKindWord(inline ?? command[index + 1])) { cloudSize.type = takeValue(); continue; }
+    }
     // Linux or a DAEX Cloud Mac for the new computer; without it, Linux (a saved Mac default is the app's, for a person's own picks).
     if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
     // The launch is the brain's: answer once it started, for several at once.
@@ -614,18 +633,16 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   }
   if (machineProject && !machine && !allMachines) throw new CliUsageError("--machine-project needs --machine <name>.");
   const cloudLane = isCloudLaneMachineSelector(machine);
-  if (cloudSize !== null && !cloudLane) {
-    throw new CliUsageError(`--size picks the size of a new ${BRAND.CLOUD_NAME} computer: add --machine cloud.`);
+  const cloudSizeWord = cloudSizeWordArg(cloudSize);
+  if (cloudSizeWord !== null && !cloudLane) {
+    const flag = cloudSize.size != null ? "--size" : cloudSize.shape != null ? "--shape" : "--memory";
+    throw new CliUsageError(`${flag} picks the size of a new ${BRAND.CLOUD_NAME} computer: add --machine cloud.`);
   }
   if (cloudOs !== null && !cloudLane) {
     throw new CliUsageError(`--os picks Linux or a Mac for a new ${BRAND.CLOUD_NAME} computer: add --machine cloud.`);
   }
   if (cloudOs !== null && cloudOs !== "linux" && cloudOs !== "mac") throw new CliUsageError("--os must be linux or mac.");
-  if (cloudOs === "mac" && cloudSize !== null) throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.`);
-  const sizeId = cloudSize === null ? null : cloudSize.toLowerCase().replace(/[\s-]+/g, "");
-  if (sizeId !== null && !isCloudTierId(sizeId)) {
-    throw new CliUsageError(`--size must be one of: ${CLOUD_TIER_IDS.join(", ")}.`);
-  }
+  if (cloudOs === "mac" && cloudSizeWord !== null) throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size, --type and --memory.`);
   if (cloudLane && (machineProject || projectAlias)) {
     throw new CliUsageError("--machine cloud makes a new lane for this project on its own computer: leave out --project and --machine-project.");
   }
@@ -657,8 +674,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       machineClone,
       ...(machineClone ? { cloneDir, cloneDestinations: new Map<string, string>() } : {}),
       ...(machineNoWake ? { machineNoWake: true } : {}),
-      // No --size stays null: the brain picks the person's saved size for new lanes.
-      ...(cloudLane ? { cloudSize: sizeId, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}) } : {}),
+      // No size stays null: the brain picks the person's saved size for new lanes.
+      ...(cloudLane ? { cloudSize: cloudSizeWord, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}) } : {}),
       ...(primary === "shell" && !usesWorkCopy && terminatorArgs?.length ? { machineShellArgv: terminatorArgs } : {}),
       ...(usesWorkCopy
         ? {
@@ -2706,7 +2723,7 @@ function withChatCreateLane(params: JsonObject, laneId: string): JsonObject {
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
-   ADE CLOUD LANES: `--machine cloud [--size <size> | --os mac]`.
+   ADE CLOUD LANES: `--machine cloud [--size <size> | --type <kind> --memory <GB> | --os mac]`.
 
    One new ADE Cloud computer for one new lane, the repository there, and the
    chat started there. This machine's brain owns the launch (`cloud.lane_launch`
@@ -2906,7 +2923,7 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
     throw new CliUsageError(`--machine cloud needs a GitHub or DAEX private repository.`);
   }
   const launchId = asString(launchArgs.launchId) ?? randomUUID();
-  // No --size: the brain uses the size the person saved for new lanes (Small when none).
+  // A size as one word (`cloudSizeWordOf`): the brain reads it against the account's sizes. None: the size the person saved for new lanes (Small when none).
   const sizeId = options.cloudSize ?? null;
   // A Mac only with --os mac on this command.
   const mac = options.cloudOs === "mac";

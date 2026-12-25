@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CanonicalSessionPhase } from "../../../shared/sessionCanonicalState";
+import { isLeadSession } from "../../../shared/lead";
 import {
   childChatPaneStatus,
   chatToolProvider,
@@ -185,20 +186,26 @@ export function buildChatChildRoster(
       filed.push(child);
     }
   }
-  // Every chat in another lane that reports back here. The Work list does not
-  // file these under ordinary parents, so without this list the pane would show
-  // only the ones the transcript still names.
+  // Every chat in another lane (or an active same-lane Lead that stays on the
+  // top Leads shelf) that reports back here. The Work list does not file these
+  // under ordinary parents, so without this list the pane would show only the
+  // ones the transcript still names. Uses persisted `isLeadSession` to match
+  // `filedSubagentsOf` so a Lead never vanishes transiently mid-demotion.
   if (parentLaneId) {
     const reporting = safeSessions.filter((session) => session.id !== id
       && !session.archivedAt
       && session.spawnKind === "subagent"
       && unwrapParentSessionId(session.orchestrationParentSessionId) === id
-      && inOtherLane(session, null)
+      && (inOtherLane(session, null) || isLeadSession(session))
       && !byId.has(session.id));
     for (const session of reporting.sort(compareStartedAt)) {
       const child = toChild(session);
       byId.set(session.id, child);
-      managed.push(child);
+      if (inOtherLane(session, null)) {
+        managed.push(child);
+      } else {
+        filed.push(child);
+      }
     }
   }
   // For DAEX Leads, also scan `crossMachineLanesByMachineId` (store read only,
@@ -365,7 +372,28 @@ export function useChatChildRoster(
       : null),
     [machineSessions, trimmedParentId],
   );
-  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, parentRow?.lead));
+  const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
+  const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
+  const targetPin: OpenProjectBinding | null = scope.binding;
+  // Hydrate the lane when the host reports omitted settled subagents OR when
+  // the open chat itself is off-page in the compact Work roster (e.g. an
+  // unpinned settled nested Lead whose settled children now stop at the Lead).
+  const offPageInCompactList = Boolean(trimmedParentId && machineSessions?.length && !parentRow);
+  const laneFetchKey = (hostSettledSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
+    ? `${targetPin.key}|${resolvedLaneId}|${parentRow ? hostSettledSubagentCount : "off-page"}`
+    : null;
+  const [laneSessionsState, setLaneSessionsState] = useState<{
+    key: string;
+    rows: TerminalSessionSummary[];
+  } | null>(null);
+  const effectiveParentRow = useMemo(
+    () => parentRow
+      ?? (laneFetchKey && laneSessionsState?.key === laneFetchKey
+        ? laneSessionsState.rows.find((session) => session.id === trimmedParentId) ?? null
+        : null),
+    [laneFetchKey, laneSessionsState, parentRow, trimmedParentId],
+  );
+  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, effectiveParentRow?.lead));
   // Subscribe to cross-machine slices ONLY when this chat is a Lead so ordinary
   // chats pay zero subscription cost.
   const crossMachineSlices = useRootAppStore((state) => (parentIsLead ? state.crossMachineLanesByMachineId : null));
@@ -386,16 +414,6 @@ export function useChatChildRoster(
       [`__bound__:${boundSlice.machineId}`]: boundSlice,
     };
   }, [boundSlice, crossMachineSlices, parentIsLead]);
-  const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
-  const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
-  const targetPin: OpenProjectBinding | null = scope.binding;
-  const laneFetchKey = hostSettledSubagentCount > 0 && resolvedLaneId && targetPin
-    ? `${targetPin.key}|${resolvedLaneId}|${hostSettledSubagentCount}`
-    : null;
-  const [laneSessionsState, setLaneSessionsState] = useState<{
-    key: string;
-    rows: TerminalSessionSummary[];
-  } | null>(null);
 
   useEffect(() => {
     if (!laneFetchKey || !resolvedLaneId || !targetPin) {
@@ -423,14 +441,20 @@ export function useChatChildRoster(
         });
     };
     refreshLaneSessions(false);
+    let refreshTimer: number | null = null;
     const onChanged = window.ade?.sessions?.onChanged;
     const unsubscribe = typeof onChanged === "function"
       ? onChanged(() => {
-          refreshLaneSessions(true);
+          if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+          refreshTimer = window.setTimeout(() => {
+            refreshTimer = null;
+            if (!cancelled) refreshLaneSessions(true);
+          }, 300);
         }, targetPin)
       : undefined;
     return () => {
       cancelled = true;
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       unsubscribe?.();
     };
   }, [laneFetchKey, resolvedLaneId, targetPin]);
