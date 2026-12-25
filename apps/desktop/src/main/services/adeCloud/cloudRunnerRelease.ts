@@ -10,61 +10,60 @@
  * - Archive: puts awake/starting borrowed computers to sleep (best-effort;
  *   idle auto-sleep is the backstop).
  * - Reopen / unarchive: cancels any waiting delete and clears `isChatEnded`.
- * - Signed out or no DAEX Cloud access: no-op with no error and no log noise.
+ * - A chat that goes on under a new id takes what it borrowed along (`chatMoved`).
+ * - Signed out: nothing is asked. No DAEX Cloud access (a blocked account can
+ *   come back): waiting deletes stay and are tried again hours later.
  * - Never keeps a cloud computer awake: unref'd timer only, no busy hold.
  */
 
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult } from "../../../shared/adeCloud";
+import type {
+  CloudRunnerChatMoveRequest,
+  CloudRunnerChatMoveResponse,
+} from "../../../../../account-directory/src/cloud/contract";
+import type { CloudMachine, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult } from "../../../shared/adeCloud";
 import { getErrorMessage } from "../shared/utils";
+import { writeFileAtomic } from "../state/durableFile";
 
 /** Enough for an in-flight Mac runner launch (`MAC_READY_TIMEOUT_MS` 12 min + server create margin). */
-export const CLOUD_RUNNER_LAUNCH_SETTLE_MS = 15 * 60_000;
+const LAUNCH_SETTLE_MS = 15 * 60_000;
 /** How long `isChatEnded(sessionId)` remembers a local delete after its queue entry clears. */
-export const CLOUD_RUNNER_RECENTLY_DELETED_TTL_MS = 30 * 60_000;
-export const CLOUD_RUNNER_RETRY_INITIAL_MS = 30_000;
-export const CLOUD_RUNNER_RETRY_MAX_MS = 15 * 60_000;
-const MAX_PENDING_ENTRIES = 200;
+const RECENTLY_DELETED_TTL_MS = 30 * 60_000;
+const RETRY_INITIAL_MS = 30_000;
+const RETRY_MAX_MS = 15 * 60_000;
+const NO_ACCESS_RETRY_MS = 6 * 60 * 60_000;
+const MAX_PENDING_ENTRIES = 2_000;
 const MAX_RECENTLY_DELETED = 500;
 const MAX_ENTRY_AGE_MS = 7 * 24 * 60 * 60_000;
 
 export type CloudRunnerAccessState = "ready" | "no_access" | "signed_out" | "unreadable";
 
-export type CloudRunnerChatEndedEvent = {
-  sessionId: string;
-  ended: "deleted" | "archived";
-};
-
 export type CloudRunnerReleaseMachines = {
   list(): Promise<CloudMachinesResult>;
   run(args: CloudMachineActionArgs): Promise<CloudMachineActionResult>;
+  moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
 };
 
-export type CloudRunnerReleaseLogger = {
-  info?(event: string, meta?: Record<string, unknown>): void;
-  warn?(event: string, meta?: Record<string, unknown>): void;
-};
-
-export type CloudRunnerReleaseDeps = {
+type CloudRunnerReleaseDeps = {
   /** Small JSON file in the brain's home (e.g. `$ADE_HOME/cloud/runner-releases.json`). */
   filePath: string;
   /** Signed-in account scope key (null when signed out). Entries are isolated per account. */
   accountId: () => string | null;
   /** Same cloud machine handle the runner actions use (`createCloudMachines`). */
-  machines: () => Promise<CloudRunnerReleaseMachines | null> | CloudRunnerReleaseMachines | null;
-  /** Distinguishes "no DAEX Cloud" (drop quietly) from "offline/unreadable" (keep and retry). */
-  accessState?: () => Promise<CloudRunnerAccessState>;
-  logger?: CloudRunnerReleaseLogger;
+  machines: () => Promise<CloudRunnerReleaseMachines> | CloudRunnerReleaseMachines;
+  /** Distinguishes "no DAEX Cloud" (wait for hours) from "offline/unreadable" (retry soon). */
+  accessState: () => Promise<CloudRunnerAccessState>;
+  logger?: {
+    info?(event: string, meta?: Record<string, unknown>): void;
+    warn?(event: string, meta?: Record<string, unknown>): void;
+  };
   now?: () => number;
   setTimeout?: typeof globalThis.setTimeout;
   clearTimeout?: typeof globalThis.clearTimeout;
   launchSettleMs?: number;
-  recentlyDeletedTtlMs?: number;
   initialRetryMs?: number;
   maxRetryMs?: number;
-  maxEntryAgeMs?: number;
 };
 
 type PendingRunnerDelete = {
@@ -75,6 +74,11 @@ type PendingRunnerDelete = {
   attempts: number;
   nextRetryAt: number;
 };
+
+/** One read of the account's computers: `gone` when it is signed out, switched or the releaser stopped. */
+type AccountMachinesRead =
+  | { state: "ok"; startedAt: number; machines: CloudRunnerReleaseMachines; boxes: CloudMachine[] }
+  | { state: "gone" | "no_access" | "failed" };
 
 function entryKey(accountId: string, sessionId: string): string {
   return `${accountId}\u0000${sessionId}`;
@@ -93,15 +97,17 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   const now = deps.now ?? (() => Date.now());
   const scheduleTimer = deps.setTimeout ?? globalThis.setTimeout;
   const cancelTimer = deps.clearTimeout ?? globalThis.clearTimeout;
-  const launchSettleMs = Math.max(0, deps.launchSettleMs ?? CLOUD_RUNNER_LAUNCH_SETTLE_MS);
-  const recentlyDeletedTtlMs = Math.max(launchSettleMs, deps.recentlyDeletedTtlMs ?? CLOUD_RUNNER_RECENTLY_DELETED_TTL_MS);
-  const initialRetryMs = Math.max(100, deps.initialRetryMs ?? CLOUD_RUNNER_RETRY_INITIAL_MS);
-  const maxRetryMs = Math.max(initialRetryMs, deps.maxRetryMs ?? CLOUD_RUNNER_RETRY_MAX_MS);
-  const maxEntryAgeMs = Math.max(launchSettleMs, deps.maxEntryAgeMs ?? MAX_ENTRY_AGE_MS);
+  const launchSettleMs = Math.max(0, deps.launchSettleMs ?? LAUNCH_SETTLE_MS);
+  const initialRetryMs = Math.max(100, deps.initialRetryMs ?? RETRY_INITIAL_MS);
+  const maxRetryMs = Math.max(initialRetryMs, deps.maxRetryMs ?? RETRY_MAX_MS);
 
   const pending = new Map<string, PendingRunnerDelete>();
   const recentlyDeleted = new Map<string, number>();
   let loaded = false;
+  /** While the queue file can't be read: when to read it again, and the chats reopened since, whose deletes it may still hold. */
+  let failedReads = 0;
+  let readAgainAt = 0;
+  const reopenedBeforeLoad = new Set<string>();
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimerAt: number | null = null;
@@ -111,12 +117,15 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
 
   const currentAccountId = (): string | null => {
     try {
-      const raw = deps.accountId();
-      return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-    } catch {
+      return normalizeText(deps.accountId()) || null;
+    } catch (error) {
+      logger.warn?.("cloud.runner_release_account_failed", { error: getErrorMessage(error) });
       return null;
     }
   };
+
+  /** The releaser stopped, or the account a read or delete was for is no longer signed in. */
+  const isGone = (accountId: string): boolean => disposed || currentAccountId() !== accountId;
 
   const retryDelayMs = (attempts: number): number =>
     Math.min(maxRetryMs, initialRetryMs * 2 ** Math.max(0, attempts - 1));
@@ -131,7 +140,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
 
   const pruneRecentlyDeleted = (at: number): void => {
     for (const [id, deletedAt] of recentlyDeleted) {
-      if (at - deletedAt >= recentlyDeletedTtlMs) recentlyDeleted.delete(id);
+      if (at - deletedAt >= RECENTLY_DELETED_TTL_MS) recentlyDeleted.delete(id);
     }
     while (recentlyDeleted.size > MAX_RECENTLY_DELETED) {
       const oldest = recentlyDeleted.keys().next().value;
@@ -142,29 +151,31 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
 
   const capPending = (): void => {
     if (pending.size <= MAX_PENDING_ENTRIES) return;
-    const sorted = [...pending.entries()].sort(([, a], [, b]) => a.deletedAt - b.deletedAt);
-    const excess = sorted.length - MAX_PENDING_ENTRIES;
-    for (let i = 0; i < excess; i += 1) {
-      pending.delete(sorted[i]![0]);
+    const oldestFirst = [...pending.entries()].sort(([, a], [, b]) => a.deletedAt - b.deletedAt);
+    for (const [key, entry] of oldestFirst.slice(0, pending.size - MAX_PENDING_ENTRIES)) {
+      pending.delete(key);
+      logger.warn?.("cloud.runner_delete_dropped_over_cap", { sessionId: entry.sessionId, attempts: entry.attempts });
     }
   };
 
   const loadFromDisk = (): void => {
     if (loaded) return;
-    if (!deps.filePath) {
-      loaded = true;
-      return;
-    }
-    let raw: string;
+    let raw: string | null = null;
     try {
       raw = fs.readFileSync(deps.filePath, "utf8");
     } catch (error) {
-      // Any other failure is read again next time: the file still holds deletes to do.
-      loaded = (error as NodeJS.ErrnoException)?.code === "ENOENT";
-      if (!loaded) logger.warn?.("cloud.runner_release_read_failed", { error: getErrorMessage(error) });
-      return;
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        // Read again later: the file still holds deletes to do.
+        failedReads += 1;
+        readAgainAt = now() + retryDelayMs(failedReads);
+        logger.warn?.("cloud.runner_release_read_failed", { error: getErrorMessage(error) });
+        return;
+      }
     }
     loaded = true;
+    const reopened = new Set(reopenedBeforeLoad);
+    reopenedBeforeLoad.clear();
+    if (raw === null) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -172,34 +183,34 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       logger.warn?.("cloud.runner_release_corrupt_file", { error: getErrorMessage(error) });
       return;
     }
-    const items = parsed && typeof parsed === "object" && Array.isArray((parsed as { pending?: unknown }).pending)
-      ? (parsed as { pending: unknown[] }).pending
-      : null;
-    if (!items) return;
+    const items = (parsed as { pending?: unknown } | null)?.pending;
+    if (!Array.isArray(items)) return;
+    let skippedReopened = false;
     for (const item of items) {
       if (!item || typeof item !== "object") continue;
       const rec = item as Record<string, unknown>;
       const sessionId = normalizeText(rec.sessionId);
       const accountId = normalizeText(rec.accountId);
       if (!sessionId || !accountId || !isFiniteNumber(rec.deletedAt) || !isFiniteNumber(rec.settleUntil)) continue;
-      const attempts = isFiniteNumber(rec.attempts) && rec.attempts >= 0 ? Math.floor(rec.attempts) : 0;
-      const nextRetryAt = isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.deletedAt;
       const key = entryKey(accountId, sessionId);
       if (pending.has(key)) continue;
+      if (reopened.has(sessionId)) {
+        skippedReopened = true;
+        continue;
+      }
       pending.set(key, {
         sessionId,
         accountId,
         deletedAt: rec.deletedAt,
         settleUntil: rec.settleUntil,
-        attempts,
-        nextRetryAt,
+        attempts: isFiniteNumber(rec.attempts) && rec.attempts >= 0 ? Math.floor(rec.attempts) : 0,
+        nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.deletedAt,
       });
     }
-    capPending();
+    if (skippedReopened) persistToDisk();
   };
 
   const persistToDisk = (): void => {
-    if (!deps.filePath) return;
     loadFromDisk();
     // Never written over deletes that could not be read.
     if (!loaded) return;
@@ -212,36 +223,17 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       }
       return;
     }
-    const tmp = `${deps.filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
       fs.mkdirSync(path.dirname(deps.filePath), { recursive: true });
-      fs.writeFileSync(
-        tmp,
-        `${JSON.stringify({ v: 1, pending: [...pending.values()] })}\n`,
-        { mode: 0o600 },
-      );
-      fs.renameSync(tmp, deps.filePath);
+      writeFileAtomic(deps.filePath, `${JSON.stringify({ v: 1, pending: [...pending.values()] })}\n`, { mode: 0o600 });
     } catch (error) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // ignore temp cleanup failure
-      }
       logger.warn?.("cloud.runner_release_write_failed", { error: getErrorMessage(error) });
     }
   };
 
   const scheduleNextFlush = (): void => {
-    if (disposed) {
-      clearRetryTimer();
-      return;
-    }
-    const accountId = currentAccountId();
-    if (!accountId) {
-      clearRetryTimer();
-      return;
-    }
-    let earliest: number | null = null;
+    const accountId = disposed ? null : currentAccountId();
+    let earliest: number | null = accountId && !loaded ? readAgainAt : null;
     for (const entry of pending.values()) {
       if (entry.accountId !== accountId) continue;
       if (earliest == null || entry.nextRetryAt < earliest) earliest = entry.nextRetryAt;
@@ -250,8 +242,6 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       clearRetryTimer();
       return;
     }
-    const at = now();
-    const delayMs = Math.max(0, earliest - at);
     if (retryTimer != null && retryTimerAt === earliest) return;
     clearRetryTimer();
     retryTimerAt = earliest;
@@ -259,217 +249,103 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       retryTimer = null;
       retryTimerAt = null;
       void flush();
-    }, delayMs);
+    }, Math.max(0, earliest - now()));
     (retryTimer as { unref?: () => void } | null)?.unref?.();
   };
 
-  const dropAccountEntries = (accountId: string): boolean => {
-    let removed = false;
-    for (const [key, entry] of pending) {
-      if (entry.accountId === accountId) {
-        pending.delete(key);
-        removed = true;
-      }
+  const readAccountMachines = async (accountId: string): Promise<AccountMachinesRead> => {
+    try {
+      const access = await deps.accessState();
+      if (isGone(accountId) || access === "signed_out") return { state: "gone" };
+      if (access === "no_access") return { state: "no_access" };
+      if (access === "unreadable") return { state: "failed" };
+      const machines = await deps.machines();
+      if (isGone(accountId)) return { state: "gone" };
+      const startedAt = now();
+      const listed = await machines.list();
+      if (isGone(accountId)) return { state: "gone" };
+      if (listed.state === "access_refused") return { state: "no_access" };
+      if (listed.state !== "ok") throw new Error(listed.message ?? listed.state);
+      return { state: "ok", startedAt, machines, boxes: listed.machines };
+    } catch (error) {
+      logger.warn?.("cloud.runner_release_list_failed", { error: getErrorMessage(error) });
+      return { state: "failed" };
     }
-    return removed;
   };
 
-  const backoffEntries = (entries: PendingRunnerDelete[], at: number): void => {
-    for (const entry of entries) {
-      const key = entryKey(entry.accountId, entry.sessionId);
-      const current = pending.get(key);
-      if (!current) continue;
-      if (at - current.deletedAt >= maxEntryAgeMs) {
-        pending.delete(key);
-        logger.warn?.("cloud.runner_delete_expired", {
-          sessionId: current.sessionId,
-          attempts: current.attempts,
+  /** Tries an entry again later, or gives up on one older than `MAX_ENTRY_AGE_MS`. */
+  const retryLater = (entry: PendingRunnerDelete, delayMs = retryDelayMs(entry.attempts + 1), errors: string[] = []): void => {
+    entry.attempts += 1;
+    const expired = now() - entry.deletedAt >= MAX_ENTRY_AGE_MS;
+    if (expired) pending.delete(entryKey(entry.accountId, entry.sessionId));
+    else entry.nextRetryAt = now() + delayMs;
+    if (expired || errors.length > 0) {
+      logger.warn?.(expired ? "cloud.runner_delete_expired" : "cloud.runner_delete_retry", {
+        sessionId: entry.sessionId,
+        attempts: entry.attempts,
+        errors,
+      });
+    }
+  };
+
+  /** Deletes what the list shows for one deleted chat; the entry goes once a list from after its last possible launch was clean. */
+  const deleteRunnersOf = async (
+    { sessionId, accountId }: PendingRunnerDelete,
+    read: Extract<AccountMachinesRead, { state: "ok" }>,
+  ): Promise<void> => {
+    const key = entryKey(accountId, sessionId);
+    const targets = read.boxes.filter((box) => box.runnerChatId === sessionId && box.status !== "deleted");
+    const deletedIds: string[] = [];
+    const errors: string[] = [];
+    for (const box of targets) {
+      if (isGone(accountId) || !pending.has(key)) break;
+      try {
+        const result = await read.machines.run({
+          action: "delete",
+          instanceId: box.instanceId,
+          machineKey: box.machineKey,
+          who: `chat ${sessionId}`,
         });
-        continue;
+        if (result.ok) deletedIds.push(box.instanceId);
+        else errors.push(`${box.instanceId}: ${result.message}`);
+      } catch (error) {
+        errors.push(`${box.instanceId}: ${getErrorMessage(error)}`);
       }
-      current.attempts += 1;
-      current.nextRetryAt = at + retryDelayMs(current.attempts);
+    }
+    if (deletedIds.length > 0) {
+      logger.info?.("cloud.runner_deleted_on_chat_end", { sessionId, instanceIds: deletedIds });
+    }
+    // Reopened, or deleted once more, while the calls above ran: the entry that counts is the one here now.
+    const entry = pending.get(key);
+    if (!entry) return;
+    if (deletedIds.length < targets.length) {
+      retryLater(entry, undefined, errors);
+    } else if (read.startedAt >= entry.settleUntil) {
+      pending.delete(key);
+    } else {
+      entry.attempts += 1;
+      entry.nextRetryAt = Math.min(now() + retryDelayMs(entry.attempts), entry.settleUntil);
     }
   };
 
   const runFlushOnce = async (): Promise<void> => {
     loadFromDisk();
-    if (disposed) return;
-    const accountId = currentAccountId();
-    if (!accountId) {
-      clearRetryTimer();
-      return;
-    }
+    const accountId = disposed ? null : currentAccountId();
     const startMs = now();
-    const due: PendingRunnerDelete[] = [];
-    for (const entry of pending.values()) {
-      if (entry.accountId === accountId && entry.nextRetryAt <= startMs) {
-        due.push(entry);
+    const due = [...pending.values()].filter((entry) => entry.accountId === accountId && entry.nextRetryAt <= startMs);
+    if (accountId && due.length > 0) {
+      const read = await readAccountMachines(accountId);
+      // The next sign-in or access change starts it again (`kick`).
+      if (read.state === "gone") return;
+      for (const { sessionId } of due) {
+        const entry = pending.get(entryKey(accountId, sessionId));
+        if (!entry) continue;
+        if (read.state === "ok") await deleteRunnersOf(entry, read);
+        else retryLater(entry, read.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
       }
-    }
-    if (due.length === 0) {
-      scheduleNextFlush();
-      return;
-    }
-
-    if (deps.accessState) {
-      let access: CloudRunnerAccessState;
-      try {
-        access = await deps.accessState();
-      } catch {
-        access = "unreadable";
-      }
-      if (disposed || currentAccountId() !== accountId) return;
-      if (access === "signed_out") {
-        clearRetryTimer();
-        return;
-      }
-      if (access === "no_access") {
-        if (dropAccountEntries(accountId)) persistToDisk();
-        scheduleNextFlush();
-        return;
-      }
-      if (access === "unreadable") {
-        backoffEntries(due, now());
-        persistToDisk();
-        scheduleNextFlush();
-        return;
-      }
-    }
-
-    let machines: CloudRunnerReleaseMachines | null;
-    try {
-      machines = await deps.machines();
-    } catch (error) {
-      logger.warn?.("cloud.runner_delete_machines_failed", { error: getErrorMessage(error) });
-      machines = null;
-    }
-    if (disposed || currentAccountId() !== accountId) return;
-    if (!machines) {
-      backoffEntries(due, now());
+      if (disposed) return;
       persistToDisk();
-      scheduleNextFlush();
-      return;
     }
-
-    const listStartedAt = now();
-    let listed: CloudMachinesResult;
-    try {
-      listed = await machines.list();
-    } catch (error) {
-      logger.warn?.("cloud.runner_delete_list_failed", { error: getErrorMessage(error) });
-      backoffEntries(due, now());
-      persistToDisk();
-      scheduleNextFlush();
-      return;
-    }
-    if (disposed || currentAccountId() !== accountId) return;
-
-    if (listed.state === "access_refused") {
-      if (dropAccountEntries(accountId)) persistToDisk();
-      scheduleNextFlush();
-      return;
-    }
-    if (listed.state === "not_connected" && !deps.accessState) {
-      // Without an explicit `accessState` reader, `not_connected` is the signed-out/no-access signal.
-      if (dropAccountEntries(accountId)) persistToDisk();
-      scheduleNextFlush();
-      return;
-    }
-    if (listed.state !== "ok") {
-      logger.warn?.("cloud.runner_delete_list_failed", {
-        state: listed.state,
-        error: listed.message ?? listed.state,
-      });
-      backoffEntries(due, now());
-      persistToDisk();
-      scheduleNextFlush();
-      return;
-    }
-
-    let changed = false;
-    for (const snapshot of due) {
-      if (disposed || currentAccountId() !== accountId) return;
-      const key = entryKey(accountId, snapshot.sessionId);
-      const entry = pending.get(key);
-      if (!entry) continue;
-
-      const targets = listed.machines.filter(
-        (box) => box.runnerChatId === entry.sessionId && box.status !== "deleted",
-      );
-
-      if (targets.length === 0) {
-        if (listStartedAt >= entry.settleUntil) {
-          pending.delete(key);
-          changed = true;
-        } else {
-          entry.attempts += 1;
-          entry.nextRetryAt = Math.min(now() + retryDelayMs(entry.attempts), entry.settleUntil);
-          changed = true;
-        }
-        continue;
-      }
-
-      const deletedIds: string[] = [];
-      const failedErrors: string[] = [];
-      for (const box of targets) {
-        if (disposed || currentAccountId() !== accountId || !pending.has(key)) break;
-        try {
-          const result = await machines.run({
-            action: "delete",
-            instanceId: box.instanceId,
-            machineKey: box.machineKey,
-            who: `chat ${entry.sessionId}`,
-          });
-          if (result.ok) {
-            deletedIds.push(box.instanceId);
-          } else {
-            failedErrors.push(`${box.instanceId}: ${result.message}`);
-          }
-        } catch (error) {
-          failedErrors.push(`${box.instanceId}: ${getErrorMessage(error)}`);
-        }
-      }
-
-      if (!pending.has(key)) continue;
-      if (deletedIds.length > 0) {
-        logger.info?.("cloud.runner_deleted_on_chat_end", {
-          sessionId: entry.sessionId,
-          instanceIds: deletedIds,
-        });
-      }
-
-      const doneAt = now();
-      const allDeleted = deletedIds.length === targets.length && failedErrors.length === 0;
-      if (allDeleted) {
-        if (listStartedAt >= entry.settleUntil) {
-          pending.delete(key);
-        } else {
-          entry.attempts += 1;
-          entry.nextRetryAt = Math.min(doneAt + retryDelayMs(entry.attempts), entry.settleUntil);
-        }
-        changed = true;
-      } else if (doneAt - entry.deletedAt >= maxEntryAgeMs) {
-        pending.delete(key);
-        changed = true;
-        logger.warn?.("cloud.runner_delete_expired", {
-          sessionId: entry.sessionId,
-          attempts: entry.attempts,
-          errors: failedErrors,
-        });
-      } else {
-        entry.attempts += 1;
-        entry.nextRetryAt = doneAt + retryDelayMs(entry.attempts);
-        changed = true;
-        logger.warn?.("cloud.runner_delete_retry", {
-          sessionId: entry.sessionId,
-          attempts: entry.attempts,
-          errors: failedErrors,
-        });
-      }
-    }
-
-    if (changed) persistToDisk();
     scheduleNextFlush();
   };
 
@@ -498,76 +374,25 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   };
 
   const sleepRunnersForArchivedChat = async (sessionId: string, accountId: string): Promise<void> => {
-    if (disposed || currentAccountId() !== accountId) return;
-    if (deps.accessState) {
-      let access: CloudRunnerAccessState;
-      try {
-        access = await deps.accessState();
-      } catch {
-        return;
-      }
-      if (access !== "ready" || disposed || currentAccountId() !== accountId) return;
-    }
-    let machines: CloudRunnerReleaseMachines | null;
-    try {
-      machines = await deps.machines();
-    } catch (error) {
-      logger.warn?.("cloud.runner_archive_machines_failed", { sessionId, error: getErrorMessage(error) });
-      return;
-    }
-    if (!machines || disposed || currentAccountId() !== accountId) return;
-    let listed: CloudMachinesResult;
-    try {
-      listed = await machines.list();
-    } catch (error) {
-      logger.warn?.("cloud.runner_archive_list_failed", { sessionId, error: getErrorMessage(error) });
-      return;
-    }
-    if (disposed || currentAccountId() !== accountId) return;
-    if (listed.state === "not_connected" || listed.state === "access_refused") return;
-    if (listed.state !== "ok") {
-      logger.warn?.("cloud.runner_archive_list_failed", {
-        sessionId,
-        state: listed.state,
-        error: listed.message ?? listed.state,
-      });
-      return;
-    }
-    const awakeTargets = listed.machines.filter(
+    const read = await readAccountMachines(accountId);
+    if (read.state !== "ok") return;
+    const awake = read.boxes.filter(
       (box) => box.runnerChatId === sessionId && (box.state === "running" || box.state === "starting"),
     );
-    for (const box of awakeTargets) {
-      if (disposed || currentAccountId() !== accountId) return;
+    for (const { instanceId } of awake) {
+      if (isGone(accountId)) return;
       try {
-        const result = await machines.run({ action: "sleep", instanceId: box.instanceId });
-        if (result.ok) {
-          logger.info?.("cloud.runner_slept_on_chat_archive", { sessionId, instanceId: box.instanceId });
-        } else {
-          logger.warn?.("cloud.runner_archive_sleep_failed", {
-            sessionId,
-            instanceId: box.instanceId,
-            error: result.message,
-          });
-        }
+        const result = await read.machines.run({ action: "sleep", instanceId });
+        if (!result.ok) throw new Error(result.message);
+        logger.info?.("cloud.runner_slept_on_chat_archive", { sessionId, instanceId });
       } catch (error) {
-        logger.warn?.("cloud.runner_archive_sleep_failed", {
-          sessionId,
-          instanceId: box.instanceId,
-          error: getErrorMessage(error),
-        });
+        logger.warn?.("cloud.runner_archive_sleep_failed", { sessionId, instanceId, error: getErrorMessage(error) });
       }
     }
   };
 
   return {
-    /** Loads any pending deletes left from an earlier brain run and schedules a drain for the signed-in account. */
-    start(): void {
-      if (disposed) return;
-      loadFromDisk();
-      scheduleNextFlush();
-    },
-
-    /** Re-checks pending deletes after a sign-in or cloud access change. */
+    /** Loads deletes left from an earlier brain run and schedules what waits: at start, after a sign-in and on a cloud access change. */
     kick(): void {
       if (disposed) return;
       loadFromDisk();
@@ -575,7 +400,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     },
 
     /** Records a deleted or archived chat and releases its borrowed computers in the background. Never throws or blocks. */
-    chatEnded(event: CloudRunnerChatEndedEvent): void {
+    chatEnded(event: { sessionId: string; ended: "deleted" | "archived" }): void {
       if (disposed) return;
       const sessionId = normalizeText(event?.sessionId);
       if (!sessionId) return;
@@ -583,6 +408,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
         const at = now();
         pruneRecentlyDeleted(at);
         recentlyDeleted.set(sessionId, at);
+        reopenedBeforeLoad.delete(sessionId);
         const accountId = currentAccountId();
         if (!accountId) return;
         loadFromDisk();
@@ -604,9 +430,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       if (event.ended === "archived") {
         const accountId = currentAccountId();
         if (!accountId) return;
-        const job = sleepRunnersForArchivedChat(sessionId, accountId).catch((error) => {
-          logger.warn?.("cloud.runner_archive_failed", { sessionId, error: getErrorMessage(error) });
-        });
+        const job = sleepRunnersForArchivedChat(sessionId, accountId);
         activeArchives.add(job);
         void job.finally(() => activeArchives.delete(job));
       }
@@ -618,6 +442,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       if (!trimmed) return;
       recentlyDeleted.delete(trimmed);
       loadFromDisk();
+      if (!loaded) reopenedBeforeLoad.add(trimmed);
       let removed = false;
       for (const [key, entry] of pending) {
         if (entry.sessionId === trimmed) {
@@ -631,16 +456,29 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       }
     },
 
+    /**
+     * A chat goes on under a new id (on another machine, or as a scout's chat):
+     * what it borrowed is the new chat's from now. One try, and never throws:
+     * when it fails, the computers stay with the old id and nothing is deleted.
+     */
+    async chatMoved(fromChatId: string, toChatId: string): Promise<void> {
+      if (disposed || !currentAccountId()) return;
+      try {
+        const access = await deps.accessState();
+        if (access === "signed_out" || access === "no_access") return;
+        const { moved } = await (await deps.machines()).moveRunnerChat({ fromChatId, toChatId });
+        if (moved > 0) logger.info?.("cloud.runner_chat_moved", { fromChatId, toChatId, moved });
+      } catch (error) {
+        logger.warn?.("cloud.runner_chat_move_failed", { fromChatId, toChatId, error: getErrorMessage(error) });
+      }
+    },
+
     /** True while a chat deleted on this machine recently is still within its cancel/settle window. */
     isChatEnded(sessionId: string): boolean {
       const trimmed = normalizeText(sessionId);
       if (!trimmed) return false;
-      const at = now();
-      const deletedAt = recentlyDeleted.get(trimmed);
-      if (deletedAt != null) {
-        if (at - deletedAt < recentlyDeletedTtlMs) return true;
-        recentlyDeleted.delete(trimmed);
-      }
+      pruneRecentlyDeleted(now());
+      if (recentlyDeleted.has(trimmed)) return true;
       loadFromDisk();
       const accountId = currentAccountId();
       if (!accountId) return false;
@@ -657,11 +495,11 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   };
 }
 
-export type CloudRunnerReleaser = ReturnType<typeof createCloudRunnerReleaser>;
+type CloudRunnerReleaser = ReturnType<typeof createCloudRunnerReleaser>;
 
 let activeReleaser: CloudRunnerReleaser | null = null;
 
-/** The brain registers its machine-wide releaser once (`cli.ts`); a later call replaces it. */
+/** The brain registers its machine-wide releaser once (`brainCloudRunnerRelease.ts`); a later call replaces it. */
 export function setCloudRunnerReleaser(releaser: CloudRunnerReleaser | null): void {
   activeReleaser = releaser;
 }

@@ -732,6 +732,8 @@ export type DeletedChatsServiceDeps = {
     title: string | null;
     snapshot: DeletedCliSnapshot;
   }) => Promise<{ sessionId: string; mode: "continue" | "fresh"; notice: string | null }>;
+  /** A chat or CLI is back out of Recently deleted, as `chatSessionId` (null: its conversation was already open in another chat). */
+  onReopened?: (deletedId: string, chatSessionId: string | null) => void;
   /** The last of a deleted CLI's own terminal recording, for the preview when the agent's copy is unknown. */
   readCliTerminalTail?: (transcriptPath: string) => Promise<string | null>;
   /** DAEX's kept files of deleted chats; absent where none are kept. */
@@ -946,6 +948,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         snapshot,
       });
       hideDeletedChats(requireDb(), [row.id], "reopened", result.sessionId);
+      deps.onReopened?.(row.id, result.sessionId);
       markFeatureFound("recently-deleted");
       locator.invalidate();
       const label = importProviderLabel(row.externalProvider);
@@ -993,7 +996,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
     );
   };
 
-  const reopen = async (args: DeletedChatReopenArgs): Promise<DeletedChatReopenResult> => {
+  const reopen = async (args: DeletedChatReopenArgs, withLane = false): Promise<DeletedChatReopenResult> => {
     const cli = await requireCliRow(args?.id);
     if (cli) return reopenCli(cli.row, cli.source, args);
     const { row, source } = await requireRow(args?.id);
@@ -1002,6 +1005,8 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
     try {
       if ((await liveRefKeys()).has(`${row.externalProvider}:${row.externalId}`)) {
         hideDeletedChats(requireDb(), [row.id], "reopened");
+        // Back with its lane counts as reopened; the person's own reopen of it failed.
+        if (withLane) deps.onReopened?.(row.id, null);
         throw new Error("This conversation is already open in another chat.");
       }
       const requestedLaneId = typeof args?.laneId === "string" ? args.laneId.trim() : "";
@@ -1038,6 +1043,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         ...(replayKept ? { replayKept: true } : {}),
       });
       hideDeletedChats(requireDb(), [row.id], "reopened", result.chatSessionId);
+      deps.onReopened?.(row.id, result.chatSessionId);
       // The reopened chat holds the history now; the kept copy has done its job.
       deps.keptFiles?.discard(row.id);
       markFeatureFound("recently-deleted");
@@ -1096,7 +1102,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
       try {
         // Neither the agent's copy nor DAEX's kept history: it stays here, as listed.
         if (!(await reopenSourceFor(row))) continue;
-        const result = await reopen({ id: row.id, laneId: args.toLaneId });
+        const result = await reopen({ id: row.id, laneId: args.toLaneId }, true);
         out.reopened.push({ chatSessionId: result.chatSessionId, title: row.title });
       } catch (error) {
         // Reopened or removed by another client while this ran: not a failure.
@@ -1142,7 +1148,17 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
     return db ? deletedChatSessionRefs(db) : [];
   };
 
-  return { remember, rememberCli, list, sessionRefs, detail, reopen, reopenWithRestoredLane, remove, find };
+  return {
+    remember,
+    rememberCli,
+    list,
+    sessionRefs,
+    detail,
+    reopen: (args: DeletedChatReopenArgs) => reopen(args),
+    reopenWithRestoredLane,
+    remove,
+    find,
+  };
 }
 
 export type DeletedChatsService = ReturnType<typeof createDeletedChatsService>;

@@ -18,26 +18,16 @@ import type { CloudComputerOs, CloudLaunchRecord, CloudRunnerLaunchRequest, Clou
 import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   cloudCatalogOf,
-  cloudHoursRate,
-  cloudMachineKindOf,
   cloudOutOfHours,
-  cloudShapeFor,
-  describeCloudHoursUse,
-  describeCloudMachineSize,
-  formatCloudHoursRate,
   type CloudAccountState,
-  type CloudAgentAlwaysAllowOs,
   type CloudAgentMaker,
   type CloudMachine,
-  type CloudMachineKind,
   type CloudMachinesResult,
 } from "../../../shared/adeCloud";
-import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
-import { DAEX_GIT_HOSTS } from "../../../shared/codeHost";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { parseCodeHostRemote } from "../../../shared/codeHost";
+import { CLOUD_MAC_NAME, cloudMacOfferOf, isCloudMacMachine } from "../../../shared/cloudMac";
 import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTiers, isCloudTierId } from "../../../shared/cloudTiers";
-import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, isDevicePickKind } from "../../../shared/devicePicks";
@@ -48,6 +38,7 @@ import { readApproval, record, text } from "./cloudActionArgs";
 import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
 import { adeCloudComputerOs, cloudRunnerSameOsRefusal } from "./cloudComputerRules";
+import { RUNNER_PERSON_PLACE, startLinuxRunnerCard, startMacRunnerCard, wakeRunnerCard, type CloudRunnerCard } from "./cloudRunnerCards";
 import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
 
 const LINUX_READY_TIMEOUT_MS = 3 * 60_000;
@@ -73,35 +64,7 @@ const TIER_RANK: Readonly<Record<CloudTierId, number>> = {
   xlarge: 3,
 };
 
-const RUNNER_PERSON_PLACE =
-  `Run it from a ${BRAND.NAME} chat so ${BRAND.NAME} can ask you, or manage runners in Settings › ${BRAND.CLOUD_NAME}.`;
-
-export type CloudRunnerApproveFn = (
-  approval: CloudApproval,
-  card: {
-    action: "spend" | "delete" | "person_only";
-    title: string;
-    question?: string;
-    body: string | (() => Promise<string>);
-    confirm: string;
-    confirmDetail?: string;
-    madeByThisChat?: boolean;
-    newMachine?: boolean;
-    personPlace?: string;
-    usesHours?: false;
-    macStart?: boolean;
-    laneStart?: {
-      os: CloudAgentAlwaysAllowOs;
-      projectOrigin: string | null;
-      specsLine: string;
-      detailLine?: string | null;
-      macOffered?: boolean;
-    };
-    launchId?: string | null;
-    deviceWork?: CloudDeviceWork | null;
-    running?: boolean;
-  },
-) => Promise<{
+export type CloudRunnerApproveFn = (approval: CloudApproval, card: CloudRunnerCard) => Promise<{
   maker: CloudAgentMaker | null;
   choice: "confirm" | "alternative";
 }>;
@@ -120,8 +83,6 @@ export type CloudRunnerActionDeps = {
   notice?: (chatSessionId: string, message: string) => void;
   declineError?: (message: string) => Error;
   projectOriginUrl?: (() => string | null) | null;
-  /** Which DAEX Cloud OS this brain runs on, or null on the person's own machine. */
-  cloudComputerOs?: () => CloudComputerOs | null;
   /** True when the owning chat has been deleted while a runner launch/wake is in flight. */
   chatEnded?: ((chatSessionId: string) => boolean) | null;
   logger?: CloudLogger;
@@ -214,37 +175,16 @@ function isLiveRunnerBox(box: CloudMachine): boolean {
     && box.status !== "deleted";
 }
 
+/** A GitHub or DAEX-hosted repository as `host/path`, which is all a runner can clone; null for any other remote. */
 function normalizeOrigin(raw: string | null | undefined): string | null {
-  const trimmed = raw?.trim();
-  if (!trimmed) return null;
-  const ssh = /^git@github\.com:([^/\s]+\/[^/\s]+?)(?:\.git)?$/i.exec(trimmed);
-  if (ssh) return `github.com/${ssh[1]}`;
-  const https = /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(trimmed);
-  if (https) return `github.com/${https[1]}`;
-  if (/^github\.com\/[^/\s]+\/[^/\s]+$/i.test(trimmed)) return trimmed.replace(/\.git$/i, "");
-  const daex = /^(?:https?:\/\/)?([a-z0-9.-]+)\/(p\/[a-z0-9_-]+?)(?:\.git)?\/?$/i.exec(trimmed);
-  if (daex && DAEX_GIT_HOSTS.has(daex[1]!.toLowerCase())) return `${daex[1]!.toLowerCase()}/${daex[2]}`;
-  return null;
-}
-
-/** What a chat on a DAEX Cloud computer adds to a borrow card: this is a second computer, and what that means. */
-function secondComputerNote(input: { newComputer: boolean; fullPrice: boolean; keeps?: string | null }): string {
-  return [
-    "It's a second computer, next to the one this chat runs on.",
-    input.newComputer ? "It takes one more of your plan's computers." : null,
-    input.fullPrice ? "Full price: this chat's ads cover its own computer." : null,
-    input.keeps || null,
-  ].filter(Boolean).join(" ");
+  const ref = parseCodeHostRemote(raw);
+  return ref?.kind === "github" || ref?.kind === "daex" ? ref.repoKey.slice("repo:".length) : null;
 }
 
 export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? (() => Date.now());
   const logger = deps.logger ?? {};
-  const readHostCloudOs = (): CloudComputerOs | null => {
-    if (deps.cloudComputerOs) return deps.cloudComputerOs();
-    return adeCloudComputerOs();
-  };
   const isChatEnded = (chatSessionId: string): boolean => {
     if (!deps.chatEnded) return false;
     try {
@@ -255,33 +195,6 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         error: error instanceof Error ? error.message : String(error),
       });
       return false;
-    }
-  };
-  const deleteEndedRunner = async (
-    instanceId: string,
-    machineKey: string | null,
-    chatSessionId: string,
-  ): Promise<void> => {
-    try {
-      const result = await deps.machines.run({
-        action: "delete",
-        instanceId,
-        machineKey,
-        who: `chat ${chatSessionId} ended`,
-      });
-      if (!result.ok) {
-        logger.warn?.("cloud.runner_delete_after_chat_ended_failed", {
-          instanceId,
-          chatSessionId,
-          error: result.message,
-        });
-      }
-    } catch (error) {
-      logger.warn?.("cloud.runner_delete_after_chat_ended_failed", {
-        instanceId,
-        chatSessionId,
-        error: error instanceof Error ? error.message : String(error),
-      });
     }
   };
   const chatEndedError = () => new AdeExpectedError(
@@ -316,11 +229,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
   ): Promise<{ box: CloudMachine; all: CloudMachinesResult }> => {
     while (true) {
       const all = await deps.readMachines();
+      if (isChatEnded(chatSessionId)) throw chatEndedError();
       const box = all.machines.find((candidate) => candidate.instanceId === instanceId) ?? null;
-      if (isChatEnded(chatSessionId)) {
-        await deleteEndedRunner(instanceId, box?.machineKey ?? null, chatSessionId);
-        throw chatEndedError();
-      }
       if (box && box.state === "running" && box.machineKey) return { box, all };
       if (box && (box.state === "error" || box.state === "deleting" || box.status === "deleted" || box.status === "failed")) {
         throw new Error(box.failure || `${BRAND.CLOUD_NAME} runner stopped before it became ready.`);
@@ -338,9 +248,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     chatSessionId: string,
     os: CloudComputerOs,
     requestedSize: CloudTierId | null,
-    hostCloudOs: CloudComputerOs | null,
   ): Promise<CloudRunnerSummary & { created: boolean; woke: boolean }> => {
-    const onCloud = hostCloudOs !== null;
+    const onCloud = adeCloudComputerOs() !== null;
     // 1. Check if this chat already owns a live runner computer for this OS (preferring running).
     const before = await deps.readMachines();
     const candidates = before.machines
@@ -386,87 +295,16 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       await deps.outsideAgentCheck(approval, before.account);
       const box = existing.box;
       const isMac = isCloudMacMachine(box) || os === "mac";
-      const catalog = cloudCatalogOf(before.account);
-      const words = cloudUnitWords(before.account);
-      const adsView = cloudAdsViewOf(before.account);
-      const showFullPriceReason = onCloud && (adsView == null || adsView.available);
-      const kind = cloudMachineKindOf(box.type);
-      const free = !isMac && (box.shapeId ? cloudHoursRate(kind, box.shapeId, catalog) === 0 : box.hoursRate === 0);
-      if (approval.by === "agent" && !free && cloudOutOfHours(before.account)) {
+      const card = wakeRunnerCard(box, os, {
+        account: before.account,
+        onCloud,
+        projectOrigin: normalizeOrigin(text(args, "projectOrigin") ?? existing.summary.projectOrigin ?? deps.projectOriginUrl?.() ?? null),
+      });
+      if (approval.by === "agent" && card.usesHours !== false && cloudOutOfHours(before.account)) {
         throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
       }
-      const offer = isMac ? cloudMacOfferOf(before.account) : null;
-      const macRate = offer
-        ? cloudMacRateText(offer, words, onCloud ? null : adsView)
-        : onCloud
-          ? "5 credits a minute"
-          : "5 credits a minute · 4 with ads";
-      const linuxWakeFullRateMilli = !isMac
-        ? box.shapeId
-          ? Math.round(cloudHoursRate(kind, box.shapeId, catalog) * 1000)
-          : box.hoursRate != null
-            ? Math.round(box.hoursRate * 1000)
-            : null
-        : null;
-      const linuxWakeFullRate = linuxWakeFullRateMilli != null
-        ? cloudRateText({ fullMilli: linuxWakeFullRateMilli, adMilli: null }, null, words, "hour")
-        : "";
-      const specsLine = isMac
-        ? offer
-          ? `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}${showFullPriceReason ? " (full price)" : ""}`
-          : `${CLOUD_MAC_NAME} · ${macRate}${showFullPriceReason ? " (full price)" : ""}`
-        : onCloud
-          ? [
-              describeCloudMachineSize(box, catalog),
-              free
-                ? box.shapeId
-                  ? describeCloudHoursUse(kind, box.shapeId, catalog, words)
-                  : linuxWakeFullRate
-                : linuxWakeFullRate
-                  ? `${linuxWakeFullRate}${showFullPriceReason ? " (full price)" : ""}`
-                  : "",
-            ].filter(Boolean).join(" · ")
-          : [
-              describeCloudMachineSize(box, catalog),
-              box.shapeId
-                ? describeCloudHoursUse(kind, box.shapeId, catalog, words)
-                : box.hoursRate != null
-                  ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.`
-                  : "",
-            ].filter(Boolean).join(". ");
-      const wakeDetailLine = onCloud
-        ? secondComputerNote({ newComputer: false, fullPrice: !free && showFullPriceReason })
-        : null;
-      const wakeBody = isMac
-        ? onCloud
-          ? `${BRAND.NAME} wakes this chat's ${CLOUD_MAC_NAME} runner. It uses ${macRate} while it runs. ${wakeDetailLine}`
-          : `${BRAND.NAME} wakes this chat's ${CLOUD_MAC_NAME} runner. It uses ${macRate} while it runs.`
-        : onCloud
-          ? `${BRAND.NAME} wakes this chat's ${BRAND.CLOUD_NAME} runner (${describeCloudMachineSize(box, catalog) || `${BRAND.CLOUD_NAME} computer`}).${!free && linuxWakeFullRate ? ` It uses ${linuxWakeFullRate} while it runs.` : ""} ${wakeDetailLine}`
-          : `${BRAND.NAME} wakes this chat's ${BRAND.CLOUD_NAME} runner (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`;
-      const projectOrigin = normalizeOrigin(text(args, "projectOrigin") ?? existing.summary.projectOrigin ?? deps.projectOriginUrl?.() ?? null);
-      await deps.approve(approval, {
-        action: "spend",
-        title: isMac ? `Wake this chat's ${CLOUD_MAC_NAME} runner` : `Wake this chat's ${BRAND.CLOUD_NAME} runner`,
-        question: isMac ? `Wake this chat's ${CLOUD_MAC_NAME} runner?` : `Wake this chat's ${BRAND.CLOUD_NAME} runner?`,
-        body: wakeBody,
-        confirm: isMac ? "Wake the Mac" : "Wake it",
-        ...(isMac ? { macStart: true } : {}),
-        ...(free ? { usesHours: false as const } : {}),
-        personPlace: RUNNER_PERSON_PLACE,
-        deviceWork: deviceWorkOf(args, os, existing.summary.size),
-        laneStart: {
-          os: isMac ? "mac" : "linux",
-          projectOrigin,
-          specsLine,
-          detailLine: wakeDetailLine,
-          macOffered: Boolean(cloudMacOfferOf(before.account)),
-        },
-      });
-      if (isChatEnded(chatSessionId)) {
-        await deleteEndedRunner(box.instanceId, box.machineKey, chatSessionId);
-        throw chatEndedError();
-      }
+      await deps.approve(approval, { ...card, deviceWork: deviceWorkOf(args, os, existing.summary.size) });
+      if (isChatEnded(chatSessionId)) throw chatEndedError();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
       const wakeResult = await deps.machines.run({
         action: "wake",
@@ -493,120 +331,28 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     // Precheck hours, plan computer limit, and outside-agent rules before any card.
     const account = await deps.newComputerCheck(effectiveSize ?? null, os === "mac" ? "mac" : null);
     await deps.outsideAgentCheck(approval, account);
-    const adsView = cloudAdsViewOf(account);
-    const showFullPriceReason = onCloud && (adsView == null || adsView.available);
-
-    let yes: Awaited<ReturnType<CloudRunnerApproveFn>>;
+    const cardContext = { account, onCloud, projectOrigin };
+    let card: CloudRunnerCard;
     if (os === "mac") {
       const offer = cloudMacOfferOf(account);
       if (!offer) {
         throw new AdeExpectedError(
-          hostCloudOs === "linux"
+          onCloud
             ? `${BRAND.CLOUD_NAME} doesn't offer a Mac on this account. Run Linux commands directly on this computer instead.`
             : `${BRAND.CLOUD_NAME} doesn't offer a Mac on this account. Start the runner on Linux.`,
           "user",
         );
       }
-      const macRate = cloudMacRateText(offer, cloudUnitWords(account), onCloud ? null : adsView);
-      const macSpecsLine = `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}${showFullPriceReason ? " (full price)" : ""}`;
-      const macDetailLine = onCloud
-        ? secondComputerNote({ newComputer: true, fullPrice: showFullPriceReason, keeps: offer.keeps })
-        : offer.keeps || null;
-      const macBody = onCloud
-        ? `${BRAND.NAME} starts a private ${CLOUD_MAC_NAME} (${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive) for this chat to run tools on. It uses ${macRate} while it runs. ${macDetailLine}`
-        : `${BRAND.NAME} starts a private ${CLOUD_MAC_NAME} (${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive) for this chat to run tools on while the agent stays local. It uses ${macRate} while it runs.${offer.keeps ? ` ${offer.keeps}` : ""}`;
-      yes = await deps.approve(approval, {
-        action: "spend",
-        title: `Start a ${CLOUD_MAC_NAME} runner for this chat`,
-        question: `Start a ${CLOUD_MAC_NAME} runner for this chat?`,
-        body: macBody,
-        confirm: "Start the Mac",
-        newMachine: true,
-        macStart: true,
-        launchId,
-        personPlace: RUNNER_PERSON_PLACE,
-        deviceWork: deviceWorkOf(args, os, null),
-        laneStart: {
-          os: "mac",
-          projectOrigin,
-          specsLine: macSpecsLine,
-          detailLine: macDetailLine,
-          macOffered: true,
-        },
-      });
+      card = startMacRunnerCard(offer, cardContext);
     } else {
-      const catalog = cloudCatalogOf(account);
-      const tier = cloudTier(catalog, effectiveSize!);
+      const tier = cloudTier(cloudCatalogOf(account), effectiveSize);
       if (!tier) {
         throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
       }
-      const kind: CloudMachineKind = tier.type === "vm" ? "vm" : "box";
-      const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
-      const words = cloudUnitWords(account);
-      const linuxFree = tier.multiplierMilli === 0;
-      const linuxFullRate = cloudRateText(cloudTierRatePair(tier), null, words, "hour");
-      const linuxSpecsLine = onCloud && !linuxFree
-        ? `${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) · ${linuxFullRate}${showFullPriceReason ? " (full price)" : ""}`
-        : `${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB).${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
-      const linuxDetailLine = onCloud
-        ? secondComputerNote({ newComputer: true, fullPrice: !linuxFree && showFullPriceReason })
-        : null;
-      const linuxBody = onCloud
-        ? `${BRAND.NAME} starts a private ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this chat to run tools on.${linuxFree ? (shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : "") : ` It uses ${linuxFullRate} while it runs.`} ${linuxDetailLine}`
-        : `${BRAND.NAME} starts a private ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this chat to run tools on while the agent stays local.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
-      yes = await deps.approve(approval, {
-        action: "spend",
-        title: `Start a ${BRAND.CLOUD_NAME} runner for this chat`,
-        question: `Start a ${tier.label} ${BRAND.CLOUD_NAME} runner for this chat?`,
-        body: linuxBody,
-        confirm: "Start it",
-        newMachine: true,
-        launchId,
-        personPlace: RUNNER_PERSON_PLACE,
-        deviceWork: deviceWorkOf(args, os, effectiveSize ?? null),
-        laneStart: {
-          os: "linux",
-          projectOrigin,
-          specsLine: linuxSpecsLine,
-          detailLine: linuxDetailLine,
-          macOffered: Boolean(cloudMacOfferOf(account)),
-        },
-        ...(linuxFree ? { usesHours: false as const } : {}),
-      });
+      card = startLinuxRunnerCard(tier, cardContext);
     }
-
-    if (isChatEnded(chatSessionId)) {
-      throw chatEndedError();
-    }
-
-    const abortEndedLaunch = async (current: CloudLaunchRecord): Promise<never> => {
-      let deleted = false;
-      if (current.launchId === launchId && typeof api.cancelLaunch === "function") {
-        try {
-          const cancelResult = await api.cancelLaunch(current.launchId);
-          const keptId = cancelResult?.keptComputerId ?? null;
-          if (keptId) {
-            await deleteEndedRunner(keptId, null, chatSessionId);
-          }
-          deleted = true;
-        } catch (error) {
-          logger.warn?.("cloud.runner_launch_chat_ended_cancel_failed", {
-            launchId: current.launchId,
-            chatSessionId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-      if (!deleted && current.instanceId) {
-        await deleteEndedRunner(current.instanceId, null, chatSessionId);
-      }
-      logger.info?.("cloud.runner_launch_cancelled_chat_ended", {
-        launchId: current.launchId,
-        instanceId: current.instanceId ?? null,
-        chatSessionId,
-      });
-      throw chatEndedError();
-    };
+    const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, effectiveSize ?? null) });
+    if (isChatEnded(chatSessionId)) throw chatEndedError();
 
     const existedBefore = new Set(before.machines.map((machine) => machine.instanceId));
     const payload: CloudRunnerLaunchRequest = {
@@ -627,7 +373,16 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
 
     while (recordNow.state !== "done") {
       if (isChatEnded(chatSessionId)) {
-        await abortEndedLaunch(recordNow);
+        // Cancelled so it makes nothing more. What it already made goes with the chat's other runners (`cloudRunnerRelease.ts`).
+        const { launchId: endedLaunchId } = recordNow;
+        await api.cancelLaunch(endedLaunchId).catch((error: unknown) => {
+          logger.warn?.("cloud.runner_launch_chat_ended_cancel_failed", {
+            launchId: endedLaunchId,
+            chatSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        throw chatEndedError();
       }
       if (recordNow.state === "failed" || recordNow.state === "cancelled") {
         throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
@@ -716,14 +471,13 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         throw new AdeExpectedError("Pick --os linux or --os mac.", "user");
       }
       const os: CloudComputerOs = rawOs;
-      const hostCloudOs = readHostCloudOs();
-      const sameOsRefusal = cloudRunnerSameOsRefusal({
-        targetOs: os,
-        hostCloudOs,
-        surface: "runner_ensure",
-      });
-      if (sameOsRefusal) {
-        throw new AdeExpectedError(sameOsRefusal, "user");
+      const refusal = cloudRunnerSameOsRefusal(os);
+      if (refusal) {
+        const [tools, runner] = os === "mac" ? ["macOS", "Mac"] : ["Linux", "Linux"];
+        throw new AdeExpectedError(
+          `${refusal.sentence} Run ${tools} tools directly here instead of starting a second ${runner} runner (or pass ${refusal.borrowOther}).`,
+          "user",
+        );
       }
       const rawSize = text(args, "size")?.toLowerCase().replace(/[\s-]+/g, "")
         ?? text(args, "sizeId")?.toLowerCase().replace(/[\s-]+/g, "")
@@ -753,7 +507,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         }
         return result;
       }
-      const run = ensureOnce(args, approval, chatSessionId, os, requestedSize, hostCloudOs)
+      const run = ensureOnce(args, approval, chatSessionId, os, requestedSize)
         .finally(() => {
           if (inFlightEnsure.get(key) === run) inFlightEnsure.delete(key);
         });
@@ -783,7 +537,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         };
       }
       if (wantDelete) {
-        const onCloud = readHostCloudOs() !== null;
+        const onCloud = adeCloudComputerOs() !== null;
         const countWord = targets.length === 1
           ? `this chat's ${BRAND.CLOUD_NAME} runner`
           : `this chat's ${targets.length} ${BRAND.CLOUD_NAME} runners`;

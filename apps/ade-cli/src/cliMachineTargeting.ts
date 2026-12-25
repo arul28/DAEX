@@ -2519,13 +2519,10 @@ export async function ensureCloudRunnerTarget(
     size = os === "mac" || rawSize === "auto" ? null : rawSize;
   }
 
-  const sameOsRefusal = cloudRunnerSameOsRefusal({
-    targetOs: os,
-    surface: "machine_cloud",
-    canUseOtherOs: deviceKind !== "android" && deviceKind !== "ios",
-  });
-  if (sameOsRefusal) {
-    throw new CliUsageError(sameOsRefusal);
+  const refusal = cloudRunnerSameOsRefusal(os);
+  if (refusal) {
+    const orBorrow = deviceKind === "android" || deviceKind === "ios" ? "" : `, or add ${refusal.borrowOther}`;
+    throw new CliUsageError(`${refusal.sentence} Run the command directly here (leave out --machine cloud)${orBorrow}.`);
   }
 
   let projectOrigin: string | null = null;

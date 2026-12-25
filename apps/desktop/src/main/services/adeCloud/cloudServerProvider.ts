@@ -36,6 +36,8 @@ import {
   type CloudPhoneTunnelControlResponse,
   type CloudPhoneView,
   type CloudReferralSummary,
+  type CloudRunnerChatMoveRequest,
+  type CloudRunnerChatMoveResponse,
   readCloudSponsoredPick,
   isCloudRefusalCode,
   type CloudSponsoredIndexAnswer,
@@ -454,6 +456,12 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           ...(typeof context?.onlyIfRestedAt === "number" ? { onlyIfRestedAt: context.onlyIfRestedAt } : {}),
         },
       });
+    },
+
+    async moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse> {
+      const moved = record(await request("POST", CLOUD_PATHS.runnerChat, { body: ask }))?.moved;
+      if (typeof moved !== "number") throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+      return { ok: true, moved };
     },
 
     async listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]> {

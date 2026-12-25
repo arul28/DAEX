@@ -49,33 +49,15 @@ export function adeCloudComputerOs(env: NodeJS.ProcessEnv = process.env): CloudC
 
 /**
  * Why this computer refuses borrowing a DAEX Cloud runner of `targetOs`, or
- * null when borrowing is allowed. Single source of truth shared by `daex
- * devices use`, `--machine cloud`, and `cloud.runner_ensure`.
+ * null when it may. `sentence` is the same everywhere (`daex devices use`,
+ * `--machine cloud`, `cloud.runner_ensure`); each caller adds its own way on,
+ * with `borrowOther` where the other OS would do.
  */
-export function cloudRunnerSameOsRefusal(input: {
-  targetOs: CloudComputerOs;
-  hostCloudOs?: CloudComputerOs | null;
-  surface: "devices_use" | "machine_cloud" | "runner_ensure";
-  deviceKind?: "ios" | "android" | "screen" | "app" | null;
-  /** Whether passing `--os <other>` would work for this command/device. */
-  canUseOtherOs?: boolean;
-}): string | null {
-  const hostCloudOs = input.hostCloudOs !== undefined ? input.hostCloudOs : adeCloudComputerOs();
-  if (canBorrowCloudRunnerOs(input.targetOs, hostCloudOs) || hostCloudOs === null) return null;
-  const hostLabel = hostCloudOs === "mac" ? "Mac" : "Linux";
-  const otherOs: CloudComputerOs = hostCloudOs === "mac" ? "linux" : "mac";
-  const otherLabel = otherOs === "mac" ? `a ${BRAND.CLOUD_NAME} Mac` : `a ${BRAND.CLOUD_NAME} Linux computer`;
-  if (input.surface === "devices_use") {
-    const kind = input.deviceKind ?? "app";
-    const canOther = input.canUseOtherOs ?? (kind === "app" || kind === "screen");
-    return `This chat already runs on ${BRAND.CLOUD_NAME} (${hostLabel}). Use ${BRAND.CLI} devices use ${kind}@here for this computer${canOther ? `, or pass --os ${otherOs} to borrow ${otherLabel}` : ""}.`;
-  }
-  if (input.surface === "machine_cloud") {
-    const canOther = input.canUseOtherOs === true;
-    return `This chat already runs on ${BRAND.CLOUD_NAME} (${hostLabel}). Run the command directly here (leave out --machine cloud)${canOther ? `, or add --os ${otherOs} to borrow ${otherLabel}` : ""}.`;
-  }
-  const toolsLabel = hostCloudOs === "mac" ? "macOS" : "Linux";
-  return `This chat already runs on ${BRAND.CLOUD_NAME} (${hostLabel}). Run ${toolsLabel} tools directly here instead of starting a second ${hostLabel} runner (or pass --os ${otherOs} to borrow ${otherLabel}).`;
+export function cloudRunnerSameOsRefusal(targetOs: CloudComputerOs): { sentence: string; borrowOther: string } | null {
+  if (canBorrowCloudRunnerOs(targetOs, adeCloudComputerOs())) return null;
+  return targetOs === "mac"
+    ? { sentence: `This chat already runs on ${BRAND.CLOUD_NAME} (Mac).`, borrowOther: `--os linux to borrow a ${BRAND.CLOUD_NAME} Linux computer` }
+    : { sentence: `This chat already runs on ${BRAND.CLOUD_NAME} (Linux).`, borrowOther: `--os mac to borrow a ${BRAND.CLOUD_NAME} Mac` };
 }
 
 /**

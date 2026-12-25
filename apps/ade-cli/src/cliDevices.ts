@@ -833,42 +833,33 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null, prov
   const canBorrowLinux = canBorrowCloudRunnerOs("linux", hostCloudOs);
   const canBorrowMac = roster.cloudCanRun.includes("Mac") && canBorrowCloudRunnerOs("mac", hostCloudOs);
   if (!underRemoteMcp() && (canBorrowLinux || canBorrowMac) && (roster.cloudKeys !== null || roster.cloudCanRun.length > 0)) {
-    const runnerKinds: Array<{ id: string; kind: DeviceKind; what: string; runnerOs?: "linux" | "mac" }> = [
-      ...(canBorrowLinux && canBorrowMac
-        ? [
-            { id: formatDeviceId({ kind: "app", source: { kind: "cloud" } }), kind: "app" as const, what: `${BRAND.CLOUD_NAME} runner · App Control (Linux or Mac; --os/--size)` },
-            { id: formatDeviceId({ kind: "screen", source: { kind: "cloud" } }), kind: "screen" as const, what: `${BRAND.CLOUD_NAME} runner · Screen (Linux Desktop or Mac; --os/--size)` },
-          ]
-        : canBorrowMac
-          ? [
-              { id: `${formatDeviceId({ kind: "app", source: { kind: "cloud" } })} --os mac`, kind: "app" as const, what: `${BRAND.CLOUD_NAME} Mac runner · App Control`, runnerOs: "mac" as const },
-              { id: `${formatDeviceId({ kind: "screen", source: { kind: "cloud" } })} --os mac`, kind: "screen" as const, what: `${BRAND.CLOUD_NAME} Mac runner · Screen`, runnerOs: "mac" as const },
-            ]
-          : [
-              { id: formatDeviceId({ kind: "app", source: { kind: "cloud" } }), kind: "app" as const, what: `${BRAND.CLOUD_NAME} runner · App Control (Linux; --size)`, runnerOs: "linux" as const },
-              { id: formatDeviceId({ kind: "screen", source: { kind: "cloud" } }), kind: "screen" as const, what: `${BRAND.CLOUD_NAME} runner · Screen (Linux Desktop; --size)`, runnerOs: "linux" as const },
-            ]),
-      ...(canBorrowLinux
-        ? [{ id: formatDeviceId({ kind: "android", source: { kind: "cloud" } }), kind: "android" as const, what: `${BRAND.CLOUD_NAME} runner · Android emulator (Linux Large/X-Large)`, runnerOs: "linux" as const }]
-        : []),
-      ...(canBorrowMac
-        ? [{ id: `${formatDeviceId({ kind: "ios", source: { kind: "cloud" } })} --os mac`, kind: "ios" as const, what: `${BRAND.CLOUD_NAME} Mac runner · Xcode & iOS simulator`, runnerOs: "mac" as const }]
-        : []),
-    ];
-    for (const entry of runnerKinds) {
-      if (only && only !== entry.kind) continue;
+    const addRunnerRow = (kind: DeviceKind, what: string, runnerOs?: "linux" | "mac"): void => {
+      if (only && only !== kind) return;
+      const id = formatDeviceId({ kind, source: { kind: "cloud" } });
       runnerCloudRows.push({
-        id: entry.id,
-        kind: entry.kind,
-        what: entry.what,
+        id: runnerOs === "mac" ? `${id} --os mac` : id,
+        kind,
+        what: `${BRAND.CLOUD_NAME} ${what}`,
         source: "cloud",
-        ...(entry.runnerOs ? { runnerOs: entry.runnerOs } : {}),
+        ...(runnerOs ? { runnerOs } : {}),
         machine: BRAND.CLOUD_NAME,
         machineKey: null,
         state: "on demand",
         needs: null,
       });
+    };
+    if (canBorrowLinux && canBorrowMac) {
+      addRunnerRow("app", "runner · App Control (Linux or Mac; --os/--size)");
+      addRunnerRow("screen", "runner · Screen (Linux Desktop or Mac; --os/--size)");
+    } else if (canBorrowMac) {
+      addRunnerRow("app", "Mac runner · App Control", "mac");
+      addRunnerRow("screen", "Mac runner · Screen", "mac");
+    } else {
+      addRunnerRow("app", "runner · App Control (Linux; --size)", "linux");
+      addRunnerRow("screen", "runner · Screen (Linux Desktop; --size)", "linux");
     }
+    if (canBorrowLinux) addRunnerRow("android", "runner · Android emulator (Linux Large/X-Large)", "linux");
+    if (canBorrowMac) addRunnerRow("ios", "Mac runner · Xcode & iOS simulator", "mac");
   }
   const chosen = await choicePromise;
   const devices = [...here!.rows, ...there.flatMap((entry) => entry.rows), ...cloudRows, ...runnerCloudRows].map((row) => {
@@ -1022,13 +1013,10 @@ async function useDevice(
       return { value: { ok: true, id, sources, note: text }, text };
     }
     const { os, size } = spec;
-    const sameOsRefusal = cloudRunnerSameOsRefusal({
-      targetOs: os,
-      surface: "devices_use",
-      deviceKind: kind,
-    });
-    if (sameOsRefusal) {
-      throw new CliUsageError(sameOsRefusal);
+    const refusal = cloudRunnerSameOsRefusal(os);
+    if (refusal) {
+      const orBorrow = kind === "app" || kind === "screen" ? `, or pass ${refusal.borrowOther}` : "";
+      throw new CliUsageError(`${refusal.sentence} Use ${BRAND.CLI} devices use ${kind}@here for this computer${orBorrow}.`);
     }
     const sources = await chatDeviceAction(single, "setDeviceSource", {
       kind,
@@ -1105,12 +1093,10 @@ async function currentDevices(options: GlobalOptions): Promise<{ value: JsonObje
     "This chat's devices",
   );
   const hostCloudOs = adeCloudComputerOs();
-  const cloudHint = hostCloudOs === "mac"
-    ? `, or <kind>@cloud [--size <size>] for a ${BRAND.CLOUD_NAME} Linux runner`
-    : hostCloudOs === "linux"
-      ? `, or <kind>@cloud --os mac (or ios@cloud) for ${BRAND.CLOUD_NAME}`
-      : `, or <kind>@cloud [--os linux|mac] [--size <size>] for ${BRAND.CLOUD_NAME}`;
-  return { value: { chat: owner.chat, sources }, text: `${table}\nChange one: daex devices use <kind>@<machine|here>${cloudHint}.\n` };
+  let cloudHint = `<kind>@cloud [--os linux|mac] [--size <size>] for ${BRAND.CLOUD_NAME}`;
+  if (hostCloudOs === "mac") cloudHint = `<kind>@cloud [--size <size>] for a ${BRAND.CLOUD_NAME} Linux runner`;
+  if (hostCloudOs === "linux") cloudHint = `<kind>@cloud --os mac (or ios@cloud) for ${BRAND.CLOUD_NAME}`;
+  return { value: { chat: owner.chat, sources }, text: `${table}\nChange one: daex devices use <kind>@<machine|here>, or ${cloudHint}.\n` };
 }
 
 export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: string; exitCode: number }> {

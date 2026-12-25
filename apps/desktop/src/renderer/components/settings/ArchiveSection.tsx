@@ -437,7 +437,7 @@ export function ArchiveSection() {
       .map((row) => row.item.id);
     const extraSessions = rows
       .filter((row) => row.item.kind !== "lane")
-      .map(({ item }) => ({ id: item.id, laneId: item.laneId, orchestrationParentSessionId: item.parentChatId }));
+      .map(({ item }) => ({ id: item.id, laneId: item.laneId, orchestrationParentSessionId: item.parentChatId ?? undefined }));
     const laneWarning = laneIds.length > 0
       ? borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", extraSessions)
       : null;
