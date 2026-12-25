@@ -20,6 +20,9 @@ import { createLocalStore, finiteNumber } from "./localStore";
  * copy decides and a new account is not assumed.
  */
 
+/** See `main.ts`: written out at each use, or the bundler keeps the code. */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+
 /** A little under a day, so a daily habit is not missed by minutes. */
 export const UNASKED_GAP_MS = 20 * 3_600_000;
 /** A new account sees nothing unasked for this long. */
@@ -80,6 +83,8 @@ export function nextUnaskedAt(): number {
 }
 
 export function unaskedAllowed(now = Date.now()): boolean {
+  // Nobody is there to close it, and it would cover the app under test.
+  if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness) return false;
   return holds === 0 && now >= nextUnaskedAt();
 }
 

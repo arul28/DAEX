@@ -60,7 +60,14 @@ try {
   const executable = `ade-desktop${suffix}`;
   const runtimeBinaryEntry = `resources/runtime/ade-linux-${arch}`;
   const runtimeArchiveEntry = `resources/runtime/ade-linux-${arch}.native.tar.gz`;
-  for (const entry of ["AppRun", executable, runtimeBinaryEntry, runtimeArchiveEntry]) {
+  // The AppImage is an earlier packaging pass than `linux-unpacked`, so its app
+  // archive is its own. The few dist files kept beside the archive are read
+  // through it, so they come out too, by name; both passes unpack the same ones.
+  const appArchiveEntry = "resources/app.asar";
+  const unpackedDistEntries = fs.readdirSync(path.join(runtime, "dist"), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(unpacked, path.join(entry.parentPath, entry.name)));
+  for (const entry of ["AppRun", executable, runtimeBinaryEntry, runtimeArchiveEntry, appArchiveEntry, ...unpackedDistEntries]) {
     const extract = spawnSync(path.join(release, imageName), ["--appimage-extract", entry], { cwd: scratch, encoding: "utf8" });
     if (extract.error || extract.status !== 0) throw new Error(`Cannot inspect AppImage ${entry}: ${extract.error?.message || extract.stderr}`);
   }
@@ -69,6 +76,7 @@ try {
   if (!launcher.includes(`BIN="$APPDIR/${executable}"`) || !wrapper.equals(fs.readFileSync(path.join(root, "scripts/linux-appimage-launcher.sh")))) {
     throw new Error("AppImage does not route through the sandbox launcher");
   }
+  await assertions.assertAsarHasNoDevHarnessCode([path.join(scratch, "squashfs-root", appArchiveEntry)]);
   const extractedBinary = path.join(scratch, "squashfs-root", runtimeBinaryEntry);
   const extractedArchive = path.join(scratch, "squashfs-root", runtimeArchiveEntry);
   await assertions.assertPathExists(extractedBinary, "AppImage runtime binary");

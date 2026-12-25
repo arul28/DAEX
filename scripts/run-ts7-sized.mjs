@@ -29,8 +29,19 @@ if (!process.env.GOMEMLIMIT) {
   process.env.GOMEMLIMIT = `${computeNodeMaxOldSpaceMb(ramMb, swapBudgetMb(ramMb))}MiB`;
 }
 
-const repoRoot = path.resolve(import.meta.dirname, "..");
+/** Where `dir` really is: Node resolves the link this script was reached by, but not the one in the working folder. */
+function realFolder(dir) {
+  try {
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+const repoRoot = realFolder(path.join(import.meta.dirname, ".."));
 const NATIVE_TSC = path.join("node_modules", "typescript-native", "bin", "tsc");
+/** A build (`tsc -b`) refuses `--tsBuildInfoFile` and keeps its own build info; the rest check nothing. */
+const NOT_ONE_CHECK = ["-b", "--build", "-v", "--version", "-h", "--help", "--all", "--init", "--showconfig"];
 /** `--flag=value`, which tsc takes for no option at all: it wants two arguments. */
 const FLAG_WITH_VALUE = /^(--?[a-z]+)=(.*)$/is;
 
@@ -88,15 +99,17 @@ const lastFlag = (...names) => flags.findLastIndex((flag) => names.includes(flag
 
 // npm runs in the app directory. Keep CI's explicit build info path and
 // allow a full check with --incremental false.
-const cwd = process.cwd();
-const incremental = lastFlag("--incremental", "-i");
-const project = lastFlag("--project", "-p");
-if (incremental === -1) args.push("--incremental");
-if ((incremental === -1 || flags[incremental + 1] !== "false") && lastFlag("--tsbuildinfofile") === -1) {
-  args.push(
-    "--tsBuildInfoFile",
-    path.join(repoRoot, ".ade", "cache", buildInfoName(cwd, project === -1 ? null : args[project + 1])),
-  );
+const cwd = realFolder(process.cwd());
+if (lastFlag(...NOT_ONE_CHECK) === -1) {
+  const incremental = lastFlag("--incremental", "-i");
+  const project = lastFlag("--project", "-p");
+  if (incremental === -1) args.push("--incremental");
+  if ((incremental === -1 || flags[incremental + 1] !== "false") && lastFlag("--tsbuildinfofile") === -1) {
+    args.push(
+      "--tsBuildInfoFile",
+      path.join(repoRoot, ".ade", "cache", buildInfoName(cwd, project === -1 ? null : args[project + 1])),
+    );
+  }
 }
 
 const nativeTsc = resolveNativeTsc(cwd);
