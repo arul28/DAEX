@@ -39,6 +39,8 @@ type PresenceEntry = {
   /** When the check settled, and its answer; null while it is pending. */
   settledAt: number | null;
   state: ProjectFolderState | null;
+  /** A caller stopped waiting for it: the folder's disk is not answering. */
+  overdue?: boolean;
   check: Promise<ProjectFolderState>;
 };
 
@@ -195,9 +197,24 @@ export async function readProjectFolderStates(
   const checks = Promise.all(records.map((record, index) =>
     checkFolderState(record.rootPath, budgetMs, options.fresh === true).then((value) => { states[index] = value; })));
   await withTimeout(checks, budgetMs);
+  for (const { rootPath } of records) {
+    const entry = folderPresence.get(rootPath);
+    if (entry && entry.settledAt === null) entry.overdue = true;
+  }
   // A copy, so a stat that lands after the deadline can't change an answer
   // that was already sent.
   return [...states];
+}
+
+/**
+ * True while a check of the folder is still out after its caller stopped
+ * waiting, or just failed: a blocking read there would hold the whole brain.
+ * Never a check of its own, so a folder nobody asked about reads as answering.
+ */
+export function folderIsNotAnswering(rootPath: string): boolean {
+  const entry = folderPresence.get(rootPath);
+  if (!entry) return false;
+  return entry.settledAt === null ? entry.overdue === true : entry.state === "unknown" && entryFresh(entry, Date.now());
 }
 
 /**
