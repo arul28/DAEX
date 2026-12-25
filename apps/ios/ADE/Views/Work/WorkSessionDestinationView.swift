@@ -307,6 +307,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var cloudReplacementInstance: CloudServerInstance?
   var cloudWakeFailure: String?
   var cloudMachineIsWaking: Bool
+  /// When the text came that wakes this scout's computer now.
+  var scoutTextedAt: Date?
   var cloudFleetMachineIsLive: Bool
   var cloudMovedMachineKey: String?
   var cloudDeletedMachineKey: String?
@@ -380,7 +382,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let isProjectCloudFleetKey = !personalChat && isCloudFleetKey
     let remoteConnection = syncService.remoteChatConnection(for: sessionId)
     let cachedSummary = syncService.chatSummaryCache[sessionId]
-    let needsRemoteRosterLookup = isRemoteMachineChat
+    let needsRemoteRosterLookup = isCrossProject
       || routedRemoteMachineKey != nil
       || isProjectCloudFleetKey
       || (cachedSummary == nil && initialChatSummary == nil)
@@ -421,34 +423,18 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       )
       if let remoteKey {
         if let tagged = workParseRemoteLaneId(trimmedLaneId) {
-          return tagged.machineKey == remoteKey ? trimmedLaneId : nil
+          return tagged.machineKey == remoteKey ? syncService.laneId(trimmedLaneId, ofChat: sessionId) : nil
         }
-        return workRemoteLaneId(machineKey: remoteKey, laneId: trimmedLaneId)
+        return syncService.laneId(workRemoteLaneId(machineKey: remoteKey, laneId: trimmedLaneId), ofChat: sessionId)
       }
       return trimmedLaneId
     }()
     let laneShareState: LaneShareHeaderState?
     let laneShareMenuTarget: LaneShareTarget?
     if let shareLaneId {
-      let plainId = workParseRemoteLaneId(shareLaneId)?.laneId ?? shareLaneId
-      let lane = lanes.first { $0.id == shareLaneId || $0.id == plainId }
-      let fallbackName = initialSession?.laneName ?? ""
-      let isPrimary = syncService.laneShareLaneIsPrimary(laneId: shareLaneId, laneName: fallbackName, loaded: lane)
-      let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(fallbackName))
-      laneShareState = syncService.laneShareHeaderState(
-        laneId: shareLaneId,
-        laneName: displayLaneName,
-        isPrimary: isPrimary
-      )
-      if let lane, lane.archivedAt != nil {
-        laneShareMenuTarget = nil
-      } else {
-        laneShareMenuTarget = syncService.laneShareMenuTarget(
-          laneId: shareLaneId,
-          laneName: displayLaneName,
-          isPrimary: isPrimary
-        )
-      }
+      let lane = syncService.laneShareChatLane(laneId: shareLaneId, laneName: initialSession?.laneName ?? "", in: lanes)
+      laneShareState = syncService.laneShareHeaderState(for: lane)
+      laneShareMenuTarget = syncService.laneShareMenuTarget(for: lane)
     } else {
       laneShareState = nil
       laneShareMenuTarget = nil
@@ -546,6 +532,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       cloudReplacementInstance: isProjectCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
       cloudWakeFailure: isProjectCloudFleetKey ? syncService.cloudWakeFailure(fleetKey: sessionCloudMachineKey) : nil,
       cloudMachineIsWaking: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.wakingCloudMachineKeys.contains($0) } ?? false),
+      scoutTextedAt: syncService.scoutTextWake.flatMap { $0.botId == syncService.botChatId(for: sessionId) ? $0.textedAt : nil },
       cloudFleetMachineIsLive: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.machineFleet?.isLive($0) == true } ?? false),
       cloudMovedMachineKey: syncService.cloudMovedChatContext(sessionId: sessionId, from: chatContext)?.machineKey,
       cloudDeletedMachineKey: syncService.cloudDeletedChatContext(
@@ -1558,7 +1545,7 @@ struct WorkSessionDestinationContent: View {
   /// The chat's raw Lead config before deterministic avatar fallback resolution.
   /// Reads `session` / `initialSession` directly in O(1) — live non-saved
   /// remote roster changes write straight into `session.lead` via
-  /// `remoteRosterLeadPublisher`, avoiding full fleet roster scans on render
+  /// `watchRemoteRosterLead`, avoiding full fleet roster scans on render
   /// and keeping an open Lead's config intact if its Cloud computer sleeps.
   var rawChatLead: SessionLeadConfig? {
     if let row = session ?? initialSession {
@@ -2019,11 +2006,11 @@ struct WorkSessionDestinationContent: View {
   /// session is available yet (menu is then hidden).
   var headerMenuLaneId: String {
     guard let session = session ?? initialSession else { return "" }
-    return workChatHeaderLaneId(
-      session: session,
-      lanes: lanes,
-      machineKey: laneMachineKey(sessionId: session.id)
-    )
+    let machineKey = laneMachineKey(sessionId: session.id)
+    // A quick look into another project: `lanes` are not its lanes, so none of
+    // them stands in for its "Primary".
+    if machineKey == nil, isCrossProject { return session.laneId }
+    return workChatHeaderLaneId(session: session, lanes: lanes, machineKey: machineKey)
   }
 
   private func laneMachineKey(sessionId: String) -> String? {
@@ -2034,6 +2021,22 @@ struct WorkSessionDestinationContent: View {
       isOtherCheckout: isOtherCheckoutChatOfOpenProject,
       focusedMachineKey: syncService.focusedMachineKey
     )
+  }
+
+  /// The lane's name as this chat shows it. A chat from the Hub can carry the
+  /// lane's plain id, which a lane of the open project can share.
+  func shownLaneName(_ session: TerminalSessionSummary) -> String {
+    var named = session
+    let laneId = headerMenuLaneId
+    if !laneId.isEmpty { named.laneId = laneId }
+    return workSessionLaneDisplayName(named, lanes: lanes)
+  }
+
+  /// The composer's rule: a chat in another checkout of the open project works
+  /// as one of its own, on any computer. A same-machine quick look at another
+  /// project's chat stays read-only until it activates.
+  var isReadOnlyQuickLook: Bool {
+    isCrossProject && !isRemoteMachineChat && !isOtherCheckoutChatOfOpenProject
   }
 
   /// True when this chat shares the active project's repo: in the open project,
@@ -2065,49 +2068,31 @@ struct WorkSessionDestinationContent: View {
     // the open project with the same id or name.
     if let machineKey = laneMachineKey(sessionId: current.id) {
       if let tagged = workParseRemoteLaneId(laneId) {
-        return tagged.machineKey == machineKey ? laneId : nil
+        return tagged.machineKey == machineKey ? syncService.laneId(laneId, ofChat: current.id) : nil
       }
-      return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
+      return syncService.laneId(workRemoteLaneId(machineKey: machineKey, laneId: laneId), ofChat: current.id)
     }
     return laneId
   }
 
   /// A chat in another checkout of the open project (another machine's, or
   /// another folder on this one), not a chat of another project.
-  var isOtherCheckoutChatOfOpenProject: Bool {
-    guard isCrossProject, let context = chatContext,
-          let machineKey = context.machineKey ?? syncService.focusedMachineKey else { return false }
-    return syncService.isCheckoutOfActiveProject(
-      machineKey: machineKey,
-      projectId: context.projectId,
-      rootPath: context.projectRootPath
-    )
-  }
+  var isOtherCheckoutChatOfOpenProject: Bool { syncInputs.isOtherCheckoutChatOfOpenProject }
 
   /// The chat's lane for the ⋯ menu's "Share lane…" (the main checkout too),
   /// nil when the phone can't share it now.
   var chatLaneShareMenuTarget: LaneShareTarget? {
+    chatShareLane.flatMap(syncService.laneShareMenuTarget(for:))
+  }
+
+  private var chatShareLane: LaneShareChatLane? {
     guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    let plainId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let lane = lanes.first { $0.id == laneId || $0.id == plainId }
-    if let lane, lane.archivedAt != nil { return nil }
-    let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
-    let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
-    return syncService.laneShareMenuTarget(
-      laneId: laneId,
-      laneName: displayLaneName,
-      isPrimary: isPrimary
-    )
+    return syncService.laneShareChatLane(laneId: laneId, laneName: current.laneName, in: lanes)
   }
 
   /// The chat lane's share mark: nil while the lane is not shared.
   var chatLaneShareState: LaneShareHeaderState? {
-    guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    let plainId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let lane = lanes.first { $0.id == laneId || $0.id == plainId }
-    let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
-    let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
-    return syncService.laneShareHeaderState(laneId: laneId, laneName: displayLaneName, isPrimary: isPrimary)
+    chatShareLane.flatMap(syncService.laneShareHeaderState(for:))
   }
 
   /// This chat's turn runs now: the header's Sleep asks first without
@@ -2301,7 +2286,10 @@ struct WorkSessionDestinationContent: View {
     case .git:
       WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
     case .files:
-      FilesRootScreen(preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
+      FilesRootScreen(
+        preferredLaneId: duoToolLaneId.isEmpty ? nil : syncService.laneId(duoToolLaneId, ofChat: sessionId),
+        embeddedInPane: true
+      )
     case .simulator:
       duoResolvedDevicePane(kind: .ios, tab: .ios, seed: seed, overrideLaneId: targetLaneId)
     case .cloudIphone:
@@ -3039,7 +3027,7 @@ struct WorkSessionDestinationContent: View {
     var parts: [String] = []
     if let machine = sessionDestinationNavigationSubtitle { parts.append(machine) }
     if let current,
-       let lane = nonEmptyTrimmed(workSessionLaneDisplayName(current, lanes: lanes)) {
+       let lane = nonEmptyTrimmed(shownLaneName(current)) {
       parts.append(lane)
     }
     let model = shortModelLabel(composerChatSummary?.model)
@@ -4118,7 +4106,7 @@ struct WorkSessionDestinationContent: View {
       } else {
         TerminalSessionScreen(
           session: session,
-          laneName: workSessionLaneDisplayName(session, lanes: lanes),
+          laneName: shownLaneName(session),
           leading: terminalLeadingControl
         )
           .environmentObject(syncService)
@@ -4859,6 +4847,7 @@ struct WorkSessionDestinationContent: View {
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
     chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
     chatView.cloudLaneState = sessionCloudLaneState
+    chatView.scoutTextedAt = syncInputs.scoutTextedAt
     chatView.cloudComputerWords = sessionCloudComputerWords
     chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil
     chatView.cloudServerOffline = sessionCloudLaneState != nil && syncService.cloudServerLastReadFailed
@@ -5151,12 +5140,8 @@ struct WorkSessionDestinationContent: View {
     guard let machines = fleetMachines ?? syncService.machineFleet?.machines else {
       return .unlisted
     }
-    let snapshot = workFleetRemoteRosterLeadSnapshot(
-      sessionId: sessionId,
-      focusedMachineKey: syncService.focusedMachineKey,
-      machines: machines
-    )
-    guard case .listed(let lead) = snapshot else { return .unlisted }
+    guard case .listed(let lead) = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
+    else { return .unlisted }
     return workRemoteRosterLeadSnapshot(
       rosterLead: lead,
       fromSavedCloudCopy: syncService.cloudSessionRest(sessionId) != nil
@@ -5279,15 +5264,16 @@ struct WorkSessionDestinationContent: View {
     // registry and would spin up that project's runtime just to look.
     // A chat on another machine is the exception: the command goes to that
     // machine (where the chat is live), and without it the composer shows no
-    // access mode, or a wrong one. A Claude chat is the other one: only its
-    // summary says whether its cache expired, so without it the Compact first
-    // chip never shows.
+    // access mode, or a wrong one. So is a chat of this computer's other
+    // checkout of the open project: its composer is live, not a quick look. A
+    // Claude chat is the third one: only its summary says whether its cache
+    // expired, so without it the Compact first chip never shows.
     // Resting DAEX Cloud chats read exclusively from the account's saved copy
     // and must never send live RPCs (which could wake or fail on a sleeping box).
     guard savedCloudCopyAccountKey == nil else { return }
 
     let onOtherMachine = isRemoteMachineChat || syncService.isRemoteMachineChat(sessionId: sessionId)
-    guard !isCrossProject || onOtherMachine || subagentProvider == "claude" else { return }
+    guard !isReadOnlyQuickLook || onOtherMachine || subagentProvider == "claude" else { return }
 
     func applySummary(_ raw: AgentChatSessionSummary) {
       guard refreshGeneration == chatSummaryRefreshGeneration else { return }
@@ -6549,28 +6535,23 @@ func workRemoteRosterLeadSnapshot(
 /// `focusedMachineKey`, preferring live machines (`!usesSavedProjects`) before
 /// saved-copy Cloud rows, and treating `usesSavedProjects` rows with `lead == nil`
 /// as `.unlisted` so sleeping Cloud computers preserve an open Lead's identity.
+/// A chat whose `copy` is known is read from that copy only: a folder copied
+/// with its `.ade` has chats with the same ids.
 func workFleetRemoteRosterLeadSnapshot(
   sessionId: String,
   focusedMachineKey: String?,
-  machines: [MachineFleet.Machine]
+  machines: [MachineFleet.Machine],
+  copy: SyncRemoteMachineChat? = nil
 ) -> WorkRemoteRosterLeadSnapshot {
-  for machine in machines where machine.machineKey != focusedMachineKey && !machine.usesSavedProjects {
-    for project in machine.projects {
-      if let chat = project.chats.first(where: { $0.id == sessionId }) {
-        return workRemoteRosterLeadSnapshot(
-          rosterLead: chat.lead,
-          fromSavedCloudCopy: false
-        )
-      }
-    }
-  }
-  for machine in machines where machine.machineKey != focusedMachineKey && machine.usesSavedProjects {
-    for project in machine.projects {
-      if let chat = project.chats.first(where: { $0.id == sessionId }) {
-        return workRemoteRosterLeadSnapshot(
-          rosterLead: chat.lead,
-          fromSavedCloudCopy: true
-        )
+  for readsSavedCopies in [false, true] {
+    for machine in machines
+    where machine.machineKey != focusedMachineKey && machine.usesSavedProjects == readsSavedCopies {
+      if let copy, copy.machineKey != machine.machineKey { continue }
+      for project in machine.projects {
+        if let copy, copy.projectId != project.projectId { continue }
+        if let chat = project.chats.first(where: { $0.id == sessionId }) {
+          return workRemoteRosterLeadSnapshot(rosterLead: chat.lead, fromSavedCloudCopy: readsSavedCopies)
+        }
       }
     }
   }

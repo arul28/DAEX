@@ -1,7 +1,8 @@
-import type { CloudSustainedCpuReport } from "./contract";
+import { deletedAccountKey } from "./accountDeletion";
+import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
-import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * Two abuse signals for the owner's daily report (`costReport.ts`). No
@@ -102,7 +103,9 @@ let noKeyLogged = false;
 /**
  * Stores the sign-up's hashed address, once per account (never without
  * `CLOUD_CHAT_MASTER_KEY`), and answers the hash, or null when none was
- * stored. Never throws: a failure is reported and the webhook goes on.
+ * stored. An account deleted by then is stored under its hash, as the deletion
+ * leaves it, so a webhook Clerk sends again neither names nor counts it twice.
+ * Never throws: a failure is reported and the webhook goes on.
  */
 export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MASTER_KEY">, userId: string, ip: string | null, signedUpAt: number): Promise<string | null> {
   if (!ip) {
@@ -119,8 +122,12 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
   }
   try {
     const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, ip);
-    await env.DB.prepare("insert into cloud_signup_ips (user_id, ip_hash, signed_up_at) values (?, ?, ?) on conflict (user_id) do nothing")
-      .bind(userId, hash, signedUpAt).run();
+    await env.DB.prepare(`
+      insert into cloud_signup_ips (user_id, ip_hash, signed_up_at)
+      select case when exists (select 1 from account_erasures where user_id = ?1 union all select 1 from cloud_accounts where user_id = ?1 and deleted_at is not null)
+        then ?4 else ?1 end, ?2, ?3 where true
+      on conflict (user_id) do nothing
+    `).bind(userId, hash, signedUpAt, await deletedAccountKey(userId)).run();
     return hash;
   } catch (error) {
     reportCloudFailure("cloud.signup_ip_record_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
@@ -149,7 +156,7 @@ export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHas
       kind: "signup_burst",
       userId,
       subject: `DAEX: ${accounts.length} sign-ups from one address in an hour`,
-      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.`,
+      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.${accounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
       counts: { "Sign-ups in the last hour from this address": accounts.length },
       more: accounts.slice(-20),
       step: "signup_burst",
@@ -160,11 +167,14 @@ export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHas
   }
 }
 
-/** Deletes hashed sign-up addresses older than {@link SIGNUP_IP_KEEP_DAYS} days. */
-export async function pruneSignupIps(env: CloudEnv, now: number): Promise<void> {
-  await env.DB.prepare("delete from cloud_signup_ips where signed_up_at < ?").bind(now - SIGNUP_IP_KEEP_DAYS * DAY_MS).run();
-  // CPU reports go after the same days.
-  await env.DB.prepare("delete from cloud_cpu_reports where day < ?").bind(new Date(now - SIGNUP_IP_KEEP_DAYS * DAY_MS).toISOString().slice(0, 10)).run();
+/** Deletes hashed sign-up addresses older than {@link SIGNUP_IP_KEEP_DAYS} days, the ones in a burst alert's key too, and CPU reports. */
+export async function pruneSignupIps(env: CloudDb, now: number): Promise<void> {
+  const before = now - SIGNUP_IP_KEEP_DAYS * DAY_MS;
+  await env.DB.batch([
+    env.DB.prepare("delete from cloud_signup_ips where signed_up_at < ?").bind(before),
+    env.DB.prepare("delete from cloud_owner_alerts where kind = 'signup_burst' and created_at < ?").bind(before),
+    env.DB.prepare("delete from cloud_cpu_reports where day < ?").bind(new Date(before).toISOString().slice(0, 10)),
+  ]);
 }
 
 /**

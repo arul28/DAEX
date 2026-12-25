@@ -44,7 +44,8 @@ extension SyncService {
   /// own roster, not in `machineFleet`.
   func fleetChatLocation(
     sessionId: String,
-    preferredMachineKey: String? = nil
+    preferredMachineKey: String? = nil,
+    preferredProjectId: String? = nil
   ) -> SyncFleetChatLocation? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
@@ -67,7 +68,14 @@ extension SyncService {
         : machineFleet?.machine(for: machineKey)?.projects
       return projects.flatMap { find(in: $0, machineKey: machineKey) }
     }
-    if let key = preferredMachineKey, let found = find(on: key) { return found }
+    if let key = preferredMachineKey {
+      if let preferredProjectId {
+        let projects = key == focusedMachineKey ? rosterProjectsIncludingOlderChats : machineFleet?.machine(for: key)?.projects
+        let named = projects?.filter { $0.projectId == preferredProjectId }
+        if let found = find(in: named ?? [], machineKey: key) { return found }
+      }
+      if let found = find(on: key) { return found }
+    }
     if let key = remoteMachineChat(sessionId: trimmed)?.machineKey,
        key != preferredMachineKey, let found = find(on: key) {
       return found

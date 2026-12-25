@@ -1,10 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cloudLaneJobHoldsSends } from "../../../shared/cloudLaneLife";
 import type { CloudMoveRecord } from "../../../../../account-directory/src/cloud/contract";
 import {
   resolveCloudTierTiming,
   resolveCloudTierTurnState,
 } from "../../components/cloudLane/CloudTierChangeCard";
+import { createBotCallRouter, type BotQueueAnswer } from "../../../main/services/bots/botCallRouter";
+import { createBotAgentChatApi } from "../../components/bots/botAgentChatApi";
+import { adeCloudQueueHoldsMessage } from "../../state/adeCloudChatQueue";
 import { laneJobOfMove } from "./cloudMoves";
 
 function makeMove(overrides: Partial<CloudMoveRecord> & { step?: string } = {}): CloudMoveRecord {
@@ -81,5 +84,53 @@ describe("laneJobOfMove wait_idle mapping & smart idle tier timing", () => {
     // Active turn or background work on any visible session marks the box "busy" -> "idle" unless stopTurn is ticked.
     expect(resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, bgWorkChat], requestedSession: idleChat })).toBe("busy");
     expect(resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, busyChat], requestedSession: null })).toBe("busy");
+  });
+});
+
+describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("waits in the account's queue under its own id, and any other refusal still reaches the person", async () => {
+    // As another computer's brain answers over the wire.
+    let refusal = "Remote DAEX service method bots.call failed (code -32000): computer_moving: This DAEX Cloud computer is moving.";
+    const queue = vi.fn(async (sent: { messageId: string }): Promise<BotQueueAnswer> => ({ state: "sent", messageId: sent.messageId, wake: { state: "moving" as never } }));
+    const router = createBotCallRouter({
+      localMachineKey: () => null, callLocal: null, savedTargetId: () => "t-1", targetName: () => "Ops box", isConnected: () => true, connect: async () => {},
+      callRemote: async () => { throw new Error(refusal); }, machineKeyOf: () => "mk-old", queueCloudSend: () => queue, newMessageId: () => "new-id",
+    });
+    const messageId = "5f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
+    // As the message box sends it (`AgentChatPane`).
+    const composer = {
+      sessionId: "chat-1", clientSubmittedAtMs: 1, clientSendId: messageId, text: "go on", compactFirst: false, displayText: "go on",
+      attachments: [], contextAttachments: [], reasoningEffort: "high", executionMode: null, interactionMode: "default", sentByUser: true,
+    };
+    const send = (method: string, more: Record<string, unknown> = {}) => router.call(
+      { botId: `bot_${"a".repeat(26)}`, method, args: { ...composer, ...more } },
+      { machineId: "mk-old", cloudInstanceId: "i-1" },
+    );
+
+    await expect(send("chat.send")).resolves.toMatchObject({ queued: true, messageId });
+    expect(queue.mock.calls).toEqual([[{ machineKey: "mk-old", chatId: "chat-1", messageId, text: "go on" }]]);
+
+    // The chat shows it as waiting in the queue, not as a turn that started: also one meant for a turn the page still thinks runs.
+    queue.mockClear();
+    const botId = `bot_${"a".repeat(26)}` as const;
+    vi.stubGlobal("window", { ade: { bots: { call: (req: unknown, target: unknown) => router.call(req, target) } } });
+    const target = { machineId: "mk-old", cloudInstanceId: "i-1" };
+    const chat = createBotAgentChatApi(botId, { target, resting: false, machineKey: "mk-old", sessionId: "chat-1" });
+    const ownId = "send_1";
+    await chat.send({ ...composer, clientSendId: ownId } as never);
+    const steered = await chat.steer({ sessionId: "chat-1", text: "and this" }, undefined as never);
+    for (const id of [ownId, steered.steerId]) expect([adeCloudQueueHoldsMessage(id), chat.consumeQueuedByAccount?.("chat-1")]).toEqual([true, true]);
+    expect(queue.mock.calls.map(([sent]) => sent.messageId)).toEqual([ownId, steered.steerId]);
+    queue.mockClear();
+
+    // The queue takes text only: a file stays with the person until the new computer is up.
+    await expect(send("chat.send", { attachments: [{ path: "/tmp/a.png", type: "image" }] })).rejects.toThrow(/is moving/);
+    await expect(send("chat.send", { includeThreadComments: true })).rejects.toThrow(/is moving/);
+    await expect(send("chat.approve")).rejects.toThrow(/is moving/);
+    refusal = "Remote DAEX service method bots.call failed (code -32000): not_found: No such chat.";
+    await expect(send("chat.send")).rejects.toThrow(/No such chat/);
+    expect(queue).not.toHaveBeenCalled();
   });
 });

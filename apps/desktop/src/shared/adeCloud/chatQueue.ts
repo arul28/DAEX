@@ -75,6 +75,12 @@ export const FINAL_QUEUE_REFUSAL_CODES: ReadonlySet<string | null> = new Set([
 /** Pattern an account chat-queue message id must match (1 to 64 of `A-Za-z0-9_-`). */
 export const CLOUD_QUEUE_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+/** Files, context or thread comments ride this send: the account's queue takes text only. */
+export function sendCarriesFiles(args: { attachments?: unknown; contextAttachments?: unknown; includeThreadComments?: unknown }): boolean {
+  const some = (value: unknown): boolean => Array.isArray(value) && value.length > 0;
+  return some(args.attachments) || some(args.contextAttachments) || args.includeThreadComments === true;
+}
+
 /** A send id the server takes (1 to 64 of `A-Za-z0-9_-`). */
 export function newClientSendId(): string {
   const random = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"

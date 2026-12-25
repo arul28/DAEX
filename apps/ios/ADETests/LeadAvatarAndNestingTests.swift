@@ -853,27 +853,27 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 1. Clean rollback when the row still holds the optimistic write.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB)
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadB)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(leadB))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 2. Newer in-flight avatar/delta must NOT be clobbered by a failed older write's rollback.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(leadB))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
 
     // 3. Failed demote (`ifStill: .some(nil)`) restores `leadA` only when still nil,
     // and never clobbers a concurrent re-promotion (`leadC`).
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil)
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
     XCTAssertNil(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(nil))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, ifStill: .some(nil))
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
   }
 
@@ -1063,14 +1063,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(secondSaved.avatar.color, "#3ecf8e")
 
     // Unpicked spec in markSaved must still converge to the authoritative saved spec (no split preview/saved state).
-    let owl = try XCTUnwrap(lookupLeadCatalogItem("owl")?.spec)
+    let lightning = try XCTUnwrap(lookupLeadCatalogItem("lightning")?.spec)
     var unpickedDraft = LeadAvatarDraft(lead: firstSaved, seed: "lead-new")
     unpickedDraft.pick(color: LeadColorPreset(id: "sky", label: "Sky", hex: "#38bdf8"))
     let colorOnlyEdit = unpickedDraft
-    var owlGenerated = firstSaved
-    owlGenerated.avatar.definition = owl
-    unpickedDraft.adoptGenerated(owlGenerated, for: colorOnlyEdit)
-    XCTAssertEqual(unpickedDraft.spec.id, "owl")
+    var lightningGenerated = firstSaved
+    lightningGenerated.avatar.definition = lightning
+    unpickedDraft.adoptGenerated(lightningGenerated, for: colorOnlyEdit)
+    XCTAssertEqual(unpickedDraft.spec.id, "lightning")
     var serverSaved = colorOnlyEdit.config()
     serverSaved.avatar.definition = rocket
     unpickedDraft.markSaved(colorOnlyEdit, saved: serverSaved)

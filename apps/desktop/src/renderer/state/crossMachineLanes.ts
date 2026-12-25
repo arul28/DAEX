@@ -56,6 +56,7 @@ import { sameSessionWorkGroupValue, setSessionWorkGroups, withSessionWorkGroups 
 import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isHiddenFromWork } from "../../shared/types/sessions";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 import {
   buildOptimisticChatSessionSummary,
   isChatToolType,
@@ -2325,6 +2326,8 @@ onKeptSlicesForgotten(() => {
   const machineIds = Object.keys(store.crossMachineLanesByMachineId);
   if (machineIds.length > 0) store.dropCrossMachineLanes(machineIds);
   restingCloud.machineIds.clear();
+  // A drop remembers that its saved chats were read: for the last account.
+  runtime.dropsByMachineId.clear();
   publishCloudConnectionStates();
   clearRetainedSlots();
   hydratedForeignSessionsByBinding.clear();
@@ -4720,6 +4723,7 @@ function savedChatsContext(): SavedChatsContext {
   const projectKey = projectKeyOf();
   const machineKey = projectKey ? null : machineKeyOf();
   const projectId = projectKey ? null : projectIdOf();
+  const account = accountReadStamp();
   return {
     get connections() {
       return runtime.connections;
@@ -4729,6 +4733,7 @@ function savedChatsContext(): SavedChatsContext {
     projectId,
     isActive: () => runtime.refCount > 0
       && isDocumentVisible()
+      && isAccountReadCurrent(account)
       && projectKeyOf() === projectKey
       && (projectKey != null || (machineKeyOf() === machineKey && projectIdOf() === projectId)),
   };
@@ -4737,7 +4742,9 @@ function savedChatsContext(): SavedChatsContext {
 let connectionSnapshotSeen = false;
 
 function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
-  const listedBefore = new Set(runtime.connections.map((connection) => connection.target.id));
+  // Before the first snapshot of this attach the connections are old ones: a
+  // computer paired again in between is a new one here too.
+  const listedBefore = new Set(connectionSnapshotSeen ? runtime.connections.map((connection) => connection.target.id) : []);
   runtime.connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
   connectionSnapshotSeen = true;
   // A computer named asleep on a live connection that then dropped rests as a

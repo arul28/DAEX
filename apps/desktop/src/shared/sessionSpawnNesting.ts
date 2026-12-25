@@ -1,6 +1,5 @@
 import {
-  backgroundWorkFromSummary,
-  canonicalSessionState,
+  canonicalStateFromSummary,
   isSessionFiledAsSnoozed,
   type CanonicalSessionPhase,
 } from "./sessionCanonicalState";
@@ -11,7 +10,7 @@ import {
   sessionTurnStallMs,
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
-import { isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
+import { isChatToolType, isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
 import { isLeadSession } from "./lead";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
@@ -113,11 +112,7 @@ export function spawnReportingTakenOver(
     && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
 }
 
-export function isChatToolType(toolType: string | null | undefined): boolean {
-  if (!toolType) return false;
-  const normalized = toolType.trim().toLowerCase();
-  return normalized === "cursor" || normalized.endsWith("-chat");
-}
+export { isChatToolType } from "./types/sessions";
 
 /** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
 export function isLiveChatToolType(toolType: string | null | undefined): boolean {
@@ -146,24 +141,7 @@ export function chatToolProvider(toolType: string | null | undefined): string | 
 
 /** A session's canonical phase, as the nesting rules read it. */
 export function spawnNestingPhase(session: SpawnNestingSession, nowMs: number = Date.now()): CanonicalSessionPhase {
-  return canonicalSessionState({
-    status: session.status,
-    runtimeState: session.runtimeState ?? null,
-    toolType: session.toolType ?? null,
-    pendingInputItemId: session.pendingInputItemId ?? null,
-    attentionSource: session.attentionSource ?? null,
-    lastOutputPreview: session.lastOutputPreview,
-    lastActivityAt: session.lastActivityAt ?? null,
-    exitCode: session.exitCode ?? null,
-    settledAt: session.settledAt ?? null,
-    settleOverride: session.settleOverride ?? null,
-    attentionRequestedAt: session.attentionRequestedAt ?? null,
-    lastTurnFailedAt: session.lastTurnFailedAt ?? null,
-    backgroundWork: backgroundWorkFromSummary(session),
-    prWatchActive: Boolean(session.activePrWatch),
-    nowMs,
-    isChatTool: isChatToolType,
-  }).phase;
+  return canonicalStateFromSummary(session, nowMs).phase;
 }
 
 function isQuietParent(session: SpawnNestingSession, nowMs: number): boolean {

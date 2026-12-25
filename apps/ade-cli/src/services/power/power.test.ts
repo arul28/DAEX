@@ -2309,6 +2309,30 @@ describe("cloud prepare-stop before a delete", () => {
     expect(cloudChatStoppedForRest(input.waiting ? "chat-2" : "chat-1")).toBe(!input.waiting);
   });
 
+  // What a Scout's next home reads when this computer is gone.
+  it("saves each Scout's account copy once its turn is stopped and uploads them, and never waits on an account that hangs", async () => {
+    const log: string[] = [];
+    const copyOf = (id: string, save = async () => {}) => ({ save: vi.fn(async (reason: string) => { log.push(`${id}:${reason}`); await save(); }) });
+    const cto = copyOf("cto");
+    const scouts = { ...(runtimeWith({ busy: () => 0, onInterrupt: () => log.push("stopped") }) as object), botServices: { list: () => [{ accountCopy: copyOf("scout") }, { accountCopy: null }] } };
+    // A project's CTO is in both of its lists.
+    const project = { ...(runtimeWith({ busy: () => 0 }) as object), botServices: { list: () => [{ accountCopy: cto }] }, ctoAccountCopyService: cto };
+    const runtimes = [scouts, project] as never;
+
+    await prepareCloudComputerToStop({ runtimes, timeoutMs: 40_000, syncAccount: async () => { log.push("uploaded"); } });
+    // Twice: the first may join an upload that began before the copies were written.
+    expect(log).toEqual(["stopped", "scout:move_out", "cto:move_out", "uploaded", "uploaded"]);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stopping = prepareCloudComputerToStop({ runtimes, timeoutMs: 40_000, syncAccount: () => new Promise(() => {}) });
+      await vi.advanceTimersByTimeAsync(40_000);
+      await expect(stopping).resolves.toMatchObject({ interruptedChats: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a prepare that fails part way leaves nothing frozen", async () => {
     const broken = runtimeWith({ busy: () => { throw new Error("chat service gone"); } });
 

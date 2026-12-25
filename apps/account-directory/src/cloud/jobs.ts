@@ -411,6 +411,11 @@ const HOLDS_COMPUTER: JobBusyOptions = { waitingMoveOk: true, undoToo: true };
 export const notInJobSql = (alias: string, options: JobBusyOptions = {}): string => `${notMovingSql(alias)}
   and ${notHeldByJobSql(alias, options)}`;
 
+/** SQL: the `cloud_computers` row `alias` is on neither end of a move, an app's or a server's: one that only waits for its agents is none yet, and one whose undo still runs is one. */
+export const notInMoveSql = (alias: string): string => `${notMovingSql(alias)}
+  and not exists (select 1 from cloud_jobs jm where jm.kind = 'move' and ${liveJobSql("jm", HOLDS_COMPUTER)}
+    and (jm.source_instance_id = ${alias}.instance_id or jm.target_instance_id = ${alias}.instance_id))`;
+
 /** SQL: no live job of the server's works on the `cloud_computers` row `alias`. */
 const notHeldByJobSql = (alias: string, options: JobBusyOptions): string => `not exists (select 1 from cloud_jobs jb where ${liveJobSql("jb", options)}
     and (jb.source_instance_id = ${alias}.instance_id or jb.target_instance_id = ${alias}.instance_id))`;

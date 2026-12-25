@@ -276,7 +276,9 @@ struct WorkChatLaunchPendingScreen: View {
       focusedMachineKey: syncService.focusedMachineKey,
       target: WorkPhoneLaunches.shared.target(launchId: launchId)
     ) else { return }
-    syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)
+    syncService.requestedLaneNavigation = LaneNavigationRequest(
+      laneId: run.remoteRepo.map { syncService.laneId(laneId, inCheckout: $0) } ?? laneId
+    )
   }
 
   /// Pushed launch events reach peers of the ACTIVE project. A launch started

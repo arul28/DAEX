@@ -227,6 +227,7 @@ import {
   countCommentsForNextSend,
   flushThreadCommentsForSend,
   guestCommentsForNextSend,
+  hasCommentsHostWillTakeForSend,
   threadCommentClientIdsToExclude,
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
@@ -744,6 +745,7 @@ import {
 import { useOutgoingMessages, useShownOutgoingMessages, useSlowSendNote } from "./useOutgoingMessages";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
+import { useScoutStart } from "./cto/scoutStart";
 import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
@@ -22931,13 +22933,14 @@ function AgentChatPaneContent({
         includeThreadComments && threadCommentsSessionAtSend ? shownThreadComments(threadCommentsSessionAtSend) : [],
       );
       if (guestCommentChanged) throw new Error(GUEST_COMMENT_CHANGED_NOT_SENT);
-      // The hand-over can find them gone. The host takes an empty message without a word, so nothing goes.
+      // The hand-over can find them gone (or leave only unpicked guest comments
+      // that the host skips). The host takes an empty message without a word, so nothing goes.
       if (
         includeThreadComments
         && threadCommentsSessionAtSend
         && !finalText.trim().length
         && !attachmentsSnapshot.length
-        && !threadCommentsReadyToSend(threadCommentsSessionAtSend, sendingComments).length
+        && !hasCommentsHostWillTakeForSend(threadCommentsSessionAtSend, sendingComments, guestCommentsForSend)
       ) {
         throw new Error("Not sent. Your comments were sent or removed on another device.");
       }
@@ -26174,6 +26177,8 @@ function AgentChatPaneContent({
       || (currentLiveHistoryKey != null && !settledLiveHistoryKeys.has(currentLiveHistoryKey))
     ),
   );
+  // A scout's page can know of a wake first: a text from the phone started it.
+  const scoutStarting = useScoutStart()?.waiting != null;
   const cloudTurnCutShort = useMemo(() => resolveCloudTurnCutShort({
     hasSession: Boolean(selectedSessionId),
     renderedMatchesSelected: renderedSessionId === selectedSessionId,
@@ -26183,7 +26188,7 @@ function AgentChatPaneContent({
     cloudBackgroundWorking,
     sendStarting,
     launchStartingFirstTurn,
-    cloudWaking: Boolean(cloudWakingSince),
+    cloudWaking: Boolean(cloudWakingSince) || scoutStarting,
     cloudQueueWait: Boolean(cloudQueueWait),
     awaitingInput: selectedSessionAwaitingInput,
     closingInput: closingInputStartedAtMs != null,
@@ -26222,6 +26227,7 @@ function AgentChatPaneContent({
     outgoing.goingOut,
     outgoing.sent.length,
     renderedSessionId,
+    scoutStarting,
     selectedChatCold,
     selectedDetachedFromTail,
     selectedEvents,
