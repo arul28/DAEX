@@ -442,7 +442,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   saves `cloudDefaultTier` (a tier, or the size's own id when it has none; an
   app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`.
   A step through the sizes only shows them (`useCloudSizePreview`): closing the
-  popover saves the size shown, Escape goes back, and Settings saves with its own button. A
+  popover, or a press outside it (Send), saves the size shown, Escape goes back, and Settings saves with its own button. A
   Linear batch and a deleted computer's banner keep their own pick. Send turns
   off when the account is out of credits,
   at its computer limit, or the disk is full.

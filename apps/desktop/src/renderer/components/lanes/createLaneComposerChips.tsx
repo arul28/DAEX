@@ -48,6 +48,7 @@ export function ComposerPopover({
   fit,
   restoreFocus = false,
   onEscapeKeyDown,
+  contentRef,
 }: ComposerPopoverState & {
   trigger: React.ReactNode;
   children: React.ReactNode;
@@ -57,6 +58,7 @@ export function ComposerPopover({
   restoreFocus?: boolean;
   /** Escape was pressed, before the close it causes: a popover that keeps its pick until it closes drops it. */
   onEscapeKeyDown?: () => void;
+  contentRef?: React.Ref<HTMLDivElement>;
 }) {
   // Inside the dialog, portal into it: a modal dialog blocks pointer events
   // and focus everywhere outside its own content.
@@ -66,6 +68,7 @@ export function ComposerPopover({
       <Popover.Trigger asChild>{trigger}</Popover.Trigger>
       <Popover.Portal container={portalContainer ?? undefined}>
         <Popover.Content
+          ref={contentRef}
           side="bottom"
           align="start"
           sideOffset={6}
@@ -428,6 +431,7 @@ export function LaneCloudSizeChip({
         popover.onOpenChange(open);
       }}
       onEscapeKeyDown={preview.discard}
+      contentRef={preview.popoverRef}
       trigger={(
         <button type="button" className="cl-field" data-mac={mac ? "" : undefined} aria-label={mac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
           <span className="cl-tile" data-tone="cloud">{mac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={current?.id ?? "small"} size={16} />}</span>

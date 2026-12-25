@@ -144,6 +144,7 @@ export function CloudSizeButton({
       </SmartTooltip>
       <Popover.Portal container={portalContainer ?? undefined}>
         <Popover.Content
+          ref={preview.popoverRef}
           aria-label={macShown ? "The new computer" : "Size of the new computer"}
           className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "p-2 font-sans text-fg/82", macShown ? "w-[380px]" : "w-[330px]")}
           style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}

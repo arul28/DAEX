@@ -76,6 +76,9 @@ export type CloudTierChangeFacts = {
   reason: string | null;
 };
 
+/** The list answered without the computer: it couldn't be read (`onReadAgain` asks again), or the computer is gone. */
+export type TierChangeUnread = { why: "unreachable" | "gone"; onReadAgain: () => void };
+
 /** The hours left, the plan's and the earned ones (as the ADE Cloud page counts them); null before the account is read. */
 function hoursLeftOf(account: CloudAccountState | null): number | null {
   return account?.hours ? cloudHoursLeftMilli(account) : null;
@@ -209,6 +212,7 @@ export function CloudTierChangeCard({
   className,
   headless = false,
   computer = null,
+  unread = null,
   diskOnly = false,
   onShowSizes,
   onMoveChange,
@@ -217,6 +221,8 @@ export function CloudTierChangeCard({
   account: CloudAccountState | null;
   /** The lane's computer's disk, for what the change does to it; null before the list is read. */
   computer?: TierChangeComputer | null;
+  /** An agent's request: why `computer` is null once the list answered. Null while it is still being read. */
+  unread?: TierChangeUnread | null;
   /** A person's change: the size picker shows and the person picks one. */
   pickable: boolean;
   /**
@@ -347,6 +353,8 @@ export function CloudTierChangeCard({
     ? tierChangeAndroidNote({ account, to, computer: computer ?? { diskGb: null, usedGb: null } })
     : null;
 
+  /** The question before a move is open: another press never asks it twice. */
+  const asking = useRef(false);
   // The question before a move leaves with the card (another window answered the request).
   const mounted = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -356,15 +364,19 @@ export function CloudTierChangeCard({
   }, []);
 
   const start = async (timing: CloudLaneTierTiming) => {
-    if (!to || !startable || !diskFits || notNowBusy) return;
-    if (move && !pickable && !(await confirmDialog({
-      title: `Delete this computer and move ${facts.laneName}?`,
-      message: tierChangeMoveLoses(to),
-      confirmLabel: "Move and delete it",
-      cancelLabel: "Go back",
-      destructive: true,
-      signal: mounted.current?.signal,
-    }))) return;
+    if (!to || !startable || !diskFits || notNowBusy || asking.current) return;
+    if (move && !pickable) {
+      asking.current = true;
+      const confirmed = await confirmDialog({
+        title: `Delete this computer and move ${facts.laneName}?`,
+        message: tierChangeMoveLoses(to),
+        confirmLabel: "Move and delete it",
+        cancelLabel: "Go back",
+        destructive: true,
+        signal: mounted.current?.signal,
+      }).finally(() => { asking.current = false; });
+      if (!confirmed) return;
+    }
     setBusy(timing);
     onStartingChange?.(true);
     setError(null);
@@ -452,9 +464,9 @@ export function CloudTierChangeCard({
             <CloudSizeIcon tier={to.id} size={16} />
             {cloudSizeShortLabel(to)}
           </span>
-          {/* The picker above says the new rate; here only what it is now. */}
+          {/* The picker above says the new rate; here only what it is now. No price before the account's own is read. */}
           <span className="adecl-tier-rate kit-num">
-            {!pickable ? `${cloudTierChangeRateText(from && atNow(from), atNow(to), words)}${withAds ? ", with ads" : ""}`
+            {!account ? null : !pickable ? `${cloudTierChangeRateText(from && atNow(from), atNow(to), words)}${withAds ? ", with ads" : ""}`
               : from ? `${words.hourly(atNow(from).multiplierMilli / 1000)} now` : null}
           </span>
         </div>
@@ -511,7 +523,24 @@ export function CloudTierChangeCard({
           }}
         />
       ) : null}
-      {reading ? <p className="adecl-muted" role="status">{BRAND.NAME} is reading this computer first.</p> : null}
+      {!reading ? null : unread?.why === "unreachable" ? (
+        <Banner
+          layout="inline"
+          style={{ marginTop: 6 }}
+          model={{
+            id: "cloud-tier-change-unread",
+            // Not an error: that one can be closed, and "Try again" is the only way on.
+            tone: "warning",
+            title: `${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} from here right now.`,
+            detail: "The change can start once it has read this computer.",
+            actions: [{ label: "Try again", onClick: unread.onReadAgain }],
+          }}
+        />
+      ) : (
+        <p className="adecl-muted" role="status">
+          {unread ? `${BRAND.NAME} can't find this computer on ${BRAND.CLOUD_NAME} any more.` : `${BRAND.NAME} is reading this computer first.`}
+        </p>
+      )}
       {!available ? <p className="adecl-muted">{CLOUD_LANE_LIFE_UNAVAILABLE}</p> : null}
 
       <div className="adecl-tier-actions">
