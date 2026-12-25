@@ -470,7 +470,18 @@ struct WorkLeadPromotionCard: View {
         }
         Spacer(minLength: 0)
       }
-      .workSkyCard(padding: 12, glow: nil)
+      .padding(12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      // The sky darkens only at its top; the perks sit lower, over bright clouds.
+      .background(
+        LinearGradient(
+          colors: [settingsProviderHexColor(0x130E36).opacity(0.62), settingsProviderHexColor(0x130E36).opacity(0.3)],
+          startPoint: .leading,
+          endPoint: .trailing
+        ),
+        in: RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous)
+      )
+      .workSkyCard(padding: 0, glow: nil)
       .overlay(alignment: .topTrailing) {
         TextingCloseButton(label: "Not now") {
           withAnimation(.snappy) { dismissed = true }

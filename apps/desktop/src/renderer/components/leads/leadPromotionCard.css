@@ -59,7 +59,7 @@
   font-weight: 500;
   line-height: 1.4;
 }
-.ade-lead-promo-perks > li { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.ade-lead-promo-perks > li { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .ade-lead-promo-perks svg { flex: none; color: #ffd0a1; }
 
 .ade-lead-promo-cta {
@@ -102,4 +102,8 @@
 @container (max-width: 560px) {
   .ade-lead-promo-row { grid-template-columns: auto minmax(0, 1fr); align-items: start; padding-right: 36px; }
   .ade-lead-promo-cta { grid-column: 2; justify-self: start; margin-top: 10px; }
+}
+/* A sliver of a pane: one word a line would push the chat away. */
+@container (max-width: 320px) {
+  .ade-lead-promo-perks { display: none; }
 }
