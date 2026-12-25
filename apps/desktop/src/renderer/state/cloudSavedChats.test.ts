@@ -674,4 +674,56 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       message: "Connecting to X-Large… Your chat stays here and reconnects automatically.",
     });
   });
+
+  it("resolves newer scoped saved models via location.pinKey in picksChangeAccessLevel and preferAccount", async () => {
+    const { picksChangeAccessLevel } = await import("./cloudSavedChats");
+    const { rememberAccountModels, resolveScopedModelDescriptor } = await import("../components/shared/ModelPicker/modelCatalog");
+    const { clearAccountModelDescriptors, runtimeCatalogScopeDescriptors } = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const scopeKey = "remote:cloud-box-scope:proj-1";
+    try {
+      rememberAccountModels(scopeKey, [{
+        id: "anthropic/claude-future-9",
+        provider: "claude",
+        displayName: "Claude Future 9 (saved)",
+        reasoningTiers: ["low", "high", "max"],
+        providerRoute: "claude-sdk",
+        providerModelId: "claude-future-9",
+      }]);
+      // Simulate a stale pre-sleep live descriptor in the same scope.
+      runtimeCatalogScopeDescriptors(scopeKey).set("anthropic/claude-future-9", {
+        id: "anthropic/claude-future-9",
+        shortId: "claude-future-9",
+        displayName: "Claude Future 9 (stale live)",
+        family: "anthropic",
+        authTypes: ["oauth"],
+        contextWindow: 200_000,
+        maxOutputTokens: 16_000,
+        capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+        color: "#D97757",
+        reasoningTiers: ["low"],
+        providerRoute: "claude-sdk",
+        providerModelId: "claude-future-9",
+        isCliWrapped: true,
+      });
+
+      expect(resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, true)?.reasoningTiers).toEqual(["low", "high", "max"]);
+      expect(resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, false)?.reasoningTiers).toEqual(["low"]);
+
+      const row = {
+        chatId: "chat-future",
+        machineKey: "mk-1",
+        laneId: "lane-1",
+        provider: "claude",
+        model: "anthropic/claude-opus-5-5",
+        settings: { claudePermissionMode: "bypassPermissions" },
+      } as CloudSavedChatRow;
+      // Same access level on a newer scoped saved model must NOT force controlsRequired.
+      expect(picksChangeAccessLevel(row, { modelId: "anthropic/claude-future-9", claudePermissionMode: "bypassPermissions" }, scopeKey)).toBe(false);
+      // Lowering access level still requires controls.
+      expect(picksChangeAccessLevel(row, { modelId: "anthropic/claude-future-9", claudePermissionMode: "default" }, scopeKey)).toBe(true);
+    } finally {
+      clearAccountModelDescriptors();
+      runtimeCatalogScopeDescriptors(scopeKey).clear();
+    }
+  });
 });

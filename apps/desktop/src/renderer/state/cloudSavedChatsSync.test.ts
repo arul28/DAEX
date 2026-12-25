@@ -584,4 +584,32 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(nesting.excludedTopLevelIds.has(parentChat.id)).toBe(false);
     expect(nesting.subagentsByParentId.get(parentChat.id)?.map((s) => s.id)).toEqual([cliSubagent.id]);
   });
+
+  it("indexes transcript-named sleeping peer CLI copies under both raw and prefixed ids in buildChatChildRoster", async () => {
+    const { buildChatChildRoster } = await import("../components/chat/chatSubagentRoster");
+    const peerCli = savedTerminalSession({
+      machineKey: "key-asleep",
+      sessionId: "cli-peer-1",
+      instanceId: "inst-1",
+      kind: "cli",
+      title: "peer-cli",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      toolType: "codex",
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      parentChatId: "chat-parent-1",
+      spawnKind: "peer",
+      chatSessionId: null,
+      status: "exited",
+      lastActivityAt: "2026-12-24T10:01:00.000Z",
+      lineCount: 10,
+      bytes: 200,
+      updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
+    });
+
+    const roster = buildChatChildRoster([peerCli], "chat-parent-1", ["cli-peer-1"], "lane-1");
+    expect(roster.byId.get("cli-peer-1")?.session.id).toBe(peerCli.id);
+    expect(roster.byId.get(peerCli.id)?.session.spawnKind).toBe("peer");
+  });
 });

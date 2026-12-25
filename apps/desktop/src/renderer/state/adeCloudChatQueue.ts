@@ -392,7 +392,7 @@ export const sendThroughAdeCloudQueue: SavedChatQueueSend = async (location, arg
   const { modelId: pickedModel, settings, carried } = queuedSendSettings(location, null, args.compactFirst);
   // A picked model names the agent it runs on: the message shows as that agent's, and a gone computer's
   // launch starts the chat on it, not on the saved one.
-  const provider = pickedChatProvider(location.row, { modelId: pickedModel });
+  const provider = pickedChatProvider(location.row, { modelId: pickedModel }, location.pinKey);
   const answer = await send({
     machineKey: location.machineKey,
     chatId: location.chatId,

@@ -9550,7 +9550,8 @@ function AgentChatPaneContent({
     () => resolveHarnessLaunchTarget(activeHarnessPresetId, harnessPresets, modelCatalogScopeKey),
     [activeHarnessPresetId, harnessPresets, modelCatalogScopeKey],
   );
-  const selectedModelDesc = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey);
+  const preferRestingAccountDescriptors = Boolean(selectedSessionId && chatComputerAway != null);
+  const selectedModelDesc = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
   const subagentViewCacheKey = subagentView
     ? `subagent:${renderedSessionId ?? "chat-draft"}:${subagentView.taskId}`
     : null;
@@ -9565,6 +9566,7 @@ function AgentChatPaneContent({
     ? resolveScopedModelDescriptor(
         reasoningModelIdForLaunchTarget(activeLaunchTarget),
         modelCatalogScopeKey,
+        preferRestingAccountDescriptors,
       )
     : undefined;
   const reasoningDescriptor = presetReasoningDescriptor ?? selectedModelDesc;
@@ -9824,8 +9826,8 @@ function AgentChatPaneContent({
   const sessionProvider = useMemo(() => {
     if (selectedSession && !modelSelectionDiffersFromSession) return selectedSession.provider;
     if (!selectedSessionId && !selectedSession && draftLaunchTarget) return draftLaunchTarget.harness;
-    return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey));
-  }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, draftLaunchTarget]);
+    return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
+  }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -9861,13 +9863,13 @@ function AgentChatPaneContent({
   // takes this as a prop) is memoized, so hold the identity while they do.
   const selectedUsageViewModel = useStableIdentity(useMemo<ContextUsageViewModel | null>(() => {
     const provider = sessionProvider ?? selectedSession?.provider ?? "";
-    const descriptor = modelId ? (resolveScopedModelDescriptor(modelId, modelCatalogScopeKey) ?? null) : null;
+    const descriptor = modelId ? (resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors) ?? null) : null;
     const fallbackWindow = descriptor?.contextWindow ?? null;
     return toUsageViewModel(
       latestContextUsageInput(selectedEventsForDisplay, provider, selectedSession?.codexTokenUsage),
       fallbackWindow,
     );
-  }, [selectedEventsForDisplay, selectedSession?.codexTokenUsage, selectedSession?.provider, sessionProvider, modelId, modelCatalogScopeKey]), sameUsageViewModel);
+  }, [selectedEventsForDisplay, selectedSession?.codexTokenUsage, selectedSession?.provider, sessionProvider, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors]), sameUsageViewModel);
 
   const [contextCompactionPulse, setContextCompactionPulse] = useState(false);
   const compactionPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -10544,12 +10546,12 @@ function AgentChatPaneContent({
   );
   const draftCursorModelSelectionError = useMemo(() => {
     if (!forceDraft || selectedSessionId || lockSessionId || initialSessionId || !modelId) return null;
-    const descriptor = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey);
+    const descriptor = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
     if (descriptor?.family !== "cursor" || cursorModelAllowedForDraftKind(descriptor, workDraftKind)) return null;
     return workDraftKind === "cli"
       ? "This Cursor model is available for chat only. Choose a Cursor CLI model."
       : "This Cursor model is available for CLI only. Choose a Cursor chat model.";
-  }, [forceDraft, initialSessionId, lockSessionId, modelCatalogScopeKey, modelId, selectedSessionId, workDraftKind]);
+  }, [forceDraft, initialSessionId, lockSessionId, modelCatalogScopeKey, modelId, preferRestingAccountDescriptors, selectedSessionId, workDraftKind]);
   const constrainedModelSelectionError = useMemo(() => {
     if (draftCursorModelSelectionError) return draftCursorModelSelectionError;
     if (!modelSelectionConstrained) return null;
@@ -10765,9 +10767,17 @@ function AgentChatPaneContent({
     pickedModelId: modelId || null,
     presetModelId: activeLaunchTarget ? reasoningModelIdForLaunchTarget(activeLaunchTarget) : null,
   });
+  // Existing sleeping chats switch via `updateSession` (which carries no
+  // credentialId), so exclude saved-key synthetic models (`credentialId != null`)
+  // matching iOS `CloudAtRestReads.swift`, while keeping the chat's own current
+  // model so an existing saved-key chat still renders its label cleanly.
+  const restingSwitchableModels = useMemo(
+    () => restingModels?.filter((model) => !model.credentialId || model.id === selectedSessionModelId) ?? null,
+    [restingModels, selectedSessionModelId],
+  );
   const restingModelIds = useStableIdentity(useMemo(
-    () => restingModels?.map((model) => model.id) ?? null,
-    [restingModels],
+    () => restingSwitchableModels?.map((model) => model.id) ?? null,
+    [restingSwitchableModels],
   ), sameOptionalKeyList);
   const handoffAvailableModelIds = useMemo(() => {
     if (restingModelIds) return restingModelIds;
@@ -25842,8 +25852,8 @@ function AgentChatPaneContent({
     && (selectedSessionId ? chatComputerAway != null : adeCloudMode);
   // A side chat stays on its main chat's provider (`modelProviderLock`).
   const restingPickerModelIds = useStableIdentity(useMemo(() => (modelProviderLock
-    ? restingModels?.filter((model) => model.provider === modelProviderLock).map((model) => model.id) ?? null
-    : restingModelIds), [modelProviderLock, restingModelIds, restingModels]), sameOptionalKeyList);
+    ? restingSwitchableModels?.filter((model) => model.provider === modelProviderLock).map((model) => model.id) ?? null
+    : restingModelIds), [modelProviderLock, restingModelIds, restingSwitchableModels]), sameOptionalKeyList);
   const accountModelIds = !composerModelsFromAccount
     ? null
     : !selectedSessionId
@@ -27468,6 +27478,7 @@ function AgentChatPaneContent({
               reasoningEffort={handoffReasoningEffort}
               onChange={setHandoffReasoningEffort}
               catalogScopeKey={composerModelCatalogScopeKey}
+              preferAccount={Boolean(restingModelsSource)}
               compact
             />
             {handoffPermissionControls}

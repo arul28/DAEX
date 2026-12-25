@@ -239,10 +239,11 @@ export function rememberAccountModels(
 export function resolveScopedModelDescriptor(
   modelId: string | null | undefined,
   scopeKey: string,
+  preferAccount = false,
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
-  return resolveModelDescriptorWithRuntimeCatalog(id, scopeKey) ?? getModelById(id);
+  return resolveModelDescriptorWithRuntimeCatalog(id, scopeKey, preferAccount) ?? getModelById(id);
 }
 
 export function createUnknownModelPlaceholder(modelId: string): ModelDescriptor {
