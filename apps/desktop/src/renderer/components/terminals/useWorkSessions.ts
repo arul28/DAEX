@@ -147,7 +147,17 @@ import {
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
 import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
-import { machineOnline } from "../../state/cloudSavedChatsSync";
+import {
+  currentSavedChatsAccountGeneration,
+  hydrateSavedChatRowInUnion,
+  machineOnline,
+} from "../../state/cloudSavedChatsSync";
+import { savedChatLocation, savedChatLocationForSession } from "../../state/cloudSavedChats";
+import { scoutsByChatId } from "../../state/botsStore";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
+import { lookupSavedCopyForSession } from "../../lib/otherMachineNavigation";
+import { isUnsupportedRemoteCommandError } from "../../webclient/adapter/infra/commandCaller";
 import { isSavedTerminalSession, savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
@@ -3016,6 +3026,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     const requestedStateKey = projectStateKeyRef.current;
     const requestedAccount = accountReadStamp();
+    const requestedSavedChatsGen = currentSavedChatsAccountGeneration();
     const requestedGen = sessionHydrationGenRef.current.get(sessionId) ?? 0;
     const activePin = tabCopyPinRef.current;
     const resolvedHintPin = binding
@@ -3034,8 +3045,24 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return next;
     });
 
-    const probeGetSession = (pin: OpenProjectBinding, foreign: boolean): Promise<TerminalSessionSummary | null> =>
-      Promise.resolve(getSession(sessionId, pin, { authoritative: true })).catch((error) => {
+    type HydrationHit =
+      | { kind: "live"; detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean }
+      | { kind: "saved"; row: CloudSavedChatRow; computerGone: boolean; ownerPin: OpenProjectBinding }
+      | { kind: "redirect-scout"; scoutId: string; ownerPin: OpenProjectBinding };
+
+    let sawUnsupportedOrAccountPin = false;
+    const probeGetSession = (pin: OpenProjectBinding, foreign: boolean): Promise<TerminalSessionSummary | null> => {
+      // Account-answered pins (ADE Cloud tabs and resting `cloud-saved:` pins)
+      // use `adeCloudSyncClient`, which intentionally omits `work.getSession`.
+      if (isAccountAnsweredPin(pin)) {
+        sawUnsupportedOrAccountPin = true;
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(getSession(sessionId, pin, { authoritative: true })).catch((error) => {
+        if (isUnsupportedRemoteCommandError(error)) {
+          sawUnsupportedOrAccountPin = true;
+          return null;
+        }
         captureError(error, {
           level: "warning",
           handled: true,
@@ -3044,44 +3071,75 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         });
         return null;
       });
+    };
+
+    const probeSavedCloudChat = async (): Promise<HydrationHit | null> => {
+      const existing = savedChatLocation(targetPin, sessionId, () => false);
+      const accountMachineKey = targetPin.kind === "remote"
+        ? savedChatsMachineKey(targetPin.targetId)
+        : null;
+      const repoOrigin = originUrlForBinding(targetPin) ?? originUrlForBinding(activePin);
+      const saved = existing
+        ? { row: existing.row, computerGone: existing.computerGone }
+        : await lookupSavedCopyForSession({
+            sessionId,
+            accountMachineKey,
+            repoOrigin,
+          })
+            .then((hit) => (
+              hit
+                ? { row: hit.row, computerGone: savedChatLocationForSession(sessionId)?.computerGone === true }
+                : null
+            ))
+            .catch(() => null);
+      if (!saved) return null;
+      const scoutId = (await scoutsByChatId().catch(() => new Map<string, string>())).get(sessionId);
+      if (scoutId) return { kind: "redirect-scout", scoutId, ownerPin: targetPin };
+      return { kind: "saved", row: saved.row, computerGone: saved.computerGone, ownerPin: targetPin };
+    };
 
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const request = Promise.race<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>([
-      (async () => {
+    const request = Promise.race<HydrationHit | null>([
+      (async (): Promise<HydrationHit | null> => {
+        let liveHit: HydrationHit | null = null;
         if (!shouldProbeForeignFallback) {
           const primary = await probeGetSession(targetPin, isForeignTarget);
-          return primary && !primary.archivedAt
-            ? { detail: primary, ownerPin: targetPin, foreign: isForeignTarget }
-            : null;
-        }
-        const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
-          .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
-            slice.online === true && slice.binding != null && !sameBindingKey(slice.binding.key, targetPin.key),
-          )
-          .map((slice) => slice.binding);
-        const candidates: Array<{ pin: OpenProjectBinding; foreign: boolean }> = [
-          { pin: targetPin, foreign: isForeignTarget },
-          ...foreignBindings.map((pin) => ({ pin, foreign: true })),
-        ];
-        return await new Promise<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>((resolve) => {
-          let pending = candidates.length;
-          let settled = false;
-          for (const candidate of candidates) {
-            void probeGetSession(candidate.pin, candidate.foreign).then((detail) => {
-              if (settled) return;
-              if (detail && !detail.archivedAt) {
-                settled = true;
-                resolve({ detail, ownerPin: candidate.pin, foreign: candidate.foreign });
-                return;
-              }
-              pending -= 1;
-              if (pending === 0) {
-                settled = true;
-                resolve(null);
-              }
-            });
+          if (primary && !primary.archivedAt) {
+            liveHit = { kind: "live", detail: primary, ownerPin: targetPin, foreign: isForeignTarget };
           }
-        });
+        } else {
+          const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
+            .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
+              slice.online === true && slice.binding != null && !sameBindingKey(slice.binding.key, targetPin.key),
+            )
+            .map((slice) => slice.binding);
+          const candidates: Array<{ pin: OpenProjectBinding; foreign: boolean }> = [
+            { pin: targetPin, foreign: isForeignTarget },
+            ...foreignBindings.map((pin) => ({ pin, foreign: true })),
+          ];
+          liveHit = await new Promise<HydrationHit | null>((resolve) => {
+            let pending = candidates.length;
+            let settled = false;
+            for (const candidate of candidates) {
+              void probeGetSession(candidate.pin, candidate.foreign).then((detail) => {
+                if (settled) return;
+                if (detail && !detail.archivedAt) {
+                  settled = true;
+                  resolve({ kind: "live", detail, ownerPin: candidate.pin, foreign: candidate.foreign });
+                  return;
+                }
+                pending -= 1;
+                if (pending === 0) {
+                  settled = true;
+                  resolve(null);
+                }
+              });
+            }
+          });
+        }
+        if (liveHit) return liveHit;
+        if (!sawUnsupportedOrAccountPin) return null;
+        return await probeSavedCloudChat();
       })(),
       new Promise<null>((resolve) => {
         timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);
@@ -3090,13 +3148,25 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       .then((found) => {
         if (
           !found
-          || found.detail.archivedAt
           || projectStateKeyRef.current !== requestedStateKey
           || !isReadStillOwned(found.ownerPin.key, requestedAccount)
           || (sessionHydrationGenRef.current.get(sessionId) ?? 0) !== requestedGen
         ) {
           return null;
         }
+        if (found.kind === "redirect-scout") {
+          if (!isAccountReadCurrent(requestedAccount)) return null;
+          redirect({ botId: found.scoutId }, null);
+          return null;
+        }
+        if (found.kind === "saved") {
+          if (!isAccountReadCurrent(requestedAccount)) return null;
+          return hydrateSavedChatRowInUnion(found.row, {
+            accountGeneration: requestedSavedChatsGen,
+            computerGone: found.computerGone,
+          });
+        }
+        if (found.detail.archivedAt) return null;
         // A terminal such a chat opened does get its tab: the chat's own page
         // opens it here. It is no sidebar row (`buildWorkNesting`).
         if (isHiddenFromWork(found.detail) && isChatToolType(found.detail.toolType)) {

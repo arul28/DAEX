@@ -129,6 +129,11 @@ function modalDialogOpen(): boolean {
   return document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]') != null;
 }
 
+function supportsViewTransitionTypes(): boolean {
+  return typeof ViewTransition === "function"
+    && "types" in ViewTransition.prototype;
+}
+
 /**
  * The first view transition on a computer freezes for about 250 ms while the
  * GPU builds its programs (it keeps them on disk afterwards). This plays one
@@ -136,6 +141,13 @@ function modalDialogOpen(): boolean {
  */
 export function rehearseStartModeSwitch(root: Element | null): void {
   if (rehearsed) return;
+  // The rehearsal requires the options object form (`{ update, types }`) so
+  // `startMode.css` can hide it via `:active-view-transition-type(...)`. Do not
+  // fall back to the callback form on older Chromium (<125), which would flicker.
+  if (!supportsViewTransitionTypes()) {
+    rehearsed = true;
+    return;
+  }
   // A view transition paints the whole page in the top layer, over any open
   // dialog. Wait until none is open; the rehearsal stays owed until then.
   if (modalDialogOpen()) {
@@ -154,7 +166,16 @@ export function rehearseStartModeSwitch(root: Element | null): void {
   playing = run;
   nameParts(run.parts, true);
   const at = box.getBoundingClientRect();
-  const transition = document.startViewTransition({ update: () => {}, types: ["ade-start-rehearsal"] });
+  let transition: ViewTransition;
+  try {
+    transition = document.startViewTransition({ update: () => {}, types: ["ade-start-rehearsal"] });
+  } catch {
+    if (playing === run) {
+      nameParts(run.parts, false);
+      playing = null;
+    }
+    return;
+  }
   transition.ready.then(() => {
     glideBox(at, new DOMRect(at.left, at.top, at.width - 1, at.height), getComputedStyle(box).borderTopLeftRadius);
   }).catch(() => {});

@@ -10,6 +10,7 @@ import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cl
 import type { CloudLaneOverview, CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import type { LaneSummary } from "../../shared/types/lanes";
+import type { TerminalSessionSummary } from "../../shared/types/sessions";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
 import { isRuntimeTransportTimeoutError } from "../../shared/runtimeErrors";
@@ -446,20 +447,21 @@ async function paginateSavedChats(
  */
 export function hydrateSavedChatRowInUnion(
   row: CloudSavedChatRow,
-  options?: { accountGeneration?: number },
-): void {
+  options?: { accountGeneration?: number; computerGone?: boolean },
+): TerminalSessionSummary | null {
   if (options?.accountGeneration !== undefined && options.accountGeneration !== hydratedAccountGeneration) {
-    return;
+    return null;
   }
   const machineKey = row.machineKey?.trim();
-  if (!machineKey) return;
+  if (!machineKey) return null;
   const store = rootAppStoreApi.getState();
   const machineId = `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
   const previous = store.crossMachineLanesByMachineId[machineId] ?? null;
   const machineName = previous?.machineName ?? ADE_CLOUD_NAME;
   const routed: RoutedSavedChatRow = { ...row };
   const binding = previous?.binding ?? savedBinding(machineId, routed, machineName);
-  const session = savedChatSession(routed, false, true);
+  const computerGone = options?.computerGone === true || previous?.computerGone === true || goneMachineKeys.has(machineKey);
+  const session = savedChatSession(routed, computerGone, true);
   const lane = savedChatLane(routed);
   const existingLanes = previous?.lanes ?? [];
   const nextLanes = existingLanes.some((entry) => entry.id === lane.id)
@@ -474,7 +476,7 @@ export function hydrateSavedChatRowInUnion(
     readMachineKey: routed.savedOnMachineKey ?? machineKey,
     chatId: row.chatId,
     machineId,
-    computerGone: false,
+    computerGone,
     row,
   };
   const hydratedKey = `${machineId}\u0000${row.chatId}`;
@@ -500,10 +502,12 @@ export function hydrateSavedChatRowInUnion(
     projectId: binding.kind === "remote" ? binding.projectId : null,
     binding,
     online: false,
+    ...(computerGone ? { computerGone: true } : {}),
     lanes: nextLanes,
     sessions: nextSessions,
     error: null,
   });
+  return session;
 }
 
 /**
