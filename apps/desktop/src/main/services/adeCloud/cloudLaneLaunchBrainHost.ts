@@ -325,12 +325,20 @@ export function createCloudLaneLaunchBrainHost(deps: {
       const known = Boolean(launchId) && service.owns(launchId);
       // A repeat keeps the first start's caller.
       if (!known || !callers.has(launchId)) callers.set(launchId, input.caller);
+      const abandon: (message: string) => never = (message) => {
+        if (!known) callers.delete(launchId);
+        throw new AdeExpectedError(message, "user");
+      };
       // A chat's own child, exactly as `machines.call` decides it; any other parent named is dropped.
       const parentChat = input.caller.chatSessionId;
-      const linkResult = !known && parents && parentChat && input.args.chat?.create.orchestrationParentSessionId === parentChat
-        ? await parents.link({
+      const linkParent = !known && !!parents && !!parentChat && input.args.chat?.create.orchestrationParentSessionId === parentChat
+        ? { parents, parentChat }
+        : null;
+      const isParentedSubagent = Boolean(linkParent) && input.args.chat?.create.spawnKind !== "peer";
+      const linkResult = linkParent
+        ? await linkParent.parents.link({
           launchId,
-          parentChatSessionId: parentChat,
+          parentChatSessionId: linkParent.parentChat,
           permissionLevel: input.caller.permissionLevel,
           args: input.args,
           ...(typeof input.requestedAt === "number" ? { requestedAt: input.requestedAt } : {}),
@@ -338,19 +346,29 @@ export function createCloudLaneLaunchBrainHost(deps: {
           .catch((error: unknown) => {
             logger.warn("cloud_lane_launch.parent_link_failed", {
               launchId,
-              parentChatSessionId: parentChat,
+              parentChatSessionId: linkParent.parentChat,
               error: getErrorMessage(error),
             });
+            if (isParentedSubagent) abandon("Could not verify the parent chat before starting this Cloud launch.");
             return null;
           })
         : null;
       if (isCloudLaunchParentOrphaned(linkResult)) {
-        if (!known) callers.delete(launchId);
-        throw new AdeExpectedError("The parent chat was deleted before this Cloud launch started.", "user");
+        abandon("The parent chat was deleted before this Cloud launch started.");
+      }
+      if (isParentedSubagent && !linkResult) {
+        abandon("Could not link this Cloud launch to its parent chat.");
       }
       const link = linkResult;
+      const isOrphaned = link?.isOrphaned?.bind(link);
       try {
-        let launch = await service.start({ args: withCloudParentGrant(input.args, link), originUrl: input.originUrl, madeByChat: input.madeByChat, madeByAgent: input.madeByAgent ?? null });
+        let launch = await service.start({
+          args: withCloudParentGrant(input.args, link),
+          originUrl: input.originUrl,
+          madeByChat: input.madeByChat,
+          madeByAgent: input.madeByAgent ?? null,
+          ...(isOrphaned ? { isOrphaned } : {}),
+        });
         // The same command again retries a launch that failed.
         if (known && launch.phase === "failed") {
           launch = (await service.retry({ launchId: launch.launchId })) ?? launch;

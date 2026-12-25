@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDefaultLeadConfig } from "../../desktop/src/shared/lead";
 import { createAdeRpcRequestHandler } from "./adeRpcServer";
 
 const roots: string[] = [];
@@ -267,5 +268,71 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
     expect(res?.isError).toBeUndefined();
     expect(saveDraft).toHaveBeenCalledTimes(1);
     expect(saveDraft.mock.calls[0]![0]).toMatchObject({ savedBy: "person" });
+  });
+
+  it("strips lead and rejects positional args on local chat create/launch for DAEX MCP and unbound CLI while allowing desktop clients", async () => {
+    const { runtime } = createFixture();
+    const createSession = vi.fn(async (args: Record<string, unknown>) => ({ id: "chat-new", provider: "codex", ...args }));
+    const launchHeadless = vi.fn(async (args: Record<string, unknown>) => ({ id: "chat-headless", provider: "codex", ...args }));
+    const sendMessage = vi.fn(async () => ({ ok: true }));
+    const startLaunch = vi.fn(async (args: Record<string, unknown>) => ({ launchId: args.launchId, phase: "running" }));
+    runtime.agentChatService = { createSession, launchHeadless, sendMessage, deleteSession: vi.fn(async () => ({ recoverable: false })) };
+    runtime.chatLaunchService = { start: startLaunch };
+    const lead = createDefaultLeadConfig({ seed: "local-lead" });
+    const launchId = "11111111-2222-4333-8444-555555555555";
+    const payloads = {
+      createSession: { provider: "codex", model: "gpt-5.6-sol", lead },
+      launchHeadless: { provider: "codex", model: "gpt-5.6-sol", kickoffText: "Hello", lead },
+      createSessionAndSend: { create: { provider: "codex", model: "gpt-5.6-sol", lead }, message: { text: "Hello" } },
+      startLaunch: { launchId, kind: "chat", prompt: "Hello", chat: { create: { provider: "codex", model: "gpt-5.6-sol", lead }, message: { text: "Hello" } } },
+    } as const;
+    const readSeenCreate = (action: keyof typeof payloads) =>
+      action === "startLaunch"
+        ? (startLaunch.mock.calls[0]![0] as any).chat.create
+        : action === "launchHeadless"
+          ? (launchHeadless.mock.calls[0]![0] as any)
+          : (createSession.mock.calls[0]![0] as any);
+
+    const fullMcp = await initSession(runtime, { callerId: "ade-cli:501", role: "cto", remoteMcpConnectionId: "conn-full" }, { clientInfo: { name: "ade-cli" } });
+    const unboundCliCto = await initSession(runtime, { callerId: "ade-cli:502", role: "cto" }, { clientInfo: { name: "ade-cli" } });
+    const unboundCliAgent = await initSession(runtime, { callerId: "ade-cli:503", role: "agent" }, { clientInfo: { name: "ade-cli" } });
+    const desktopLocal = await initSession(runtime, { callerId: "ade-desktop-local:1", role: "cto" }, { clientInfo: { name: "ade-desktop-local" } });
+    const desktopRemote = await initSession(runtime, { callerId: "ade-desktop-remote:2", role: "cto" }, { clientInfo: { name: "ade-desktop-remote" } });
+
+    for (const [label, handler, expectActor] of [
+      ["fullMcp", fullMcp, true],
+      ["unboundCliCto", unboundCliCto, false],
+      ["unboundCliAgent", unboundCliAgent, false],
+    ] as const) {
+      for (const action of ["createSession", "launchHeadless", "startLaunch"] as const) {
+        const positional = await runAction(handler, { domain: "chat", action, argsList: [payloads[action]] });
+        expect(positional?.isError, `${label} positional ${action}`).toBe(true);
+        createSession.mockClear();
+        launchHeadless.mockClear();
+        startLaunch.mockClear();
+        const res = await runAction(handler, { domain: "chat", action, args: payloads[action] });
+        expect(res?.isError, `${label} object ${action}: ${JSON.stringify(res)}`).toBeUndefined();
+        const seenCreate = readSeenCreate(action);
+        expect(seenCreate.lead, `${label} ${action} lead stripped`).toBeUndefined();
+        if (expectActor) expect(seenCreate.runtimeActor, `${label} ${action} actor stamped`).toEqual({ kind: "cto" });
+      }
+      const createAndSendObj = await runAction(handler, { domain: "chat", action: "createSessionAndSend", args: payloads.createSessionAndSend });
+      const createAndSendPos = await runAction(handler, { domain: "chat", action: "createSessionAndSend", argsList: [payloads.createSessionAndSend] });
+      expect(createAndSendObj?.isError, `${label} object createSessionAndSend refused`).toBe(true);
+      expect(createAndSendPos?.isError, `${label} positional createSessionAndSend refused`).toBe(true);
+    }
+
+    for (const desktop of [desktopLocal, desktopRemote]) {
+      for (const action of ["createSession", "createSessionAndSend", "launchHeadless", "startLaunch"] as const) {
+        createSession.mockClear();
+        launchHeadless.mockClear();
+        startLaunch.mockClear();
+        const res = await runAction(desktop, { domain: "chat", action, args: payloads[action] });
+        expect(res?.isError, `desktop ${action}: ${JSON.stringify(res)}`).toBeUndefined();
+        const seenCreate = readSeenCreate(action);
+        expect(seenCreate.lead?.v, `desktop ${action} lead kept`).toBe(1);
+        expect(seenCreate.runtimeActor).toBeUndefined();
+      }
+    }
   });
 });
