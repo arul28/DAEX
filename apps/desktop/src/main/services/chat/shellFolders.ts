@@ -155,13 +155,13 @@ export class ShellFolders {
 
   /**
    * The links that `git blame` can open for the setting `blame.ignoreRevsFile`,
-   * which names a file from the top of the checkout: any linked file that git
-   * tracks, and the name that most projects give it. Git prints the first line
-   * of the file that names no revision. Null when the index cannot be read.
+   * which names a file from the top of the checkout: any that git tracks, and
+   * the name that most projects give it. Git prints the first line of the file
+   * that names no revision. Null when the index cannot be read.
    */
   linkedRevisionFiles(top: string): string[] | null {
     const tracked = this.linksTrackedIn(top);
-    return tracked && [path.join(top, ".git-blame-ignore-revs"), ...tracked].filter((link) => !this.isFolder(link, "."));
+    return tracked && [path.join(top, ".git-blame-ignore-revs"), ...tracked];
   }
 
   /** Every link that git tracks in a checkout and in its submodules, or null when an index cannot be read. */

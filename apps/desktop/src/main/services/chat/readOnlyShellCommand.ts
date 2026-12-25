@@ -729,7 +729,10 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
     const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
     if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
-    if (gitSubcommand(args).rest[0] === "blame" && tops.some((top) => disk.linkedRevisionFiles(top)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
+    if (gitSubcommand(args).rest[0] === "blame") {
+      const opensData = (link: string): boolean => leadsIntoData(link, "") && !disk.isFolder(link, ".");
+      if (tops.some((top) => disk.linkedRevisionFiles(top)?.some(opensData) ?? true)) return true;
+    }
     if (program === "rg") {
       const searched = new Set(folders.flatMap((folder) => ["", ...places].flatMap((place) => disk.realPlaces(folder, place))));
       if ([...searched].some((folder) => disk.linkedIgnoreFiles(folder)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
