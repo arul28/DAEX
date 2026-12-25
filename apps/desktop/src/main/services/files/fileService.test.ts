@@ -109,7 +109,7 @@ describe("fileService", () => {
     const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
     const diffs = createDiffService({ laneService: createLaneServiceStub(rootPath) });
     try {
-      for (const folder of ["secrets", "agent-configs"]) {
+      for (const folder of ["secrets", "agent-configs", "cto", "skills"]) {
         fs.mkdirSync(path.join(rootPath, ".ade", folder), { recursive: true });
         fs.writeFileSync(path.join(rootPath, ".ade", folder, "key"), "TOKEN");
       }
@@ -119,11 +119,12 @@ describe("fileService", () => {
       fs.symlinkSync(path.join(".ade", "secrets"), path.join(rootPath, "docs"));
       fs.symlinkSync(path.join(".ade", "agent-configs"), path.join(rootPath, "conf"));
       fs.symlinkSync(path.join(".ade", "ade.db.bak"), path.join(rootPath, "old"));
-      // The Files tab opens this one by its own path, under both names of the folder.
-      for (const folder of [".ade", ".daex"]) {
-        expect((await service.readFile({ workspaceId: "workspace-1", path: `${folder}/agent-configs/key` })).content).toBe("TOKEN");
+      fs.symlinkSync(".ade", path.join(rootPath, "all"));
+      // The Files tab opens the first two by their own path, under both names of the folder, and a project shares its skills.
+      for (const file of [".ade/agent-configs/key", ".daex/agent-configs/key", "all/skills/key"]) {
+        expect((await service.readFile({ workspaceId: "workspace-1", path: file })).content).toBe("TOKEN");
       }
-      for (const file of ["notes", "docs/key", "conf/key", "old"]) {
+      for (const file of ["notes", "docs/key", "conf/key", "old", "all/cto/key"]) {
         await expect(service.readFile({ workspaceId: "workspace-1", path: file }), file).rejects.toThrow("runtime paths");
         await expect(diffs.getFileDiff({ laneId: "lane-1", filePath: file, mode: "unstaged" }), file).rejects.toThrow("runtime paths");
       }

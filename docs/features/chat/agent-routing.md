@@ -747,8 +747,9 @@ the checkout and the person (not from the system's file). The check starts no pr
 project.
 The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
 a link themselves, because they do not start in the shell's folder. For a link, the
-file and diff services refuse all of DAEX's own state (`linkLeadsToAdeState`), also the logs
-that a direct path can open.
+file and diff services refuse the whole data folder except the folders that a project shares
+(`linkLeadsToAdeState`), also the logs that a direct path can open. A skill's second file
+(`daex skill show <name> <file>`) has the same rule as its `SKILL.md`.
 It looks at 2,000 places at most and refuses a command with more. On Windows a path to
 another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
 whose name ends in a dot or a space are refused.

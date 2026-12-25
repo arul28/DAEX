@@ -120,10 +120,17 @@ describe("ade skill (bundled agent skills)", () => {
         fs.writeFileSync(file, "TOKEN");
         fs.mkdirSync(path.join(path.dirname(skillDir), `linked-${name}`));
         fs.symlinkSync(file, path.join(path.dirname(skillDir), `linked-${name}`, "SKILL.md"));
+        fs.symlinkSync(file, path.join(root, "project", `${name}.md`));
       }
+      // The folder of a skill can be a link to the whole project, which holds DAEX's data.
+      fs.writeFileSync(path.join(root, "project", "SKILL.md"), "Top.");
+      fs.symlinkSync(path.join(root, "project"), path.join(path.dirname(skillDir), "top"));
       // The catalog of `project` is in the memo from before the links.
       const found = listAgentSkills({ cwd: skillDir, includeUser: false, env: process.env }).map((entry) => entry.name);
       expect(found.filter((name) => name.startsWith("linked-"))).toEqual(["linked-shared"]);
+      const top = readAgentSkill("top", { cwd: skillDir, includeUser: false, env: process.env })!;
+      for (const file of ["json.md", "note.md"]) expect(() => readAgentSkillFile(top.entry, file), file).toThrow("is not a Markdown file inside the top skill");
+      expect(readAgentSkillFile(top.entry, "shared.md").content).toBe("TOKEN");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

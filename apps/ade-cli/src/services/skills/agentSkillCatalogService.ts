@@ -132,12 +132,12 @@ function isInside(root: string, target: string): boolean {
 const ADE_DATA = new RegExp(String.raw`(^|[\\/])${ADE_DIR_NAME_PATTERN}(-[a-z]+)?[\\/](?!(layers[\\/])?skills[\\/]|worktrees[\\/][^\\/]+[\\/])`, "i");
 
 /**
- * Whether a repo can use this `SKILL.md` to show a file that is no skill: a
+ * Whether a repo can use this file of a skill to show a file that is no skill: a
  * link of the repo leads to a file that is no Markdown, or into DAEX's data. A
- * file below the folder that holds the skills is judged by its path from there.
+ * file in the checkout that holds the skills is judged by its path from there.
  */
-function isPlantedLink(skillPath: string, skillsRoot: string): boolean {
-  const real = realpathOrNull(skillPath);
+function isPlantedLink(skillFile: string, skillsRoot: string): boolean {
+  const real = realpathOrNull(skillFile);
   if (!real) return false;
   const checkout = realpathOrNull(path.dirname(path.dirname(skillsRoot)));
   return !/\.md$/i.test(real) || ADE_DATA.test(checkout && isInside(checkout, real) ? path.relative(checkout, real) : real);
@@ -434,6 +434,10 @@ export function readAgentSkillFile(
       const relInLayer = `${path.basename(skillDir)}/${lexical.split(path.sep).join("/")}`;
       const content = managedLayer.reader.readFile(relInLayer).toString("utf8");
       return { relative: lexical, path: path.join(skillDir, lexical), content };
+    }
+    // The folder of a skill can be a link to the whole checkout.
+    if (entry.source === "project" && isPlantedLink(path.join(skillDir, lexical), layerRootCandidate)) {
+      throw new AgentSkillFileError(`${file} is not a Markdown file inside the ${entry.name} skill.`);
     }
     const content = readFileWithinRootSecure(skillDir, lexical).toString("utf8");
     return { relative: lexical, path: path.join(skillDir, lexical), content };

@@ -550,11 +550,12 @@ describe("folders on disk", () => {
     [".git-blame-ignore-revs", []],
     ["tools/tracked", [["-c", "core.symlinks=true", "add", "tools/tracked"]]],
     ["tools/set", [["config", "blame.ignoreRevsFile", "tools/set"]]],
-    ["tools/included", [["config", "include.path", "more"], ["config", "-f", ".git/more", "blame.ignoreRevsFile", "tools/included"]]],
+    ["tools/two parts", [["config", "include.path", "more"]]],
   ])("refuses `git blame` when a linked %s leads into DAEX's data", (name, steps) => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     for (const folder of ["src", "tools"]) fs.mkdirSync(path.join(checkout, folder));
     execFileSync("git", ["init", "-q", checkout]);
+    fs.writeFileSync(path.join(checkout, ".git", "more"), '[blame]\n\tignoreRevsFile = tools/"two \\\nparts" # a comment\n');
     const blame = (): boolean => shellCommandIsReadOnly("git blame a.ts", "bash", { cwd: path.join(checkout, "src"), root: checkout });
     expect(blame()).toBe(true);
     fs.symlinkSync(path.join(cwd, ".ade", "secrets", "key"), path.join(checkout, name));

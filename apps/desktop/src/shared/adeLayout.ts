@@ -256,6 +256,9 @@ export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePath
   return (VOLATILE_ADE_FILES as readonly string[]).includes(inner);
 }
 
+/** The data folder, except the folders that a project shares (`buildAdeGitignore`). */
+const PRIVATE_ADE_PATH = new RegExp(`^${ADE_DIR_NAME.replace(".", "\\.")}/(?!(skills|templates|workflows|project-icons)(/|$))`);
+
 /**
  * Whether a link of the project leads from one project-relative path to DAEX's
  * own state (`docs/x` to `.daex/logs/x`). The two names of the data folder are
@@ -263,5 +266,5 @@ export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePath
  */
 export function linkLeadsToAdeState(named: string, real: string): boolean {
   const place = (relPath: string): string => withCurrentAdeDirName(relPath.replace(/\\/g, "/")).toLowerCase();
-  return place(named) !== place(real) && isVolatileAdeRuntimePath(place(real), "live");
+  return place(named) !== place(real) && PRIVATE_ADE_PATH.test(place(real));
 }

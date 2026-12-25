@@ -72,13 +72,15 @@ function read(file: string, allNames = false): IndexFile | null {
 export function readGitIndexLinks(top: string): GitIndexLinks | null {
   const gitDir = resolveGitMetadataDirectory(top);
   if (!gitDir) return null;
+  const file = path.join(gitDir, "index");
   try {
-    const found = read(path.join(gitDir, "index"));
+    // A new repository has no index.
+    if (!fs.statSync(file, { throwIfNoEntry: false })) return { links: [], submodules: [] };
+    const found = read(file);
     if (!found?.shared || /^0+$/.test(found.shared)) return found;
     const shared = read(path.join(gitDir, `sharedindex.${found.shared}`), found.replacesLink);
     return shared && { links: [...found.links, ...shared.links], submodules: [...found.submodules, ...shared.submodules] };
-  } catch (error) {
-    // A new repository has no index.
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { links: [], submodules: [] } : null;
+  } catch {
+    return null;
   }
 }
