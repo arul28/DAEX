@@ -128,6 +128,12 @@ export async function prepareDeviceHeldForSend(args: {
     return withChatPin(pin, (chatPin) => (reach && sessionId ? reach(sessionId, chatPin, writeThere) : writeThere(chatPin)));
   };
 
+  // The list shown is from before the computer went to sleep: a guest's edit or
+  // another device's send may be missing from it. Marked before the first call
+  // below that wakes the computer: when one fails, the next send owes the read
+  // too, with the computer awake.
+  if (sessionId && args.carriesComments && (args.machineRests || isAccountAnsweredPin(pin))) markThreadCommentsUnread(sessionId);
+
   let attachments = args.attachments;
   let stagedHeldPaths: string[] = [];
   // Files the composer saved on another machine (the chat's machine was not
@@ -190,12 +196,8 @@ export async function prepareDeviceHeldForSend(args: {
       throw notReached("comments", args.machineName, error);
     }
   }
-  // The list shown is from before the computer went to sleep: a guest's edit or
-  // another device's send may be missing from it, and the host skips such a
-  // comment without a word. The send wakes the computer anyway.
-  // A read that failed is owed by the next send too, when the computer is awake.
+  // The host skips a comment that changed without a word, so an unread list stops the send.
   const { threadComments } = api;
-  if (sessionId && args.carriesComments && (args.machineRests || isAccountAnsweredPin(pin))) markThreadCommentsUnread(sessionId);
   if (sessionId && args.carriesComments && threadComments && threadCommentsUnread(sessionId)) {
     let readError: unknown;
     try {

@@ -740,10 +740,10 @@ describe("prepareDeviceHeldForSend", () => {
           await new Promise<void>((resolve) => { answerPane = resolve; });
           return host.list(args);
         });
-        queueMicrotask(() => queueMicrotask(() => answerPane()));
         return host.list(args);
       });
-      await prepareDeviceHeldForSend({
+      let prepared = false;
+      const awake = prepareDeviceHeldForSend({
         api,
         sessionId,
         pin: wokePin,
@@ -751,8 +751,11 @@ describe("prepareDeviceHeldForSend", () => {
         carriesComments: true,
         machineRests: false,
         machineName: "DAEX Cloud",
-      });
-      expect(paneRead).not.toBeNull();
+      }).then(() => { prepared = true; });
+      await vi.waitFor(() => expect(paneRead).not.toBeNull());
+      expect(prepared).toBe(false);
+      answerPane();
+      await awake;
       expect(visibleThreadComments(sessionId)).toEqual([newest]);
     } finally {
       resetThreadCommentsForTests(sessionId);

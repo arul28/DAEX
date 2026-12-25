@@ -524,17 +524,19 @@ extension SyncService {
   /// The host skips a comment that changed without a word, so an unread list
   /// stops the send.
   func readThreadCommentsAfterWake(sessionId: String) async throws {
-    guard threadCommentSession(sessionId).unreadSinceWake else { return }
-    do {
-      // A live update or a save can overtake a read.
-      for _ in 0..<3 {
-        if try await refreshThreadComments(sessionId: sessionId) { return }
+    // A live update or a save can overtake a read, and a chat snapshot can bring the list first.
+    for _ in 0..<3 where threadCommentSession(sessionId).unreadSinceWake {
+      do {
+        try await refreshThreadComments(sessionId: sessionId)
+      } catch {
+        guard threadCommentSession(sessionId).unreadSinceWake else { return }
+        threadCommentLog.error("read after wake failed: \(error.localizedDescription, privacy: .public)")
+        CrashReporting.capture(error, context: ["area": "thread-comments.wake-read"])
+        throw threadCommentsUnsyncedError()
       }
-      threadCommentLog.error("read after wake showed no list session=\(sessionId, privacy: .public)")
-    } catch {
-      threadCommentLog.error("read after wake failed: \(error.localizedDescription, privacy: .public)")
-      CrashReporting.capture(error, context: ["area": "thread-comments.wake-read"])
     }
+    guard threadCommentSession(sessionId).unreadSinceWake else { return }
+    threadCommentLog.error("read after wake showed no list session=\(sessionId, privacy: .public)")
     throw threadCommentsUnsyncedError()
   }
 
