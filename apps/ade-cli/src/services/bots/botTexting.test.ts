@@ -354,15 +354,33 @@ describe("texting a scout from its home computer", () => {
     await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
 
-    // A text that waited behind a card goes before the newer one that closes a card a restart left open.
+    // A text that waited behind a card goes before the newer one that closes a card a restart left open, though the
+    // chat takes neither of its first two tries: the newer one keeps its place and its own tries.
     const [secret, approval] = scout.open.splice(0);
     scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
     scout.open.push(secret!);
     await scout.arrive({ id: "t4", text: "older" });
     scout.open.splice(0, 1, approval!);
     scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
+    for (let i = 0; i < 2; i += 1) scout.chat.sendMessage.mockRejectedValueOnce(new Error("busy"));
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
     await scout.arrive({ id: "t5", text: "newer" });
-    await vi.waitFor(() => expect(taken().slice(3)).toEqual(["older", "newer"]));
+    await scout.arrive({ id: "t6", text: "newest" });
+    expect(taken().slice(3)).toEqual(["older", "older"]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(taken().slice(5)).toEqual(["older", "newer", "newest"]);
+
+    // One the chat never takes doesn't hold the others for good: the person hears it, and they go on.
+    scout.chat.sendMessage.mockImplementation(async ({ text: words }) => { if (words === "stuck") throw new Error("busy"); return {}; });
+    scout.open.splice(0, 1, secret!);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
+    await scout.arrive({ id: "t7", text: "stuck" });
+    scout.open.splice(0);
+    await scout.arrive({ id: "t8", text: "last" });
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(taken().slice(8)).toEqual(["stuck", "stuck", "stuck", "last"]);
+    expect(scout.words().at(-1)).toMatch(/^Sorry, I couldn't get to that/);
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

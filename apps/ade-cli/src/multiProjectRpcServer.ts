@@ -541,8 +541,8 @@ export type MultiProjectRpcHandlerOptions = {
   pushCloudWork?: ((args: { check: boolean; message?: string | null }) => Promise<unknown>) | null;
   /** On a cloud computer: saves what clients read at rest, fork capsules too (`ade cloud save-for-rest`). */
   saveCloudForRest?: ((args: { capsules: boolean }) => Promise<unknown>) | null;
-  /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). */
-  drainCloudMessages?: (() => Promise<unknown>) | null;
+  /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). `sleptAt`: when the server that woke it read it asleep. */
+  drainCloudMessages?: ((args: { sleptAt: number | null }) => Promise<unknown>) | null;
   /** On a cloud computer: reads live in-memory busy state for wait-for-idle probes (`cloud.busyState`). */
   readCloudBusyState?: (() => Promise<{
     busy: boolean;
@@ -4841,7 +4841,7 @@ export function createMultiProjectRpcRequestHandler(
     // The server runs this after it woke the computer for a queued message.
     if (method === "cloud.drainMessages") {
       if (!options.drainCloudMessages) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "This runtime can't send queued chat messages.");
-      return await options.drainCloudMessages();
+      return await options.drainCloudMessages({ sleptAt: typeof params.sleptAt === "number" ? params.sleptAt : null });
     }
     // Lightweight read-only live busy probe for wait-for-idle clients (0 ms
     // staleness, zero exec overhead). Returns null on non-cloud brains.

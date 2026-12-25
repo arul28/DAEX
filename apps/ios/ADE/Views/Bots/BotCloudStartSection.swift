@@ -251,12 +251,13 @@ final class BotCloudStartController: ObservableObject {
     // It keeps no message this phone holds, and none whose start failed: with a
     // new start each of those goes too, in the order on screen (the brain takes
     // one id once). The earlier ones go again too when the brain that keeps them
-    // is away: the account's queue takes one id once, from whichever brain.
+    // is away: the account's queue takes one id once, from whichever brain. One
+    // the person cancels right now doesn't.
     let resendsEarlier = followsOnBrain && keepsEarlier == false
     var outgoing = existingPending
       .filter {
         $0.id == sendId || (hasActiveLaunch
-          ? resendsEarlier && $0.failureMessage == nil
+          ? resendsEarlier && $0.failureMessage == nil && !cancellingMessageIds.contains($0.id)
           : $0.failureMessage != nil || phoneHeldIds.contains($0.id))
       }
       .map { (id: $0.id, text: $0.id == sendId ? text : $0.text) }

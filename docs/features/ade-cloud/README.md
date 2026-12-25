@@ -3034,10 +3034,12 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   freeze, so the server wakes it again once that sleep is done
   (`idle_sleep_rewoken` power log row with the message id, then a `wake`):
   once a message, and only for one that came in the minute before the ask or
-  during it. After that wake the server also ends the freeze (`ade cloud
-  unfreeze`), since a pause of a few seconds looks like none to the brain. A
-  Mac's rewake is a new session that waits for the stop's drive save; its brain
-  drains the queue at its start.
+  during it. That wake's drain says when the server read the computer asleep
+  (`ade cloud messages drain --slept-at <ms>`), since a pause of a few seconds
+  looks like none to the brain: a freeze from before that time ends, also one
+  whose ask lost its answer to the sleep, and a later one holds. A Mac's
+  rewake is a new session that waits for the stop's drive save; its brain drains
+  the queue at its start.
   The person's Sleep, the server's own sleeps and stops, and a delete never
   wait.
 - **The idle sleep's freeze** (`cloudKeepAwake.ts`, `cloudDeleteFreeze.ts`).

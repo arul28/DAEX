@@ -2173,13 +2173,14 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
       await new Promise((resolve) => setTimeout(resolve, REWAKE_STATE_WAIT_MS));
     }
   }
+  const sleptAt = Date.now();
   const woken = await wakeOrUpdateComputer(env, provider, current, now, IDLE_REWOKEN_ACTION);
   // The brain drains at the wake too; this covers an image whose brain doesn't.
   // When an image update started on wake, the freshly booted brain drains on start.
   if (mac || woken.updated) return;
-  // It slept and runs again. A pause of a few seconds looks like none to its brain, whose freeze would hold the message to its limit.
-  await unfreezeComputer(provider, current.instance_id);
-  await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+  // A pause of a few seconds looks like none to its brain, whose freeze would hold the message to its limit. The time
+  // ends that freeze only: a Sleep or a delete that starts after this wake keeps its own.
+  await provider.exec(current.instance_id, `${CLOUD_COMPUTER_COMMANDS.drainMessages} --slept-at=${sleptAt}`, DRAIN_EXEC_TIMEOUT_MS);
 }
 
 /** Puts a computer to rest (`handleSleepLike`), then `rewakeForQueuedMessage`: only when this call is what put it to rest. */
