@@ -44,6 +44,10 @@ describe("acpOwnToolReads", () => {
     ["qwen", { title: "github__get_issue /lane/a.ts", kind: "read" }, false],
     ["qwen", { title: "Run mcp__github__get_issue", kind: "read" }, false],
     ["qwen", { title: "Read /lane/a.ts", kind: "read", _meta: { toolName: "mcp__github__get" } }, false],
+    // The title says it, also when the name does not.
+    ["qwen", { title: "get_issue (github MCP Server)", kind: "read", _meta: { toolName: "get_issue" } }, false],
+    ["qwen", { title: "Run mcp__github__get_issue", kind: "read", _meta: { toolName: "get_issue" } }, false],
+    ["qwen", { title: "pkg/__init__.py", kind: "read", _meta: { toolName: "read_file" } }, true],
     ["qwen", { kind: "read" }, false],
   ])("%s %j: %s", (provider, call, reads) => {
     expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
@@ -486,6 +490,33 @@ describe("Antigravity chats", () => {
     await service.updateSession({ sessionId: onPreset, presetId });
     expect(await service.getSessionSummary(onPreset)).toMatchObject({ provider: "qwen", modelId: "qwen/of-the-preset" });
     await expect(service.updateSession({ sessionId: onPreset, modelId: "qwen/of-the-preset", presetId: null })).rejects.toThrow("has no model");
+  });
+
+  it("keeps a turn that starts while a switch waits for the account's list", async () => {
+    const list = (...ids: string[]) => replaceDynamicAcpModelDescriptors("antigravity", ids.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+    list("gemini-4-neon");
+    let listArrives = (): void => {};
+    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation(() => new Promise<boolean>((resolve) => {
+      listArrives = () => { list("gemini-4-neon", "gemini-4-argon"); resolve(true); };
+    }));
+    teardown.push(() => readList.mockRestore());
+    let turnEnds = (): void => {};
+    const { service, ofType, prompts } = open(() => new Promise<void>((resolve) => { turnEnds = resolve; }));
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+    const change = { sessionId, modelId: "antigravity/gemini-4-argon" };
+
+    const early = service.updateSession(change);
+    await vi.waitFor(() => expect(readList).toHaveBeenCalledTimes(1));
+    const send = service.sendMessage({ sessionId, text: "hello" });
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+    listArrives();
+    await expect(early).rejects.toThrow("A turn started");
+    turnEnds();
+    await send;
+    await vi.waitFor(() => expect(ofType("done")).toMatchObject([{ status: "completed" }]));
+    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-neon");
+    await service.updateSession(change);
+    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-argon");
   });
 });
 

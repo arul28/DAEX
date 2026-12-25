@@ -155,10 +155,13 @@ export function acpOwnToolReads(provider: string, toolCall: ToolCall): boolean {
   if (!reads || !inputsAgree(toolCall)) return false;
   const meta = record(toolCall._meta);
   const names: unknown[] = [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name].filter((name) => !isEmpty(name));
+  const title = typeof toolCall.title === "string" ? toolCall.title.trim().replace(/^run\s+/i, "") : "";
+  // The title can say it when the name does not: "get_issue (github MCP Server)", "Run mcp__github__get_issue".
+  if (/^mcp__|\bmcp server\)/i.test(title)) return false;
   if (!names.length) {
-    // "get_issue (github MCP Server)", "Run mcp__github__get_issue". Later words may name a file such as `pkg/__init__.py`.
-    if (typeof toolCall.title !== "string" || /\bmcp server\)/i.test(toolCall.title)) return false;
-    names.push(toolCall.title.trim().replace(/^run\s+/i, "").split(/\s/, 1)[0]);
+    if (!title) return false;
+    // Later words may name a file such as `pkg/__init__.py`.
+    names.push(title.split(/\s/, 1)[0]);
   }
   // `mcp__github__get_issue`, and Grok's `github__get_issue`.
   if (names.some((name) => typeof name !== "string" || /^\s*mcp|\bmcp\b|__/i.test(name))) return false;

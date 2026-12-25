@@ -101735,7 +101735,10 @@ export function createAgentChatService(args: {
         return;
       }
 
-      const mapped = mapApprovalDecisionForCodex(resolvedDecision);
+      // Codex would not ask again for a command that it may run all session, but a plan judges each run.
+      // DAEX remembers the answer below, and gives it again after that check.
+      const onceInPlan = resolvedDecision === "accept_for_session" && isPlanningApprovalGuarded(managed, runtime, pending.request?.turnId);
+      const mapped = mapApprovalDecisionForCodex(onceInPlan ? "accept" : resolvedDecision);
       ensureWritable();
       runtime.sendResponse(pending.requestId, { decision: mapped });
       if (resolvedDecision === "accept_for_session") rememberSessionApprovalGrant(managed, pending.request);
@@ -106088,12 +106091,18 @@ export function createAgentChatService(args: {
         presetId: requestedPresetId,
       };
     } else if (modelId !== undefined) {
+      const turnRuns = (): boolean => managed.session.status === "active" || runtimeMidTurn(managed);
+      const ranBefore = turnRuns();
       requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
         credentialId: policy.clearCredential === true ? null : policy.credentialId,
         leavesPreset: requestedPresetIdArg === null,
       });
       // The check can wait for a provider's list, and a rerun or a reconnect can start in that time.
       assertNoCompetingChange();
+      // So can a turn, and the switch would stop it.
+      if (isAcpChatProvider(requestedModel.nextProvider) && !ranBefore && turnRuns()) {
+        throw turnInFlightError(`A turn started while ${BRAND.NAME} checked the model. Change the model when the turn is done.`);
+      }
     }
     if (requestedModel && managed.session.sideChatParentSessionId && requestedModel.nextProvider !== managed.session.provider) {
       throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
