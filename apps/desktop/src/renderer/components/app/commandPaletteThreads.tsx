@@ -433,7 +433,7 @@ export function useThreadIndex(
   } | null = null,
 ): ThreadIndexEntry[] {
   // Each entry carries a time-dependent busy-subagent flag, so the index is
-  // rebuilt when a stall or wake deadline passes, not only when rows change.
+  // rebuilt at status deadlines (stall, wake, stale), not only when rows change.
   const clockSessions = useMemo(
     () => [
       ...sessions,
@@ -460,7 +460,7 @@ export function threadStatusPresentation(
 ): SessionStatusPresentation | null {
   const snoozed = isSessionSnoozed(session, nowMs);
   const woke = !snoozed && sessionWokeMarker(session, nowMs) != null;
-  return sessionStatusDisplay(canonicalInputFromSummary(session), {
+  return sessionStatusDisplay(canonicalInputFromSummary(session, nowMs), {
     snoozed,
     woke,
     snoozeWakeLabel: snoozed ? snoozeWakeLabel(session.snoozedUntil, nowMs) : null,
@@ -503,12 +503,13 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
 }) {
   const isSelected = usePaletteRowSelected(selection, index);
   const { session } = entry;
-  const status = threadStatusPresentation(session, Date.now(), entry.subagentBusy);
-  const canonical = canonicalInputFromSummary(session);
+  const nowMs = Date.now();
+  const status = threadStatusPresentation(session, nowMs, entry.subagentBusy);
+  const canonical = canonicalInputFromSummary(session, nowMs);
   const canonicalState = sessionCanonicalUiState(canonical);
   const isSettled = canonicalState.phase === "settled";
   const canSettle = isSettled || !sessionIsMidFlight(canonical);
-  const snoozed = isSessionSnoozed(session);
+  const snoozed = isSessionSnoozed(session, nowMs);
   const providerLabel = shortToolTypeLabel(session.toolType);
   const providerAccent = providerChatAccent(entry.provider) ?? "var(--color-muted-fg)";
   const time = relativeTimeCompact(

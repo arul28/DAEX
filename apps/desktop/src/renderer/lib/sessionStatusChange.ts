@@ -70,7 +70,7 @@ export function sessionStatusChangeModel(args: {
 }): SessionStatusChangeModel {
   const { session } = args;
   const nowMs = args.nowMs ?? Date.now();
-  const state = sessionCanonicalUiState(canonicalInputFromSummary(session));
+  const state = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs));
   const phase = state.phase;
   const snoozed = isSessionFiledAsSnoozed(session, phase, nowMs);
   /** A chat waiting on its PR: live even with no turn, and even detached by a restart. */
