@@ -227,6 +227,8 @@ type UnfilteredWorkGroupMeta = {
   latestMs: number | null;
   hasPinnedLiveLane: boolean;
   hasPinnedAnyLane: boolean;
+  /** Each lane cluster's sort times, by `WorkGroupMember.laneKey`: its live chats only. */
+  liveLaneTimes: Map<string, { createdMs: number | null; latestMs: number | null }>;
 };
 
 const EMPTY_WORK_GROUP_META_MAP: ReadonlyMap<string, UnfilteredWorkGroupMeta> = new Map();
@@ -5148,6 +5150,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const seen = new Set<string>();
     const record = (
       session: TerminalSessionSummary,
+      laneKey: string,
       tier: "active" | "snoozed" | "settled",
       lanePinned: boolean,
       excluded: ReadonlySet<string>,
@@ -5166,6 +5169,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           latestMs: null,
           hasPinnedLiveLane: false,
           hasPinnedAnyLane: false,
+          liveLaneTimes: new Map(),
         };
         map.set(key, meta);
       }
@@ -5181,6 +5185,11 @@ export const SessionListPane = React.memo(function SessionListPane({
       } else {
         meta.hasLive = true;
         if (lanePinned) meta.hasPinnedLiveLane = true;
+        const lane = meta.liveLaneTimes.get(laneKey);
+        meta.liveLaneTimes.set(laneKey, {
+          createdMs: maxFiniteMs(lane?.createdMs ?? null, startedAtMs),
+          latestMs: maxFiniteMs(lane?.latestMs ?? null, lastActivityMs),
+        });
       }
     };
 
@@ -5193,6 +5202,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           : "active";
       record(
         session,
+        `local:${session.laneId}`,
         tier,
         workPinnedLaneIdSet.has(session.laneId),
         unfilteredNesting.excludedTopLevelIds,
@@ -5211,7 +5221,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           : filesAsSettled(bucket, session)
             ? "settled"
             : "active";
-        record(session, tier, lanePinned, excluded);
+        record(session, compositeLaneId, tier, lanePinned, excluded);
       }
     }
     return map;
@@ -5389,7 +5399,8 @@ export const SessionListPane = React.memo(function SessionListPane({
         const lastActivityMs = parseFiniteMs(session.lastActivityAt) ?? startedAtMs;
         addMember({
           session,
-          laneKey: `launching:${laneId}`,
+          // The key it keeps once the lane list has it.
+          laneKey: `local:${laneId}`,
           laneName,
           laneAccent: null,
           lanePinned: workPinnedLaneIdSet.has(laneId),
@@ -5444,8 +5455,16 @@ export const SessionListPane = React.memo(function SessionListPane({
           cluster.latestMs = maxFiniteMs(cluster.latestMs, member.lastActivityMs);
           cluster.items.push(member);
         }
+        const meta = unfilteredWorkGroupMeta.get(entry.canonicalKey);
         for (const cluster of laneClusters) {
           sortMembers(cluster.items);
+          // The full roster's times, so a search that hides a lane's newest chat
+          // does not move the lane.
+          const times = meta?.liveLaneTimes.get(cluster.laneKey);
+          if (times) {
+            cluster.createdMs = times.createdMs;
+            cluster.latestMs = times.latestMs;
+          }
         }
         laneClusters.sort((a, b) => compareWorkGroupLaneClusterOrder(a, b, workLaneSortMode));
 
@@ -5461,7 +5480,6 @@ export const SessionListPane = React.memo(function SessionListPane({
           else if (m.isFailed) failedCount += 1;
           else if (m.isRunning) workingCount += 1;
         }
-        const meta = unfilteredWorkGroupMeta.get(entry.canonicalKey);
         const hasPinnedLane = meta
           ? (meta.hasLive ? meta.hasPinnedLiveLane : meta.hasPinnedAnyLane)
           : (members.length > 0

@@ -869,13 +869,19 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       $0.lead = createDefaultLeadConfig(seed: "quiet-lead", promotedAt: "2026-12-09T09:00:00Z")
     }
 
+    // 4c. A search that hides a lane's newest chat keeps the lane's place inside its group.
+    let orderGroup = SessionWorkGroup(id: createSessionWorkGroupId("Lane Order"), name: "Lane Order")
+    let orderNewest = groupChat("order-a-new", group: orderGroup) { $0.startedAt = "2026-12-09T11:00:00.000Z" }
+    let orderOldest = groupChat("order-a-old", title: "needle-snooze a", group: orderGroup) { $0.startedAt = "2026-12-09T09:00:00.000Z" }
+    let orderMiddle = groupChat("order-b", laneId: lanePr.id, title: "needle-snooze b", group: orderGroup) { $0.startedAt = "2026-12-09T10:00:00.000Z" }
+
     // 5. Grouped archived chat stays visible in `.active` under `selectedStatus == .archived`.
     let archRow = groupChat("arch-1", group: archivedGroup) {
       $0.archivedAt = "2026-12-09T11:30:00.000Z"
       $0.settledAt = "2026-12-09T11:00:00.000Z"
     }
 
-    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, quietLead, archRow]
+    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, quietLead, orderNewest, orderOldest, orderMiddle, archRow]
     let mainPres = buildWorkRootSessionPresentation(
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
       archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
@@ -902,6 +908,10 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(searchedQuiet?.shelf, .settled)
     XCTAssertEqual(searchedQuiet?.snoozedMembers.map(\.id), ["sn-1"])
     XCTAssertEqual(searchedQuiet?.displayCount, 1)
+    XCTAssertEqual(bucketsByName["Lane Order"]?.laneClusters.map(\.laneId), [laneA.id, lanePr.id])
+    let searchedOrder = searchPres.workStreamGroups.first { $0.group.name == "Lane Order" }
+    XCTAssertEqual(searchedOrder?.laneClusters.map(\.laneId), [laneA.id, lanePr.id])
+    XCTAssertEqual(searchedOrder?.members.map(\.id), ["order-a-old", "order-b"])
 
     let archivedPres = buildWorkRootSessionPresentation(
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],

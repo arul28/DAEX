@@ -147,6 +147,13 @@ func workCollapsedSectionIdsOpeningGroup(_ ids: Set<String>, bucket: WorkStreamG
   return framed
 }
 
+/// What a lane cluster sorts by, read from the full roster so a search that
+/// hides a lane's newest chat does not move the lane.
+private struct WorkStreamLaneTimes {
+  var createdAt: Date?
+  var latestActivityAt: Date?
+}
+
 /// One lane's awake chats inside a Workstream Group.
 struct WorkStreamLaneCluster: Identifiable, Equatable {
   let laneId: String
@@ -422,6 +429,7 @@ func buildWorkStreamGroupBuckets(
   var unfilteredLatestActivityByKey: [String: Date] = [:]
   var pinnedLiveGroupKeys: Set<String> = []
   var pinnedAnyGroupKeys: Set<String> = []
+  var liveLaneTimesByKey: [String: [String: WorkStreamLaneTimes]] = [:]
   for session in unfiltered {
     guard let group = session.workGroup else { continue }
     let key = workGroupKey(group)
@@ -431,6 +439,14 @@ func buildWorkStreamGroupBuckets(
 
     let archived = isArchived(session)
     let isPinnedLane = pinnedLaneIds.contains(session.laneId)
+    if showingArchived ? archived : evalBySessionId[session.id] != nil {
+      var times = liveLaneTimesByKey[key]?[session.laneId] ?? WorkStreamLaneTimes()
+      times.createdAt = maxWorkStreamDate(times.createdAt, workParsedDate(session.startedAt))
+      times.latestActivityAt = maxWorkStreamDate(times.latestActivityAt, workParsedDate(
+        workSessionActivityTimestamp(session: session, summary: chatSummaries[session.id])
+      ))
+      liveLaneTimesByKey[key, default: [:]][session.laneId] = times
+    }
     if showingArchived ? archived : !archived {
       if let started = workParsedDate(session.startedAt),
          unfilteredCreatedAtByKey[key].map({ started > $0 }) ?? true {
@@ -546,6 +562,7 @@ func buildWorkStreamGroupBuckets(
         chatSummaries: chatSummaries,
         lanesById: lanesById,
         pinnedLaneIds: pinnedLaneIds,
+        unfilteredTimesByLaneId: liveLaneTimesByKey[key] ?? [:],
         sortMode: sortMode
       )
       let sortedSnoozed = builder.snoozed.sorted(by: compareWorkStreamClusterSession)
@@ -638,6 +655,7 @@ private func workStreamLaneClusters(
   chatSummaries: [String: AgentChatSessionSummary],
   lanesById: [String: LaneSummary],
   pinnedLaneIds: Set<String>,
+  unfilteredTimesByLaneId: [String: WorkStreamLaneTimes],
   sortMode: WorkLaneSortMode
 ) -> [WorkStreamLaneCluster] {
   var byLane: [String: [TerminalSessionSummary]] = [:]
@@ -652,19 +670,11 @@ private func workStreamLaneClusters(
   }
   let entries = byLane.map { laneId, rawSessions -> ClusterSortEntry in
     let sortedSessions = rawSessions.sorted(by: compareWorkStreamClusterSession)
-    var createdAt: Date?
-    var latestActivityAt: Date?
-    for session in sortedSessions {
-      if let started = workParsedDate(session.startedAt),
-         createdAt.map({ started > $0 }) ?? true {
-        createdAt = started
-      }
-      let activity = workParsedDate(
+    let times = unfilteredTimesByLaneId[laneId] ?? sortedSessions.reduce(into: WorkStreamLaneTimes()) { times, session in
+      times.createdAt = maxWorkStreamDate(times.createdAt, workParsedDate(session.startedAt))
+      times.latestActivityAt = maxWorkStreamDate(times.latestActivityAt, workParsedDate(
         workSessionActivityTimestamp(session: session, summary: chatSummaries[session.id])
-      )
-      if let activity, latestActivityAt.map({ activity > $0 }) ?? true {
-        latestActivityAt = activity
-      }
+      ))
     }
     return ClusterSortEntry(
       cluster: WorkStreamLaneCluster(
@@ -673,8 +683,8 @@ private func workStreamLaneClusters(
         sessions: sortedSessions
       ),
       isPinnedLane: pinnedLaneIds.contains(laneId),
-      createdAt: createdAt,
-      latestActivityAt: latestActivityAt
+      createdAt: times.createdAt,
+      latestActivityAt: times.latestActivityAt
     )
   }
   return entries
