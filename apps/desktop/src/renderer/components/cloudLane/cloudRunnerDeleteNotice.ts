@@ -1,4 +1,4 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { cloudRunnerDeleteSentence, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
@@ -13,13 +13,15 @@ import {
   cloudRunnersForChats,
   useAdeCloudLaneComputers,
 } from "../../state/adeCloudLaneIndex";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
 import { botsSnapshot } from "../../state/botsStore";
-import { savedChatIdsForLanes, savedChatLocationForSession } from "../../state/cloudSavedChats";
+import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession } from "../../state/cloudSavedChats";
+import { subscribeCloudChatPlaces } from "../../state/knownCloudChat";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 import { personalCallResult } from "../personalChats/personalAgentChatApi";
 
-type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId" | "spawnKind"> & {
+type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId" | "sideChatParentSessionId" | "spawnKind"> & {
   laneId?: string | null;
 };
 
@@ -28,13 +30,22 @@ type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessi
  * `instanceId`: the cloud computer that answered, when one did.
  */
 const readRows = new Map<string, { row: SessionLike; instanceId: string | null }>();
+const readListeners = new Set<() => void>();
 const BORROWER_READ_MS = 2_000;
 const MAX_PARENT_STEPS = 4;
+registerAccountOwnedCache("cloud-borrowers", () => readRows.clear());
 
 /** The rows the window's session lists hold, on any machine. */
 function listedSessions(): SessionLike[] {
-  const cross = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId);
-  return [...cachedSessionsNow(), ...cross.flatMap((entry) => entry.sessions)];
+  return [...cachedSessionsNow(), ...otherMachines().flatMap((entry) => entry.sessions)];
+}
+
+const otherMachines = () => Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId);
+
+/** The cloud computer another machine of the account is, when it is one. */
+function cloudInstanceIdOf(machine: ReturnType<typeof otherMachines>[number]): string | null {
+  const hostname = machine.binding?.kind === "remote" ? machine.binding.hostname : null;
+  return adeCloudInstanceIdForMachine({ machineKey: machine.accountMachineKey ?? machine.machineId, targetId: machine.targetId, hostname });
 }
 
 /** Each chat once: a listed row first, then one read for a question, then what the caller knows. */
@@ -88,35 +99,50 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
   const listed = new Set(listedSessions().map((session) => session.id));
   const missing = [...owners].filter((id) => !listed.has(id));
   if (!missing.length) return;
-  const readOn = async ({ instanceId, read }: BorrowerReader) => {
-    const asked = new Set<string>();
-    let ids = missing;
-    for (let step = 0; step < MAX_PARENT_STEPS && ids.length; step += 1) {
-      for (const id of ids) asked.add(id);
-      const rows = await Promise.all(ids.map(read));
-      const parents = new Set<string>();
-      for (const row of rows) {
-        if (!row) continue;
-        readRows.set(row.id, { row, instanceId });
-        const parent = unwrapParentSessionId(row.orchestrationParentSessionId);
-        if (parent && !listed.has(parent) && !asked.has(parent)) parents.add(parent);
-      }
-      ids = [...parents];
-    }
-  };
-  const { crossMachineLanesByMachineId, projectBinding } = rootAppStoreApi.getState();
-  const connected = Object.values(crossMachineLanesByMachineId).flatMap((slice) => (slice.online ? [slice.binding] : []));
-  const machines = new Map([...bindings, projectBinding, ...connected].flatMap((binding) => (binding ? [[binding.key, binding] as const] : [])));
+  const connected = otherMachines().flatMap((machine) => (machine.online ? [machine.binding] : []));
+  const machines = new Map([...bindings, rootAppStoreApi.getState().projectBinding, ...connected]
+    // A computer at rest answers nothing, and its saved chats are listed.
+    .flatMap((binding) => (binding && !isSavedChatsPin(binding) ? [[binding.key, binding] as const] : [])));
   const readers = [...[...machines.values()].map(projectReader), ...[...new Set(personalMachineIds)].map(personalReader)];
-  const reads = readers.map((reader) => readOn(reader).catch((error: unknown) => {
-    console.warn("[cloud] reading the chats that borrowed a computer failed", error instanceof Error ? error.message : String(error));
-  }));
+  const failed = new Set<BorrowerReader>();
+  const asked = new Set<string>();
+  // Every computer is asked for a parent too: a subagent can run on another one than its parent.
+  const ask = async (ids: readonly string[], step: number): Promise<void> => {
+    for (const id of ids) asked.add(id);
+    await Promise.all(readers.flatMap((reader) => ids.map(async (id) => {
+      let row: SessionLike | null = null;
+      try {
+        row = await reader.read(id);
+      } catch (error) {
+        if (!failed.has(reader)) console.warn("[cloud] reading a chat that borrowed a computer failed", error instanceof Error ? error.message : String(error));
+        failed.add(reader);
+      }
+      if (!row) return;
+      readRows.set(row.id, { row, instanceId: reader.instanceId });
+      for (const listener of readListeners) listener();
+      const parents = [unwrapParentSessionId(row.orchestrationParentSessionId), row.sideChatParentSessionId]
+        .flatMap((parent) => (parent && !listed.has(parent) && !asked.has(parent) ? [parent] : []));
+      if (parents.length && step < MAX_PARENT_STEPS) await ask(parents, step + 1);
+    })));
+  };
   let timer: number | undefined;
   await Promise.race([
-    Promise.all(reads),
+    ask(missing, 1),
     new Promise<void>((resolve) => { timer = window.setTimeout(resolve, BORROWER_READ_MS); }),
   ]);
   window.clearTimeout(timer);
+}
+
+/** `readBorrowers` before these cloud computers are deleted: no list holds the chats with no project that live there. */
+export function readBorrowersOnComputers(instanceIds: readonly (string | null | undefined)[]): Promise<void> {
+  return readBorrowers([], personalMachinesOf(instanceIds));
+}
+
+function personalMachinesOf(instanceIds: readonly (string | null | undefined)[]): string[] {
+  return otherMachines().flatMap((machine) => {
+    const instanceId = machine.online ? cloudInstanceIdOf(machine) : null;
+    return machine.targetId && instanceId && instanceIds.includes(instanceId) ? [machine.targetId] : [];
+  });
 }
 
 let reading = false;
@@ -145,28 +171,32 @@ export function readPersonalBorrowersOnce(machineIds: PersonalMachineIds): Promi
   return readOnce(() => readBorrowers([], machineIds));
 }
 
-/**
- * The sentence for a dialog that draws it itself. It does the same read, and says it again once the read is done or the
- * account's computers change.
- */
-export function useBorrowedWarning(bindings: Bindings, warning: () => string | null): string | null {
-  // `warning` reads the stores, which the compiler can't see: it would keep the first answer.
-  "use no memo";
+function subscribeBorrowers(listener: () => void): () => void {
+  readListeners.add(listener);
+  const stop = subscribeCloudChatPlaces(listener);
+  return () => {
+    readListeners.delete(listener);
+    stop();
+  };
+}
 
-  const [, redraw] = useReducer((count: number) => count + 1, 0);
+/**
+ * The sentence for a dialog that draws it itself. It does the same read, and follows what this window learns while the
+ * dialog is open: a slow answer, a list that arrives, a computer borrowed meanwhile. `instanceIds`: the cloud
+ * computers it deletes.
+ */
+export function useBorrowedWarning(bindings: Bindings, warning: () => string | null, instanceIds: readonly (string | null | undefined)[] = []): string | null {
   const { runners } = useAdeCloudLaneComputers();
-  // The account's computers can be read after the dialog opened, and one can be borrowed meanwhile.
   const key = [
     ...new Set(bindings.map((binding) => binding?.key ?? "")),
+    ...instanceIds,
     ...new Set(runners.map((runner) => runner.chatId).sort()),
   ].join("|");
   useEffect(() => {
-    let open = true;
-    void readBorrowers(bindings).then(() => { if (open) redraw(); });
-    return () => { open = false; };
+    void readBorrowers(bindings, personalMachinesOf(instanceIds));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
-  return warning();
+  return useSyncExternalStore(subscribeBorrowers, warning, warning);
 }
 
 /**
@@ -194,6 +224,11 @@ function expandWithDescendants(
           ids.add(side);
           grew = true;
         }
+        continue;
+      }
+      if (session.sideChatParentSessionId && ids.has(session.sideChatParentSessionId)) {
+        ids.add(session.id);
+        grew = true;
         continue;
       }
       const parent = session.spawnKind === "subagent" ? unwrapParentSessionId(session.orchestrationParentSessionId) : null;
@@ -297,11 +332,12 @@ function chatIdsOnComputers(instanceIds: ReadonlySet<string>): string[] {
     .flatMap((computer) => (computer.machineKey && instanceIds.has(computer.instanceId) ? [computer.machineKey] : []));
   const goes = (instanceId: string | null | undefined) => instanceId != null && instanceIds.has(instanceId);
   const ids = savedChatIdsForLanes(new Set(), machineKeys);
-  for (const slice of Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)) {
-    const hostname = slice.binding?.kind === "remote" ? slice.binding.hostname : null;
-    if (goes(adeCloudInstanceIdForMachine({ machineKey: slice.accountMachineKey ?? slice.machineId, targetId: slice.targetId, hostname }))) {
-      for (const session of slice.sessions) ids.push(session.id);
-    }
+  const { projectBinding } = rootAppStoreApi.getState();
+  if (projectBinding && goes(adeCloudInstanceIdForBinding(projectBinding))) {
+    for (const session of cachedSessionsNow(projectBinding.key)) ids.push(session.id);
+  }
+  for (const machine of otherMachines()) {
+    if (goes(cloudInstanceIdOf(machine))) for (const session of machine.sessions) ids.push(session.id);
   }
   for (const { row, instanceId } of readRows.values()) if (goes(instanceId)) ids.push(row.id);
   for (const { home, status } of botsSnapshot().byId.values()) {
@@ -326,10 +362,14 @@ export function borrowedRunnersWarningForLead(
   const runners = adeCloudRunnersNow();
   if (!runners.length) return null;
   const sessions = allKnownSessions(extraSessions);
+  const leadPlace = savedChatLocationForSession(leadId);
+  const goesWithLead = (sessionId: string) => {
+    const place = going.leadComputerGone ? savedChatLocationForSession(sessionId) : null;
+    return place?.computerGone === true && (!leadPlace || sameMachineKey(place.machineKey, leadPlace.machineKey));
+  };
   const ofLead = expandWithDescendants(
     [leadId],
-    sessions.filter((session) => unwrapParentSessionId(session.orchestrationParentSessionId) !== leadId
-      || (going.leadComputerGone && savedChatLocationForSession(session.id)?.computerGone === true)),
+    sessions.filter((session) => unwrapParentSessionId(session.orchestrationParentSessionId) !== leadId || goesWithLead(session.id)),
   );
   const all = new Set([
     ...ofLead,
@@ -337,7 +377,8 @@ export function borrowedRunnersWarningForLead(
     ...chatIdsOfLanes(normalizedLaneIdSet(going.laneIds), new Set(going.instanceIds), sessions),
   ]);
   const borrowed = cloudRunnersForChats(all, runners);
-  return cloudRunnerDeleteSentence(borrowed, borrowed.length === cloudRunnersForChats([leadId], runners).length ? "chat" : "chats");
+  const own = [leadId, sessions.find((session) => session.id === leadId)?.sideChatSessionId];
+  return cloudRunnerDeleteSentence(borrowed, borrowed.length === cloudRunnersForChats(own, runners).length ? "chat" : "chats");
 }
 
 /** First-line warning for deleting one or more cloud computers by instance id, with a lane on them or not. */

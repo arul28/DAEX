@@ -433,10 +433,10 @@ function ManageLaneTabBar({
 /**
  * The lanes a delete acts on. Never the primary lane, and without Force a
  * batch skips lanes with uncommitted work: one box ticked for the rest must
- * not take theirs.
+ * not take theirs. `batch`: more lanes are chosen, the cloud ones included.
  */
-export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">>(lanes: T[], force: boolean): T[] {
-  return lanes.filter((lane) => lane.laneType !== "primary" && (force || lanes.length === 1 || !lane.status.dirty));
+export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">>(lanes: T[], force: boolean, batch: boolean): T[] {
+  return lanes.filter((lane) => lane.laneType !== "primary" && (force || !batch || !lane.status.dirty));
 }
 
 /** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. `cloudLaneIds`: those on their own computer. */
@@ -535,7 +535,7 @@ export function ManageLaneDialog({
   // for the rest: without Force it deletes the clean lanes and skips these.
   const dirtyLanes = localLanes.filter((l) => l.status.dirty && l.laneType !== "primary");
   const skippedDirtyCount = isBatch && !deleteForce ? dirtyLanes.length : 0;
-  const localDeleteCount = lanesToDelete(localLanes, deleteForce).length;
+  const localDeleteCount = lanesToDelete(localLanes, deleteForce, isBatch).length;
   const deleteCount = localDeleteCount + cloudLanes.length;
   const singleLane = !isBatch ? lanes[0] ?? null : null;
   const singleCloud = singleLane != null && cloudLanes.length === 1;
@@ -990,7 +990,7 @@ export function ManageLaneDialog({
             <ManageLaneTabPanel tone="delete">
               <BorrowedRunnersNote
                 binding={runtimePin}
-                laneIds={lanesToDelete(localLanes, deleteForce).map((lane) => lane.id)}
+                laneIds={lanesToDelete(localLanes, deleteForce, isBatch).map((lane) => lane.id)}
                 cloudLaneIds={keepCloudChats ? [] : cloudLanes.map((lane) => lane.id)}
               />
               {onlyCloud ? (

@@ -160,7 +160,7 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   // The first computer each step offers: the one used least lately.
   const freeLane = lanes.find((lane) => lane.instanceId === (freeId ?? withLane[0]?.instanceId)) ?? null;
   const deleteLane = lanes.find((lane) => lane.instanceId === (deleteId ?? lanes[0]?.instanceId)) ?? null;
-  const deleteRunnerWarning = useBorrowedWarning([], () => borrowedRunnersWarningForCloudInstances([deleteLane?.instanceId]));
+  const deleteRunnerWarning = useBorrowedWarning([], () => borrowedRunnersWarningForCloudInstances([deleteLane?.instanceId]), [deleteLane?.instanceId]);
   // A computer with no lane keeps no chats, whatever another one's box said.
   const keepLaneChats = keepChats && deleteLane?.hasLane !== false;
 

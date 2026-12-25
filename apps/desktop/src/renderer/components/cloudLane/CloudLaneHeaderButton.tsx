@@ -103,6 +103,7 @@ function CloudPillCluster({
     <span className="adecm-pill-group">
       {own ? (
         <CloudComputerHeaderPill
+          key={own.computer.instanceId}
           subject={own}
           turnRunning={turnRunning}
           runningKind={runningKind}

@@ -9,7 +9,7 @@ import { cleanupOrder, lastRunText, type DashLane } from "./cloudDashboardModel"
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
 import { BORROWED_COMPUTER_GOES, borrowedLead } from "../../cloudLane/borrowedLead";
-import { borrowedRunnersWarningForCloudInstances, readBorrowers } from "../../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances, readBorrowersOnComputers } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { BRAND } from "../../../../shared/brand";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
@@ -63,7 +63,7 @@ export function CloudFreeUpSpace({
       return { lane, unpushed: state?.unpushed ?? null };
     }));
     const risky = checks.filter((check) => check.unpushed !== false).map((check) => check.lane);
-    if (deletes.length) await readBorrowers();
+    if (deletes.length) await readBorrowersOnComputers(deletes.map((lane) => lane.instanceId));
     const runnerWarning = borrowedRunnersWarningForCloudInstances(deletes.map((lane) => lane.instanceId));
     // A computer with no lane has no lane to delete or to keep.
     const noun = deletes.some((lane) => lane.noLane) ? "computer" : "lane";

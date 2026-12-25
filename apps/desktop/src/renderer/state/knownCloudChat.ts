@@ -21,8 +21,8 @@ function isKnownCloudChatId(chatId: string | null | undefined): boolean {
   const cross = rootAppStoreApi.getState().crossMachineLanesByMachineId;
   for (const entry of Object.values(cross)) {
     const entryIsCloud = isAdeCloudComputer({
-      machineKey: entry.machineId,
-      targetId: entry.binding?.kind === "remote" ? entry.binding.targetId : null,
+      machineKey: entry.accountMachineKey ?? entry.machineId,
+      targetId: entry.targetId,
       hostname: entry.binding?.kind === "remote" ? entry.binding.hostname : null,
     });
     for (const session of entry.sessions) {
@@ -33,7 +33,8 @@ function isKnownCloudChatId(chatId: string | null | undefined): boolean {
   return false;
 }
 
-function subscribeKnownCloudChats(listener: () => void): () => void {
+/** Calls the listener when this window learns more about where its chats live. */
+export function subscribeCloudChatPlaces(listener: () => void): () => void {
   const stops = [subscribeSavedChatLocations, rootAppStoreApi.subscribe, subscribeBots, subscribeAdeCloudLaneComputers].map((subscribe) => subscribe(listener));
   return () => { for (const stop of stops) stop(); };
 }
@@ -42,6 +43,6 @@ function subscribeKnownCloudChats(listener: () => void): () => void {
 export function useKnownCloudChatIds(chatIds: readonly string[]): ReadonlySet<string> {
   const asked = chatIds.join("\n");
   const read = useCallback(() => asked.split("\n").filter(isKnownCloudChatId).join("\n"), [asked]);
-  const known = useSyncExternalStore(subscribeKnownCloudChats, read, read);
-  return useMemo(() => new Set(known.split("\n")), [known]);
+  const known = useSyncExternalStore(subscribeCloudChatPlaces, read, read);
+  return useMemo(() => new Set(known ? known.split("\n") : []), [known]);
 }

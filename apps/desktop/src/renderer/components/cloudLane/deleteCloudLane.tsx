@@ -13,7 +13,7 @@ import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvai
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
 import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
-import { borrowedRunnersWarningForCloudInstances, readBorrowers } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances, readBorrowersOnComputers } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -151,7 +151,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     // The account named the computer with no lane on it: the words and the chats' choice are about the computer alone.
     const noLane = !laneComputer && adeCloudCloudComputersNow().some((computer) => computer.instanceId === instanceId && !computer.hasLane);
     // The chats that moved took what they borrowed with them, and the others stay.
-    if (!input.onlyChats) await readBorrowers();
+    if (!input.onlyChats) await readBorrowersOnComputers([instanceId]);
     const runnerWarning = input.onlyChats ? null : borrowedRunnersWarningForCloudInstances([instanceId]);
     const isBorrowed = adeCloudRunnersNow().some((computer) => computer.instanceId === instanceId);
     if (input.askFirst) {
@@ -163,7 +163,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
             choices.keepChats ? null : runnerWarning,
             noLane
               ? `${BRAND.NAME} deletes the computer and its chats. If any work on it isn't on GitHub, ${BRAND.NAME} asks again first.`
-              : `${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
+              : `${BRAND.NAME} deletes the lane${choices.keepChats ? " and its computer. Its chats stay in Work." : ", its computer and its chats."} If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
           )),
         icon: <CloudMark size={16} brand />,
         confirmLabel: noLane ? "Delete computer" : "Delete lane",

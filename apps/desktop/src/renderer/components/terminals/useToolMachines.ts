@@ -9,7 +9,7 @@ import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { fetchAccountMachines } from "../../lib/account";
 import { useReadRetryOnReconnect, useRemoteConnectionSnapshot } from "../../state/projectMachines";
 import { useAppStore } from "../../state/appStore";
-import { adeCloudLaneComputerForMachine, isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { adeCloudInstanceIdForMachine, adeCloudOsForInstanceId, isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
 import { isCloudPhoneMissingAnswer, type CloudDeviceRunnerSize } from "../../../shared/types/deviceSources";
@@ -233,11 +233,11 @@ export function useToolMachines(runtimePin: OpenProjectBinding | null, active: b
     const chatOnCloud = targetId != null && isAdeCloudComputer({ machineKey: chatKey, targetId, hostname: chatHostname }, cloudIndex);
     const isCloudChat = (key: string) => chatOnCloud && sameMachineKey(key, chatKey);
     // A cloud computer is Linux unless it is a DAEX Cloud Mac: the chat's host
-    // answers first, then the account's listing, then the lane's record.
+    // answers first, then the account's listing, then the computer's record.
     const cloudChatPlatform = (listed: string | null): NodeJS.Platform =>
       hostPlatform
         ?? remoteMachineHostPlatform(listed)
-        ?? (adeCloudLaneComputerForMachine({ machineKey: chatKey, targetId, hostname: chatHostname }, cloudIndex.computers)?.os === "mac" ? "darwin" : "linux");
+        ?? (adeCloudOsForInstanceId(adeCloudInstanceIdForMachine({ machineKey: chatKey, targetId, hostname: chatHostname }, cloudIndex), cloudIndex) === "mac" ? "darwin" : "linux");
     const cloudChatMachine = (key: string, listed: string | null, online: boolean): ToolMachine => {
       const platform = cloudChatPlatform(listed);
       return { key, name: platform === "darwin" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME, platform, online, isChat: true, isViewer: false, adeCloud: true };
