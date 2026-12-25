@@ -51,7 +51,7 @@ daex usage limits --all-machines --text
   `selectAccountMachine`). A flag quoted together with its value is refused.
 - The project there is `--project` (`--machine-project` where `--project` is
   taken): a project id, name or path there, an account project id, `owner/name`,
-  or a repository address. Else this repo's checkout by normalized origin. `--personal` targets
+  or a GitHub or DAEX repository address. Else this repo's checkout by normalized origin. `--personal` targets
   projectless chats. This shell's lane is never sent.
 - An offline machine fails at once with its last-seen time; nothing queues.
   `--all-machines` reports each failing machine as a row.
