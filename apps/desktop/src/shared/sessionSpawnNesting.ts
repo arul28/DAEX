@@ -147,7 +147,7 @@ export function spawnNestingPhase(session: SpawnNestingSession, nowMs: number = 
 function isQuietParent(session: SpawnNestingSession, nowMs: number): boolean {
   const phase = spawnNestingPhase(session, nowMs);
   if (isSessionFiledAsSnoozed(session, phase, nowMs)) return true;
-  return phase === "settled";
+  return phase === "settled" && !session.pinned;
 }
 
 function isNotDone(session: SpawnNestingSession, nowMs: number): boolean {

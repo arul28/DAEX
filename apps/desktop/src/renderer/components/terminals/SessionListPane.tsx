@@ -1898,6 +1898,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     const timer = window.setTimeout(() => setForeignFilingEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
   }, [effectiveFilingBucketsProp, foreignFilingEpoch, foreignSessionsForFiling]);
+  const optimisticLeadVersion = useOptimisticLeadVersion();
+  const isEffectiveLead = useCallback((session: TerminalSessionSummary) => {
+    void optimisticLeadVersion;
+    return Boolean(resolveEffectiveLead(session.id, session.lead));
+  }, [optimisticLeadVersion]);
+
   const filingBucketsForForeignSessions = useCallback(
     (sessions: readonly TerminalSessionSummary[]) => {
       // The Work hook's map covers the retained cross-machine roster. If a
@@ -1909,9 +1915,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       ) {
         return effectiveFilingBucketsProp;
       }
-      return effectiveSessionFilingBuckets(sessions, foreignFilingNowMs);
+      return effectiveSessionFilingBuckets(sessions, foreignFilingNowMs, isEffectiveLead);
     },
-    [effectiveFilingBucketsProp, foreignFilingNowMs],
+    [effectiveFilingBucketsProp, foreignFilingNowMs, isEffectiveLead],
   );
   const [settleUndo, setSettleUndo] = useState<{ groups: SettleMachineGroup[]; count: number } | null>(null);
   const {
@@ -2159,8 +2165,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   // lane where everything is snoozed but one
   // row has raised its hand is not snoozed here either, for free.
   const localEffectiveFilingBuckets = useMemo(
-    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered),
-    [allSessionsUnfiltered, effectiveFilingBucketsProp],
+    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered, Date.now(), isEffectiveLead),
+    [allSessionsUnfiltered, effectiveFilingBucketsProp, isEffectiveLead],
   );
   const unfilteredQuietBuckets = useMemo(() => {
     const snoozed = new Set<string>();
@@ -2279,12 +2285,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     return ids;
   }, [allSessions, visibleForeignRows]);
-
-  const optimisticLeadVersion = useOptimisticLeadVersion();
-  const isEffectiveLead = useCallback((session: TerminalSessionSummary) => {
-    void optimisticLeadVersion;
-    return Boolean(resolveEffectiveLead(session.id, session.lead));
-  }, [optimisticLeadVersion]);
 
   /**
    * Leads that sit on the top Leads shelf, read from the unfiltered roster. A

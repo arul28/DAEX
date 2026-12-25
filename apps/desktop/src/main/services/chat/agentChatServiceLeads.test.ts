@@ -1465,7 +1465,7 @@ describe("DAEX Leads runtime contracts", () => {
 
   it("deleteBotChats and individual Scout deleteSession cancel provisioning Cloud launches without cascading project subagents", async () => {
     mockClaudeReplies([]);
-    const { service } = createService();
+    const { service, sessionService } = createService();
     const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
     const scoutSessionId = "scout-graduated-1";
     const singleScoutId = "scout-single-delete-1";
@@ -1477,13 +1477,12 @@ describe("DAEX Leads runtime contracts", () => {
       await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Child", envelopes: [], capsule: null, parentChatId, spawnKind: parentChatId ? "subagent" : null });
       if (parentChatId) expect(await service.getSessionSummary(id)).toMatchObject({ orchestrationParentSessionId: parentChatId, spawnKind });
     }
-    const cancelProvisioning = vi.fn();
-    const deleteElsewhere = vi.fn();
-    const restoreRouter = setExternalParentRouter({
-      route: () => true,
-      cancelProvisioningForDeletedParents: cancelProvisioning,
-      deleteSubagentsElsewhere: deleteElsewhere,
-    });
+    // Settle/unsettle cascade stops at nested Leads while still cascading to ordinary subagents.
+    expect(await service.listSubagentLinks(["parent-here"])).toEqual([{ sessionId: "child-here", parentSessionId: "parent-here" }]);
+    sessionService.setLead("child-here", createDefaultLeadConfig({ seed: "child-here" }));
+    expect(await service.listSubagentLinks(["parent-here"])).toEqual([]);
+    const cancelProvisioning = vi.fn(), deleteElsewhere = vi.fn();
+    const restoreRouter = setExternalParentRouter({ route: () => true, cancelProvisioningForDeletedParents: cancelProvisioning, deleteSubagentsElsewhere: deleteElsewhere });
     try {
       await service.deleteSession({ sessionId: singleScoutId });
       expect(cancelProvisioning).toHaveBeenCalledWith([singleScoutId]);

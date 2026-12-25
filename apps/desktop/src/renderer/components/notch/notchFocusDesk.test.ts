@@ -1245,4 +1245,61 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
     expect(owned.size).toBe(0);
   });
+
+  it("stops effectiveSessionFilingBuckets at nested Leads and pinned+settled Leads so attached CLIs keep Focus alerts", () => {
+    const settledOuter = makeSession({
+      id: "outer-settled",
+      laneId: "lane-a",
+      runtimeState: "idle",
+      settledAt: "2026-12-25T11:30:00.000Z",
+    });
+    const activeNestedLead = makeSession({
+      id: "nested-lead-idle",
+      laneId: "lane-a",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "outer-settled",
+      runtimeState: "idle",
+      lead: TEST_LEAD,
+    });
+    const nestedLeadCliOverdue = makeSession({
+      id: "cli-nested-lead-overdue",
+      laneId: "lane-a",
+      toolType: "claude",
+      chatSessionId: "nested-lead-idle",
+      runtimeState: "idle",
+      nextWakeAt: "2026-12-25T11:50:00.000Z",
+    });
+    const pinnedSettledLead = makeSession({
+      id: "pinned-settled-lead",
+      laneId: "lane-b",
+      runtimeState: "idle",
+      settledAt: "2026-12-25T11:30:00.000Z",
+      pinned: true,
+      lead: TEST_LEAD,
+    });
+    const pinnedLeadCliOverdue = makeSession({
+      id: "cli-pinned-lead-overdue",
+      laneId: "lane-b",
+      toolType: "claude",
+      chatSessionId: "pinned-settled-lead",
+      runtimeState: "idle",
+      nextWakeAt: "2026-12-25T11:50:00.000Z",
+    });
+    const roster = [settledOuter, activeNestedLead, nestedLeadCliOverdue, pinnedSettledLead, pinnedLeadCliOverdue];
+    const buckets = effectiveSessionFilingBuckets(roster, NOW_MS);
+    expect(buckets.get("cli-nested-lead-overdue")).not.toBe("settled");
+    expect(buckets.get("cli-pinned-lead-overdue")).not.toBe("settled");
+    // Optimistically demoting the nested Lead falls back to inheriting settled from `outer-settled`.
+    expect(effectiveSessionFilingBuckets(roster, NOW_MS, () => false).get("cli-nested-lead-overdue")).toBe("settled");
+
+    const area = focusDesk({
+      sessions: roster,
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+    });
+    expect(area.desk.has("cli-nested-lead-overdue")).toBe(true);
+    expect(area.desk.has("cli-pinned-lead-overdue")).toBe(true);
+  });
 });

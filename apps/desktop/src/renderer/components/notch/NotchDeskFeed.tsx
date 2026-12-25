@@ -115,7 +115,7 @@ export function NotchDeskFeed(): null {
       const isLead = (session: TerminalSessionSummary): boolean => Boolean(resolveEffectiveLead(session.id, session.lead));
       const unionActiveLeadIds = new Set<string>();
       const preparedRosters = currentRosters.map((roster) => {
-        const filingBuckets = effectiveSessionFilingBuckets(roster.sessions, nowMs);
+        const filingBuckets = effectiveSessionFilingBuckets(roster.sessions, nowMs, isLead);
         const nesting = buildWorkNesting(roster.sessions, {
           nowMs,
           parentSessions: parentSessionsById,

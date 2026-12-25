@@ -65,6 +65,7 @@ import {
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
+import { resolveEffectiveLead, useOptimisticLeadVersion } from "../leads/leadApi";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
 import {
   canonicalInputFromSummary,
@@ -1683,10 +1684,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     void allKnownSessions;
     return Date.now();
   }, [allKnownSessions, listShown, snoozeEpoch]);
-  const effectiveFilingBuckets = useMemo(
-    () => effectiveSessionFilingBuckets(allKnownSessions, filingNowMs),
-    [allKnownSessions, filingNowMs],
-  );
+  const optimisticLeadVersion = useOptimisticLeadVersion();
+  const effectiveFilingBuckets = useMemo(() => {
+    void optimisticLeadVersion;
+    return effectiveSessionFilingBuckets(
+      allKnownSessions,
+      filingNowMs,
+      (session) => Boolean(resolveEffectiveLead(session.id, session.lead)),
+    );
+  }, [allKnownSessions, filingNowMs, optimisticLeadVersion]);
   const sessionsByIdRef = useRef(sessionsById);
   useLayoutEffect(() => {
     sessionsByIdRef.current = sessionsById;
@@ -3812,6 +3818,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
+      const findKnownRow = (id: string): TerminalSessionSummary | undefined => (
+        sessionsRef.current.find((session) => session.id === id)
+        ?? hydratedLocalSessionsRef.current.get(id)
+        ?? olderLocalRowsRef.current.get(id)
+      );
+      const previousKnown = changedId ? findKnownRow(changedId) : undefined;
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderPage = Boolean(changedId && olderLocalRowsRef.current.has(changedId));
       const knownInHost = Boolean(
@@ -3846,6 +3858,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           hydratedLocalSessionsRef.current.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+          if ((previousKnown?.settledSubagentCount ?? 0) > 0) {
+            markSessionListDirtyOrRefresh(80);
+          }
           return;
         }
         const requestedStateKey = projectStateKeyRef.current;
@@ -3861,14 +3876,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               return;
             }
             hostSessionMutationRevRef.current += 1;
+            const previous = findKnownRow(changedId) ?? previousKnown;
             if (!fresh || fresh.archivedAt) {
               hydratedLocalSessionsRef.current.delete(changedId);
               updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);
               setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+              if ((previous?.settledSubagentCount ?? 0) > 0) {
+                markSessionListDirtyOrRefresh(80);
+              }
               return;
             }
-            const previous = sessionsRef.current.find((session) => session.id === changedId);
             const settledTransitionOnSubagent = Boolean(
               (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
               && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),

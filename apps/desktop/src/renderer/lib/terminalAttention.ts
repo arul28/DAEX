@@ -18,6 +18,7 @@ import {
 } from "../../shared/sessionStatusPresentation";
 import type { CanonicalSessionPhase } from "../../shared/sessionCanonicalState";
 import { cutTextAtCodePoint } from "../../shared/codePointText";
+import { isLeadSession } from "../../shared/lead";
 import { isChatToolType, stripTerminalLabelControls } from "./sessions";
 
 export type TerminalRunIndicatorState = "none" | "running-active" | "running-needs-attention";
@@ -358,6 +359,7 @@ export function filesAsSettled(
 export function effectiveSessionFilingBuckets(
   sessions: readonly TerminalSessionSummary[],
   nowMs: number = Date.now(),
+  isLead: (session: TerminalSessionSummary) => boolean = isLeadSession,
 ): Map<string, SessionFilingBucket> {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const buckets = new Map<string, SessionFilingBucket>();
@@ -389,13 +391,15 @@ export function effectiveSessionFilingBuckets(
       seen.add(parent.id);
       if (parent.laneId !== session.laneId || !isChatToolType(parent.toolType)) break;
       const parentBucket = buckets.get(parent.id);
-      if (parentBucket === "settled" || parentBucket === "snoozed") {
-        inheritedBucket = parentBucket;
+      if (parentBucket === "snoozed" || filesAsSettled(parentBucket, parent)) {
+        inheritedBucket = parentBucket === "snoozed" ? "snoozed" : "settled";
         break;
       }
       const parentPhase = phases.get(parent.id);
       if (
         parent.spawnKind !== "subagent"
+        || isLead(parent)
+        || Boolean(parent.pinned)
         || parentPhase === "starting"
         || parentPhase === "running"
         || parentPhase === "needs_you"

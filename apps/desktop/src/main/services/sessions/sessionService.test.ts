@@ -1108,28 +1108,29 @@ describe("sessionService resume metadata", () => {
     expect(page1Ids).not.toContain("grandchild-a1");
     expect(page1.find((row) => row.id === "parent-a")?.settledSubagentCount).toBe(3);
     expect(service.get("parent-a")?.settledSubagentCount).toBe(3);
-    // Promoting `sub-a1` to a Lead stops `parent-a`'s CTE recursion (parent-a: 2, sub-a1: 1) and notifies `parent-a`; pinning lifts it out of `parent-a`'s settled count & compact exclusion; a live attached CLI on an unpinned settled Lead rescues the Lead into the compact page.
+    // Cross-lane live attached CLI rescues even a non-Lead settled parent (while an ended CLI does not);
+    // promoting `sub-a1` to a Lead stops `parent-a`'s CTE recursion (2 / 1), pinning lifts it out (1) and makes a pinned settled parent active in `parent_quiet`.
     const metaUpdates: string[] = [];
     const unsubMeta = service.onChanged((ev) => { if (ev.reason === "meta-updated" && ev.sessionId) metaUpdates.push(ev.sessionId); });
-    service.setLead("sub-a1", { v: 1, promotedAt: "2026-03-17T09:05:00.000Z", avatar: { definition: null, color: "#ff6a1a", material: "flat" }, quietBackgroundWakes: true, childReportMode: "on_milestone" });
-    expect(metaUpdates).toContain("parent-a");
-    expect(service.get("parent-a")?.settledSubagentCount).toBe(2);
-    expect(service.get("sub-a1")?.settledSubagentCount).toBe(1);
     const compactPage = () => listSessionsWithChatProjection(chatServices, { limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true });
-    expect((await compactPage()).map((r) => r.id)).not.toContain("sub-a1");
     service.create({ sessionId: "lead-cli-live", laneId: "lane-2", ptyId: null, tracked: true, toolType: "claude", title: "lead-cli-live", startedAt: "2026-03-17T09:06:00.000Z", transcriptPath: "/tmp/lead-cli.log", chatSessionId: "sub-a1" });
     expect((await compactPage()).map((r) => r.id)).toContain("sub-a1");
     db.run("update terminal_sessions set status = 'completed' where id = ?", ["lead-cli-live"]);
     expect((await compactPage()).map((r) => r.id)).not.toContain("sub-a1");
     service.deleteSession("lead-cli-live");
+    service.setLead("sub-a1", { v: 1, promotedAt: "2026-03-17T09:05:00.000Z", avatar: { definition: null, color: "#ff6a1a", material: "flat" }, quietBackgroundWakes: true, childReportMode: "on_milestone" });
+    expect([metaUpdates.includes("parent-a"), service.get("parent-a")?.settledSubagentCount, service.get("sub-a1")?.settledSubagentCount]).toEqual([true, 2, 1]);
     metaUpdates.length = 0;
     service.updateMeta({ sessionId: "sub-a1", pinned: true });
-    expect(metaUpdates).toContain("parent-a");
+    expect([metaUpdates.includes("parent-a"), service.get("parent-a")?.settledSubagentCount, (await compactPage()).map((r) => r.id).includes("sub-a1")]).toEqual([true, 1, true]);
+    service.create({ sessionId: "grandchild-under-live", laneId: "lane-1", ptyId: null, tracked: true, toolType: "claude-chat", title: "grandchild-under-live", startedAt: "2026-03-17T09:03:30.000Z", transcriptPath: "/tmp/gcl.log" });
+    db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = ?", ["2026-03-17T09:03:30.000Z", "2026-03-17T09:03:30.000Z", "grandchild-under-live"]);
+    service.upsertSpawnLineage([{ sessionId: "grandchild-under-live", orchestrationParentSessionId: "live-sub-a", spawnKind: "subagent", isHidden: false }]);
     expect(service.get("parent-a")?.settledSubagentCount).toBe(1);
-    expect((await compactPage()).map((r) => r.id)).toContain("sub-a1");
-    unsubMeta();
-    service.updateMeta({ sessionId: "sub-a1", pinned: false });
-    service.setLead("sub-a1", null);
+    service.updateMeta({ sessionId: "parent-a", pinned: true });
+    expect(service.get("parent-a")?.settledSubagentCount).toBe(2);
+    service.updateMeta({ sessionId: "parent-a", pinned: false }); service.deleteSession("grandchild-under-live");
+    unsubMeta(); service.updateMeta({ sessionId: "sub-a1", pinned: false }); service.setLead("sub-a1", null);
 
     // Page 2 via keyset cursor walks the remaining top-level settled rows (orphan-sub + cto-child-settled) with no duplicates.
     const cursorRow = page1.find((row) => row.id === "cross-lane-sub")!;

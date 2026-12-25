@@ -1333,6 +1333,7 @@ export function createSessionService({
                 and coalesce(s.settle_override, '') != 'active'
                 and s.attention_requested_at is null
                 and coalesce(s.attention_source, '') != 'provider_structured'
+                and coalesce(s.pinned, 0) = 0
               ) or (s.snoozed_until is not null and s.snoozed_until > ?)
               then 1
               else 0
@@ -1363,6 +1364,7 @@ export function createSessionService({
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
+                and coalesce(c.pinned, 0) = 0
               ) or (c.snoozed_until is not null and c.snoozed_until > ?)
               then 1
               else 0
