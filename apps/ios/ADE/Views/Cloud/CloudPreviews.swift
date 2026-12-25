@@ -1223,7 +1223,7 @@ private struct CloudTierRequestChatFixture: View {
       "variant": "cloud_tier_request",
       "state": "resolved",
       "title": "Change fix-login-redirect to X-Large?",
-      "subtitle": "You said do it now. The change failed: ADE Cloud has no full computer free right now.",
+      "subtitle": "You said do it now. The change failed: DAEX Cloud has no full computer free right now.",
       "rows": [
         ["key": "tier_request_computer", "icon": "info", "text": "fix-login-redirect", "detail": "zodqsue74s"],
         ["key": "tier_request_size", "icon": "info", "text": "4 credits an hour on X-Large (1 now)", "detail": "xlarge"],

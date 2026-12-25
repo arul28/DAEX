@@ -16,7 +16,8 @@ struct BotCloudSizePick: View {
   var body: some View {
     let account = cloudStore.account
     let sizes = cloudPickerSizes(cloudStore.allSizes, keeping: sizeId, memory: memory)
-    if let size = sizes.first(where: { $0.id == sizeId }) {
+    // A saved size the catalog has no more shows the size a start gets instead.
+    if let size = sizes.first(where: { $0.id == sizeId }) ?? sizes.first(where: { $0.id == cloudDefaultStartSizeId }) ?? sizes.first {
       VStack(alignment: .leading, spacing: 8) {
         CloudSizeStepper(
           sizes: sizes,
@@ -25,7 +26,7 @@ struct BotCloudSizePick: View {
           words: CloudBalanceWords(account),
           leftMilli: account?.displayHoursLeftMilli,
           ad: CloudAdPriceWords(account),
-          refusal: cloudStore.startRefusal(cloudStartSize(tierId: sizeId)),
+          refusal: cloudStore.startRefusal(cloudStartSize(tierId: size.id)),
           onSelect: { onPick($0.id) }
         )
         if sizes.count > 1 {
@@ -36,6 +37,12 @@ struct BotCloudSizePick: View {
       }
       .padding(.horizontal, ADEKit.inset)
       .padding(.vertical, 13)
+    } else if account == nil {
+      Text("Reading sizes…")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 13)
     }
   }
 }

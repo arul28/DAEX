@@ -47,25 +47,43 @@ final class CloudComputerActions: ObservableObject {
     _ body: (CloudServerClient) async throws -> CloudComputerOutcome
   ) async -> CloudComputerOutcome? {
     guard begin(instanceId) else { return nil }
-    var background = UIBackgroundTaskIdentifier.invalid
-    background = UIApplication.shared.beginBackgroundTask(withName: "ade.cloud.computer-action") {
-      UIApplication.shared.endBackgroundTask(background)
-      background = .invalid
-    }
-    defer {
-      end(instanceId)
-      if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
-    }
-    guard let client = await sync.cloudServerClient() else {
-      return CloudComputerOutcome(ok: false, message: "Sign in to \(Brand.name), then try again.")
-    }
-    do {
-      return try await body(client)
-    } catch {
-      CrashReporting.breadcrumb("cloud.computer_action", message: "failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
-      return CloudComputerOutcome(ok: false, message: cloudServerFailureMessage(error))
+    defer { end(instanceId) }
+    return await cloudKeptRunning("ade.cloud.computer-action") {
+      guard let client = await sync.cloudServerClient() else {
+        return CloudComputerOutcome(ok: false, message: "Sign in to \(Brand.name), then try again.")
+      }
+      do {
+        return try await body(client)
+      } catch {
+        CrashReporting.breadcrumb("cloud.computer_action", message: "failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+        return CloudComputerOutcome(ok: false, message: cloudServerFailureMessage(error))
+      }
     }
   }
+}
+
+/// Runs `body` to its end for as long as the system allows once the app leaves the front.
+@MainActor
+func cloudKeptRunning<Result>(_ name: String, _ body: @MainActor () async -> Result) async -> Result {
+  var background = UIBackgroundTaskIdentifier.invalid
+  background = UIApplication.shared.beginBackgroundTask(withName: name) {
+    UIApplication.shared.endBackgroundTask(background)
+    background = .invalid
+  }
+  defer {
+    if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+  }
+  return await body()
+}
+
+/// A move left only the new computer: the account's computers, its machines (how the new one is
+/// reached) and the scouts (a moved scout's home) are read again. Until the scouts are, the new
+/// computer reads as nobody's, and its page would offer to delete it.
+@MainActor
+func cloudReadAfterMove(sync: SyncService) async {
+  await sync.refreshCloudServerInstances()
+  await AccountService.shared.loadMachines()
+  await BotsStore.shared.reloadAfterChange()
 }
 
 /// Deletes one computer on the account and waits until the server says it is gone.

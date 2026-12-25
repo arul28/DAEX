@@ -19,7 +19,7 @@ struct CloudMachineScreen: View {
 
   private var shownId: String { movedTo ?? instanceId }
 
-  /// Goes on to the new computer a failed move kept.
+  /// Goes on to the new computer a move ended on.
   private func openKept(_ target: String) {
     if store.selectedId == shownId { store.selectedId = target }
     movedTo = target
@@ -50,9 +50,9 @@ struct CloudMachineScreen: View {
       } else if store.phase == .loading {
         ADELoadingStateView(title: "Loading computer…")
           .containerRelativeFrame(.vertical)
-      } else if let move = store.move(for: shownId), !move.failedForGood {
+      } else if let move = store.move(for: shownId) {
         // The move deleted this computer and hasn't said it's done yet: its card until it does. Or
-        // the move failed after this computer went, and its card opens the new one it kept.
+        // the move failed after this computer went: its card says why, and opens the new one if it kept one.
         CloudMoveCard(store: store, move: move, onOpenKept: openKept)
           .frame(maxWidth: ADESettingsPageLayout.readingWidth)
           .padding(16)
@@ -89,13 +89,10 @@ struct CloudMachineScreen: View {
       guard gone, !wasGone, store.phase != .loading, store.endedMove(from: shownId) == nil else { return }
       // A move of this computer deletes it before it says it's done, and its
       // ending reads the lists before it is noted as ended: go on to the new
-      // computer when the lists have it, else wait for the move's end below.
-      if let move = store.move(for: shownId), !move.failedForGood, move.sourceInstanceId == shownId {
-        // Not while a failed move settles: the new computer may be the one that goes.
-        if !move.isUndoing, let target = move.targetInstanceId, store.machine(target) != nil {
-          if store.selectedId == shownId { store.selectedId = target }
-          movedTo = target
-        }
+      // computer once the move ended there, else its card stays until the end below.
+      // One that failed for good stays too when it took this computer: the card says what happened.
+      if let move = store.move(for: shownId), move.sourceInstanceId == shownId, !move.failedForGood || move.sourceDeleted == true {
+        if move.landed, let target = move.targetInstanceId, store.machine(target) != nil { openKept(target) }
         return
       }
       if pops {
@@ -223,6 +220,8 @@ struct CloudMoveCard: View {
 struct CloudMachineSizeCard: View {
   @ObservedObject var store: CloudPaneStore
   @ObservedObject private var botsStore = BotsStore.shared
+  /// A change of this computer may run from another screen (its size request in a chat).
+  @ObservedObject private var actions = CloudComputerActions.shared
   let machine: CloudPhoneMachine
   /// The size stepped to; nil shows the one it has.
   @State private var pickedId: String?
@@ -242,13 +241,14 @@ struct CloudMachineSizeCard: View {
     if store.canManage, machine.allows("resize"), !machine.isMac, let current = cloudPhoneTier(of: machine, in: all) {
       let sizes = cloudPickerSizes(all, keeping: current.id)
       let picked = sizes.first { $0.id == pickedId } ?? current
-      let busy = store.busy.contains(machine.instanceId) || machine.isMoving || store.isMoving(machine.instanceId)
-      ADEKitCard(title: "Size", symbol: "cpu", hint: "More CPU and memory use \(store.words.unit) faster.") {
+      let busy = store.busy.contains(machine.instanceId) || actions.isRunning(machine.instanceId) || machine.isMoving || store.isMoving(machine.instanceId)
+      ADEKitCard(title: "Size", symbol: "cpu", hint: "Full computers and more memory use \(store.words.unit) faster.") {
         VStack(alignment: .leading, spacing: 14) {
           CloudSizeStepper(
             sizes: sizes,
             selected: picked,
             currentId: current.id,
+            currentRate: store.words.hourly(milli: cloudPricing()?.computer(machine.id)?.rateMilli ?? atPriceNow(current).multiplierMilli),
             memory: $memory,
             words: store.words,
             leftMilli: store.hoursLeftMilli,
@@ -272,14 +272,14 @@ struct CloudMachineSizeCard: View {
         if size.kind == current.kind {
           Button("Change to \(size.label)") { Task { await store.changeSize(machine, to: size) } }
         } else {
-          Button("Move to \(size.label)") { Task { await store.startMove(machine, to: size) } }
+          Button("Move to \(size.label)", role: .destructive) { Task { await store.startMove(machine, to: size) } }
         }
         Button("Cancel", role: .cancel) {}
       } message: { size in
         if size.kind == current.kind {
-          Text("It restarts, so running chats and terminals stop. Chats are saved first.\n\n\(rates(current: current, tier: size))")
+          Text((["It restarts, so running chats and terminals stop. Chats are saved first.", memoryDown(size), rates(current: current, tier: size)] as [String?]).compactMap { $0 }.joined(separator: "\n\n"))
         } else {
-          Text("\(moves) to a new computer, and this one is deleted. The copy takes a few minutes.\n\n\(rates(current: current, tier: size))")
+          Text(cloudMoveQuestion(carries: carries, from: current.kind, then: [memoryDown(size), rates(current: current, tier: size)]))
         }
       }
     }
@@ -296,13 +296,13 @@ struct CloudMachineSizeCard: View {
     let moving = size.kind != current.kind
     let blocked = moving && store.movesUnsupported
       ? cloudPhoneKindChangeReason(to: size)
-      : cloudSizeDiskRefusal(size, diskGb: machine.resources?.diskGb, from: shape)
+      : cloudSizeDiskRefusal(size, change: moving ? .move : .restart, diskGb: machine.resources?.diskGb, from: shape)
     VStack(alignment: .leading, spacing: 10) {
       if let blocked {
         ADESettingsNotice(message: blocked, tone: .warn)
       } else {
         let what = moving
-          ? "\(size.kind.label) is another kind of computer, so this is a move. \(moves) to a new computer, and this one is deleted."
+          ? "\(size.kind.label) is another kind of computer, so this is a move. \(carries) to a new computer, and this one is deleted."
           : "It restarts at the new size in a few minutes. Everything on it stays."
         Text([what, cloudSizeDiskLine(size, diskGb: machine.resources?.diskGb, from: shape)].compactMap { $0 }.joined(separator: " "))
           .font(.footnote)
@@ -316,11 +316,10 @@ struct CloudMachineSizeCard: View {
     }
   }
 
-  /// What a move brings along, as the start of a sentence.
-  private var moves: String {
-    isScout
-      ? "Its chat, memory, notes, skills, workspaces, routines and browser sign-ins move"
-      : machine.noLane ? "Its files and chats move" : "Its files, lane and chats move"
+  private var carries: String { cloudMoveCarries(scout: isScout, noLane: machine.noLane) }
+
+  private func memoryDown(_ size: CloudPhoneTier) -> String? {
+    cloudMemoryDownSentence(fromGb: machine.resources?.memoryGb, toGb: size.memoryGb)
   }
 
   /// "4 credits an hour now → 1 credit an hour on Medium. 418 credits last about 418 h on Medium."

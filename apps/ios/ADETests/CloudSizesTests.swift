@@ -128,6 +128,17 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertNil(cloudSizeChange(to: nil, computerType: "vm", fromKey: nil))
   }
 
+  /// A Cloud Mac is no Standard computer: read as one, a size change would stop its work and try to resize or delete it.
+  func testAMacIsNeverChangedAsALinuxComputer() {
+    XCTAssertEqual(["vm", "default", "box"].map(cloudSizeKind(computerType:)), [.full, .standard, .standard])
+    for type in ["mac", "performance"] {
+      XCTAssertNil(cloudSizeKind(computerType: type))
+      for to in CloudSizeKind.allCases {
+        XCTAssertNil(cloudSizeChange(to: to, computerType: type, fromKey: "medium"), "\(type): the size a request names doesn't make it Linux")
+      }
+    }
+  }
+
   // MARK: The disk
 
   func testAComputerKeepsADiskBiggerThanTheSizesMaximum() throws {
@@ -146,8 +157,16 @@ final class CloudSizesTests: XCTestCase {
     // Only a resize is refused here: a move copies the files, and the server checks they fit.
     let medium = try XCTUnwrap(all.first { $0.id == "medium" })
     let small = try XCTUnwrap(all.first { $0.id == "small" })
-    XCTAssertNotNil(cloudSizeDiskRefusal(small, diskGb: 20, from: cloudShape(ofId: "c-4x8")))
-    XCTAssertNil(cloudSizeDiskRefusal(medium, diskGb: 40, from: cloudShape(ofId: "vm-4x8")))
+    func refusal(_ size: CloudPhoneTier, _ change: CloudSizeChange, diskGb: Double, from: CloudComputerShape?) -> String? {
+      cloudSizeDiskRefusal(size, change: change, diskGb: diskGb, from: from)
+    }
+    XCTAssertNotNil(refusal(small, .restart, diskGb: 20, from: cloudShape(ofId: "c-4x8")))
+    XCTAssertNil(refusal(medium, .move, diskGb: 40, from: cloudShape(ofId: "vm-4x8")))
+    // The computer's row said no kind: the change was told by the request's size.
+    let unsaid = CloudComputerShape(type: nil, cpu: 4, memoryGb: 8)
+    XCTAssertNil(refusal(medium, .move, diskGb: 40, from: unsaid))
+    XCTAssertNil(refusal(medium, .restart, diskGb: 40, from: unsaid), "same kind, no less memory: its disk stays")
+    XCTAssertNotNil(refusal(small, .restart, diskGb: 40, from: unsaid))
   }
 
   func testABiggerDiskIsDeletedAfterFewerUnusedDays() {
@@ -195,6 +214,91 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertNil(undoing.keptTargetId)
     XCTAssertNil(CloudTierRequestEnd(undoing), "nothing to tell while the server still undoes it")
     XCTAssertNil(CloudTierRequestEnd(try move("copying", deleted: "null", step: "copy")))
+  }
+
+  /// The end of a move is told to the asking chat on the new computer: the old one is deleted, so an
+  /// answer sent there never arrives and the agent waits for it.
+  func testTheAskingChatIsToldOnTheComputerItMovedTo() throws {
+    func pin(_ key: String) -> [String: String] {
+      ["kind": "remote", "targetId": "cloud-saved:\(key)", "projectId": "p1", "rootPath": "/home/daex/repo"]
+    }
+    func ended(_ state: String, step: String = "done", deleted: Bool) throws -> CloudServerMove {
+      let json = #"{"moveId":"m1","sourceInstanceId":"old","targetInstanceId":"new","sourceMachineKey":"key-old","targetMachineKey":"key-new","to":"full","state":"\#(state)","step":"\#(step)","sourceDeleted":\#(deleted)}"#
+      return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8))
+    }
+    for move in [try ended("done", deleted: true), try ended("failed", deleted: true)] {
+      let chat = try XCTUnwrap(CloudTierRequestMovedChat(move, pin: pin("KEY-OLD")))
+      XCTAssertEqual([chat.machineKey, chat.projectId, chat.rootPath], ["key-new", "p1", "/home/daex/repo"])
+      XCTAssertNil(CloudTierRequestMovedChat(move, pin: pin("another")), "a chat on another computer stays where it is")
+      XCTAssertNil(CloudTierRequestMovedChat(move, pin: nil))
+    }
+    // The old computer stays, or may still: its chat is there.
+    for move in [
+      try ended("failed", deleted: false), try ended("cancelled", deleted: false),
+      try ended("failed", step: "undo", deleted: true), try ended("copying", step: "copy", deleted: false),
+    ] {
+      XCTAssertNil(CloudTierRequestMovedChat(move, pin: pin("key-old")), move.state)
+    }
+  }
+
+  /// The server knows whether a cancel still works: one offered too late can't stop the copy.
+  func testTheServerSaysWhetherAMoveCanBeCancelled() throws {
+    func canCancel(_ state: String, _ said: String?) throws -> Bool {
+      let json = #"{"moveId":"m1","sourceInstanceId":"old","to":"full","state":"\#(state)"\#(said.map { #","cancellable":\#($0)"# } ?? "")}"#
+      return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8)).canCancel
+    }
+    XCTAssertFalse(try canCancel("joining", "false"))
+    XCTAssertTrue(try canCancel("copying", "true"))
+    XCTAssertTrue(try canCancel("joining", nil))
+    XCTAssertFalse(try canCancel("copying", nil))
+  }
+
+  /// A computer's actions wait while any move of it isn't settled, also behind a newer one that ended.
+  func testAComputersMoveIsTheOneNotSettledElseTheNewest() throws {
+    func move(_ id: String, _ createdAt: Int, _ state: String, step: String = "done", source: String = "box") throws -> CloudServerMove {
+      let json = #"{"moveId":"\#(id)","sourceInstanceId":"\#(source)","to":"full","state":"\#(state)","step":"\#(step)","createdAt":\#(createdAt)}"#
+      return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8))
+    }
+    let undoing = try move("a", 1, "failed", step: "undo")
+    let older = try move("b", 2, "failed"), newer = try move("c", 3, "failed"), other = try move("d", 9, "making", source: "elsewhere")
+    for order in [[undoing, older, newer, other], [other, newer, older, undoing]] {
+      XCTAssertEqual(cloudMove(of: "box", in: order)?.moveId, "a", "the server still settles which computer stays")
+      XCTAssertEqual(cloudMove(of: "box", in: order.filter { $0 != undoing })?.moveId, "c")
+    }
+    XCTAssertNil(cloudMove(of: "none", in: [undoing, other]))
+  }
+
+  /// A kept lane's size with no tier is asked for by name also before the account's catalog is read:
+  /// left out, the lane restarts at the default Small.
+  func testAKeptLaneKeepsItsSizeBeforeTheCatalogIsRead() throws {
+    func lane(_ size: String) throws -> CloudLaneWithoutComputer {
+      let json = #"{"laneId":"l1","laneName":"web","type":"default","cpu":4,"memoryGb":16\#(size)}"#
+      return try JSONDecoder().decode(CloudLaneWithoutComputer.self, from: Data(json.utf8))
+    }
+    let kept = try lane(#","sizeId":null,"shapeId":"c-4x16""#)
+    let key = cloudKeptLaneRestartSizeId(kept, account: nil)
+    XCTAssertEqual(key, "c-4x16")
+    XCTAssertEqual(cloudSizeFields(key, in: [], orNearest: true), ["sizeId": "medium", "shapeId": "c-4x16"])
+    XCTAssertEqual(cloudKeptLaneRestartSizeId(try lane(#","sizeId":"large""#), account: nil), "large")
+    XCTAssertNil(cloudKeptLaneRestartSizeId(try lane(#","sizeId":"mac""#), account: nil), "a Mac is no Linux size")
+    XCTAssertNil(cloudKeptLaneRestartSizeId(try lane(#","sizeId":null"#), account: nil), "a size DAEX no longer has")
+  }
+
+  /// Once a failed move left only the new computer, "Try again" would change a computer that was deleted.
+  func testAFailedChangeIsNotRetriedOnceTheOldComputerIsGone() throws {
+    func facts(_ rows: String) throws -> WorkCloudTierRequestFacts {
+      let json = #"{"cardId":"cloud-tier-request:r1","variant":"cloud_tier_request","rows":[{"key":"tier_request_computer","icon":"info","text":"lane","detail":"box"},{"key":"tier_request_size","icon":"info","text":"To it","detail":"large"},{"key":"tier_request_answer","icon":"info","text":"Yes","detail":"now"}\#(rows)]}"#
+      return try XCTUnwrap(WorkCloudTierRequestFacts(makeWorkAdeCardModel(from: try JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(json.utf8)))))
+    }
+    let failed = #",{"key":"tier_request_outcome","icon":"fail","text":"It stopped","detail":"failed"}"#
+    let plain = try facts(failed)
+    XCTAssertTrue(plain.canRetry(after: nil))
+    XCTAssertFalse(plain.canRetry(after: .working("Moving")))
+    let kept = try facts(failed + #",{"key":"tier_request_kept_target","icon":"info","text":"lane is on the new computer now.","detail":"true"}"#)
+    XCTAssertTrue(kept.keptTarget)
+    XCTAssertFalse(kept.canRetry(after: nil))
+    XCTAssertFalse(kept.canRetry(after: .failed("It stopped")), "not from this phone's own memory of it either")
+    XCTAssertFalse(try facts("").canRetry(after: nil), "it hasn't ended")
   }
 
   /// The request's rows name each size by its tier, or by its own id when it has none.

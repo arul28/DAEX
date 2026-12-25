@@ -961,13 +961,27 @@ extension SyncService {
   /// change ended (`cloud.tier_request_answer`), on the CHAT's own machine:
   /// that machine marks the card answered for every surface and tells the
   /// agent. Routed by the chat (`chatCommandScope`), never the focused machine.
-  func answerCloudTierRequest(chatSessionId: String, requestId: String, answer: String, end: CloudTierRequestEnd? = nil) async throws {
+  /// `moved`: the chat went with its computer to a new one, and hears it there.
+  func answerCloudTierRequest(
+    chatSessionId: String,
+    requestId: String,
+    answer: String,
+    end: CloudTierRequestEnd? = nil,
+    moved: CloudTierRequestMovedChat? = nil
+  ) async throws {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "requestId": requestId, "answer": answer]
     if let end { args.merge(end.fields) { _, field in field } }
-    if let botId = botChatId(for: chatSessionId) {
+    let movedFleetKey: String?
+    if let moved {
+      movedFleetKey = try await connectMovedChatComputer(moved)
+    } else {
+      movedFleetKey = nil
       try await wakeCloudComputerForChat(sessionId: chatSessionId)
+    }
+    if let botId = botChatId(for: chatSessionId) {
       let seatProjectId = botTierRequestScopeProjectId(for: botId)
-      let homeFleetKey = BotsStore.shared.bot(botId).flatMap { botHomeView($0).fleetKey }
+      let homeFleetKey = movedFleetKey
+        ?? BotsStore.shared.bot(botId).flatMap { botHomeView($0).fleetKey }
         ?? remoteChatMachineKey(sessionId: chatSessionId)
       // A scout with a project's CTO seat keeps its chat in that project; any other has no project,
       // so its home takes the answer as one of the scout's own commands.
@@ -993,7 +1007,12 @@ extension SyncService {
       )
       return
     }
-    let scope = chatCommandScope(for: chatSessionId)
+    let scope: (projectId: String?, rootPath: String?)
+    if let moved, let movedFleetKey {
+      scope = (syncFleetMarkedProjectId(machineKey: movedFleetKey, projectId: moved.projectId), nonEmptyTrimmed(moved.rootPath))
+    } else {
+      scope = chatCommandScope(for: chatSessionId)
+    }
     _ = try await sendDecodableCommand(
       action: "cloud.write",
       args: ["action": "tier_request_answer", "args": args],
@@ -1004,6 +1023,19 @@ extension SyncService {
       keepsProjectForRuntimeAction: true,
       as: CloudPhoneAck.self
     )
+  }
+
+  /// The fleet key of the new computer a chat moved to, connected (paired and woken when needed).
+  private func connectMovedChatComputer(_ moved: CloudTierRequestMovedChat) async throws -> String {
+    let fleetKey = cloudFleetKey(accountMachineKey: moved.machineKey)
+    let connected = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
+    if connected { return fleetKey }
+    guard await wakeCloudComputer(fleetKey: fleetKey, reason: .userCommand) else {
+      throw NSError(domain: "ADE", code: 47, userInfo: [
+        NSLocalizedDescriptionKey: cloudWakeFailure(fleetKey: fleetKey) ?? "The new computer isn't connected yet.",
+      ])
+    }
+    return fleetKey
   }
 
   /// The asking chat as a move's record keeps it (`requestedByChatPin`): a
