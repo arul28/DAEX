@@ -353,6 +353,13 @@ describe("texting a scout from its home computer", () => {
     await quiet();
     expect(scout.words().slice(3)).toEqual([problem]);
 
+    // The person goes on in the app, where they see the failure: that turn's answer stays there.
+    await scout.arrive({ id: "t8", text: "once more" });
+    scout.emit(read("t8"), done("turn-10", "failed"), starts, { type: "context_compact", trigger: "manual" }, done("turn-11"));
+    scout.emit(inApp, starts, text("App answer.", "m4"), done("turn-12"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual([]);
+
     // The same, with a text still in the queue of a Claude that lives on: it is answered, and nothing was missed.
     await scout.arrive({ id: "t6", text: "read it all" });
     await scout.arrive({ id: "t7", text: "just the title" });

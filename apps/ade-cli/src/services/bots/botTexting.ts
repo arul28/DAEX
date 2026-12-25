@@ -136,7 +136,7 @@ type State = {
   turnIn: string | null;
   /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
   due: boolean;
-  /** The failed turn (its text's key) that left something unanswered. Told once the scout has gone quiet, unless a later turn answers. */
+  /** The failed turn (its text's key) that left something unanswered. Told once the scout has gone quiet, unless a later turn answers or the person goes on in DAEX. */
   snag: string | null;
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
@@ -836,7 +836,9 @@ export function createBotTexting(deps: BotTextingDeps) {
       state.handed = [...state.handed, handed].slice(-HANDED_MAX);
       save();
       startTyping(botId);
-    } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata) && state.lastFrom !== "app") {
+    } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata)) {
+      // They go on in DAEX, where they see that the last turn failed: this turn's answer stays there.
+      if (!event.steerId) state.snag = null;
       state.lastFrom = "app";
       save();
     }

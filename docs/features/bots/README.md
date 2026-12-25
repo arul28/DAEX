@@ -692,7 +692,8 @@ once those are taken.
   at once. A failed turn that no later turn made up for is "I ran into a problem and
   couldn't finish that", with a link, and covers a text lost with it. A turn that says
   nothing, such as DAEX making room in the conversation, makes up for nothing. A text
-  taken back in DAEX, or stopped there, is not mentioned.
+  taken back in DAEX, or stopped there, is not mentioned, nor is a failure once the person
+  goes on in the scout's chat there: they see it, and that answer stays in DAEX.
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX. A text that waits
