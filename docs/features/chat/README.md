@@ -2622,9 +2622,11 @@ written after, since the notice is the dedupe anchor.
   another machine when it is awake. Non-cascade deletes with `keepSubagents: true`
   (excluding moved-away copies) still prune the deleted parent's host-level mirrored
   cards (`pruneMirroredCardsForDeletedParents`) and tombstone the deleted parent
-  in `deletedParents` against stale remote heartbeats or local card re-opens
-  (clearing automatically when the parent is live in a booted scope or receives a
-  completion delivery), without touching its
+  in `deletedParents` (persisted to `<stateDir>/deleted-parents.json`, bounded to
+  1,024 entries / 30 days via `lockedSave` so tombstones survive brain restarts)
+  against stale remote heartbeats or local card re-opens (clearing in memory and
+  on disk via `clearDeletedParent` once the parent is confirmed live in a booted
+  scope or accepts a completion delivery without a newer delete), without touching its
   subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
@@ -2647,7 +2649,8 @@ written after, since the notice is the dedupe anchor.
   (`askAboutHandedOffWakes`; the same message id queues nothing new), for up to
   7 days from first queue, while the account still keeps the row; one that
   never arrived is noted on the child and the forwarding copy.
-- **Shared records:** `remote-children.json`, `moved-parent-grants.json` and
+- **Shared records:** `remote-children.json`, `moved-parent-grants.json`,
+  `deleted-parents.json` and
   `external-chats.json` are shared by every brain on the home. Each write
   merges the file first under a `<file>.lock` (`withSyncFileLock`, strict: a
   lock it can't take, or a file it can't read, leaves the file as it is and the

@@ -79,6 +79,7 @@ function setup(options: {
   logger?: CrossScopeChatsDeps["logger"];
   stateDir?: string;
   ownerId?: string;
+  now?: () => number;
 }) {
   let clock = 1_000_000;
   const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));
@@ -113,7 +114,7 @@ function setup(options: {
     ...(options.logger ? { logger: options.logger } : {}),
     stateDir,
     ...(options.ownerId ? { ownerId: options.ownerId } : {}),
-    now: () => clock,
+    now: options.now ?? (() => clock),
   });
   return { service, stateDir, scopeGet, advance: (ms: number) => { clock += ms; } };
 }
@@ -1425,19 +1426,21 @@ describe("cross-scope chat wakes", () => {
     expect(setup({ stateDir }).service.countActiveRemoteChildren("lead-del")).toBe(3);
   });
 
-  it("fails retryably on indeterminate scopes, tombstones deleted parents (with live-restore healing), and falls back to hint past stale transcripts", async () => {
+  it("fails retryably on indeterminate scopes, persists deleted-parent tombstones across restarts, guards deliverLocally races, and falls back to hint past stale transcripts", async () => {
     const onDeleteParents = vi.fn(), cancelCloudLaunch = vi.fn(), logger = { info: vi.fn(), warn: vi.fn() };
-    let blocked = true;
-    const { service } = setup({
+    let blocked = true, nowMs = 1_000_000;
+    const { service, stateDir } = setup({
       projects: [{ projectId: "project-b", rootPath: "/projects/b" }],
       isOpenBlocked: (id) => blocked && id === "project-b",
       scopeGet: async () => { throw new Error("disk busy"); },
-      onDeleteParents, cancelCloudLaunch, logger,
+      onDeleteParents, cancelCloudLaunch, logger, now: () => nowMs,
     });
     const req = { requestId: "req-b", itemId: "item-b", source: "claude", kind: "approval", blocking: true, canProceedWithoutAnswer: false, questions: [] } as never;
+    const localCard = (parentSessionId: string, childItemId: string) => ({ kind: "open" as const, parentSessionId, childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId, eventKind: "tool_call" as const, description: "Approve?", request: req });
+    const openHb = { parentChatSessionId: "lead-keep", wakeToken: "tok-cloud-prov-1", fromMachineKey: "mk-1", card: { kind: "open", childSessionId: "cloud-prov-1", childItemId: "item-hb", eventKind: "tool_call", description: "Approve?", request: req } };
     rememberChildWakeToken("child-b", "tok-b");
     service.recordRemoteChild({ parentChatSessionId: "lead-keep", parentScope: { kind: "project", projectId: "project-b" }, childSessionId: "cloud-prov-1", machineKey: "mk-1", machineName: "DAEX Cloud", cloud: true, wakeToken: "tok-cloud-prov-1" });
-    service.router.mirrorChildPendingInput?.({ kind: "open", parentSessionId: "lead-keep", childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-b", eventKind: "tool_call", description: "Approve?", request: req });
+    service.router.mirrorChildPendingInput?.(localCard("lead-keep", "item-b"));
     const wake = { childSessionId: "cloud-prov-1", childTitle: "Child", childProvider: "claude", spawnKind: "subagent" as const, resultStatus: "completed" as const, wakeText: "done", spawnCompletion: { childSessionId: "cloud-prov-1", childTurnId: "t-1", status: "completed" as const } };
     for (const nextBlocked of [true, false]) {
       blocked = nextBlocked;
@@ -1451,36 +1454,46 @@ describe("cross-scope chat wakes", () => {
     expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toHaveLength(1);
     service.recordRemoteChild({ parentChatSessionId: "lead-keep", parentScope: { kind: "project", projectId: "project-b" }, childSessionId: "cloud-prov-2", machineKey: null, machineName: "DAEX Cloud", cloud: true, wakeToken: "tok-cloud-prov-2" });
     service.router.pruneMirroredCardsForDeletedParents?.(["lead-keep"]);
-    expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toEqual([]);
-    expect(await service.acceptRemoteWake({ parentChatSessionId: "lead-keep", wakeToken: "tok-cloud-prov-1", fromMachineKey: "mk-1", card: { kind: "open", childSessionId: "cloud-prov-1", childItemId: "item-hb", eventKind: "tool_call", description: "Approve?", request: req } })).toBe("parent_gone");
-    service.router.mirrorChildPendingInput?.({ kind: "open", parentSessionId: "lead-keep", childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-reopen", eventKind: "tool_call", description: "Approve?", request: req });
-    expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toEqual([]);
-    // Only `cloud-prov-2` remains active: `cloud-prov-1`'s earlier wake cleared its working flag.
-    expect(service.countActiveRemoteChildren("lead-keep")).toBe(1);
+    expect([service.router.collectExternalChildPendingInputs?.("lead-keep"), await service.acceptRemoteWake(openHb)]).toEqual([[], "parent_gone"]);
+    service.router.mirrorChildPendingInput?.(localCard("lead-keep", "item-reopen"));
+    expect([service.router.collectExternalChildPendingInputs?.("lead-keep"), service.countActiveRemoteChildren("lead-keep")]).toEqual([[], 1]);
     expect(onDeleteParents).not.toHaveBeenCalled();
     expect(cancelCloudLaunch).not.toHaveBeenCalled();
-
-    // Stale `.jsonl` in `proj-stale` boots `proj-stale` first then falls back to cold `hint` (`proj-live`);
-    // restoring a tombstoned parent heals local opens even if an unrelated parent is deleted concurrently.
-    const staleDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-stale-"));
-    const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-live-"));
+    // Restart preserves persisted tombstone in `deleted-parents.json` until 30d TTL expiry.
+    service.stop();
+    const restarted = setup({ stateDir, now: () => nowMs }).service;
+    restarted.router.mirrorChildPendingInput?.(localCard("lead-keep", "item-reopen-2"));
+    expect([await restarted.acceptRemoteWake(openHb), restarted.router.collectExternalChildPendingInputs?.("lead-keep")]).toEqual(["parent_gone", []]);
+    nowMs += 30 * 24 * 60 * 60_000;
+    const expiredSvc = setup({ stateDir, now: () => nowMs }).service;
+    expiredSvc.router.mirrorChildPendingInput?.(localCard("lead-keep", "item-post-ttl"));
+    expect(expiredSvc.router.collectExternalChildPendingInputs?.("lead-keep")).toHaveLength(1);
+    // Stale `.jsonl` fallback, persisted heal across restart, and `deliverLocally` concurrent-delete race guard.
+    const staleDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-stale-")), liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-live-"));
     dirs.push(staleDir, liveDir);
-    const staleTxDir = resolveAdeLayout(staleDir).chatTranscriptsDir;
-    fs.mkdirSync(staleTxDir, { recursive: true });
-    fs.writeFileSync(path.join(staleTxDir, "lead-restored.jsonl"), "{}\n");
-    const liveRt = fakeRuntime(["lead-restored"]), emptyRt = fakeRuntime([]), bootedIds: string[] = [];
-    let liveBooted = false;
-    const { service: healSvc } = setup({
+    fs.mkdirSync(resolveAdeLayout(staleDir).chatTranscriptsDir, { recursive: true });
+    fs.writeFileSync(path.join(resolveAdeLayout(staleDir).chatTranscriptsDir, "lead-restored.jsonl"), "{}\n");
+    const liveRt = fakeRuntime(["lead-restored", "lead-race"]), emptyRt = fakeRuntime([]), bootedIds: string[] = [];
+    let liveBooted = false, deliverMode: "delete" | "gone" | "delivered" = "delete";
+    const { service: healSvc, stateDir: healDir } = setup({
       projects: [{ projectId: "proj-stale", rootPath: staleDir }, { projectId: "proj-live", rootPath: liveDir }],
       scopeGetIfBooted: (id) => (id === "proj-live" && liveBooted ? Promise.resolve({ runtime: liveRt.runtime }) : null),
       scopeGet: async (id) => { bootedIds.push(id); return { runtime: id === "proj-live" ? liveRt.runtime : emptyRt.runtime }; },
     });
-    expect((await healSvc.locateChatBootingIfFound("lead-restored", { kind: "project", projectId: "proj-live" }))?.scope).toEqual({ kind: "project", projectId: "proj-live" });
-    expect(bootedIds).toEqual(["proj-stale", "proj-live"]);
+    expect([(await healSvc.locateChatBootingIfFound("lead-restored", { kind: "project", projectId: "proj-live" }))?.scope, bootedIds]).toEqual([{ kind: "project", projectId: "proj-live" }, ["proj-stale", "proj-live"]]);
     healSvc.router.pruneMirroredCardsForDeletedParents?.(["lead-restored"]);
     liveBooted = true;
-    healSvc.router.mirrorChildPendingInput?.({ kind: "open", parentSessionId: "lead-restored", childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-healed", eventKind: "tool_call", description: "Approve?", request: req });
+    healSvc.router.mirrorChildPendingInput?.(localCard("lead-restored", "item-healed"));
     healSvc.router.pruneMirroredCardsForDeletedParents?.(["unrelated-parent"]);
     await vi.waitFor(() => expect(healSvc.router.collectExternalChildPendingInputs?.("lead-restored")).toHaveLength(1));
+    const diskIds = () => (JSON.parse(fs.readFileSync(path.join(healDir, "deleted-parents.json"), "utf8")) as Array<{ parentSessionId: string }>).map((r) => r.parentSessionId);
+    expect(diskIds()).toEqual(["unrelated-parent"]);
+    healSvc.recordRemoteChild({ parentChatSessionId: "lead-race", parentScope: { kind: "project", projectId: "proj-live" }, childSessionId: "child-race", machineKey: "mk-1", machineName: "M1", wakeToken: "tok-race" });
+    const raceWake = { parentChatSessionId: "lead-race", wakeToken: "tok-race", wake: { ...wake, childSessionId: "child-race", spawnCompletion: { ...wake.spawnCompletion, childSessionId: "child-race" } } };
+    liveRt.chats.deliverExternalChildCompletion.mockImplementation(async () => { if (deliverMode === "delete") healSvc.router.pruneMirroredCardsForDeletedParents?.(["lead-race"]); return deliverMode === "delivered" ? "delivered" : "parent_gone"; });
+    for (const [mode, res, ids] of [["delete", "parent_gone", ["unrelated-parent", "lead-race"]], ["gone", "parent_gone", ["unrelated-parent", "lead-race"]], ["delivered", "delivered", ["unrelated-parent"]]] as const) {
+      deliverMode = mode;
+      expect([await healSvc.acceptRemoteWake(raceWake), diskIds()]).toEqual([res, ids]);
+    }
   });
 });
