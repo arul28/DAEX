@@ -555,6 +555,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   if (!stillWanted(context)) return;
   inFlight = true;
   lastReadAtMs = Date.now();
+  // Each project gets its own tries after a failed read.
+  if (scopeKey !== lastReadProjectKey) failedReads = 0;
   lastReadProjectKey = scopeKey;
   // Deletes confirmed after this tick are newer than this read's answer.
   const startTick = deleteTick;
