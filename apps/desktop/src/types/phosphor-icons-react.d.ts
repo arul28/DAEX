@@ -3,6 +3,8 @@
 import type { Icon } from "@phosphor-icons/react/lib";
 export type { Icon, IconProps, IconWeight } from "@phosphor-icons/react/lib";
 export { IconBase, IconContext } from "@phosphor-icons/react/lib";
+// Tells tsc there is no default export, as in the package.
+export declare const __esModule: true;
 /** @deprecated Use AcornIcon */
 export declare const Acorn: Icon;
 export declare const AcornIcon: Icon;

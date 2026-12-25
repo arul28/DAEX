@@ -3204,9 +3204,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   swap within container limits. Set `GOMEMLIMIT` to override the target.
   Peak memory can exceed it. The desktop's `tsconfig.json` `paths` skip about
   4,800 package declaration files: `@phosphor-icons/react` reads one generated
-  file, and `@lobehub/ui` and `antd-style` read the modules Vite aliases them
-  to. `npm run typecheck` first fails if the generated file does not match the
-  installed icons. After an icon update, run `npm run types:phosphor` in
+  file, and `@lobehub/ui` reads the module Vite aliases it to.
+  `npm run typecheck` first fails if either does not match the installed
+  packages. After an icon update, run `npm run types:phosphor` in
   `apps/desktop`.
 - **Node heap sizing** for desktop lint (`lint`, `lint:ci`) and the CLI's
   tsup build comes from `scripts/run-node-sized.mjs`. On macOS and Linux,
