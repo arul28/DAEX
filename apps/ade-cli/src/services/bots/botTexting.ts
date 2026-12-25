@@ -766,7 +766,9 @@ export function createBotTexting(deps: BotTextingDeps) {
     state.owed = open > 0;
     state.more = Math.max(0, open - 1);
     save();
-    if (!state.owed) stopTyping();
+    if (state.owed) return;
+    stopTyping();
+    endSnagWait();
   };
   /** The scout will never read these. */
   const neverRead = (gone: Handed[]): void => {
@@ -924,6 +926,10 @@ export function createBotTexting(deps: BotTextingDeps) {
       case "user_message":
         noteUserMessage(botId, event);
         return;
+      case "status":
+        // A retry can start with no message of its own.
+        if (event.turnStatus === "started") goOnWithout();
+        return;
       case "command_lifecycle": {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
         if (!handed) return;
@@ -933,6 +939,8 @@ export function createBotTexting(deps: BotTextingDeps) {
         save();
         if (event.status !== "started" || !handed.left) return;
         endSnagWait();
+        // Claude outlived the failed turn, and so did the rest of its queue.
+        if (handed.passed) for (const other of state.handed) delete other.passed;
         if (handed.counted) startTyping(botId);
         else noteRead(botId);
         return;

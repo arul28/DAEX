@@ -162,6 +162,11 @@ async function readProcessTable(
   }
 }
 
+/** When the process that has this pid now started (epoch ms); null when it is gone or Windows does not say. */
+export async function readWindowsProcessStartMs(pid: number): Promise<number | null> {
+  return (await readProcessTable("win32"))?.get(pid)?.startedMs ?? null;
+}
+
 /** Windows recycles pids: a parent link is real only when the parent is older than the child. */
 function parentOf(table: ProcessTable, entry: ProcessEntry, platform: NodeJS.Platform): ProcessEntry | null {
   const parent = table.get(entry.ppid);
@@ -476,7 +481,7 @@ export async function stopChatDevServer(input: {
   return { ok: true, port, stopped: [...plan.expected.keys()], forced };
 }
 
-/** A Windows process that is gone, and the time it is known to have held its pid. */
+/** A Windows process that is gone, and the longest time it can have held its pid. */
 export type DeadWindowsProcess = { pid: number; aliveFromMs: number; aliveUntilMs: number };
 
 /**
@@ -484,8 +489,10 @@ export type DeadWindowsProcess = { pid: number; aliveFromMs: number; aliveUntilM
  * child, so an orphan still names its dead parent's pid, and `taskkill /T` on
  * that pid finds nothing once the parent is gone. A pid is given out again, so
  * the name alone proves nothing: only a child that started while the dead
- * process held the pid is its own. Never kills this runtime or anything
- * protected around it. Returns the pids it stopped, the top of each tree.
+ * process held the pid is its own. The end of that time is an estimate, so a
+ * process that has the pid now keeps its own children (`parentOf`). Never kills
+ * this runtime or anything protected around it. Returns the pids it stopped,
+ * the top of each tree.
  */
 export async function killOrphansOfDeadWindowsProcesses(
   parents: readonly DeadWindowsProcess[],
@@ -499,6 +506,7 @@ export async function killOrphansOfDeadWindowsProcesses(
   if (!table) return [];
   const protectedPids = protectedPidsFor(table, process.pid, "win32");
   const orphans = [...table.values()].filter((entry) => !protectedPids.has(entry.pid)
+    && parentOf(table, entry, "win32") === null
     && parents.some((parent) => entry.ppid === parent.pid
       && entry.startedMs != null
       && entry.startedMs >= parent.aliveFromMs

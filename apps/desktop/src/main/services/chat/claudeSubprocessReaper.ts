@@ -7,7 +7,8 @@ import type { SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sd
 import type { Logger } from "../logging/logger";
 import { killWindowsProcessTree, killWindowsProcessTreeAsync, resolveCliSpawnInvocation } from "../shared/processExecution";
 import { signalProcessGroup } from "../shared/utils";
-import { killOrphansOfDeadWindowsProcesses } from "../devServers/devServerStop";
+import { killOrphansOfDeadWindowsProcesses, readWindowsProcessStartMs } from "../devServers/devServerStop";
+import { PROCESS_START_TIME_TOLERANCE_MS } from "../processes/processStartTime";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { createPrivateKeyStreamFilter, scrubOutputTail } from "../../../shared/sentry/scrub";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
@@ -86,7 +87,7 @@ export type ClaudeSubprocessRecord = ClaudeSubprocessMetadata & {
   createdAt: string;
   /** Windows: when a start first found this process and its owner gone (`WINDOWS_GONE_RECORD_KEEP_MS`). */
   goneSinceMs?: number;
-  /** Windows, with `goneSinceMs`: the owner crashed, and was last known alive then (`reapWindowsOrphans`). */
+  /** Windows, with `goneSinceMs`: the owner crashed, and was dead by then (`reapWindowsOrphans`). */
   ownerAliveUntilMs?: number;
 };
 
@@ -179,7 +180,11 @@ async function classifyWindowsPidForRecordAsync(
 ): Promise<"matches" | "reused" | "not_running" | "probe_failed"> {
   const probe = await windowsPidImageNameAsync(record.pid);
   if (probe.status !== "running") return probe.status;
-  return windowsExpectedImageNames(record.command).includes(probe.image) ? "matches" : "reused";
+  if (!windowsExpectedImageNames(record.command).includes(probe.image)) return "reused";
+  // `node.exe` or `cmd.exe` can be anyone's. A process younger than the record got the pid later.
+  const startedMs = await readWindowsProcessStartMs(record.pid);
+  if (startedMs == null) return "probe_failed";
+  return startedMs - Date.parse(record.createdAt) > PROCESS_START_TIME_TOLERANCE_MS ? "reused" : "matches";
 }
 
 /** What POSIX `ps` can tell us about a bare pid: is it ours, and does it lead a group? */
@@ -316,8 +321,11 @@ export function createClaudeSubprocessReaper(args: {
   platform?: NodeJS.Platform;
   /** POSIX identity/process-group probe; overridable for the same reason. */
   readProcessInfo?: (pid: number) => PosixProcessInfo | null;
-  /** The brain whose crash this one started after, or null after any orderly stop (see `reapWindowsOrphans`). */
-  crashedOwner?: () => { pid: number; lastAliveMs?: number } | null;
+  /**
+   * The brain whose crash this one started after, and the longest time it can
+   * have lived when that is known (`crashedBrain`). Null after any orderly stop.
+   */
+  crashedOwner?: () => { pid: number; lived?: { fromMs: number; untilMs: number } } | null;
 }) {
   const logger = args.logger;
   const platform = args.platform ?? process.platform;
@@ -503,22 +511,39 @@ export function createClaudeSubprocessReaper(args: {
     }
   };
 
+  // Windows: a new Claude can get the pid of a dead one, whose record must stay
+  // for the orphan cleanup (`keptGoneRecord`).
+  const withoutPid = (records: ClaudeSubprocessRecord[], pid: number): ClaudeSubprocessRecord[] =>
+    records.filter((record) => record.pid !== pid || (isWindows && record.ownerPid !== process.pid));
+
   const removeRegistryPid = (pid: number): void => {
     if (!registryPath) return;
-    writeRegistry(readRegistry().filter((record) => record.pid !== pid));
+    writeRegistry(withoutPid(readRegistry(), pid));
   };
+
+  const isSameRecord = (a: ClaudeSubprocessRecord, b: ClaudeSubprocessRecord): boolean =>
+    a.pid === b.pid && a.ownerPid === b.ownerPid && a.createdAt === b.createdAt;
 
   const removeMatchingRegistryRecord = (target: ClaudeSubprocessRecord): void => {
     if (!registryPath) return;
-    writeRegistry(readRegistry().filter((entry) =>
-      !(entry.pid === target.pid && entry.ownerPid === target.ownerPid && entry.createdAt === target.createdAt)));
+    writeRegistry(readRegistry().filter((entry) => !isSameRecord(entry, target)));
   };
 
   const upsertRegistryRecord = (record: ClaudeSubprocessRecord): void => {
     if (!registryPath) return;
-    const records = readRegistry().filter((entry) => entry.pid !== record.pid);
-    records.push(record);
-    writeRegistry(records);
+    // This Claude has the pid now, so an older one with it is gone: nothing may
+    // stop this one from that record, also not another DAEX on this computer.
+    const others = withoutPid(readRegistry(), record.pid).map((entry) =>
+      entry.pid === record.pid ? { ...entry, goneSinceMs: entry.goneSinceMs ?? Date.now() } : entry);
+    writeRegistry([...others, record]);
+  };
+
+  /** Windows: by when this Claude's owner was dead, if it is the brain that crashed; else undefined. */
+  const ownerAliveUntil = (record: ClaudeSubprocessRecord): number | undefined => {
+    if (record.ownerAliveUntilMs != null) return record.ownerAliveUntilMs;
+    const lived = record.ownerPid === crashedOwner?.pid ? crashedOwner.lived : undefined;
+    // An earlier brain can have had the same pid.
+    return lived && Date.parse(record.createdAt) >= lived.fromMs ? lived.untilMs : undefined;
   };
 
   /**
@@ -527,8 +552,7 @@ export function createClaudeSubprocessReaper(args: {
    */
   const keptGoneRecord = (record: ClaudeSubprocessRecord): ClaudeSubprocessRecord | null => {
     const goneSinceMs = record.goneSinceMs ?? Date.now();
-    const ownerAliveUntilMs = record.ownerAliveUntilMs
-      ?? (record.ownerPid === crashedOwner?.pid ? crashedOwner.lastAliveMs : undefined);
+    const ownerAliveUntilMs = ownerAliveUntil(record);
     if (Date.now() - goneSinceMs >= WINDOWS_GONE_RECORD_KEEP_MS) return null;
     if (ownerAliveUntilMs == null && record.pid === process.pid) return null;
     return { ...record, goneSinceMs, ...(ownerAliveUntilMs != null ? { ownerAliveUntilMs } : {}) };
@@ -593,18 +617,20 @@ export function createClaudeSubprocessReaper(args: {
       // spawned process that reused this PID is never terminated.
       void classifyWindowsPidForRecordAsync(record)
         .then((verdict) => {
-          const gone = verdict === "not_running" || verdict === "reused";
-          if (gone || live.has(record.pid) || !isPidAlive(record.pid)) {
-            if (verdict === "reused") {
-              logger.warn("agent_chat.claude_subprocess_pid_reused", {
+          // Windows ends Claude with its brain, so a pid that runs is most
+          // likely another program's: no clear answer leaves it alone.
+          if (verdict !== "matches" || live.has(record.pid) || !isPidAlive(record.pid)) {
+            if (verdict === "reused" || verdict === "probe_failed") {
+              logger.warn(`agent_chat.claude_subprocess_pid_${verdict}`, {
                 pid: record.pid,
                 sessionId: record.sessionId,
                 reason,
               });
             }
-            removeMatchingRegistryRecord(record);
-            const kept = keptGoneRecord(record);
-            if (kept) writeRegistry([...readRegistry(), kept]);
+            // Each open project has a reaper: another one can have marked this
+            // record for the orphan cleanup, or taken it, since the probe began.
+            writeRegistry(readRegistry().flatMap((entry) =>
+              isSameRecord(entry, record) ? keptGoneRecord(entry) ?? [] : entry));
             return;
           }
           logger.warn("agent_chat.claude_subprocess_terminate", {
@@ -713,16 +739,15 @@ export function createClaudeSubprocessReaper(args: {
     writeRegistry(survivors.filter((record) => !live.has(record.pid)));
   };
 
+  reapStaleRegistry("startup");
   /** The chats whose crashed Claude may have left programs that `reapWindowsOrphans` stops. */
   const chatsWithLeftovers = new Set(
     crashedOwner
       ? readRegistry()
-        .filter((record) => record.ownerAliveUntilMs != null
-          || (record.ownerPid === crashedOwner.pid && crashedOwner.lastAliveMs != null))
+        .filter((record) => ownerAliveUntil(record) != null)
         .map((record) => record.sessionId)
       : [],
   );
-  reapStaleRegistry("startup");
   let orphanReapDue = crashedOwner != null;
   if (crashedOwner) {
     setTimer(() => {

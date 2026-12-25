@@ -116,6 +116,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
 const read = (id: string) => ({ type: "user_message", text: "note", metadata: { phoneText: { id } } });
 const text = (words: string, messageId: string) => ({ type: "text", text: words, messageId });
 const done = (turnId: string, status = "completed") => ({ type: "done", turnId, status });
+const starts = { type: "status", turnStatus: "started" };
 const question = (itemId: string) => ({
   requestId: itemId, itemId, source: "ade", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
   questions: [{ id: "q", question: "Merge now?", options: [{ label: "Merge", value: "merge" }, { label: "Wait", value: "wait" }] }],
@@ -278,15 +279,41 @@ describe("texting a scout from its home computer", () => {
     scout.emit(...joins("t7", "s7"), done("turn-9", "failed"), inApp, done("turn-10", "interrupted"));
     await vi.waitFor(() => expect(scout.words().slice(3)).toEqual([earlier]));
 
-    // Claude outlived the failed turn and starts on the text after all: its answer goes out, and nothing was missed.
+    // Claude outlived the failed turn and starts on its texts after all, one by one: both are answered, and nothing was missed.
     scout.emit(inApp);
     await scout.arrive({ id: "t5", text: "how many?" });
-    scout.emit(...joins("t5", "s5"), done("turn-5", "failed"), inApp, queue("s5", "started"), text("Three.", "m4"), done("turn-6"));
-    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Three."]));
+    await scout.arrive({ id: "t8", text: "since when?" });
+    scout.emit(...joins("t5", "s5"), ...joins("t8", "s8"), done("turn-5", "failed"));
+    scout.emit(starts, queue("s5", "started"), text("Three.", "m4"), done("turn-6"));
+    scout.emit(starts, queue("s8", "started"), text("Monday.", "m7"), done("turn-11"));
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Three.", "Monday."]));
     scout.emit(inApp, text("Another app answer.", "m5"), done("turn-7"));
     await scout.arrive({ id: "t6", text: "thanks" });
     scout.emit(read("t6"), text("Sure.", "m6"), done("turn-8"));
-    await vi.waitFor(() => expect(scout.words().slice(5)).toEqual(["Sure."]));
+    await vi.waitFor(() => expect(scout.words().slice(6)).toEqual(["Sure."]));
+  });
+
+  it("says a failed turn ran into a problem only when nothing came of it", async () => {
+    const scout = setup();
+    const joins = (id: string, steerId: string) => [{ ...read(id), steerId, deliveryState: "inline" }, { type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "queued" }];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    cleanups.push(() => vi.useRealTimers());
+    const failureWaitIsOver = () => vi.advanceTimersByTimeAsync(30_000);
+
+    // The only text in it is taken back meanwhile.
+    scout.emit({ type: "user_message", text: "typed in the app" });
+    await scout.arrive({ id: "t1", text: "never mind" });
+    scout.emit(...joins("t1", "s1"), done("turn-1", "failed"), { type: "system_notice", noticeKind: "info", steerId: "s1", message: "Queued message cancelled." });
+    await failureWaitIsOver();
+    expect(scout.words()).toEqual([]);
+
+    // A retry DAEX starts by itself answers one text; the one in Claude's queue is lost.
+    await scout.arrive({ id: "t2", text: "what broke?" });
+    await scout.arrive({ id: "t3", text: "and why?" });
+    scout.emit(read("t2"), ...joins("t3", "s3"), done("turn-2", "failed"));
+    scout.emit(starts, text("Let me look.", "m1"), text("The build.", "m2"), done("turn-3"));
+    await failureWaitIsOver();
+    expect(scout.words()).toEqual(["The build.", "I also missed an earlier text. Can you send it again?"]);
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
