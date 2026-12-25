@@ -130,6 +130,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
           }
           // The end of a quote can end the word: `'a'--output=x` is two words, and `'a'#` starts a comment.
           if (!/^[ \t\r\n;|&]?$/.test(command[i + 1] ?? "")) return null;
+        } else if (quote === "'" && command[i + 1] === "'") {
+          // zsh with `RC_QUOTES` reads `''` here as one quote character of the text.
+          return null;
         }
         quote = null;
       }

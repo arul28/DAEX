@@ -3,12 +3,16 @@
  * command does not show a link, or a `cd` that failed.
  */
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 /** Far more than a person's or an agent's read needs, and little enough that a look at each one takes no time. */
 const MAX_LOOKS = 2_000;
+
+/** The files that `rg` reads for its rules without a word about them in the command. */
+const IGNORE_FILES = [".ignore", ".rgignore", ".gitignore"];
 
 /** One command names more places than DAEX looks at, so it is not judged. */
 export class TooManyPlacesError extends Error {}
@@ -33,12 +37,29 @@ function spellings(place: string): string[] {
 /** The repository that git finds from a folder: the top of a checkout, or an ordinary folder that it takes for one. */
 type Repository = { top?: string; embedded?: boolean };
 
+/** The linked ignore files that git tracks below the top of a checkout, or null when git fails. */
+function findTrackedIgnoreLinks(top: string): string[] | null {
+  // Git before 2.36 cannot list the files of submodules here.
+  for (const options of [["--recurse-submodules"], []]) {
+    const { status, stdout } = spawnSync(
+      "git",
+      ["-c", "core.fsmonitor=false", "ls-files", "-s", "-z", ...options, "--", ...IGNORE_FILES.map((name) => `:(glob,icase)**/${name}`)],
+      { cwd: top, encoding: "utf8", timeout: 3_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+    );
+    // `120000 <hash> <stage>\t<path>` is a link.
+    if (status === 0) return stdout.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => path.join(top, entry.slice(entry.indexOf("\t") + 1)));
+  }
+  return null;
+}
+
 /** Looks at the disk for one command: each place once, and no more places than `MAX_LOOKS`. */
 export class ShellFolders {
   private looks = 0;
   private readonly found = new Map<string, string[]>();
   private readonly names = new Map<string, string[]>();
   private readonly repositories = new Map<string, Repository>();
+  private readonly ignoreLinks = new Map<string, string[]>();
+  private readonly trackedIgnoreLinks = new Map<string, string[] | null>();
 
   private look<T>(find: () => T): T {
     this.looks += 1;
@@ -98,14 +119,17 @@ export class ShellFolders {
     return next && [...new Set([...folders, ...next])];
   }
 
-  /** Whether a name on disk starts with this text, in any letter case. True when the folder cannot be read. */
+  /**
+   * Whether a name on disk starts with this text, in any letter case. zsh on
+   * macOS joins a letter and its accent first. True when the folder cannot be read.
+   */
   hasName(folder: string, start: string): boolean {
     const cut = start.lastIndexOf("/") + 1;
     return this.realPlaces(folder, start.slice(0, cut)).some((place) => {
       let names = this.names.get(place);
       if (!names) {
         try {
-          names = this.look(() => fs.readdirSync(place)).map((name) => name.toLowerCase());
+          names = this.look(() => fs.readdirSync(place)).flatMap((name) => [name, name.normalize("NFC")]).map((name) => name.toLowerCase());
         } catch (error) {
           if (error instanceof TooManyPlacesError) throw error;
           return (error as NodeJS.ErrnoException).code !== "ENOTDIR";
@@ -114,6 +138,37 @@ export class ShellFolders {
       }
       return names.some((name) => name.startsWith(start.slice(cut).toLowerCase()));
     });
+  }
+
+  /**
+   * The ignore files that `rg` opens for a search from this folder, when they
+   * are links: in the folder and each one above it, and the ones that git tracks
+   * in the checkout. `rg` prints each line of them that is no pattern. Null when
+   * git gives no answer.
+   */
+  linkedIgnoreFiles(folder: string): string[] | null {
+    const above = this.ignoreLinksFrom(folder);
+    const { top } = this.repository(folder);
+    if (!top) return above;
+    let tracked = this.trackedIgnoreLinks.get(top);
+    if (tracked === undefined) this.trackedIgnoreLinks.set(top, tracked = this.look(() => findTrackedIgnoreLinks(top)));
+    return tracked && [...above, ...tracked];
+  }
+
+  private ignoreLinksFrom(folder: string): string[] {
+    const known = this.ignoreLinks.get(folder);
+    if (known) return known;
+    const above = path.dirname(folder);
+    const links = IGNORE_FILES.map((name) => path.join(folder, name)).filter((file) => this.look(() => {
+      try {
+        return fs.lstatSync(file).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    }));
+    if (above !== folder) links.push(...this.ignoreLinksFrom(above));
+    this.ignoreLinks.set(folder, links);
+    return links;
   }
 
   /**

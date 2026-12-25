@@ -36,7 +36,7 @@ describe("acpToolCallOnlyReads", () => {
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
     ["a revision range", { CommandLine: "git log main..HEAD" }],
-    ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main..HEAD -- ${LANE}/src/a.ts` }],
+    ["a diff of one file", { CommandLine: `git diff main..HEAD -- ${LANE}/src/a.ts` }],
     ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
     expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(true);

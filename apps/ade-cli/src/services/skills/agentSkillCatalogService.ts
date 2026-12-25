@@ -303,6 +303,8 @@ function buildCatalog(
       if (!skillDirectoryExists(candidate.root, dirent)) continue;
       if (isPersonal(path.join(candidate.root, dirent.name))) continue;
       const skillPath = path.join(candidate.root, dirent.name, "SKILL.md");
+      // A link that a repo plants to a file that is no Markdown (a secret) is not a skill.
+      if (!/\.md$/i.test(realpathOrNull(skillPath) ?? skillPath)) continue;
       let content: string;
       try {
         content = fs.readFileSync(skillPath, "utf8");

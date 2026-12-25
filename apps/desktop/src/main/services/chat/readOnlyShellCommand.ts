@@ -703,17 +703,23 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
+    const places = placesIn(args);
     // Only a shell knows `~+`, `~-` and `~name`.
-    if (args.some((word) => /^~[^\\/]/.test(word))) return true;
+    if (places.some((place) => /^~[^\\/]/.test(place))) return true;
     // zsh can put a matching name in the place of `HEAD^` or `a#b`.
     if (words.some(({ globStart }) => globStart !== undefined && folders.some((folder) => disk.hasName(folder, globStart)))) return true;
     const movesShell = FOLDER_PROGRAMS.has(program);
+    // The shell can find a folder that is not here in another place (`CDPATH`, zsh's `CDABLE_VARS`).
+    if (movesShell && args[0] !== undefined && folders.every((folder) => disk.realPlaces(folder, args[0]!).length === 0)) return true;
     const entered = movesShell ? disk.afterCd(folders, args[0]) : program === "git" ? foldersOfGit(folders, args, disk) : folders;
     if (!entered || entered.some(refused)) return true;
     // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
     const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
-    const places = placesIn(args);
     if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    if (program === "rg") {
+      const searched = new Set(folders.flatMap((folder) => ["", ...places].flatMap((place) => disk.realPlaces(folder, place))));
+      if ([...searched].some((folder) => disk.linkedIgnoreFiles(folder)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
+    }
     if (!movesShell) continue;
     if (outsideData && entered.some(namesData)) return true;
     folders = entered;

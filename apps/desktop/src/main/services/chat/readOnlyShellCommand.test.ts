@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,8 +10,6 @@ import {
   shellInvocationIsReadOnly,
 } from "./readOnlyShellCommand";
 
-/** An absolute path has a drive on Windows. */
-const DRIVE = process.platform === "win32" ? "C:" : "";
 /** A folder with nothing in it: the text alone decides. */
 const EMPTY = { cwd: fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-read-only-"))) };
 afterAll(() => fs.rmSync(EMPTY.cwd, { recursive: true, force: true }));
@@ -28,7 +26,7 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["find . -name '*.ts'", true],
     ["git -C ../other log -3", true],
     ["git branch --show-current", true],
-    ["cd apps/desktop && git diff --stat", true],
+    ["cd . && git diff --stat", true],
     ["git status; git log -1", true],
     ["ade linear issue ADE-296 --text", true],
     ["ade linear issues --text", true],
@@ -319,6 +317,8 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["ls # '\nrm x\n# '", false],
     ["echo a#b", true],
     ["echo '#'", true],
+    // zsh with `RC_QUOTES` reads the two quotes as one character of the name.
+    ["cat 'x''/key'", false],
     ["ade", false],
     ["gh pr merge 12", false],
     ["gh api -X POST repos/o/r/issues", false],
@@ -429,8 +429,9 @@ describe("folders on disk", () => {
 
   // A project can hold a folder that git takes for a repository, with a `config` that names a program to run.
   const project = path.join(cwd, "project");
-  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
-  for (const file of [".git/HEAD", "nested/.git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
+  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git", "e\u0301lan"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
+  execFileSync("git", ["init", "-q", project]);
+  for (const file of ["nested/.git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
   fs.symlinkSync(path.join(project, "bare", "src"), path.join(project, "link"), "junction");
   // A link of the project can also lead into DAEX's data.
   for (const folder of [".ade/secrets", ".ade/worktrees/other"]) {
@@ -478,13 +479,18 @@ describe("folders on disk", () => {
     ["cat secrets/key~x^y", false],
     ["cat .^x/HEAD", false],
     ["cat x#'.git'/HEAD", false],
+    // zsh on macOS joins the letter and its accent.
+    ["cat \u00e9^x/key", false],
     ["git -C bar#e status", false],
     ["cd bar^x; git status", false],
+    // `CDPATH` can name another folder.
+    ["cd nowhere; ls", false],
     ["git diff HEAD^ -- src", true],
     ["git log --oneline main^..dev HEAD~1^", true],
     // Only the shell knows these folders.
     ["cat ~+/secrets/key", false],
     ["cat ~-/key", false],
+    ["git blame --contents=~+/secrets/key src/a.ts", false],
     ["cat ~/project/secrets/key", false],
     ["cat ~/project/other/key", true],
   ])("in a project with an embedded repository and links, %j is read-only: %s", (command, readOnly) => {
@@ -506,6 +512,21 @@ describe("folders on disk", () => {
     expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
   });
 
+  // `rg` opens such a file on its own, and prints each line of it that is no pattern.
+  it.each([".ignore", ".rgignore", ".gitignore"])("refuses `rg` when a linked %s leads into DAEX's data", (name) => {
+    const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
+    fs.mkdirSync(path.join(checkout, "src", "deep"), { recursive: true });
+    execFileSync("git", ["init", "-q", checkout]);
+    const rg = (folder: string): boolean => shellCommandIsReadOnly("rg token", "bash", { cwd: path.join(checkout, folder), root: checkout });
+    expect(rg("src")).toBe(true);
+    const link = path.join(checkout, "src", name);
+    fs.symlinkSync(path.join(cwd, ".ade", "secrets", "key"), link);
+    expect(rg("src/deep")).toBe(false);
+    expect(rg("")).toBe(true);
+    execFileSync("git", ["-C", checkout, "-c", "core.symlinks=true", "add", "-f", link]);
+    expect(rg("")).toBe(false);
+  });
+
   it.runIf(process.platform === "win32").each(["bare.", "bare ", "secrets.", "secrets::$INDEX_ALLOCATION", "src."])("refuses a start in the folder %j", (folder) => {
     expect(shellCommandIsReadOnly("git status", "bash", { cwd: `${project}\\${folder}`, root: project })).toBe(false);
   });
@@ -521,7 +542,9 @@ describe("folders on disk", () => {
       expect(shellCommandIsReadOnly(`Get-Content ${word}`, "powershell", { cwd: project }), word).toBe(false);
     }
     expect(shellCommandIsReadOnly("Get-Content -Path:other/key", "powershell", { cwd: project })).toBe(true);
-    expect(shellCommandIsReadOnly("cd bare\\src; git status", "powershell", { cwd: project })).toBe(false);
+    for (const folder of ["bare\\src", "-Path bare", "-Path:bare"]) {
+      expect(shellCommandIsReadOnly(`Set-Location ${folder}; git status`, "powershell", { cwd: project }), folder).toBe(false);
+    }
     // `gh` runs git too.
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "bare"), root: project })).toBe(false);
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "src"), root: project })).toBe(true);
@@ -537,21 +560,25 @@ describe("folders on disk", () => {
 });
 
 describe("a folder inside DAEX's data", () => {
-  const lane = `${DRIVE}/repo/.ade/worktrees/lane-1`;
+  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-read-only-")));
+  const LANE = ".ade/worktrees/lane-1";
+  fs.mkdirSync(path.join(repo, LANE), { recursive: true });
+  afterAll(() => fs.rmSync(repo, { recursive: true, force: true }));
   it.each([
-    [lane, "cat src/a.ts", true],
-    [lane, `git diff main..dev ${lane}/src/a.ts`, true],
-    [lane, `cd ${lane} && git diff --stat main...HEAD -- src/a.ts`, true],
-    [lane, "cat ../../secrets/key", false],
-    [lane, "cd ../../secrets && cat key", false],
-    [lane, "rg token ../..", false],
-    [`${DRIVE}/repo`, "cat ../notes.md", true],
-    [`${DRIVE}/repo`, `git -C ${lane} log`, true],
+    [LANE, "cat src/a.ts", true],
+    [LANE, "git diff main..dev LANE/src/a.ts", true],
+    [LANE, "cd LANE && git diff --stat main...HEAD -- src/a.ts", true],
+    [LANE, "cat ../../secrets/key", false],
+    [LANE, "cd ../../secrets && cat key", false],
+    [LANE, "rg token ../..", false],
+    ["", "cat ../notes.md", true],
+    ["", "git -C LANE log", true],
     // The next command could start there and go up with `..`.
-    [`${DRIVE}/repo`, `cd ${lane} && git log`, false],
-    [`${DRIVE}/repo/.ade`, "cat local.secret.yaml", false],
-  ])("from %s, %j is read-only: %s", (folder, command, readOnly) => {
-    expect(shellCommandIsReadOnly(command, "bash", { cwd: folder, root: lane })).toBe(readOnly);
+    ["", "cd LANE && git log", false],
+    [".ade", "cat local.secret.yaml", false],
+  ])("from %j, %j is read-only: %s", (folder, command, readOnly) => {
+    const lane = path.join(repo, LANE);
+    expect(shellCommandIsReadOnly(command.replace("LANE", lane.replace(/\\/g, "/")), "bash", { cwd: path.join(repo, folder), root: lane })).toBe(readOnly);
   });
 });
 
@@ -670,7 +697,7 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
   it.each([
     ["rg 'plan mode' src", true],
     ["git log --format=\"%h: %an\" HEAD^ 2>&1", true],
-    ["cd src; git status", true],
+    ["cd .; git status", true],
     ["echo 'a & calc'", false],
     ["echo \"a & calc\"", false],
     ["git diff --o^utput=x", false],
@@ -731,7 +758,7 @@ describe("shellInvocationIsReadOnly", () => {
 
   it("narrows to the named programs", () => {
     const programs = new Set(["ade", "gh", "cd"]);
-    expect(shellInvocationIsReadOnly("bash -lc 'cd x && ade linear issue ADE-296'", "linux", { ...EMPTY, programs })).toBe(true);
+    expect(shellInvocationIsReadOnly("bash -lc 'cd . && ade linear issue ADE-296'", "linux", { ...EMPTY, programs })).toBe(true);
     expect(shellInvocationIsReadOnly("bash -lc 'cat src/a.ts'", "linux", { ...EMPTY, programs })).toBe(false);
     expect(shellInvocationIsReadOnly("bash -lc 'ade linear issue ADE-296 | head -3'", "linux", { ...EMPTY, programs })).toBe(false);
   });

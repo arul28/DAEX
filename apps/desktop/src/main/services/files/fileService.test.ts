@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import * as git from "../git/git";
 import * as exchange from "../shared/replaceKeepingOriginal";
+import { createDiffService } from "../diffs/diffService";
 import { createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
@@ -98,6 +99,26 @@ describe("fileService", () => {
       expect(expectedErrorKind(caught)).toBe("environment");
     } finally {
       nativeSpy.mockRestore();
+      removeTestTree(rootPath);
+    }
+  });
+
+  // Windows makes file links only with Developer Mode or admin rights.
+  it.skipIf(process.platform === "win32")("refuses a project link into DAEX's runtime folders, also for a diff", async () => {
+    const rootPath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-data-link-")));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    const diffs = createDiffService({ laneService: createLaneServiceStub(rootPath) });
+    try {
+      fs.mkdirSync(path.join(rootPath, ".ade", "secrets"), { recursive: true });
+      fs.writeFileSync(path.join(rootPath, ".ade", "secrets", "key"), "TOKEN");
+      fs.symlinkSync(path.join(".ade", "secrets", "key"), path.join(rootPath, "notes"));
+      fs.symlinkSync(path.join(".ade", "secrets"), path.join(rootPath, "docs"));
+      for (const file of ["notes", "docs/key"]) {
+        await expect(service.readFile({ workspaceId: "workspace-1", path: file }), file).rejects.toThrow("runtime paths");
+        await expect(diffs.getFileDiff({ laneId: "lane-1", filePath: file, mode: "unstaged" }), file).rejects.toThrow("runtime paths");
+      }
+    } finally {
+      service.dispose();
       removeTestTree(rootPath);
     }
   });

@@ -733,7 +733,13 @@ that leads into the data folder (also as `~/x`, or straight after an option's le
 although it is an ordinary folder of the project (its `config` can name a program that
 `git status` runs). For git it looks from each `-C` folder and from the top of the
 checkout, where `git blame` opens the files that its options name. An unquoted `^` or `#`
-(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`).
+(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`),
+and so is a `cd` to a folder that does not exist, because `CDPATH` can name another one.
+`rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
+no pattern, so `rg` is refused when such a file is a link into the data folder: in or above
+the searched folder, or tracked by git in the checkout (`linkedIgnoreFiles` asks git).
+The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
+a link themselves, because they do not start in the shell's folder.
 It looks at 2,000 places at most and refuses a command with more. On Windows a path to
 another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
 whose name ends in a dot or a space are refused.

@@ -572,6 +572,10 @@ function ensureSafePath(
     }
     throw error;
   }
+  // A link of the project can lead there too (`docs/x -> ../.ade/secrets/key`).
+  if (resolvesIntoVolatileAdePath(resolvePathWithinRoot(rootPath, "."), absPath)) {
+    throw markExpected(new Error(`Refusing to access ${BRAND.NAME} runtime paths`), "user");
+  }
   if (containsDotGit(absPath)) {
     throw new Error("Refusing to access .git internals");
   }

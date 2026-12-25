@@ -112,6 +112,12 @@ describe("ade skill (bundled agent skills)", () => {
     try {
       fs.symlinkSync(path.join(root, "outside.md"), path.join(skillDir, "references", "leak.md"));
       expect(refusal("references/leak.md")).toContain("is not a Markdown file inside the guide skill");
+      // Nor can `SKILL.md` itself be a link to a secret.
+      const planted = path.join(path.dirname(skillDir), "planted");
+      fs.mkdirSync(planted);
+      fs.writeFileSync(path.join(root, "secret.json"), "TOKEN");
+      fs.symlinkSync(path.join(root, "secret.json"), path.join(planted, "SKILL.md"));
+      expect(readAgentSkill("planted", { cwd: root, includeUser: false, env: process.env })).toBeNull();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
