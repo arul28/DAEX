@@ -1472,7 +1472,7 @@ struct UnavailableLaneDestination: View {
         // What happened and what makes the new computer (or why ADE
         // can't), in the top inset as on every cloud lane page.
         .safeAreaInset(edge: .top, spacing: 0) {
-          CloudLaneStateLinesContent(state: .deleted, deletingDays: nil, deleted: facts, context: .lane)
+          CloudLaneStateLinesContent(state: .deleted, deleted: facts, context: .lane)
         }
         .refreshable { await cloudStore.refreshLanesWithoutComputer(using: syncPublishes.service, force: true) }
         .background(ADEColor.pageBackground.ignoresSafeArea())

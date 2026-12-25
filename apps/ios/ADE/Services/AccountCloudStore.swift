@@ -85,6 +85,8 @@ final class AccountCloudStore: ObservableObject {
   @Published private(set) var lanesWithoutComputerUnread = false
   /// Held messages by chat (`chatKey`), oldest first.
   @Published private(set) var queued: [String: [CloudChatQueuedMessage]] = [:]
+  /// Every size in the account's catalog (`cloudAllSizes`); empty before it is read.
+  var allSizes: [CloudPhoneTier] { cloudAllSizes(account?.catalog) }
   /// The size picked for the computer that replaces a deleted one, by the
   /// deleted computer's machine key (lowercased; its chats share the one new
   /// computer), until a send carries it. None: ADE's size.
@@ -499,8 +501,14 @@ final class AccountCloudStore: ObservableObject {
     }
     guard generation == accountGeneration else { return .failed("The account changed. Send the message again.") }
     let sizeId = newComputerSizes[machineKey.lowercased()]
+    // No pick: the server makes the lane's last size again, but one with no tier
+    // only when the app names it (`continueOnNewComputer`). The line says that size.
+    let lastSizeId = sizeId != nil ? nil : cloudDeletedComputerFacts(
+      fleetKey: ADECloudMachine.savedFleetKeyPrefix + machineKey, sync: sync, store: self
+    )?.laneSizeId.flatMap { cloudShape(ofId: $0) == nil ? nil : $0 }
+    let size = cloudSizeFields(sizeId ?? lastSizeId, in: allSizes, orNearest: true)
     do {
-      let result = try await client.queueMessage(machineKey: machineKey, chatId: chatId, messageId: messageId, text: text, attachments: attachments, sizeId: sizeId, compactFirst: compactFirst, picks: picks?.isEmpty == false ? picks : nil)
+      let result = try await client.queueMessage(machineKey: machineKey, chatId: chatId, messageId: messageId, text: text, attachments: attachments, size: size, compactFirst: compactFirst, picks: picks?.isEmpty == false ? picks : nil)
       guard generation == accountGeneration else { return .failed("The account changed. Send the message again.") }
       upsert(result.message, key: key)
       // A size picked while the send was out stays for the next send.

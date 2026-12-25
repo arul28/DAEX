@@ -82,7 +82,12 @@ enum CloudNoComputerPreviews {
         ),
       ]))
     case "duo-cloud-deleting-soon":
-      return AnyView(CloudChatFixture(state: .asleep, deletingDays: 3))
+      return AnyView(CloudChatFixture(state: .asleep, deleting: {
+        let now = Date().timeIntervalSince1970 * 1000
+        return CloudIdleDeletingWords(CloudNoComputerFixtureData.decode(
+          #"{"instanceId":"i1","deletesAt":\#(now + 5 * 3_600_000),"laneName":"fix-flaky-upload-test","idleDays":2,"usualDays":10,"bigDiskGb":44}"#
+        ), now: now)
+      }()))
     case "duo-cloud-refused-out_of_hours":
       // The server's code is still `out_of_hours`; the balance is credits.
       return AnyView(CloudChatFixture(state: .refused("This account has no \(Brand.cloudName) credits left this period. Your lanes and chats stay readable.")))
@@ -391,7 +396,7 @@ private struct CloudChatHeldConnectingFixture: View {
 /// and a stand-in composer.
 private struct CloudChatFixture: View {
   let state: CloudLaneState
-  var deletingDays: Int?
+  var deleting: CloudIdleDeletingWords?
   var deleted: CloudDeletedComputerFacts = .unknown
   /// The size picked in the line's menu when the fixture opens.
   var pickedSize: String?
@@ -436,7 +441,7 @@ private struct CloudChatFixture: View {
         .padding(16)
       }
       .safeAreaInset(edge: .top, spacing: 0) {
-        CloudLaneStateLinesContent(state: state, deletingDays: deletingDays, deletingSizeLabel: cloudQueueSizeLabel(account: nil), deleted: shownDeleted, sizePick: sizePick, onRetryWake: {})
+        CloudLaneStateLinesContent(state: state, deleting: deleting, deletingSizeLabel: cloudQueueSizeLabel(account: nil), deleted: shownDeleted, sizePick: sizePick, onRetryWake: {})
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
         composer

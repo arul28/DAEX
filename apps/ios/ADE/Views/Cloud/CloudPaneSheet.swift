@@ -367,7 +367,10 @@ final class CloudPaneStore: ObservableObject {
     return machine.displayName(chatTitle: chatTitle)
   }
 
+  /// The sizes the account is offered.
   var tiers: [CloudPhoneTier] { cloudPhoneTiers(account?.catalog) }
+  /// Every size in the catalog, for a computer that already runs at one.
+  var allSizes: [CloudPhoneTier] { cloudAllSizes(account?.catalog) }
   /// The account's unit (`CloudBalanceWords`).
   var words: CloudBalanceWords { CloudBalanceWords(account) }
   /// The hours left now, earned hours too (what the sizes card counts); nil before the account is read or during a GitHub hold.
@@ -870,7 +873,7 @@ final class CloudPaneStore: ObservableObject {
       return
     }
     do {
-      let record = try await client.startMove(instanceId: instanceId, to: tier.full ? "full" : "standard", sizeId: tier.id, moveId: UUID().uuidString.lowercased())
+      let record = try await client.startMove(instanceId: instanceId, to: tier.full ? "full" : "standard", size: cloudSizeFields(tier.id, in: allSizes), moveId: UUID().uuidString.lowercased())
       moves[record.moveId] = record
       moveReadAt[record.moveId] = Date()
       ADEHaptics.success()
@@ -922,7 +925,7 @@ final class CloudPaneStore: ObservableObject {
   /// Two screens following one move read it once.
   func followMove(_ moveId: String) async {
     while !Task.isCancelled {
-      guard let current = moves[moveId], !current.isFinished else { return }
+      guard let current = moves[moveId], !current.isFinished || current.isUndoing else { return }
       try? await Task.sleep(for: .seconds(5))
       if Task.isCancelled { return }
       guard UIApplication.shared.applicationState == .active else { continue }
@@ -931,7 +934,9 @@ final class CloudPaneStore: ObservableObject {
       guard let client = await syncService.cloudServerClient() else { continue }
       do {
         let fresh = try await client.move(moveId)
-        await apply(fresh, was: moves[moveId])
+        // Dismissed during the read: it stays away.
+        guard let was = moves[moveId] else { return }
+        await apply(fresh, was: was)
       } catch CloudServerClient.Failure.noAccess {
         // The server keeps it no more.
         moves[moveId] = nil
@@ -947,7 +952,7 @@ final class CloudPaneStore: ObservableObject {
   /// "Moved"; failed keeps the move to show its reason; cancelled leaves.
   private func apply(_ fresh: CloudServerMove, was: CloudServerMove?) async {
     moves[fresh.moveId] = fresh
-    guard fresh.isFinished, was?.isFinished != true, moveEndings[fresh.moveId] == nil else {
+    guard fresh.isFinished, !fresh.isUndoing, was?.isFinished != true || was?.isUndoing == true, moveEndings[fresh.moveId] == nil else {
       await moveEndings[fresh.moveId]?.value
       return
     }
@@ -968,7 +973,16 @@ final class CloudPaneStore: ObservableObject {
         )
       case "failed":
         ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't move \(name)", kind: .failure, detail: cloudPhoneWords(fresh.error ?? fresh.message))
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: fresh.keptTargetId == nil ? "Couldn't move \(name)" : "The move stopped, and the new computer stays",
+          kind: .failure,
+          detail: cloudPhoneWords(fresh.error ?? fresh.message)
+        )
+        if fresh.keptTargetId != nil {
+          // The lane is the new computer's now: its row and its machine come with these reads.
+          await self.syncService.refreshCloudServerInstances()
+          await AccountService.shared.loadMachines()
+        }
         await self.reload()
       default:
         CloudLaneActions.shared.toast = ADEToastMessage(text: "Cancelled the move", detail: cloudPhoneWords(fresh.message))

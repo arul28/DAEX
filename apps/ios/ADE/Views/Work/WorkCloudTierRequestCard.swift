@@ -21,9 +21,10 @@ struct WorkCloudTierRequestFacts: Equatable {
   let requestId: String
   let instanceId: String
   let computerName: String
-  let fromSizeId: String?
+  /// Keys of the two sizes (`cloudSizeKey`): a tier, or a shape id for a size with none.
+  let fromSizeKey: String?
   let fromLabel: String?
-  let toSizeId: String
+  let toSizeKey: String
   let toLabel: String
   let reason: String
   /// The size row's words as the agent's machine wrote them: "1 credit an hour on Medium (4 now)".
@@ -43,10 +44,11 @@ struct WorkCloudTierRequestFacts: Equatable {
     self.requestId = requestId
     self.instanceId = instanceId
     computerName = computer.text
-    toSizeId = sizeId
+    // The size's own id beside its tier (`toShapeId`); a card without it names a tier only.
+    toSizeKey = cloudSizeKey(shapeId: row("tier_request_shape")?.detail, sizeId: sizeId) ?? sizeId
     toLabel = row("tier_request_to_label").flatMap { nonEmptyTrimmed($0.text) } ?? sizeId
     let from = row("tier_request_from")
-    fromSizeId = from?.detail.flatMap { nonEmptyTrimmed($0) }
+    fromSizeKey = cloudSizeKey(shapeId: nil, sizeId: from?.detail)
     fromLabel = from.map { $0.text.hasPrefix("Now ") ? String($0.text.dropFirst(4)) : $0.text }
     reason = row("tier_request_reason")?.text ?? ""
     // An older machine's row starts "To Medium, …"; the rates are then in the label only.
@@ -134,7 +136,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     } else {
       account = try? await client.account()
     }
-    guard let tier = cloudPhoneTiers(account?.catalog).first(where: { $0.id == facts.toSizeId }) else {
+    guard let tier = cloudPhoneTiers(account?.catalog).first(where: { $0.id == facts.toSizeKey }) else {
       return refuse("\(Brand.cloudName) doesn't offer that size now.")
     }
     let box: CloudServerInstance
@@ -143,10 +145,9 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     } catch {
       return refuse(cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't read this computer.")
     }
-    // A disk can't shrink (a move keeps it too): refused before anything stops.
-    if let disk = box.resources?.disk, let max = tier.diskMaxGb, disk > max {
-      return refuse("\(tier.label) holds a disk of up to \(cloudGbText(max)) GB, and this computer's disk is \(cloudGbText(disk)) GB. A disk can't shrink, so pick a size that holds it.")
-    }
+    // A resize can't shrink the disk: refused before anything stops.
+    let from = box.resources.map { CloudComputerShape(type: box.type, cpu: $0.cpu, memoryGb: $0.memory) }
+    if let refusal = cloudSizeDiskRefusal(tier, diskGb: box.resources?.disk, from: from) { return refuse(refusal) }
     let move = (box.type == "vm" ? "vm" : "default") != tier.type
 
     // The yes first, while the chat's computer is still up: a resize restarts it.
@@ -209,7 +210,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     let moveId = UUID().uuidString.lowercased()
     var record: CloudServerMove
     do {
-      record = try await client.startMove(instanceId: facts.instanceId, to: tier.full ? "full" : "standard", sizeId: tier.id, moveId: moveId, request: request)
+      record = try await client.startMove(instanceId: facts.instanceId, to: tier.full ? "full" : "standard", size: cloudSizeFields(tier.id, in: [tier]), moveId: moveId, request: request)
     } catch CloudServerClient.Failure.noAccess {
       return ("failed", cloudPhoneKindChangeReason(to: tier))
     } catch {
@@ -334,10 +335,10 @@ struct WorkCloudTierRequestCard: View {
   /// The rates now → after from the account's catalog when the phone has it,
   /// else the size row the agent's machine wrote.
   private func rates(_ facts: WorkCloudTierRequestFacts) -> String? {
-    let tiers = cloudPhoneTiers(accountCloud.account?.catalog)
+    let sizes = accountCloud.allSizes
     let words = CloudBalanceWords(accountCloud.account)
-    guard let to = tiers.first(where: { $0.id == facts.toSizeId }) else { return facts.rateText }
-    let from = facts.fromSizeId.flatMap { id in tiers.first { $0.id == id } }
+    guard let to = sizes.first(where: { $0.id == facts.toSizeKey }) else { return facts.rateText }
+    let from = facts.fromSizeKey.flatMap { key in sizes.first { $0.id == key } }
     // Pricing v3: the computer's own price now, and both prices of the new size.
     // One borrowed by a chat that runs on a cloud computer itself has the full price: no ad pays for it.
     let pricing = cloudPricing()
@@ -448,7 +449,7 @@ struct WorkCloudTierRequestCard: View {
 
   /// Standard and full computers are different kinds: a change between them is a move to a new computer.
   private func isMove(_ facts: WorkCloudTierRequestFacts) -> Bool {
-    guard let from = facts.fromSizeId.flatMap(cloudPhoneTierType(id:)), let to = cloudPhoneTierType(id: facts.toSizeId) else { return false }
+    guard let from = facts.fromSizeKey.flatMap(cloudSizeKind(key:)), let to = cloudSizeKind(key: facts.toSizeKey) else { return false }
     return from != to
   }
 

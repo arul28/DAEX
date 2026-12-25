@@ -675,6 +675,13 @@ struct CloudPhoneAccount: Decodable, Equatable {
       let max: PlanFacts?
     }
     struct Size: Decodable, Equatable {
+      /// The size's own id (`c-4x16`), as a request's `shapeId` names it. Nil from an older server.
+      let id: String?
+      /// Whether an app lists it for a new computer or a change. Nil from an
+      /// older server: the rows with a `tier` are the ones to list.
+      let offered: Bool?
+      /// Only for computers that already run at it.
+      let legacy: Bool?
       let type: String
       let cpu: Int
       let memoryGb: Double
