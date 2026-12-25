@@ -6374,14 +6374,6 @@ describe("ADE Cloud without a computer", () => {
     clock += 1;
     expect((await press("sleep")).status).toBe(200);
     expect(computer(harness).status).toBe("sleeping");
-    // A message right after it, while the person presses Wake: one start does, and the drain says that the computer slept until that wake.
-    const starts = providerCalls(harness, /POST .*\/start$/).length;
-    harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: async () => { clock += 1; expect((await press("start")).status).toBe(200); } });
-    clock += 1;
-    expect((await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId: "m2", text: "And the header." })).status).toBe(201);
-    expect(computer(harness).status).toBe("running");
-    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(starts + 1);
-    expect(providerCalls(harness, /POST .*\/exec$/).at(-1)!.body?.command).toBe(`ade cloud messages drain --json --slept-at=${clock}`);
   });
 
   it.each<[string, () => void]>([

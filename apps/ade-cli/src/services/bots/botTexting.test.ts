@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBotTexting, type BotTextingDeps } from "./botTexting";
 import type { CloudScoutTextEvent, CloudScoutTexts, CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
-import type { AgentChatEvent, PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEvent, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
 import type { BotId } from "../../../../desktop/src/shared/types/bots";
 
@@ -30,8 +30,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. */
-  const line = { hangs: false, hung: 0, failSend: false, failHost: false };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `opened`: how often a chat was asked for. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0 };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -57,6 +57,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       isHere: (botId) => homes.has(botId),
       isDeleted: () => false,
       host: async () => {
+        line.opened += 1;
         if (line.failHost) throw new Error("the project didn't open");
         return { chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir };
       },
@@ -419,7 +420,7 @@ describe("texting a scout from its home computer", () => {
     scout.open.push(question("q1"));
     await scout.arrive({ id: "t1", text: "only for the first" });
     let refuse = (_error: Error): void => {};
-    scout.chat.sendMessage.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
+    scout.chat.sendMessage.mockImplementationOnce(() => new Promise<object>((_resolve, reject) => { refuse = reject; }));
     scout.open.splice(0);
     scout.emit({ type: "pending_input_resolved", itemId: "q1" });
     await vi.waitFor(() => expect(taken()).toEqual(["only for the first"]));
@@ -432,6 +433,27 @@ describe("texting a scout from its home computer", () => {
     scout.restart();
     await scout.arrive({ id: "t3", botId: OTHER, text: "still there?" });
     expect(taken().slice(2)).toEqual(["still there?"]);
+
+    // A newer text that waited for that one still goes to its own scout, and the other one owes it nothing: what it says in the app stays there.
+    scout.open.push(question("q2"));
+    await scout.arrive({ id: "t4", text: "first again" });
+    let take = (_taken: object): void => {};
+    scout.chat.sendMessage.mockImplementationOnce(() => new Promise<object>((resolve) => { take = resolve; }));
+    scout.open.splice(0);
+    scout.emit({ type: "pending_input_resolved", itemId: "q2" });
+    await vi.waitFor(() => expect(taken().slice(3)).toEqual(["first again"]));
+    const { opened } = scout.line;
+    const newer = scout.arrive({ id: "t5", text: "and this" });
+    await vi.waitFor(() => expect(scout.line.opened).toBeGreaterThan(opened));
+    const other = scout.arrive({ id: "t6", botId: OTHER, text: "hi again" });
+    take({});
+    await Promise.all([newer, other]);
+    expect(taken().slice(4)).toEqual(["and this", "hi again"]);
+    scout.emit(read("t6"), text("Hi.", "m1"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.words().at(-1)).toBe("Hi."));
+    scout.emit({ type: "user_message", text: "typed in the app" }, { type: "text", phase: "partial_answer", messageId: `${CTO_INTERIM_REPLY_ID_PREFIX}1`, text: "App only." });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(scout.words().at(-1)).toBe("Hi.");
   });
 
   it("never asks or answers a card that only the person may answer by text", async () => {

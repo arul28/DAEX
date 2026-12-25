@@ -2203,25 +2203,6 @@ async function settledStatus(provider: CloudProvider, instanceId: string): Promi
 }
 
 /**
- * True when nothing is left to wake after `settledStatus` (`seen`): the computer was deleted, or another request woke it
- * meanwhile. One start is enough then, but that wake may not say that the computer slept, so this drain does: it slept
- * until that wake began (the time of its row). When false, `computer` is the row as it is now.
- */
-async function wokenMeanwhile(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, seen: string | null): Promise<boolean> {
-  const row = await ownedComputer(env, computer.user_id, computer.instance_id);
-  if (!row) return true;
-  Object.assign(computer, row);
-  const resting = isRestingStatus(row.status);
-  // The new brain of an image update drains at its start. One that the provider left asleep is still to be started.
-  if (isUpdateOrRollbackInFlight(row)) return !resting || AWAKE_OR_WAKING_STATUSES.has(seen ?? "");
-  if (resting && seen !== "starting" && seen !== "waking") return false;
-  await drainAfterWake(provider, row.instance_id, resting ? Date.now() : row.status_changed_at).catch((error: unknown) => {
-    logCloud("cloud.shared_wake_drain_failed", { instanceId: row.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-  });
-  return true;
-}
-
-/**
  * After the computer's own idle sleep, or the person's Sleep: a message queued
  * for it during the sleep (`queuedDuringSleep`) found the computer still
  * running, so the queue only asked it to drain, and its freeze refused that.
@@ -2252,7 +2233,11 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   const mac = isMacRow(current);
   if (!mac) {
     const seen = await settledStatus(provider, current.instance_id);
-    if (await wokenMeanwhile(env, provider, current, seen)) return;
+    // Someone else wakes it already: one start is enough. That wake may not say that the computer slept.
+    if (seen === "starting" || seen === "waking") {
+      await drainAfterWake(provider, current.instance_id, Date.now()).catch(() => undefined);
+      return;
+    }
     if (seen === "running") {
       // It never went down: it did not sleep, and its brain drains the queue when its freeze lifts.
       logCloud("cloud.idle_sleep_rewake_still_running", { instanceId: current.instance_id });
@@ -3621,8 +3606,6 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       let sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : isRestingStatus(computer.status) ? now : computer.status_changed_at;
       if (sleptAt != null && isRestingStatus(computer.status) && now - computer.status_changed_at < JUST_RESTED_MS) {
         const seen = await settledStatus(provider, computer.instance_id);
-        if (await wokenMeanwhile(env, provider, computer, seen)) return;
-        // One that never went down is started all the same: the row says that it rests, and a person's message waits.
         if (seen) sleptAt = seen === "running" ? null : Date.now();
       }
       let updated = false;

@@ -3065,9 +3065,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`ade cloud messages drain --slept-at <ms>`), since a pause of a few seconds
   looks like none to the brain: a freeze from before that time ends, also one
   whose ask lost its answer to the sleep, and a later one holds. A message that
-  wakes a resting Linux computer says it too. When another request woke the
-  computer meanwhile (`wokenMeanwhile`), the message does not start it again: its
-  drain says that the computer slept until that wake began. A Mac's rewake is a new session
+  wakes a resting Linux computer says it too. A Mac's rewake is a new session
   that waits for the stop's drive save; its brain drains the queue at its start.
   The person's Sleep, the server's own sleeps and stops, and a delete never
   wait.
