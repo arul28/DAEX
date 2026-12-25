@@ -521,7 +521,11 @@ function readShellLine({ command, text: marks, words }: ShellText): ShellLine {
   const escape = process.platform === "win32" ? "^" : "\\";
   return {
     command,
-    words: words.map(({ text, isOperator }) => !isOperator && stopsNotePromptScan(text) ? `${escape}${text}` : text),
+    words: words.map(({ text, isOperator }, index) => {
+      // `"$(cmd 2>/dev/null)"` names no file. Outside quotes, the words as they are written still name it.
+      if (text === "/dev/null" && words[index - 1]?.isOperator && REDIRECT_OPERATOR.test(words[index - 1]!.text)) return "";
+      return !isOperator && stopsNotePromptScan(text) ? `${escape}${text}` : text;
+    }),
     begins: words.map(({ begin }) => begin),
     ends: words.map(({ end }) => end),
     marks,
@@ -819,7 +823,7 @@ const RUNS_TEXT = /^(?:eval|source|\.|trap|iex|invoke-expression)$/iu;
 const DEFINES_NAME = /^(?:function|alias|doskey|[sn]al|(?:set|new)-alias)$/iu;
 /** `alias.x=!rm`, as git gets it from `-c`, from `git config` or from a variable. */
 const GIT_ALIAS = /^(?:--?[\w-]+=|\w+=)?alias\.\w/iu;
-const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions)\[|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
+const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions)\[|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
 /** Words that come before the command that a shell runs. */
 const NOT_THE_COMMAND = /^(?:builtin|command|exec|env|nohup|nice|time|noglob|nocorrect|coproc|then|do|else|elif|if|while|until)$/iu;
 /** The same definitions in the lines of a new file. Only one of a name that DAEX trusts with a folder counts. */

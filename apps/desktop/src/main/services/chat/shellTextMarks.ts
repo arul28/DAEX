@@ -123,8 +123,8 @@ function looseShellWords(command: string, from: number, to: number): ShellWord[]
   return words;
 }
 
-/** `$((x / 2))`: a number, and no command. A `(` in it can be a command (`$((a) | b)`), so those with a `$(` or a quote stay out. */
-const ARITHMETIC = /\$\(\((?:\$(?!\()|[^()$`"'\\;#\n]|\((?:\$(?!\()|[^()$`"'\\;#\n])*\))*\)\)/uy;
+/** `$((x / 2))`: a number, and no command, but a `$(…)` in it is one. `$((a) | b)` is a command, and one with a quote stays out. */
+const ARITHMETIC = /\$\(\((?:\$(?!\()|[^()$`"'\\;#\n]|\$?\((?:\$(?!\()|[^()$`"'\\;#\n])*\))*\)\)/uy;
 
 function arithmeticAt(command: string, at: number): string {
   if (!command.startsWith("$((", at)) return "";
@@ -191,8 +191,9 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
     const isPartOfWord = close === "`" || command[at] === "$" && close === ")";
     if (isPartOfWord) add("", at);
     const word = isPartOfWord ? now.word : null;
+    // The shell runs a `$(…)` as a command, also in `${…}` and in an array.
     if (isPartOfWord) now.word = null;
-    open.push({ close, quote, at, word, printed: "", isText: kind.isText === true || outer?.isText === true, isCaptured: kind.isCaptured === true || outer?.isCaptured === true });
+    open.push({ close, quote, at, word, printed: "", isText: kind.isText === true || (!isPartOfWord && outer?.isText === true), isCaptured: kind.isCaptured === true || outer?.isCaptured === true });
     quote = "";
   };
   const leave = (group: OpenGroup, at: number): void => {
@@ -330,6 +331,8 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
       marks.text[at] = true;
     } else if (arithmetic) {
       add("$()", at);
+      const inner = depth < MAX_SCRIPT_DEPTH ? readPosixText(arithmetic.slice(3), false, depth + 1, "<<").words.slice(1) : looseShellWords(arithmetic, 3, arithmetic.length);
+      words.push(...inner.map((found) => ({ ...found, begin: found.begin + at + 3, end: found.end + at + 3 })));
       marks.text.fill(true, at, at + arithmetic.length);
       marks.captured.fill(true, at, at + arithmetic.length);
       at += arithmetic.length - 1;

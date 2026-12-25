@@ -507,7 +507,7 @@ describe("Cursor SDK policy", () => {
         `cd ${sub} && git log --format=%cd`, `cd ${sub} && node -e "i%=2"`, `cd ${sub} && ls packages/gl`, `cd ${sub}; ls | % { $_.Name }`,
         `cd ${sub} && docker run -v "$PWD:/app" x`, `cd ${sub} && grep -rn "pwd" src | head`, `echo "$(date "+%d")"; cd ${sub} && pwd`,
         // A search text and a commit message define no command.
-        `cd ${app} && grep -rn 'foo()' src`, `cd ${app} && git add . && git commit -m "fix: call foo() once"`, `git -C ${app} grep -n 'function foo'`, `cd ${app} && rg alias .`,
+        `cd ${app} && grep -rn 'foo()' src`, `cd ${app} && git add . && git commit -m "fix: call foo() once"`, `git -C ${app} grep -n 'function foo'`, `cd ${app} && rg alias .`, `cd ${app} && ENV=test npm test`,
         // A backslash at the line end, a comment and a here-document are of a POSIX shell only.
         ...(process.platform === "win32" ? [] : [
           `npm run build && \\\ncd ${sub}`, `# it's here\ncd ${sub} && npm test`, `cat <<E\nit's\nE\ncd ${sub} && npm test`,
@@ -553,7 +553,7 @@ describe("Cursor SDK policy", () => {
         "echo a\\ # .\\\n./notes", ": a\\\n# ;cat .\\\n./notes", "echo $(true)#\\\n ; cat .\\\n./notes", "bash <<'E'\ncat .\\\n./notes\nE",
         "echo x > \\outside", 'echo x > "out"side', "echo x > o'utsid'e", "echo x > $'\\x6futside'", "bash -c 'echo x > out'side", "b\\ash -c 'cat ../notes'",
         "cat <<'E' > f\nit's\nE\necho x > \\outside", 'cat .daex/"secrets"/key', 'cat ."./notes"',
-        "`echo x > \\outside`", "cat <<E\n`echo x > outside`\nE", "cat <<E\n'$(echo x > \\outside)'\nE", 'echo "$((echo a) | cat .\"./notes\")"',
+        "`echo x > \\outside`", "a=($(echo x > \\outside))", 'x="${y:-$(echo x > \\outside)}"', 'echo ${x:-$(echo x > "out"side)}', 'echo "$(( $(cat ../notes) + 1 ))"', "cat <<E\n`echo x > outside`\nE", "cat <<E\n'$(echo x > \\outside)'\nE", 'echo "$((echo a) | cat .\"./notes\")"',
         "rm \"$(cat <<'E'\n../notes\nE\n)\"", "bash -c \"$(cat <<'E'\necho x > \\outside\nE\n)\"", 'git commit -m "$(cat <<E\n$(cat ../notes)\nE\n)"',
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
@@ -562,7 +562,7 @@ describe("Cursor SDK policy", () => {
         "grep -rn 'a\\|b' src", "find . -name \\*.ts -exec wc -l {} \\;",
         // The output of a command is a part of the word around it.
         "git commit -m \"$(cat <<'E'\nfix: it's /api/users\nE\n)\"", 'gh pr create --body "$(cat <<E\n- GET /api/users: \\`ok\\`\nE\n)"',
-        'cat "$(git rev-parse --show-toplevel)/package.json"', 'rm -rf "$(pwd)/dist"', 'echo "$((x / 2))"',
+        'cat "$(git rev-parse --show-toplevel)/package.json"', 'rm -rf "$(pwd)/dist"', 'echo "$((x / 2))"', 'echo "$(( $(date +%s) / 60 ))"', 'echo "$(git status 2>/dev/null)"',
         // Reading it must not take longer with the square of its length.
         `cat > a.txt <<'E'\n${"-".repeat(300_000)}\nE`,
       ];
