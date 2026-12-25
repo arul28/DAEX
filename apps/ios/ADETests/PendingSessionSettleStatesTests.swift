@@ -741,6 +741,7 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
         let row = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"M1","chatId":"session-2"\#(fields)}"#.utf8))
         return edits.hear([row], openMachineKey: "m1", live: false, resting: true) { _ in copy }
       }
+      XCTAssertFalse(try hear(""), "an older computer's row says nothing of either")
       XCTAssertFalse(try hear(#","workGroup":null,"lead":null"#))
       XCTAssertTrue(edits.isEmpty)
       XCTAssertTrue(try hear(#","workGroup":null,\#(lead)"#), "a role given while the computer sleeps still shows")

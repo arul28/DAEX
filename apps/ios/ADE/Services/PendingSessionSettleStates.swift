@@ -429,7 +429,7 @@ struct AccountSessionEdits: Codable, Equatable {
         )
       }
       for field in changed where edits[row.chatId]?[field] != nil
-        || (copied.map { $0[field] != says[field] } ?? (before != nil || says[field]?.isEmpty != true)) {
+        || (copied.map { $0[field] != says[field] } ?? (before?[field] != nil || says[field]?.isEmpty != true)) {
         edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
       }
     }
