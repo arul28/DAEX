@@ -615,6 +615,7 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     await vi.advanceTimersByTimeAsync(2_000);
     expect(machineOnline(TARGET)).toBe(true);
     expect(savedCopies()).toBeUndefined();
+    expect(savedCopies(true)).toBeUndefined();
     stop();
     view.unmount();
   });

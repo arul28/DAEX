@@ -4721,6 +4721,7 @@ function savedChatsContext(): SavedChatsContext {
 let connectionSnapshotSeen = false;
 
 function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
+  const listedBefore = new Set(runtime.connections.map((connection) => connection.target.id));
   runtime.connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
   connectionSnapshotSeen = true;
   // A computer named asleep on a live connection that then dropped rests as a
@@ -4739,8 +4740,13 @@ function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
   // there, and its rows should not wait out the floor.
   probeRestingCloudComputers();
   syncCloudTurnWatch();
-  // A machine going to sleep is when its saved chats start to matter.
-  scheduleCloudSavedChatsRefresh(savedChatsContext);
+  // A machine going to sleep is when its saved chats start to matter. One that
+  // is paired here again still lists them with no connection until a read moves them.
+  const listedMachineIds = Object.keys(rootAppStoreApi.getState().crossMachineLanesByMachineId);
+  const pairedAgain = runtime.connections.some((connection) =>
+    !listedBefore.has(connection.target.id)
+    && listedMachineIds.some((machineId) => sameMachineKey(savedChatsMachineKey(machineId), cloudKeyOfConnection(connection))));
+  scheduleCloudSavedChatsRefresh(savedChatsContext, { force: pairedAgain });
   connectUnpairedRunningCloudLanes();
   // A machine that just appeared has no rows at all, so its first read has to be
   // the full one or it renders statusless until the cadence comes round. A
