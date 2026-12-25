@@ -14382,7 +14382,9 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   const provider = requireChatProvider(selected.provider) ?? "codex";
   const launchId = launchIdFlag == null ? randomUUID() : requireCliUuid(launchIdFlag, "--launch-id");
   const laneId = laneIdFlag == null ? randomUUID() : requireCliUuid(laneIdFlag, "--lane-id");
-  findChatTextFlag(args, promptTail);
+  if (findChatTextFlag(args, promptTail) === null && promptTail && standalonePositionals([...args]).length) {
+    throw new CliUsageError("Put the whole prompt after --, or in quotes before it, not in both places.");
+  }
   const explicitPrompt = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt", "--text", "--message"])
     ?? readValue(args, ["--prompt", "--text", "--message"]);
   // Read before the prompt falls back to the leftover words. The launch keeps
@@ -15103,8 +15105,9 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // `fallback show|set|clear [session]`: the verb comes first, then the session.
   const fallbackSub = sub === "fallback" || sub === "fallback-chain";
   const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
-  // `chat group -- --clear` names a group "--clear": taken off before any flag is read.
-  const literalGroupName = sub === "group" ? takeArgsAfterTerminator(args) : null;
+  // Words after `--` are text, never flags, so they come off before any flag is read:
+  // `chat group -- --clear` names a group "--clear"; `chat side s1 -- Why --end?` asks.
+  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) ? takeArgsAfterTerminator(args) : null;
   const explicitSessionId = readValue(args, ["--session", "--session-id"]);
   const sessionId =
     explicitSessionId ??
@@ -15167,13 +15170,13 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const explicitName = readValue(args, ["--name"]);
-    const words = readWorkGroupNameWords(args, literalGroupName, "chat group");
+    const words = readWorkGroupNameWords(args, literalWords, "chat group", !explicitName);
     const nameArg = explicitName ?? words;
     const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
     if (!targetSessionId) {
       throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
     }
-    if (clear || (!literalGroupName && ["clear", "none", "remove"].includes(nameArg))) {
+    if (clear || (!literalWords && ["clear", "none", "remove"].includes(nameArg))) {
       return {
         kind: "execute",
         label: "chat group clear",
@@ -15871,7 +15874,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const afterWaitFor = afterValue ? readValue(args, ["--for", "--until"]) : null;
     const attached = readChatAttachFlags(args);
     if (afterValue && attached.length) throw new CliUsageError("--attach goes with a message sent now, not with --after.");
-    const sendText = readChatMessageText(args, "message text");
+    const sendText = readChatMessageText(args, literalWords, "message text");
     const targetSession = requireValue(sessionId, "sessionId");
     if (afterValue) {
       // "Start B after A": a durable wait that sends this prompt to B once
@@ -15931,7 +15934,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     if (selectedKinds.length > 1) {
       throw new CliUsageError("Use only one of --kind, --queue, --wake, or --interrupt.");
     }
-    const messageText = readChatMessageText(args, "message text");
+    const messageText = readChatMessageText(args, literalWords, "message text");
     return {
       kind: "execute",
       label: "chat message",
@@ -15967,7 +15970,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const keep = readFlag(args, ["--continue"]);
     if (fresh && keep) throw new CliUsageError("Pass --fresh or --continue, not both.");
     const sideModelId = readValue(args, ["--model", "--model-id"]);
-    const sideText = readChatMessageText(args, "question");
+    const sideText = readChatMessageText(args, literalWords, "question");
     return {
       kind: "execute",
       label: "chat side",
@@ -15984,7 +15987,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const dispatchMode = normalizeChatSteerDispatchMode(
       readValue(args, ["--dispatch", "--dispatch-mode"]),
     );
-    const steerText = readChatMessageText(args, "message text");
+    const steerText = readChatMessageText(args, literalWords, "message text");
     return {
       kind: "execute",
       label: "chat steer",
@@ -17481,16 +17484,21 @@ function collectWorkGroupTargets(args: string[]): {
  * The group name in the words left after a command's own flags, then the words
  * after `--` as typed (`literal`: the caller takes them off before it reads any
  * flag). A flag still there is refused, never joined to the name: `groups
- * rename g1 New --tag p1` once named the group "New --tag p1".
+ * rename g1 New --tag p1` once named the group "New --tag p1". Neither is a word
+ * the command has no use for (`--name New Name`).
  */
-function readWorkGroupNameWords(args: readonly string[], literal: readonly string[] | null, command: string): string {
+function readWorkGroupNameWords(args: readonly string[], literal: readonly string[] | null, command: string, takesWords: boolean): string {
   const flag = args.find((word) => /^--?[a-z]/i.test(word))?.split("=")[0];
   if (flag) {
     throw new CliUsageError(
       `${BRAND.CLI} ${command} does not take ${flag}. Run '${BRAND.CLI} help groups' for its flags, or put a name that starts with dashes after --.`,
     );
   }
-  return [...args, ...(literal ?? [])].join(" ").trim();
+  const words = [...args, ...(literal ?? [])].join(" ").trim();
+  if (words && !takesWords) {
+    throw new CliUsageError(`${BRAND.CLI} ${command} does not take "${words}" as well. Put a name with spaces in quotes: --name "<name>".`);
+  }
+  return words;
 }
 
 function buildGroupsPlan(args: string[]): CliPlan {
@@ -17588,10 +17596,7 @@ function buildGroupsPlan(args: string[]): CliPlan {
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const explicitName = readValue(args, ["--name"]);
-    const words = readWorkGroupNameWords(args, literalName, `groups ${sub}`);
-    if (words && (explicitName || sub === "update")) {
-      throw new CliUsageError(`daex groups ${sub} does not take "${words}" as well. Put a name with spaces in quotes: --name "<name>".`);
-    }
+    const words = readWorkGroupNameWords(args, literalName, `groups ${sub}`, !explicitName && sub === "rename");
     const name = explicitName ?? words;
     if (!groupId || (!name && icon === null && color === null)) {
       throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
@@ -17717,6 +17722,7 @@ function buildPersonalSelfReportPlan(
 }
 
 function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
+  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) ? takeArgsAfterTerminator(args) : null;
   const laneId = readLaneId(args);
   if (laneId) {
     throw new CliUsageError("--personal cannot be combined with --lane.");
@@ -17898,7 +17904,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
   }
   if (sub === "send") {
     const imageUrl = readValue(args, ["--image-url"]);
-    const text = readChatMessageText(args, "message text");
+    const text = readChatMessageText(args, literalWords, "message text");
     return {
       ...base,
       label: "personal chat send",
@@ -17917,7 +17923,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
       readValue(args, ["--dispatch", "--dispatch-mode"]),
     );
     const imageUrl = readValue(args, ["--image-url"]);
-    const text = readChatMessageText(args, "message text");
+    const text = readChatMessageText(args, literalWords, "message text");
     return {
       ...base,
       label: "personal chat steer",
@@ -18262,17 +18268,16 @@ const CHAT_TEXT_FLAGS = ["--text", "--message", "--prompt"] as const;
 
 /**
  * The text flag a chat command was given, or null when its words are the text.
- * Words beside one are refused; they were dropped before. `chat send <id> Use
- * the --prompt flag` is that too: unquoted, only "flag" would arrive. Words
- * after `--` (`literal`, when the caller took them off) are never a flag.
+ * A second one, and words beside one, are refused; they were dropped before.
+ * `chat send <id> Use the --prompt flag` is that too: unquoted, only "flag"
+ * would arrive. `literal` is the words after `--`, which are never a flag.
  */
-function findChatTextFlag(args: readonly string[], literal: readonly string[] | null = null): string | null {
-  const rest = [...args];
-  const carriers: ValueCarrierFlags = new Set([...VALUE_CARRIER_FLAGS, ...CHAT_TEXT_FLAGS]);
-  const tail = takeArgsAfterTerminator(rest, carriers) ?? literal ?? [];
-  const flag = findFlagName(rest, [...CHAT_TEXT_FILE_FLAGS, ...CHAT_TEXT_FLAGS]);
+function findChatTextFlag(args: readonly string[], literal: readonly string[] | null): string | null {
+  const flag = findFlagName(args, [...CHAT_TEXT_FILE_FLAGS, ...CHAT_TEXT_FLAGS]);
   if (flag === null) return null;
-  const word = [...standalonePositionals(rest, carriers), ...tail].find((entry) => entry.trim());
+  const rest = [...args];
+  const words = [...standalonePositionals(rest, new Set([...VALUE_CARRIER_FLAGS, ...CHAT_TEXT_FLAGS])), ...(literal ?? [])];
+  const word = words.find((entry) => entry.trim());
   if (word !== undefined) {
     const before = args[args.indexOf(word) - 1];
     throw new CliUsageError(
@@ -18280,8 +18285,14 @@ function findChatTextFlag(args: readonly string[], literal: readonly string[] | 
       + "Put a message with spaces in quotes.",
     );
   }
+  readValue(rest, [flag]);
+  const second = findFlagName(rest, CHAT_TEXT_FLAGS);
+  if (second !== null) throw new CliUsageError(second === flag ? `Give ${flag} once.` : `Use ${flag} or ${second}, not both.`);
   return flag;
 }
+
+/** `chat` verbs whose words are text: they take the words after `--` as typed. */
+const CHAT_WORDS_SUBCOMMANDS: ReadonlySet<string> = new Set(["group", "send", "message", "steer", "side", "side-chat"]);
 
 /**
  * What `chat send|message|steer|side` says: a file's text, a text flag's, or
@@ -18289,12 +18300,15 @@ function findChatTextFlag(args: readonly string[], literal: readonly string[] | 
  * left becomes the text, so a file flag missing here is sent as words
  * (`chat message <id> --prompt-file brief.md` once sent just that).
  */
-function readChatMessageText(args: string[], label: string): string {
-  if (findChatTextFlag(args) === null) return requireValue(args.join(" "), label);
-  const text = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, CHAT_TEXT_FLAGS) ?? readValue(args, CHAT_TEXT_FLAGS);
-  const again = findFlagName(args, CHAT_TEXT_FLAGS);
-  if (again !== null) throw new CliUsageError(`Give the text once: ${again} came after another text flag.`);
-  return requireValue(text, label);
+function readChatMessageText(args: string[], literal: readonly string[] | null, label: string): string {
+  if (findChatTextFlag(args, literal) === null) {
+    // `use git checkout -- file.txt`, unquoted, keeps its `--`.
+    return requireValue([...args, ...(literal && args.length ? ["--"] : []), ...(literal ?? [])].join(" "), label);
+  }
+  return requireValue(
+    readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, CHAT_TEXT_FLAGS) ?? readValue(args, CHAT_TEXT_FLAGS),
+    label,
+  );
 }
 
 /**

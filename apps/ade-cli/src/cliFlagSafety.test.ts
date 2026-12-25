@@ -93,8 +93,13 @@ describe("chat text from a file", () => {
     expect(() => plan("chat", "send", "session-1", ...words)).toThrow(/or words in the command, not both/);
   });
 
-  it("sends words after -- as typed, a flag's name among them", () => {
-    expect(firstCall("chat", "send", "session-1", "--", "Fix", "the", "--prompt", "flag")).toMatchObject({ text: expect.stringContaining("Fix the --prompt flag") });
+  it.each([
+    [["--", "Fix", "the", "--prompt", "flag"], "Fix the --prompt flag"],
+    [["run", "git", "checkout", "--", "a.txt"], "run git checkout -- a.txt"],
+  ])("sends words after -- as typed: %j", (words, text) => {
+    for (const personal of [[], ["--personal"]]) {
+      expect(firstCall("chat", "send", "session-1", ...personal, ...words)).toMatchObject({ sessionId: "session-1", text });
+    }
   });
 });
 
