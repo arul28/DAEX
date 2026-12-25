@@ -372,7 +372,28 @@ export function useChatChildRoster(
       : null),
     [machineSessions, trimmedParentId],
   );
-  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, parentRow?.lead));
+  const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
+  const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
+  const targetPin: OpenProjectBinding | null = scope.binding;
+  // Hydrate the lane when the host reports omitted settled subagents OR when
+  // the open chat itself is off-page in the compact Work roster (e.g. an
+  // unpinned settled nested Lead whose settled children now stop at the Lead).
+  const offPageInCompactList = Boolean(trimmedParentId && machineSessions !== null && !parentRow);
+  const laneFetchKey = (hostSettledSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
+    ? `${targetPin.key}|${resolvedLaneId}|${parentRow ? hostSettledSubagentCount : "off-page"}`
+    : null;
+  const [laneSessionsState, setLaneSessionsState] = useState<{
+    key: string;
+    rows: TerminalSessionSummary[];
+  } | null>(null);
+  const effectiveParentRow = useMemo(
+    () => parentRow
+      ?? (laneFetchKey && laneSessionsState?.key === laneFetchKey
+        ? laneSessionsState.rows.find((session) => session.id === trimmedParentId) ?? null
+        : null),
+    [laneFetchKey, laneSessionsState, parentRow, trimmedParentId],
+  );
+  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, effectiveParentRow?.lead));
   // Subscribe to cross-machine slices ONLY when this chat is a Lead so ordinary
   // chats pay zero subscription cost.
   const crossMachineSlices = useRootAppStore((state) => (parentIsLead ? state.crossMachineLanesByMachineId : null));
@@ -393,16 +414,6 @@ export function useChatChildRoster(
       [`__bound__:${boundSlice.machineId}`]: boundSlice,
     };
   }, [boundSlice, crossMachineSlices, parentIsLead]);
-  const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
-  const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
-  const targetPin: OpenProjectBinding | null = scope.binding;
-  const laneFetchKey = hostSettledSubagentCount > 0 && resolvedLaneId && targetPin
-    ? `${targetPin.key}|${resolvedLaneId}|${hostSettledSubagentCount}`
-    : null;
-  const [laneSessionsState, setLaneSessionsState] = useState<{
-    key: string;
-    rows: TerminalSessionSummary[];
-  } | null>(null);
 
   useEffect(() => {
     if (!laneFetchKey || !resolvedLaneId || !targetPin) {

@@ -434,6 +434,17 @@ export async function rescueTruncatedSubagentParents(
     target.set(parentId, childLaneId);
   };
 
+  const enqueueAttachedChatParent = (
+    target: Map<string, string>,
+    session: TerminalSessionSummary,
+  ) => {
+    if (isChatToolType(session.toolType) || session.settledAt) return;
+    const chatParentId = session.chatSessionId?.trim() ?? "";
+    if (!chatParentId || sessionById.has(chatParentId) || visitedParentIds.has(chatParentId) || target.has(chatParentId)) return;
+    if (parseForeignCallerSessionId(chatParentId)) return;
+    target.set(chatParentId, session.laneId);
+  };
+
   let frontier = new Map<string, string>();
   for (const session of sessions) {
     const chat = chatById.get(session.id);
@@ -443,6 +454,7 @@ export async function rescueTruncatedSubagentParents(
       chat?.orchestrationParentSessionId ?? session.orchestrationParentSessionId,
       session.laneId,
     );
+    enqueueAttachedChatParent(frontier, session);
   }
   if (frontier.size === 0) return { sessions, allChats };
 
@@ -532,7 +544,8 @@ export async function rescueTruncatedSubagentParents(
   const newestChildByRescuedParent = new Map<string, TerminalSessionSummary>();
   for (const row of nextSessions) {
     const chat = chatById.get(row.id);
-    const parentId = (chat?.orchestrationParentSessionId ?? row.orchestrationParentSessionId)?.trim();
+    const parentId = (chat?.orchestrationParentSessionId ?? row.orchestrationParentSessionId)?.trim()
+      || (!isChatToolType(row.toolType) ? row.chatSessionId?.trim() : "");
     if (!parentId || !sessionById.has(parentId)) continue;
     protectedIds.add(parentId);
     if (rescuedIds.has(parentId)) {

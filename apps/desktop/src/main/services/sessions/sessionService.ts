@@ -633,6 +633,31 @@ export function createSessionService({
     return true;
   };
 
+  /**
+   * Notify same-lane ancestor chats when a nested child's Lead or pinned-Lead
+   * state changes so cached `settledSubagentCount` badges refresh in place.
+   */
+  const emitAncestorSubagentCountChanges = (sessionId: string, laneId: string): void => {
+    const visited = new Set<string>([sessionId]);
+    let currentId = sessionId;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const link = db.get<{ parentId: string | null; parentLaneId: string | null }>(
+        `select sl.orchestration_parent_session_id as parentId, p.lane_id as parentLaneId
+           from session_spawn_lineage sl
+           join terminal_sessions p on p.id = sl.orchestration_parent_session_id
+          where sl.session_id = ?
+            and sl.spawn_kind = 'subagent'
+            and p.archived_at is null`,
+        [currentId],
+      );
+      const parentId = link?.parentId?.trim() ?? "";
+      if (!parentId || link?.parentLaneId !== laneId || visited.has(parentId)) break;
+      visited.add(parentId);
+      emitChanged({ sessionId: parentId, reason: "meta-updated" });
+      currentId = parentId;
+    }
+  };
+
   const writeLeadJson = (id: string, lead: SessionLeadConfig | null): void => {
     const serialized = serializeSessionLeadConfig(lead);
     mutateSessionMeta(id, (targetId) => {
@@ -2887,6 +2912,14 @@ export function createSessionService({
         params.push(sessionId);
         db.run(`update terminal_sessions set ${sets.join(", ")} where id = ?`, params);
         emitChanged({ sessionId, reason: "meta-updated" });
+        if (
+          typeof args.pinned === "boolean"
+          && currentSession
+          && currentSession.pinned !== args.pinned
+          && Boolean(currentSession.lead)
+        ) {
+          emitAncestorSubagentCountChanges(sessionId, currentSession.laneId);
+        }
       }
 
       const updated = this.get(sessionId);
@@ -3634,6 +3667,9 @@ export function createSessionService({
       const existing = this.get(trimmed);
       if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
       writeLeadJson(existing.id, normalized);
+      if (Boolean(existing.lead) !== Boolean(normalized)) {
+        emitAncestorSubagentCountChanges(existing.id, existing.laneId);
+      }
       return this.get(existing.id);
     },
 
