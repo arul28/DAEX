@@ -105,7 +105,10 @@ async function setupRunnerHarness() {
 
 describe("borrowed DAEX Cloud runners (kind: runner)", () => {
   it("creates, projects on /cloud/instances, and reuses a per-chat runner", async () => {
-    const { creates, send } = await setupRunnerHarness();
+    const { db, creates, send } = await setupRunnerHarness();
+    // A lane of this repository needed 12 GB before: its runner starts there, not at 4 GB.
+    await db.DB.prepare("insert into cloud_repo_disks (user_id, project_origin, setup_key, disk_gb, launch_id, recorded_at) values (?, ?, 'template-1', 12, 'earlier', ?)")
+      .bind(OWNER, ORIGIN, Date.now()).run();
     const made = await send("POST", "/cloud/launches", {
       launchId: LAUNCH,
       kind: "runner",
@@ -124,7 +127,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       runner: expect.objectContaining({ chatSessionId: CHAT, projectOrigin: ORIGIN, os: "linux", sizeId: "medium" }),
     }));
     expect(creates[0]).toEqual(expect.objectContaining({
-      resources: expect.objectContaining({ cpu: 4, memory: 8 }),
+      resources: expect.objectContaining({ cpu: 4, memory: 8, disk: 12 }),
       env: expect.objectContaining({ ADE_CLOUD_RUNNER_CHAT_ID: CHAT, ADE_LAUNCH_ID: LAUNCH }),
       metadata: expect.objectContaining({ ade_runner_chat_id: CHAT, ade_runner_project_origin: ORIGIN }),
     }));

@@ -859,14 +859,16 @@ async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLau
 
 /**
  * The disk this repository's setup (same account, origin and lane template)
- * grew its computer to within `CLOUD_AUTO_SIZE_MEMORY_MS`, or null. A read
- * that fails (the table not there yet) is null: the launch starts at 4 GB.
+ * grew its computer to within `CLOUD_AUTO_SIZE_MEMORY_MS`, or null. With no
+ * `setupKey` (a chat's runner, which has no lane template), the most any of
+ * its setups needed. A read that fails (the table not there yet) is null: the
+ * launch starts at 4 GB.
  */
-async function rememberedSetupDiskGb(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<number | null> {
+async function rememberedSetupDiskGb(env: CloudEnv, userId: string, origin: string, setupKey: string | null, now: number): Promise<number | null> {
   try {
     const row = await env.DB.prepare(`
-      select max(disk_gb) as disk_gb from cloud_repo_disks where user_id = ? and project_origin in (select value from json_each(?)) and setup_key = ? and recorded_at > ?
-    `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, parsed.project.origin)), setupKeyOf(parsed), now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ disk_gb: number | null }>();
+      select max(disk_gb) as disk_gb from cloud_repo_disks where user_id = ? and project_origin in (select value from json_each(?)) and (? is null or setup_key = ?) and recorded_at > ?
+    `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, origin)), setupKey, setupKey, now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ disk_gb: number | null }>();
     return typeof row?.disk_gb === "number" ? row.disk_gb : null;
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_disk_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -1463,7 +1465,7 @@ export async function startServerLaunch(
   const outcome = await deps.createComputer(userId, deps.provider, {
     ...(adProof ? { adProof } : {}),
     // The disk this repository's setup needed before: no fill, restart and setup again.
-    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed, now),
+    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed.project.origin, setupKeyOf(parsed), now),
     ...(resolvedSnapshot
       ? {
         repoSnapshot: {
@@ -2229,6 +2231,8 @@ async function handleRunnerStart(
     ...(adProof ? { adProof } : {}),
     ...(isMac ? { mac: true } : {}),
     runner: { chatId: chatSessionId, projectOrigin },
+    // As for a lane: the disk this repository needed before, so its files and packages fit from the start.
+    setupDiskGb: projectOrigin ? await rememberedSetupDiskGb(env, userId, projectOrigin, null, now) : null,
     ...(resolvedSnapshot
       ? {
         repoSnapshot: {

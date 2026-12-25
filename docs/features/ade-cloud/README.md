@@ -2386,7 +2386,7 @@ A local chat can keep its agent running on the person's own machine while offloa
 
 - **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
 - **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
-- **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
+- **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **UI & Pricing v3 ads:** The borrowing local chat renders one chat-header DAEX Cloud pill + `CloudMachineCard` per live runner (`CloudLaneHeaderButton` via `useCloudRunnersForChat`), streams live tools inside the Work tools pane (`workToolCatalog.ts`), and receives Pricing v3 in-chat ad proofs (`adProof.ts` + `useActiveCloudRunnerForChat`) and bottom-left sidebar renewals (`sponsoredCards.ts`) only while a runner is awake/starting.
 
 ### A new lane
@@ -2802,6 +2802,13 @@ Cloud computers update themselves (image and DAEX) on wake when resting
 (`reason: "idle"`, `GET /cloud/instances/:id/update-check` before sleeping in
 the keep-awake loop). Only a tested image (`auto_update_<channel>`) is used
 automatically; a computer follows the track of the app that made it.
+A computer that a chat's timer always keeps awake reaches neither of the two, so
+the server gives it the idle update (`updateKeptAwakeByTimer` in `cron.ts`): after
+6 hours awake with no agent at work, when the computer itself says that only a
+timer keeps it awake and no question waits for the person. A person's use, a queued
+message, a move or a disk that grows puts it off. The update's free minutes of a day
+are written before that day's reconcile (`recordEndedFreeWindow`), also while the
+computer stays awake.
 While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
 Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
@@ -2963,7 +2970,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   or update waits for a watched terminal as for a running command. On macOS
   DAEX Cloud Macs, `procForeground.ts` parses `/bin/ps` (`tpgid`/`pgid` and
   child processes) so idle shells at their prompt report `atPrompt: true`
-  instead of staying busy for 60 minutes. Consecutive `readBusy()` errors are
+  instead of staying busy for 60 minutes. A terminal whose own process is one
+  command (`daex shell start --machine cloud -- npm test`) has no prompt and is
+  busy until it ends, or for 60 silent minutes (`isOneCommand`). Consecutive `readBusy()` errors are
   capped at 3 (`CLOUD_READ_BUSY_MAX_CONSECUTIVE_ERRORS`) and unreadable Cloud
   iPhone checks are capped at 5 minutes (`awakeUnreadableSince`) so broken
   readers cannot hold a computer billing indefinitely.

@@ -18,26 +18,49 @@ export type GitHubPrIssueReference = {
   closeOnMerge: boolean;
 };
 
+export type EnsureGitHubPrReferenceOptions = {
+  preserveExisting?: boolean;
+  /** Repository of the PR itself. Bare `#N` only matches issues in this repository. */
+  targetRepo?: { owner: string; name: string };
+};
+
 export function ensureGitHubPrReference(
   body: string,
   issue: LaneGitHubIssue,
   closeOnMerge: boolean,
-  options: { preserveExisting?: boolean } = {},
+  options: EnsureGitHubPrReferenceOptions = {},
 ): string {
   const reference = buildGitHubPrReference(issue, closeOnMerge);
   const identifier = escapeRegExp(githubIssueIdentifier(issue));
-  const numberOnly = escapeRegExp(`#${issue.number}`);
-  const supportedLineRe = new RegExp(
-    `^(?:Refs|Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+(?:${identifier}|${numberOnly})\\s*$`,
-    "im",
+  const sameRepo = !options.targetRepo
+    || (issue.owner.toLowerCase() === options.targetRepo.owner.toLowerCase()
+      && issue.repo.toLowerCase() === options.targetRepo.name.toLowerCase());
+  const issuePattern = sameRepo
+    ? `(?:${identifier}|${escapeRegExp(`#${issue.number}`)})`
+    : identifier;
+  const closingLineRe = new RegExp(
+    `^(?:Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+${issuePattern}[ \\t]*$`,
+    "gim",
   );
-  if (supportedLineRe.test(body)) {
-    return options.preserveExisting === false
-      ? body.replace(supportedLineRe, reference)
-      : body;
+  const refsLineRe = new RegExp(
+    `^Refs\\s+${issuePattern}[ \\t]*$`,
+    "gim",
+  );
+  const matchedClosing = closingLineRe.test(body);
+  closingLineRe.lastIndex = 0;
+  const matchedRefs = !matchedClosing && refsLineRe.test(body);
+  refsLineRe.lastIndex = 0;
+  if (matchedClosing || matchedRefs) {
+    // Preserve an explicit closing keyword (e.g. `Fixes #123` for a same-repo
+    // issue or `Fixes owner/repo#123`) when the closing polarity already matches
+    // `closeOnMerge`; only rewrite when switching between closing and `Refs`.
+    if (options.preserveExisting !== false || matchedClosing === closeOnMerge) {
+      return body;
+    }
+    return body.replace(matchedClosing ? closingLineRe : refsLineRe, reference);
   }
   const knownMagicRe = new RegExp(
-    `\\b(?:Refs|Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+(?:${identifier}|${numberOnly})\\b`,
+    `\\b(?:Refs|Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+${issuePattern}\\b`,
     "i",
   );
   if (knownMagicRe.test(body)) return body;
@@ -62,7 +85,7 @@ export function dedupeGitHubPrIssueReferences(
 export function ensureGitHubPrReferences(
   body: string,
   references: GitHubPrIssueReference[],
-  options: { preserveExisting?: boolean } = {},
+  options: EnsureGitHubPrReferenceOptions = {},
 ): string {
   const deduped = dedupeGitHubPrIssueReferences(references);
   let next = body;

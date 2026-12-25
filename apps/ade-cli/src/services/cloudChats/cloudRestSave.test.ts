@@ -946,4 +946,109 @@ describe("createCloudRestSave PR wakes", () => {
       ROUTINE_EVENT_NUMBERS_MAX + 5,
     ]);
   });
+
+  it("uploads spawnKind and chatSessionId on saved CLI subagents and attached shells and re-saves when lineage changes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-nesting-"));
+    try {
+      const sessions = [
+        {
+          id: "cli-sub-1",
+          laneId: "lane-1",
+          laneName: "feature",
+          tracked: true,
+          transcriptPath: path.join(dir, "cli-sub-1.log"),
+          toolType: "codex",
+          title: "impl:sweep",
+          status: "completed",
+          startedAt: "2026-12-24T10:00:00.000Z",
+          lastActivityAt: "2026-12-24T10:01:00.000Z",
+          orchestrationParentSessionId: "chat-parent-1",
+          spawnKind: "subagent" as "subagent" | "peer",
+          chatSessionId: null as string | null,
+        },
+        {
+          id: "shell-1",
+          laneId: "lane-1",
+          laneName: "feature",
+          tracked: true,
+          transcriptPath: path.join(dir, "shell-1.log"),
+          toolType: "shell",
+          title: "Shell",
+          status: "completed",
+          startedAt: "2026-12-24T10:00:00.000Z",
+          lastActivityAt: "2026-12-24T10:01:00.000Z",
+          orchestrationParentSessionId: null as string | null,
+          spawnKind: null as "subagent" | "peer" | null,
+          chatSessionId: "chat-parent-1",
+        },
+      ];
+      const runtime = {
+        projectId: "project-1",
+        projectRoot: dir,
+        sessionService: {
+          list: () => sessions,
+          get: (id: string) => sessions.find((entry) => entry.id === id) ?? null,
+        },
+        laneService: {
+          list: async () => [{ id: "lane-1", name: "feature", color: "#3b82f6", worktreePath: null }],
+        },
+        ptyService: {
+          getTranscriptWindow: () => ({ endOffset: 12 }),
+          terminalSnapshotPath: (id: string) => path.join(dir, `${id}.snap.json`),
+          readTranscriptTail: async () => "finished cleanly\n",
+        },
+      } as unknown as AdeRuntime;
+
+      const uploads: Array<{ sessionId: string; row: Record<string, unknown> }> = [];
+      const api = {
+        putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: { row: Record<string, unknown> }) => {
+          uploads.push({ sessionId, row: payload.row });
+          return { ok: true };
+        }),
+      } as unknown as CloudApiClient;
+
+      const saver = createCloudRestSave({
+        adeHome: dir,
+        instanceId: "inst-1",
+        logger: { info: () => {}, warn: () => {} },
+        api: async () => api,
+        machineKey: () => "mk-1",
+        openRuntimes: async () => [{ projectId: "project-1", runtime }],
+        flushChats: async () => ({}) as CloudChatUploadPendingResult,
+        accountUserId: () => null,
+      });
+
+      const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      await run();
+      expect(uploads).toHaveLength(2);
+      expect(uploads.find((u) => u.sessionId === "cli-sub-1")?.row).toMatchObject({
+        kind: "cli",
+        parentChatId: "chat-parent-1",
+        spawnKind: "subagent",
+        chatSessionId: null,
+      });
+      expect(uploads.find((u) => u.sessionId === "shell-1")?.row).toMatchObject({
+        kind: "shell",
+        parentChatId: null,
+        spawnKind: null,
+        chatSessionId: "chat-parent-1",
+      });
+
+      // Unchanged state skips re-upload.
+      uploads.length = 0;
+      await run();
+      expect(uploads).toHaveLength(0);
+
+      // Changing spawnKind updates the mark and re-uploads that session.
+      sessions[0]!.spawnKind = "peer";
+      await run();
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0]).toMatchObject({
+        sessionId: "cli-sub-1",
+        row: { spawnKind: "peer", parentChatId: "chat-parent-1" },
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

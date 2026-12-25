@@ -1,4 +1,5 @@
 export { ProjectChanges } from "./accountProjects/changes";
+import { waitUntil as runtimeWaitUntil } from "cloudflare:workers";
 import { gitProxy, isGitProxyRequest } from "./artifacts/gitProxy";
 import { runHostedRepoCleanupCron } from "./artifacts/cleanup";
 import { pruneUnverifiedSpend } from "./cloud/unverifiedBackstop";
@@ -10,6 +11,7 @@ import { BlockLookupUnavailable } from "./cloud/blocks";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
+import { holdAnalyticsWith } from "./cloud/analytics";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
 import { lookForRules } from "./cloud/upstream";
@@ -97,6 +99,8 @@ type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDev
   & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
+
+holdAnalyticsWith(runtimeWaitUntil);
 
 const CLEANUP_MONITOR_SLUG = "account-directory-cleanup";
 const CLEANUP_MONITOR_CONFIG = {

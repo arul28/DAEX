@@ -803,7 +803,10 @@ under 5 minutes after the last; a 6-hour gap starts a new streak and a reply,
 the person's Run now or un-pausing clears it (an agent's Run now does not).
 A recurring cron whose runs are at least 5 minutes apart (5-minute, hourly,
 daily) never counts toward the 120 (`isSteadyRecurringCron`); one-shot and
-`loop` wakes do. Into a scout thread, scheduled wakes also follow the CTO's
+`loop` wakes do. A cron whose chat refuses 12 runs in a row before a turn starts
+(`MAX_REFUSED_CRON_RUNS`: a model that takes no scheduled runs, a provider signed
+out) pauses the same way, with the last reason in its row: no turn exists that
+could stop it, and its timer would keep a cloud computer awake. Into a scout thread, scheduled wakes also follow the CTO's
 [unattended wake chain](../cto/README.md#unattended-wake-chain): while that
 chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and no
 retry timer, and the person's next message there lifts it

@@ -209,8 +209,11 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 - A DAEX Cloud computer that one busy reason kept awake for 3 hours
   (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
   and one with `ended: true` when the reason stops, with `reason`, `since`,
-  `minutes` and `otherReasons`. Only DAEX's own reason names: never a command,
-  a path or an id, and a name it does not know is written as `other`. A sleep
+  `minutes` and `otherReasons`. For `in_use` it adds `uses`: the three calls
+  that came most and how often (`chat.sendMessage 40`; `hold.<reason>` is DAEX's
+  own work there, such as a clone). Only DAEX's own names:
+  never a command, a path, an id or a call's arguments, and a reason it does
+  not know is written as `other`. A sleep
   or a restart of the brain starts the count again; a restart writes no end
   line.
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,
@@ -701,7 +704,16 @@ in never resets the daily quota.
 
 Some facts happen on a server, so the account-directory Worker records them
 itself, on the account's `ade_user_…` distinct id with uuids derived from the
-account (so retries dedupe):
+account (so retries dedupe).
+
+Every event `src/cloud/analytics.ts` sends about an account carries
+`is_internal`: `true` when the account's Clerk private or public metadata holds
+`ade_internal: true` (the sign-up's rule, `hasInternalFlag`), else `false`. The
+Worker reads it from Clerk as it sends and keeps an answer up to 10 minutes. An
+event about the server itself, or one sent while Clerk gave no answer, goes
+without it, so the dashboards still count it.
+
+The events:
 
 - `ade_signed_up` and `ade_account_deleted` from Clerk's `user.created` /
   `user.deleted` webhook (`apps/account-directory/src/signupAnalytics.ts`,

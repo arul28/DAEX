@@ -279,10 +279,13 @@ them in PostHog and update this list in the same branch.
   `Analytics reconcile` workflow keeps the list and the `is_internal` person
   flag in sync (`reconcile-signups.mjs --sync-internal`, which needs the
   `POSTHOG_INTERNAL_SYNC_API_KEY` secret). After you flag a new account in
-  Clerk, run that workflow by hand. The sync only adds; take an id off the list
-  in PostHog. Like every transformation, it does not mark events ingested
-  before an id was on the list (the owner's accounts: before 2026-11-05 07:00
-  UTC).
+  Clerk, run that workflow by hand: only the account server's cloud events
+  (`cloud/analytics.ts`) pick the flag up without it, within 10 minutes. An
+  account Apple's reviewers sign in to needs the flag too: their app events say
+  `review_context: app_review`, but the server cannot see that. The sync only
+  adds; take an id off the list in PostHog. Like every transformation, it does
+  not mark events ingested before an id was on the list (the owner's accounts:
+  before 2026-11-05 07:00 UTC).
 - **Self-driving** (reports only, PR generation off, nothing starts on its
   own): connected to `arul28/DAEX`. The destination "Self-driving reports →
   Linear (ADE)" files each surfaced `$scout_report_emitted` of priority P0–P2

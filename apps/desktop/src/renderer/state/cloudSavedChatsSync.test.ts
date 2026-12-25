@@ -7,7 +7,9 @@ import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark } from "./cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, settleSavedCloudChats } from "./cloudSavedSessionEdits";
-import { replaceSavedChatLocations } from "./cloudSavedChats";
+import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
+import { replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
+import { savedTerminalSession } from "./cloudSavedTerminals";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
 import { useCloudMachines, watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
@@ -513,5 +515,73 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect((outcome as PartialSavedChatsSettleError).changed).toEqual(ids.slice(0, 200));
     expect((outcome as PartialSavedChatsSettleError).failed).toEqual(ids.slice(200));
     expect(settle).toHaveBeenCalledTimes(2);
+  });
+
+  it("nests sleeping lane CLI subagents and attached shells under their parent saved chat", () => {
+    const parentChat = savedChatSession({
+      machineKey: "key-asleep",
+      chatId: "chat-parent-1",
+      instanceId: "inst-1",
+      title: "Coordinator",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      provider: "claude",
+      model: "claude-opus-5-6",
+      toolType: "claude-chat",
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      projectRoot: "/repo",
+      parentChatId: null,
+      status: "completed",
+      lastActivityAt: "2026-12-24T10:00:00.000Z",
+      lastSeq: 1,
+      updatedAt: Date.parse("2026-12-24T10:00:00.000Z"),
+    }, false, true);
+    const cliSubagent = savedTerminalSession({
+      machineKey: "key-asleep",
+      sessionId: "cli-sub-1",
+      instanceId: "inst-1",
+      kind: "cli",
+      title: "impl:fix",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      toolType: "codex",
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      parentChatId: "chat-parent-1",
+      spawnKind: "subagent",
+      chatSessionId: null,
+      status: "exited",
+      lastActivityAt: "2026-12-24T10:01:00.000Z",
+      lineCount: 10,
+      bytes: 200,
+      updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
+    });
+    const attachedShell = savedTerminalSession({
+      machineKey: "key-asleep",
+      sessionId: "shell-1",
+      instanceId: "inst-1",
+      kind: "shell",
+      title: "Shell",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      toolType: null,
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      parentChatId: null,
+      spawnKind: null,
+      chatSessionId: "chat-parent-1",
+      status: "exited",
+      lastActivityAt: "2026-12-24T10:01:00.000Z",
+      lineCount: 5,
+      bytes: 100,
+      updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
+    });
+
+    const nesting = buildWorkNesting([parentChat, cliSubagent, attachedShell], { nestSubagents: true });
+    expect(nesting.excludedTopLevelIds.has(cliSubagent.id)).toBe(true);
+    expect(nesting.excludedTopLevelIds.has(attachedShell.id)).toBe(true);
+    expect(nesting.excludedTopLevelIds.has(parentChat.id)).toBe(false);
+    expect(nesting.subagentsByParentId.get(parentChat.id)?.map((s) => s.id)).toEqual([cliSubagent.id]);
   });
 });

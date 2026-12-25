@@ -213,6 +213,33 @@ final class MacDesktopStreamContractTests: XCTestCase {
     XCTAssertEqual(macDesktopLeaseLine(status.lease), "Agent driving · Fix the header")
   }
 
+  /// The host sends `null` for the picture when it captured none. The rest of
+  /// the reply still counts: one strict field must not fail the whole answer.
+  func testAnObservationWithoutAPictureStillDecodes() throws {
+    func reply(_ screenshotPath: String) throws -> LiveInspectMacDesktopReply.Observation {
+      try JSONDecoder().decode(LiveInspectMacDesktopReply.self, from: Data(#"""
+      { "observation": {
+          "id": "obs-1", "laneId": "lane-1", "capturedAt": "2026-12-23T11:29:13.000Z", "screenshotPath": \#(screenshotPath),
+          "display": { "width": 2560, "height": 1440, "scale": 2, "originX": 0, "originY": 0 },
+          "windows": [{ "id": 11, "appName": "Safari", "title": "Example" }],
+          "elements": [{ "index": 3, "role": "AXButton", "subrole": null, "title": "Save", "label": null, "value": null,
+                         "identifier": null, "enabled": true, "focused": false,
+                         "frame": { "x": 10, "y": 20, "width": 80, "height": 24 } }],
+          "elementCount": 1, "truncated": false, "truncatedReason": null, "caption": null } }
+      """#.utf8)).observation
+    }
+    let bare = try reply("null")
+    XCTAssertNil(bare.screenshotPath)
+    XCTAssertEqual(bare.elements.map(\.title), ["Save"])
+    XCTAssertEqual(try reply(#""/obs/lane-1/a.png""#).screenshotPath, "/obs/lane-1/a.png")
+
+    let state = try JSONDecoder().decode(WorkToolsMacDesktopState.self, from: Data(
+      #"{"supported":true,"lastObservation":{"id":"obs-1","capturedAt":"x","caption":"Saved","screenshotPath":null}}"#.utf8))
+    XCTAssertTrue(state.supported)
+    XCTAssertNil(state.lastObservation?.screenshotPath)
+    XCTAssertEqual(state.lastObservation?.caption, "Saved")
+  }
+
   func testStopResultDecodesOlderAndNewerHostShapes() throws {
     let older = try JSONDecoder().decode(
       MacDesktopStopResult.self,
