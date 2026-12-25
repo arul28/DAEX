@@ -735,8 +735,9 @@ although it is an ordinary folder of the project (its `config` can name a progra
 checkout, where `git blame` opens the files that its options name. An unquoted `^` or `#`
 (`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`).
 A `cd` in a POSIX shell must name a real folder from where the shell then is, because
-`CDPATH` can name another one. It is also refused when a `CDPATH` that DAEX passes on has the
-same folder in an earlier place. One that only a shell profile sets is not seen. After `ls && cd a; cd b` the shell can be in two folders, and
+`CDPATH` can name another one. When a `CDPATH` that DAEX passes on
+does not start with the shell's own folder, only a place that starts with `/`, `./` or `../`
+passes. A `CDPATH` that only a shell profile sets is not seen. After `ls && cd a; cd b` the shell can be in two folders, and
 `b` must be in both.
 `rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
 no pattern, so `rg` is refused when such a file is a link into the data folder: in or above

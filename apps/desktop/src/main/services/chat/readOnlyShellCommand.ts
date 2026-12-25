@@ -684,15 +684,12 @@ function placesIn(words: string[]): string[] {
 }
 
 /**
- * Whether `cd` finds this place in a folder of `CDPATH` before it looks in the
- * one where the shell is. The shells of agents get the variable from DAEX.
+ * Whether `cd` looks for this place in a folder of `CDPATH` before the one where
+ * the shell is. The shells of agents get the variable from DAEX. `sh` on macOS
+ * does not move at all when no entry has the folder.
  */
-function foundElsewhere(folder: string, place: string, disk: ShellFolders): boolean {
-  if (/^\.{0,2}(\/|$)/.test(place)) return false;
-  const entries = (process.env.CDPATH ?? "").split(":");
-  const here = entries.findIndex((entry) => /^(\.\/*)?$/.test(entry));
-  const before = entries.slice(0, here < 0 ? undefined : here);
-  return before.some((entry) => disk.from([folder], `${entry}/${place}`)?.some((found) => disk.isFolder(found, ".")) ?? true);
+function searchesElsewhereFirst(place: string): boolean {
+  return !/^(\/|\.{1,2}(\/|$))/.test(place) && !/^(\.\/*)?(:|$)/.test(process.env.CDPATH ?? "");
 }
 
 /**
@@ -729,7 +726,7 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     let current = words.joined === "&&" ? worked : words.joined === "||" && failed.length > 0 ? failed : union(worked, failed);
     let surelyMoves = false;
     if (movesShell && dialect === "bash") {
-      if (args[0] !== undefined && !current.every((folder) => disk.isFolder(folder, args[0]!) && !foundElsewhere(folder, args[0]!, disk))) return true;
+      if (args[0] !== undefined && (searchesElsewhereFirst(args[0]) || !current.every((folder) => disk.isFolder(folder, args[0]!)))) return true;
       // Bash runs each part of a pipe in a shell of its own, and macOS has a program `CD` that moves no shell.
       surelyMoves = args[0] !== undefined && words[0]!.text === "cd" && !words.piped && !segments[index + 1]?.piped;
       const next = surelyMoves ? disk.from(current, args[0]!) : disk.afterCd(current, args[0]);
