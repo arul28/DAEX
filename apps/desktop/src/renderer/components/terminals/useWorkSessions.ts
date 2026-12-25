@@ -51,7 +51,6 @@ import {
   invalidateSessionListCache,
   listSessionsCached,
   patchSessionListCacheRow,
-  patchSessionListCacheWorkGroups,
   removeSessionListCacheRow,
   setSessionWorkGroups,
   withSessionWorkGroups,
@@ -132,6 +131,7 @@ import {
   applyHeldWorkGroup,
   createWorkGroupWriter,
   holdWorkGroups,
+  keepWorkGroups,
   machineOutsideTab,
   workGroupWriteOrigin,
   type HeldWorkGroup,
@@ -2092,19 +2092,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   appStoreRef.current = appStore;
   const [workGroupWriter] = useState(() => createWorkGroupWriter({
     tab: () => workGroupWriteOrigin(appStoreRef.current.getState()),
-    keepTabRows: (changes, { projectStateKey: key, binding }) => {
-      patchSessionListCacheWorkGroups(binding, key, changes);
-      // The root store keeps the list of a tab that was dropped from memory.
-      for (const store of new Set([appStoreRef.current, rootAppStoreApi])) {
-        store.setState((prev) => {
-          const rows = key ? prev.sessionsCacheByProject[key] : undefined;
-          const next = rows && withSessionWorkGroups(rows, changes);
-          return !key || !next || next === rows
-            ? prev
-            : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
-        });
-      }
-    },
+    keepTabRows: (changes, owner) => keepWorkGroups(appStoreRef.current, changes, owner),
     showTabRows: (changes, state) => {
       holdWorkGroups(pendingWorkGroupsRef.current, changes, state, Date.now());
       setSessionWorkGroups(hydratedLocalSessionsRef.current, changes);
@@ -2120,6 +2108,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
     },
   }));
+  useEffect(() => workGroupWriter.attach(), [workGroupWriter]);
 
   /** The chats of a group change once each, with the group their row shows and the one it gets. */
   const workGroupTargets = useCallback(

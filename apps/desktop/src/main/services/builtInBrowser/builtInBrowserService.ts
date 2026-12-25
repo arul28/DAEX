@@ -908,6 +908,8 @@ type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {
   waiters: Set<(outcome: { endedBy: BuiltInBrowserHandoffEndedBy; durationMs: number }) => void>;
   /** The person loaded a page here or kept the tab: with no hand-back it stays theirs. */
   takenByPerson: boolean;
+  /** Windows opened since from this tab, or from one of them: the sign-in goes on there. */
+  popups: Set<BrowserTabState>;
 };
 
 type BrowserPendingNetworkRequest = {
@@ -3178,6 +3180,9 @@ function createBuiltInBrowserWindowService(args: {
     !tab.ownerChatSessionId && !tab.ownerLaneId
     && !tab.handoff?.previousOwner.chatSessionId && !tab.handoff?.previousOwner.laneId;
   const outsideAppWorksIn = (tab: BrowserTabState): boolean => outsideAppTabs.has(tab) && isHeldByNoAgent(tab);
+  /** The sign-in under way on this tab, or on the tab that opened this one for it. */
+  const signInOn = (tab: BrowserTabState): BrowserTabHandoffState | null =>
+    tab.handoff ?? tabs.find((entry) => entry.handoff?.popups.has(tab))?.handoff ?? null;
   /** One no person used either, so the app may load over it. */
   const isOutsideAppTab = (tab: BrowserTabState): boolean => outsideAppWorksIn(tab) && !tab.keptByPerson;
   /** The tab an outside app last opened, loaded or switched to, until the person sends it elsewhere. */
@@ -3219,7 +3224,7 @@ function createBuiltInBrowserWindowService(args: {
     const front = activeTab();
     if (!front) return true;
     // The person signs in there, also when the agent asked for it.
-    if (front.handoff) return false;
+    if (signInOn(front)) return false;
     const outside = isOutsideAppCall(input);
     if (outside && input.openPanel === true) return true;
     return (outside ? isOutsideAppTab(front) : isAgentWorkTab(front) && tabMatchesOwnerInput(front, input))
@@ -3711,7 +3716,7 @@ function createBuiltInBrowserWindowService(args: {
     // that opportunistically renew a lease (status, session listing) must not
     // quietly re-issue one here, or the pane would flip back to "agent owns
     // this tab" while the human is still typing their password into it.
-    if (tab.handoff) return false;
+    if (signInOn(tab)) return false;
     const laneId = stringOrNull(input.laneId);
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return false;
@@ -3792,8 +3797,10 @@ function createBuiltInBrowserWindowService(args: {
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
     to.keptByPerson = from.keptByPerson;
-    to.ownerMayReplace = from.ownerMayReplace;
-    if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
+    // A window opened during a sign-in is the person's, also once its time ran out.
+    const signingIn = signInOn(from) !== null;
+    to.ownerMayReplace = from.ownerMayReplace && !signingIn;
+    if (outsideAppTabs.has(from) && !signingIn) outsideAppTabs.add(to);
   };
 
   /**
@@ -3871,8 +3878,9 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     input: BrowserCaller = {},
   ): void => {
-    if (!tab.handoff || isPersonCall(input)) return;
-    throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason, tab.handoff.expiresAt);
+    if (isPersonCall(input)) return;
+    const signIn = signInOn(tab);
+    if (signIn) throw new BuiltInBrowserHandoffActiveError(tab.id, signIn.reason, signIn.expiresAt);
   };
 
   /** The page a tab is on, a sleeping tab's remembered one included. */
@@ -3915,7 +3923,7 @@ function createBuiltInBrowserWindowService(args: {
     if (tab.sleeping || wc.isDestroyed() || tab.isolation) return true;
     if (tab.id === activeTabId || tab.agentActionsInFlight > 0) return true;
     if (Date.now() - tab.lastUsedAtMs < TAB_SLEEP_AFTER_MS) return true;
-    if (tab.handoff || tab.recording || tab.emulation || tab.devToolsMode || tab.networkLoggingEnabled) return true;
+    if (signInOn(tab) || tab.recording || tab.emulation || tab.devToolsMode || tab.networkLoggingEnabled) return true;
     if (keepRenderingTabs.has(tab.id) || tabCapabilities.hasPreviewWatchers(tab.id)) return true;
     if ((captureHoldCounts.get(tab.id) ?? 0) > 0) return true;
     if (wc.isLoading() || wc.isCurrentlyAudible() || BACKGROUND_AUDIO_WEB_CONTENTS.has(wc)) return true;
@@ -5724,15 +5732,18 @@ function createBuiltInBrowserWindowService(args: {
   ): BrowserTabState => {
     configureBrowserSession();
     // The agent follows a popup (a sign-in window) from its own click or from
-    // the page it works in, not a late one from another of its tabs.
+    // the page it works in, not a late one from another of its tabs, nor one
+    // from a page the person is signing in on.
+    const signIn = opener ? signInOn(opener) : null;
     const worker: BrowserCaller = opener?.ownerChatSessionId || opener?.ownerLaneId
       ? { laneId: opener.ownerLaneId, chatSessionId: opener.ownerChatSessionId }
       : { agentCaller: true };
-    const agentFollows = options.activate && opener !== null
+    const agentFollows = options.activate && opener !== null && !signIn
       && (opener.agentActionsInFlight > 0 || reusableOwnedTabForInput(worker) === opener);
     const tab = createTabStateForView(nextView, opener?.isolation ?? null);
     copyTabOwner(opener, tab);
     copyOpenedBy(opener, tab);
+    signIn?.popups.add(tab);
     if (agentFollows) makeCurrentTab(tab, worker);
     else tab.currentOrder = -1;
     tab.agentNavigationGuard = opener?.agentNavigationGuard ? { ...opener.agentNavigationGuard } : null;
@@ -7367,7 +7378,7 @@ function createBuiltInBrowserWindowService(args: {
   ));
   /** Not now: someone is looking at it, recording it, watching it or signing in on it. */
   const tabBusyForAutoClose = (tab: BrowserTabState): boolean => Boolean(
-    tab.handoff
+    signInOn(tab)
     || tab.recording
     || tabCapabilities.hasPreviewWatchers(tab.id)
     || (tab.id === activeTabId && visible),
@@ -8020,6 +8031,7 @@ function createBuiltInBrowserWindowService(args: {
       }
       throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason, tab.handoff.expiresAt);
     }
+    assertHandoffAllowsAgentAction(tab, input);
     assertTabLeaseAvailable(tab, input);
     const timeoutMs = normalizeHandoffTimeoutMs(input.timeoutMs);
     const startedAtMs = Date.now();
@@ -8039,6 +8051,7 @@ function createBuiltInBrowserWindowService(args: {
       timer: null,
       waiters: new Set(),
       takenByPerson: false,
+      popups: new Set(),
     };
     tab.handoff = handoff;
     if (!isHeldByNoAgent(tab)) takeFromOutsideApp(tab);
@@ -8077,6 +8090,7 @@ function createBuiltInBrowserWindowService(args: {
       tabId: tab.id,
       laneId: snapshot.requestedByLaneId ?? handoff.previousOwner.laneId,
       chatSessionId: snapshot.requestedByChatSessionId ?? handoff.previousOwner.chatSessionId,
+      agentCaller: input.agentCaller,
     });
     emitStatus();
     notifyHandoffListener({ kind: "started", tabId: tab.id, handoff: snapshot });
@@ -8225,6 +8239,9 @@ function createBuiltInBrowserWindowService(args: {
     const url = stringOrNull(input.url)
       ?? (requestedTab && !requestedTab.webContents.isDestroyed() ? emptyToNull(requestedTab.webContents.getURL()) : null)
       ?? (byPerson ? status.url : null);
+    // The pane answers by putting the tab in front: never over a sign-in.
+    const front = activeTab();
+    if (!byPerson && front && signInOn(front) && tabId !== front.id) return scopeStatusForInput(status, input);
     emit({
       type: "open-request",
       status,
@@ -8490,7 +8507,7 @@ function createBuiltInBrowserWindowService(args: {
       await loadUrlSafely(wc, targetUrl);
     }
     if (input.openPanel && !isBackground) {
-      requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
     }
     emitStatus();
     return { targetTabId: tab.id, targetTabCreated: createNewTab, ...scopeStatusForInput(getStatus(), input) };
@@ -8538,7 +8555,7 @@ function createBuiltInBrowserWindowService(args: {
       await loadUrlSafely(tab.webContents, normalizedUrl);
     }
     if (input.openPanel && input.background !== true) {
-      requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
     }
     emitStatus();
     return { targetTabId: tab.id, targetTabCreated: true, ...scopeStatusForInput(getStatus(), input) };
@@ -8591,7 +8608,7 @@ function createBuiltInBrowserWindowService(args: {
     if (wasDifferentTab && !isPersonCall(input) && !agentMayTakeFront(input)) {
       // The agent's own current tab moves; the person's page stays in front.
       if (input.openPanel) {
-        requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+        requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
       }
       emitStatus();
       return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
@@ -8608,7 +8625,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     attachViewsToCurrentWindow();
     if (input.openPanel) {
-      requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
     }
     emitStatus();
     return scopeStatusForInput(getStatus(), input);

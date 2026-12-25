@@ -1,8 +1,8 @@
 /**
  * The lifecycle email campaigns. Adding one is adding an entry here: its id,
  * category (what "Stop these" stops), how it starts (the owner's list, every
- * Clerk account from the owner's route, or the minute cron with its own
- * eligibility SQL), what it re-checks at send time
+ * Clerk account or the campaign's own cohort from the owner's route, or the
+ * minute cron with its own eligibility SQL), what it re-checks at send time
  * and its copy. The engine (`engine.ts`) does everything they share: the
  * on/off switch (every campaign starts off), suppression (deleted, internal,
  * opted out, the category opted out), the frequency cap, the holdout, the send
@@ -19,6 +19,8 @@
  * The exceptions: `winback`'s recipient list, imported once from PostHog by
  * the owner (`scripts/cloud-owner.mjs winback`), and `launch_live`, which
  * pages through every Clerk account (`scripts/cloud-owner.mjs launch-live`).
+ * `no_github_unlocked` pages through its own cohort
+ * (`scripts/cloud-owner.mjs no-github-unlocked`).
  *
  * Not campaigns, on purpose:
  * - `idle_cloud_computer_cleanup_notice`: `cloud/idleCleanup.ts` already emails
@@ -43,6 +45,7 @@ export const LIFECYCLE_CAMPAIGN_IDS = [
   "first_success_next_step",
   "winback_whats_new",
   "launch_live",
+  "no_github_unlocked",
 ] as const;
 export type LifecycleCampaignId = (typeof LIFECYCLE_CAMPAIGN_IDS)[number];
 
@@ -75,7 +78,8 @@ export type LifecycleSendContext = {
 /** The campaign's own copy (the engine adds the footer's link and the logo's link). */
 export type CampaignContent = Omit<LifecycleEmailContent, "unsubscribeUrl" | "homeUrl"> | Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl">;
 
-export type PreparedSend = { kind: "send"; content: CampaignContent } | { kind: "skip"; reason: string };
+/** `skip` settles the account's occurrence; `wait` writes nothing, so a later run finds the account again. */
+export type PreparedSend = { kind: "send"; content: CampaignContent } | { kind: "skip"; reason: string } | { kind: "wait"; reason: string };
 
 export type LifecycleCampaign = {
   id: LifecycleCampaignId;
@@ -84,9 +88,10 @@ export type LifecycleCampaign = {
    * `owner_list`: only `POST /cloud/owner/lifecycle` with a list of accounts.
    * `owner_all`: only that route, over every Clerk account, a page a request
    * (the recipients are worked out at send time, never stored).
+   * `owner_cohort`: only that route, over the campaign's own `cohort`, a page a request.
    * `cron`: the minute cron finds them.
    */
-  trigger: "owner_list" | "owner_all" | "cron";
+  trigger: "owner_list" | "owner_all" | "owner_cohort" | "cron";
   /** `false`: no holdout, every eligible account gets the email (a one-time announcement). Default: the ~10% holdout. */
   holdout?: false;
   /** A real send refuses to start without the owner's Product Hunt link (`phLinkOf`). */
@@ -101,6 +106,10 @@ export type LifecycleCampaign = {
   retryAfterMs?: number;
   /** Cron campaigns: up to `limit` accounts due now that have no settled row for that occurrence (`openRowSql`). */
   candidates?: (db: D1Database, now: number, limit: number) => Promise<LifecycleCandidate[]>;
+  /** `owner_cohort` campaigns: up to `limit` account ids past `after` ("" for the first page), in id order. */
+  cohort?: (db: D1Database, after: string, limit: number) => Promise<string[]>;
+  /** The copy with no account, for the owner's dry run, when `prepare` needs a real one. */
+  preview?: () => CampaignContent;
   /** At send time, after suppression: re-checks what the account server knows and builds the copy, or skips. */
   prepare: (context: LifecycleSendContext) => Promise<PreparedSend>;
 };
@@ -129,10 +138,11 @@ const dayLabel = (ms: number): string => new Date(ms).toLocaleDateString("en-US"
 
 /**
  * The Free plan's cloud computer, said truthfully (Pricing v3, `plans.ts`,
- * `freePlanGithub.ts`): it runs on the plan's monthly credits, which need a
- * linked GitHub account at least 30 days old, or on ads where DAEX shows them.
+ * `freePlanGithub.ts`): it runs on the plan's monthly credits, or on ads where
+ * DAEX shows them. Nobody has to connect GitHub first since #3653, while the
+ * owner's `free_github_gate` is `open`.
  */
-const CREDITS_NOTE = "Monthly credits need a GitHub account 30+\u00A0days\u00A0old. Newer? Add a card (not\u00A0charged).";
+const CREDITS_NOTE = "No GitHub account needed to\u00A0start.";
 const FREE_PLAN_NOTE = `On the Free plan it runs on your monthly credits, or with ads in the countries where DAEX shows them. ${CREDITS_NOTE}`;
 
 // ---------------------------------------------------------------------------
@@ -156,9 +166,8 @@ const WINBACK_UTM = "winback_2026_12";
  * `plans.ts`): a Small Linux computer costs no credits while it shows
  * sponsored cards (`GRAVITY_COUNTRIES`: US, Canada, UK, Australia); the
  * DAEX Cloud iPhone (`CLOUD_PHONE_ACCESS` all) and the cloud Mac
- * (`mac_computers` all) run by the minute on the monthly credits, which always
- * need a GitHub account; a card (no charge) only skips its 30-day wait
- * (`freePlanGithub.ts`). Free keeps
+ * (`mac_computers` all) run by the minute on the monthly credits, with no GitHub
+ * account needed (`CREDITS_NOTE`). Free keeps
  * at most 2 cloud computers (`computerLimit`). Recheck this copy when any of
  * those change.
  */
@@ -343,7 +352,7 @@ async function day1Candidates(db: D1Database, campaignId: Day1CampaignId, where:
   return results.map((row) => ({ userId: row.user_id, occurrence: "" }));
 }
 
-const greeting = (firstName: string | null): string => (firstName ? `Hi ${firstName},` : "Hi,");
+const greeting = (firstName: string | null, unnamed = "Hi,"): string => (firstName ? `Hi ${firstName},` : unnamed);
 const FOUNDER_SIGNATURE = ["Arul", "Founder, DAEX"];
 
 const NO_GITHUB_DAY1_UTM = "no_github_day1";
@@ -362,6 +371,10 @@ const missingGithubSql = (alias: string): string => `(
   and not exists (select 1 from cloud_blocks b where b.user_id = ${alias}.user_id)
   and not exists (select 1 from github_app_grants g where g.user_id = ${alias}.user_id and g.state = 'active')
   and not exists (select 1 from cloud_free_github_claims gc where gc.user_id = ${alias}.user_id))`;
+
+/** The owner's switch lets a Free account start without GitHub. The unverified-spend backstop can close it again. */
+const githubGateOpen = async (db: D1Database): Promise<boolean> =>
+  Boolean(await db.prepare("select 1 from cloud_settings where key = 'free_github_gate' and value = 'open'").first());
 
 /** The day-1 letter for an account whose free DAEX Cloud credits wait for a GitHub account. */
 export function noGithubDay1Letter(firstName: string | null, signedUpAtMs: number): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
@@ -392,9 +405,7 @@ const noGithubDay1: LifecycleCampaign = {
   candidates: (db, now, limit) =>
     day1Candidates(db, "no_github_day1", `${missingGithubSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName, githubLinked }) {
-    if (await db.prepare("select 1 from cloud_settings where key = 'free_github_gate' and value = 'open'").first()) {
-      return { kind: "skip", reason: "github_settled" };
-    }
+    if (await githubGateOpen(db)) return { kind: "skip", reason: "github_settled" };
     const state = await day1State(db, "no_github_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
@@ -464,7 +475,7 @@ export function noChatDay1Letter(firstName: string | null, signedUpAtMs: number,
     ],
     action: hasOwnComputer ? undefined : { label: "Open DAEX", url: campaignUrl(WEB_APP, NO_CHAT_DAY1_UTM) },
     closing: [
-      "No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
+      "No API key? DAEX Free Models cost nothing in the US, Canada, the UK and Australia once you turn them on.",
       "If something broke, reply here. I read every reply.",
     ],
     signature: FOUNDER_SIGNATURE,
@@ -702,7 +713,7 @@ export const WHATS_NEW: ReadonlyArray<EmailRow & { day: string }> = [
   { day: "2026-11-26", title: "DAEX Cloud iPhone", detail: "A simulator, on monthly credits" },
   { day: "2026-11-30", title: "Computer size", detail: "Your last pick is the default" },
   { day: "2026-11-29", title: "Project menu", detail: "Rename a project or move its folder" },
-  { day: "2026-11-29", title: "DAEX Free Models", detail: "Free with ads in the US and Canada" },
+  { day: "2026-11-29", title: "DAEX Free Models", detail: "Free with ads in the US, Canada, UK and Australia" },
   { day: "2026-11-28", title: "Newer models", detail: "Chats suggest them when they ship" },
   { day: "2026-11-28", title: "Cleaner proof", detail: "Agents close popups first" },
 ];
@@ -837,6 +848,76 @@ const launchLive: LifecycleCampaign = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// no_github_unlocked: the one-time "you don't need GitHub anymore" letter
+// (owner, 2026-12-25), from the owner's route, to the accounts the old rule
+// stopped. The hold (`free_github_hold` 'no_github') is written when a person
+// reads their DAEX Cloud account and lifted by their first read after
+// `free_github_gate` opened, so one that is still there is a person who met
+// the GitHub wall and never came back. No holdout. While the gate is closed
+// the letter would be untrue: it waits, and settles nobody.
+
+const NO_GITHUB_UNLOCKED_UTM = "no_github_unlocked";
+/** #3653 merged: DAEX Cloud works without GitHub from here on. */
+const GITHUB_UNLOCKED_AT_MS = Date.UTC(2026, 11, 23, 3, 52, 21);
+
+/**
+ * SQL: the DAEX Cloud account `acct` met the GitHub wall before it went away
+ * and shows no sign of DAEX since: still held, no DAEX Cloud computer ever
+ * (any row, deleted too; a cloud chat needs one), and no computer of its own
+ * online since the unlock. Not named `a`, which `missingGithubSql` uses inside.
+ */
+const STOPPED_BY_GITHUB_SQL = `(${missingGithubSql("acct")}
+  and acct.created_at < ${GITHUB_UNLOCKED_AT_MS}
+  and not exists (select 1 from cloud_computers c where c.user_id = acct.user_id)
+  and not exists (select 1 from machines m where m.user_id = acct.user_id and m.last_seen_at >= ${GITHUB_UNLOCKED_AT_MS}))`;
+
+/** The letter, word for word as the owner approved it. */
+export function noGithubUnlockedLetter(firstName: string | null): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+  return {
+    kind: "letter",
+    subject: "No GitHub needed for DAEX Cloud",
+    preheader: "Start a free cloud computer in one click.",
+    paragraphs: [
+      greeting(firstName, "Hi there,"),
+      "You don't need to connect GitHub anymore to use DAEX Cloud. Open it in your browser and start a free cloud computer in one click.",
+    ],
+    action: { label: "Open DAEX", url: campaignUrl(WEB_APP, NO_GITHUB_UNLOCKED_UTM) },
+    closing: ["Stuck? Just reply here."],
+    signature: FOUNDER_SIGNATURE,
+    footer: "You have a DAEX account. This is a one-time email.",
+  };
+}
+
+const noGithubUnlocked: LifecycleCampaign = {
+  id: "no_github_unlocked",
+  category: "winback",
+  trigger: "owner_cohort",
+  holdout: false,
+  utmCampaign: NO_GITHUB_UNLOCKED_UTM,
+  from: SUPPORT_FROM,
+  // One per account, ever.
+  idempotencyKey: idempotencyFor("lifecycle-no-github-unlocked", "no_github_unlocked"),
+  // As `launch_live`: the owner runs the command again for a failed or capped try.
+  retryAfterMs: 10 * 60_000,
+  async cohort(db, after, limit) {
+    const { results } = await db.prepare(`
+      select acct.user_id from cloud_accounts acct
+      where acct.user_id > ? and ${STOPPED_BY_GITHUB_SQL}
+      order by acct.user_id limit ?
+    `).bind(after, limit).all<{ user_id: string }>();
+    return results.map((row) => row.user_id);
+  },
+  preview: () => noGithubUnlockedLetter(null),
+  async prepare({ db, userId, firstName, githubLinked }) {
+    if (!(await githubGateOpen(db))) return { kind: "wait", reason: "github_gate_closed" };
+    // Clerk's verified GitHub sign-in: the wall wasn't theirs, or a new GitHub account still waits its 30 days.
+    if (githubLinked) return { kind: "skip", reason: "github_linked" };
+    const stopped = await db.prepare(`select 1 from cloud_accounts acct where acct.user_id = ? and ${STOPPED_BY_GITHUB_SQL}`).bind(userId).first();
+    return stopped ? { kind: "send", content: noGithubUnlockedLetter(firstName) } : { kind: "skip", reason: "came_back" };
+  },
+};
+
 export const LIFECYCLE_CAMPAIGNS: Readonly<Record<LifecycleCampaignId, LifecycleCampaign>> = {
   winback,
   no_github_day1: noGithubDay1,
@@ -847,6 +928,7 @@ export const LIFECYCLE_CAMPAIGNS: Readonly<Record<LifecycleCampaignId, Lifecycle
   first_success_next_step: firstSuccessNextStep,
   winback_whats_new: winbackWhatsNew,
   launch_live: launchLive,
+  no_github_unlocked: noGithubUnlocked,
 };
 
 export function lifecycleCampaignOf(value: unknown): LifecycleCampaign | null {

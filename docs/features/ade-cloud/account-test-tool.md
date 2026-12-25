@@ -253,15 +253,25 @@ picture is there before an email asks for it.
 | `lifecycle-set <campaign> on\|off` | Turns a campaign on or off. The cron (minute 7 of every ten) runs the `cron` campaigns that are on |
 | `winback <recipients.csv> [--confirm]` | The win-back email for the CSV's `user_id` column, 50 accounts a request. Without `--confirm` it is a dry run: what each account would get, nothing written or sent. `--confirm` needs `lifecycle-set winback on` |
 | `launch-live [--ph-link <url>] [--confirm] [--offset N]` | The one-time launch letter (`launch_live`, category `product_news`, no holdout) to every eligible Clerk account, 50 a request, oldest first. Without `--confirm` it is a dry run: the email and the counts, nothing written or sent. `--confirm` needs `--ph-link` (the Product Hunt link that replaces `[PH_LINK]`; the server refuses a missing link or the placeholder) and `lifecycle-set launch_live on`. Sends are spaced about half a second apart (Resend's rate limit). A `--confirm` run ends with a catch-up pass from the start (an account deleted mid-run shifts the pages) and exits non-zero while any account is still failed or waiting. `--offset` resumes a stopped run; a re-run never emails anyone twice and retries a failed send after 10 minutes |
+| `no-github-unlocked [--confirm]` | The one-time "No GitHub needed" letter (`no_github_unlocked`, category `winback`, no holdout) to its own cohort, 50 a request. Without `--confirm` it is a dry run: the email and how many accounts would get it, nothing written or sent. `--confirm` needs `lifecycle-set no_github_unlocked on` and `free_github_gate` `open`, and ends with the counts of sent, skipped, and failed or waiting. Spacing, the catch-up pass, the exit code and re-runs are as for `launch-live` |
 
 Every send re-checks the account (deleted, internal, opted out of all tips or
 of the campaign's category, already sent, the cap of 1 email in 3 days and 2
 in 7 days, the day-2 welcome email included) and holds out a fixed ~10% per
-campaign (logged `held_out`, no email), except `launch_live`, which has no
-holdout. `launch_live` also skips anyone in the 2026-12-04 win-back (sent or
+campaign (logged `held_out`, no email), except `launch_live` and
+`no_github_unlocked`, which have no holdout. `launch_live` also skips anyone in the 2026-12-04 win-back (sent or
 held out), anyone with a lifecycle email in the last 7 days, and anyone with
 the welcome email in the last 7 days or still to come. The CSV stays outside
 the repo.
+
+`no_github_unlocked` goes to Free accounts the old GitHub rule stopped and that
+never came back: DAEX Cloud opened before the rule went (2026-12-23), the
+credits still waiting for a GitHub account (`free_github_hold` `no_github`), no
+paid or given plan, no block, no GitHub connected since, never a DAEX Cloud
+computer, and no computer of the account's own seen since that day. An account
+with GitHub linked in Clerk is skipped (`github_linked`): one under 30 days old
+still waits. While `free_github_gate` isn't `open` (the spend backstop can
+close it) the letter would be untrue, so nobody gets it and nothing is logged.
 
 The day-1 nudges (`no_github_day1`, `no_computer_day1`, `no_chat_day1`,
 category `onboarding`) run from the cron, 18 to 36 hours after sign-up, for

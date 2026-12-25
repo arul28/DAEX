@@ -1,14 +1,16 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Clock } from "@phosphor-icons/react";
 import { useStreamerMode } from "../../../lib/streamerMode";
-import { CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, isCloudSignInRestart, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
+import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
+import { CLOUD_SIGN_IN_FREE_MODEL_NOTE, CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, isCloudSignInRestart, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
+import { isFreeModelId } from "../../../../shared/freeModels";
 import { extractError } from "../../../lib/format";
 import { useTicker } from "../../../lib/ticker";
 import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { cn } from "../../ui/cn";
 import { Banner, NoticeCloseButton } from "../../ui/notice";
 import { CloudSignInCodeField, CopyHiddenCloudCode } from "./CloudSignInCodeField";
-import { CloudSignInModelSwitcher } from "./CloudSignInModelSwitcher";
+import { CloudSignInModelSwitcher, type CloudSignInModelChoice } from "./CloudSignInModelSwitcher";
 
 const CLOUD_LINUX_SIGN_IN_WAIT_MS = 30 * 60_000;
 const CLOUD_MAC_SIGN_IN_WAIT_MS = 10 * 60_000;
@@ -43,6 +45,19 @@ export type CloudSignInStepProps = {
 
 /** A model switch the server took. `label` null: a free model whose name isn't known here. */
 type ModelSwitch = { label: string | null; note: string | null; free: boolean };
+/**
+ * What the step says after a switch. The ads line goes with every DAEX Free
+ * Model, whichever button took the person there, and with nothing else.
+ */
+function modelSwitchOf(choice: CloudSignInModelChoice, signIn: CloudSignInStepFacts, words: CloudSignInStepWords): ModelSwitch {
+  // After a no to DAEX Free Models the server picks another free model, one without ads.
+  if (choice.declined) return { label: null, note: CLOUD_SIGN_IN_ZEN_MODEL_NOTE, free: true };
+  const { modelId, label } = choice;
+  if (isAdeFreeModelId(modelId)) return { label, note: CLOUD_SIGN_IN_FREE_MODEL_NOTE, free: true };
+  if (isFreeModelId(modelId) || modelId === signIn.freeModel?.modelId) return { label, note: CLOUD_SIGN_IN_ZEN_MODEL_NOTE, free: true };
+  return { label, note: words.charge, free: false };
+}
+
 /** A switch the computer hasn't read yet, and the sign-in it leaves. */
 type PendingSwitch = ModelSwitch & { from: CloudSignInStepFacts };
 
@@ -79,9 +94,9 @@ function beginSwitch(launchId: string, pending: PendingSwitch): void {
  */
 function isStillOldSignIn(from: CloudSignInStepFacts, now: CloudSignInStepFacts): boolean {
   if (from.provider !== now.provider || from.expiresAt !== now.expiresAt) return false;
-  // A link or code can arrive late in the old sign-in, so one that was missing says nothing.
-  const replaced = (["url", "userCode"] as const).some((key) => from[key] && now[key] && from[key] !== now[key]);
-  return isCloudSignInRestart(now.reason ?? null) || !(replaced || from.jobId !== now.jobId);
+  // A job, link or code can arrive late in the old sign-in, so one that was missing says nothing.
+  const replaced = (["url", "userCode", "jobId"] as const).some((key) => from[key] && now[key] && from[key] !== now[key]);
+  return isCloudSignInRestart(now.reason ?? null) || !replaced;
 }
 
 /**
@@ -247,6 +262,7 @@ function CloudSignInWayOuts({
 }) {
   const freeModel = words.freeModelButton ? signIn.freeModel ?? null : null;
   const [freeModelError, setFreeModelError] = useState<string | null>(null);
+  const switched = (choice: CloudSignInModelChoice) => onSwitched(modelSwitchOf(choice, signIn, words));
 
   return (
     <div className={cn("mt-1 flex flex-col gap-2", className)}>
@@ -264,12 +280,7 @@ function CloudSignInWayOuts({
             label={words.freeModelButton!}
             emphasize={nudge}
             onError={setFreeModelError}
-            onMoved={(declined) => onSwitched({
-              // After a no to DAEX Free Models the server picks another free model, one without ads.
-              label: declined ? null : freeModel.label,
-              note: declined ? CLOUD_SIGN_IN_ZEN_MODEL_NOTE : words.freeModelNote,
-              free: true,
-            })}
+            onMoved={(declined) => switched({ modelId: freeModel.modelId, label: freeModel.label, declined })}
           />
         ) : null}
         <CloudSignInModelSwitcher
@@ -278,10 +289,7 @@ function CloudSignInWayOuts({
           freeModelId={freeModel?.modelId ?? null}
           freeModelLabel={freeModel?.label ?? null}
           emphasize={nudge && !freeModel}
-          onSwitched={(label) => {
-            const free = label === freeModel?.label;
-            onSwitched({ label, note: free ? words.freeModelNote : words.charge, free });
-          }}
+          onSwitched={switched}
         />
       </div>
       {freeModelError ? (
