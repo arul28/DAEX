@@ -129,6 +129,8 @@ export type CrossScopeChatsDeps = {
     params: Record<string, unknown>;
     callerChatSessionId: string;
   }) => Promise<unknown>) | null;
+  /** Cancels an in-flight DAEX Cloud lane launch whose parent chat was deleted before the child started. */
+  cancelCloudLaunch?: ((input: { launchId: string; parentChatSessionId: string }) => Promise<unknown>) | null;
   stateDir: string;
   /**
    * This brain's own endpoint. Brains that share one home each keep their own
@@ -681,8 +683,37 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * queue and "Needs you" badge immediately from still-open child cards.
    */
   const activeMirroredCards = new Map<string, ActiveMirroredCard>();
+  /** The booted runtime where each open card was last delivered to a coordinator parent (Lead/Scout). */
+  const shownMirroredCardRuntime = new Map<string, AdeRuntime>();
+  /** Mirrored card keys whose remote answer timed out into `"pending"` (waiting for the child's confirmation or turn end). */
+  const pendingAnsweredMirroredCards = new Set<string>();
   const mirroredCardKey = (parentSessionId: string, childSessionId: string, childItemId: string): string =>
     `${parentSessionId}\0${childSessionId}\0${childItemId}`;
+  const deleteMirroredCard = (key: string): boolean => {
+    shownMirroredCardRuntime.delete(key);
+    pendingAnsweredMirroredCards.delete(key);
+    return activeMirroredCards.delete(key);
+  };
+  const resolutionForResponse = (
+    response: Pick<AgentChatRespondToInputArgs, "decision">,
+  ): Extract<ExternalChildPendingInputEvent, { kind: "resolved" }>["resolution"] => {
+    if (response.decision === "decline") return "declined";
+    if (response.decision === "cancel") return "cancelled";
+    return "accepted";
+  };
+  /**
+   * Whether `parentSessionId` on `runtime` currently accepts mirrored child cards
+   * (a Scout or DAEX Lead). When a minimal test stub exposes no real session row
+   * fields, assume it mirrors so existing stub-based callers keep working.
+   */
+  const parentMirrorsChildCards = (runtime: AdeRuntime, parentSessionId: string): boolean => {
+    const row = runtime.sessionService?.get?.(parentSessionId) as
+      | { id?: unknown; provider?: unknown; identityKey?: unknown; lead?: unknown }
+      | null
+      | undefined;
+    if (!row || (typeof row.id !== "string" && typeof row.provider !== "string")) return true;
+    return row.identityKey === "cto" || Boolean(row.lead);
+  };
   const cardSender = deps.deliverRemoteCard
     ? createRemoteCardSender({
         send: deps.deliverRemoteCard,
@@ -704,6 +735,48 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const others = [deps.personalChatScope, deps.botsScope].map(async (scope) =>
       await scope?.peekRuntime()?.catch(() => null) ?? null);
     return (await Promise.all([...projects, ...others])).filter((runtime): runtime is AdeRuntime => runtime != null);
+  };
+
+  /**
+   * Local runtimes that may hold children of `parentSessionId`: every open
+   * runtime plus any non-blocked project or personal scope named by queued local
+   * outbox wakes or live local mirrored cards for that parent.
+   */
+  const runtimesForParentChildren = async (parentSessionId: string): Promise<AdeRuntime[]> => {
+    const from = parentSessionId.trim();
+    const runtimes = new Set<AdeRuntime>(await openRuntimes());
+    if (!from) return [...runtimes];
+    const projectIdsToBoot = new Set<string>();
+    let bootPersonal = false;
+    const noteChildProjectRoot = (root: string | undefined): void => {
+      const trimmed = root?.trim();
+      if (!trimmed) return;
+      const scope = scopeOfProjectRoot(trimmed);
+      if (scope.kind === "project") {
+        if (!deps.scopeRegistry.isOpenBlocked(scope.projectId)) projectIdsToBoot.add(scope.projectId);
+      } else if (scope.kind === "personal") {
+        bootPersonal = true;
+      }
+    };
+    for (const entry of outbox) {
+      if (entry.target.kind === "local" && entry.wake.parentSessionId === from) {
+        noteChildProjectRoot(entry.wake.childProjectRoot);
+      }
+    }
+    for (const card of activeMirroredCards.values()) {
+      if (!card.childMachineKey && card.parentSessionId === from) {
+        noteChildProjectRoot(card.childProjectRoot);
+      }
+    }
+    const extra: Array<Promise<AdeRuntime | null>> = [...projectIdsToBoot].map(async (projectId) =>
+      (await deps.scopeRegistry.get(projectId).catch(() => null))?.runtime ?? null);
+    if (bootPersonal && deps.personalChatScope) {
+      extra.push(deps.personalChatScope.runtimeForDelivery().catch(() => null));
+    }
+    for (const runtime of await Promise.all(extra)) {
+      if (runtime) runtimes.add(runtime);
+    }
+    return [...runtimes];
   };
 
   /**
@@ -853,11 +926,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /**
-   * A chat's children on other machines, given to the chat that takes its
-   * place here (a Lead saved as a scout). Their machines keep naming the old
-   * chat, so the record keeps that name and their reports go on to the new
-   * one, as do the reports and cards already here. `toScope`: where the new
-   * chat lives, so a report can open it. Returns how many children moved.
+   * A chat's children on other machines (plus queued local outbox wakes and
+   * live local/remote mirrored cards), given to the chat that takes its place
+   * here (a Lead saved as a scout). Their machines keep naming the old chat,
+   * so remote child records keep that name and their reports go on to the new
+   * one, as do local and remote reports and cards already here. `toScope`:
+   * where the new chat lives, so a report can open it. Returns how many remote
+   * children moved.
    */
   const rebindRemoteChildrenParent = (
     fromParentSessionId: string,
@@ -870,34 +945,78 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     // Another brain on this home may have recorded a child since this one read the file.
     mergeChildrenFromDisk();
     const moved = remoteChildren.filter((child) => child.parentChatSessionId === from);
-    if (!moved.length) return 0;
-    const at = now();
-    for (const child of moved) {
-      child.parentChatSessionId = to;
-      child.parentScope = toScope;
-      child.formerParents = [...new Set([...(child.formerParents ?? []), from])];
-      // Recorded anew, so no brain's older copy undoes it. `usedAt` stays: a new parent is no sign of life.
-      child.recordedAt = at;
+    if (moved.length) {
+      const at = now();
+      for (const child of moved) {
+        child.parentChatSessionId = to;
+        child.parentScope = toScope;
+        child.formerParents = [...new Set([...(child.formerParents ?? []), from])];
+        // Recorded anew, so no brain's older copy undoes it. `usedAt` stays: a new parent is no sign of life.
+        child.recordedAt = at;
+      }
+      saveChildren();
     }
-    saveChildren();
     const movedIds = new Set(moved.map((child) => child.childSessionId));
     let requeued = false;
+    const seenKeys = new Set(outbox.map((entry) => entry.key));
+    const droppedKeys = new Set<string>();
     for (const entry of outbox) {
-      if (entry.wake.parentSessionId !== from || !movedIds.has(entry.wake.childSessionId) || inFlight.has(entry.key)) continue;
+      if (entry.wake.parentSessionId !== from || inFlight.has(entry.key)) continue;
+      const isLocalTarget = entry.target.kind === "local";
+      if (!isLocalTarget && !movedIds.has(entry.wake.childSessionId)) continue;
+      const nextKey = spawnDeliveryKey(to, entry.wake.childSessionId, entry.wake.spawnCompletion.childTurnId);
+      seenKeys.delete(entry.key);
+      if (seenKeys.has(nextKey)) {
+        droppedKeys.add(entry.key);
+        requeued = true;
+        continue;
+      }
+      seenKeys.add(nextKey);
       entry.wake = { ...entry.wake, parentSessionId: to };
-      entry.key = spawnDeliveryKey(to, entry.wake.childSessionId, entry.wake.spawnCompletion.childTurnId);
-      if (entry.target.kind === "local") entry.target = toScope ? { kind: "local", scope: toScope } : { kind: "local" };
+      entry.key = nextKey;
+      if (entry.target.kind === "local") {
+        entry.target = toScope ? { kind: "local", scope: toScope } : { kind: "local" };
+      }
+      entry.nextAttemptAt = Math.min(entry.nextAttemptAt, now());
       requeued = true;
     }
-    if (requeued) saveOutbox();
-    for (const [key, card] of [...activeMirroredCards]) {
-      if (!card.childMachineKey || card.parentSessionId !== from || !movedIds.has(card.childSessionId)) continue;
-      const event = { ...card, parentSessionId: to };
-      activeMirroredCards.delete(key);
-      activeMirroredCards.set(mirroredCardKey(to, card.childSessionId, card.childItemId), event);
-      void showMirroredCard(event, toScope);
+    if (droppedKeys.size) {
+      outbox = outbox.filter((entry) => !droppedKeys.has(entry.key));
     }
-    logger?.info("cross_scope_chats.remote_children_rebound", { from, to, children: moved.length });
+    if (requeued) {
+      saveOutbox();
+      void pump();
+    }
+    let movedCards = 0;
+    const oldParentScope = externalChatContext(from)?.scope ?? null;
+    for (const [key, card] of [...activeMirroredCards]) {
+      if (card.parentSessionId !== from) continue;
+      if (card.childMachineKey && !movedIds.has(card.childSessionId)) continue;
+      const wasPendingAnswer = pendingAnsweredMirroredCards.has(key);
+      deleteMirroredCard(key);
+      const event = { ...card, parentSessionId: to };
+      const nextKey = mirroredCardKey(to, card.childSessionId, card.childItemId);
+      activeMirroredCards.set(nextKey, event);
+      if (wasPendingAnswer) pendingAnsweredMirroredCards.add(nextKey);
+      void showMirroredCard({
+        kind: "resolved",
+        parentSessionId: from,
+        childSessionId: card.childSessionId,
+        childItemId: card.childItemId,
+        resolution: "cancelled",
+      }, oldParentScope);
+      void showMirroredCard(event, toScope);
+      movedCards += 1;
+    }
+    if (moved.length || requeued || movedCards) {
+      logger?.info("cross_scope_chats.remote_children_rebound", {
+        from,
+        to,
+        children: moved.length,
+        outboxRequeued: requeued,
+        mirroredCards: movedCards,
+      });
+    }
     return moved.length;
   };
 
@@ -1080,7 +1199,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     noteRemoteChildWorking(child.childSessionId, Boolean(wake.notice) || wake.spawnCompletion.quietProgress === true);
     bindFromReport(child, record?.fromMachineKey);
     // Its turn ended: a card whose resolution was lost on the way is not open any more.
-    if (!wake.notice) closeRemoteCards(child.parentChatSessionId, child.childSessionId, wake.spawnCompletion.childTurnId);
+    if (!wake.notice) {
+      await closeRemoteCards(child.parentChatSessionId, child.childSessionId, wake.spawnCompletion.childTurnId, {
+        parentScope: child.parentScope,
+      });
+    }
     return await deliverLocally(child.parentChatSessionId, {
       ...wake,
       wakeText: withReadHint(wake.wakeText, child.childSessionId, child.machineName),
@@ -1096,22 +1219,68 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
 
   /** Shows (or closes) a mirrored card in the parent, when its scope is open; an opening one reads `activeMirroredCards`. */
   const showMirroredCard = async (event: ExternalChildPendingInputEvent, parentScope: ExternalChatScope | null): Promise<void> => {
+    const key = mirroredCardKey(event.parentSessionId, event.childSessionId, event.childItemId);
     try {
       const located = await locateChat(event.parentSessionId, { boot: false, hint: parentScope });
-      located?.runtime.agentChatService?.receiveExternalChildPendingInput?.(event);
+      const service = located?.runtime.agentChatService;
+      if (!located || !service?.receiveExternalChildPendingInput) {
+        if (event.kind === "open") shownMirroredCardRuntime.delete(key);
+        return;
+      }
+      service.receiveExternalChildPendingInput(event);
+      if (event.kind === "open") {
+        if (parentMirrorsChildCards(located.runtime, event.parentSessionId)) {
+          shownMirroredCardRuntime.set(key, located.runtime);
+        } else {
+          shownMirroredCardRuntime.delete(key);
+        }
+      }
     } catch (error) {
+      if (event.kind === "open") shownMirroredCardRuntime.delete(key);
       logger?.warn("cross_scope_chats.mirror_child_card_failed", { childSessionId: event.childSessionId, kind: event.kind, error: errorMessage(error) });
     }
   };
 
-  /** Closes the cards of the child's ended turn. A report is sent again while a Lead holds it, and the child may ask anew meanwhile. */
-  const closeRemoteCards = (parentSessionId: string, childSessionId: string, endedTurnId: string | undefined): void => {
-    for (const [key, open] of activeMirroredCards) {
+  /**
+   * Closes mirrored cards of a remote child: either one explicitly answered card
+   * (`childItemId`, regardless of whether the child's turn id moved on after a
+   * restart/sleep), or cards of the child's ended turn (including cards whose
+   * turn id predates `endedTurnId` or that were answered into `"pending"`).
+   */
+  const closeRemoteCards = async (
+    parentSessionId: string,
+    childSessionId: string,
+    endedTurnId: string | undefined,
+    options?: {
+      childItemId?: string;
+      resolution?: Extract<ExternalChildPendingInputEvent, { kind: "resolved" }>["resolution"];
+      answers?: Record<string, string | string[]>;
+      parentScope?: ExternalChatScope | null;
+    },
+  ): Promise<void> => {
+    const targetItemId = options?.childItemId;
+    const endedMs = endedTurnId ? Date.parse(endedTurnId) : Number.NaN;
+    const closings: Promise<void>[] = [];
+    for (const [key, open] of [...activeMirroredCards]) {
       if (!open.childMachineKey || open.parentSessionId !== parentSessionId || open.childSessionId !== childSessionId) continue;
-      if (endedTurnId && open.childTurnId && open.childTurnId !== endedTurnId) continue;
-      activeMirroredCards.delete(key);
-      void showMirroredCard({ kind: "resolved", parentSessionId, childSessionId, childItemId: open.childItemId, resolution: "cancelled" }, null);
+      if (targetItemId) {
+        if (open.childItemId !== targetItemId) continue;
+      } else if (endedTurnId && open.childTurnId && open.childTurnId !== endedTurnId) {
+        const openMs = Date.parse(open.childTurnId);
+        const turnMovedForward = Number.isFinite(endedMs) && Number.isFinite(openMs) && endedMs >= openMs;
+        if (!turnMovedForward && !pendingAnsweredMirroredCards.has(key)) continue;
+      }
+      deleteMirroredCard(key);
+      closings.push(showMirroredCard({
+        kind: "resolved",
+        parentSessionId,
+        childSessionId,
+        childItemId: open.childItemId,
+        resolution: options?.resolution ?? "cancelled",
+        ...(options?.answers ? { answers: options.answers } : {}),
+      }, options?.parentScope ?? null));
     }
+    if (closings.length) await Promise.all(closings);
   };
 
   /** A card of a child this brain started on another machine, by the same proof as its reports. */
@@ -1132,14 +1301,28 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     bindFromReport(child, record.fromMachineKey);
     const key = mirroredCardKey(parentSessionId, card.childSessionId, card.childItemId);
     if (card.kind === "resolved") {
-      if (activeMirroredCards.delete(key)) await showMirroredCard({ ...card, parentSessionId }, child.parentScope);
+      if (deleteMirroredCard(key)) await showMirroredCard({ ...card, parentSessionId }, child.parentScope);
       return "delivered";
     }
     if (!child.machineKey) return "pending";
     // Said again every few minutes while open, so a child waiting on the person stays counted.
     noteRemoteChildWorking(child.childSessionId, true);
-    // Said again while still open: already shown.
-    if (activeMirroredCards.has(key)) return "delivered";
+    const existing = activeMirroredCards.get(key);
+    if (existing) {
+      existing.childMachineKey = child.machineKey;
+      // Only suppress repeat pushes when the live coordinator runtime already
+      // received this card; if the parent was promoted to a Lead since the
+      // first push or its runtime booted/restarted, re-emit cleanly now.
+      const located = await locateChat(parentSessionId, { boot: false, hint: child.parentScope });
+      if (!located?.runtime.agentChatService) {
+        shownMirroredCardRuntime.delete(key);
+        return "delivered";
+      }
+      const mirrors = parentMirrorsChildCards(located.runtime, parentSessionId);
+      if (shownMirroredCardRuntime.get(key) === located.runtime && mirrors) return "delivered";
+      await showMirroredCard(existing, child.parentScope);
+      return "delivered";
+    }
     const event = { ...card, parentSessionId, childProjectRoot: "", childMachineKey: child.machineKey };
     activeMirroredCards.set(key, event);
     await showMirroredCard(event, child.parentScope);
@@ -1193,29 +1376,48 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (response.planAction) {
       throw new Error(`Open that chat on ${where} to start its plan in a new chat.`);
     }
-    const result = child && deps.deliverRemoteCard
-      ? await answerWithin<ExternalWakeDeliveryResult>(deps.deliverRemoteCard(card.childMachineKey, {
-          parentChatSessionId: card.parentSessionId,
-          wakeToken: child.wakeToken,
-          cardAnswer: {
-            childSessionId: card.childSessionId,
-            childItemId: card.childItemId,
-            response: {
-              ...(response.decision ? { decision: response.decision } : {}),
-              ...(response.answers ? { answers: response.answers } : {}),
-              ...(typeof response.responseText === "string" ? { responseText: response.responseText } : {}),
+    let result: ExternalWakeDeliveryResult;
+    try {
+      result = child && deps.deliverRemoteCard
+        ? await answerWithin<ExternalWakeDeliveryResult>(deps.deliverRemoteCard(card.childMachineKey, {
+            parentChatSessionId: card.parentSessionId,
+            wakeToken: child.wakeToken,
+            cardAnswer: {
+              childSessionId: card.childSessionId,
+              childItemId: card.childItemId,
+              response: {
+                ...(response.decision ? { decision: response.decision } : {}),
+                ...(response.answers ? { answers: response.answers } : {}),
+                ...(typeof response.responseText === "string" ? { responseText: response.responseText } : {}),
+              },
             },
-          },
-        }), CARD_ANSWER_MAX_MS, () => "failed")
-      : "failed";
-    if (result === "delivered") return;
+          }), CARD_ANSWER_MAX_MS, () => "failed")
+        : "failed";
+    } catch (error) {
+      pendingAnsweredMirroredCards.delete(key);
+      throw error;
+    }
+    if (result === "delivered") {
+      // Deterministically close the answered card on the parent: after a child
+      // restart/sleep its in-memory mirror tracking is empty, so it may settle
+      // without pushing a separate "resolved" card back.
+      await closeRemoteCards(card.parentSessionId, card.childSessionId, undefined, {
+        childItemId: card.childItemId,
+        resolution: resolutionForResponse(response),
+        ...(response.answers ? { answers: response.answers } : {}),
+        parentScope: child?.parentScope ?? null,
+      });
+      return;
+    }
     if (result === "parent_gone") {
-      activeMirroredCards.delete(key);
+      deleteMirroredCard(key);
       throw new ChildCardNotWaitingError();
     }
     if (result === "pending") {
+      pendingAnsweredMirroredCards.add(key);
       throw new Error(`That chat on ${where} has not confirmed your answer yet. This card closes when it does. If it stays open, answer again.`);
     }
+    pendingAnsweredMirroredCards.delete(key);
     throw new Error(`${BRAND.NAME} couldn't give your answer to that chat on ${where}. Try again, or open the chat to answer there.`);
   };
 
@@ -1525,19 +1727,69 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /**
+   * Cancels a still-provisioning DAEX Cloud lane launch whose parent chat was
+   * deleted before its child chat started, and clears its durable `working`
+   * state so orphaned Cloud VMs do not boot and burn credits.
+   */
+  const cancelProvisioningCloudSubagent = async (child: RemoteChildRecord): Promise<void> => {
+    if (!child.cloud || child.peer) return;
+    try {
+      if (deps.cancelCloudLaunch) {
+        await deps.cancelCloudLaunch({
+          launchId: child.childSessionId,
+          parentChatSessionId: child.formerParents?.[0] ?? child.parentChatSessionId,
+        });
+        logger?.info("cross_scope_chats.cloud_launch_cancelled", {
+          launchId: child.childSessionId,
+          parentChatSessionId: child.parentChatSessionId,
+        });
+      }
+    } finally {
+      noteRemoteChildWorking(child.childSessionId, false);
+    }
+  };
+
+  /**
    * Deletes a subagent on another machine whose parent here was deleted. That
    * machine's own record decides: a chat since made a peer, taken over or
    * given another parent stays. Its brain takes the subagents below it along.
+   * For a DAEX Cloud subagent that is still provisioning (no `machineKey` yet,
+   * or no started chat on its computer yet), cancels the in-flight Cloud launch.
    */
   const deleteRemoteSubagent = async (child: RemoteChildRecord): Promise<void> => {
     const callRemote = deps.callRemote;
     const { machineKey, childSessionId: sessionId, parentChatSessionId } = child;
-    if (!callRemote || !machineKey) return;
-    const located = await callRemote({
-      machineKey, scope: { kind: "machine" }, method: "chats.locate", params: { sessionId }, callerChatSessionId: parentChatSessionId,
-    });
+    if (!machineKey) {
+      if (child.cloud && !child.peer) {
+        await cancelProvisioningCloudSubagent(child);
+      }
+      return;
+    }
+    if (!callRemote) {
+      if (child.cloud && !child.peer) {
+        await cancelProvisioningCloudSubagent(child);
+      }
+      return;
+    }
+    let located: unknown;
+    try {
+      located = await callRemote({
+        machineKey, scope: { kind: "machine" }, method: "chats.locate", params: { sessionId }, callerChatSessionId: parentChatSessionId,
+      });
+    } catch (error) {
+      if (child.cloud && !child.peer && deps.cancelCloudLaunch) {
+        await cancelProvisioningCloudSubagent(child);
+        return;
+      }
+      throw error;
+    }
     const scope = isRecord(located) && isRecord(located.scope) ? located.scope : null;
-    if (scope?.kind !== "project" || typeof scope.projectId !== "string") return;
+    if (scope?.kind !== "project" || typeof scope.projectId !== "string") {
+      if (child.cloud && !child.peer && deps.cancelCloudLaunch) {
+        await cancelProvisioningCloudSubagent(child);
+      }
+      return;
+    }
     const selector = scope.projectId;
     const act = async (action: string, extra: Record<string, string> = {}) => remoteActionResult(await callRemote({
       machineKey,
@@ -1552,6 +1804,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!parent || !namedParentId || summary?.spawnKind !== "subagent" || !reportsTo(child, namedParentId)) return;
     // Checked there again with the delete: it may be taken over in between.
     await act("deleteSession", { onlyIfSubagentOf: parent });
+    noteRemoteChildWorking(sessionId, false);
     logger?.info("cross_scope_chats.remote_subagent_deleted", { machineKey, childSessionId: sessionId, parentChatSessionId });
   };
 
@@ -1603,6 +1856,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const router: ExternalParentRouter = {
     deleteSubagentsElsewhere(parentSessionIds) {
       const parents = new Set(parentSessionIds);
+      for (const [key, card] of [...activeMirroredCards]) {
+        if (parents.has(card.parentSessionId)) deleteMirroredCard(key);
+      }
       // Another brain on this home may have recorded a child since this one read the file.
       mergeChildrenFromDisk();
       const remote = remoteChildren.filter((entry) => parents.has(entry.parentChatSessionId));
@@ -1613,7 +1869,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         .then((runtimes) => Promise.all(runtimes.map((runtime) =>
           runtime.agentChatService?.deleteSubagentsOfDeletedParents([...parents]).catch(warn("other_project")))))
         .catch(warn("other_project"));
-      for (const child of remote) void deleteRemoteSubagent(child).catch(warn("other_machine"));
+      for (const child of remote) {
+        const step = !child.machineKey && child.cloud ? "cloud_launch" : "other_machine";
+        void deleteRemoteSubagent(child).catch(warn(step));
+      }
     },
     async localLineageOfRemoteChild(foreignSessionId) {
       const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
@@ -1687,7 +1946,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (event.kind === "open") {
         activeMirroredCards.set(cardKey, event);
       } else {
-        activeMirroredCards.delete(cardKey);
+        deleteMirroredCard(cardKey);
       }
       withBootedParentRuntime(event.parentSessionId, "cross_scope_chats.mirror_child_card_failed", {
         childSessionId: event.childSessionId,
@@ -1744,12 +2003,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         boot: false,
         hint: scopeOfProjectRoot(args.childProjectRoot),
       });
-      if (!located?.runtime.agentChatService) {
-        for (const [key, entry] of activeMirroredCards) {
-          if (entry.childSessionId === args.childSessionId && entry.childItemId === args.childItemId) {
-            activeMirroredCards.delete(key);
-          }
+      const dropLocalMirroredCards = (): ActiveMirroredCard[] => {
+        const dropped: ActiveMirroredCard[] = [];
+        for (const [key, entry] of [...activeMirroredCards]) {
+          if (entry.childMachineKey || entry.childSessionId !== args.childSessionId || entry.childItemId !== args.childItemId) continue;
+          deleteMirroredCard(key);
+          dropped.push(entry);
         }
+        return dropped;
+      };
+      if (!located?.runtime.agentChatService) {
+        dropLocalMirroredCards();
         throw new ChildCardNotWaitingError();
       }
       if (args.unattributed && located.runtime.agentChatService.isUserOnlyPendingInput?.({
@@ -1758,12 +2022,34 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       })) {
         throw new Error("Only the person can answer this request.");
       }
-      return await located.runtime.agentChatService.respondToInput({
-        ...args.response,
-        sessionId: args.childSessionId,
-        itemId: args.childItemId,
-        ...(args.unattributed ? { unattributed: true } : {}),
-      });
+      let result: { implementationSessionId: string } | void;
+      try {
+        result = await located.runtime.agentChatService.respondToInput({
+          ...args.response,
+          sessionId: args.childSessionId,
+          itemId: args.childItemId,
+          ...(args.unattributed ? { unattributed: true } : {}),
+        });
+      } catch (error) {
+        if (isChildCardNotWaitingError(error)) dropLocalMirroredCards();
+        throw error;
+      }
+      // Deterministically close any matching local mirrored card that the child
+      // did not already resolve (e.g. after the child's project runtime reloaded
+      // and lost its in-memory mirror tracking).
+      const remaining = dropLocalMirroredCards();
+      if (remaining.length) {
+        const resolution = resolutionForResponse(args.response);
+        await Promise.all(remaining.map((entry) => showMirroredCard({
+          kind: "resolved",
+          parentSessionId: entry.parentSessionId,
+          childSessionId: entry.childSessionId,
+          childItemId: entry.childItemId,
+          resolution,
+          ...(args.response.answers ? { answers: args.response.answers } : {}),
+        }, externalChatContext(entry.parentSessionId)?.scope ?? null)));
+      }
+      return result;
     },
   };
 
@@ -1961,8 +2247,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     router,
     locateChat,
     findChat,
+    runtimesForParentChildren,
     rememberLocalCaller,
     recordRemoteChild,
+    noteRemoteChildWorking,
     remoteChild,
     bindRemoteChild,
     countActiveRemoteChildren,
@@ -2001,6 +2289,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (timer) clearInterval(timer);
       timer = null;
       activeMirroredCards.clear();
+      shownMirroredCardRuntime.clear();
+      pendingAnsweredMirroredCards.clear();
       cardSender?.clear();
     },
   };

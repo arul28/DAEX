@@ -192,6 +192,15 @@ export function createParentWakeBatcher(deps: {
         pending.delete(parentSessionId);
       }
     },
+    /** The parent session is gone: cancel its pending timer and reject held wakes immediately. */
+    forgetParent(parentSessionId: string, reason = "Parent session was deleted."): void {
+      const batch = pending.get(parentSessionId);
+      if (!batch) return;
+      pending.delete(parentSessionId);
+      if (batch.timer) clearTimeout(batch.timer);
+      const error = new Error(reason);
+      for (const entry of batch.entries) entry.reject(error);
+    },
     /** Drop every held batch; each child's delivery fails through its normal path. */
     dispose(): void {
       for (const [parentSessionId, batch] of pending) {

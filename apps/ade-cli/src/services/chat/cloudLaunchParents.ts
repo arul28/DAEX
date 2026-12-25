@@ -13,7 +13,7 @@ import { errorMessage } from "../account/machineBridge";
 import type { CrossScopeChats } from "./crossScopeChats";
 
 export function createCloudLaunchParents(deps: {
-  chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild">;
+  chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild">;
   /** This machine on the account; null before it has an identity. */
   thisMachine(): Promise<{ deviceId: string; machineKey: string; name: string } | null>;
   logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null;
@@ -21,6 +21,38 @@ export function createCloudLaunchParents(deps: {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
+  /**
+   * Pending links created before `service.start()` validates gitPreflight/model.
+   * Committed to `remote-children.json` only once `launchChanged` (synchronous
+   * `publish(record)` inside `service.start()`) or `link.started()` fires, so a
+   * rejected `service.start()` never leaves a durable phantom `working: true` entry.
+   */
+  type PendingLinkRecord = Parameters<CrossScopeChats["recordRemoteChild"]>[0];
+  const PENDING_LINK_TTL_MS = 5 * 60_000;
+  const MAX_PENDING_LINKS = 64;
+  const pendingLinks = new Map<string, { createdAt: number; record: PendingLinkRecord }>();
+
+  const normalizeLaunchKey = (launchId: string): string => launchId.trim().toLowerCase();
+
+  const prunePendingLinks = (): void => {
+    const cutoff = Date.now() - PENDING_LINK_TTL_MS;
+    for (const [key, entry] of pendingLinks) {
+      if (entry.createdAt < cutoff) pendingLinks.delete(key);
+    }
+    while (pendingLinks.size >= MAX_PENDING_LINKS) {
+      const oldest = pendingLinks.keys().next().value;
+      if (oldest === undefined) break;
+      pendingLinks.delete(oldest);
+    }
+  };
+
+  const commitPendingLink = (launchId: string): void => {
+    const key = normalizeLaunchKey(launchId);
+    const pending = pendingLinks.get(key);
+    if (!pending) return;
+    pendingLinks.delete(key);
+    chats.recordRemoteChild(pending.record);
+  };
 
   return {
     async link({ launchId, parentChatSessionId, permissionLevel, args }) {
@@ -31,20 +63,30 @@ export function createCloudLaunchParents(deps: {
       const service = located?.runtime.agentChatService;
       if (!create || !machine || !parentSessionId || !located || !service) return null;
       const spawnKind = create.spawnKind === "peer" ? "peer" : "subagent";
+      const key = normalizeLaunchKey(launchId);
       // The same launch sent twice at once keeps the token the first one gave out.
       const known = chats.remoteChild(launchId);
-      const wakeToken = known?.parentChatSessionId === parentChatSessionId ? known.wakeToken : randomBytes(24).toString("base64url");
+      const pending = pendingLinks.get(key)?.record ?? null;
+      const wakeToken = known?.parentChatSessionId === parentChatSessionId
+        ? known.wakeToken
+        : pending?.parentChatSessionId === parentChatSessionId
+          ? pending.wakeToken
+          : randomBytes(24).toString("base64url");
       // A computer that can't ask this one whether the parent is a Lead learns how it wants its reports.
       const childReportMode = located.runtime.sessionService.get(parentChatSessionId)?.lead?.childReportMode;
-      chats.recordRemoteChild({
-        parentChatSessionId,
-        parentScope: located.scope,
-        childSessionId: launchId,
-        machineKey: null,
-        machineName: BRAND.CLOUD_NAME,
-        cloud: true,
-        ...(spawnKind === "peer" ? { peer: true } : {}),
-        wakeToken,
+      prunePendingLinks();
+      pendingLinks.set(key, {
+        createdAt: Date.now(),
+        record: {
+          parentChatSessionId,
+          parentScope: located.scope,
+          childSessionId: launchId,
+          machineKey: null,
+          machineName: BRAND.CLOUD_NAME,
+          cloud: true,
+          ...(spawnKind === "peer" ? { peer: true } : {}),
+          wakeToken,
+        },
       });
       return {
         grant: {
@@ -57,6 +99,7 @@ export function createCloudLaunchParents(deps: {
           ...(childReportMode ? { childReportMode } : {}),
         },
         started(launch) {
+          commitPendingLink(launchId);
           try {
             service.notifyRemoteChildSpawned({
               parentSessionId: parentChatSessionId,
@@ -78,10 +121,17 @@ export function createCloudLaunchParents(deps: {
     },
 
     launchChanged(launch, stoppedByParent) {
+      commitPendingLink(launch.launchId);
       const child = chats.remoteChild(launch.launchId);
       if (!child?.cloud) return;
       const machineKey = launch.cloud?.machineKey;
       if (machineKey) chats.bindRemoteChild(launch.launchId, { machineKey, machineName: launch.laneName });
+      // A retried failed/stopped launch returns to `phase === "running"` before its
+      // agent starts: restore durable `working: true` so the parent counts it again.
+      if (launch.phase === "running" && !launch.agentStarted) {
+        chats.noteRemoteChildWorking(launch.launchId, true);
+        return;
+      }
       const failed = launch.phase === "failed";
       // Once its agent ran, the chat there reports for itself.
       if ((!failed && launch.phase !== "cancelled") || (launch.agentStarted && !launch.cloud?.computerGone)) return;

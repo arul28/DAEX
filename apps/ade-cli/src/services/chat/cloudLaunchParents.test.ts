@@ -102,6 +102,7 @@ const launchArgs = (): ChatLaunchArgs => ({
 async function linkedPair() {
   const pair = machines();
   const link = await pair.parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  link!.started({ launchId: LAUNCH, laneId: "lane-1", laneName: "Fix the restore", title: "Fix the restore", phase: "running" } as never);
   // What the new computer's brain records from the launch (`cloudBootLaunch.ts`).
   rememberExternalChat(FOREIGN_PARENT, { scope: null, machineKey: link!.grant.machineKey, machineName: "MacBook", permissionLevel: "auto-edit" });
   rememberChildWakeToken(LAUNCH, link!.grant.wakeToken);
@@ -258,4 +259,226 @@ it("the launch carries the parent's grant to the computer, and one that ends bef
   await start(other, "someone-else");
   expect(readCloudParentGrant(sent(other).launch)).toBeNull();
   expect(sent(other).launch.chat.create.orchestrationParentSessionId).toBeUndefined();
+});
+
+it("leaves no durable phantom working child when start() fails preflight, and restores working: true durably when a failed launch is retried", async () => {
+  const { here, parents } = machines();
+  setCloudLaneLaunchParents(parents);
+  setCloudLaneLaunchTransport({ call: async () => ({ result: {} }) });
+  const recordsDir = path.join(dir, "launches-durability");
+  const logger = { info: () => {}, warn: () => {} };
+
+  // (a) gitPreflight throws inside service.start() after parents.link(): must not leave working: true or any phantom row.
+  let allowPreflight = false;
+  let blockCreate: (() => void) | undefined;
+  let createCalls = 0;
+  const host = createCloudLaneLaunchBrainHost({
+    base: {
+      logger,
+      client: () => {
+        createCalls += 1;
+        if (createCalls === 1) return null;
+        return {
+          createComputer: () => new Promise<never>((_resolve, reject) => {
+            blockCreate = () => reject(new Error("stopped in test"));
+          }),
+        } as never;
+      },
+    } as never,
+    recordsDir,
+    logger,
+    gitPreflight: async () => (allowPreflight
+      ? { ok: true, via: "public" as const }
+      : { ok: false, reason: "none" as const, message: "Connect GitHub before launching a private repo." }),
+  });
+
+  const failedStartId = "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a";
+  const failedArgs = launchArgs();
+  failedArgs.launchId = failedStartId;
+  await expect(host.start({
+    args: failedArgs,
+    originUrl: "https://github.com/example/private.git",
+    madeByChat: PARENT,
+    caller: { chatSessionId: PARENT, permissionLevel: "auto-edit" },
+  })).rejects.toThrow(/Connect GitHub/);
+  expect(here.service.countActiveRemoteChildren(PARENT)).toBe(0);
+  expect(here.service.remoteChild(failedStartId)).toBeNull();
+  const childrenFile = path.join(here.stateDir, "remote-children.json");
+  expect(fs.existsSync(childrenFile)).toBe(false);
+
+  // (b) A launch that starts, fails (working cleared to 0), and is then retried restores working: true durably.
+  allowPreflight = true;
+  await host.start({
+    args: launchArgs(),
+    originUrl: "https://github.com/example/app.git",
+    madeByChat: PARENT,
+    caller: { chatSessionId: PARENT, permissionLevel: "auto-edit" },
+  });
+  await vi.waitFor(() => expect(here.chat.deliverExternalChildCompletion).toHaveBeenCalledTimes(1));
+  expect(here.service.countActiveRemoteChildren(PARENT)).toBe(0);
+  const afterFail = JSON.parse(fs.readFileSync(childrenFile, "utf8")) as Array<{ childSessionId: string; working?: boolean }>;
+  expect(afterFail).toEqual([expect.objectContaining({ childSessionId: LAUNCH })]);
+  expect(afterFail[0]?.working).toBeUndefined();
+
+  // Retrying the same failed launch via host.start() transitions phase back to "running" and restores working: true.
+  await host.start({
+    args: launchArgs(),
+    originUrl: "https://github.com/example/app.git",
+    madeByChat: PARENT,
+    caller: { chatSessionId: PARENT, permissionLevel: "auto-edit" },
+  });
+  expect(here.service.countActiveRemoteChildren(PARENT)).toBe(1);
+  const afterRetryDisk = JSON.parse(fs.readFileSync(childrenFile, "utf8")) as Array<{ childSessionId: string; working?: boolean }>;
+  expect(afterRetryDisk).toEqual([expect.objectContaining({ childSessionId: LAUNCH, working: true })]);
+  const reloaded = brain("here", PARENT, { stateDir: here.stateDir });
+  expect(reloaded.service.countActiveRemoteChildren(PARENT)).toBe(1);
+  if (blockCreate) blockCreate();
+});
+
+it("deterministically closes a remote mirrored card after child restart/sleep on delivered answer or forward turn end while keeping pending answers open", async () => {
+  const { here, cloud } = await linkedPair();
+  const openCard = (childItemId: string, childTurnId: string): ExternalChildPendingInputEvent => ({
+    kind: "open",
+    parentSessionId: FOREIGN_PARENT,
+    childSessionId: LAUNCH,
+    childProjectRoot: "/projects/cloud",
+    childItemId,
+    childTurnId,
+    eventKind: "tool_call",
+    description: "Proceed?",
+    request: {
+      requestId: childItemId, source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+      questions: [{ id: "q", question: "Proceed?" }],
+    } as never,
+  });
+
+  // Case 1: Child restarts/sleeps (respondToInput settles without pushing a "resolved" card back).
+  cloud.service.router.mirrorChildPendingInput!(openCard("ask-restart", "2026-12-25T10:00:00.000Z"));
+  await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
+  await here.service.router.respondToExternalChildPendingInput!({
+    childProjectRoot: "",
+    childSessionId: LAUNCH,
+    childItemId: "ask-restart",
+    response: { sessionId: PARENT, itemId: "mirrored", decision: "accept", answers: { q: "yes" } },
+  });
+  // Even with no "resolved" push from the child, the card is deterministically closed on the Lead.
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  expect(here.chat.receiveExternalChildPendingInput).toHaveBeenLastCalledWith(expect.objectContaining({
+    kind: "resolved",
+    parentSessionId: PARENT,
+    childSessionId: LAUNCH,
+    childItemId: "ask-restart",
+    resolution: "accepted",
+    answers: { q: "yes" },
+  }));
+
+  // Case 2: Slow answer returns "pending" (stays open!), then child settles on a new turnId_2 and reports completion.
+  cloud.service.router.mirrorChildPendingInput!(openCard("ask-slow", "turn-old"));
+  await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
+  let resolveSlow!: () => void;
+  cloud.chat.respondToInput.mockImplementationOnce(() => new Promise<undefined>((resolve) => {
+    resolveSlow = () => resolve(undefined);
+  }));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const slow = expect(here.service.router.respondToExternalChildPendingInput!({
+      childProjectRoot: "",
+      childSessionId: LAUNCH,
+      childItemId: "ask-slow",
+      response: { sessionId: PARENT, itemId: "mirrored", answers: { q: "go" } },
+    })).rejects.toThrow(/not confirmed your answer yet/);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await slow;
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1);
+  resolveSlow();
+  // Child finishes a new turn `turn-new` (mismatched turnId) without pushing "resolved".
+  const wakeNewTurn = report();
+  wakeNewTurn.spawnCompletion = { ...wakeNewTurn.spawnCompletion, childTurnId: "turn-new" };
+  cloud.service.router.route(wakeNewTurn);
+  await cloud.service.pump();
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  cloud.service.stop();
+});
+
+it("re-emits a remote mirrored card on repeat push after a plain chat is promoted to a Lead or its runtime restarts", async () => {
+  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  let parentRow: { id: string; provider: string; lead: Record<string, unknown> | null } = {
+    id: PARENT,
+    provider: "codex",
+    lead: null,
+  };
+  let receiveCalls = 0;
+  const makeParentRuntime = () => {
+    const chat = {
+      permissionLevelOf: (id: string) => (id === PARENT ? "auto-edit" : null),
+      deliverExternalChildCompletion: vi.fn(async () => "delivered"),
+      receiveExternalChildPendingInput: vi.fn((event: ExternalChildPendingInputEvent) => {
+        if (event.kind === "open" && parentRow.lead) receiveCalls += 1;
+      }),
+      respondToInput: vi.fn(async () => undefined),
+      noteExternalParentUnreachable: vi.fn(),
+      notifyRemoteChildSpawned: vi.fn(() => true),
+    };
+    return { chat, runtime: { agentChatService: chat, sessionService: { get: () => parentRow } } };
+  };
+  let currentParent = makeParentRuntime();
+  const stateDir = path.join(dir, "promote-here");
+  const hereService = createCrossScopeChats({
+    projectRegistry: { list: () => [{ projectId: "here", rootPath: "/projects/here" }] },
+    scopeRegistry: {
+      get: async () => ({ runtime: currentParent.runtime as never }),
+      getIfBooted: () => Promise.resolve({ runtime: currentParent.runtime as never }),
+      isOpenBlocked: () => false,
+    },
+    personalChatScope: null,
+    stateDir,
+    thisMachineKey: () => "key-here",
+  });
+  const parents = createCloudLaunchParents({
+    chats: hereService,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  const link = await parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  link!.started({ launchId: LAUNCH, laneId: "lane-1", laneName: "Fix the restore", title: "Fix the restore", phase: "running" } as never);
+
+  const payload = wire({
+    parentChatSessionId: PARENT,
+    wakeToken: link!.grant.wakeToken,
+    fromMachineKey: "key-cloud",
+    card: {
+      kind: "open",
+      childSessionId: LAUNCH,
+      childItemId: "ask-pre-lead",
+      childTurnId: "turn-1",
+      eventKind: "tool_call",
+      description: "Which env?",
+      request: {
+        requestId: "ask-pre-lead", source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+        questions: [{ id: "q", question: "Which env?" }],
+      },
+    },
+    wake: { notice: "awaiting_user" },
+  });
+
+  // Push 1: parent is NOT a Lead yet -> dropped by parent, still retained for collectExternalChildPendingInputs.
+  expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
+  expect(receiveCalls).toBe(0);
+  expect(hereService.router.collectExternalChildPendingInputs!(PARENT)).toEqual([expect.objectContaining({ childItemId: "ask-pre-lead" })]);
+
+  // Parent is promoted to a Lead -> repeat push must re-emit cleanly instead of being suppressed for 5 minutes.
+  parentRow = { ...parentRow, lead: { childReportMode: "immediate" } };
+  expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
+  expect(receiveCalls).toBe(1);
+
+  // Another repeat push on the same live Lead runtime does not spam duplicate opens.
+  expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
+  expect(receiveCalls).toBe(1);
+
+  // Parent runtime restarts (new runtime instance) -> repeat push re-emits cleanly onto the new runtime.
+  currentParent = makeParentRuntime();
+  expect(await hereService.acceptRemoteWake(payload)).toBe("delivered");
+  expect(receiveCalls).toBe(2);
 });

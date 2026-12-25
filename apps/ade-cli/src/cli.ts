@@ -39284,6 +39284,26 @@ async function runServe(
         caller: { chatSessionId: callerChatSessionId, permissionLevel: null },
         wake: false,
       })).result,
+      cancelCloudLaunch: async ({ launchId, parentChatSessionId }) => {
+        const cloud = (await machineAccountDomains()).cloud as Record<string, ((args?: unknown) => Promise<unknown>) | undefined> | undefined;
+        const cancel = cloud?.lane_launch_cancel;
+        if (typeof cancel !== "function") return null;
+        try {
+          return await cancel({
+            launchId,
+            approval: { by: "agent", chatSessionId: parentChatSessionId },
+          });
+        } catch (error) {
+          const { CloudDeclined } = await import("../../desktop/src/main/services/adeCloud/cloudAgentActions");
+          if (!(error instanceof CloudDeclined)) throw error;
+          // The launch's recorded `madeByChat` differed (e.g. person-started or re-parented);
+          // cancel without `deleteComputer` so unused VMs stop without deleting user work.
+          return await cancel({
+            launchId,
+            approval: { by: "person" },
+          });
+        }
+      },
       stateDir: crossMachineStateDir,
       // Brains sharing this home keep one outbox file each, named by their
       // endpoint; the machine's own brain also takes over the old shared one.

@@ -66,6 +66,8 @@ function setup(options: {
   project?: ReturnType<typeof fakeRuntime>;
   bots?: ReturnType<typeof fakeRuntime>;
   deliverRemote?: CrossScopeChatsDeps["deliverRemote"];
+  cancelCloudLaunch?: CrossScopeChatsDeps["cancelCloudLaunch"];
+  logger?: CrossScopeChatsDeps["logger"];
   stateDir?: string;
   ownerId?: string;
 }) {
@@ -95,6 +97,8 @@ function setup(options: {
         }
       : null,
     deliverRemote: options.deliverRemote ?? null,
+    cancelCloudLaunch: options.cancelCloudLaunch ?? null,
+    ...(options.logger ? { logger: options.logger } : {}),
     stateDir,
     ...(options.ownerId ? { ownerId: options.ownerId } : {}),
     now: () => clock,
@@ -1118,5 +1122,179 @@ describe("cross-scope chat wakes", () => {
       resolution: "accepted",
     });
     expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toEqual([]);
+  });
+
+  it("deterministically closes a local cross-scope mirrored card when a reloaded child settles without emitting resolved", async () => {
+    const bots = fakeRuntime(["scout-session-1"]);
+    const project = fakeRuntime(["child-lane-1"]);
+    const { service } = setup({ bots, project });
+    rememberExternalChat("scout-session-1", {
+      scope: { kind: "bots" },
+      machineKey: null,
+      machineName: null,
+      permissionLevel: "full-auto",
+    });
+    service.router.mirrorChildPendingInput?.({
+      kind: "open",
+      parentSessionId: "scout-session-1",
+      childSessionId: "child-lane-1",
+      childProjectRoot: "/projects/b",
+      childItemId: "item-reload",
+      eventKind: "tool_call",
+      requestKind: "question",
+      description: "Which region?",
+      detail: null,
+      request: {
+        requestId: "child_card:child-lane-1:item-reload",
+        itemId: "child_card:child-lane-1:item-reload",
+        source: "ade",
+        kind: "question",
+        title: "Which region?",
+        description: "Which region?",
+        questions: [{ id: "q1", header: "Region", question: "US or EU?", allowsFreeform: true }],
+        allowsFreeform: true,
+        blocking: true,
+        canProceedWithoutAnswer: false,
+        turnId: null,
+      },
+    });
+    await vi.waitFor(() => expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenCalledTimes(1));
+
+    // Child runtime reloaded and lost mirror tracking: respondToInput resolves without emitting resolved.
+    await service.router.respondToExternalChildPendingInput?.({
+      childProjectRoot: "/projects/b",
+      childSessionId: "child-lane-1",
+      childItemId: "item-reload",
+      response: { sessionId: "scout-session-1", itemId: "child_card:child-lane-1:item-reload", decision: "accept", answers: { q1: "US" } },
+    });
+    expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toEqual([]);
+    expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: "resolved",
+      parentSessionId: "scout-session-1",
+      childSessionId: "child-lane-1",
+      childItemId: "item-reload",
+      resolution: "accepted",
+      answers: { q1: "US" },
+    }));
+  });
+
+  it("migrates local outbox entries and local mirrored cards on rebindRemoteChildrenParent even with zero remote children", async () => {
+    let leadDelivered = false;
+    const personal = fakeRuntime(["old-lead"], async () => {
+      leadDelivered = true;
+      return "failed";
+    });
+    const bots = fakeRuntime(["new-scout"]);
+    const project = fakeRuntime(["local-child-1"]);
+    const { service } = setup({ personal, bots, project });
+    rememberExternalChat("old-lead", { scope: { kind: "personal" }, machineKey: null, machineName: null, permissionLevel: "full-auto" });
+    rememberExternalChat("new-scout", { scope: { kind: "bots" }, machineKey: null, machineName: null, permissionLevel: "full-auto" });
+
+    // Queue a local wake that failed to deliver to old-lead and stays in outbox.
+    expect(service.router.route(wake("old-lead", "turn-local-1", "local-child-1"))).toBe(true);
+    await service.pump();
+    expect(leadDelivered).toBe(true);
+    expect(bots.chats.deliverExternalChildCompletion).not.toHaveBeenCalled();
+
+    // Open a local mirrored card for old-lead.
+    service.router.mirrorChildPendingInput?.({
+      kind: "open",
+      parentSessionId: "old-lead",
+      childSessionId: "local-child-1",
+      childProjectRoot: "/projects/b",
+      childItemId: "item-local-1",
+      eventKind: "tool_call",
+      requestKind: "question",
+      description: "Deploy?",
+      detail: null,
+      request: {
+        requestId: "child_card:local-child-1:item-local-1",
+        itemId: "child_card:local-child-1:item-local-1",
+        source: "ade",
+        kind: "question",
+        title: "Deploy?",
+        description: "Deploy?",
+        questions: [{ id: "q1", header: "Deploy", question: "Ship now?", allowsFreeform: true }],
+        allowsFreeform: true,
+        blocking: true,
+        canProceedWithoutAnswer: false,
+        turnId: null,
+      },
+    });
+    expect(service.router.collectExternalChildPendingInputs?.("old-lead")).toHaveLength(1);
+
+    // Rebind from old-lead to new-scout with ZERO remote children recorded.
+    expect(service.rebindRemoteChildrenParent("old-lead", "new-scout", { kind: "bots" })).toBe(0);
+    await vi.waitFor(() => expect(bots.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(1));
+    expect(bots.chats.deliverExternalChildCompletion).toHaveBeenCalledWith(expect.objectContaining({
+      parentSessionId: "new-scout",
+      childSessionId: "local-child-1",
+    }));
+    expect(service.router.collectExternalChildPendingInputs?.("old-lead")).toEqual([]);
+    expect(service.router.collectExternalChildPendingInputs?.("new-scout")).toEqual([
+      expect.objectContaining({ parentSessionId: "new-scout", childSessionId: "local-child-1", childItemId: "item-local-1" }),
+    ]);
+    await vi.waitFor(() => expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "open",
+      parentSessionId: "new-scout",
+      childSessionId: "local-child-1",
+      childItemId: "item-local-1",
+    })));
+  });
+
+  it("cancels provisioning DAEX Cloud subagent launches and clears working state when their Lead is deleted", async () => {
+    const cancelled: Array<{ launchId: string; parentChatSessionId: string }> = [];
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const { service, stateDir } = setup({
+      cancelCloudLaunch: async (input) => {
+        cancelled.push(input);
+        if (input.launchId === "launch-err") throw new Error("cloud api offline");
+      },
+      logger,
+    });
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-del",
+      parentScope: { kind: "project", projectId: "project-b" },
+      childSessionId: "launch-ok",
+      machineKey: null,
+      machineName: "DAEX Cloud",
+      cloud: true,
+      wakeToken: "tok-ok",
+    });
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-del",
+      parentScope: { kind: "project", projectId: "project-b" },
+      childSessionId: "launch-err",
+      machineKey: null,
+      machineName: "DAEX Cloud",
+      cloud: true,
+      wakeToken: "tok-err",
+    });
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-del",
+      parentScope: { kind: "project", projectId: "project-b" },
+      childSessionId: "launch-peer",
+      machineKey: null,
+      machineName: "DAEX Cloud",
+      cloud: true,
+      peer: true,
+      wakeToken: "tok-peer",
+    });
+    expect(service.countActiveRemoteChildren("lead-del")).toBe(2);
+
+    service.router.deleteSubagentsElsewhere?.(["lead-del"]);
+    await vi.waitFor(() => expect(cancelled).toHaveLength(2));
+    expect(cancelled).toEqual([
+      { launchId: "launch-ok", parentChatSessionId: "lead-del" },
+      { launchId: "launch-err", parentChatSessionId: "lead-del" },
+    ]);
+    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
+      "cross_scope_chats.subagent_delete_failed",
+      expect.objectContaining({ step: "cloud_launch" }),
+    ));
+    // Working state cleared durably even when cancelCloudLaunch threw.
+    expect(service.countActiveRemoteChildren("lead-del")).toBe(0);
+    const reloaded = setup({ stateDir });
+    expect(reloaded.service.countActiveRemoteChildren("lead-del")).toBe(0);
   });
 });
