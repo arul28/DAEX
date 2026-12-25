@@ -31,10 +31,10 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { relayFetch, type RelayEnv } from "./accountVault";
 import type { CloudWaitUntil } from "./analytics";
 import { purgeDeletedComputerSavedData } from "./computerDeleteAfter";
-import { computersInJobs } from "./jobs";
+import { computersInJobs, unclaimComputerDelete } from "./jobs";
 import { isRestingStatus } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { deleteComputerAsAsked, unclaimSavedDelete } from "./routes";
+import { deleteComputerAsAsked } from "./routes";
 import { ComputerCloseError, SAVED_DELETE_CLAIM_STALE_MS, logCloud, ownedComputer, reportCloudFailure } from "./store";
 
 /** The delete log reason (`chats.ts` reads it as "other"). */
@@ -249,6 +249,6 @@ async function release(env: RelayEnv, provider: CloudProvider, candidate: Candid
     if (error instanceof ComputerCloseError) deleted = true;
     reportCloudFailure("cloud.bot_computer_free_failed", { ...meta, code: error instanceof CloudProviderError ? error.code : "unknown" });
   } finally {
-    if (claimedUnjoined && !deleted) await unclaimSavedDelete(env, computer.instance_id, now);
+    if (claimedUnjoined && !deleted) await unclaimComputerDelete(env, computer.instance_id, now);
   }
 }

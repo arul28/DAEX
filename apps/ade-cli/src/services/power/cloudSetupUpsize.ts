@@ -1,9 +1,10 @@
 /**
- * Moves an ADE Cloud computer from Small to Medium when a lane launch's setup
- * runs out of memory on it (`CLOUD_AUTO_SIZE`), the way `cloudDiskGrow.ts`
- * grows its disk when setup fills it: the launch waits, the computer
- * restarts at the new size, and the launch's setup runs again
- * (`chatLaunchService`'s room mark). One step, once per launch.
+ * Moves an ADE Cloud computer up a size when a lane launch's setup runs out
+ * of memory on it (`CLOUD_AUTO_SIZE_STEPS`: Small to Medium, then Medium to a
+ * standard 16 GB computer, never further), the way `cloudDiskGrow.ts` grows
+ * its disk when setup fills it: the launch waits, the computer restarts at
+ * the new size, and the launch's setup runs again (`chatLaunchService`'s
+ * room mark). Each step once per launch. A full computer never moves by itself.
  *
  * Only for a server launch whose size was ADE's default (nobody picked one);
  * the server decides that from the launch's own record, and checks hours,
@@ -11,7 +12,7 @@
  * fails setup with the memory guard's sentence and why the size stayed. A
  * move that didn't start is not counted (the history entry goes back), and
  * the server records the launch and the repository only with a resize that
- * really started, so a refused one never makes later launches start at Medium.
+ * really started, so a refused one never makes later launches start bigger.
  *
  * This is ADE's launch machinery acting on the person's launch, like the
  * disk grow: it goes through the account server's resize with the
@@ -22,12 +23,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  CLOUD_AUTO_SIZE,
+  CLOUD_AUTO_SIZE_STEPS,
   cloudAutoSizeRefusalSentence,
   cloudAutoSizeSentence,
+  type CloudAutoSizeStep,
 } from "../../../../account-directory/src/cloud/contract";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
-import { cloudTier } from "../../../../desktop/src/shared/cloudTiers";
+import { cloudTier, isCloudTierId } from "../../../../desktop/src/shared/cloudTiers";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { CloudProviderError } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import type {
@@ -37,9 +39,14 @@ import type {
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
-/** A computer with at most this much memory is a Small (4 GB reads as ~3.8 GB). */
-const SMALL_MAX_MEMORY_MB = 6 * 1024;
-/** The move landed once memory reads this much more than before (8 GB reads as ~7.7). */
+/**
+ * The step a computer of this memory takes: a computer reads a little under
+ * its nominal memory (4 GB as ~3.8, 8 GB as ~7.7), and the next size has twice
+ * as much, so up to one and a half times a step's own is still that step's.
+ */
+const stepFrom = (totalMb: number): CloudAutoSizeStep | null =>
+  CLOUD_AUTO_SIZE_STEPS.find((step) => totalMb <= step.fromMemoryGb * 1.5 * 1024) ?? null;
+/** The move landed once memory reads this much more than before. */
 const MOVED_MARGIN_MB = 1024;
 /** A move is waited on this long while this brain still runs (the restart it brings ends the wait sooner). */
 const MOVE_WAIT_MS = 10 * 60_000;
@@ -47,7 +54,11 @@ const MOVE_POLL_MS = 5_000;
 /** A launch's move history goes after this long (no launch's setup waits a day). */
 const HISTORY_TTL_MS = 24 * 60 * 60_000;
 
+/** When each move was asked for, by `moveKey`. */
 type MoveHistory = Record<string, number>;
+/** The first step keeps the launch's bare id, as every brain before the second step wrote it. */
+const moveKey = (launchId: string, step: CloudAutoSizeStep): string =>
+  step === CLOUD_AUTO_SIZE_STEPS[0] ? launchId : `${launchId}:${step.to}`;
 type Logger = { info(event: string, data?: unknown): void; warn(event: string, data?: unknown): void };
 
 function readMemTotalMb(): number | null {
@@ -58,6 +69,9 @@ function readMemTotalMb(): number | null {
     return null;
   }
 }
+
+/** A 5xx that is a clear no: the server changed nothing and let its claim go (`providerMadeNothing` there, and its own `unavailable`). */
+const CLEAR_NO_CODES: ReadonlySet<string> = new Set(["unavailable", "no_capacity", "capacity_unavailable"]);
 
 const trimEnd = (text: string): string => text.replace(/[.\s]+$/, "");
 
@@ -88,8 +102,8 @@ export function createCloudSetupUpsizer(deps: {
       const parsed = JSON.parse(fs.readFileSync(historyFile, "utf8")) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
       const out: MoveHistory = {};
-      for (const [launchId, at] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof at === "number" && now() - at < HISTORY_TTL_MS) out[launchId] = at;
+      for (const [key, at] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof at === "number" && now() - at < HISTORY_TTL_MS) out[key] = at;
       }
       return out;
     } catch {
@@ -112,10 +126,10 @@ export function createCloudSetupUpsizer(deps: {
   };
 
   /** A move that never started isn't one: a Retry after the person fixed the reason may move it. */
-  const takeBack = (launchId: string): void => {
+  const takeBack = (key: string): void => {
     const history = readHistory();
-    if (!(launchId in history)) return;
-    delete history[launchId];
+    if (!(key in history)) return;
+    delete history[key];
     writeHistory(history);
   };
 
@@ -142,7 +156,7 @@ export function createCloudSetupUpsizer(deps: {
   });
 
   /** Setups that may move, by launch, with the guard's sentence: set by `outOfMemory`, taken by `moreMemory`. */
-  const pending = new Map<string, { error: string; fromMb: number }>();
+  const pending = new Map<string, { error: string; fromMb: number; step: CloudAutoSizeStep }>();
 
   return {
     /**
@@ -155,22 +169,26 @@ export function createCloudSetupUpsizer(deps: {
       return {
         outOfMemory({ launchId, error }) {
           const total = memTotalMb();
-          if (readHistory()[launchId] != null) {
+          const step = total == null ? null : stepFrom(total);
+          const history = readHistory();
+          // This step was asked for already, or the launch moved up to a size no step starts at.
+          if (step ? history[moveKey(launchId, step)] != null : CLOUD_AUTO_SIZE_STEPS.some((entry) => history[moveKey(launchId, entry)] != null)) {
             deps.logger?.info("cloud.setup_upsize_already_moved", { launchId, totalMb: total });
             return { upsize: false, error: `${trimEnd(error)}. ${cloudAutoSizeRefusalSentence("moved")}` };
           }
-          // Already bigger than a Small (picked, or started at Medium): the guard's sentence as it is.
-          if (total == null || total > SMALL_MAX_MEMORY_MB) return { upsize: false, error };
-          pending.set(launchId, { error, fromMb: total });
-          return { upsize: true };
+          // Bigger than every step starts at (picked, or remembered): the guard's sentence as it is.
+          if (total == null || !step) return { upsize: false, error };
+          pending.set(launchId, { error, fromMb: total, step });
+          return { upsize: true, to: step.to };
         },
         async moreMemory({ launchId, signal, onAsking }): Promise<ChatLaunchEnvironmentRoom | null> {
           const asked = pending.get(launchId);
           pending.delete(launchId);
           if (!asked) return null;
-          const { error, fromMb } = asked;
+          const { error, fromMb, step } = asked;
+          const key = moveKey(launchId, step);
           const keep = (why: string): ChatLaunchEnvironmentRoom => {
-            takeBack(launchId);
+            takeBack(key);
             return { state: "refused", error: `${trimEnd(error)}. ${why}` };
           };
           /** Set once the move is asked for: an error before it never moved anything. */
@@ -185,55 +203,61 @@ export function createCloudSetupUpsizer(deps: {
               : undefined;
             // Not a server launch: no move, the guard's sentence.
             if (launch === null) {
-              takeBack(launchId);
+              takeBack(key);
               return null;
             }
             if (launch) {
               const choice = launch.request?.sizeChoice ?? "picked";
               if (choice !== "default") {
                 deps.logger?.info("cloud.setup_upsize_kept", { launchId, reason: choice });
-                return keep(cloudAutoSizeRefusalSentence("picked"));
+                return keep(cloudAutoSizeRefusalSentence("picked", step));
               }
             }
             const client = await deps.client();
             if (!client) {
-              takeBack(launchId);
+              takeBack(key);
               return null;
             }
             const instance = await client.getInstance(deps.instanceId);
-            const small = instance.resources?.cpu === 2 && instance.resources.memory === CLOUD_AUTO_SIZE.fromMemoryGb;
-            if (!small) return keep(cloudAutoSizeRefusalSentence("moved"));
-            const account = await client.getAccount().catch(() => null);
-            const to = cloudTier(cloudCatalogOf(account), CLOUD_AUTO_SIZE.to);
-            if (!to) return keep(`${BRAND.CLOUD_NAME} doesn't offer ${CLOUD_AUTO_SIZE.toLabel} right now.`);
-            // A move restarts the computer, and work may have started during those reads.
-            if (!(await stillIdle())) {
-              return keep(`${BRAND.NAME} can't move it to ${CLOUD_AUTO_SIZE.toLabel} while something else runs there (a move restarts the computer). Retry once that's done.`);
-            }
-            if (signal.aborted) {
-              takeBack(launchId);
+            // A full computer: no step starts there, and nobody moved it, so the guard's sentence says it all.
+            if (instance.type === "vm") {
+              takeBack(key);
               return null;
             }
-            deps.logger?.info("cloud.setup_upsize_asked", { launchId, fromMb });
+            if (instance.resources?.cpu !== step.fromCpu || instance.resources.memory !== step.fromMemoryGb) return keep(cloudAutoSizeRefusalSentence("moved"));
+            // A tier the account's catalog doesn't list isn't asked for. The size with no tier isn't
+            // in any list yet (`offered`), so the server alone answers for it.
+            if (isCloudTierId(step.to) && !cloudTier(cloudCatalogOf(await client.getAccount().catch(() => null)), step.to)) {
+              return keep(`${BRAND.CLOUD_NAME} doesn't offer ${step.toLabel} right now.`);
+            }
+            // A move restarts the computer, and work may have started during those reads.
+            if (!(await stillIdle())) {
+              return keep(`${BRAND.NAME} can't move it to ${step.toLabel} while something else runs there (a move restarts the computer). Retry once that's done.`);
+            }
+            if (signal.aborted) {
+              takeBack(key);
+              return null;
+            }
+            deps.logger?.info("cloud.setup_upsize_asked", { launchId, fromMb, to: step.to });
             // Said (and written down) as it is asked for: the restart often comes before the answer.
             try {
-              onAsking?.(cloudAutoSizeSentence("moving"));
+              onAsking?.(cloudAutoSizeSentence("moving", step));
             } catch {
               // Only words on a card: never in the move's way.
             }
             // Counted right before the ask, so a restart that comes before the answer still counts it
             // (the next run on this launch never asks again), and a restart during the reads above
             // never counts a move that wasn't asked for. Unsaved, memory itself says it moved.
-            writeHistory({ ...readHistory(), [launchId]: now() });
+            writeHistory({ ...readHistory(), [key]: now() });
             moveAsked = true;
-            await client.resizeInstance(deps.instanceId, { cpu: to.cpu, memory: to.memoryGb }, { computerIdle: true, origin: "auto", launchId });
-            deps.logger?.info("cloud.setup_upsized", { launchId });
-            return { state: "growing", detail: cloudAutoSizeSentence("moving"), ready: waitForMove(fromMb, signal) };
+            await client.resizeInstance(deps.instanceId, { cpu: step.toCpu, memory: step.toMemoryGb }, { computerIdle: true, origin: "auto", launchId });
+            deps.logger?.info("cloud.setup_upsized", { launchId, to: step.to });
+            return { state: "growing", detail: cloudAutoSizeSentence("moving", step), ready: waitForMove(fromMb, signal) };
           } catch (caught) {
             const message = caught instanceof Error ? caught.message : String(caught);
             if (!moveAsked) {
               deps.logger?.warn("cloud.setup_upsize_failed", { launchId, error: message });
-              return keep(`${BRAND.NAME} couldn't move it to ${CLOUD_AUTO_SIZE.toLabel} right now (${trimEnd(message)}). Retry to try again.`);
+              return keep(`${BRAND.NAME} couldn't move it to ${step.toLabel} right now (${trimEnd(message)}). Retry to try again.`);
             }
             if (caught instanceof CloudProviderError && caught.code === "size_kept") {
               deps.logger?.info("cloud.setup_upsize_kept", { launchId, reason: caught.detail.reason });
@@ -243,14 +267,14 @@ export function createCloudSetupUpsizer(deps: {
             // happened and its restart may be coming. Held as started; the history keeps it to one.
             const lost = !(caught instanceof CloudProviderError)
               || caught.status === 0
-              || (caught.status >= 500 && caught.code !== "unavailable");
+              || (caught.status >= 500 && !CLEAR_NO_CODES.has(caught.code));
             if (lost) {
               deps.logger?.warn("cloud.setup_upsize_answer_lost", { launchId, error: message });
-              return { state: "growing", detail: cloudAutoSizeSentence("moving"), ready: waitForMove(fromMb, signal) };
+              return { state: "growing", detail: cloudAutoSizeSentence("moving", step), ready: waitForMove(fromMb, signal) };
             }
             // Out of hours, the wake rules, the size's disk: the server's own sentence.
             deps.logger?.info("cloud.setup_upsize_refused", { launchId, code: caught.code });
-            return keep(`${BRAND.NAME} couldn't move it to ${CLOUD_AUTO_SIZE.toLabel}: ${trimEnd(message)}.`);
+            return keep(`${BRAND.NAME} couldn't move it to ${step.toLabel}: ${trimEnd(message)}.`);
           }
         },
       };

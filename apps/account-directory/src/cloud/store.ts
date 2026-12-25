@@ -1292,12 +1292,58 @@ export function freeWakeStatements(env: CloudDb, computer: ComputerRow, closedAt
     `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds, ...window.binds));
 }
 
+/** How long a move's new computer may run free at most, from its making: past every wait a move has (`moves.ts`). */
+const MOVE_FREE_MAX_MS = 3 * 60 * 60_000;
+
+/**
+ * A move charges one computer at a time: its new one runs free from its start
+ * until the old one is gone (`endFreeWindow`), as the old one is
+ * charged meanwhile. The window is as an update's: the meter waits at its end,
+ * and the free time lands in `free_ms`. Null when nothing is metered yet, one
+ * is open, or the move ran past `MOVE_FREE_MAX_MS`: the new one is charged
+ * again from there. The write holds only while the meter is the one read and
+ * the row is still a move's.
+ */
+export function moveFreeStatement(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement | null {
+  const start = computer.awake_since;
+  const until = computer.created_at + MOVE_FREE_MAX_MS;
+  if (start == null || start > now || computer.free_wake_started_at != null || until <= now) return null;
+  return env.DB.prepare(`
+    update cloud_computers set awake_since = ?, free_wake_started_at = ?, free_wake_until = ?
+    where instance_id = ? and awake_since = ? and free_wake_started_at is null and moving_from is not null and deleted_at is null
+  `).bind(until, start, until, computer.instance_id, start);
+}
+
+/**
+ * Ends an open free window now: its time so far is recorded and the meter runs
+ * from here. Nothing when none is open. Both writes hold to the window that
+ * was read: the daily settle records the earlier days of one and moves its
+ * start (`recordPastFreeTime`), and a window cleared after that with its time
+ * unwritten would be charged by the reconcile. One that moved is read again.
+ */
+export async function endFreeWindow(env: CloudDb, computer: ComputerRow, now: number): Promise<void> {
+  let read: ComputerRow | null = computer;
+  for (let tries = 0; read && tries < 3; tries += 1) {
+    if (read.awake_since == null || read.awake_since <= now || read.free_wake_started_at == null) return;
+    const guard = statusGuard(read);
+    const window = freeWindowGuard(read);
+    const results = await env.DB.batch([
+      ...freeWakeStatements(env, read, now, guard),
+      env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql} and ${window.sql}`)
+        .bind(now, read.instance_id, ...guard.binds, ...window.binds),
+    ]);
+    if (results.at(-1)?.meta.changes === 1) return;
+    read = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(computer.instance_id).first<ComputerRow>();
+  }
+  if (read) throw new Error("DAEX Cloud couldn't end this computer's free time.");
+}
+
 /** How long an owed delete's free time may run before the meter would start again: never in practice (it is reported long before). */
 const DELETE_OWED_FREE_MS = 365 * 86_400_000;
 
 /**
  * A computer whose delete the person asked for but the provider refused (a
- * launch's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
+ * launch's or an undone move's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and

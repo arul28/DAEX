@@ -101,6 +101,12 @@ export type ChatLaunchStage = {
   error: string | null;
   /** `environment` only: the lane-environment steps (env files, Docker, dependencies, setup script…). */
   steps?: LaneEnvInitStep[];
+  /**
+   * `environment` only: setup ran out of memory and ADE Cloud moved the
+   * computer up to this size (`CloudAutoSizeStep.to`: a tier, or a size's own
+   * id). `detail` says it in words; an older brain sends only those.
+   */
+  autoSize?: { why: "setup_memory"; to: string };
 };
 
 export type ChatLaunchPhase =
@@ -154,6 +160,8 @@ export type ChatLaunchCloudRefusal = {
 export type ChatLaunchCloudState = {
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
+  /** The computer's size by its own id when it has no tier (setup needed 16 GB); `sizeId` is then the tier nearest to it. */
+  shapeId?: string;
   /** How the size was chosen (`CloudLaunchSizeChoice`); absent is `picked`. */
   sizeChoice?: "default" | "picked";
   /** A DAEX Cloud Mac (`CloudServerLaunchRequest.os`); absent is Linux. */
@@ -502,7 +510,7 @@ export type ChatLaunchCloudTarget = {
   sizeId: string;
   /**
    * How it was chosen (`CloudLaunchSizeChoice`): `default` when nobody picked
-   * one for this launch, so a Small may move to Medium when its setup needs
+   * one for this launch, so ADE may move it up when its setup needs
    * more memory. Absent is `picked`: the size stays.
    */
   sizeChoice?: "default" | "picked";

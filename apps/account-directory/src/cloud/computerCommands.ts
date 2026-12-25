@@ -210,32 +210,19 @@ export function readProjectRoots(stdout: string): string[] {
 }
 
 /**
- * Serves the home folder once, gzipped, to whoever has the signed URL; then
- * exits.
- *
- * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
- * on one of ADE's own accounts (a Claude pass, an added account, a preset or
- * route) keeps its agent's conversation in that account's home under
- * `~/.ade/provider-homes`, and without it the agent can't resume its own
- * session on the new machine. So a second archive follows the first inside
- * the same gzip stream, with only those conversation/session files (Claude
- * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
- * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
- * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
- * in those homes (logins, auth tokens, settings) goes.
- * The home path is the same on both machines, so the cwd in each file and in
- * Claude's folder name stays correct. The second archive is made in full
- * before the stream starts, so a failure there leaves only the first.
- * Between the two goes `~/.ade/project-data`: the settings of each project
- * that fit one computer only (`projectHome.ts`). The records of the databases
- * beside them (`project_*.json`) name files of the old computer and stay.
+ * What of the home folder a move leaves behind whole: ADE's own data, Docker's
+ * (images, containers, volumes), Playwright's browsers and the disk's own
+ * `lost+found`, which only root reads.
  */
-export function serveHomeCommand(port: number): string {
-  const script = `
-import glob, gzip, http.server, os, subprocess, tempfile, threading, zlib
-HOME = "/home/node"
-# DAEX-TRACKED-ADE: both data folder names, for good. Cloud homes are still .ade, and a project whose .ade files are committed keeps .ade.
-EXCLUDE = ["./.ade", "./.daex", "./.docker-data", "./.cache/ms-playwright", "*/.ade/secrets/sync-site-id", "*/.ade/sock", "*/.daex/secrets/sync-site-id", "*/.daex/sock"]
+const MOVE_LEFT_BEHIND = [".ade", ".daex", ".docker-data", ".cache/ms-playwright", "lost+found"] as const;
+
+/** What the serve writes once it sent everything (`MOVE_SERVED_COMMAND`), on the old computer. */
+const MOVE_SERVED_FILE = "/tmp/ade-move-served.json";
+/** How many files and folders the new computer unpacked, once its pull ended. */
+const MOVE_RECEIVED_FILE = "/tmp/ade-move.entries";
+
+/** The agent conversations a move takes along (Python, for a script with `glob`, `os` and `HOME`): what the serve packs, and what the fit check counts. */
+const MOVE_HISTORY_PY = `
 HISTORY_MAX_BYTES = ${MOVE_AGENT_HISTORY_MAX_BYTES}
 
 def real_dir(path):
@@ -312,15 +299,60 @@ def conversations():
             found.append((mtime, size, opencode_root, paths))
     return found
 
+def newest_conversations():
+    """The newest conversations that fit HISTORY_MAX_BYTES together, newest first: (home, paths)."""
+    kept, total = [], 0
+    for _time, size, home, paths in sorted(conversations(), key=lambda item: item[0], reverse=True):
+        if total + size <= HISTORY_MAX_BYTES:
+            total += size
+            kept.append((home, paths))
+    return kept
+`;
+
+/**
+ * Serves the home folder once, gzipped, to whoever has the signed URL; then
+ * exits.
+ *
+ * Once everything is sent it writes what it packed (`MOVE_SERVED_FILE`): the
+ * entries, each tar's worst exit code and its first errors. A tar that dies
+ * between two files, or can't read some, still ends in an archive the
+ * receiver unpacks with exit 0, so the mover compares both ends before the
+ * old computer goes (`moveCopyProblem`).
+ *
+ * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
+ * on one of ADE's own accounts (a Claude pass, an added account, a preset or
+ * route) keeps its agent's conversation in that account's home under
+ * `~/.ade/provider-homes`, and without it the agent can't resume its own
+ * session on the new machine. So a second archive follows the first inside
+ * the same gzip stream, with only those conversation/session files (Claude
+ * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
+ * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
+ * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
+ * in those homes (logins, auth tokens, settings) goes.
+ * The home path is the same on both machines, so the cwd in each file and in
+ * Claude's folder name stays correct. The second archive is made in full
+ * before the stream starts, so a failure there leaves only the first.
+ * Between the two goes `~/.ade/project-data`: the settings of each project
+ * that fit one computer only (`projectHome.ts`). The records of the databases
+ * beside them (`project_*.json`) name files of the old computer and stay.
+ */
+export function serveHomeCommand(port: number): string {
+  const script = `
+import glob, gzip, http.server, json, os, subprocess, tempfile, threading, zlib
+HOME = "/home/node"
+# DAEX-TRACKED-ADE: both data folder names, for good. Cloud homes are still .ade, and a project whose .ade files are committed keeps .ade.
+EXCLUDE = ${JSON.stringify(MOVE_LEFT_BEHIND.map((entry) => `./${entry}`))} + ["*/.ade/secrets/sync-site-id", "*/.ade/sock", "*/.daex/secrets/sync-site-id", "*/.daex/sock"]
+SERVED = "${MOVE_SERVED_FILE}"
+if os.path.exists(SERVED):
+    os.unlink(SERVED)
+
+${MOVE_HISTORY_PY}
 def pack_history():
-    """A gzipped archive of the newest conversations that fit, or None."""
+    """A gzipped archive of the newest conversations that fit and its entries, or (None, 0)."""
     archive = None
     try:
-        kept, total = [], 0
-        for _time, size, home, paths in sorted(conversations(), key=lambda item: item[0], reverse=True):
-            if total + size > HISTORY_MAX_BYTES:
-                continue
-            total += size
+        kept = []
+        for home, paths in newest_conversations():
             # Each folder from the home down, so a new folder gets the mode it had here.
             for path in paths:
                 parent = os.path.dirname(path)
@@ -331,7 +363,7 @@ def pack_history():
                 kept.extend(reversed(chain))
                 kept.append(path)
         if not kept:
-            return None
+            return None, 0
         seen, ordered = set(), []
         for path in kept:
             if path not in seen:
@@ -340,10 +372,10 @@ def pack_history():
         fd, archive = tempfile.mkstemp(prefix="ade-move-history-", suffix=".tar.gz")
         os.close(fd)
         listing = ("\\0".join(ordered) + "\\0").encode("utf-8", "surrogateescape")
-        done = subprocess.run(["tar", "-C", HOME, "--no-recursion", "-czf", archive, "--null", "-T", "-"], input=listing)
+        done = subprocess.run(["tar", "-C", HOME, "--no-recursion", "-czvf", archive, "--null", "-T", "-"], input=listing, stdout=subprocess.PIPE)
         # 1 is "a file changed while it was read": the archive is still whole.
         if done.returncode in (0, 1):
-            return archive
+            return archive, done.stdout.count(b"\\n")
     except Exception:
         pass
     if archive:
@@ -351,13 +383,14 @@ def pack_history():
             os.unlink(archive)
         except OSError:
             pass
-    return None
+    return None, 0
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] != "/home.tar.gz":
             self.send_response(404); self.end_headers(); return
-        history = pack_history()
+        history, entries = pack_history()
+        served = {"entries": entries, "code": 0, "errors": []}
         self.send_response(200)
         self.send_header("content-type", "application/gzip")
         self.end_headers()
@@ -372,10 +405,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if out:
                 self.wfile.write(out)
         def send_tar(exclude, paths):
-            proc = subprocess.Popen(["tar", "-C", HOME, "-cf", "-"] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE)
+            proc = subprocess.Popen(["tar", "-C", HOME, "-cvf", "-"] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # tar names each entry it packed on stderr ("./..."), one a line, beside its errors ("tar: ...").
+            def read_names():
+                for line in proc.stderr:
+                    if line.startswith(b"./"):
+                        served["entries"] += 1
+                    elif len(served["errors"]) < 5 and not line.rstrip().endswith((b"socket ignored", b"file changed as we read it", b"File removed before we read it")):
+                        served["errors"].append(line.decode("utf-8", "replace").strip()[:200])
+            names = threading.Thread(target=read_names, daemon=True)
+            names.start()
             for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
                 send(chunk)
-            proc.wait()
+            names.join()
+            code = proc.wait()
+            served["code"] = max(served["code"], code if code >= 0 else 128 - code)
         send_tar(EXCLUDE, ["."])
         for data in ("./.ade/project-data", "./.daex/project-data"):
             if real_dir(os.path.join(HOME, data)):
@@ -388,6 +432,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 os.unlink(history)
         self.wfile.write(packer.flush())
+        with open(SERVED + ".tmp", "w") as handle:
+            json.dump(served, handle)
+        os.replace(SERVED + ".tmp", SERVED)
         threading.Thread(target=self.server.shutdown, daemon=True).start()
     def log_message(self, *args):
         pass
@@ -418,6 +465,79 @@ export function pauseAndServeHomeCommand(port: number = MOVE_SERVE_PORT): string
   ].join("\n");
 }
 
+const moveFitFile = (jobId: string, part: string) => `/tmp/ade-move-fit-${jobId}.${part}`;
+
+/**
+ * Measures what a move copies (`serveHomeCommand`), in the background with
+ * low priority: a home of a million files takes longer than one exec call.
+ * Counted as the new computer will hold it: tar writes a sparse file out in
+ * full, and a hard-linked one once. Of the provider homes only the
+ * conversations it takes count (`MOVE_HISTORY_PY`). Its ADE still runs and
+ * nothing is stopped. Once per move, as the save (`startMoveSaveCommand`). Prints
+ * `started`; `moveFitReadCommand` reads the bytes.
+ */
+export function moveFitStartCommand(jobId: string): string {
+  const script = `
+import glob, os, stat
+HOME = "/home/node"
+${MOVE_HISTORY_PY}
+SKIP = {os.path.join(HOME, name) for name in ${JSON.stringify(MOVE_LEFT_BEHIND)}}
+
+def measure(root):
+    # Each root is its own archive, and tar links only within one.
+    total, folders, seen = 0, [root], set()
+    while folders:
+        try:
+            entries = os.scandir(folders.pop())
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    facts = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(facts.st_mode):
+                    if entry.path not in SKIP:
+                        total += 4096
+                        folders.append(entry.path)
+                elif stat.S_ISREG(facts.st_mode):
+                    if facts.st_nlink > 1:
+                        if (facts.st_dev, facts.st_ino) in seen:
+                            continue
+                        seen.add((facts.st_dev, facts.st_ino))
+                    total += -(-facts.st_size // 4096) * 4096
+    return total
+
+total = measure(HOME)
+for data in (".ade", ".daex"):
+    total += measure(os.path.join(HOME, data, "project-data"))
+try:
+    for path in {path for _home, paths in newest_conversations() for path in paths}:
+        total += -(-os.lstat(path).st_size // 4096) * 4096
+except Exception:
+    pass
+print(total)
+`;
+  const started = moveFitFile(jobId, "started");
+  const bytes = moveFitFile(jobId, "bytes");
+  return [
+    `if [ -e ${started} ]; then echo started; else touch ${started}`,
+    `printf %s '${base64Of(script)}' | base64 -d > ${moveFitFile(jobId, "py")}`,
+    `nohup sh -c 'nice -n 10 timeout 600 python3 ${moveFitFile(jobId, "py")} > ${bytes}.tmp || echo failed > ${bytes}.tmp; mv -f ${bytes}.tmp ${bytes}' > /dev/null 2>&1 < /dev/null &`,
+    "echo started",
+    "fi",
+  ].join("\n");
+}
+
+/** The measure for a poll: the bytes once it ended (`failed` when it couldn't), nothing while it runs, `not_started` when none was started here. */
+export function moveFitReadCommand(jobId: string): string {
+  return `cat ${moveFitFile(jobId, "bytes")} 2>/dev/null || { [ -e ${moveFitFile(jobId, "started")} ] || echo not_started; }`;
+}
+
+/** On the new computer: the bytes its home disk has free. */
+export const MOVE_ROOM_COMMAND = "df -Pk /home/node | awk 'NR==2 {printf \"%.0f\\n\", $4 * 1024}'";
+
 /** Lets the old computer's ADE start again after a move that stopped. The brackets keep pkill from matching this command's own shell. */
 export const MOVE_UNPAUSE_COMMAND = 'pkill -f "python3 /tmp/ade-move-serve[.]py"; rm -f "$ADE_HOME/brain.paused"';
 
@@ -434,13 +554,14 @@ export function moveArchiveUrl(signedUrl: string): string {
  * home outlasts one exec call); the exit code lands in a file. The signed URL
  * goes through a file so no shell ever re-quotes it. `--ignore-zeros` reads
  * on past the end of the first archive into the settings and the agent
- * history after it (`serveHomeCommand`).
+ * history after it (`serveHomeCommand`). It counts what it unpacked, written
+ * before the exit code, so whoever reads the code finds the count.
  */
 export function receiveHomeCommand(url: string): string {
   return [
-    "rm -f /tmp/ade-move.exit /tmp/ade-move.log",
+    `rm -f /tmp/ade-move.exit /tmp/ade-move.log ${MOVE_RECEIVED_FILE}`,
     `printf %s '${base64Of(url)}' | base64 -d > /tmp/ade-move.url`,
-    `nohup sh -c 'curl -fsS --retry 3 "$(cat /tmp/ade-move.url)" | tar --ignore-zeros -xzf - -C /home/node; echo $? > /tmp/ade-move.exit; rm -f /tmp/ade-move.url' > /tmp/ade-move.log 2>&1 < /dev/null &`,
+    `nohup sh -c 'curl -fsS --retry 3 "$(cat /tmp/ade-move.url)" | { tar --ignore-zeros -xzvf - -C /home/node; echo $? > /tmp/ade-move.code; } | wc -l > ${MOVE_RECEIVED_FILE}; mv -f /tmp/ade-move.code /tmp/ade-move.exit; rm -f /tmp/ade-move.url' > /tmp/ade-move.log 2>&1 < /dev/null &`,
     "echo started",
   ].join("\n");
 }
@@ -472,6 +593,35 @@ export function moveCopyStateOf(stdout: string): MoveCopyState {
   if (text === "not_started") return { kind: "not_started" };
   const code = /^\d+$/.test(text) ? Number(text) : null;
   return code == null ? { kind: "running" } : { kind: "exited", code };
+}
+
+/** On the old computer: what the serve sent, once it sent all of it. */
+export const MOVE_SERVED_COMMAND = `cat ${MOVE_SERVED_FILE} 2>/dev/null`;
+/** On the new computer: how many entries it unpacked. */
+export const MOVE_RECEIVED_COMMAND = `cat ${MOVE_RECEIVED_FILE} 2>/dev/null`;
+
+/**
+ * Whether the copy landed whole, from both ends' own counts: null when it
+ * did, `unread` when an end hasn't said yet, `cut` when it stopped partway
+ * or fewer files arrived than were sent, else the files the old computer
+ * couldn't read. tar's 1 is "a file changed while it was read", which leaves
+ * the archive whole; 2 and more left files out.
+ */
+export function moveCopyProblem(servedStdout: string, receivedStdout: string): null | "unread" | "cut" | { unreadable: string[] } {
+  let served: { entries?: unknown; code?: unknown; errors?: unknown };
+  try {
+    served = JSON.parse(servedStdout) as typeof served;
+  } catch {
+    return "unread";
+  }
+  const received = /^\s*(\d+)\s*$/.exec(receivedStdout)?.[1];
+  if (!served || typeof served.entries !== "number" || typeof served.code !== "number" || received == null) return "unread";
+  if (served.code > 1) {
+    const errors = Array.isArray(served.errors) ? served.errors.filter((line): line is string => typeof line === "string") : [];
+    const unreadable = errors.map((line) => line.replace(/^tar: /, "")).filter((line) => line.startsWith("./"));
+    return unreadable.length ? { unreadable } : "cut";
+  }
+  return served.entries === Number(received) ? null : "cut";
 }
 
 /** The pull's last words, for a failure's sentence. */

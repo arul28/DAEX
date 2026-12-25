@@ -30,6 +30,7 @@ function handedOffLaunch(
   listInstances: () => Promise<Array<{ id: string; status: string }>>,
   getLaunch: () => Promise<unknown>,
   getInstance: () => Promise<{ id: string; status: string }> = notFound,
+  extra: { creator?: Record<string, unknown>; emit?: (event: ChatLaunchEvent) => void } = {},
 ) {
   const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
   fs.writeFileSync(path.join(recordsDir, `${LAUNCH_ID}.json`), JSON.stringify(HANDED_OFF_RECORD));
@@ -40,8 +41,8 @@ function handedOffLaunch(
   const service = createCloudLaneLaunchService({
     recordsDir,
     logger: quiet,
-    emit: () => undefined,
-    creator: { client: async () => ({ listInstances, getInstance }), directoryBaseUrl: () => null },
+    emit: extra.emit ?? (() => undefined),
+    creator: { client: async () => ({ listInstances, getInstance }), directoryBaseUrl: () => null, ...extra.creator },
     removeAccountMachine: async () => undefined,
     pairMachine: async (machineKey: string) => ({ targetId: machineKey }),
     connect: async () => true,
@@ -102,6 +103,36 @@ describe("a cloud lane launch whose computer is gone", () => {
     const cancelled = await service.cancel({ launchId: LAUNCH_ID });
     expect(cancelled?.phase).toBe("cancelled");
     expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("cancelLaunch");
+  });
+});
+
+describe("a handed-off cloud lane launch whose setup moves its computer up", () => {
+  it("shows the 16 GB computer a Medium became, though the nearest tier of both is Medium", async () => {
+    const note = "Setup needed more than 8 GB, so DAEX moved this computer to 16 GB, which uses more credits.";
+    const server = {
+      launchId: LAUNCH_ID, state: "running", kind: "chat", sizeId: null, shapeId: "c-4x16", autoSize: null,
+      autoSizeShape: { shapeId: "c-4x16", sizeId: "medium", why: "setup_memory", note },
+      projectOrigin: "github.com/arul28/ade", instanceId: INSTANCE_ID, request: null, approval: null, sessionId: null, error: null, createdAt: 1, updatedAt: 1, expiresAt: 0, stages: [],
+    };
+    const computerRow = (launch: ChatLaunchSnapshot | undefined) => launch?.stages.find((stage) => stage.id === "computer")?.detail;
+    let shown: (detail: string) => void = () => undefined;
+    const published = new Promise<string>((resolve) => { shown = resolve; });
+    const { service } = handedOffLaunch(async () => [{ id: INSTANCE_ID, status: "running" }], async () => ({
+      ...HANDED_OFF_RECORD.snapshot,
+      sequence: HANDED_OFF_RECORD.snapshot.sequence + 1,
+      stages: HANDED_OFF_RECORD.snapshot.stages.map((stage) => (stage.id === "environment" ? { ...stage, detail: note, autoSize: { why: "setup_memory", to: "c-4x16" } } : stage)),
+    }), notFound, {
+      creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch: async () => new Response(JSON.stringify(server), { status: 200 }) },
+      emit: (event) => {
+        const detail = computerRow((event as { launch?: ChatLaunchSnapshot }).launch);
+        if (detail?.includes("16 GB")) shown(detail);
+      },
+    });
+
+    // The one snapshot the brain sends: nothing after it would show the size later.
+    await service.get({ launchId: LAUNCH_ID });
+
+    expect(await published).toBe(`4 CPU, 16 GB. ${note}`);
   });
 });
 

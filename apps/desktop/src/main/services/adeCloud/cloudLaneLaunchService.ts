@@ -21,6 +21,7 @@ import {
   newCloudLaunchState,
   setChatLaunchStage,
   withKeptComputerSentence,
+  setupSizePastCard,
 } from "../../../shared/cloudLaunchCard";
 import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal, daexCloudClone } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
@@ -47,7 +48,7 @@ import { getErrorMessage } from "../shared/utils";
 import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { lookUpCloudInstance } from "./cloudPendingCreates";
 import { createCloudLaneComputerStages } from "./cloudLaneComputerStages";
-import { CLOUD_AUTO_SIZE, CLOUD_LAUNCH_DELETE_OWED, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_LAUNCH_DELETE_OWED } from "../../../../../account-directory/src/cloud/contract";
 import { launchFileName } from "./cloudLaunchFileCopies";
 import { createCloudLaneLaunchRecordStore, type CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
@@ -272,10 +273,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (laneName) record.computerName = normalizeCloudMachineName(laneName);
     // The brain's rows are the ones it was handed: the computer's row says the size this app knows now.
     showComputerSize(record);
-    // Setup moved the computer up (the brain's sentence for it): the size comes from the server, once.
-    const environment = brain.stages.find((stage) => stage.id === "environment");
-    if (environment?.detail === cloudAutoSizeSentence("setup_memory") && record.snapshot.cloud.sizeId !== CLOUD_AUTO_SIZE.to) {
-      void refreshServerSize(record).then((changed) => {
+    // Setup moved the computer up: the size comes from the server.
+    const movedTo = setupSizePastCard(record.snapshot.cloud, brain);
+    if (movedTo != null) {
+      void refreshServerSize(record, movedTo).then((changed) => {
         if (!changed || records.get(record.snapshot.launchId) !== record) return;
         showComputerSize(record);
         publish(record);
