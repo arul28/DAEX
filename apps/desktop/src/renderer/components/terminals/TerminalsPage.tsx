@@ -664,8 +664,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const lane = (local ? work.lanes : foreign?.lanes)?.find((item) => item.id === session.laneId);
         menuExtras = {
           ...extras,
-          machineId: foreign?.machineId,
-          machineName: foreign?.machineName,
+          machineId: foreign?.machineId ?? extras.machineId,
+          machineName: foreign?.machineName ?? extras.machineName,
           ...resolveLaneMenuForRow(lane, foreign, {
             onToggleWorkPin: work.toggleWorkLanePinned,
             workPinnedLaneIds: work.workPinnedLaneIds,

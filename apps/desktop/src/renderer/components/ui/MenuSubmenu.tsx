@@ -11,7 +11,7 @@ import type { Icon } from "@phosphor-icons/react";
 
 import { isImeComposing } from "../../lib/imeComposition";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
-import { Z_LAYERS } from "./zLayers";
+import { ViewportOverlayHost } from "./ViewportOverlayHost";
 
 /**
  * Hover *intent*, not hover. A menu is a list you scan by dragging the pointer
@@ -57,6 +57,8 @@ export type MenuSubmenuProps = {
   panelStyle?: CSSProperties;
   /** Minimum panel width; defaults to the session menu's own min width. */
   panelMinWidth?: number;
+  /** Reposition an open panel when async entries change its size. */
+  remeasureKey?: string;
   "data-testid"?: string;
   title?: string;
   disabled?: boolean;
@@ -73,18 +75,8 @@ export type MenuSubmenuProps = {
  * A menu row that expands a second panel to its right on hover-intent, flipping
  * to the left when the viewport has no room.
  *
- * The panel is `position: fixed` and rendered inline rather than portalled: a
- * portal would escape the host menu's `onPointerDown` stop-propagation guard,
- * and every menu in the app relies on that guard to keep a click inside itself
- * from reaching the document-level dismiss listener. Fixed positioning already
- * escapes the lane menu's `overflow-y: auto` clip, which was the only reason to
- * want a portal.
- *
- * This is the layer that owns that fixed panel, so `ade-ui/no-fixed-overlay`
- * stays a deliberate warning here rather than a defect: the hosts it names
- * (banner, toast viewport, Dialog, HeaderSheet) are different surfaces, and
- * `docs/design/notices.md` already lists `ContextMenu` — which renders through
- * this panel — as the primitive for a right-click menu and its click-away.
+ * The viewport host escapes the parent menu's scroll clip. Keep it inline
+ * so clicks in nested panels stay inside the menu's pointer-down guard.
  */
 export function MenuSubmenu({
   label,
@@ -97,6 +89,7 @@ export function MenuSubmenu({
   panelClassName,
   panelStyle,
   panelMinWidth = 180,
+  remeasureKey,
   "data-testid": testId,
   title,
   disabled = false,
@@ -140,6 +133,7 @@ export function MenuSubmenu({
     );
     clearTimers();
     openRef.current = false;
+    focusPanelRef.current = false;
     setOpen(false);
     setPosition(null);
     if (hoverBackground && triggerRef.current) {
@@ -152,11 +146,18 @@ export function MenuSubmenu({
     if (disabled || open) return;
     // Don't open a sibling submenu over an inline text field (e.g. Rename or
     // Set tag) while the user is typing inside the same menu.
-    if (hasFocusedEditableFieldIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
+    if (hasActiveEditorIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
     clearTimers();
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
-      if (hasFocusedEditableFieldIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
+      const trigger = triggerRef.current;
+      const menu = trigger?.closest(MENU_SURFACE_SELECTOR);
+      if (hasActiveEditorIn(menu ?? null)) return;
+      // A keyboard-opened menu may still highlight its first row after the
+      // pointer opens a different one. Keep focus within this menu level.
+      if (menu && document.activeElement?.closest(MENU_SURFACE_SELECTOR) === menu) {
+        trigger?.focus({ preventScroll: true });
+      }
       openNow();
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);
@@ -165,11 +166,11 @@ export function MenuSubmenu({
     // Keep the panel open while an inline text field inside it (e.g. Rename or
     // Set tag) has focus; moving the pointer away while typing would otherwise
     // blur the field, commit half-typed text, and close the menu.
-    if (hasFocusedEditableFieldIn(panelRef.current)) return;
+    if (hasActiveEditorIn(panelRef.current)) return;
     clearTimers();
     closeTimer.current = setTimeout(() => {
       closeTimer.current = null;
-      if (hasFocusedEditableFieldIn(panelRef.current)) return;
+      if (hasActiveEditorIn(panelRef.current)) return;
       closeNow();
     }, SUBMENU_CLOSE_DELAY_MS);
   }, [clearTimers, closeNow]);
@@ -198,7 +199,7 @@ export function MenuSubmenu({
       top = Math.max(viewport.top + VIEWPORT_MARGIN, viewport.bottom - VIEWPORT_MARGIN - height);
     }
     setPosition({ left, top });
-  }, [open, panelMinWidth]);
+  }, [open, panelMinWidth, remeasureKey]);
 
   // A hidden panel cannot take focus, so this waits for the clamp to place it.
   useEffect(() => {
@@ -241,8 +242,9 @@ export function MenuSubmenu({
         onKeyDown={(event) => {
           if (event.key === "ArrowRight" || event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            focusPanelRef.current = true;
             openNow();
+            if (position) focusFirstItem(panelRef.current);
+            else focusPanelRef.current = true;
           } else if (event.key === "ArrowLeft" || event.key === "Escape") {
             if (!open) return;
             event.preventDefault();
@@ -256,7 +258,7 @@ export function MenuSubmenu({
         {icon}
         {label}
         {hint ? (
-          <span className="ml-auto max-w-[10rem] shrink-0 truncate text-[10px] text-muted-fg/50">
+          <span className="ml-auto max-w-[10rem] shrink-0 truncate text-[11px] text-muted-fg">
             {hint}
           </span>
         ) : null}
@@ -265,59 +267,61 @@ export function MenuSubmenu({
         </span>
       </button>
       {open ? (
-        <div
-          ref={panelRef}
-          role="menu"
-          className={panelClassName ?? "ade-liquid-glass-menu py-1"}
-          style={{
-            position: "fixed",
-            zIndex: Z_LAYERS.menuPanel,
-            minWidth: panelMinWidth,
-            maxHeight: `calc(100vh - ${VIEWPORT_MARGIN * 2}px)`,
-            overflowY: "auto",
-            left: position?.left ?? 0,
-            top: position?.top ?? 0,
-            visibility: position ? "visible" : "hidden",
-            ...panelStyle,
-          }}
-          onPointerEnter={clearTimers}
-          onPointerLeave={scheduleClose}
-          onKeyDown={(event) => {
-            // A nested submenu's panel sits inside this one and handles its
-            // own keys; they bubble here but are not ours.
-            if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
-            const inField = isEditableField(event.target);
-            if (event.key === "Escape") {
-              if (event.defaultPrevented || isImeComposing(event)) return;
-              event.preventDefault();
-              event.stopPropagation();
-              returnFocusAndClose();
-              return;
-            }
-            // An inline editable field (input, textarea, contenteditable) owns
-            // caret-navigation keys so typing/editing never blurs or closes the
-            // submenu mid-edit.
-            if (inField) return;
-            if (event.key === "ArrowLeft") {
-              event.preventDefault();
-              event.stopPropagation();
-              returnFocusAndClose();
-              return;
-            }
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault();
-              moveFocus(panelRef.current, event.key === "ArrowDown" ? 1 : -1);
-              return;
-            }
-            if (event.key === "Home" || event.key === "End") {
-              event.preventDefault();
-              const items = focusableItems(panelRef.current);
-              items[event.key === "Home" ? 0 : items.length - 1]?.focus();
-            }
-          }}
-        >
-          {children}
-        </div>
+        <ViewportOverlayHost layer="menuPanel">
+          <div
+            ref={panelRef}
+            role="menu"
+            className={panelClassName ?? "ade-liquid-glass-menu py-1"}
+            style={{
+              position: "absolute",
+              pointerEvents: "auto",
+              minWidth: panelMinWidth,
+              maxHeight: `calc(100% - ${VIEWPORT_MARGIN * 2}px)`,
+              overflowY: "auto",
+              left: position?.left ?? 0,
+              top: position?.top ?? 0,
+              visibility: position ? "visible" : "hidden",
+              ...panelStyle,
+            }}
+            onPointerEnter={clearTimers}
+            onPointerLeave={scheduleClose}
+            onKeyDown={(event) => {
+              // A nested submenu's panel sits inside this one and handles its
+              // own keys; they bubble here but are not ours.
+              if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
+              const inField = isEditableField(event.target);
+              if (event.key === "Escape") {
+                if (event.defaultPrevented || isImeComposing(event)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                returnFocusAndClose();
+                return;
+              }
+              // An inline editable field (input, textarea, contenteditable) owns
+              // caret-navigation keys so typing/editing never blurs or closes the
+              // submenu mid-edit.
+              if (inField) return;
+              if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                event.stopPropagation();
+                returnFocusAndClose();
+                return;
+              }
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                moveFocus(panelRef.current, event.key === "ArrowDown" ? 1 : -1);
+                return;
+              }
+              if (event.key === "Home" || event.key === "End") {
+                event.preventDefault();
+                const items = focusableItems(panelRef.current);
+                items[event.key === "Home" ? 0 : items.length - 1]?.focus();
+              }
+            }}
+          >
+            {children}
+          </div>
+        </ViewportOverlayHost>
       ) : null}
     </>
   );
@@ -328,10 +332,13 @@ function isEditableField(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && target.isContentEditable;
 }
 
-function hasFocusedEditableFieldIn(container: Element | null): boolean {
+function hasActiveEditorIn(container: Element | null): boolean {
   if (!container || typeof document === "undefined") return false;
   const active = document.activeElement;
-  return Boolean(active && container.contains(active) && isEditableField(active));
+  // A Radix editor such as the lane emoji picker can live in a portal. Its
+  // trigger stays here even when neither pointer nor focus is in the panel.
+  return Boolean(active && container.contains(active) && isEditableField(active))
+    || container.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]') != null;
 }
 
 /** The panel's own enabled rows; a nested submenu's rows are its own. */
@@ -409,7 +416,7 @@ export function MenuSubmenuStatus({
 export const MENU_ITEM_CLASS =
   "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs transition-colors hover:bg-fg/[0.07] focus-visible:bg-fg/[0.07] outline-none";
 export const DESTRUCTIVE_ITEM_CLASS =
-  "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-red-300 transition-colors hover:bg-red-500/10";
+  "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-[color:var(--color-error)] transition-colors hover:bg-red-500/10";
 
 /**
  * Icon colours a menu row may take. A tinted icon tells the rows apart at a
@@ -429,7 +436,7 @@ const MENU_ICON_TONE_CLASS: Record<MenuIconTone, string> = {
 };
 
 export function MenuRowIcon({ icon: Icon, danger = false, tone }: { icon: Icon; danger?: boolean; tone?: MenuIconTone }) {
-  const colorClass = danger ? "text-red-300/70" : tone ? MENU_ICON_TONE_CLASS[tone] : "text-fg/45";
+  const colorClass = danger ? "text-[color:var(--color-error)] opacity-70" : tone ? MENU_ICON_TONE_CLASS[tone] : "text-fg/45";
   return (
     <span
       aria-hidden

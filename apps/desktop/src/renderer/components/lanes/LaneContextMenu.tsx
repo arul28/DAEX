@@ -11,6 +11,7 @@ import {
   buildLaneMenuGroups,
   LaneMenuGlyph,
   laneMenuHeaderStyle,
+  laneMenuLayoutKey,
   type LaneMenuArgs,
   type LaneMenuEntry,
   type LaneMenuGroup,
@@ -211,29 +212,15 @@ export function LaneContextMenu({
   const lanePin = useTabCopyPin();
   const ctxLane = lanesById.get(laneContextMenu.laneId) ?? null;
 
-  const { ref: menuRef, position: menuPosition } = useClampedFixedPosition(
-    { x: laneContextMenu.x, y: laneContextMenu.y },
-    `${laneContextMenu.laneId}:${ctxLane?.id ?? ""}`,
-  );
-
-  usePageKeydown((e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
-  }, { target: "document" });
-
-  // Keyboard users start on the first item, once the panel is placed (a
-  // hidden panel cannot take focus).
-  const menuPlaced = menuPosition != null;
-  React.useEffect(() => {
-    if (!menuPlaced) return;
-    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled]), button:not([disabled])')?.focus();
-  }, [menuPlaced, menuRef]);
-
+  const share = useLaneShareMenu({
+    laneId: ctxLane?.id ?? null,
+    laneName: ctxLane?.name ?? null,
+    laneType: ctxLane?.laneType ?? null,
+    pin: lanePin,
+    disabled: !lanePin,
+  });
   const openInTarget = lanePin ? resolveOpenInTarget({ worktreePath: ctxLane?.worktreePath, binding: lanePin }) : null;
   const openIn = openInTarget ? { ...openInTarget, pin: lanePin } : null;
-  const share = useLaneShareMenu({ laneId: ctxLane?.id ?? null, laneName: ctxLane?.name ?? null, laneType: ctxLane?.laneType ?? null, pin: lanePin });
   const cloud = useCloudLaneMenu({ laneId: laneContextMenu.laneId, laneName: ctxLane?.name ?? null, pin: lanePin, onClose });
   const args: LaneMenuArgs = {
     laneId: laneContextMenu.laneId,
@@ -241,6 +228,8 @@ export function LaneContextMenu({
     lanesById,
     visibleLaneIds,
     isRemoteProject,
+    runtimePin: lanePin,
+    unavailable: !lanePin,
     onClose,
     onManage,
     selectLane,
@@ -258,6 +247,27 @@ export function LaneContextMenu({
     cloud,
   };
 
+  const groups = buildLaneMenuGroups(args);
+  const { ref: menuRef, position: menuPosition } = useClampedFixedPosition(
+    { x: laneContextMenu.x, y: laneContextMenu.y },
+    `${laneContextMenu.laneId}:${laneMenuLayoutKey(groups)}`,
+  );
+
+  usePageKeydown((e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+    }
+  }, { target: "document" });
+
+  // Keyboard users start on the first item, once the panel is placed (a
+  // hidden panel cannot take focus).
+  const menuPlaced = menuPosition != null;
+  React.useEffect(() => {
+    if (!menuPlaced) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled]), button:not([disabled])')?.focus();
+  }, [menuPlaced, menuRef]);
+
   return (
     <ContextMenuSurface
       menuRef={menuRef}
@@ -267,9 +277,9 @@ export function LaneContextMenu({
       top={menuPosition?.top ?? laneContextMenu.y}
       positioned={menuPosition != null}
       onClose={onClose}
-      className="min-w-[200px] max-h-[calc(100vh-20px)] overflow-y-auto"
+      className="min-w-[200px] max-h-[calc(100vh_/_var(--ade-web-zoom-factor,1)_-_20px)] overflow-y-auto"
     >
-      <LaneMenuGroups groups={buildLaneMenuGroups(args)} onClose={onClose} />
+      <LaneMenuGroups groups={groups} onClose={onClose} />
     </ContextMenuSurface>
   );
 }
