@@ -451,7 +451,7 @@ describe("cloud lane life: the work check", () => {
       const deps = {
         ...built.deps,
         client: async () => client as unknown as CloudProvider,
-        copyDeps: { client: async () => client, renameMachine: vi.fn(async () => undefined), sleep: () => new Promise((resolve) => setTimeout(resolve, 0)) },
+        copyDeps: { client: async () => client, renameMachine: vi.fn(async () => undefined), sleep: () => new Promise((resolve) => setImmediate(resolve)) },
         chatCalls: {
           machineKeyOf: () => "mk_1",
           callAction: vi.fn(async (pin: { targetId: string }, call: { args: { outcome: string } }) => { answered.push(`${pin.targetId}:${call.args.outcome}`); }),

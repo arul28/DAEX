@@ -48,7 +48,9 @@ describe("the sizes a catalog offers, as the pickers step through them", () => {
 
   it("leaves out a kind of computer this app doesn't know, whatever the server says of it", () => {
     const later = { type: "gpu", cpu: 8, memoryGb: 64, multiplierMilli: 9000, offered: true } as unknown as CloudCatalog["sizes"][number];
-    expect(steps({ ...ALL_EIGHT, sizes: [...ALL_EIGHT.sizes, later] })).toEqual(steps(ALL_EIGHT));
+    const catalog = { ...ALL_EIGHT, sizes: [...ALL_EIGHT.sizes, later] };
+    expect(cloudAllSizes(catalog)).toEqual(cloudAllSizes(ALL_EIGHT));
+    expect(cloudSizeOfWord(catalog, "512gb")).toEqual(cloudSizeOfWord(ALL_EIGHT, "512gb"));
   });
 
   it("knows a hidden or legacy size a computer runs at, and never offers it", () => {
