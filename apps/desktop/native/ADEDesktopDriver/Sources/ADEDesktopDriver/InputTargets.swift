@@ -20,7 +20,7 @@ extension DriverRuntime {
         }
         // Every app on the display of a Cloud Mac is listed: one that the lane does not
         // hold, or its sheet, gets no key that names no target while the lane holds
-        // another. An alert is listed only for an app of the lane
+        // another one that is visible. An alert is listed only for an app of the lane
         // (`WindowControl.listWindows`).
         let held = visible.filter { $0.laneId != nil }
         return visible.last { window in
@@ -70,7 +70,7 @@ extension DriverRuntime {
             .union(windows.listWindows(laneId: laneId).map(\.id))
         if windows.sharesApp(pid, onDisplayOf: laneId),
            // The desktop, below layer 0, is of no lane.
-           key.isEmpty ? rows.contains { $0.layer >= 0 && !own.contains($0.windowId) } : own.isDisjoint(with: key) {
+           key.isEmpty ? rows.contains(where: { $0.layer >= 0 && !own.contains($0.windowId) }) : own.isDisjoint(with: key) {
             return false
         }
         // Nobody sits at a DAEX Cloud Mac, whose main display is the lane's: only

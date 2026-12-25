@@ -202,8 +202,6 @@ final class LaneKeyboardTests: XCTestCase {
             entry(ofA, at: CGPoint(x: 0, y: 100)), entry(ofB, at: CGPoint(x: 400, y: 100), pid: otherApp),
         ]
         func press(_ lane: String) throws {
-            // The app of lane B gets no event here.
-            runtime.windows.stalls.noteStall(pid: otherApp)
             _ = try runtime.input(DriverRequest(id: "1", op: "input", fields: [
                 "laneId": .string(lane), "mode": .string("accessibility"), "command": .string("press"),
                 "payload": .object(["key": .string("return")]),
@@ -211,6 +209,8 @@ final class LaneKeyboardTests: XCTestCase {
         }
         // Lane A holds a window of the app, or launched it and waits for the first one.
         for isHeld in [true, false] {
+            // The app of lane B is a real process: ask it nothing, and send it no event.
+            runtime.windows.stalls.noteStall(pid: otherApp)
             if !isHeld {
                 runtime.windows.ownership.unpark(windowId: ofA.windowNumber)
                 runtime.windows.newWindows.watch(pid: getpid(), laneId: laneA, launched: true, existing: [])
