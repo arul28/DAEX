@@ -13,6 +13,7 @@ import {
   noteCloudSavedChatsDeleted,
   refreshCloudSavedChats,
   sendWithCloudWakeMark,
+  shouldHoldThreadCommentOnDevice,
 } from "./cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editRestingWorkGroup, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
@@ -66,7 +67,7 @@ function putLiveRow(turnStartedAt: string, lastActivityAt: string): void {
 
 beforeEach(async () => {
   useAppStore.setState({ projectBinding: null, crossMachineLanesByMachineId: {}, cloudWakingSinceBySessionId: {} });
-  noteCloudConnectionStates([]);
+  noteCloudConnectionStates(null);
   // A sleeping computer and a connected one keep their connections; the
   // deleted computer has none, so its chats stay as saved copies.
   for (const [binding, online] of [[ASLEEP, false], [CONNECTED, true]] as const) {
@@ -561,7 +562,11 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(cloudMachineKeyAtRest(activePin)).toBeNull();
 
     // Disconnecting or an account-confirmed sleep on a stale relay immediately routes writes at rest.
+    // A comment wakes a computer, so it stays here once the account says asleep, not at each short drop.
+    noteCloudConnectionStates([{ ...activeConn, state: "disconnected" } as never], new Set(["target-active-cloud"]));
+    expect(shouldHoldThreadCommentOnDevice(false, activePin)).toBe(true);
     noteCloudConnectionStates([{ ...activeConn, state: "disconnected" } as never]);
+    expect(shouldHoldThreadCommentOnDevice(false, activePin)).toBe(false);
     expect(machineOnline("target-active-cloud")).toBe(false);
     expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
     expect(await editRestingWorkGroup(activePin, ["chat-1"], null)).toBe(true);
@@ -575,6 +580,11 @@ describe("settling a saved cloud chat with no live computer", () => {
     noteCloudConnectionStates([activeConn as never]);
     expect(machineOnline("target-active-cloud")).toBe(true);
     expect(cloudMachineKeyAtRest(activePin)).toBeNull();
+
+    // A computer removed from the connections does not read as online again.
+    noteCloudConnectionStates([]);
+    expect(machineOnline("target-active-cloud")).toBe(false);
+    noteCloudConnectionStates([activeConn as never]);
 
     // A synthetic `cloud-saved:` active tab and a deleted computer are always at rest.
     const syntheticActive = bindingOf(`${SAVED_CHATS_MACHINE_PREFIX}key-repoless`);
