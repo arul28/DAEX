@@ -31,8 +31,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     isCtoThreadBusy: vi.fn(async () => false),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for. */
-  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, receivedAt: "" };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening` and `sending`: what a chat or a send waits for. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, sending: null as Promise<void> | null, receivedAt: "" };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -59,6 +59,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       isDeleted: () => false,
       host: async () => {
         line.opened += 1;
+        if (line.opening) await line.opening;
         if (line.failHost) throw new Error("the project didn't open");
         return { chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir };
       },
@@ -66,6 +67,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
         scoutTexts: async () => account.texts,
         connectScoutTexts: async () => ({ hookId: HOOK }),
         sendScoutText: async (body: CloudScoutTextSend) => {
+          if (line.sending) await line.sending;
           if (line.hangs && body.kind === "choices") {
             line.hung += 1;
             return await new Promise(() => {});
@@ -456,8 +458,13 @@ describe("texting a scout from its home computer", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     scout.emit(text("Docs too.", "m4"), done("turn-4"), read("t7"));
     await vi.advanceTimersByTimeAsync(1_000);
+    scout.account.texts = { state: "on", botId: SCOUT, number: "+14155550142", phoneLast4: "0142" } as CloudScoutTexts;
+    const check = () => scout.texting().report(SCOUT);
+    expect((await check()).next).toContain("didn't go out");
     scout.off();
     scout.setUpAgain();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await check()).toMatchObject({ lastTextToPersonAt: null, next: expect.stringContaining("It works") });
     scout.line.failSend = false;
     scout.emit(text("Types too.", "m8"), done("turn-9"), inApp, text("App answer.", "m5"), done("turn-5"));
     await vi.advanceTimersByTimeAsync(6 * 60_000);
@@ -496,6 +503,19 @@ describe("texting a scout from its home computer", () => {
     scout.emit(read("t6"), text("Hello.", "m7"), done("turn-8"));
     await quiet();
     expect(scout.words().slice(2)).toEqual(["Hello."]);
+
+    // Nor does an answer that was on its way to the last phone count as sent to the new one.
+    await scout.arrive({ id: "t9", text: "bye" });
+    let goOut = (): void => {};
+    scout.emit(read("t9"));
+    await vi.advanceTimersByTimeAsync(100);
+    scout.line.sending = new Promise((resolve) => { goOut = resolve; });
+    scout.emit(text("Bye.", "m10"), done("turn-11"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.setUpAgain();
+    goOut();
+    await vi.waitFor(() => expect(scout.words().at(-1)).toBe("Bye."));
+    expect((await check()).lastTextToPersonAt).toBeNull();
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
@@ -608,7 +628,7 @@ describe("texting a scout from its home computer", () => {
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
 
     // A text that waited behind a card goes before the newer one that closes a card a restart left open, though the
-    // chat takes neither of its first two tries: the newer one keeps its place and its own tries.
+    // chat takes neither of its first two tries: the newer ones keep their place and use up none of its tries.
     const [secret, approval] = scout.open.splice(0);
     scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
     scout.open.push(secret!);
@@ -620,22 +640,32 @@ describe("texting a scout from its home computer", () => {
     cleanups.push(() => vi.useRealTimers());
     await scout.arrive({ id: "t5", text: "newer" });
     await scout.arrive({ id: "t6", text: "newest" });
-    expect(taken().slice(3)).toEqual(["older", "older"]);
+    expect(taken().slice(3)).toEqual(["older"]);
     // Nor does a restart in that wait leave them behind the card, or ask the card that the newest one closes.
     const said = scout.words();
     scout.restart();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(taken().slice(5)).toEqual(["older", "newer", "newest"]);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(taken().slice(4)).toEqual(["older", "older", "newer", "newest"]);
     expect(scout.words()).toEqual(said);
 
-    // One the chat never takes doesn't hold the others for good: the person hears it, and they go on.
+    // One the chat never takes doesn't hold the others for good: the person hears it, and they go on. A newer one that
+    // comes during its first try doesn't use up the others.
+    let refuse = (_error: Error): void => {};
     scout.chat.sendMessage.mockImplementation(async ({ text: words }) => { if (words === "stuck") throw new Error("busy"); return {}; });
+    scout.chat.sendMessage.mockImplementationOnce(() => new Promise<object>((_resolve, reject) => { refuse = reject; }));
     scout.open.splice(0, 1, secret!);
     scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
     await scout.arrive({ id: "t7", text: "stuck" });
     scout.open.splice(0);
-    await scout.arrive({ id: "t8", text: "last" });
-    await vi.advanceTimersByTimeAsync(45_000);
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    await vi.waitFor(() => expect(taken().slice(8)).toEqual(["stuck"]));
+    const last = scout.arrive({ id: "t8", text: "last" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    refuse(new Error("busy"));
+    await last;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(taken().slice(8)).toEqual(["stuck"]);
+    await vi.advanceTimersByTimeAsync(35_000);
     expect(taken().slice(8)).toEqual(["stuck", "stuck", "stuck", "last"]);
     expect(scout.words().at(-1)).toMatch(/^Sorry, I couldn't get to that/);
 
@@ -684,6 +714,19 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "c1", type: "choice", messageId: "poll-1", choice: "Wait" } as never);
     expect(scout.chat.respondToInput).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(scout.chat.respondToInput.mock.calls[0]![0])).toContain("wait");
+
+    // Texting goes off while the scout's chat still opens for the next question: that one stays in the app.
+    let openUp = (): void => {};
+    scout.line.opening = new Promise((resolve) => { openUp = resolve; });
+    scout.open.splice(0, 1, question("q2"));
+    const { opened } = scout.line;
+    const said = scout.words();
+    scout.emit({ type: "structured_question", itemId: "q2" });
+    await vi.waitFor(() => expect(scout.line.opened).toBeGreaterThan(opened));
+    scout.off();
+    openUp();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(scout.words()).toEqual(said);
   });
 
   it("sets up through a card only the person can finish, and closes it once their first text is in", async () => {
