@@ -115,12 +115,13 @@ export async function noteRealFill(env: CloudDb, userId: string): Promise<void> 
 /**
  * What a call on DAEX's own key cost, once settled, where no card request covers it: none in the half hour before the
  * call started, and none since (which started the meter over). By the call's own time, never the settle's: a stopped
- * answer's cost can come hours later. Only while its hold is there, so a second settle adds nothing.
+ * answer's cost can come hours later, after a quiet day started the meter over, and then isn't this stretch's
+ * (`since_at`). Only while its hold is there, so a second settle adds nothing.
  */
 export function meterOwnKeyStatement(env: CloudDb, userId: string, micros: number, holdId: string): D1PreparedStatement {
   return env.DB.prepare(`
     update cloud_free_model_meters set own_key_micros = own_key_micros + ?
-    where user_id = ? and exists (select 1 from cloud_free_model_holds h where h.id = ? and (card_at is null or card_at < h.created_at - ?))
+    where user_id = ? and exists (select 1 from cloud_free_model_holds h where h.id = ? and since_at <= h.created_at and (card_at is null or card_at < h.created_at - ?))
   `).bind(micros, userId, holdId, CARD_COVERS_MS);
 }
 

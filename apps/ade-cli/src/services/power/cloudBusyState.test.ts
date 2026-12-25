@@ -384,4 +384,16 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
     await settled();
   }
   expect(recordComputerUse).toHaveBeenCalledTimes(4);
+
+  // The idle cleanup starts right after an hourly report that was lost: the person's next work tells it
+  // at once, or it deletes the computer under them.
+  at += 60 * 60_000;
+  recordComputerUse.mockRejectedValueOnce(new Error("offline"));
+  use.onRemoteUse("terminal_input");
+  await settled();
+  at += 1_000;
+  rest.noteCleanupStarted();
+  await rest.noteRemoteWork();
+  await rest.noteRemoteWork();
+  expect(recordComputerUse).toHaveBeenCalledTimes(6);
 });

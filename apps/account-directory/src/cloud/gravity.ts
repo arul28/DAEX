@@ -1646,9 +1646,6 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
     return none("unavailable");
   }
-  // The turn's own card request, answered with no ad: one more in a row. A second request of the turn adds none, a
-  // real ad for it sets the streak back (`askGravity`), and Gravity failing to answer (above) is nobody's streak.
-  if (free && live && cardRequest && !isPrefetch && !answer.ad) await noteFill(() => noteNoFillTurn(env, userId, now));
   // A background prefetch that got no card releases its claim (or restores `send_no_fill` on a quiet retry):
   // never poison `prefetch:latest` for 24h or consume the visible open's retry on a no-fill warm-up.
   if (isPrefetch && !answer.ad) {
@@ -1661,6 +1658,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     : undefined;
   // Its claim was taken over meanwhile (`claimRetry`, a stale claim): the turn's kept answer, never a second card.
   if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, prefetchTargets }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
+  // The turn's own card request, answered with no ad: one more in a row, by the request whose answer was kept, so a
+  // turn taken over counts once. A second request of the turn adds none, a real ad for it sets the streak back
+  // (`askGravity`), and Gravity failing to answer (above) is nobody's streak.
+  if (free && live && cardRequest && !isPrefetch && !answer.ad) await noteFill(() => noteNoFillTurn(env, userId, now));
   return drawn(answer);
 }
 

@@ -617,14 +617,15 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     `).bind(from, from + 86_400_000, earlier, earlier, earlier);
   }));
 
-  // And their DAEX Free Models: a stopped call's cost can come after its day's report (`freeModelsFallback.ts`
-  // `settleStoppedCalls`), also for an account that had no other cost that day, so no row yet.
+  // And every kept day's DAEX Free Models: a stopped call's cost can come after its day's report, days later when
+  // OpenRouter couldn't be asked meanwhile (`freeModelsFallback.ts` `settleStoppedCalls`), also for an account that
+  // had no other cost that day, so no row yet. Only a changed day is written.
   await env.DB.prepare(`
     insert into cloud_account_days (user_id, day, plan_id, cost_micros, income_micros, model_cost_micros)
-    select user_id, day, 'free', micros, 0, micros from cloud_free_model_spend where day >= ? and day < ? and user_id <> '${ALL}' and micros > 0
+    select user_id, day, 'free', micros, 0, micros from cloud_free_model_spend where day < ? and user_id <> '${ALL}' and micros > 0
     on conflict (user_id, day) do update set cost_micros = cost_micros - model_cost_micros + excluded.model_cost_micros, model_cost_micros = excluded.model_cost_micros
       where model_cost_micros <> excluded.model_cost_micros
-  `).bind(utcDay(dayStart - (REVYL_COST_DAYS_BACK - 1) * 86_400_000), day).run();
+  `).bind(day).run();
 
   const monthStart = monthStartDay(dayStart);
   const monthStartMs = Date.parse(`${monthStart}T00:00:00Z`);

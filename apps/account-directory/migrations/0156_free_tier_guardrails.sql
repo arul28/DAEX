@@ -13,7 +13,10 @@ alter table cloud_free_model_meters add column card_at integer;
 -- The cap for every account together reads a day's holds, a running call's at
 -- the most it can cost (`freeModelsBar.ts` `holdAllowance`). `checked_at`: when
 -- the minute cron last asked what a stopped answer cost, so each gets its turn.
-alter table cloud_free_model_holds add column most_micros integer not null default 0;
+-- The default is the longest answer of the dearest model (32K tokens of Sol, 32
+-- cents): for the holds already here, and those the Worker before it still
+-- writes until the new one runs, which writes its own.
+alter table cloud_free_model_holds add column most_micros integer not null default 320000;
 alter table cloud_free_model_holds add column checked_at integer;
 create index if not exists cloud_free_model_holds_day on cloud_free_model_holds (day);
 

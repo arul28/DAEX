@@ -1935,6 +1935,8 @@ async function resizeAwake(
   now: number,
   /** The rate it runs at after the resize: the wake is held to the new size's hours rule. */
   multiplierMilli: number,
+  /** False for a computer that resizes itself: on Free its timers' clock stays (`timerIdle.ts`). */
+  person: boolean,
 ): Promise<{ status: string } | { blocked: Refused } | { refused: Response }> {
   const wake = async (): Promise<{ blocked: Refused } | { refused: Response } | null> => {
     const { blocked } = await wakeBlocker(env, computer, now, multiplierMilli);
@@ -1942,10 +1944,10 @@ async function resizeAwake(
     const capped = await awakeRoom(env, { ...computer, status: "sleeping" }, now);
     if (capped) return { blocked: capped };
     // As every wake: it is use, and a delete that holds the computer refuses it in the same write.
-    const deleting = await idleUseRefusal(env, { ...computer, status: "sleeping" }, now);
+    const deleting = await idleUseRefusal(env, { ...computer, status: "sleeping" }, now, person);
     if (deleting) return { refused: deleting };
     const status = await provider.startInstance(computer.instance_id, "resize");
-    await recordStatus(env, computer, status, now, "resize");
+    await recordStatus(env, computer, status, now, person ? "resize" : "auto_resize");
     return null;
   };
   let woken = false;
@@ -1956,7 +1958,7 @@ async function resizeAwake(
   } else if (isRestingStatus(computer.status)) {
     // A resize can start a stopped one: use, never while a delete holds it. Refused by the provider, its
     // backup mark stays off until its next rest: put back, it could let a delete past a Start running beside this.
-    const deleting = await idleUseRefusal(env, computer, now);
+    const deleting = await idleUseRefusal(env, computer, now, person);
     if (deleting) return { refused: deleting };
   }
   try {
@@ -2066,7 +2068,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   const finish = (async (): Promise<Response> => {
     let status: string;
     try {
-      const awake = await resizeAwake(env, computer, provider, resize, now, size.multiplierMilli);
+      const awake = await resizeAwake(env, computer, provider, resize, now, size.multiplierMilli, origin !== "system");
       if ("blocked" in awake) {
         if (nextDisk !== currentDisk) await releaseDiskReservation();
         return refuse(awake.blocked);
@@ -2097,7 +2099,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       // Off any ad price (`ad_full_milli`): Pricing v3 puts the new size on its price right after.
       env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
         .bind(size.cpu, size.memoryGb, nextDisk, rate, now, computer.instance_id),
-      ...statusChangeStatements(env, computer, status, now, "resize"),
+      ...statusChangeStatements(env, computer, status, now, origin === "system" ? "auto_resize" : "resize"),
       ...launchStatements,
       // Off a Free computer's timers' clock too (`timerIdle.ts`), unless the computer grew itself.
       ...(origin === "system" ? [] : [usedStatement(env, computer.instance_id)]),

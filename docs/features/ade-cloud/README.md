@@ -762,13 +762,13 @@ scout's routine wakes a Free computer as always, but the clock stays where it
 was before the first of those wakes, so an hourly schedule can't hold a
 computer nobody opens. The warning email says so. A person's use drops the row
 and starts the clock over: a start, a command, a sign-in, a message sent there,
-Sleep, Stop, a resize, Update or a look at a Mac's screen, or the computer's own
+Sleep, Stop, a person's resize (never the computer's own), Update or a look at a Mac's screen, or the computer's own
 `POST /cloud/instances/:id/use`, which its brain sends at most once an hour
 while a paired person works on it (`syncRemoteUse.ts`). Webhook, event, pull
 request and shared-lane wakes count as use as before, also of a computer a
 timer already has awake. A timer's wake that is refused or given up on leaves
 no mark, so the next wake seen is not taken as its own. A computer whose DAEX is too old to send
-`/use` (no `person_use` in `ade_features`) gets no row: its timers go on
+`/use` (no `person_use` in `ade_features`) gets no row, and one it has isn't read: its timers go on
 counting. Paid plans keep no row: timers count, and a wake booked weeks ahead
 holds the computer. The notices say "schedules don't count" where the server
 sends `timersDontCount` (`idleCleanupEntries`). A warning always gives its full day first, so a
@@ -2137,7 +2137,9 @@ requests and 1,500 model calls per hour, all its unverified accounts together.
 
 On DAEX Free Models such an account may use $0.50 a UTC day of DAEX's own key
 (Terra, Sol, and every model for a UK or Australian viewer), ads or not: a
-call goes while what it usually costs still fits. Past it, or on a network past its limit, a call answers 403
+call goes while what it usually costs still fits (the most it can, beside another
+running call). One long answer can so end past it: held at the most each could
+cost, the day would be a single Sol call. Past it, or on a network past its limit, a call answers 403
 `free_models_connect_github`; DeepSeek and GLM at Gravity go on, and the
 refusal's row in the chat has **Connect GitHub** and **Switch model**.
 Connecting GitHub, a card or a paid plan gives the full daily bar.

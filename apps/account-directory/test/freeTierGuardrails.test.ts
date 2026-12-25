@@ -2,12 +2,13 @@ import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION } from "../src/cloud/contract";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import { repeatOfCountedMessage } from "../src/cloud/adPrice";
 import { refreshCostEstimate, runDailyCostReport } from "../src/cloud/costReport";
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
-import { statusChangeStatements, type ComputerRow } from "../src/cloud/store";
+import { loadAccount, statusChangeStatements, type ComputerRow } from "../src/cloud/store";
 import { runCloudWakes } from "../src/cloudWake";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
@@ -80,15 +81,31 @@ describe("free computers", () => {
     }
     expect(computer(harness).last_awake_at).toBeGreaterThan(start + 48 * HOUR);
     expect(emails().map((email) => email.subject)).toEqual(["The computer for pricing-page will be deleted in 1 day"]);
-    expect(emails()[0]!.text).toContain("scheduled messages and automations don't count as using it");
-    // Awake by a timer: its own disk grow leaves the clock, a person's resize starts it over.
+    expect(emails()[0]!.text).toContain("messages and automations that run on a schedule don't count as using it");
+    // Back on a DAEX that can't say a person works on it: the kept clock isn't read, or it would go under them.
+    const warned = async () => ((await (await harness.send(OWNER, "GET", "/cloud/account")).json()) as { dueForDeletion: unknown[] }).dueForDeletion.length;
+    expect(await warned()).toBe(1);
+    harness.exec("update cloud_computers set ade_features = 'chat_queue' where instance_id = ?", INSTANCE);
+    expect(await warned()).toBe(0);
+    harness.exec("update cloud_computers set ade_features = 'chat_queue,person_use' where instance_id = ?", INSTANCE);
+    // Its own disk grow leaves the clock, at rest (it wakes for it) or awake by a timer; a person's resize starts it over.
+    const resize = async (origin: string, disk: number) => {
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { disk, computerIdle: true, origin })).status).toBe(200);
+      return harness.rows("select * from cloud_timer_idle").length;
+    };
+    expect([computer(harness).status, await resize("auto", 8)]).toEqual(["sleeping", 1]);
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?", INSTANCE);
     await wokenByTimer(async () => {
       provide(harness, INSTANCE, "running");
-      for (const [origin, disk, kept] of [["auto", 8, 1], ["person", 12, 0]] as const) {
-        expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { disk, computerIdle: true, origin })).status).toBe(200);
-        expect(harness.rows("select * from cloud_timer_idle")).toHaveLength(kept);
-      }
+      expect([await resize("auto", 12), await resize("person", 12)]).toEqual([1, 0]);
     });
+    // A message that counted while its request was cut before the clock: the app's retry starts it over, but never a later stretch.
+    harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "chat-1", turn_id: "msg:m-1", kind: "sent", instance_id: INSTANCE, at: clock });
+    for (const [idleSince, kept] of [[clock - 1, 0], [clock + 1, 1]] as const) {
+      harness.exec("insert or replace into cloud_timer_idle (instance_id, user_id, idle_since) values (?, ?, ?)", INSTANCE, OWNER, idleSince);
+      expect(await repeatOfCountedMessage(harness.env, await loadAccount(harness.env, OWNER, clock), "m-1", clock)).toBe(true);
+      expect(harness.rows("select * from cloud_timer_idle")).toHaveLength(kept);
+    }
     // The person works on it, as its own DAEX says: the warning goes, and its clock starts there.
     await wokenByTimer(async () => {
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/use`, {})).status).toBe(200);
@@ -134,7 +151,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
     "",
   ].join("\n\n"), { status: 200, headers: { "content-type": "text/event-stream" } });
   /** Gravity's ads API: an ad, none to serve (a VPN, a datacenter address), or an error. */
-  let ads: "fill" | "none" | "down";
+  let ads: "fill" | "none" | "down" | (() => Promise<Response>);
   /** The calls DAEX's own key paid for, and OpenRouter's answer. */
   let ownKeyCalls: number;
   let ownKeyBody: Row;
@@ -168,6 +185,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
         return ownKeyAnswer(url);
       }
       if (/trygravity\./.test(url)) {
+        if (typeof ads === "function") return ads();
         if (ads === "down") return new Response("{}", { status: 503 });
         if (ads === "none") return new Response(null, { status: 204 });
         return Response.json([{ adText: "Serverless Postgres.", title: "Neon", brandName: "Neon", clickUrl: "https://api.trygravity.ai/track/click?p=1" }]);
@@ -209,7 +227,8 @@ describe("DAEX Free Models on DAEX's own key", () => {
     harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 19_500_000, calls: 9 });
     // Another account's long answer, just stopped before its cost came: it still counts at the most it can cost, not at
     // the guess, but as held, not spent. The cost comes in minutes, so nobody is told to come back at midnight.
-    harness.insert("cloud_free_model_holds", { id: "stopped", day, user_id: "other", micros: 2_000, most_micros: 320_000, created_at: NOW - 16 * 60_000, stopped_at: NOW });
+    // Written by the Worker from before this limit, which names no most: the row's own is the longest Sol answer.
+    harness.insert("cloud_free_model_holds", { id: "stopped", day, user_id: "other", micros: 2_000, created_at: NOW - 16 * 60_000, stopped_at: NOW });
     expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([429, 0]);
     harness.exec("delete from cloud_free_model_holds");
     // Text of rare characters can take three times the tokens of English: its call is counted at that, never at the guess.
@@ -260,14 +279,14 @@ describe("DAEX Free Models on DAEX's own key", () => {
     ownKeyAnswer = (url) => url.endsWith("id=gen-2") ? Response.json({ data: { total_cost: 0.002 } }) : new Response("{}", { status: 503 });
     for (const minute of [1, 2]) await settleStoppedCalls(harness.env, clock + minute * MINUTE, undefined);
     expect(harness.rows("select micros from cloud_free_model_spend where user_id = 'third'")).toEqual([{ micros: 2_000 }]);
-    // The day's report runs before the rest come in; the next one puts them in that day, for an account with no row yet too.
+    // The day's report runs before the rest come in; one days later puts them in that day, for an account with no row yet too.
     const modelDays = () => harness.rows("select user_id, cost_micros, model_cost_micros from cloud_account_days where day = ? and model_cost_micros > 0", day);
     await runDailyCostReport(harness.env, day);
     const reported = modelDays();
     for (const minute of [1, 2]) await settleStoppedCalls(harness.env, clock + DAY + minute * MINUTE, undefined);
     expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]);
     expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBeGreaterThan(19_500_000);
-    await runDailyCostReport(harness.env, new Date(NOW + DAY).toISOString().slice(0, 10));
+    await runDailyCostReport(harness.env, new Date(NOW + 6 * DAY).toISOString().slice(0, 10));
     const settled = harness.rows("select user_id, micros from cloud_free_model_spend where day = ? and user_id not in ('*', 'third') order by user_id", day);
     expect(settled.map((row) => row.user_id)).toEqual(["other", OWNER].sort());
     expect(modelDays().filter((row) => settled.some((entry) => entry.user_id === row.user_id)).map((row) => ({ user_id: row.user_id, micros: row.model_cost_micros })).sort((a, b) => String(a.user_id).localeCompare(String(b.user_id)))).toEqual(settled);
@@ -306,15 +325,24 @@ describe("DAEX Free Models on DAEX's own key", () => {
     ownKeyAnswer = answer(0.3);
     harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
     expect(await reply(5)).toEqual([null, null, null, null, "free_models_no_cards"]);
+    // A quiet day starts the meter over: what a call from before it cost, known only now, is not the new stretch's.
+    harness.insert("cloud_free_model_holds", { id: "before", day, user_id: OWNER, micros: 100, created_at: clock, stopped_at: clock, alias: "gpt-6.2-sol", generation_id: "gen-1" });
+    clock += 25 * HOUR;
+    harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+    expect(await reply(1)).toEqual([null]);
+    ownKeyAnswer = () => Response.json({ data: { total_cost: 0.9 } });
+    await settleStoppedCalls(harness.env, clock, undefined);
+    expect([harness.rows("select * from cloud_free_model_holds"), harness.row("select own_key_micros from cloud_free_model_meters where user_id = ?", OWNER).own_key_micros]).toEqual([[], 300_000]);
   });
 
   it("ten turns in a row with no ad to serve stop only the models DAEX pays for, until a real ad; one ad in between starts the count over", async () => {
     let turn = 0;
+    const askAd = (turnId: string, phase: Row = { phase: "send" }) => fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId, ...phase, device: DEVICE, messages: [{ role: "user", content: "hi" }] });
     const sendTurn = async () => {
       turn += 1;
       clock += 60_000;
       harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
-      const ad = await fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId: `msg-${turn}`, phase: "send", device: DEVICE, messages: [{ role: "user", content: "hi" }] });
+      const ad = await askAd(`msg-${turn}`);
       const reply = await chat(SOL);
       return [((await ad.json()) as { ad: Row | null }).ad != null, reply.ok ? (await reply.text(), null) : await code(reply)];
     };
@@ -337,11 +365,40 @@ describe("DAEX Free Models on DAEX's own key", () => {
     expect((await chat()).status).toBe(200);
     ads = "fill";
     expect(await sendTurn()).toEqual([true, null]);
+    // Gravity's no ad comes so late that the reply's end asked in its place: one turn, counted once.
+    let answerLate!: () => void;
+    const asked = new Promise<void>((reached) => {
+      ads = () => {
+        ads = "none";
+        reached();
+        return new Promise((resolve) => { answerLate = () => resolve(new Response(null, { status: 204 })); });
+      };
+    });
+    const first = askAd("msg-late");
+    await asked;
+    clock += 20_000;
+    await askAd("msg-late", {});
+    expect(streak()).toBe(1);
+    answerLate();
+    await first;
+    expect(streak()).toBe(1);
   });
 
   it("an account with neither GitHub nor a card stops at 50 cents a day on DAEX's own key; DeepSeek and GLM go on, and GitHub opens the whole day", async () => {
     setting("free_github_gate", "open");
     harness.exec("update cloud_accounts set plan = 'free', unverified_admitted_at = ? where user_id = ?", NOW, OWNER);
+    // 35 cents left: a call beside a running one holds the most it can cost (32 cents), so it waits for that one.
+    spent(150_000);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ownKeyAnswer = async () => { await held; return answer(0.08)(); };
+    const calls = [chat(SOL), chat(SOL)];
+    expect((await Promise.race(calls)).status).toBe(429);
+    release();
+    const both = await Promise.all(calls);
+    await Promise.all(both.filter((response) => response.ok).map((response) => response.text()));
+    expect([both.map((response) => response.status).sort(), ownKeyCalls]).toEqual([[200, 429], 1]);
+    ownKeyCalls = 0;
     // A usual Sol answer (8 cents) no longer fits.
     spent(450_000);
     const refused = await chat(SOL);

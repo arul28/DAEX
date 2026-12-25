@@ -104,9 +104,10 @@ const DAY_MONEY_CTE = `
  * they held. One statement for all three limits, so two calls at once, of one
  * account or of many, never both read the same room. The bar lets the call
  * that crosses it go; the two limits on DAEX's own money don't. The day
- * without GitHub needs room for what the call usually costs (its own prompt
- * counted). The day of every account together counts each hold at its
- * `ceiling`, so no answer, however long, takes it past the cap.
+ * without GitHub needs room for what the call holds (its own prompt counted):
+ * one long answer can still end past it, several at once can't. The day of
+ * every account together counts each hold at its `ceiling`, so no answer,
+ * however long, takes it past the cap.
  */
 export async function holdAllowance(env: GravityEnv, userId: string, cost: HoldCost, settings: CloudSettings, now: number): Promise<AllowanceHold | HoldRefusal> {
   const day = utcDay(now);
@@ -120,21 +121,21 @@ export async function holdAllowance(env: GravityEnv, userId: string, cost: HoldC
     with ${DAY_MONEY_CTE}
     insert into cloud_free_model_holds (id, day, user_id, micros, most_micros, created_at)
     select ?5, ?1, ?2, case when held.running > 0 then ?7 else ?6 end, ?12, ?8 from mine, held, fleet
-    where mine.bar + held.micros < ?9 and (?10 is null or mine.own + held.micros + ?6 <= ?10) and fleet.spent + fleet.held + ?12 <= ?11
+    where mine.bar + held.micros < ?9 and (?10 is null or mine.own + held.micros + case when held.running > 0 then ?7 else ?6 end <= ?10) and fleet.spent + fleet.held + ?12 <= ?11
   `).bind(day, userId, staleBefore, ALL, id, cost.usual, cost.most, now, barMicros, ownKeyMicros, fleetMicros, cost.ceiling).run();
   if ((result.meta?.changes ?? 0) > 0) return { id, day, userId };
   // Which limit, read after the write that refused. A limit another call settled under meanwhile reads as held: the call waits a little.
   const read = await env.DB.prepare(`
     with ${DAY_MONEY_CTE}
-    select mine.own, mine.bar, held.micros as held, held.stale, fleet.spent + fleet.stale as fleet from mine, held, fleet
-  `).bind(day, userId, staleBefore, ALL).first<{ own: number; bar: number; held: number; stale: number; fleet: number }>();
-  const { own = 0, bar = 0, held = 0, stale = 0, fleet = 0 } = read ?? {};
+    select mine.own, mine.bar, held.micros as held, held.stale, held.running, fleet.spent + fleet.stale as fleet from mine, held, fleet
+  `).bind(day, userId, staleBefore, ALL).first<{ own: number; bar: number; held: number; stale: number; running: number; fleet: number }>();
+  const { own = 0, bar = 0, held = 0, stale = 0, running = 0, fleet = 0 } = read ?? {};
   if (bar + stale >= barMicros) return { limit: "bar", spent: true };
   // No room left for even this call alone: waiting would hold the turn until midnight.
   if (ownKeyMicros != null && own + stale + cost.usual > ownKeyMicros) return { limit: "unverified", spent: true };
   if (fleet + cost.ceiling > fleetMicros) return { limit: "fleet", spent: true };
   if (bar + held >= barMicros) return { limit: "bar", spent: false };
-  return { limit: ownKeyMicros != null && own + held + cost.usual > ownKeyMicros ? "unverified" : "fleet", spent: false };
+  return { limit: ownKeyMicros != null && own + held + (running > 0 ? cost.most : cost.usual) > ownKeyMicros ? "unverified" : "fleet", spent: false };
 }
 
 export const isHold = (answer: AllowanceHold | HoldRefusal): answer is AllowanceHold => "id" in answer;

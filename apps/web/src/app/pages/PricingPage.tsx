@@ -126,7 +126,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: "What if I stop using a machine?",
-      a: `${BRAND.NAME} cleans up a cloud computer no one has used for ${FREE_PLAN.idleDays} days on Free, or ${PAID_IDLE_DAYS} days on a paid plan. If its disk is ${BIG_DISK_IDLE.map((step) => `over ${step.overGb} GB, that is at most ${step.days} days`).join("; ")}, unless an automation or a waiting chat can wake it. On Free, scheduled messages, scheduled automations and ${BRAND.BOT_NOUN} routines don't count as using it.`,
+      a: `${BRAND.NAME} cleans up a cloud computer no one has used for ${FREE_PLAN.idleDays} days on Free, or ${PAID_IDLE_DAYS} days on a paid plan. If its disk is ${BIG_DISK_IDLE.map((step) => `over ${step.overGb} GB, that is at most ${step.days} days`).join("; ")}, unless an automation or a waiting chat can wake it. On Free, messages, automations and ${BRAND.BOT_NOUN} routines that run on a schedule don't count as using it.`,
     },
     {
       q: "Can I change or cancel my plan?",

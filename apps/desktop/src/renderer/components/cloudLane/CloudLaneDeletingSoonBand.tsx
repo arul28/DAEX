@@ -20,7 +20,7 @@ function deletingSoonWords(due: CloudIdleCleanupEntry, now: number, sizeLabel: s
   const when = `is ${idleCleanupWhen(due.deletesAt, now)}`;
   // On Free a timer wakes the computer and is still not use: without this, a daily schedule makes the first sentence look wrong.
   const unused = due.timersDontCount
-    ? `You haven't used it lately, and ${scout ? "routines" : "schedules"} don't count on Free.`
+    ? `You haven't used it lately, and ${scout ? "scheduled routines" : "schedules"} don't count on Free.`
     : "It isn't being used.";
   if (scout) {
     return {

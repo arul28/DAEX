@@ -1370,14 +1370,14 @@ export async function startMeterOverOnce(env: GravityEnv, userId: string, chatId
 }
 
 /** A counted proof as `reassertProofs` reads it: its targets and their ad window (`proof_at`) now. */
-type StoredProof = { turn_id: string; instance_id: string | null; phone_id: string | null; at: number; target_at: number | null; instance_at: number | null; phone_at: number | null };
+type StoredProof = { turn_id: string; kind: string; instance_id: string | null; phone_id: string | null; at: number; target_at: number | null; instance_at: number | null; phone_at: number | null };
 
 /** The rows that are no proof (`MARKER_PREFIXES`). */
 const NOT_A_PROOF = notMarkerSql("p.");
 
 async function storedProofs(env: GravityEnv, userId: string, where: string, binds: readonly unknown[]): Promise<StoredProof[]> {
   const rows = await env.DB.prepare(`
-    select p.turn_id, p.instance_id, p.phone_id, p.at, p.target_at, ti.proof_at as instance_at, tp.proof_at as phone_at
+    select p.turn_id, p.kind, p.instance_id, p.phone_id, p.at, p.target_at, ti.proof_at as instance_at, tp.proof_at as phone_at
     from cloud_ad_proofs p
     left join cloud_ad_targets ti on ti.target = p.instance_id
     left join cloud_ad_targets tp on tp.target = 'phone:' || p.phone_id
@@ -1408,8 +1408,15 @@ async function windowMsFor(env: GravityEnv, rows: readonly Pick<StoredProof, "tu
  * first count set it, and never the DAEX Free Models window (`fm_proof_at`,
  * which holds with ads off): a row doesn't say which window it set, so a
  * repeat never moves a proof into the window that holds longer.
+ *
+ * A counted message is use too, whatever became of its window: a cut one left
+ * the clock a timer kept (`timerIdle.ts`). Only a clock from before the
+ * message, never a later stretch of timers'.
  */
 async function reassertProofs(env: GravityEnv, account: AccountRow, rows: readonly StoredProof[], now: number): Promise<void> {
+  const used = rows.flatMap((row) => row.kind === "sent" && row.instance_id
+    ? [usedStatement(env, row.instance_id, { sql: "user_id = ? and idle_since < ?", binds: [account.user_id, row.at] })] : []);
+  if (used.length) await env.DB.batch(used);
   const windowMs = await windowMsFor(env, rows);
   const moves = rows.flatMap((row) => {
     const at = proofTargetAt(row, windowMs);

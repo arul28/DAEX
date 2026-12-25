@@ -433,7 +433,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
         `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
         ...(sooner ? [sooner] : []),
         `Its memory, skills and routines stay in your ${BRAND.NAME} account.`,
-        ...(timers ? ["On the Free plan, routines don't count as using it."] : []),
+        ...(timers ? ["On the Free plan, routines that run on a schedule don't count as using it."] : []),
         `To keep it, open ${BRAND.NAME} and choose Keep it in Settings › ${BRAND.CLOUD_NAME}, or send your ${BRAND.BOT_NOUN} a message.`,
       ].join("\n"),
     };
@@ -457,7 +457,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
       idleCleanupSaveSentence(computer.lane_branch),
       ...(state.rule.bigDiskGb != null ? [CLOUD_IDLE_OUTSIDE_LANE_SENTENCE] : []),
       ignoredFilesSentence(ignoredFilesOf(computer)),
-      ...(timers ? ["On the Free plan, scheduled messages and automations don't count as using it."] : []),
+      ...(timers ? ["On the Free plan, messages and automations that run on a schedule don't count as using it."] : []),
       "To keep it, open DAEX and choose Keep it in Settings › DAEX Cloud, or send a message in the lane.",
     ].join("\n"),
   };

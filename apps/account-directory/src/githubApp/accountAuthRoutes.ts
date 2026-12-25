@@ -377,6 +377,12 @@ export async function handleAccountAuthRedeem(
 
   // Mint the Clerk ticket BEFORE saving/overwriting `github_app_grants`, so a
   // ticket failure never replaces an existing healthy grant or leaks a token.
+  // Before the steps that can fail: the account is made, and a retry finds it no longer new.
+  if (resolved.isNewAccount) {
+    const noted = noteSignupAddress(request, env, resolved.userId, Date.now());
+    if (waitUntil) waitUntil(noted); else await noted;
+  }
+
   const ticket = await mintClerkSignInTicket(env, resolved.userId);
   if (!ticket) {
     return dropAndFail("error", "clerk_error", resolved.userId);
@@ -418,11 +424,6 @@ export async function handleAccountAuthRedeem(
     row.id,
     Date.now(),
   );
-  if (resolved.isNewAccount) {
-    const noted = noteSignupAddress(request, env, resolved.userId, Date.now());
-    if (waitUntil) waitUntil(noted); else await noted;
-  }
-
   return redeemJson(row, {
     status: "done",
     resultCode: "ok",

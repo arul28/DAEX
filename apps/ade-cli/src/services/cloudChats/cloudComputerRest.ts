@@ -117,6 +117,8 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
   let applyChanges: (() => Promise<number>) | null = null;
   let cleanupUntil = 0;
   let lastUseReportAt = 0;
+  /** The cleanup's own: an hourly report just before it never stands in for the use the server must hear of now. */
+  let lastCleanupReportAt = 0;
   /** The last `/use` the server took. */
   let lastUseTakenAt = 0;
   /** The server answered `/use` with `computer_deleting`. */
@@ -262,8 +264,9 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
       const cleaning = at < cleanupUntil;
       // Never during a sign-in wait: the server ends its free time at any `/use`.
       const due = cleaning || (options?.person !== false && !signInWaiting && at - lastUseTakenAt >= PERSON_USE_REPORT_EVERY_MS);
-      if (due && options?.report !== false && !(cleaning && deleting) && at - lastUseReportAt > USE_REPORT_EVERY_MS) {
+      if (due && options?.report !== false && !(cleaning && deleting) && at - (cleaning ? lastCleanupReportAt : lastUseReportAt) > USE_REPORT_EVERY_MS) {
         lastUseReportAt = at;
+        if (cleaning) lastCleanupReportAt = at;
         if (cleaning) await reportUse();
         else void sendUseWithRetries(() => !signInWaiting);
       }

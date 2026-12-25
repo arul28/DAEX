@@ -27,8 +27,8 @@ starts a new turn at the next safe turn boundary. Tracked provider CLI delivery
 waits for the provider's visible composer boundary, or resumes the same ended
 CLI session before sending the prompt. Both survive brain restarts, and
 recurring schedules expire seven days after creation. On a Free DAEX Cloud
-computer a schedule doesn't count as use, so the computer is still deleted
-after 3 days without the user. Users can pause chat jobs
+computer a schedule doesn't count as use, so the usual cleanup of unused
+computers still applies (skill **daex-cloud**). Users can pause chat jobs
 in Chat Info or all scheduled work in Settings; CLI-owned jobs remain
 manageable through these commands and the Settings recovery list. Jobs that came
 with a project copied from another computer show `Made on another computer` and
