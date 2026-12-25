@@ -375,20 +375,26 @@ async function chatsLivingElsewhere(
   chatIds: readonly string[],
   exclude: RunnerReleaseOptions["exclude"],
 ): Promise<Set<string>> {
-  const [onComputers, moved] = await Promise.all([
+  const [onComputers, onOwnMachines] = await Promise.all([
     chatsOnLiveComputers(env, userId, chatIds, exclude?.instanceId ?? ""),
-    env.DB.prepare(`
-      select k.chat_id from ${SAVED_RUNNER_OWNERS_SQL} k
-      where k.user_id = ?1 and k.chat_id in (select value from json_each(?2))
-        and k.instance_id is null
-        and (?3 is null or lower(k.machine_key) <> lower(?3))
-        and not exists (
-          select 1 from cloud_computers cc
-          where cc.user_id = k.user_id and cc.machine_key is not null and lower(cc.machine_key) = lower(k.machine_key)
-        )
-    `).bind(userId, JSON.stringify(chatIds), exclude?.machineKey ?? null).all<{ chat_id: string }>(),
+    chatsOnOwnMachines(env, userId, chatIds, exclude?.machineKey ? [exclude.machineKey] : []),
   ]);
-  return new Set([...onComputers.keys(), ...(moved.results ?? []).map((row) => row.chat_id)]);
+  return new Set([...onComputers.keys(), ...onOwnMachines]);
+}
+
+/** Of `chatIds`, those with a copy on one of the person's own machines (a kept lane moved there), other than `exceptMachineKeys`. */
+export async function chatsOnOwnMachines(env: CloudDb, userId: string, chatIds: readonly string[], exceptMachineKeys: readonly string[]): Promise<string[]> {
+  const rows = (await env.DB.prepare(`
+    select k.chat_id from ${SAVED_RUNNER_OWNERS_SQL} k
+    where k.user_id = ?1 and k.chat_id in (select value from json_each(?2))
+      and k.instance_id is null
+      and lower(k.machine_key) not in (select lower(value) from json_each(?3))
+      and not exists (
+        select 1 from cloud_computers cc
+        where cc.user_id = k.user_id and cc.machine_key is not null and lower(cc.machine_key) = lower(k.machine_key)
+      )
+  `).bind(userId, JSON.stringify(chatIds), JSON.stringify(exceptMachineKeys)).all<{ chat_id: string }>()).results ?? [];
+  return rows.map((row) => row.chat_id);
 }
 
 /** Whether this computer is still the one `chatId` borrowed: a chat that moved on took it along (`handleRunnerChatMove`). */

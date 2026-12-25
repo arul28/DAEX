@@ -1623,7 +1623,7 @@ const EDIT_WORDS = ["pinned", "snoozed_until", "settled_at"];
 const EDIT_DELETED_WITH = ["deleted_with", "other_project"];
 
 /**
- * Puts the edits that `from` reads (`cloud_session_edits e …`) under the machine key `to`, together with what already
+ * Puts the edits that `from` reads (`cloud_session_edits e … where …`) under the machine key `to`, except those it got before (`handed_over`), together with what already
  * waits there for the same session: of each word the newer one stands, and a delete stands (an undo leaves none
  * waiting, `takeBackDelete`), as a delete of its own when either is, and read when either was. Sealed words can't be read here: both stay, the
  * newer first (`openEditText`). The time moves on, so a computer that read the row before does not end what came in since.
@@ -1633,7 +1633,7 @@ export const handOverEditsSql = (to: string, from: string): string => {
   const newer = "excluded.updated_at > updated_at";
   return `
     insert into cloud_session_edits (user_id, machine_key, session_id, ${columns.join(", ")})
-    select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from}
+    select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from} and e.handed_over is null
     on conflict (user_id, machine_key, session_id) do update set
       title_sealed = case when title_sealed is null or excluded.title_sealed is null then coalesce(title_sealed, excluded.title_sealed)
         when ${newer} then excluded.title_sealed || char(10) || title_sealed else title_sealed || char(10) || excluded.title_sealed end,

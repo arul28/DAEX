@@ -2734,6 +2734,36 @@ async function handleDelete(request: Request, env: CloudEnv, computer: ComputerR
   return await finish;
 }
 
+/** Has a computer do what clients changed on its sessions now. Only one that is on: an edit never wakes one. */
+async function tellOfEdits(provider: CloudProvider, computer: Pick<ComputerRow, "instance_id" | "status" | "idle_claimed_at">): Promise<void> {
+  if (computer.status !== "running" || computer.idle_claimed_at != null) return;
+  // The provider's word: a command wakes a computer that fell asleep since the row was written.
+  if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
+  await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+}
+
+/**
+ * After an app's own size change, what clients changed on the old computer's sessions is the new one's to do
+ * (`handOverEditsOfLeftComputer`, or the close of the old one). It is on with its projects open, and reads its edits at
+ * a start or a wake only. Not lost when this fails: its next wake does them.
+ */
+async function tellNewComputerOfEdits(env: CloudEnv, provider: CloudProvider, old: ComputerRow, waitUntil?: CloudWaitUntil): Promise<void> {
+  const tell = async () => {
+    const target = await env.DB.prepare(`
+      select t.* from cloud_computers t
+      where t.user_id = ?2 and t.deleted_at is null and t.mac_delete_after_save_at is null
+        and (t.moving_from = ?1 or t.instance_id in (select target_instance_id from cloud_computer_moves where source_instance_id = ?1 and user_id = ?2))
+        and exists (select 1 from cloud_session_edits e where e.user_id = ?2 and e.machine_key = t.machine_key)
+      order by t.created_at desc limit 1
+    `).bind(old.instance_id, old.user_id).first<ComputerRow>();
+    if (target) await tellOfEdits(provider, target);
+  };
+  const told = tell().catch((error: unknown) =>
+    logCloud("cloud.moved_edits_nudge_failed", { userId: old.user_id, instanceId: old.instance_id, message: error instanceof Error ? error.message : "unknown" }));
+  if (waitUntil) waitUntil(told);
+  else await told;
+}
+
 /**
  * An app's own size change can't delete the old computer, so both go on (`moveHere`, `cloudMachineCopy.ts`; a server's
  * move does the same in `keepSource`). The app asks for that delete only once the new one has the files, so what
@@ -2890,7 +2920,10 @@ export async function deleteComputerAsAsked(
       waitsForMac = true;
       logCloud("cloud.mac_delete_after_save", { userId: computer.user_id, instanceId: computer.instance_id, reason });
     } else {
-      if (reason === "moved" && !providerDeleted) await handOverEditsOfLeftComputer(env, computer);
+      if (reason === "moved" && !providerDeleted) {
+        await handOverEditsOfLeftComputer(env, computer);
+        await tellNewComputerOfEdits(env, provider, computer, waitUntil);
+      }
       throw error;
     }
   } finally {
@@ -2911,6 +2944,7 @@ export async function deleteComputerAsAsked(
         reportCloudFailure("cloud.after_delete_retry_schedule_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
     }
   }
+  if (reason === "moved") await tellNewComputerOfEdits(env, provider, computer, waitUntil);
   return await deletedAnswer();
 }
 
@@ -4174,11 +4208,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   // Saved chats need no provider: they stay readable when the computer can't be.
   if (path === CLOUD_PATHS.chats || path.startsWith(`${CLOUD_PATHS.chats}/`)) {
     const edited = await routeSessionEdits(request, path, env, caller.userId, now, waitUntil, async (computer) => {
-      // Only a computer that is on: an edit never wakes one.
-      if (!provider || computer.status !== "running" || computer.idle_claimed_at != null) return;
-      // The provider's word: a command wakes a computer that fell asleep since the row was written.
-      if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
-      await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+      if (provider) await tellOfEdits(provider, computer);
     }, provider);
     if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil, provider);

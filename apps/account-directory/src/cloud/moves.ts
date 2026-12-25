@@ -1010,7 +1010,7 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
 const dropBotLinkStatement = (env: CloudEnv, instanceId: string): D1PreparedStatement =>
   env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(instanceId);
 
-/** What clients changed during the move, where the old computer stays: its chats are the new computer's now. */
+/** What clients changed during the move, where the old computer stays or its row is still open: its chats are the new computer's now. */
 async function handOverEdits(env: CloudEnv, job: JobRow): Promise<void> {
   if (!job.source_machine_key || !job.target_machine_key || job.source_machine_key === job.target_machine_key) return;
   await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, fromStays: true }));
@@ -1201,6 +1201,8 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
       if (!last) return false;
     }
   }
+  // Now, not once the old one's row closes: nothing tells a computer that is on of a change that comes later.
+  await handOverEdits(env, job);
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, target.instance_id, [...(scouts ? [] : register), cloudReleaseHoldCommand("move")].join("\n"), EXEC_MS);
   await chargeTarget(env, job, ctx.now);
