@@ -6,13 +6,13 @@ import type { LaneMachine } from "../../state/laneMachineRouting";
 import { adeCloudEnabled } from "../../state/cloudAccess";
 import { machineIdOfSlot } from "../../../shared/machineIdentity";
 import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudLaneTarget } from "./useAdeCloudLaneTarget";
 import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachine";
 
 /** ADE Cloud was picked: the lane gets a new computer of this size. */
-export type AdeCloudPick = { kind: "ade-cloud"; sizeId: CloudTierId; os?: "linux" | "mac" };
+export type AdeCloudPick = { kind: "ade-cloud"; sizeId: CloudSizeId; os?: "linux" | "mac" };
 
 export function isAdeCloudPick(value: LaneMachine | AdeCloudPick | null): value is AdeCloudPick {
   return value != null && "kind" in value && value.kind === "ade-cloud";

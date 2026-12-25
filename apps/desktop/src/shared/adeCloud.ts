@@ -56,6 +56,7 @@ import type {
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
+import { cloudSizeNoun, cloudTiers, type CloudTier } from "./cloudTiers";
 import { promoRewardWords, type PromoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
@@ -253,7 +254,8 @@ export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 /** What the person picks: a sandboxed box, or a full VM. */
 export type CloudMachineKind = "box" | "vm";
 
-export type CloudShapeId = "2x4" | "4x8" | "4x16" | "4x32";
+/** A shape without its kind (CPUs x GB of memory): what a computer's kind is asked for beside. A size a person picks is a `CloudSizeId` (`cloudTiers.ts`). */
+export type CloudShapeId = "2x4" | "2x8" | "4x8" | "4x16" | "4x32" | "8x32";
 
 /** A box's size as the provider reports it: vCPUs, and memory and disk in GB. */
 export type CloudResources = { cpu: number; memoryGb: number; diskGb: number };
@@ -268,12 +270,14 @@ export type CloudShape = {
 
 const CLOUD_SHAPE_BY_ID: Record<CloudShapeId, CloudShape> = {
   "2x4": { id: "2x4", label: "Small", cpu: 2, memoryGb: 4 },
+  "2x8": { id: "2x8", label: "2 CPU, 8 GB", cpu: 2, memoryGb: 8 },
   "4x8": { id: "4x8", label: "Medium", cpu: 4, memoryGb: 8 },
   "4x16": { id: "4x16", label: "Large", cpu: 4, memoryGb: 16 },
   "4x32": { id: "4x32", label: "X-Large", cpu: 4, memoryGb: 32 },
+  "8x32": { id: "8x32", label: "8 CPU, 32 GB", cpu: 8, memoryGb: 32 },
 };
 
-/** Smallest first. */
+/** Smallest first, by memory then CPU. */
 export const CLOUD_SHAPES: readonly CloudShape[] = Object.values(CLOUD_SHAPE_BY_ID);
 
 /** The shape for an id from anywhere (a caller, a saved setting), or null when it is none. */
@@ -462,14 +466,10 @@ export function cloudShapeForResources(cpu: number, memoryBytes: number): CloudS
   return CLOUD_SHAPES.find((shape) => shape.cpu === cpu && shape.memoryGb === memoryGb) ?? null;
 }
 
-/** The smallest full computer that runs the Android emulator. */
-const CLOUD_ANDROID_VM_SHAPE = cloudShapeById("4x8");
-
-/** The full computer a computer of this size moves to for Android: Medium, or its own size when bigger. */
-export function cloudAndroidVmShape(boxShape: CloudShape | null): CloudShape {
-  return boxShape && CLOUD_SHAPES.indexOf(boxShape) > CLOUD_SHAPES.indexOf(CLOUD_ANDROID_VM_SHAPE)
-    ? boxShape
-    : CLOUD_ANDROID_VM_SHAPE;
+/** The full computer a computer of this size moves to for Android: the smallest offered one with 4 CPUs and no less memory than it has, else the biggest. */
+export function cloudAndroidVmSize(boxShape: Pick<CloudShape, "memoryGb"> | null, catalog: Pick<CloudCatalog, "sizes"> = CLOUD_CATALOG_FALLBACK): CloudTier {
+  const full = cloudTiers(catalog).filter((size) => size.type === "vm");
+  return full.find((size) => size.cpu >= 4 && size.memoryGb >= (boxShape?.memoryGb ?? 0)) ?? full.at(-1) ?? cloudAndroidVmSize(boxShape);
 }
 
 /**
@@ -495,16 +495,16 @@ export function cloudFullComputerSizeLabel(shape: CloudShape): string {
 
 /**
  * The first half of {@link cloudAndroidNeedsVmMessage}: that this computer
- * can't run the emulator, that a full computer (Large or X-Large) can, and
- * what that uses in credits. `kind` is what this computer is now.
+ * can't run the emulator, that a full computer can, and what that uses in
+ * credits. `kind` is what this computer is now.
  */
-export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: CloudMachineKind = "box"): string {
-  const vmShape = cloudAndroidVmShape(boxShape);
-  const rate = cloudHoursRate("vm", vmShape.id);
-  const boxRate = boxShape ? cloudHoursRate(kind, boxShape.id) : null;
+export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: CloudMachineKind = "box", catalog: CloudCatalog = CLOUD_CATALOG_FALLBACK): string {
+  const size = cloudAndroidVmSize(boxShape, catalog);
+  const rate = size.multiplierMilli / 1000;
+  const boxRate = boxShape ? cloudHoursRate(kind, boxShape.id, catalog) : null;
   const more = boxRate == null ? "" : boxRate > 0 ? `, about ${(rate - boxRate).toFixed(1).replace(/\.0$/, "")} more than this computer` : "; this Small computer uses none";
-  return "This computer can't run the Android emulator. A full computer can (Large or X-Large). "
-    + `A ${cloudFullComputerSizeLabel(vmShape)} full computer uses about ${rate} credits for each hour it's awake${more}.`;
+  return "This computer can't run the Android emulator. A full computer can. "
+    + `A ${cloudSizeNoun(size)} uses about ${rate} credits for each hour it's awake${more}.`;
 }
 
 /**
@@ -1579,7 +1579,9 @@ export function describeCloudMachineSize(
   // Only when the provider says it: a grown disk is the one size a resize can't undo.
   const diskGb = resources?.diskGb;
   const disk = typeof diskGb === "number" && Number.isFinite(diskGb) && diskGb > 0 ? `${diskGb} GB disk` : null;
-  return [machine.type === "vm" ? "Full computer" : null, name, size, disk].filter(Boolean).join(" · ");
+  // The kind: a full computer always, a standard one when its size has no name to say it.
+  const kind = machine.type === "vm" ? "Full computer" : machine.type === "box" && size && !name ? "Standard" : null;
+  return [kind, name, size, disk].filter(Boolean).join(" · ");
 }
 
 /**

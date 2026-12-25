@@ -280,6 +280,38 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(checks).toHaveLength(verb === "lane_delete" ? expectedCards : 0);
   });
 
+  // `large` named 4 CPU and 16 GB of either kind before sizes had names of their own. Read as today's Large, an older
+  // command would halve an X-Large's memory; whatever does lower it says so where the person decides.
+  it.each([
+    ["the older `large` never lowers an X-Large's memory", 16, { shape: "large" }, null, null],
+    ["the older `large` on a Large gives 16 GB", 8, { shape: "large" }, "4x16", null],
+    ["the older `4x8` on an X-Large says the memory goes down", 16, { shape: "4x8" }, "4x8", /memory goes down from 16 GB to 8 GB/],
+    ["the size Large on an X-Large says the memory goes down", 16, { size: "large" }, "4x8", /memory goes down from 16 GB to 8 GB/],
+  ] as const)("resize: %s", async (_label, memoryGb, asked, expected, says) => {
+    const { actions, deps, cardBodies } = setup({ level: "ask", answer: "yes" });
+    const shapes: string[] = [];
+    const list = await deps.machines.list();
+    Object.assign(deps.machines, {
+      list: async () => ({ ...list, machines: list.machines.map((box) => ({ ...box, type: "vm", shapeId: `4x${memoryGb}`, resources: { cpu: 4, memoryGb, diskGb: 20 } })) }),
+      run: async (action: { shape: string }) => {
+        shapes.push(action.shape);
+        return { ok: true, message: "Resizing." };
+      },
+    });
+    const call = actions.resize!({ machine: "lane box", ...asked, approval: agent } as never) as Promise<{ message: string }>;
+    if (!expected) {
+      await expect(call).rejects.toThrow(/already X-Large/);
+      expect([shapes, cardBodies]).toEqual([[], []]);
+      return;
+    }
+    const { message } = await call;
+    expect(shapes).toEqual([expected]);
+    for (const text of [cardBodies[0]!, message]) {
+      if (says) expect(text).toMatch(says);
+      else expect(text).not.toMatch(/goes down/);
+    }
+  });
+
   // Only the start that names a Mac makes one: a launch without `os` goes to Linux, whatever the person saved.
   it.each([
     ["a launch that names a Mac starts a Mac", macLaunchArgs, "mac"],
@@ -1399,5 +1431,56 @@ describe("ADE Cloud agent actions: approvals", () => {
     await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: false });
     expect(cloudTierRequestAnswerOfCard(transcript.get(cloudTierRequestCardId(last.requestId))!.card)).toMatchObject({ answer: "now" });
     expect(told).toHaveLength(1);
+  });
+
+  // What the person says yes to is what is made and paid for, also in an app that knows only the four tiers.
+  it("asks for a size with no tier by its own id, and never offers a retry once the old computer is gone", async () => {
+    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
+    const { cloudTierRequestAnswerOfCard, cloudTierRequestEndArgs, cloudTierRequestOfCard } = await import("../../../shared/cloudTierRequest");
+    const transcript = new Map<string, AdeCardRead>();
+    const told: string[] = [];
+    const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
+    const offered = cloudCatalog({ pro: true, max: true });
+    const catalog = { ...offered, sizes: offered.sizes.map((size) => ({ ...size, offered: size.id !== "vm-2x4" && size.id !== "vm-4x32" })) };
+    const { actions } = buildCloudTierRequestActions({
+      resolveMachine: async () => ({
+        box,
+        all: { state: "ok", machines: [box], account: { hours: { state: "none" }, catalog } },
+      }) as unknown as Awaited<ReturnType<Parameters<typeof buildCloudTierRequestActions>[0]["resolveMachine"]>>,
+      logger: {},
+      approvals: {
+        requestChatInput: async () => ({ decision: "decline", answers: {} }),
+        permissionLevel: () => null,
+        isAutomationRun: async () => false,
+        notice: () => undefined,
+        readCards: async () => [...transcript.values()],
+        postCard: async (_chatId, card) => { transcript.set(card.cardId, { card, personWroteSince: false }); },
+        tellAgent: async (_chatId, message) => { told.push(message); },
+      },
+    });
+    const ask = (size: string) => actions.tier_request({ size, reason: "Ran out of memory", approval: agent });
+    const cards = () => [...transcript.values()].map(({ card }) => card);
+
+    const small = await ask("full-8gb");
+    expect(cloudTierRequestOfCard(cards()[0]!, "chat_1")?.toSizeId).toBe("vm-2x8");
+    // An older app reads the size from this row alone: a tier here would be the size it makes.
+    expect(cards()[0]!.rows?.find((row) => row.key === "tier_request_size")?.detail).toBe("vm-2x8");
+
+    // Large is the tier nearest to it, and another request all the same.
+    const large = await ask("large");
+    expect(large.requestId).not.toBe(small.requestId);
+    expect(cards().filter((card) => !cloudTierRequestAnswerOfCard(card)).map((card) => cloudTierRequestOfCard(card, "chat_1")?.toSizeId)).toEqual(["large"]);
+
+    const ended = { phase: "failed", timing: "now", error: "The copy stopped." } as const;
+    const request = { requestId: large.requestId, chatSessionId: "chat_1" };
+    await actions.tier_request_answer(cloudTierRequestEndArgs(ended, request));
+    expect(told.at(-1)).toContain("can retry it");
+    const again = await ask("xlarge");
+    await actions.tier_request_answer(cloudTierRequestEndArgs(
+      { ...ended, keptTarget: { instanceId: "inst_2", machineKey: null } },
+      { ...request, requestId: again.requestId },
+    ));
+    expect(told.at(-1)).toContain("nothing to retry");
+    expect(told.at(-1)).not.toContain("can retry it");
   });
 });

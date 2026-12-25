@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { Cloud } from "@phosphor-icons/react";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import { cloudShapeOfSizeId, isCloudTierId, type CloudSizeId, type CloudTierId } from "../../../shared/cloudTiers";
 import "./cloudBrand.css";
 
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
@@ -116,6 +116,13 @@ const FILL_TOP: Record<CloudTierId, number> = {
   xlarge: 2,
 };
 
+/** A size with no tier fills by its memory: 8 GB a half, 16 GB three quarters, more full. */
+function fillTopOf(size: CloudSizeId): number {
+  if (isCloudTierId(size)) return FILL_TOP[size];
+  const { memoryGb } = cloudShapeOfSizeId(size);
+  return FILL_TOP[memoryGb <= 4 ? "small" : memoryGb <= 8 ? "medium" : memoryGb <= 16 ? "large" : "xlarge"];
+}
+
 /**
  * The size of an ADE Cloud computer as the cloud mark filled from the bottom:
  * Small a quarter, Medium a half, Large three quarters, X-Large full. The
@@ -127,7 +134,7 @@ export function CloudSizeIcon({
   size = 16,
   className,
 }: {
-  tier: CloudTierId;
+  tier: CloudSizeId;
   size?: number;
   className?: string;
 }) {
@@ -156,7 +163,7 @@ export function CloudSizeIcon({
           y="0"
           width="24"
           height="24"
-          style={{ transform: `translateY(${FILL_TOP[tier]}px)` }}
+          style={{ transform: `translateY(${fillTopOf(tier)}px)` }}
         />
       </g>
       <path className="adec-size-line" d={CLOUD_PATH} strokeWidth={lineWidth} />

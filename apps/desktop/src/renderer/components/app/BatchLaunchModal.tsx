@@ -6,7 +6,7 @@ import { useLaneMachineChoice } from "../lanes/useLaneMachineChoice";
 import { ADE_CLOUD_MACHINE_ID, type AdeCloudLaneChoice } from "../lanes/useAdeCloudLaneTarget";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { adeCloudCapacityProblem } from "../chat/launch/adeCloudLaunch";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudMacProviderRefusal, cloudMacRateText } from "../../../shared/cloudMac";
 import { providerDisplayName } from "../../../shared/pendingInputLabels";
 import {
@@ -210,7 +210,7 @@ export type BatchLaunchMachine = {
   /** Null for the tab's machine (the unpinned path), and for ADE Cloud. */
   pin: OpenProjectBinding | null;
   /** The batch goes to ADE Cloud: a new computer of this size for each lane. */
-  adeCloud?: { sizeId: CloudTierId; os?: "linux" | "mac"; originUrl: string | null } | null;
+  adeCloud?: { sizeId: CloudSizeId; os?: "linux" | "mac"; originUrl: string | null } | null;
 };
 
 /** A batch of CLI sessions can't start on ADE Cloud: the composer starts that one. */

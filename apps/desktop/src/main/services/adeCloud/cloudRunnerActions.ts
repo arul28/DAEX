@@ -37,7 +37,7 @@ import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, isCloudMacMachine } from "../../../shared/cloudMac";
 import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
-import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTiers, isCloudTierId } from "../../../shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudAllSizes, cloudOfferedSize, cloudShapeOfSizeId, cloudSizeFields, cloudTier, cloudTierOfMachine, isCloudTierId, type CloudSizeId } from "../../../shared/cloudTiers";
 import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, isDevicePickKind } from "../../../shared/devicePicks";
@@ -81,7 +81,7 @@ export type CloudRunnerActionDeps = {
   approve: CloudRunnerApproveFn;
   newComputerCheck: (sizeId?: string | null, os?: "mac" | null) => Promise<CloudAccountState | null>;
   outsideAgentCheck: (approval: CloudApproval, known?: CloudAccountState | null) => Promise<void>;
-  readDefaultTier: () => CloudTierId | null;
+  readDefaultTier: () => CloudSizeId | null;
   permissionLevel?: (chatSessionId: string) => PermissionLevel | null | Promise<PermissionLevel | null>;
   notice?: (chatSessionId: string, message: string) => void;
   declineError?: (message: string) => Error;
@@ -132,8 +132,7 @@ function resolveChatSessionId(args: Record<string, unknown>): string {
 
 function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunnerSummary {
   const os: CloudComputerOs = box.os === "mac" ? "mac" : "linux";
-  const tiers = cloudTiers(cloudCatalogOf(all.account));
-  const tier = os === "mac" ? null : (cloudTierOfMachine(box, tiers)?.id ?? null);
+  const size = os === "mac" ? null : cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(all.account)))?.id;
   const shape: CloudComputerShape | null = os === "mac" || !box.resources
     ? null
     : { type: box.type === "vm" ? "vm" : "default", cpu: box.resources.cpu, memoryGb: box.resources.memoryGb };
@@ -142,7 +141,7 @@ function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunn
     machineKey: box.machineKey,
     name: box.name?.trim() || (os === "mac" ? CLOUD_MAC_NAME : BRAND.CLOUD_NAME),
     os,
-    size: tier,
+    size: isCloudTierId(size) ? size : null,
     ...(shape ? { shape } : {}),
     state: box.state,
     status: box.status,
@@ -156,8 +155,8 @@ function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunn
  * shape isn't known is the server's to refuse.
  */
 function runnerTooSmall(runner: CloudRunnerSummary, wanted: CloudTierId | null): string | null {
-  // A tier's shape is the same for every account, so the catalog this app was built with has it.
-  const wants = wanted ? cloudTier(cloudCatalogOf(null), wanted) : null;
+  // A size's id says its shape, so this needs no account.
+  const wants = wanted ? cloudShapeOfSizeId(wanted) : null;
   if (!wants || !runner.shape || cloudShapeHolds(runner.shape, wants)) return null;
   const { type, cpu, memoryGb } = runner.shape;
   const name = runner.size ?? `${type === "vm" ? "full" : "standard"} ${cpu} CPU, ${memoryGb} GB`;
@@ -350,7 +349,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     if (!api) {
       throw new AdeExpectedError(`Sign in to ${BRAND.NAME} with ${BRAND.CLOUD_NAME} access to start a runner.`, "user");
     }
-    const effectiveSize: CloudTierId | undefined = os === "linux"
+    let effectiveSize: CloudSizeId | undefined = os === "linux"
       ? (requestedSize ?? deps.readDefaultTier() ?? "small")
       : undefined;
     const projectOrigin = normalizeOrigin(text(args, "projectOrigin") ?? deps.projectOriginUrl?.() ?? null);
@@ -375,11 +374,14 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       }
       card = startMacRunnerCard(offer, cardContext);
     } else {
-      const tier = cloudTier(cloudCatalogOf(account), effectiveSize);
+      const catalog = cloudCatalogOf(account);
+      // A saved default that isn't offered: the nearest size that is. A size asked for is never swapped.
+      const tier = requestedSize || !effectiveSize ? cloudTier(catalog, effectiveSize) : cloudOfferedSize(catalog, effectiveSize);
       if (!tier) {
         throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
       }
       shape = tier;
+      effectiveSize = tier.id;
       card = startLinuxRunnerCard(tier, cardContext);
     }
     const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)) });
@@ -391,7 +393,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       kind: "runner",
       chatSessionId,
       os,
-      ...(effectiveSize ? { sizeId: effectiveSize } : {}),
+      ...(effectiveSize ? cloudSizeFields(effectiveSize) : {}),
       ...(projectOrigin ? { projectOrigin } : {}),
       name,
       madeBy: yes.maker

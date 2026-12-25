@@ -8,13 +8,14 @@ import {
   CLOUD_SCOUTS_TO_TAKE_FILE, MOVE_EXIT_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, adoptScoutsCommand, landScoutsCommand, leaveScoutsToTakeCommand, moveArchiveUrl, moveCopyProblem,
   moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf, stopTakingScoutsCommand,
 } from "../src/cloud/computerCommands";
-import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudMoveRecord } from "../src/cloud/contract";
+import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudInstance, type CloudMoveRecord } from "../src/cloud/contract";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { runCloudMoves } from "../src/cloud/moves";
 import { createCloudProvider } from "../src/cloud/provider";
 import { createComputer } from "../src/cloud/routes";
 import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
+import { cloudMovedFilesGb, cloudMoveFit } from "../../desktop/src/shared/cloudMoveFit";
 
 /**
  * A server move against what else can happen to its computers: a resize, an
@@ -120,10 +121,15 @@ describe("a move onto a smaller disk", () => {
     ["a measure from two days of work ago", 10, NOW - 2 * DAY, /\b48 GB.*\b20 GB/],
   ])("a 48 GB Large with %s to a 20 GB Medium", async (_label, files, measuredAt, said) => {
     seedLarge(files, measuredAt);
+    const { data } = (await (await harness.send(OWNER, "GET", "/cloud/instances")).json()) as { data: CloudInstance[] };
+    const shown = data.find((entry) => entry.id === INSTANCE)!;
 
     const response = await start();
 
     expect(response.status).toBe(said ? 403 : 201);
+    // The apps' size picker says the same from the same list, before anyone clicks. Only the server knows how old is too old.
+    const stale = files != null && NOW - measuredAt > DAY;
+    expect(cloudMoveFit({ diskGb: shown.resources?.disk, maxGb: 20, movedGb: cloudMovedFilesGb(shown.diskUsage) }).fits).toBe(stale || !said);
     if (!said) return;
     const error = await refusal(response);
     expect(error.code).toBe("disk_limit");
@@ -918,8 +924,8 @@ describe("a move of a computer a Scout lives on", () => {
   });
   const queuedFor = () => harness.rows("select instance_id, state from cloud_chat_messages");
   /** The new computer is there, signed in, and its DAEX can take a Scout. */
-  const joined = async () => {
-    expect((await start()).status).toBe(201);
+  const joined = async (body?: Row) => {
+    expect((await start(body)).status).toBe(201);
     await drive("scouts_join");
     await signIn();
     updated(TARGET);
@@ -954,14 +960,16 @@ describe("a move of a computer a Scout lives on", () => {
   });
 
   it.each<[string, 1 | 0 | null, Row, string?]>([
-    ["its own", 1, { ade_bot_id: SCOUT }],
+    ["its own, to a size with no tier", 1, { ade_bot_id: SCOUT }],
     ["a CTO from before Scouts", 0, { ade_cto_home: "1" }],
     ["one the person moved onto a lane's computer", null, {}],
     ["one an agent there made for \"this computer\", whose home names only the device", null, {}, "dev_source"],
   ])("takes along %s: the new computer takes over before the old one goes, and only then gets its messages", async (_label, launched, named, deviceId) => {
     seedHome(launched);
     if (deviceId) homes = [{ botId: GUEST, deviceId }];
-    await joined();
+    // The homes name the new computer's size, so a size with no tier goes by its own id.
+    const size = launched === 1 ? "c-4x16" : "medium";
+    await joined(launched === 1 ? { shapeId: size } : {});
     const steps = new Set<string>();
     const until = async (last: string) => { for (let tick = 0; tick < 120 && job().step !== last; tick += 1) { steps.add(String(job().step)); await step(); } expect(job().step).toBe(last); };
     // The size check counts the Scout's files too.
@@ -991,7 +999,7 @@ describe("a move of a computer a Scout lives on", () => {
     const { ade_bot_id, ade_cto_home } = providerCalls(harness, /POST .*\/instances$/)[0]!.body!.metadata as Row;
     expect({ ade_bot_id, ade_cto_home }).toEqual({ ade_bot_id: undefined, ade_cto_home: undefined, ...named });
     // Only a Scout's own computer is named as its own on the new one.
-    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size medium${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
+    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size ${size}${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
     // A server from before this doesn't know these steps: after a rollback it undoes the move, where it would else copy no Scout and delete the old computer.
     expect([...steps].filter((name) => !name.startsWith("scouts_") && !["make", "delete_source", "confirm_delete", "rename"].includes(name))).toEqual([]);
   });
