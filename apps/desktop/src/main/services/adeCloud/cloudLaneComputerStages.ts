@@ -148,15 +148,18 @@ export function createCloudLaneComputerStages(
   /**
    * The server started a default Small at Medium (this repository's setup
    * needed it before) or moved it up since: the record takes the computer's
-   * real size, so the card, a Retry and the status read say Medium, and why.
+   * real size, so the card, a Retry and the status read say it, and why.
+   * True when the size changed.
    */
-  const adoptServerSize = async (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): Promise<void> => {
-    const from = record.snapshot.cloud.sizeId;
-    if (!takeCloudLaunchSize(record.snapshot, server)) return;
-    logger.info("cloud_lane_launch.size_changed_on_server", { launchId: record.snapshot.launchId, from, to: server.sizeId, why: server.autoSize?.why ?? null });
+  const adoptServerSize = async (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): Promise<boolean> => {
+    const from = record.snapshot.cloud.shapeId ?? record.snapshot.cloud.sizeId;
+    if (!takeCloudLaunchSize(record.snapshot, server)) return false;
+    const { shapeId, sizeId } = record.snapshot.cloud;
+    logger.info("cloud_lane_launch.size_changed_on_server", { launchId: record.snapshot.launchId, from, to: shapeId ?? sizeId, why: (server.autoSizeShape ?? server.autoSize)?.why ?? null });
     record.tier = null;
     await resolveTier(record);
     persist(record);
+    return true;
   };
 
   /**
@@ -180,8 +183,8 @@ export function createCloudLaneComputerStages(
    * After the hand-off this app no longer follows the server: when the
    * computer's brain says setup moved the computer up, the record reads its
    * size from the server once, so the card, a Retry and the status read say
-   * Medium, and why. At most one read a minute per launch (the brain sends
-   * many snapshots); a read that fails or still says Small changes nothing.
+   * it, and why. At most one read a minute per launch (the brain sends many
+   * snapshots); a read that fails or still says the old size changes nothing.
    */
   const sizeRefreshes = new Map<string, number>();
   const refreshServerSize = async (record: CloudLaneLaunchRecord): Promise<boolean> => {
@@ -190,9 +193,7 @@ export function createCloudLaneComputerStages(
     if (last !== undefined && Date.now() - last < SIZE_REFRESH_MIN_MS) return false;
     sizeRefreshes.set(launchId, Date.now());
     try {
-      const before = record.snapshot.cloud.sizeId;
-      await adoptServerSize(record, await launcher().launchStatus(launchId));
-      return record.snapshot.cloud.sizeId !== before;
+      return await adoptServerSize(record, await launcher().launchStatus(launchId));
     } catch (error) {
       logger.info("cloud_lane_launch.size_refresh_failed", { launchId, error: getErrorMessage(error) });
       return false;

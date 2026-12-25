@@ -182,6 +182,22 @@ describe("a move's copy", () => {
     // The new one's meter runs from the moment the old one went.
     expect(computer(harness, TARGET)).toMatchObject({ awake_since: oldGoneAt, free_wake_until: null });
   });
+
+  it("an undone move never charges the new one, though its delete lands hours after a running move's free time ends", async () => {
+    seedLarge(10);
+    expect((await start()).status).toBe(201);
+    await drive("join");
+    clock += 50 * MINUTE;
+    await signIn();
+    shell.moved = String(30 * GB);
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${TARGET}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    await drive("undo");
+    clock += 5 * HOUR;
+    await drive("end");
+
+    undone();
+    expect(harness.row("select coalesce(sum(metered_ms), 0) as charged, coalesce(sum(metered_milli), 0) as credits from cloud_computer_days where instance_id = ?", TARGET)).toEqual({ charged: 0, credits: 0 });
+  });
 });
 
 describe("one thing at a time on a computer", () => {

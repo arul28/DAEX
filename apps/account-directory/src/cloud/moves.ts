@@ -58,6 +58,7 @@ import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf
 import { CloudProviderError } from "./provider";
 import {
   deleteComputer,
+  deleteOwedMeterStatements,
   endFreeWindowStatements,
   handOverQueuedMessagesStatements,
   logCloud,
@@ -133,6 +134,8 @@ const FIT_WAIT_MAX_MS = 12 * 60_000;
 /** How long the copy's two counts may take to read once the pull ended. */
 const VERIFY_WAIT_MAX_MS = 5 * 60_000;
 const DELETE_CONFIRM_MAX_MS = 3 * 60_000;
+/** Free time of an undone move's new computer from each delete that failed, until the next: the undo gives up, and is reported, long before. */
+const UNDO_FREE_MS = 24 * 60 * 60_000;
 const DELETE_TRIES = 3;
 /** How often each wait looks again. */
 const IDLE_POLL_MS = 12_000;
@@ -924,6 +927,9 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
     return true;
   } catch (error) {
     logCloud("cloud.move_target_delete_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    // It waits on this delete alone, so its time stays free past the end a running move's has.
+    const free = deleteOwedMeterStatements(env, target, ctx.now, ctx.now + UNDO_FREE_MS);
+    if (free.length) await env.DB.batch(free);
     return false;
   }
 }
