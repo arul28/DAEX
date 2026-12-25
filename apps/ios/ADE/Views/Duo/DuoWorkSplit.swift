@@ -335,7 +335,7 @@ func duoWorkBoardColumns(
       session: session,
       phase: phase,
       laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
-      nextWakeAt: chatSummaries[session.id]?.nextWakeAt,
+      nextWakeAt: chatSummaries[session.id]?.nextWakeAt ?? session.nextWakeAt,
       busySubagentParentIds: busySubagentParentIds,
       now: now
     ) {

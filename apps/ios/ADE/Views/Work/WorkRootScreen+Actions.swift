@@ -255,6 +255,8 @@ extension WorkRootListScreen {
       pinnedLaneIds: workPinnedLaneIds,
       foldBusyLanes: foldBusyLanes,
       laneReturnState: bookkeeping.laneReturnState,
+      workGroupReturnState: bookkeeping.workGroupReturnState,
+      rosterStartedAtBySessionId: bookkeeping.rosterStartedAtBySessionId,
       hiddenSessionIds: syncService.cloudDeletesToHide()
     )
   }
@@ -279,6 +281,8 @@ extension WorkRootListScreen {
       chatSummaries[sessionId] = nil
     }
     bookkeeping.laneReturnState = next.laneReturnState
+    bookkeeping.workGroupReturnState = next.workGroupReturnState
+    bookkeeping.rosterStartedAtBySessionId = built.rosterStartedAtBySessionId
     show(next, movesRows: !isFirst && !choicesChanged)
     let nowPresented = WorkListPresented(
       scope: scope,
@@ -292,8 +296,11 @@ extension WorkRootListScreen {
     pruneSelection(toVisible: next.mergedSessions)
     prefetchChatThreads(for: next.displaySessions)
     pruneStaleQuietOpenMarkers(
-      sessions: next.mergedSessions,
-      workStreamGroups: next.workStreamGroups
+      sessions: next.laneQuietReferenceSessions,
+      workStreamGroups: next.workStreamGroups,
+      chatSummaries: built.effectiveChatSummaries,
+      archivedSessionIds: next.archivedSessionIds,
+      showingArchived: selectedStatus == .archived
     )
     // Re-arm unconditionally, even when the presentation was unchanged: the
     // deadline this rebuild just crossed is gone, and the next one has to be
@@ -432,6 +439,9 @@ extension WorkRootListScreen {
     if !keepingShown {
       sessionPresentation = memory?.presentation ?? .empty
       presented = memory?.presented ?? WorkListPresented()
+      bookkeeping.laneReturnState = .empty
+      bookkeeping.workGroupReturnState = .empty
+      bookkeeping.rosterStartedAtBySessionId = [:]
       selectedSessionIds = []
       isSelecting = false
       errorMessage = nil
@@ -2180,6 +2190,10 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var pinnedLaneIds: Set<String>
   var foldBusyLanes: Bool
   var laneReturnState: WorkLaneReturnState
+  var workGroupReturnState: WorkLaneReturnState = .empty
+  /// First-seen stable `startedAt` latched per roster-projected session id
+  /// when an older host omits `RemoteRosterChat.startedAt`.
+  var rosterStartedAtBySessionId: [String: String] = [:]
   var seenAtBySessionIdOverride: [String: Date]? = nil
   /// Deleted while their DAEX Cloud computer rested (`cloudDeletesToHide`).
   var hiddenSessionIds: Set<String> = []
@@ -2242,6 +2256,7 @@ struct WorkRootPreparedPresentationResult: @unchecked Sendable {
   let remoteChats: [String: SyncRemoteMachineChat]
   let startedElsewhereIds: [String]
   let effectiveChatSummaries: [String: AgentChatSessionSummary]
+  let rosterStartedAtBySessionId: [String: String]
 }
 
 /// Runs the full Work list pre-merge pipeline (`overlayActiveProjectRoster`,
@@ -2293,6 +2308,69 @@ func workPrepareAndBuildRootSessionPresentation(
       chatSummariesSnapshot[sessionId] = nil
     }
   }
+  // Preserve cross-machine / roster-projected chat metadata (`startedAt`,
+  // `launchedBySessionId`, `nextWakeAt`, `awaitingOwnWorkAt`, `turnOpenWorkCount`,
+  // `currentTurnStartedAt`) even when `chatSummaries[id]` is nil for a remote
+  // machine, while reconciling live roster state onto any cached summary so
+  // stale cache entries never mask live updates.
+  var rosterChatsById: [String: RemoteRosterChat] = [:]
+  for chat in input.activeRoster?.chats ?? [] where rosterChatsById[chat.id] == nil {
+    rosterChatsById[chat.id] = chat
+  }
+  for repo in input.remoteMachineRepos {
+    for chat in repo.chats where rosterChatsById[chat.id] == nil {
+      rosterChatsById[chat.id] = chat
+    }
+  }
+  for (chatId, chat) in rosterChatsById where chatSummariesSnapshot[chatId] == nil {
+    guard var cached = input.syncChatSummaryCache[chatId] else { continue }
+    let liveTurn = chat.status == .running || chat.status == .awaiting
+    switch chat.status {
+    case .running, .awaiting: cached.status = "active"
+    case .idle: cached.status = "idle"
+    case .ended, .failed: cached.status = "ended"
+    }
+    if let started = nonEmptyTrimmed(chat.startedAt) {
+      cached.startedAt = started
+    }
+    if let launcher = nonEmptyTrimmed(chat.launchedBySessionId) {
+      cached.launchedBySessionId = launcher
+    }
+    if let activity = nonEmptyTrimmed(chat.lastActivityAt) {
+      if let newDate = workParsedDate(activity),
+         let oldDate = workParsedDate(cached.lastActivityAt) {
+        if newDate > oldDate { cached.lastActivityAt = activity }
+      } else if cached.lastActivityAt.isEmpty {
+        cached.lastActivityAt = activity
+      }
+    }
+    if let wake = nonEmptyTrimmed(chat.nextWakeAt) {
+      cached.nextWakeAt = wake
+    } else if chat.status == .ended {
+      cached.nextWakeAt = nil
+    }
+    if let awaiting = nonEmptyTrimmed(chat.awaitingOwnWorkAt) {
+      cached.awaitingOwnWorkAt = awaiting
+    } else if chat.status != .idle {
+      cached.awaitingOwnWorkAt = nil
+    }
+    if liveTurn {
+      if let turnStart = nonEmptyTrimmed(chat.currentTurnStartedAt) {
+        if cached.currentTurnStartedAt != turnStart {
+          cached.currentTurnStartedAt = turnStart
+          cached.turnOpenWorkCount = chat.turnOpenWorkCount
+        } else if let openWork = chat.turnOpenWorkCount {
+          cached.turnOpenWorkCount = openWork
+        }
+      } else if let openWork = chat.turnOpenWorkCount {
+        cached.turnOpenWorkCount = openWork
+      }
+    } else {
+      cached.currentTurnStartedAt = nil
+      cached.turnOpenWorkCount = nil
+    }
+    chatSummariesSnapshot[chatId] = cached
+  }
   let launchProjection = workOverlayChatLaunches(
     sessions: remoteMerge.sessions,
     lanes: remoteMerge.lanes,
@@ -2313,7 +2391,43 @@ func workPrepareAndBuildRootSessionPresentation(
     deletingLaneIds: input.deletingLaneIds,
     focusedRosterLive: input.focusedRosterLive
   )
-  let sessionsSnapshot = laneFiling.sessions.filter { !input.hiddenSessionIds.contains($0.id) }
+  var nextRosterStartedAtBySessionId: [String: String] = [:]
+  let sessionsSnapshot: [TerminalSessionSummary] = laneFiling.sessions.compactMap { rawSession in
+    guard !input.hiddenSessionIds.contains(rawSession.id) else { return nil }
+    var session = rawSession
+    let summary = chatSummariesSnapshot[session.id] ?? knownChatSummaries[session.id]
+    if session.isRosterProjected {
+      // Keep `startedAt` stable across messages for Created-mode sort order:
+      // prefer authoritative host `startedAt`, then cached summary, then the
+      // latched first-seen timestamp for older hosts; preserve `""` when empty.
+      let stableStartedAt = nonEmptyTrimmed(rosterChatsById[session.id]?.startedAt)
+        ?? nonEmptyTrimmed(summary?.startedAt)
+        ?? nonEmptyTrimmed(input.rosterStartedAtBySessionId[session.id])
+        ?? nonEmptyTrimmed(session.startedAt)
+      if let stableStartedAt {
+        session.startedAt = stableStartedAt
+        nextRosterStartedAtBySessionId[session.id] = stableStartedAt
+      }
+    }
+    if let liveSummary = chatSummariesSnapshot[session.id] {
+      if session.launchedBySessionId == nil, let value = nonEmptyTrimmed(liveSummary.launchedBySessionId) {
+        session.launchedBySessionId = value
+      }
+      if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary.nextWakeAt) {
+        session.nextWakeAt = value
+      }
+      if session.awaitingOwnWorkAt == nil, let value = nonEmptyTrimmed(liveSummary.awaitingOwnWorkAt) {
+        session.awaitingOwnWorkAt = value
+      }
+      if session.turnOpenWorkCount == nil, let value = liveSummary.turnOpenWorkCount {
+        session.turnOpenWorkCount = value
+      }
+      if session.currentTurnStartedAt == nil, let value = nonEmptyTrimmed(liveSummary.currentTurnStartedAt) {
+        session.currentTurnStartedAt = value
+      }
+    }
+    return session
+  }
   let lanesSnapshot = laneFiling.lanes.filter { !input.deletingLaneIds.contains($0.id) }
   let archivedLanesSnapshot = laneFiling.archivedLanes
   let baseOptimistic = input.includeFocusedOptimistic ? optimisticSessions : [:]
@@ -2351,7 +2465,8 @@ func workPrepareAndBuildRootSessionPresentation(
     pinnedLaneIds: input.pinnedLaneIds,
     foldBusyLanes: input.foldBusyLanes,
     seenAtBySessionId: seenAtSnapshot,
-    laneReturnState: input.laneReturnState
+    laneReturnState: input.laneReturnState,
+    workGroupReturnState: input.workGroupReturnState
   )
   for chat in input.activeRoster?.chats ?? [] where chatSummariesSnapshot[chat.id] == nil {
     presentation.savedModelById[chat.id] = chat.model
@@ -2360,7 +2475,8 @@ func workPrepareAndBuildRootSessionPresentation(
     presentation: presentation,
     remoteChats: remoteMerge.remoteChats,
     startedElsewhereIds: startedElsewhere,
-    effectiveChatSummaries: chatSummariesSnapshot
+    effectiveChatSummaries: chatSummariesSnapshot,
+    rosterStartedAtBySessionId: nextRosterStartedAtBySessionId
   )
 }
 

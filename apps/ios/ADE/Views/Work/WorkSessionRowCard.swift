@@ -384,7 +384,7 @@ private struct WorkSessionRowRenderSignature: Equatable {
     self.statusElapsedSince = row.status?.showsElapsed == true
       // An activity ("Testing") counts from when the session entered it, not
       // from the turn start; mirrors `sessionElapsedAnchor` on desktop.
-      ? (row.status?.activityReportUpdatedAt ?? chatSummary?.currentTurnStartedAt ?? self.activityTimestamp)
+      ? (row.status?.activityReportUpdatedAt ?? chatSummary?.currentTurnStartedAt ?? session.currentTurnStartedAt ?? self.activityTimestamp)
       : nil
     self.showsElapsed = row.status?.showsElapsed ?? false
     self.statusTone = row.status?.tone
@@ -1510,7 +1510,7 @@ struct WorkSessionRowStatusSlot: View {
           .accessibilityLabel("has a question")
       }
     }
-    .foregroundStyle(activityToneColor(tone))
+    .foregroundStyle(ADEColor.activityText(for: tone))
     .lineLimit(wraps ? 2 : 1)
     // The word always shows: it is the deliverable, and the glyph set is
     // deliberately partial (snoozed and woke have no glyph).

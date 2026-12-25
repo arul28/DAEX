@@ -252,7 +252,7 @@ struct WorkFiltersSection: View {
       }
     }
     .font(.caption.weight(.semibold))
-    .foregroundStyle(ADEColor.accent)
+    .foregroundStyle(ADEColor.accentText)
     .buttonStyle(.plain)
     .accessibilityLabel("Clear Work filters")
   }
@@ -391,7 +391,7 @@ struct WorkSidebarSectionHeader: View {
             // Working keeps its colour on the label, then a hairline rule.
             Text(group.label)
               .font(.caption.weight(.medium))
-              .foregroundStyle(ADEColor.info)
+              .foregroundStyle(ADEColor.workingText)
               .lineLimit(1)
             Rectangle()
               .fill(ADEColor.textMuted.opacity(0.12))
@@ -467,19 +467,30 @@ struct WorkSidebarSectionHeader: View {
       }
 
       if isQuietRow, group.isShelf {
-        // A shelf names itself with its icon in the trailing cluster; the slot
-        // says when the first row comes back (Snoozed) and how many rows it holds.
+        // A shelf names itself with its icon in the trailing cluster; Snoozed
+        // shows when the first row comes back before its count, while Working
+        // shows its count followed by "· N done" when finished chats sit inside.
         HStack(spacing: 6) {
           if group.icon != .none {
             sectionIcon
           }
-          if let detail = group.shelfDetail {
-            Text(detail)
-              .font(.caption2)
-              .lineLimit(1)
+          if group.id == workWorkingSectionId {
+            Text("\(group.displayCount)")
+              .font(.caption2.monospacedDigit().weight(.medium))
+            if let detail = group.shelfDetail {
+              Text("· \(detail)")
+                .font(.caption2.monospacedDigit())
+                .lineLimit(1)
+            }
+          } else {
+            if let detail = group.shelfDetail {
+              Text(detail)
+                .font(.caption2)
+                .lineLimit(1)
+            }
+            Text("\(group.displayCount)")
+              .font(.caption2.monospacedDigit().weight(.medium))
           }
-          Text("\(group.displayCount)")
-            .font(.caption2.monospacedDigit().weight(.medium))
         }
         .foregroundStyle(ADEColor.textMuted.opacity(0.75))
         .accessibilityHidden(true)
@@ -573,7 +584,7 @@ struct WorkSidebarSectionHeader: View {
 
   private var quietAwareLabelColor: Color {
     if isQuietRow { return ADEColor.textSecondary }
-    if group.isOrphaned { return ADEColor.warning }
+    if group.isOrphaned { return ADEColor.warningText }
     return group.laneColor != nil ? group.tint : ADEColor.textPrimary
   }
 
@@ -587,7 +598,9 @@ struct WorkSidebarSectionHeader: View {
     let noun = "session\(count == 1 ? "" : "s")"
     let action = collapsed ? "expand" : "collapse"
     if group.id == workWorkingSectionId {
-      return "Working, \(count) lane\(count == 1 ? "" : "s") with nothing waiting on you. Tap to \(action)."
+      let chatNoun = "chat\(count == 1 ? "" : "s")"
+      let detail = group.shelfDetail.map { ", \($0)" } ?? ""
+      return "Working, \(count) \(chatNoun)\(detail) with nothing waiting on you. Tap to \(action)."
     }
     if group.id == workSnoozedSectionId {
       let detail = group.shelfDetail.map { ", next \($0)" } ?? ""
@@ -617,7 +630,7 @@ struct WorkSidebarSectionHeader: View {
     case .warning:
       Image(systemName: "exclamationmark.triangle")
         .font(.caption)
-        .foregroundStyle(ADEColor.warning)
+        .foregroundStyle(ADEColor.warningText)
         .frame(width: 12, height: 12)
     // The three shelves wear desktop's marks (`SessionListPane.tsx`): a
     // dashed circle for Working, a moon for Snoozed, a hollow ring for Settled.
@@ -625,7 +638,7 @@ struct WorkSidebarSectionHeader: View {
     case .working:
       Image(systemName: "circle.dashed")
         .font(.system(size: 11, weight: .bold))
-        .foregroundStyle(ADEColor.info)
+        .foregroundStyle(ADEColor.workingText)
         .frame(width: 12, height: 12)
     case .snoozed:
       Image(systemName: "moon.fill")

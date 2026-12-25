@@ -101,6 +101,26 @@ enum ADEColor {
   static let warningText = adaptiveColor(light: hex(0x92400e), dark: hex(0xf59e0b))
   static let workingText = adaptiveColor(light: hex(0x1d4ed8), darkSystem: ADESharedTheme.statusRunning)
   static let dangerText = adaptiveColor(light: hex(0x991b1b), dark: hex(0xef4444))
+  /// Adaptive status-word tokens matching `ADESharedTheme` in dark mode while
+  /// meeting WCAG AA (≥ 4.5:1) on light `pageBackground`/`recessedBackground`.
+  static let reviewText = adaptiveColor(light: hex(0x6d28d9), darkSystem: ADESharedTheme.statusReview)
+  static let statusAmberText = adaptiveColor(light: hex(0x92400e), darkSystem: ADESharedTheme.warningAmber)
+  static let statusSuccessText = adaptiveColor(light: hex(0x166534), darkSystem: ADESharedTheme.statusSuccess)
+  static let statusFailedText = adaptiveColor(light: hex(0xb91c1c), darkSystem: ADESharedTheme.statusFailed)
+
+  /// Accessible foreground color for small status labels and capsules in the
+  /// main app: exact `ADESharedTheme` tones in dark mode, high-contrast tokens
+  /// on light surfaces.
+  static func activityText(for tone: ActivityTone) -> Color {
+    switch tone {
+    case .blue: return workingText
+    case .violet: return reviewText
+    case .amber: return statusAmberText
+    case .emerald: return statusSuccessText
+    case .red: return statusFailedText
+    case .neutral: return textSecondary
+    }
+  }
   static let purpleAccent = Color(red: 167.0 / 255.0, green: 139.0 / 255.0, blue: 250.0 / 255.0)  // #A78BFA
 
   /// Syntax-highlight token colours (chat code blocks, the Files viewer).

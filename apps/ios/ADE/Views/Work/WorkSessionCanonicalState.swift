@@ -542,10 +542,10 @@ func workSessionRowPresentation(
     phase: phase,
     resolved: resolved,
     now: now,
-    scheduledWakePending: workScheduledWakeIsPending(summary?.nextWakeAt, now: now),
+    scheduledWakePending: workScheduledWakeIsPending(summary?.nextWakeAt ?? session.nextWakeAt, now: now),
     waitingOnSubagent: waitingOnSubagent,
     usageLimitStatus: usageLimitStatus,
-    currentTurnStartedAt: summary?.currentTurnStartedAt,
+    currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
     restingPrWatch: state.restingOnPrWatch ? summary?.activePrWatch : nil,
     restingWord: restingWord
   )
@@ -984,23 +984,36 @@ func nextSessionSnoozeDeadline(
   return soonest
 }
 
-/// How long the Work list should wait before re-deriving snooze filing or
-/// scheduled-wake filing. It targets the nearest future snooze deadline or
-/// wake-grace deadline, clamped at both ends.
+/// How long the Work list should wait before re-deriving snooze filing,
+/// scheduled-wake filing, or turn-stall focus folding. It targets the nearest
+/// future snooze deadline, wake-grace deadline, or 5-minute silent-turn stall
+/// deadline, clamped at both ends.
 func workSnoozeRegroupDelay(
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary] = [:],
   now: Date = Date()
 ) -> TimeInterval? {
   var deadline = nextSessionSnoozeDeadline(sessions, now: now)
-  for session in sessions {
-    guard let wakeAt = workParsedDate(chatSummaries[session.id]?.nextWakeAt) else { continue }
-    let graceDeadline = wakeAt.addingTimeInterval(120)
-    guard graceDeadline > now else { continue }
-    if let currentDeadline = deadline {
-      if graceDeadline < currentDeadline { deadline = graceDeadline }
+  func consider(_ candidate: Date?) {
+    guard let candidate, candidate > now else { return }
+    if let current = deadline {
+      if candidate < current { deadline = candidate }
     } else {
-      deadline = graceDeadline
+      deadline = candidate
+    }
+  }
+  for session in sessions {
+    let summary = chatSummaries[session.id]
+    if let wakeAt = workParsedDate(summary?.nextWakeAt ?? session.nextWakeAt) {
+      consider(wakeAt.addingTimeInterval(120))
+    }
+    let phase = workCanonicalSessionState(session: session, summary: summary, now: now).phase
+    if phase == .starting || phase == .running {
+      consider(workTurnStallDeadline(
+        currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
+        lastActivityAt: summary?.lastActivityAt ?? session.lastActivityAt,
+        turnOpenWorkCount: summary?.turnOpenWorkCount ?? session.turnOpenWorkCount
+      ))
     }
   }
   guard let deadline else { return nil }
@@ -1255,7 +1268,7 @@ struct WorkSessionStatusCapsule: View {
   private var isOutlined: Bool { badge.tone == .neutral }
 
   private var tint: Color {
-    activityToneColor(badge.tone)
+    ADEColor.activityText(for: badge.tone)
   }
 
   private var fill: Color {

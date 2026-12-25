@@ -3738,7 +3738,7 @@ struct WorkSessionDestinationContent: View {
       hydratedLaneSubagentSessions: column.wrappedValue.hydratedLaneSubagentSessions,
       settledHydrationKey: column.wrappedValue.settledHydrationKey,
       remoteRosterTitlePublisher: column.wrappedValue.remoteRosterTitlePublisher,
-      remoteRosterLeadPublisher: column.wrappedValue.remoteRosterLeadPublisher,
+      remoteRosterLeadWatchKey: column.wrappedValue.remoteRosterLeadWatchKey,
       remoteRosterRowWait: RemoteRosterRowWait(
         sessionId: column.wrappedValue.sessionId,
         machineKey: column.wrappedValue.remoteRosterRowMachineKey,
@@ -3813,7 +3813,7 @@ struct WorkSessionDestinationContent: View {
       },
       onSettledSubagentsTask: { await column.wrappedValue.hydrateSettledSubagents() },
       onRemoteRosterTitle: { title in column.wrappedValue.followRemoteRosterTitle(title) },
-      onRemoteRosterLead: { snapshot in column.wrappedValue.followRemoteRosterLead(snapshot) },
+      onWatchRemoteRosterLead: { await column.wrappedValue.watchRemoteRosterLead() },
       onLiveModelChangeHeard: {
         column.wrappedValue.reconcileChatSummaryModeFromCacheIfNeeded()
         Task { await column.wrappedValue.refreshChatSummaryFromHost() }
@@ -5126,48 +5126,70 @@ struct WorkSessionDestinationContent: View {
       .eraseToAnyPublisher()
   }
 
-  /// This chat's Lead config in its live remote or foreign-project roster.
+  /// Non-nil only for non-personal remote/foreign chats so local and personal
+  /// chats skip fleet/roster Lead watching completely on every render.
+  private var remoteRosterLeadWatchKey: String? {
+    guard isRemoteOnlyChat, !personalChat else { return nil }
+    return "\(sessionId)|\(syncService.focusedMachineKey ?? "")"
+  }
+
+  /// Watches this chat's Lead config in its live remote or foreign-project
+  /// roster via structured async sequences (avoiding Combine teardown/rebuild
+  /// and full-fleet scans on every streaming frame or keystroke).
   /// Distinct `.unlisted` vs `.listed(nil)` ensures an explicit demote clears
   /// the open chat's Lead state without clobbering pre-roster opens or letting
   /// a sleeping DAEX Cloud computer's saved-copy roster (which omits `lead`)
   /// strip an open Lead's identity.
-  private var remoteRosterLeadPublisher: AnyPublisher<WorkRemoteRosterLeadSnapshot, Never> {
-    guard isRemoteOnlyChat, !personalChat else {
-      return Just(.unlisted).eraseToAnyPublisher()
-    }
+  @MainActor
+  private func watchRemoteRosterLead() async {
+    guard isRemoteOnlyChat, !personalChat else { return }
     let sessionId = sessionId
     let syncService = syncService
-    let focusedPublisher = syncService.$rosterRevision
-      .map { [weak syncService] _ -> WorkRemoteRosterLeadSnapshot in
-        guard let syncService,
-              let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId)
-        else { return .unlisted }
-        return workRemoteRosterLeadSnapshot(
-          rosterLead: lookup.chat.lead,
-          fromSavedCloudCopy: lookup.usesSavedProjects || syncService.cloudSessionRest(sessionId) != nil
-        )
-      }
-    guard let fleet = syncService.machineFleet else {
-      return focusedPublisher
-        .removeDuplicates()
-        .eraseToAnyPublisher()
+    let dedup = WorkLastValueBox<WorkRemoteRosterLeadSnapshot>()
+
+    @MainActor func emit(_ snapshot: WorkRemoteRosterLeadSnapshot) {
+      guard snapshot != dedup.value else { return }
+      dedup.value = snapshot
+      followRemoteRosterLead(snapshot)
     }
-    let fleetPublisher = fleet.$machines
-      .map { [weak syncService] machines -> WorkRemoteRosterLeadSnapshot in
-        let snapshot = workFleetRemoteRosterLeadSnapshot(
-          sessionId: sessionId,
-          focusedMachineKey: syncService?.focusedMachineKey,
-          machines: machines
-        )
-        guard case .listed(let lead) = snapshot else { return .unlisted }
-        return workRemoteRosterLeadSnapshot(
-          rosterLead: lead,
-          fromSavedCloudCopy: syncService?.cloudSessionRest(sessionId) != nil
-        )
+
+    @MainActor func focusedSnapshot() -> WorkRemoteRosterLeadSnapshot {
+      guard let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId) else {
+        return .unlisted
       }
-    return Publishers.Merge(fleetPublisher, focusedPublisher)
-      .removeDuplicates()
-      .eraseToAnyPublisher()
+      return workRemoteRosterLeadSnapshot(
+        rosterLead: lookup.chat.lead,
+        fromSavedCloudCopy: lookup.usesSavedProjects || syncService.cloudSessionRest(sessionId) != nil
+      )
+    }
+
+    @MainActor func fleetSnapshot(_ machines: [MachineFleet.Machine]) -> WorkRemoteRosterLeadSnapshot {
+      let snapshot = workFleetRemoteRosterLeadSnapshot(
+        sessionId: sessionId,
+        focusedMachineKey: syncService.focusedMachineKey,
+        machines: machines
+      )
+      guard case .listed(let lead) = snapshot else { return .unlisted }
+      return workRemoteRosterLeadSnapshot(
+        rosterLead: lead,
+        fromSavedCloudCopy: syncService.cloudSessionRest(sessionId) != nil
+      )
+    }
+
+    await withTaskGroup(of: Void.self) { group in
+      group.addTask { @MainActor in
+        for await _ in syncService.$rosterRevision.values {
+          emit(focusedSnapshot())
+        }
+      }
+      if let fleet = syncService.machineFleet {
+        group.addTask { @MainActor in
+          for await machines in fleet.$machines.values {
+            emit(fleetSnapshot(machines))
+          }
+        }
+      }
+    }
   }
 
   /// The computer whose roster can name this chat's row: the route's, when
@@ -6511,24 +6533,40 @@ func workRemoteRosterLeadSnapshot(
 }
 
 /// Maps a fleet snapshot to one remote chat's Lead snapshot, skipping
-/// `focusedMachineKey` and treating `usesSavedProjects` rows with `lead == nil`
+/// `focusedMachineKey`, preferring live machines (`!usesSavedProjects`) before
+/// saved-copy Cloud rows, and treating `usesSavedProjects` rows with `lead == nil`
 /// as `.unlisted` so sleeping Cloud computers preserve an open Lead's identity.
 func workFleetRemoteRosterLeadSnapshot(
   sessionId: String,
   focusedMachineKey: String?,
   machines: [MachineFleet.Machine]
 ) -> WorkRemoteRosterLeadSnapshot {
-  for machine in machines where machine.machineKey != focusedMachineKey {
+  for machine in machines where machine.machineKey != focusedMachineKey && !machine.usesSavedProjects {
     for project in machine.projects {
       if let chat = project.chats.first(where: { $0.id == sessionId }) {
         return workRemoteRosterLeadSnapshot(
           rosterLead: chat.lead,
-          fromSavedCloudCopy: machine.usesSavedProjects
+          fromSavedCloudCopy: false
+        )
+      }
+    }
+  }
+  for machine in machines where machine.machineKey != focusedMachineKey && machine.usesSavedProjects {
+    for project in machine.projects {
+      if let chat = project.chats.first(where: { $0.id == sessionId }) {
+        return workRemoteRosterLeadSnapshot(
+          rosterLead: chat.lead,
+          fromSavedCloudCopy: true
         )
       }
     }
   }
   return .unlisted
+}
+
+@MainActor
+private final class WorkLastValueBox<Value: Equatable> {
+  var value: Value?
 }
 
 /// Applies a remote roster Lead snapshot over an open chat's known Lead config.
@@ -6563,7 +6601,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let hydratedLaneSubagentSessions: [TerminalSessionSummary]
   let settledHydrationKey: String
   let remoteRosterTitlePublisher: AnyPublisher<String?, Never>
-  let remoteRosterLeadPublisher: AnyPublisher<WorkRemoteRosterLeadSnapshot, Never>
+  let remoteRosterLeadWatchKey: String?
   let remoteRosterRowWait: RemoteRosterRowWait
 
   let onAppear: () -> Void
@@ -6589,7 +6627,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onChildRosterChanged: () -> Void
   let onSettledSubagentsTask: () async -> Void
   let onRemoteRosterTitle: (String?) -> Void
-  let onRemoteRosterLead: (WorkRemoteRosterLeadSnapshot) -> Void
+  let onWatchRemoteRosterLead: () async -> Void
   let onLiveModelChangeHeard: () -> Void
   let onAdoptRemoteRosterRow: () async -> Void
   let onDisappear: () -> Void
@@ -6699,7 +6737,10 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       .onChange(of: hydratedLaneSubagentSessions) { _, _ in onChildRosterChanged() }
       .task(id: settledHydrationKey) { await onSettledSubagentsTask() }
       .onReceive(remoteRosterTitlePublisher) { title in onRemoteRosterTitle(title) }
-      .onReceive(remoteRosterLeadPublisher) { snapshot in onRemoteRosterLead(snapshot) }
+      .task(id: remoteRosterLeadWatchKey) {
+        guard remoteRosterLeadWatchKey != nil else { return }
+        await onWatchRemoteRosterLead()
+      }
       .onReceive(syncService.chatLiveModelChangeHeard) { changedSessionId in
         guard changedSessionId == sessionId else { return }
         onLiveModelChangeHeard()

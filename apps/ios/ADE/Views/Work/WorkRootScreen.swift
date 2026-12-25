@@ -49,6 +49,12 @@ final class WorkRootBookkeeping {
   /// Which lanes came back out of the Working shelf, handed from one
   /// presentation build to the next so returned lanes keep floating.
   var laneReturnState = WorkLaneReturnState.empty
+  /// Which Workstream Groups came back out of the Working shelf, so returned
+  /// groups float to the top of unpinned active groups.
+  var workGroupReturnState = WorkLaneReturnState.empty
+  /// First-seen `startedAt` latched per roster-projected session id when an
+  /// older host omits `RemoteRosterChat.startedAt`.
+  var rosterStartedAtBySessionId: [String: String] = [:]
   /// Active bounded drain loop for `listChatSessions` refreshes; cancelled and
   /// reset only when switching projects so overlapping ticks for the same
   /// project never discard in-flight lane results.
@@ -265,8 +271,10 @@ private extension View {
 private struct WorkViewStateScopeModifier: ViewModifier {
   let filterPanelOpen: Bool
   let signature: WorkProjectViewState
+  let autoExpandFilterKey: String
   let applyScope: () -> Void
   let onFiltersOpened: () -> Void
+  let onAutoExpandFilterKeyChanged: (String) -> Void
   let persist: () -> Void
 
   func body(content: Content) -> some View {
@@ -275,6 +283,9 @@ private struct WorkViewStateScopeModifier: ViewModifier {
       // from here on their choices are theirs and get persisted again.
       .onChange(of: filterPanelOpen) { _, isOpen in
         if isOpen { onFiltersOpened() }
+      }
+      .onChange(of: autoExpandFilterKey) { _, next in
+        onAutoExpandFilterKeyChanged(next)
       }
       .onChange(of: signature) { _, _ in persist() }
       .task { applyScope() }
@@ -350,11 +361,12 @@ struct WorkRootSessionPresentationTaskKey: Equatable {
   /// deletions. Already narrowed and compared once by `WorkRootScreen`.
   let sync: WorkRootSyncInputs
   let loadedProjectionProjectId: String?
-  /// Bumped when the soonest snooze deadline lapses so the cached groups
-  /// re-derive. Snooze expiry has no event to key on — it is pure clock math —
-  /// so without this the row stays parked in the Snoozed tail until some
-  /// unrelated change happens to rebuild the presentation.
+  /// Bumped when the soonest snooze, wake-grace, or 5-minute turn-stall
+  /// deadline lapses so the cached groups re-derive.
   let snoozeEpoch: Int
+  /// Bumped on periodic foreground clock refreshes so time-derived stall/wake
+  /// presentation stays current.
+  let clockTick: Int
   let pinnedLaneIdsStorage: String
   let foldBusyLanes: Bool
 }
@@ -764,6 +776,9 @@ struct WorkRootListScreen: View, Equatable {
   var inputs: WorkRootSyncInputs { (start.lastInputs ?? drawnInputs).wrappedValue }
   @State private var steadyRows = SteadyRowsHolder<String, WorkSteadySessionRow>()
   @State private var clockTick = 0
+  /// Transient auto-expand overlay while search or filters are active (never
+  /// persisted to `collapsedSectionIdsStorage`).
+  @State private var transientAutoExpand = WorkTransientAutoExpandState()
   let start: WorkListStart
   @Binding var path: NavigationPath
   /// The phone's pushed page is an ADE Cloud launch page (`openCloudLaunch`).
@@ -1186,6 +1201,7 @@ struct WorkRootListScreen: View, Equatable {
     }
     workViewStateDeeplinkActive = false
     workViewStateBeforeDeeplink = nil
+    transientAutoExpand = WorkTransientAutoExpandState()
     showWorkViewState(WorkViewStateStore.load(scope: nextScope))
   }
 
@@ -1385,10 +1401,20 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   var hasActiveFilters: Bool {
-    selectedStatus != .all
+    !workAutoExpandFilterKey.isEmpty
+  }
+
+  /// Key identifying the active search or filter combination for transient
+  /// auto-expansion of matching shelves, lanes, groups, and quiet tails.
+  /// Empty when no search or filter is active.
+  private var workAutoExpandFilterKey: String {
+    let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard selectedStatus != .all
       || selectedLaneId != "all"
       || !machineFilterStorage.isEmpty
-      || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      || !query.isEmpty
+    else { return "" }
+    return "\(query)\0\(selectedStatus.rawValue)\0\(selectedLaneId)\0\(machineFilterStorage)"
   }
 
   // No screen-wide live/attention rollup is derived here any more. The counts and
@@ -1482,43 +1508,25 @@ struct WorkRootListScreen: View, Equatable {
   /// the next all-quiet transition returns to the thin collapsed row.
   func pruneStaleQuietOpenMarkers(
     sessions: [TerminalSessionSummary],
-    workStreamGroups: [WorkStreamGroupBucket] = []
+    workStreamGroups: [WorkStreamGroupBucket] = [],
+    chatSummaries summariesOverride: [String: AgentChatSessionSummary]? = nil,
+    archivedSessionIds archivedOverride: Set<String>? = nil,
+    showingArchived: Bool = false
   ) {
-    var ids = collapsedSectionIds
-    var removedMarkers = Set<String>()
-    for marker in ids.filter({ $0.hasPrefix("lane-open:") }) {
-      let laneId = String(marker.dropFirst("lane-open:".count))
-      guard sessions.contains(where: { $0.laneId == laneId }) else { continue }
-      if !workLaneSessionsAreQuiet(
-        laneId: laneId,
-        sessions: sessions,
-        chatSummaries: chatSummaries,
-        archivedSessionIds: archivedSessionIds,
-        now: Date()
-      ) {
-        ids.remove(marker)
-        removedMarkers.insert(marker)
-      }
-    }
-    let awakeGroupMarkerKeys = Set(
-      workStreamGroups
-        .filter { !$0.isQuiet }
-        .map { workCollapseMarkerKey($0.canonicalKey) }
+    let result = workPruneStaleQuietOpenMarkers(
+      collapsedSectionIds: collapsedSectionIds,
+      laneQuietReferenceSessions: sessions,
+      workStreamGroups: workStreamGroups,
+      chatSummaries: summariesOverride ?? chatSummaries,
+      archivedSessionIds: archivedOverride ?? archivedSessionIds,
+      showingArchived: showingArchived,
+      now: Date()
     )
-    if !awakeGroupMarkerKeys.isEmpty {
-      for marker in ids.filter({ $0.hasPrefix("work-group-open:") }) {
-        let key = String(marker.dropFirst("work-group-open:".count))
-        if awakeGroupMarkerKeys.contains(key) {
-          ids.remove(marker)
-          removedMarkers.insert(marker)
-        }
-      }
-    }
-    if !removedMarkers.isEmpty {
-      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(ids)
+    if !result.removedMarkers.isEmpty {
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(result.updatedIds)
       if var base = workViewStateBeforeDeeplink {
         var baseIds = workParseCollapsedSectionIds(base.collapsedSectionIds)
-        baseIds.subtract(removedMarkers)
+        baseIds.subtract(result.removedMarkers)
         base.collapsedSectionIds = workSerializeCollapsedSectionIds(baseIds)
         workViewStateBeforeDeeplink = base
       }
@@ -1702,6 +1710,7 @@ struct WorkRootListScreen: View, Equatable {
       sync: inputs,
       loadedProjectionProjectId: loadedProjectionProjectId,
       snoozeEpoch: snoozeEpoch,
+      clockTick: clockTick,
       pinnedLaneIdsStorage: pinnedLaneIdsStorage,
       foldBusyLanes: foldBusyLanes
     )
@@ -3476,8 +3485,12 @@ struct WorkRootListScreen: View, Equatable {
       .modifier(WorkViewStateScopeModifier(
         filterPanelOpen: filterPanelOpen,
         signature: currentWorkViewState,
+        autoExpandFilterKey: workAutoExpandFilterKey,
         applyScope: { applyWorkViewStateScope() },
         onFiltersOpened: restoreWorkViewStateAfterDeeplink,
+        onAutoExpandFilterKeyChanged: { nextKey in
+          transientAutoExpand.sync(filterKey: nextKey)
+        },
         persist: persistWorkViewState
       ))
   }
@@ -3892,21 +3905,39 @@ struct WorkRootListScreen: View, Equatable {
   /// with, so a collapsed one would be a row the user could not get back.
   private func workGroupIsCollapsed(_ group: WorkSessionGroup) -> Bool {
     if group.isHeaderless { return false }
+    if let transient = transientAutoExpand.isCollapsed(group.id, filterKey: workAutoExpandFilterKey) {
+      return transient
+    }
     return group.isQuiet
       ? !collapsedSectionIds.contains(group.quietOpenSectionId)
       : collapsedSectionIds.contains(group.id)
+  }
+
+  private func workStreamGroupTransientKey(_ bucket: WorkStreamGroupBucket) -> String {
+    "work-group:\(workCollapseMarkerKey(bucket.canonicalKey))"
   }
 
   /// Workstream Groups use the same inverted marker for a fully quiet group:
   /// quiet groups start folded, and only an explicit open is recorded. A group
   /// with live work follows the lane rule (open unless explicitly closed).
   private func workStreamGroupIsCollapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
-    bucket.isCollapsed(markers: collapsedSectionIds)
+    if let transient = transientAutoExpand.isCollapsed(
+      workStreamGroupTransientKey(bucket),
+      filterKey: workAutoExpandFilterKey
+    ) {
+      return transient
+    }
+    return bucket.isCollapsed(markers: collapsedSectionIds)
   }
 
   private func toggleWorkStreamGroupCollapsed(_ bucket: WorkStreamGroupBucket) {
+    let filterKey = workAutoExpandFilterKey
     withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-      toggleCollapsed(bucket.collapseMarker)
+      if !filterKey.isEmpty {
+        transientAutoExpand.toggle(workStreamGroupTransientKey(bucket), filterKey: filterKey)
+      } else {
+        toggleCollapsed(bucket.collapseMarker)
+      }
     }
   }
 
@@ -4126,6 +4157,11 @@ struct WorkRootListScreen: View, Equatable {
             showsOlderSettled: showsOlderSettled,
             notePlaces: notePlaces
           )
+        } header: {
+          WorkShelfUngroupedHeader(count: rows.count, wide: duoLayout.isWide)
+            .listRowBackground(ADEColor.pageBackground)
+            .listRowSeparator(.hidden)
+            .listRowInsets(workGroupedRowInsets)
         }
         .id("\(group.listId):ungrouped")
       }
@@ -4164,8 +4200,13 @@ struct WorkRootListScreen: View, Equatable {
       group: group,
       collapsed: collapsed,
       onToggle: {
+        let filterKey = workAutoExpandFilterKey
         withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-          toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id)
+          if !filterKey.isEmpty {
+            transientAutoExpand.toggle(group.id, filterKey: filterKey)
+          } else {
+            toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id)
+          }
         }
       },
       pullRequest: group.isOrphaned ? nil : group.laneId.flatMap { lanePrTagsByLaneId[$0] },
@@ -4346,8 +4387,13 @@ struct WorkRootListScreen: View, Equatable {
                 nextIsRow: cell.nextIsRow,
                 wide: duoLayout.isWide,
                 onToggleMarker: { marker in
+                  let filterKey = workAutoExpandFilterKey
                   withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-                    toggleCollapsed(marker)
+                    if !filterKey.isEmpty {
+                      transientAutoExpand.toggle(marker, filterKey: filterKey)
+                    } else {
+                      toggleCollapsed(marker)
+                    }
                   }
                 },
                 laneComputer: { workRowComputer(laneId: $0, carriesNote: false, namesLane: true) }
@@ -4389,11 +4435,15 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private func workStreamGroupItems(_ bucket: WorkStreamGroupBucket) -> [WorkStreamGroupItem] {
-    buildWorkStreamGroupItems(
+    let filterKey = workAutoExpandFilterKey
+    return buildWorkStreamGroupItems(
       bucket,
       shownSessionIds: sessionPresentation.topLevelDisplaySessionIds,
       openMarkers: collapsedSectionIds,
-      lanesById: laneById
+      lanesById: laneById,
+      isTailOpen: filterKey.isEmpty ? nil : { marker in
+        transientAutoExpand.isCollapsed(marker, filterKey: filterKey) != true
+      }
     )
   }
 

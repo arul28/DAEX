@@ -799,6 +799,20 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     XCTAssertEqual(liveUpdateSnapshot, .listed(updatedLead))
     XCTAssertEqual(workResolvedRemoteRosterLead(knownLead: knownLead, snapshot: liveUpdateSnapshot), updatedLead)
+
+    // Live machine (`!usesSavedProjects`) must win even when an older saved Cloud copy appears earlier.
+    let shadowUpdateSnapshot = workFleetRemoteRosterLeadSnapshot(
+      sessionId: "remote-lead-1",
+      focusedMachineKey: "machine:mac-1",
+      machines: [sleepingCloudMachine, liveUpdatedMachine]
+    )
+    XCTAssertEqual(shadowUpdateSnapshot, .listed(updatedLead))
+    let shadowDemoteSnapshot = workFleetRemoteRosterLeadSnapshot(
+      sessionId: "remote-lead-1",
+      focusedMachineKey: "machine:mac-1",
+      machines: [sleepingCloudMachine, liveDemotedMachine]
+    )
+    XCTAssertEqual(shadowDemoteSnapshot, .listed(nil))
   }
 
   @MainActor
@@ -1047,6 +1061,66 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let secondSaved = draft.config()
     XCTAssertEqual(secondSaved.avatar.definition?.id, "rocket")
     XCTAssertEqual(secondSaved.avatar.color, "#3ecf8e")
+
+    // Unpicked spec in markSaved must still converge to the authoritative saved spec (no split preview/saved state).
+    let owl = try XCTUnwrap(lookupLeadCatalogItem("owl")?.spec)
+    var unpickedDraft = LeadAvatarDraft(lead: firstSaved, seed: "lead-new")
+    unpickedDraft.pick(color: LeadColorPreset(id: "sky", label: "Sky", hex: "#38bdf8"))
+    let colorOnlyEdit = unpickedDraft
+    var owlGenerated = firstSaved
+    owlGenerated.avatar.definition = owl
+    unpickedDraft.adoptGenerated(owlGenerated, for: colorOnlyEdit)
+    XCTAssertEqual(unpickedDraft.spec.id, "owl")
+    var serverSaved = colorOnlyEdit.config()
+    serverSaved.avatar.definition = rocket
+    unpickedDraft.markSaved(colorOnlyEdit, saved: serverSaved)
+    XCTAssertEqual(unpickedDraft.spec.id, "rocket")
+  }
+
+  func testLeadAuditUnfilteredCrewMarksAndAsleepDeleteNoticeContracts() {
+    let now = workParsedDate("2026-12-24T10:00:00Z")!
+    let leadConfig = createDefaultLeadConfig(seed: "lead-wait", promotedAt: "2026-12-24T09:00:00Z")
+    let lead = makeSession(
+      id: "lead-wait", laneId: "lane-lead", title: "Release Lead",
+      status: "idle", runtimeState: "idle", lead: leadConfig
+    )
+    let runningChild = makeSession(
+      id: "crew-run", laneId: "lane-worker", title: "Worker",
+      status: "running", runtimeState: "running", spawnKind: .subagent, parentId: lead.id
+    )
+    var archivedChild = makeSession(
+      id: "crew-arch", laneId: "lane-old", title: "Old Worker",
+      status: "failed", runtimeState: "failed", spawnKind: .subagent, parentId: lead.id
+    )
+    archivedChild.archivedAt = "2026-12-24T09:30:00Z"
+
+    // Under Waiting filter, runningChild is filtered out of displaySessions, yet Lead crew marks
+    // must still read unfilteredNesting across every organization so the Lead renders Working (not Done).
+    for org in [WorkSessionOrganization.byLane, .byStatus, .byTime] {
+      let pres = buildWorkRootSessionPresentation(
+        sessions: [lead, runningChild, archivedChild],
+        optimisticSessions: [:],
+        chatSummaries: [:],
+        archivedSessionIds: [archivedChild.id],
+        selectedStatus: .waiting,
+        selectedLaneId: "all",
+        searchText: "",
+        organization: org,
+        orderedLanes: [],
+        now: now
+      )
+      XCTAssertEqual(pres.displaySessions.map(\.id), [lead.id])
+      let mark = pres.subagentMarkByParentId[lead.id]
+      XCTAssertEqual(mark?.runningCount, 1)
+      XCTAssertEqual(mark?.status, .running, "Archived failed child must not poison live Lead crew mark")
+      XCTAssertEqual(workLeadStatus(session: lead, summary: nil, crew: mark, now: now).appearance.state, .working)
+    }
+
+    // Sleeping Lead computer notice on WorkLeadDeletePlan.
+    let awakePlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
+    let asleepPlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
+    XCTAssertFalse(awakePlan.message.localizedCaseInsensitiveContains("wake"))
+    XCTAssertTrue(asleepPlan.message.localizedCaseInsensitiveContains("wake"))
   }
 
   private var leadThreadJSONL: String {

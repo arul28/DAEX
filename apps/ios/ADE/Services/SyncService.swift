@@ -18150,16 +18150,23 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         : (decodeSessionLead(fromCommandResult: raw, action: "work.setLead") ?? effectiveLead)
       if authoritative != effectiveLead {
         do {
-          try database.updateSessionMeta(
+          // Guard with `ifStill: effectiveLead` (same CAS semantics as rollback)
+          // so an out-of-order `work.setLead` reply can never clobber a newer
+          // `generateLeadAvatar` result or resurrect a demoted Lead.
+          try database.restoreSessionLead(
             sessionId: trimmedId,
-            lead: authoritative,
-            clearLead: effectiveClear
+            to: authoritative,
+            ifStill: effectiveLead
           )
         } catch {
           syncChatLog.error("lead_persist_authoritative_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
           CrashReporting.capture(error, context: ["area": "lead.persist_authoritative"])
         }
-        applyLocalSessionLeadToRosters(sessionId: trimmedId, lead: authoritative)
+        applyLocalSessionLeadToRosters(
+          sessionId: trimmedId,
+          lead: authoritative,
+          ifStill: .some(effectiveLead)
+        )
         scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
       }
       return authoritative
@@ -37496,6 +37503,8 @@ extension SyncService {
     }
     let chats: [RemoteRosterChat] = visibleSessions.map { session in
       let status = rosterStatus(forSession: session)
+      let summary = chatSummaryCache[session.id]
+      let liveTurn = status == .running || status == .awaiting
       return RemoteRosterChat(
         id: session.id,
         laneId: session.laneId,
@@ -37541,7 +37550,13 @@ extension SyncService {
         snoozedUntil: session.snoozedUntil,
         snoozedAt: session.snoozedAt,
         wokeAt: session.wokeAt,
-        wokeReason: session.wokeReason
+        wokeReason: session.wokeReason,
+        nextWakeAt: session.nextWakeAt ?? (status == .ended ? nil : summary?.nextWakeAt),
+        currentTurnStartedAt: session.currentTurnStartedAt ?? (liveTurn ? summary?.currentTurnStartedAt : nil),
+        startedAt: session.startedAt.isEmpty ? summary?.startedAt : session.startedAt,
+        launchedBySessionId: session.launchedBySessionId ?? summary?.launchedBySessionId,
+        awaitingOwnWorkAt: session.awaitingOwnWorkAt ?? (status == .idle ? summary?.awaitingOwnWorkAt : nil),
+        turnOpenWorkCount: session.turnOpenWorkCount ?? (liveTurn ? summary?.turnOpenWorkCount : nil)
       )
     }
     let rosterLanes: [RemoteRosterLane] = lanes.map { lane in
@@ -38586,6 +38601,7 @@ extension SyncService {
       }
       return nil
     }
+    var savedRoutedFallback: RemoteRosterChat?
     if let entry = remoteMachineChatsBySession[trimmed] {
       // The focused computer's other checkout: its rows are in the focused roster.
       if entry.machineKey == focusedMachineKey {
@@ -38597,19 +38613,38 @@ extension SyncService {
       }
       if let machine = machineFleet?.machine(for: entry.machineKey),
          let chat = find(in: machine.projects) {
-        return (chat, machine.usesSavedProjects)
+        if !machine.usesSavedProjects {
+          return (chat, false)
+        }
+        savedRoutedFallback = chat
       }
     }
+    if case let .foreignProject(projectId, _) = chatCommandScopeBySession[trimmed],
+       let chat = rosterProjectsIncludingOlderChats.first(where: { $0.projectId == projectId })?
+         .chats.first(where: { $0.id == trimmed }) {
+      return (chat, false)
+    }
+    // Search live rosters (`!usesSavedProjects` + focused hub roster) BEFORE
+    // saved-copy rosters (`usesSavedProjects` + `restingCloudMachines`) so old
+    // saved copies of moved/resized Cloud chats never shadow live rows.
     if let fleet = machineFleet {
-      for machine in fleet.machines where machine.machineKey != focusedMachineKey {
-        if let chat = find(in: machine.projects) { return (chat, machine.usesSavedProjects) }
-      }
-      for machine in fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
-        if let chat = find(in: machine.projects) { return (chat, true) }
+      for machine in fleet.machines where machine.machineKey != focusedMachineKey && !machine.usesSavedProjects {
+        if let chat = find(in: machine.projects) { return (chat, false) }
       }
     }
     if let chat = find(in: rosterProjectsIncludingOlderChats) {
       return (chat, false)
+    }
+    if let savedRoutedFallback {
+      return (savedRoutedFallback, true)
+    }
+    if let fleet = machineFleet {
+      for machine in fleet.machines where machine.machineKey != focusedMachineKey && machine.usesSavedProjects {
+        if let chat = find(in: machine.projects) { return (chat, true) }
+      }
+      for machine in fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
+        if let chat = find(in: machine.projects) { return (chat, true) }
+      }
     }
     return nil
   }
