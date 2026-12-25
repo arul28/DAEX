@@ -5,7 +5,7 @@ import { safeStorage } from "electron";
 import { isSecureStorageAvailable, isSecureStorageCheckPending } from "../shared/secureStorage";
 import type { Logger } from "../logging/logger";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
-import { createLinearAccountSync, type LinearAccountCredential } from "./linearAccountSync";
+import { createLinearAccountSync, LINEAR_SHARED_WITH_KEY, type LinearAccountCredential } from "./linearAccountSync";
 import type { IntegrationCredentialStorage } from "../account/integrationCredentialStorage";
 import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "./linearAppClient";
 import {
@@ -731,6 +731,10 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       return toAccountCredential(readLocalStoredToken());
     },
     localAccountUserId: () => getCredentialProvenance(MACHINE_TOKEN_KEY).accountUserId,
+    sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
+    setSharedWith: (accountUserId) => accountUserId
+      ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))
+      : deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY),
     hasEnvToken: () => readEnvToken() !== null,
     writeFromAccount: (record, accountUserId) => {
       const provenance = accountProvenance(accountUserId);

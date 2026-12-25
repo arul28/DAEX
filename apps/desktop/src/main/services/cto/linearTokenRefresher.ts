@@ -118,8 +118,11 @@ export function createLinearTokenRefresher(args: {
       args.logger?.info("linear_sync.oauth_refresh_rotated_elsewhere", failure);
       return;
     }
-    // Only the owner of a shared grant may say it is dead everywhere.
-    store.saveRevoked({ publish: options.shared !== null && accountSync.accountTarget()?.userId === options.shared.userId });
+    // Only the computer that made a shared grant may say it is dead everywhere. A copy from the account can be
+    // an old turn: its owner, also another process here, can have a newer one that the account does not have yet.
+    const isCopy = accountSync.localIsFromAccount();
+    if (isCopy) accountSync.refused(refreshToken);
+    store.saveRevoked({ publish: !isCopy && options.shared !== null && accountSync.accountTarget()?.userId === options.shared.userId });
     args.logger?.warn("linear_sync.oauth_refresh_invalid_grant", failure);
   };
 

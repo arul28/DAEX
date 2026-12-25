@@ -4,6 +4,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AccountVaultBridge } from "../../../../desktop/src/main/services/account/accountVaultBridge";
 import {
   createLinearAccountSync,
+  LINEAR_SHARED_WITH_KEY,
   type LinearAccountCredential,
 } from "../../../../desktop/src/main/services/cto/linearAccountSync";
 import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "../../../../desktop/src/main/services/cto/linearAppClient";
@@ -194,6 +195,10 @@ export function createHeadlessLinearCredentialService(args: {
       return readStoredCredential();
     },
     localAccountUserId: () => getCredentialProvenance(tokenKey).accountUserId,
+    sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
+    setSharedWith: (accountUserId) => accountUserId
+      ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))
+      : deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY),
     hasEnvToken: () => envToken("ADE_LINEAR_API", "LINEAR_API_KEY", "ADE_LINEAR_TOKEN", "LINEAR_TOKEN") !== null,
     writeFromAccount: (record, accountUserId) => {
       // Ownership first, so a failed value write cannot leave an account

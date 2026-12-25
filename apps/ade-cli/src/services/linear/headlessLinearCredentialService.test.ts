@@ -427,16 +427,23 @@ describe("headless Linear credential service", () => {
       { state: "the vault lost the item", owner: "other-device" },
       { state: "the session expired", owner: "this-device" },
     ])("does not spend the shared refresh token while $state (it came from $owner)", async ({ state, owner }) => {
-      const { account, items, linear, service, cleanUp } = await setUp(owner);
+      const { account, items, linear, service, allTries, cleanUp } = await setUp(owner);
       try {
         if (state === "the session expired") Object.assign(account, { userId: null, absent: "user_ada" });
         else items.clear();
         await service.ensureFreshToken({ force: true });
         expect(linear).not.toHaveBeenCalled();
         expect(service.getRefreshToken()).toBe("refresh-1");
-        // A connection made here needs nobody's answer.
-        service.setOAuthToken({ accessToken: "access-own", refreshToken: "refresh-own", expiresAt: new Date(Date.now() - 1).toISOString() });
-        account.userId = null;
+        // The account also has a connection made here from its publish on, so that one waits too.
+        const signIn = () => service.setOAuthToken({ accessToken: "access-own", refreshToken: "refresh-own", expiresAt: new Date(Date.now() - 1).toISOString() });
+        account.userId = "user_ada";
+        signIn();
+        await allTries();
+        Object.assign(account, { userId: null, absent: "user_ada" });
+        await service.ensureFreshToken();
+        expect(linear).not.toHaveBeenCalled();
+        // One that no account got needs nobody's answer.
+        signIn();
         await service.ensureFreshToken();
         expect([linear.mock.calls.length, service.getToken()]).toEqual([1, "access-9"]);
       } finally {
@@ -462,6 +469,7 @@ describe("headless Linear credential service", () => {
     it.each([
       { then: "the same account is back", after: { userId: "user_ada" }, keeps: false },
       { then: "another computer signed in meanwhile", after: { userId: "user_ada" }, keeps: true },
+      { then: "the person signs in to Linear again", after: { userId: "user_ada" }, keeps: true },
       { then: "another account signs in", after: { userId: "user_bo" }, keeps: true },
       { then: "it was a sign-out", after: { userId: "user_ada" }, keeps: true },
     ])("a disconnect while the account can't be read, and $then", async ({ then, after, keeps }) => {
@@ -475,20 +483,94 @@ describe("headless Linear credential service", () => {
         service.clearToken();
         await allTries();
         if (then === "another computer signed in meanwhile") save(NEW, connection(2), "other-device");
+        if (then === "the person signs in to Linear again") service.setToken("access-2");
         Object.assign(account, after);
         for (let sync = 0; sync < 2; sync += 1) {
           await service.hydrateFromVault();
           await allTries();
         }
-        expect(service.getToken()).toBe(!keeps ? null : then === "another computer signed in meanwhile" ? "access-2" : "access-1");
-        expect(saved()[1] !== null).toBe(keeps);
+        const isNew = then === "another computer signed in meanwhile" || then === "the person signs in to Linear again";
+        expect(service.getToken()).toBe(!keeps ? null : isNew ? "access-2" : "access-1");
+        expect(saved()[1]?.includes(isNew ? "access-2" : "access-1") ?? false).toBe(keeps);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it("a removal that is tried again leaves what is newer, or another repository's", async () => {
+      const { root, account, items, save, connection, saved, service, allTries, cleanUp } = await setUp();
+      const OTHER = "repo:github.com/acme/other";
+      try {
+        // Another computer signs in between two tries of one disconnect.
+        account.takesRemovals = false;
+        service.clearToken();
+        vi.advanceTimersByTime(3_000);
+        save(NEW, connection(2), "other-device");
+        account.takesRemovals = true;
+        await allTries();
+        expect(saved()[1]).toContain("access-2");
+
+        save(OTHER, connection(3), "other-device");
+        vi.advanceTimersByTime(1_000);
+        account.takesRemovals = false;
+        service.clearToken();
+        await allTries();
+        fs.writeFileSync(path.join(root, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/other.git\n');
+        account.takesRemovals = true;
+        await service.hydrateFromVault();
+        await allTries();
+        expect([saved(), items.get(OTHER)?.value]).toEqual([[null, null], expect.stringContaining("access-3")]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it("a refused copy goes from this computer only, and comes back with the owner's next turn", async () => {
+      const { save, connection, saved, linear, service, cleanUp } = await setUp("this-device");
+      try {
+        vi.advanceTimersByTime(60_000);
+        linear.mockImplementation(async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }));
+        await service.ensureFreshToken({ force: true });
+        await service.hydrateFromVault();
+        expect([linear.mock.calls.length, service.getToken()]).toEqual([1, null]);
+        expect(saved().every((value) => value?.includes("access-1"))).toBe(true);
+        // The other process of this computer had renewed it while the account could not be read.
+        save(NEW, connection(2), "this-device");
+        await service.hydrateFromVault();
+        expect(service.getToken()).toBe("access-2");
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it("keeps the owed removals of two accounts, and knows after a restart whose connection it was", async () => {
+      const { account, saved, save, connection, start, service, allTries, cleanUp } = await setUp();
+      try {
+        service.setToken("lin_ada");
+        await allTries();
+        // Nobody can say whose session it is, in a process that saw no account yet.
+        account.userId = null;
+        start().clearToken();
+        account.userId = "user_bo";
+        account.takesRemovals = false;
+        service.setToken("lin_bo");
+        service.clearToken();
+        await allTries();
+        Object.assign(account, { userId: "user_ada", takesRemovals: true });
+        const restarted = start();
+        await restarted.hydrateFromVault();
+        await allTries();
+        expect([restarted.getToken(), saved()]).toEqual([null, [null, null]]);
+        save(NEW, connection(2), "other-device");
+        await restarted.hydrateFromVault();
+        expect(restarted.getToken()).toBe("access-2");
       } finally {
         cleanUp();
       }
     });
 
     it("a restart does not undo a disconnect that the account and the drive did not take", async () => {
-      const { root, home, account, saved, start, service, allTries, cleanUp } = await setUp();
+      const { root, home, account, linear, saved, start, service, allTries, cleanUp } = await setUp("this-device");
       try {
         fs.renameSync(root, `${root}-away`);
         account.takesRemovals = false;
@@ -504,6 +586,9 @@ describe("headless Linear credential service", () => {
 
         fs.renameSync(`${root}-away`, root);
         account.takesRemovals = true;
+        // A Linear request comes before the first sync. A renewal now would look like a new sign-in.
+        await restarted.ensureFreshToken({ force: true });
+        expect(linear).not.toHaveBeenCalled();
         await restarted.hydrateFromVault();
         await allTries();
         expect([restarted.getToken(), start().getToken(), saved()]).toEqual([null, null, [null, null]]);

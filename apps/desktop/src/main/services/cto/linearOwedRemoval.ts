@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { findProjectHome } from "../projects/projectHome";
 import { isRecord, isEnoentError } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
 
-const FILE = "linear-owed-removal.json";
+/** One file for each account, so the disconnect of one account never replaces that of another. */
+const fileName = (userId: string): string =>
+  `linear-owed-removal.${createHash("sha256").update(userId).digest("hex").slice(0, 16)}.json`;
 
 /** A disconnect that the account has not taken yet. It never holds the connection itself. */
 export type LinearOwedRemoval = {
@@ -30,18 +33,20 @@ function decode(raw: string): LinearOwedRemoval | null {
  * and the brain share it. Without that folder it is only in memory.
  */
 export function createLinearOwedRemoval(args: { projectRoot: string; onFailure: (operation: string, detail: unknown) => void }) {
-  /** The one that the disk did not take. */
-  let unsaved: LinearOwedRemoval | null = null;
-  const filePath = (): string | null => {
+  /** Those that the disk did not take, by account. */
+  const unsaved = new Map<string, LinearOwedRemoval>();
+  const filePath = (userId: string): string | null => {
     const home = findProjectHome(args.projectRoot);
-    return home && path.join(home, FILE);
+    return home && path.join(home, fileName(userId));
   };
 
-  const read = (): LinearOwedRemoval | null => {
-    const file = unsaved ? null : filePath();
-    if (!file) return unsaved;
+  const read = (userId: string): LinearOwedRemoval | null => {
+    const kept = unsaved.get(userId);
+    const file = kept ? null : filePath(userId);
+    if (!file) return kept ?? null;
     try {
-      return decode(fs.readFileSync(file, "utf8"));
+      const owed = decode(fs.readFileSync(file, "utf8"));
+      return owed?.userId === userId ? owed : null;
     } catch (error) {
       if (!isEnoentError(error)) args.onFailure("owed_removal_read", error);
       return null;
@@ -51,21 +56,21 @@ export function createLinearOwedRemoval(args: { projectRoot: string; onFailure: 
   return {
     read,
     save(owed: LinearOwedRemoval): void {
-      unsaved = owed;
-      const file = filePath();
+      unsaved.set(owed.userId, owed);
+      const file = filePath(owed.userId);
       if (!file) return;
       try {
         writeFileAtomic(file, `${JSON.stringify({ v: 1, ...owed })}\n`, { mode: 0o600 });
-        unsaved = null;
+        unsaved.delete(owed.userId);
       } catch (error) {
         args.onFailure("owed_removal_save", error);
       }
     },
     /** With `done`, only that one: another process can have saved a later one. */
-    clear(done?: LinearOwedRemoval): void {
-      if (done && read()?.askedAt !== done.askedAt) return;
-      unsaved = null;
-      const file = filePath();
+    clear(userId: string, done?: LinearOwedRemoval): void {
+      if (done && read(userId)?.askedAt !== done.askedAt) return;
+      unsaved.delete(userId);
+      const file = filePath(userId);
       if (!file) return;
       try {
         fs.rmSync(file, { force: true });
