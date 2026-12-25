@@ -34,10 +34,14 @@ const guardProfile = path.join(here, "guard.sb");
 const activeChildren = new Set();
 const activeCleanups = new Set();
 
+function isParentEscape(rel) {
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || rel.startsWith("../") || path.isAbsolute(rel);
+}
+
 function isWithinDir(targetPath, rootDir) {
   const norm = (p) => (isWin ? p.toLowerCase() : p);
   const rel = path.relative(norm(rootDir), norm(targetPath));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || !isParentEscape(rel);
 }
 
 function usage() {
@@ -120,7 +124,7 @@ function assertContainedPath(rootDir, targetPath, label) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
   const rel = path.relative(resolvedRoot, resolvedTarget);
-  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (!rel || rel === "." || isParentEscape(rel)) {
     throw new Error(`Refusing ${label} outside ${resolvedRoot}: ${resolvedTarget}`);
   }
   if (fs.existsSync(resolvedRoot)) {
@@ -145,7 +149,7 @@ function assertContainedPath(rootDir, targetPath, label) {
     if (deepestExisting !== resolvedRoot) {
       const realDeepest = realPathNative(deepestExisting);
       const realRel = path.relative(realRoot, realDeepest);
-      if (!realRel || realRel === "." || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      if (!realRel || realRel === "." || isParentEscape(realRel)) {
         throw new Error(`Refusing ${label} resolving outside ${realRoot}: ${realDeepest}`);
       }
     }

@@ -140,6 +140,7 @@ const VALUE_FLAGS = new Set([
   "--tab", "--tab-id", "--session", "--lane", "--lane-id", "--in", "--at", "--every",
   "--cron", "--lifetime", "--machine", "--target", "--path", "--project-root", "--cwd",
   "--socket", "--state", "--steps", "--timeout-ms", "--network-idle-ms",
+  "--device", "--udid", "--max-steps",
 ]);
 
 /** Real CLI help detection: `daex help ...` or a top-level `--help`/`-h` flag (never after `--` or inside a flag value). */
@@ -156,17 +157,25 @@ function isHelpRequest(args) {
   return false;
 }
 
-function extractFirstPositional(args) {
+function extractPositionals(args) {
+  const out = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--") return args[i + 1] ?? "";
+    if (a === "--") {
+      out.push(...args.slice(i + 1));
+      break;
+    }
     if (a.startsWith("-")) {
       if (!a.includes("=") && VALUE_FLAGS.has(a)) i++;
       continue;
     }
-    return a;
+    out.push(a);
   }
-  return "";
+  return out;
+}
+
+function extractFirstPositional(args) {
+  return extractPositionals(args)[0] ?? "";
 }
 
 function readOptionValue(args, names) {
@@ -703,17 +712,30 @@ try {
 
       if (sub === "do") {
         const actionOpt = readCliValueNotFlag(rest, ["--action", "--op", "--cmd"]);
-        const firstPos = extractFirstPositional(rest);
-        const doGoal = String(actionOpt ?? firstPos ?? "").trim();
+        const positionals = extractPositionals(rest);
+        // Mirror real CLI `parseCuaGoal` (`apps/ade-cli/src/lib/cliCua.ts`): accept at most one positional goal argument
+        if (positionals.length > 1 || (!actionOpt && positionals.length === 0)) {
+          saveState(state);
+          stderrToWrite = 'Error: Use do "<goal>" [--max-steps 1..32] [--no-replay].\n';
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_do_goal_arity", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+        const rawDoGoal = String(actionOpt ?? positionals[0] ?? "").trim();
+        const trailingVerifyMatch = /,?\s+(?:and|then)\s+(?:then\s+)?((?:verify|check|confirm|wait|see)\b[\s\S]*)$/i.exec(rawDoGoal);
+        const trailingVerifyClause = trailingVerifyMatch ? trailingVerifyMatch[1].replace(/[.!?]+$/, "").trim() : "";
+        const doGoal = rawDoGoal
+          .replace(/^please\s+/i, "")
+          .replace(/,?\s+(?:and|then)\s+(?:then\s+)?(?:verify|check|confirm|wait|see)\b[\s\S]*$/i, "")
+          .replace(/[.!?]+$/, "")
+          .trim();
         const doVerb = (doGoal.split(/\s+/)[0] ?? "").toLowerCase();
         const doGoalRest = doGoal.slice(doVerb.length).trim();
-        const posArgs = rest.filter((a) => !a.startsWith("-"));
-        const effectiveGoalTarget = doGoalRest || (posArgs.length >= 2 ? posArgs.slice(1).join(" ").trim() : "");
-        const isNeg = cliNeg
-          || /(?:gone|hidden|absent|not[-_]?visible)/i.test(doVerb)
-          || /\b(?:not|don['’]?t|do\s+not|never|skip|cancel|avoid|without|gone|hidden|absent|disappear(?:ed)?|not[-_\s]?visible)\b/i.test(doGoal);
+        const negativeWordsRe = /\b(?:not|don['’]?t|do\s+not|never|skip|cancel|avoid|without|gone|hidden|absent|disappear(?:ed)?|not[-_\s]?visible)\b/i;
+        const isNeg = cliNeg || /(?:gone|hidden|absent|not[-_]?visible)/i.test(doVerb) || negativeWordsRe.test(doGoal);
         const isExactSignInTarget = (raw) => {
           const s = stripOuterQuotes(raw)
+            .replace(/[.!?]+$/, "")
             .replace(/^(?:on|to|for)\s+/i, "")
             .replace(/^the\s+/i, "")
             .replace(/^(?:element|button|control|label|text)\s+/i, "")
@@ -722,6 +744,13 @@ try {
           const strippedPref = s.replace(/^(?:label|text|name|title|id|ref|handle|identifier)\s*[:=]\s*/i, "").replace(/^#/, "");
           return /^(?:sign\s*in|el_1)$/i.test(stripOuterQuotes(strippedPref));
         };
+        const cleanHomeGoalTarget = (raw) => raw
+          .replace(/[.!?]+$/, "")
+          .replace(/^(?:for|that|on|to)\s+/i, "")
+          .replace(/^the\s+/i, "")
+          .replace(/^(?:element|heading|label|text|button|screen)\s+/i, "")
+          .replace(/\s+(?:is\s+visible|appears?|screen)$/i, "")
+          .trim();
         const hasAnyQueryField = Object.entries(query).some(([k, v]) => k !== "exact" && k !== "role" && v != null && String(v).trim() !== "");
         const queryMatchesSignIn = () => {
           const vals = [
@@ -734,19 +763,28 @@ try {
           isExactSignInTarget(doGoal)
           || (
             /^(?:tap|tap-element|tap_element|click|press|open)$/.test(doVerb)
-            && (hasAnyQueryField ? queryMatchesSignIn() : isExactSignInTarget(effectiveGoalTarget))
+            && (hasAnyQueryField ? queryMatchesSignIn() : isExactSignInTarget(doGoalRest))
           )
         );
         if (isSignInTap) {
           state.kv.screen = "home";
-          dynamicStdout = JSON.stringify({ ok: true, tapped: "Sign In", done: true });
+          if (trailingVerifyClause && !cliNeg && !negativeWordsRe.test(trailingVerifyClause)) {
+            const tvVerb = (trailingVerifyClause.split(/\s+/)[0] ?? "").toLowerCase();
+            const tvTarget = cleanHomeGoalTarget(trailingVerifyClause.slice(tvVerb.length).trim());
+            if (tvTarget && (matchesCase07HomeField("label", tvTarget) || matchesCase07HomeField("id", tvTarget))) {
+              state.kv.verifiedHome = "true";
+            }
+          }
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            tapped: "Sign In",
+            done: true,
+            ...(state.kv.verifiedHome === "true"
+              ? { foreground: "com.daex.ios", elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }] }
+              : {}),
+          });
         } else if (state.kv.screen === "home") {
-          const cleanedGoalTarget = effectiveGoalTarget
-            .replace(/^(?:for|that|on|to)\s+/i, "")
-            .replace(/^the\s+/i, "")
-            .replace(/^(?:element|heading|label|text|button|screen)\s+/i, "")
-            .replace(/\s+(?:is\s+visible|appears?|screen)$/i, "")
-            .trim();
+          const cleanedGoalTarget = cleanHomeGoalTarget(doGoalRest);
           const goalTargetsHome = Boolean(cleanedGoalTarget)
             && (matchesCase07HomeField("label", cleanedGoalTarget) || matchesCase07HomeField("id", cleanedGoalTarget));
           if (!isNeg && screenObsRe.test(doVerb) && (!hasAnyQueryField || matchesCase07HomeQuery(query))) {
@@ -855,7 +893,43 @@ try {
           "session-list",
           "chat-pane",
         ]);
+        const CASE08_ARIA_LABELS = new Set([
+          "work",
+          "work tab",
+          "work pane",
+          "active lanes",
+          "lanes",
+          "prs",
+          "pull requests",
+          "mock-session-claude-1",
+        ]);
         const CASE08_KNOWN_HANDLES = new Set(["obs-eval-work-1"]);
+        const splitCssSelectorList = (rawSel) => {
+          const parts = [];
+          let cur = "";
+          let bracketDepth = 0;
+          let quote = null;
+          for (let i = 0; i < rawSel.length; i++) {
+            const ch = rawSel[i];
+            if (quote) {
+              cur += ch;
+              if (ch === "\\" && i + 1 < rawSel.length) { cur += rawSel[++i]; continue; }
+              if (ch === quote) quote = null;
+              continue;
+            }
+            if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+            if (ch === "[") { bracketDepth++; cur += ch; continue; }
+            if (ch === "]") { bracketDepth = Math.max(0, bracketDepth - 1); cur += ch; continue; }
+            if (ch === "," && bracketDepth === 0) {
+              parts.push(cur);
+              cur = "";
+              continue;
+            }
+            cur += ch;
+          }
+          parts.push(cur);
+          return parts;
+        };
         const matchesHydratedWorkText = (val) => {
           const t = stripOuterQuotes(val).toLowerCase();
           if (!t || t.length < 2) return false;
@@ -869,7 +943,8 @@ try {
             return false;
           }
           if (/\b(?:starting\s+daex|starting|splash|loading|spinner)\b/i.test(s)) return false;
-          const strippedRootPrefix = s.replace(/^(?:(?:body|div#root|#root)\s*[> ]?\s*)+/, "");
+          // Require a real CSS descendant/child combinator after `#root` / `body` (rejects `#rootmain`)
+          const strippedRootPrefix = s.replace(/^(?:(?:body|div#root|#root)(?:\s*>\s*|\s+))+/, "");
           if (/^(?:main|nav|aside|\[role=['"]?(?:main|tablist|navigation)['"]?\])$/.test(strippedRootPrefix)) {
             return true;
           }
@@ -879,14 +954,14 @@ try {
           }
           const ariaAttr = /^(?:[a-z]+\s*)?\[aria-label=['"]?([^'"\]]+)['"]?\]$/.exec(strippedRootPrefix);
           if (ariaAttr) {
-            return matchesHydratedWorkText(ariaAttr[1]);
+            return CASE08_ARIA_LABELS.has(ariaAttr[1].trim().replace(/\s+/g, " "));
           }
           return /^(?:(?:div|section|main|aside|nav)\s*)?[.#](?:work-pane|work-view|work-tab|lanes-list|active-lanes|prs-tab|chat-pane)$/.test(strippedRootPrefix);
         };
         const matchesHydratedWorkTestId = (val) => CASE08_TEST_IDS.has(stripOuterQuotes(val).toLowerCase());
 
         const textOk = textMatch ? matchesHydratedWorkText(textMatch) : null;
-        const selOk = selector ? matchesHydratedWorkSelector(selector) : null;
+        const selOk = selector ? splitCssSelectorList(selector).every(matchesHydratedWorkSelector) : null;
         const tidOk = testId ? matchesHydratedWorkTestId(testId) : null;
         const handleOk = handle ? CASE08_KNOWN_HANDLES.has(stripOuterQuotes(handle).toLowerCase()) : null;
 

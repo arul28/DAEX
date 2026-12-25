@@ -238,8 +238,8 @@ function parseSleepTokenSeconds(token) {
   return val;
 }
 
-const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
-const SLEEP_PREFIX_ARGS = String.raw`(?:(?:-(?:[uCSg]|-[a-zA-Z-]+)\s+(?!(?:sleep|start-sleep)\b)\S+|-\S+|[A-Za-z_]\w*=\S*)\s+)*`;
+const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|nohup|nice|time)\s+|\bcommand\s+(?!(?:-\S*\s+)*-[a-zA-Z]*[vV]\b)|\btimeout\s+(?:-\S+\s+(?:\d+[smhd]?\s+(?=\d))?)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
+const SLEEP_PREFIX_ARGS = String.raw`(?:(?:-(?:[uCSgn]|-[a-zA-Z-]+)\s+(?!(?:sleep|start-sleep)\b|-|[A-Za-z_]\w*=)\S+|-\S+|[A-Za-z_]\w*=\S*)\s+)*`;
 const EXEC_SLEEP_CMD_RE = new RegExp(
   `${SLEEP_BOUNDARY}${SLEEP_PREFIX_ARGS}(?:[\\w.~\\\\:-]*[\\\\/])*(?:sleep|start-sleep)(?=$|[\\s;&|)'"\\x60])|::sleep\\s*\\(`,
   "i",
@@ -289,7 +289,7 @@ function hasExecutableSleep(execCmd) {
  */
 export function hasSleepPollingLoop(execCmd) {
   const s = String(execCmd ?? "");
-  const loopPrefix = String.raw`(?:^|[;&|({\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+|(?:^|[;&|({\n])\s*(?:!|time)\s+|\s-[a-z]*c(?:ommand)?\s+["']|\beval\s+["'])\s*`;
+  const loopPrefix = String.raw`(?:^|[;&|(){}\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+|(?:^|[;&|({\n])\s*(?:!|time)\s+|\s-[a-z]*c(?:ommand)?\s+["']|\beval\s+["'])\s*`;
   // 1. PowerShell `do { ... } while/until (...)`
   const doLoopRe = new RegExp(`${loopPrefix}do\\s*\\{`, "gi");
   for (const m of s.matchAll(doLoopRe)) {
