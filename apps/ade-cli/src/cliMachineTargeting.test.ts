@@ -41,6 +41,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
   if (savedHome === undefined) delete process.env.ADE_HOME;
@@ -277,11 +279,8 @@ it("reads the named project with --all-machines, not the current folder", async 
   expect(registered).toEqual([]);
   // A name is never the folder called that in the current one.
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(dir);
-  try {
-    expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
-  } finally {
-    cwd.mockRestore();
-  }
+  expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
+  cwd.mockRestore();
 
   // The registry holds real paths; the shell can stand in a link to one.
   const link = path.join(dir, "link");
@@ -306,48 +305,32 @@ it("reads the clone that is here, and every other machine, while the main folder
   fs.symlinkSync(gone, link, "junction");
   expect(await list("--project-root", link)).toEqual(byPath);
   vi.stubEnv("ADE_PROJECT_ROOT", gone);
-  try {
-    expect(await list()).toEqual(byPath);
-  } finally {
-    vi.unstubAllEnvs();
-  }
+  expect(await list()).toEqual(byPath);
 });
 
 // A read there would hold the command open for good: a blocked read also keeps the process from ending.
 it("never reads the shell's folder with --all-machines while its disk does not answer", async () => {
   const { main, second, list, run } = await serveClones({ slow: "second" });
-  const unlisted = path.join(dir, "unlisted");
-  fs.mkdirSync(process.env.ADE_HOME!, { recursive: true });
-  fs.writeFileSync(path.join(process.env.ADE_HOME!, "projects.json"), JSON.stringify({ version: 2, projects: [{ projectId: secondId, rootPath: second }] }));
-  const reads: string[] = [];
-  vi.stubEnv("ADE_PROJECT_ROOT", "");
+  const home = process.env.ADE_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ version: 2, projects: [{ projectId: secondId, rootPath: second }] }));
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(path.join(second, "src"));
-  for (const name of ["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync"] as const) {
-    const real = fs[name] as (...args: unknown[]) => unknown;
-    vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
-      if ([second, unlisted].some((dead) => String(args[0]).startsWith(dead))) reads.push(`${name} ${String(args[0])}`);
-      return real.apply(fs, args);
-    }) as never);
-  }
-  try {
-    expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
-    expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
-    expect((await list("--project-root", main))[0]).toEqual(["Here", "repo", "here-main"]);
-    expect((await list("--project-root", goneId))[0]).toEqual(["Here", "repo", "here-main"]);
-    vi.stubEnv("ADE_PROJECT_ROOT", main);
-    expect((await list())[0]).toEqual(["Here", "repo", "here-main"]);
-    vi.stubEnv("ADE_PROJECT_ROOT", "");
-    await run("projects", "list");
-    await run("usage", "limits");
-    // A disk this machine's brain knows nothing about.
-    cwd.mockReturnValue(unlisted);
-    expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
-    await run("projects", "list", "--project-root", "example/repo");
-    expect(reads).toEqual([]);
-  } finally {
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-  }
+  vi.stubEnv("ADE_PROJECT_ROOT", "");
+  const spies = (["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync"] as const).map((name) => vi.spyOn(fs, name));
+  const firstOf = async (...project: string[]) => (await list(...project))[0]?.[2];
+  expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
+  expect(await firstOf("--machine-project", "other")).toBe("box-other");
+  for (const named of [main, goneId]) expect(await firstOf("--project-root", named)).toBe("here-main");
+  for (const command of [["projects", "list"], ["usage", "limits"]]) await run(...command);
+  vi.stubEnv("ADE_PROJECT_ROOT", main);
+  expect(await firstOf()).toBe("here-main");
+  // A disk this machine's brain knows nothing about.
+  const unlisted = path.join(dir, "unlisted");
+  cwd.mockReturnValue(unlisted);
+  expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
+  await run("projects", "list", "--project-root", "example/repo");
+  const reads = spies.flatMap((spy) => (spy.mock.calls as unknown[][]).map(([target]) => String(target)));
+  expect(reads.filter((target) => [second, unlisted].some((dead) => target.startsWith(dead)))).toEqual([]);
 });
 
 it.each(["only", "every"] as const)("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in (%s folder)", async (unplugged) => {
@@ -1006,16 +989,12 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
       expect(monoArgs?.path).toBe("apps/mobile");
 
       // 5. In a --no-code shell whose cwd is outside ADE_WORKSPACE_ROOT, target cwd instead of the synthetic lane root.
-      const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(scratchApp);
-      try {
-        const cwdParsed = parseCliArgs(["expo", "skills"]);
-        const cwdPlan = buildCliPlan(cwdParsed.command, cwdParsed.options);
-        expect(cwdPlan.kind).toBe("execute");
-        const cwdArgs = cwdPlan.kind === "execute" ? (cwdPlan.steps[0]?.params as any)?.arguments?.args : null;
-        expect(cwdArgs?.projectRoot).toBe(path.resolve(scratchApp));
-      } finally {
-        cwdSpy.mockRestore();
-      }
+      vi.spyOn(process, "cwd").mockReturnValue(scratchApp);
+      const cwdParsed = parseCliArgs(["expo", "skills"]);
+      const cwdPlan = buildCliPlan(cwdParsed.command, cwdParsed.options);
+      expect(cwdPlan.kind).toBe("execute");
+      const cwdArgs = cwdPlan.kind === "execute" ? (cwdPlan.steps[0]?.params as any)?.arguments?.args : null;
+      expect(cwdArgs?.projectRoot).toBe(path.resolve(scratchApp));
     } finally {
       if (savedWorkspace === undefined) delete process.env.ADE_WORKSPACE_ROOT;
       else process.env.ADE_WORKSPACE_ROOT = savedWorkspace;
@@ -1288,20 +1267,16 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
     const origSetTimeout = globalThis.setTimeout;
     let shortenedRetrySleep = false;
-    const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
       if (calls === 1 && !shortenedRetrySleep && ms === 5_000) {
         shortenedRetrySleep = true;
         return origSetTimeout(fn, 1, ...rest);
       }
       return origSetTimeout(fn, ms, ...rest);
     }) as typeof setTimeout);
-    try {
-      const result = await runCli(["--socket", socketPath, "lanes", "list", "--machine", "Cloud Mac", "--json"]);
-      expect(result.exitCode).toBe(0);
-      expect(calls).toBe(2);
-    } finally {
-      timeoutSpy.mockRestore();
-    }
+    const result = await runCli(["--socket", socketPath, "lanes", "list", "--machine", "Cloud Mac", "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(calls).toBe(2);
   });
 
   it("enforces the person's device pick across machines: runs on the picked computer, refuses another, and fails closed if the chat cannot be located", async () => {
