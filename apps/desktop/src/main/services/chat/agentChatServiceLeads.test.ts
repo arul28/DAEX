@@ -337,7 +337,7 @@ describe("DAEX Leads runtime contracts", () => {
     mockClaudeReplies([
       async function* () { yield "Working on it."; endSilently(); },
       "Step one is through.",
-      async function* () { yield "Queued step two."; endSilently(); yield "Noted."; },
+      async function* () { yield "Queued step two."; service.postLeadUserUpdate({ sessionId: leadId, text: "Step one shipped." }); endSilently(); yield "Noted."; },
       "Everything passes.",
       async function* () { yield `The mission is done. ${"Every check passes on the final build. ".repeat(6)}`; endSilently(); },
     ]);
@@ -355,7 +355,8 @@ describe("DAEX Leads runtime contracts", () => {
     await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(2), { timeout: 5_000 });
     expect(outcomes[1]).toEqual({ silent: true });
     const quietDone = eventsOf(events, leadId, "done")[1];
-    expect(quietDone.quiet).toBe(true);
+    // An update shows and is news; it does not bring back the routine text around it.
+    expect(quietDone).toMatchObject({ quiet: true, leadUpdated: true });
     const wakeTexts = eventsOf(events, leadId, "text").filter((event) => event.turnId === quietDone.turnId);
     expect(wakeTexts.find((event) => event.text.includes("Noted."))?.metadata?.leadInternal).toBe(true);
     // History merges the live ring with the file by payload: nothing may show twice.

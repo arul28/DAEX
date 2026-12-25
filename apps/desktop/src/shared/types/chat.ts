@@ -2435,6 +2435,12 @@ export type AgentChatEvent =
        */
       quiet?: true;
       /**
+       * On a `quiet` end of a Lead's turn that posted an update to the person
+       * (`leadUserUpdate`): the rest of the turn stays hidden, and the end is
+       * still news.
+       */
+      leadUpdated?: true;
+      /**
        * Stamped by the brain when the chat is a subagent another chat spawned
        * (`spawnKind: "subagent"`). The completion chime skips it unless the
        * person has it open.

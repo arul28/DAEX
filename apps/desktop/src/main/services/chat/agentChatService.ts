@@ -6937,8 +6937,10 @@ type ReconstructionSectionSpan = {
 type LeadWakeTurn = {
   /** The Lead ended this turn with no reply: its later events are internal and its `done` is quiet. */
   silent: boolean;
-  /** An explicit user update, an error or a card already reached the person, so the end is not quiet. */
+  /** An error or a card already reached the person, so the end is not quiet. */
   surfaced: boolean;
+  /** An explicit user update reached the person: it shows, and the end still tells them, even when the rest is hidden. */
+  updated?: boolean;
   /** Characters of normal reply text written in this turn. */
   replyChars: number;
 };
@@ -33703,6 +33705,7 @@ export function createAgentChatService(args: {
         decoratedEvent = {
           ...decoratedEvent,
           ...(quiet ? { quiet: true as const } : {}),
+          ...(leadQuietDone && leadWake?.updated ? { leadUpdated: true as const } : {}),
           ...(subagent ? { subagent: true as const } : {}),
         };
       }
@@ -67851,7 +67854,7 @@ export function createAgentChatService(args: {
     // What the turn wrote before the update stands before it.
     flushBufferedReasoning(managed);
     flushBufferedText(managed, "interleave");
-    if (managed.leadWakeTurn) managed.leadWakeTurn.surfaced = true;
+    if (managed.leadWakeTurn) managed.leadWakeTurn.updated = true;
     const turnId = activeTurnIdForManaged(managed);
     commitChatEvent(managed, {
       type: "text",

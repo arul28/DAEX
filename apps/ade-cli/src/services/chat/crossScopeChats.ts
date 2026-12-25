@@ -273,7 +273,7 @@ const CLOUD_QUEUE_ASK_WINDOW_MS = CLOUD_CHAT_MESSAGE_PRUNE_MS;
 const CLOUD_QUEUE_REQUEST_MAX_MS = 15_000;
 /** How long the person waits for an answer to a card on another machine to be taken there. */
 const CARD_ANSWER_MAX_MS = 45_000;
-/** How long the child's machine holds that answer's reply: one still running then was taken. */
+/** How long the child's machine holds that answer's reply: one still running then is `pending`. */
 const CARD_ANSWER_TAKEN_MS = 10_000;
 /** How long a queued same-machine delivery may keep a cloud computer awake. */
 const LOCAL_DELIVERY_HOLD_MS = 10 * 60_000;
@@ -1146,6 +1146,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return "delivered";
   };
 
+  /** Answers their agent has not taken or refused yet. The same card answered again waits for the first one. */
+  const cardAnswersRunning = new Map<string, Promise<"delivered">>();
+
   /** The person's answer to a card of a child here, given in its parent on another machine. */
   const acceptRemoteCardAnswer = async (record: Record<string, unknown>): Promise<ExternalWakeDeliveryResult> => {
     const answer = readRemoteCardAnswer(record.cardAnswer);
@@ -1158,14 +1161,21 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     const located = await locateChat(answer.childSessionId, { boot: false });
     if (!located?.runtime.agentChatService) return "parent_gone";
-    const responding = located.runtime.agentChatService.respondToInput({
-      ...answer.response,
-      sessionId: answer.childSessionId,
-      itemId: answer.childItemId,
-    });
+    const key = `${answer.childSessionId}\0${answer.childItemId}`;
+    let responding = cardAnswersRunning.get(key);
+    if (!responding) {
+      responding = located.runtime.agentChatService.respondToInput({
+        ...answer.response,
+        sessionId: answer.childSessionId,
+        itemId: answer.childItemId,
+      }).then(() => "delivered" as const);
+      cardAnswersRunning.set(key, responding);
+      const settled = () => { cardAnswersRunning.delete(key); };
+      responding.then(settled, settled);
+    }
     try {
-      await answerWithin<unknown>(responding, CARD_ANSWER_TAKEN_MS, () => null);
-      return "delivered";
+      // Still running is not taken: the agent can refuse it yet, so the parent keeps the card open.
+      return await answerWithin<ExternalWakeDeliveryResult>(responding, CARD_ANSWER_TAKEN_MS, () => "pending");
     } catch (error) {
       if (isChildCardNotWaitingError(error)) return "parent_gone";
       throw error;
@@ -1202,6 +1212,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (result === "parent_gone") {
       activeMirroredCards.delete(key);
       throw new ChildCardNotWaitingError();
+    }
+    if (result === "pending") {
+      throw new Error(`That chat on ${where} has not confirmed your answer yet. This card closes when it does. If it stays open, answer again.`);
     }
     throw new Error(`${BRAND.NAME} couldn't give your answer to that chat on ${where}. Try again, or open the chat to answer there.`);
   };

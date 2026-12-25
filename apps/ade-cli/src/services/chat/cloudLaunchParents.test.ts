@@ -169,6 +169,25 @@ it("a question on the cloud computer opens in the parent, is answered there, and
 
   const answer = { childProjectRoot: "", childSessionId: LAUNCH, childItemId: "ask-1", response: { sessionId: PARENT, itemId: "mirrored", answers: { q: "main" } } };
   await expect(here.service.router.respondToExternalChildPendingInput!({ ...answer, unattributed: true })).rejects.toThrow(/Only the person/);
+  // An agent that is slow to take the answer can still refuse it: the card stays, and a second try joins the first.
+  let refuse!: (error: Error) => void;
+  cloud.chat.respondToInput.mockImplementationOnce(() => new Promise<never>((_resolve, reject) => { refuse = reject; }));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const slow = expect(here.service.router.respondToExternalChildPendingInput!(answer)).rejects.toThrow(/not confirmed your answer yet/);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await slow;
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1);
+  const again = expect(here.service.router.respondToExternalChildPendingInput!(answer)).rejects.toThrow(/refused it/);
+  await new Promise((resolve) => setImmediate(resolve));
+  refuse(new Error("The agent refused it."));
+  await again;
+  expect(cloud.chat.respondToInput).toHaveBeenCalledTimes(1);
+  cloud.chat.respondToInput.mockClear();
+
   await here.service.router.respondToExternalChildPendingInput!(answer);
   expect(cloud.chat.respondToInput.mock.calls).toEqual([[{ sessionId: LAUNCH, itemId: "ask-1", answers: { q: "main" } }]]);
   // Nobody but the brain that started the chat may answer for the person.
