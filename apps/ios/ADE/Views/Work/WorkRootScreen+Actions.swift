@@ -1096,24 +1096,7 @@ extension WorkRootListScreen {
     clearWokeMarkerOnVisit(session)
     ChatOpenCloseTiming.openTapped(sessionId: session.id)
     // A row from another machine opens through that machine.
-    let remoteChat: WorkChatCrossProjectContext? = {
-      guard let parsed = workParseRemoteLaneId(session.laneId) else { return nil }
-      if let remote = syncService.remoteMachineChat(sessionId: session.id) {
-        return WorkChatCrossProjectContext(remote: remote)
-      }
-      if let location = syncService.fleetChatLocation(
-        sessionId: session.id,
-        preferredMachineKey: parsed.machineKey
-      ), location.machineKey != syncService.focusedMachineKey {
-        return WorkChatCrossProjectContext(
-          projectId: location.projectId,
-          projectRootPath: location.rootPath?.isEmpty == false ? location.rootPath : nil,
-          displayName: "",
-          machineKey: location.machineKey
-        )
-      }
-      return syncService.focusedMachineOtherCheckoutChat(sessionId: session.id).map(WorkChatCrossProjectContext.init(remote:))
-    }()
+    let remoteChat = syncService.otherCheckoutChatContext(sessionId: session.id, laneId: session.laneId)
     Task { @MainActor in
       await push(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
       navigationMutationPending = false
@@ -1187,25 +1170,7 @@ extension WorkRootListScreen {
     // parent on another machine / resting cloud computer) opens through that
     // machine, falling back to `machineFleet` when the chat isn't in the open
     // project's `workListRemoteChats`.
-    let remoteChat: WorkChatCrossProjectContext? = {
-      guard let laneId = request.laneId, let parsed = workParseRemoteLaneId(laneId) else { return nil }
-      if let remote = syncService.remoteMachineChat(sessionId: request.sessionId) {
-        return WorkChatCrossProjectContext(remote: remote)
-      }
-      if let location = syncService.fleetChatLocation(
-        sessionId: request.sessionId,
-        preferredMachineKey: parsed.machineKey
-      ), location.machineKey != syncService.focusedMachineKey {
-        return WorkChatCrossProjectContext(
-          projectId: location.projectId,
-          projectRootPath: location.rootPath?.isEmpty == false ? location.rootPath : nil,
-          displayName: "",
-          machineKey: location.machineKey
-        )
-      }
-      return syncService.focusedMachineOtherCheckoutChat(sessionId: request.sessionId)
-        .map(WorkChatCrossProjectContext.init(remote:))
-    }()
+    let remoteChat = syncService.otherCheckoutChatContext(sessionId: request.sessionId, laneId: request.laneId)
     // A link to the chat already on screen is where the person is: opened
     // again, it would load again. One whose row this phone does not have is
     // opened, since its page may be saying that it can't be found.

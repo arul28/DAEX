@@ -656,7 +656,9 @@ host was reached.
   inside a single project so steady-state `roster_delta` pushes suppress
   background preview/timestamp churn while still delivering turn-state and
   attention transitions for Activity and widgets; returning to the Hub clears
-  `focusProjectId` with `sinceSeq` to catch up in one delta. Fleet sockets
+  `focusProjectId` with `sinceSeq` to catch up in one delta. It is also left out
+  while the computer has another checkout of the open repository, whose rows the
+  Work and Lanes tabs list too. Fleet sockets
   declare `commandRoutingGroupsV1`, send `commandRoutingDigest`, pipeline
   `roster_subscribe`, and cap concurrent cellular dials (2 concurrent, across
   initial connects and retries) so foreground resume does not starve the focused

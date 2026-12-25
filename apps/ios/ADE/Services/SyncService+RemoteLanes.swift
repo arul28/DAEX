@@ -125,13 +125,21 @@ final class SyncLaneCheckouts: @unchecked Sendable {
     defer { lock.unlock() }
     return projectIds[laneId]
   }
+
+  /// An account left: its lanes and projects are not the next one's.
+  func clear() {
+    lock.lock()
+    defer { lock.unlock() }
+    projectIds.removeAll()
+  }
 }
 
 /// The checkout of `target.machineKey` a command for its lanes goes to.
 ///
-/// The checkout that holds a named lane wins, then the one the caller named
-/// (`namedProjectId`), then the first, which is the machine's main one. Two
-/// lanes of two checkouts throw: no one project can serve them.
+/// The one the caller named (`namedProjectId`) wins when it holds every lane:
+/// two clones can hold a lane with the same id. Then the checkout that holds a
+/// lane, then the named one, then the first, which is the machine's main one.
+/// Two lanes of two checkouts throw: no one project can serve them.
 /// `openProjectHolds` is for the focused machine, whose open project is not in
 /// `checkouts`: a lane of it answers nil, and there is no fallback, because an
 /// unknown lane there is the open project's.
@@ -142,6 +150,8 @@ func syncLaneCheckout(
   answeredBy: (String) -> String?,
   openProjectHolds: ((String) -> Bool)? = nil
 ) throws -> WorkRemoteMachineRepo? {
+  let named = namedProjectId.flatMap { id in checkouts.first { $0.projectId == id } }
+  if let named, target.laneIds.allSatisfy({ workCheckout(holdingLane: $0, in: [named]) != nil }) { return named }
   var holder: WorkRemoteMachineRepo?
   var namesOpenProject = false
   for laneId in target.laneIds {
@@ -160,8 +170,7 @@ func syncLaneCheckout(
   if holder != nil, namesOpenProject { throw syncLanesInTwoCheckouts }
   if namesOpenProject { return nil }
   if let holder { return holder }
-  if let namedProjectId, let named = checkouts.first(where: { $0.projectId == namedProjectId }) { return named }
-  return openProjectHolds == nil ? checkouts.first : nil
+  return named ?? (openProjectHolds == nil ? checkouts.first : nil)
 }
 
 private let syncLanesInTwoCheckouts = NSError(
@@ -283,7 +292,8 @@ extension SyncService {
   /// over the focused link, which takes a computer that can do that
   /// (`supportsCrossProjectChat`).
   func focusedMachineOtherCheckouts() -> [WorkRemoteMachineRepo] {
-    guard supportsCrossProjectChat, !isAccountProjectScope,
+    // Read on every publish, and most computers list one project or none.
+    guard rosterProjects.count > 1, supportsCrossProjectChat, !isAccountProjectScope,
           let machineKey = focusedMachineKey, let activeProject
     else { return [] }
     let match = activeProjectMatch(activeProject)
@@ -296,23 +306,15 @@ extension SyncService {
   }
 
   /// Whether `projectId` or `rootPath` is one of `machineKey`'s checkouts of
-  /// the open repository, and not another project there.
+  /// the open repository, and not another project there. On the focused
+  /// computer that is a checkout other than the open one.
   func isCheckoutOfActiveProject(machineKey: String, projectId: String, rootPath: String?) -> Bool {
     let root = nonEmptyTrimmed(rootPath)
-    return remoteReposForActiveProject().contains { repo in
+    let repos = machineKey == focusedMachineKey ? focusedMachineOtherCheckouts() : remoteReposForActiveProject()
+    return repos.contains { repo in
       repo.machineKey == machineKey
         && (repo.projectId == projectId || (root != nil && root == repo.rootPath))
     }
-  }
-
-  /// Where a chat of the focused computer's other checkouts lives. Nil for a
-  /// chat of the open project, and for one on another computer.
-  func focusedMachineOtherCheckoutChat(sessionId: String) -> SyncRemoteMachineChat? {
-    let sessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let repo = focusedMachineOtherCheckouts().first(where: { repo in
-      repo.chats.contains { $0.id == sessionId }
-    }) else { return nil }
-    return SyncRemoteMachineChat(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath ?? "")
   }
 
   /// A chat another connected computer's roster lists in the tabs' project,
@@ -325,7 +327,8 @@ extension SyncService {
     return nil
   }
 
-  private func remoteReposForActiveProject(machines: [MachineFleet.Machine]) -> [WorkRemoteMachineRepo] {
+  /// The checkouts of the open repository on `machines`.
+  func remoteReposForActiveProject(machines: [MachineFleet.Machine]) -> [WorkRemoteMachineRepo] {
     guard !machines.isEmpty, let activeProject else { return [] }
     let match = activeProjectMatch(activeProject)
     return workRemoteMachineRepos(
@@ -506,6 +509,7 @@ extension SyncService {
   func forgetAccountAutoPairAttempts() {
     syncAutoPairedAccountMachines.removeAll()
     syncAutoPairFailedHeartbeat.removeAll()
+    SyncLaneCheckouts.shared.clear()
   }
 
   func connectActiveProjectAccountCopies() {

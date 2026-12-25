@@ -62,6 +62,26 @@ extension WorkChatCrossProjectContext {
   }
 }
 
+extension SyncService {
+  /// The checkout a Work row or a link with a namespaced lane id opens its chat
+  /// through: another machine's, or another folder's on the focused one. Nil
+  /// for a chat of the open project. The rosters answer for a chat the Work
+  /// list does not hold (an archived one, or one of another project).
+  func otherCheckoutChatContext(sessionId: String, laneId: String?) -> WorkChatCrossProjectContext? {
+    guard let machineKey = laneId.flatMap(workParseRemoteLaneId)?.machineKey else { return nil }
+    if let remote = remoteMachineChat(sessionId: sessionId) { return WorkChatCrossProjectContext(remote: remote) }
+    guard let location = fleetChatLocation(sessionId: sessionId, preferredMachineKey: machineKey),
+          location.machineKey != focusedMachineKey
+            || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
+    else { return nil }
+    return WorkChatCrossProjectContext(remote: SyncRemoteMachineChat(
+      machineKey: location.machineKey,
+      projectId: location.projectId,
+      rootPath: location.rootPath ?? ""
+    ))
+  }
+}
+
 /// How the hub decided to open a chat: still switching/hydrating its project,
 /// activated and ready to open, or failed with a Retry affordance.
 private enum HubChatOpenMode: Equatable {

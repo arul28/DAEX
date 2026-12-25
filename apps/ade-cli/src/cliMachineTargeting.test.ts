@@ -123,8 +123,10 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   const chatsByProject: Record<string, string[]> = {
     "p-main": ["here-main", "shared"],
     "p-second": ["shared", "here-second"],
+    "p-worktree": ["here-worktree"],
     "r-main": ["box-main"],
     "r-second": ["box-second"],
+    "r-worktree": ["box-worktree"],
   };
   const sessionsOf = (projectId: unknown, action: unknown) => ({
     structuredContent: {
@@ -145,6 +147,7 @@ it("lists the chats of every clone of the repository on each machine, once, thro
       return [
         project("p-second", second, { lastOpenedAt: 9 }),
         project("p-main", main, { isMain: true }),
+        project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
         project("p-gone", path.join(dir, "gone"), { exists: false }),
         project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" }),
       ];
@@ -156,7 +159,7 @@ it("lists the chats of every clone of the repository on each machine, once, thro
         state: "ok",
         machines: [
           { machineKey: "here", name: "Here", isThisMachine: true, online: true },
-          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-main", { isMain: true })] },
+          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-worktree", { isWorktree: true }), there("r-main", { isMain: true })] },
         ],
       };
     }

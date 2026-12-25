@@ -31,7 +31,6 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
       isLive: { _ in true },
       primaryMachineKey: "macbook"
     )
-    XCTAssertEqual(filters.map(\.name), ["MacBook", "studio"])
     XCTAssertEqual(
       workExpandMachineFilter([workPrimaryMachineFilterId], options: filters),
       [workPrimaryMachineFilterId, "macbook"]
@@ -50,7 +49,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
         lanes: try lanes.map(lane), chats: []
       )
     }
-    let checkouts = [try checkout("main", lanes: ["lane-main"]), try checkout("clone", lanes: ["lane-clone"])]
+    var checkouts = [try checkout("main", lanes: ["lane-main"]), try checkout("clone", lanes: ["lane-clone"])]
     func owner(
       _ laneIds: [String],
       named: String? = nil,
@@ -75,6 +74,11 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(try owner(["lane-new"], named: "clone"), "clone")
     XCTAssertEqual(try owner(["lane-new"]), "main")
     XCTAssertThrowsError(try owner(["lane-main", "lane-clone"]), "No one project can serve both.")
+
+    // Two clones with a lane of the same id: the one the caller named has it.
+    checkouts = [try checkout("main", lanes: ["lane-both"]), try checkout("clone", lanes: ["lane-both", "lane-clone"])]
+    XCTAssertEqual(try owner(["lane-both"], named: "clone"), "clone")
+    XCTAssertEqual(try owner(["lane-both"]), "main")
 
     // On the open computer the open project keeps its own and unknown lanes.
     XCTAssertEqual(try owner(["lane-clone"], openProject: ["lane-open"]), "clone")

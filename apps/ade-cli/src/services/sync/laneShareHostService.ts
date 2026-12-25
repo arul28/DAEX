@@ -743,6 +743,11 @@ export function createLaneShareHostService(options: {
         // "Needs rights": a live grant of this machine that holds no rights here.
         const grant = await givenGrant(grantId);
         if (!grant) throw new LaneShareHostError("not_found", "This computer has no live lane share with that id.");
+        // Another clone of the repository on this computer can hold the lane,
+        // and the guest is enforced there: rights stored here change nothing.
+        if (options.store.laneState(grant.laneId) === "missing") {
+          throw new LaneShareHostError("not_found", "That lane isn't in this project.");
+        }
         record = options.store.put({ grantId, laneId: grant.laneId, receiverEmail: grant.receiverEmail, rights });
       }
       if (typeof args.endsWhenPrMerges === "boolean") options.store.setEndsOnPrMerge(grantId, args.endsWhenPrMerges);

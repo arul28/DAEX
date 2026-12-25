@@ -2530,7 +2530,7 @@ export function TopBar({
       notifyProjectCopiesChanged();
       // Another folder of it that only the brain knows is a copy that remains.
       const copySources = {
-        recents: withCatalogFolders(freshRecents ?? [], webMode ? [] : await readThisComputerCatalog()),
+        recents: withCatalogFolders(freshRecents ?? [], webMode ? [] : await readThisComputerCatalog(freshRecents ?? {})),
         snapshot: remoteSnapshotRef.current,
       };
       const clearRecord = result.scope !== "this"

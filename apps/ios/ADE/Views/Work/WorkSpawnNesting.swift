@@ -592,14 +592,20 @@ func workChatChildRoster(
   parentId: String,
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
+  focusedMachineKey: String?,
   now: Date
 ) -> WorkChatChildRoster {
   guard let parent = sessions.first(where: { $0.id == parentId }) else { return .empty }
   // Nesting stays scoped to the chat's own machine: cross-machine children stay
   // top-level rows in the Work list, while `childrenById` below still resolves
-  // them for Chat Info status, titles, and tap-to-open.
-  let machineKey = workParseRemoteLaneId(parent.laneId)?.machineKey
-  let machineSessions = sessions.filter { workParseRemoteLaneId($0.laneId)?.machineKey == machineKey }
+  // them for Chat Info status, titles, and tap-to-open. The open project's rows
+  // have plain lane ids and its machine's other checkouts carry that machine's
+  // key: both are the focused machine.
+  func machineKey(of session: TerminalSessionSummary) -> String? {
+    workParseRemoteLaneId(session.laneId)?.machineKey ?? focusedMachineKey
+  }
+  let parentMachineKey = machineKey(of: parent)
+  let machineSessions = sessions.filter { machineKey(of: $0) == parentMachineKey }
   let filed = workIndexNestedSubagents(
     sessions: machineSessions,
     chatSummaries: chatSummaries,
@@ -616,7 +622,7 @@ func workChatChildRoster(
   }
   for session in sessions where session.id != parentId
     && childrenById[session.id] == nil
-    && workParseRemoteLaneId(session.laneId)?.machineKey != machineKey
+    && machineKey(of: session) != parentMachineKey
   {
     let rawParent = workOrchestrationParentId(session, summary: chatSummaries[session.id])
     guard workParseForeignCallerSessionId(rawParent)?.chatSessionId == parentId else { continue }

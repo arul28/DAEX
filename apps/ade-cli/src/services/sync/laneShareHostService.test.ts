@@ -293,6 +293,17 @@ describe("lane share host service, a share made by an agent", () => {
     expect(store.get(created.grantId)?.rights).toEqual({ ...laneSharePresetRights("watch"), privacy });
   });
 
+  // Two clones of one repository on this computer both see the grant; only the
+  // clone that holds the lane enforces its rights.
+  it("refuses rights for a grant whose lane another clone here holds, and changes nothing", async () => {
+    const { service, store, fetchImpl } = makeService(async () => json(200, {
+      grants: [{ id: grantId, state: "active", laneId: "lane-other-clone", machineKey: "machine-1", repoKey: "repo:github.com/acme/widgets" }],
+    }));
+    await expect(service.updateRights({ grantId, rights: laneSharePresetRights("watch") }, "person")).rejects.toMatchObject({ code: "not_found" });
+    expect(store.list()).toEqual([]);
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "PATCH")).toEqual([]);
+  });
+
   it("lets a person raise an agent's share, which keeps its label", async () => {
     const { service, store } = makeAgentService();
     const created = await service.create({ laneId, receiverEmail: "guest@example.com" }, "agent");

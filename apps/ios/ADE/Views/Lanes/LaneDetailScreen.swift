@@ -806,9 +806,21 @@ private struct LaneDetailContent: View, Equatable {
   /// the new lane goes there, and this lane is where the changes are copied from.
   private var sameMachineLanes: [LaneSummary] {
     let machineKey = workParseRemoteLaneId(laneId)?.machineKey
-    let checkout = sync.remoteLaneRepo(laneId: laneId)?.id
-    var lanes = allLaneSnapshots.map(\.lane).filter {
-      workParseRemoteLaneId($0.id)?.machineKey == machineKey && sync.remoteLaneRepo(laneId: $0.id)?.id == checkout
+    var lanes = allLaneSnapshots.map(\.lane).filter { workParseRemoteLaneId($0.id)?.machineKey == machineKey }
+    if let machineKey, let checkout = sync.remoteLaneRepo(laneId: laneId) {
+      let checkouts = (sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject())
+        .filter { $0.machineKey == machineKey }
+      // A machine with one checkout has no other one to leave out.
+      if checkouts.count > 1 {
+        lanes = lanes.filter { lane in
+          let holder = workCheckout(
+            holdingLane: workParseRemoteLaneId(lane.id)?.laneId ?? lane.id,
+            in: checkouts,
+            answeredBy: SyncLaneCheckouts.shared.projectId(laneId: lane.id)
+          )
+          return (holder ?? checkouts.first)?.id == checkout.id
+        }
+      }
     }
     if !lanes.contains(where: { $0.id == laneId }) {
       lanes.append(currentSnapshot.lane)

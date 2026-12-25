@@ -5,7 +5,8 @@
  * Home, the copies menu, the sidebar, Settings › Location and the Work union
  * read this one store, so a folder one of them counts as this computer's copy
  * is one all of them list. Any surface that resolves this computer's checkouts
- * of a repository reads `withCatalogFolders`, never the recents alone.
+ * of a repository reads `withCatalogFolders`, and one that looks for one folder
+ * `findThisComputerProject`, never the recents alone.
  * Desktop only: DAEX Web has no brain of its own.
  */
 import { useEffect, useMemo, useSyncExternalStore } from "react";
@@ -18,7 +19,11 @@ const NO_FOLDERS: readonly RecentProjectSummary[] = [];
 let folders: readonly RecentProjectSummary[] = NO_FOLDERS;
 const listeners = new Set<() => void>();
 let reading: Promise<readonly RecentProjectSummary[]> | null = null;
+/** The change the running read, or the one queued after it, answers for. */
+let readingChange: unknown;
 let readAgain = false;
+/** Counts test resets: a read from before one keeps its answer to itself. */
+let epoch = 0;
 
 /** The same folders in the same order: a read that changes nothing keeps the list that shows. */
 function sameFolders(a: readonly RecentProjectSummary[], b: readonly RecentProjectSummary[]): boolean {
@@ -49,27 +54,39 @@ let brainIdentity: string | null = null;
 let catalogReadIdentity: string | null = null;
 
 /**
- * Reads the catalog again, and answers the folders after it. One read at a
- * time: a call during a read runs one more read after it, so a forget or a
- * remove made during a read is seen. A failed or unavailable read keeps the
- * last catalog. Never rejects.
+ * Reads the catalog, and answers the folders after it. One read at a time: a
+ * call during a read shares its answer (many surfaces ask on one window focus).
+ * `change` names something the answer must be newer than (a forget, a remove, a
+ * new recents list, a new brain): a call with a change that a running read
+ * started before runs one more read after it, and callers of the same change
+ * share that one. A failed or unavailable read keeps the last catalog. Never
+ * rejects.
  */
-export function readThisComputerCatalog(): Promise<readonly RecentProjectSummary[]> {
+export function readThisComputerCatalog(change?: unknown): Promise<readonly RecentProjectSummary[]> {
   const read = window.ade?.project?.listThisComputer;
   if (typeof read !== "function") return Promise.resolve(folders);
   if (reading) {
-    readAgain = true;
+    if (change !== undefined && change !== readingChange) {
+      readingChange = change;
+      readAgain = true;
+    }
     return reading;
   }
+  readingChange = change;
+  const startedIn = epoch;
   const run = async (): Promise<readonly RecentProjectSummary[]> => {
     do {
       readAgain = false;
       catalogReadIdentity = brainIdentity;
       try {
         const next = await read();
-        // No catalog to read (the brain is not connected, or its read failed):
-        // keep the last one rather than drop the folders past the recents.
-        if (next && !sameFolders(folders, next)) {
+        if (startedIn !== epoch) return folders;
+        if (!next) {
+          // No catalog to read (the brain is not connected, or its read timed
+          // out): keep the last one rather than drop the folders past the
+          // recents, and let the brain's next heartbeat read it again.
+          catalogReadIdentity = null;
+        } else if (!sameFolders(folders, next)) {
           folders = next;
           for (const listener of listeners) listener();
         }
@@ -79,8 +96,20 @@ export function readThisComputerCatalog(): Promise<readonly RecentProjectSummary
     } while (readAgain);
     return folders;
   };
-  reading = run().finally(() => { reading = null; });
-  return reading;
+  const mine = run().finally(() => { if (reading === mine) reading = null; });
+  reading = mine;
+  return mine;
+}
+
+/** Forgets the catalog and any running read, so one test's folders do not show in the next. */
+export function resetThisComputerCatalogForTest(): void {
+  epoch += 1;
+  folders = NO_FOLDERS;
+  reading = null;
+  readingChange = undefined;
+  readAgain = false;
+  brainIdentity = null;
+  catalogReadIdentity = null;
 }
 
 let brainWatchers = 0;
@@ -89,9 +118,10 @@ let stopBrainWatch: (() => void) | null = null;
 /**
  * While something watches, reads the catalog each time a connected local brain
  * answers that the last read did not reach: a surface restored at launch before
- * the brain connected (that read answered nothing), or a brain that restarted.
- * The status report also comes as a heartbeat; a heartbeat of the same brain
- * reads nothing. One subscription, however many watch.
+ * the brain connected (that read answered nothing), a brain that was too busy to
+ * answer in time, or a brain that restarted. The status report also comes as a
+ * heartbeat; a heartbeat of a brain that answered reads nothing. One
+ * subscription, however many watch.
  */
 function watchBrainConnects(): () => void {
   brainWatchers += 1;
@@ -99,7 +129,7 @@ function watchBrainConnects(): () => void {
   if (brainWatchers === 1 && typeof subscribeStatus === "function") {
     stopBrainWatch = subscribeStatus((status) => {
       brainIdentity = status.connectionState === "connected" ? `connected:${status.pid ?? ""}` : status.connectionState;
-      if (status.connectionState === "connected" && catalogReadIdentity !== brainIdentity) void readThisComputerCatalog();
+      if (status.connectionState === "connected" && catalogReadIdentity !== brainIdentity) void readThisComputerCatalog(brainIdentity);
     });
   }
   return () => {
@@ -158,13 +188,18 @@ export function useWithCatalogFolders(
   return useMemo(() => (recents ? withCatalogFolders(recents, catalog) : null), [catalog, recents]);
 }
 
-/** One read of the recents and the catalog together, for a one-time answer. Rejects only when the recents do. */
-export async function listProjectsWithCatalog(): Promise<readonly RecentProjectSummary[]> {
-  const [recents, catalog] = await Promise.all([
-    window.ade.project.listRecent(),
-    isWebClientMode() ? NO_FOLDERS : readThisComputerCatalog(),
-  ]);
-  return withCatalogFolders(recents, catalog);
+/**
+ * The first folder of this computer that `match` accepts, for a one-time
+ * answer: the recents, then the catalog as last read, and the brain only when
+ * neither has it, since a busy brain can take 10 s. Rejects only when the
+ * recents do.
+ */
+export async function findThisComputerProject(
+  match: (project: RecentProjectSummary) => boolean,
+): Promise<RecentProjectSummary | null> {
+  const known = (await window.ade.project.listRecent()).find(match);
+  if (known || isWebClientMode()) return known ?? null;
+  return folders.find(match) ?? (await readThisComputerCatalog()).find(match) ?? null;
 }
 
 /** The recents, then each catalog folder the recents do not have (the recents keep order and pins). */

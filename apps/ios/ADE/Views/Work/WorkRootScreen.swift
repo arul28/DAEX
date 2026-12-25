@@ -614,15 +614,8 @@ struct WorkRootSyncInputs: Equatable {
     let focusedOthers = primaryListsWork ? sync.focusedMachineOtherCheckouts() : []
     remoteMachineRepos = focusedOthers
     let shownMachines = fleet?.shownMachines ?? []
-    if let fleet, !shownMachines.isEmpty, let activeProject {
-      let identity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
-        ?? workRepoIdentity(originUrl: sync.rosterProject(for: activeProject)?.repoOriginUrl)
-      remoteMachineRepos += workRemoteMachineRepos(
-        machines: shownMachines,
-        identity: identity,
-        folderKey: hubProjectFolderKey(activeProject.rootPath, displayName: activeProject.displayName),
-        account: sync.accountCopiesOfActiveProject()
-      )
+    if let fleet, !shownMachines.isEmpty {
+      remoteMachineRepos += sync.remoteReposForActiveProject(machines: shownMachines)
       for repo in remoteMachineRepos where repo.machineKey != sync.focusedMachineKey {
         awayMachines[repo.machineKey] = fleet.machine(for: repo.machineKey).flatMap { WorkAwayMachine($0) }
       }
@@ -1510,6 +1503,12 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   func pushNewChatRoute() {
+    // A lane of another folder on this computer opens that folder first.
+    if workParseRemoteLaneId(selectedLaneId)?.machineKey == syncService.focusedMachineKey,
+       let lane = laneById[selectedLaneId] {
+      startChatInLane(lane)
+      return
+    }
     let preferred = selectedLaneId == "all" ? nil : selectedLaneId
     pushNewChatRoute(preferredLaneId: preferred)
   }
@@ -2930,6 +2929,7 @@ struct WorkRootListScreen: View, Equatable {
       parentId: route.sessionId,
       sessions: mergedSessions,
       chatSummaries: chatSummaries,
+      focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     ))
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the

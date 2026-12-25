@@ -272,7 +272,6 @@ import {
   toShallowRecentProjectSummary,
 } from "../projects/recentProjectSummary";
 import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
-import { resolveWorktreeParentRef } from "../projects/worktreeParent";
 import { parseAttentionItem } from "../attention/attentionItemRouting";
 import { computerGoneByOwnRead, readSavedChatAccount, type SavedChatAccountRead } from "../../../shared/savedChatRoute";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
@@ -5018,12 +5017,8 @@ export function registerIpc({
       return null;
     });
     if (!records) return null;
-    // A worktree registered as a project is not a checkout of its own, as in
-    // the recents. A refused project's folder is not read on this thread.
-    const worktreeMark = (rootPath: string): Pick<RecentProjectSummary, "worktreeOf"> => {
-      const worktreeOf = pool.isKnownRefused(rootPath) ? null : resolveWorktreeParentRef(rootPath);
-      return worktreeOf ? { worktreeOf } : {};
-    };
+    // No folder is read here: this is the main thread, and one on a dead drive
+    // would freeze the window. The brain says what each folder is.
     return records
       .filter((record) => record.catalogVisibility !== "system" && record.exists !== false)
       .map((record): RecentProjectSummary => ({
@@ -5035,7 +5030,8 @@ export function registerIpc({
         gitOriginUrl: record.gitOriginUrl ?? null,
         ...(record.isMain ? { isMain: true } : {}),
         ...(record.holdsCto ? { holdsCto: true } : {}),
-        ...worktreeMark(record.rootPath),
+        // A worktree registered as a project is not a checkout of its own, as in the recents.
+        ...(record.worktreeOf ? { worktreeOf: record.worktreeOf } : {}),
       }));
   });
 

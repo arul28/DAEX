@@ -34342,6 +34342,9 @@ extension SyncService {
 
   private func performCommandRequestSafe(action: String, args rawArgs: [String: Any]) async throws -> Any {
     let args: [String: Any]
+    // A chat of this computer's other checkout: the open project does not have it.
+    let projectId: String?
+    let projectRootPath: String?
     switch try await routeOrStripFleetTarget(
       action: action,
       args: rawArgs,
@@ -34350,7 +34353,10 @@ extension SyncService {
       timeoutNanoseconds: nil
     ) {
     case .routed(let result): return result
-    case .focused(_, _, let focusedArgs): args = focusedArgs
+    case .focused(let id, let rootPath, let focusedArgs):
+      projectId = id
+      projectRootPath = rootPath
+      args = focusedArgs
     }
     guard supportsRemoteAction(action) else {
       throw NSError(
@@ -34375,7 +34381,13 @@ extension SyncService {
     let commandId = makeRequestId()
     if canSendLiveRequests() {
       do {
-        return try await performCommandRequest(action: action, args: args, commandId: commandId)
+        return try await performCommandRequest(
+          action: action,
+          args: args,
+          commandId: commandId,
+          targetProjectId: projectId,
+          targetProjectRootPath: projectRootPath
+        )
       } catch {
         let stillLive = canSendLiveRequests()
         if syncShouldQueueCommandAfterSendFailure(
@@ -34383,7 +34395,10 @@ extension SyncService {
           canSendLiveRequests: stillLive,
           queueable: commandPolicy(for: action)?.queueable == true
         ) {
-          try enqueueOperation(kind: "command", action: action, args: args, id: commandId)
+          try enqueueOperation(
+            kind: "command", action: action, args: args, id: commandId,
+            targetProjectId: projectId, targetProjectRootPath: projectRootPath
+          )
           if stillLive, isSyncRequestTimeoutError(error) {
             verifyTransportAliveAfterSilence(trigger: "request_timeout")
           }
@@ -34398,7 +34413,10 @@ extension SyncService {
     guard let policy = commandPolicy(for: action), policy.queueable == true else {
       throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Offline — command dropped."])
     }
-    try enqueueOperation(kind: "command", action: action, args: args, id: commandId)
+    try enqueueOperation(
+      kind: "command", action: action, args: args, id: commandId,
+      targetProjectId: projectId, targetProjectRootPath: projectRootPath
+    )
     return ["queued": true, "commandId": commandId]
   }
 
@@ -38433,7 +38451,11 @@ extension SyncService {
         targetProjectRootPath = workCopyProject.rootPath
       } else {
         let marked = syncFleetParseMarkedProjectId(targetProjectId)
+        // A caller that names no project still names the chat, and with it the
+        // checkout: two clones can hold a lane with the same id.
         let named = marked.flatMap { $0.machineKey == laneTarget.machineKey ? $0.projectId : nil }
+          ?? (targetProjectId == nil && laneTarget.machineKey == focusedMachineKey
+            ? focusedOtherCheckoutChat(args)?.projectId : nil)
         if let checkout = try laneCheckout(for: laneTarget, namedProjectId: named) {
           targetProjectId = checkout.markedProjectId
           targetProjectRootPath = checkout.rootPath

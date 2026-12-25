@@ -128,7 +128,7 @@ import {
 import { captureError } from "../../shared/sentry/capture";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { normalizePathForComparison } from "../lib/pathUtils";
-import { useLiveThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
+import { resetThisComputerCatalogForTest, useLiveThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
 import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
@@ -458,12 +458,16 @@ export function resolveThisMachineBindingForOrigin(
   if (!originIdentity && linkedRoots.size === 0) return null;
   // The repository's main folder first, under any of its addresses. Else a
   // checkout with the tab's own origin, which main accepts on the origin
-  // alone; a linked checkout on the other origin only when there is none.
-  const localProject = projects.find((candidate) => candidate.isMain && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
-    ?? (originIdentity
-      ? projects.find((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
-      : undefined)
-    ?? projects.find((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
+  // alone; a linked checkout on the other origin only when there is none. A
+  // worktree is the last choice, as in `thisMachineOption`.
+  const checkouts = projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
+  const ownOrigin = originIdentity
+    ? checkouts.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
+    : [];
+  const localProject = checkouts.find((candidate) => candidate.isMain)
+    ?? ownOrigin.find((candidate) => !candidate.worktreeOf)
+    ?? checkouts.find((candidate) => !candidate.worktreeOf)
+    ?? checkouts[0];
   if (!localProject) return null;
   return {
     kind: "local",
@@ -5106,6 +5110,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
     thisMachineBinding: null,
   };
   resetCrossMachineBranchStateCacheForTest();
+  resetThisComputerCatalogForTest();
 }
 
 // ── React entry point ───────────────────────────────────────────────────────

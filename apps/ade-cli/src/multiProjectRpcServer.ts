@@ -97,7 +97,7 @@ import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
 import { setAccountProjectMainCheckout } from "./services/projects/accountProjectMain";
 import { peekSharedUsageTrackingService } from "../../desktop/src/main/services/usage/sharedUsageTracking";
-import { readProjectFolderPresence, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { readProjectFolderMarks, readProjectFolderPresence, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { createProjectCopyRemoval } from "./services/projects/projectCopyRemoval";
 import {
   clearProjectIconOverride,
@@ -6007,21 +6007,21 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "projects.list") {
       const records = await projectRegistry.listForRpc();
-      const [decorated, presence] = await Promise.all([
+      const [decorated, marks] = await Promise.all([
         decorateProjectListWithIcons(records, undefined, undefined, projectRecords),
-        readProjectFolderPresence(records),
+        readProjectFolderMarks(records),
       ]);
       // Read once for the whole list (`publicProjectRecord`).
       const accountUserId = records.some((record) => record.accountProjectId)
         ? getMachineAccountStores(machineProjectLogger).accountUserId()
         : null;
-      // Additive: older callers ignore `exists`, `isMain`, `holdsCto`,
+      // Additive: older callers ignore `exists`, `worktreeOf`, `isMain`, `holdsCto`,
       // `accountProjectId` and `githubRepoId`, and an unknown answer is left out.
       return withMainFolders(decorated, accountUserId).map((record, index) => {
         const linked = publicProjectRecord(record, accountUserId);
         const sharedName = projectRecords?.name(record) ?? null;
         const named = sharedName ? { ...linked, displayName: sharedName } : linked;
-        return presence[index] === undefined ? named : { ...named, exists: presence[index] };
+        return { ...named, ...marks[index] };
       });
     }
 

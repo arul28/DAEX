@@ -29,7 +29,7 @@ export function accountProjectForOrigin(projects: readonly AccountProjectView[],
 function useThisComputerFolders(desktop: boolean, ready: boolean, recentsVersion: unknown): readonly RecentProjectSummary[] {
   const folders = useThisComputerCatalog(desktop);
   useEffect(() => {
-    if (desktop && ready) void readThisComputerCatalog();
+    if (desktop && ready) void readThisComputerCatalog(recentsVersion);
   }, [desktop, ready, recentsVersion]);
   return folders;
 }

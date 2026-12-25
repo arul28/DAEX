@@ -552,8 +552,8 @@ struct LaneShareLinkSheet: View {
   }
 
   private func ownerContent(_ visit: LaneShareLinkVisit) -> some View {
-    let machine = syncService.laneShareLiveMachine(accountMachineKey: visit.ownerMachineKey)
     let laneId = visit.ownerLaneId
+    let machine = syncService.laneShareLiveMachine(accountMachineKey: visit.ownerMachineKey, laneId: laneId)
     return statusCard(
       symbol: "person.crop.circle.badge.checkmark",
       tint: ADEColor.accent,

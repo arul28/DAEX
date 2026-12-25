@@ -98,6 +98,8 @@ export type RemoteProjectRecord = {
   isMain?: boolean;
   /** The project's CTO lives in this folder (`pickCtoCheckout`). */
   holdsCto?: boolean;
+  /** The folder is a Git worktree of another checkout there, not a checkout of its own; absent from older brains. */
+  isWorktree?: boolean;
 };
 
 export type PooledConnection = {
@@ -258,6 +260,7 @@ export function coerceProjects(value: unknown): RemoteProjectRecord[] {
         : {}),
       ...(entry.isMain === true ? { isMain: true } : {}),
       ...(entry.holdsCto === true ? { holdsCto: true } : {}),
+      ...(isRecord(entry.worktreeOf) ? { isWorktree: true } : {}),
     }];
   });
 }

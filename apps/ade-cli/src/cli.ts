@@ -81,7 +81,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   CLOUD_COMPUTER_LIST_BUDGET_MS,
   CLOUD_COMPUTER_LIST_REQUEST,
-  MACHINE_ROW_KEY,
   cloudCanRunNote,
   cloudCanRunOf,
   cloudComputerKeysOf,
@@ -107,8 +106,8 @@ import {
   locateChatOnOtherMachines,
   otherMachinesForRefusalHint,
   runCloudLaneLaunch,
-  withMachineColumns,
 } from "./cliMachineTargeting";
+import { MACHINE_ROW_KEY, withMachineColumns } from "./cliAllMachines";
 import {
   chatIdForLookup,
   chatDeletedSentence,
