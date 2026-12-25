@@ -69,6 +69,7 @@ import {
   rollPeriodIfDue,
   statusChangeStatements,
   statusGuard,
+  tookPlaceStatement,
   writeSetting,
   type AccountRow,
   type CloudEnv,
@@ -807,19 +808,22 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
  */
 async function endMoves(env: CloudEnv, now: number): Promise<void> {
   const rows = await env.DB.prepare(`
-    select m.instance_id, m.user_id, (m.deleted_at is null and s.instance_id is not null) as source_left
+    select m.instance_id, m.user_id, m.moving_from, (m.deleted_at is null and s.instance_id is not null) as source_left
     from cloud_computers m
     left join cloud_computers s on s.instance_id = m.moving_from and s.deleted_at is null
     where m.moving_from is not null and (m.deleted_at is not null or s.instance_id is null or (m.created_at <= ?
       -- A server move still running holds its grace until it ends (it is bounded by its own limits).
       and not exists (select 1 from cloud_jobs j where j.target_instance_id = m.instance_id and j.state not in ('done', 'failed', 'cancelled'))))
-  `).bind(now - MOVE_GRACE_MS).all<{ instance_id: string; user_id: string; source_left: number }>();
+  `).bind(now - MOVE_GRACE_MS).all<{ instance_id: string; user_id: string; moving_from: string; source_left: number }>();
   const ended = rows.results ?? [];
   if (ended.length === 0) return;
   const statements = ended.map((row) => env.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(row.instance_id));
-  const left = new Map(ended.filter((row) => row.source_left).map((row) => [row.user_id, true]));
+  const sourceLeft = ended.filter((row) => row.source_left);
+  const left = new Map(sourceLeft.map((row) => [row.user_id, true]));
   if (left.size) {
-    // The desktop didn't finish the move (closed, or the delete failed): both computers count now.
+    // The desktop didn't finish the move (closed, or the delete failed): both computers count now. The new one may
+    // hold the old one's chats, so what they borrowed outlives a later delete of the old one.
+    statements.push(...sourceLeft.map((row) => tookPlaceStatement(env, { sourceId: row.moving_from, targetId: row.instance_id, userId: row.user_id }, now)));
     reportCloudFailure("cloud.move_source_left", { count: left.size });
     statements.push(...await diskDayStatements(env, left, now));
   }

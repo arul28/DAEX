@@ -190,9 +190,9 @@ function isActiveRunnerStatus(status: string | null | undefined): boolean {
  * CLI sessions (a shell never borrows one).
  */
 export const SAVED_RUNNER_OWNERS_SQL = `(
-  select user_id, chat_id, instance_id, machine_key, lane_id from cloud_chat_copies
+  select user_id, chat_id, instance_id, machine_key, lane_id, updated_at from cloud_chat_copies
   union all
-  select user_id, session_id as chat_id, instance_id, machine_key, lane_id from cloud_session_copies where kind = 'cli'
+  select user_id, session_id as chat_id, instance_id, machine_key, lane_id, updated_at from cloud_session_copies where kind = 'cli'
 )`;
 
 /**
@@ -210,7 +210,8 @@ export const LAUNCHED_CHATS_SQL = `(
  * `chatIds` lives on, with no entry for a chat on none: a copy it saved, or a
  * launch still standing for a chat not saved yet. Either can name a computer that
  * a size change replaced, for a chat is saved again only after new work, so each
- * is followed to the computer that took its place (`cloud_computer_moves`). A
+ * is followed to the computer that took its place (`cloud_computer_moves`),
+ * except one saved later on an old computer that stayed: it lives there only. A
  * lane that came back after its computer was freed is no such move: it brings
  * only its chats, and an old copy there ends with that computer. A borrowed
  * computer never saves its chat.
@@ -222,16 +223,17 @@ export async function chatsOnLiveComputers(
   exceptInstanceId = "",
 ): Promise<Map<string, string[]>> {
   const rows = (await env.DB.prepare(`
-    with recursive lived(chat_id, instance_id, machine_key) as (
-      select k.chat_id, k.instance_id, k.machine_key from ${SAVED_RUNNER_OWNERS_SQL} k
+    with recursive lived(chat_id, instance_id, machine_key, saved_at) as (
+      select k.chat_id, k.instance_id, k.machine_key, k.updated_at from ${SAVED_RUNNER_OWNERS_SQL} k
       where k.user_id = ?2 and k.chat_id in (select value from json_each(?3))
       union
-      select l.chat_id, l.instance_id, null from ${LAUNCHED_CHATS_SQL} l
+      select l.chat_id, l.instance_id, null, 0 from ${LAUNCHED_CHATS_SQL} l
       where l.user_id = ?2 and l.state not in ('cancelled', 'failed', 'retrying')
         and l.chat_id in (select value from json_each(?3))
       union
-      select lived.chat_id, m.target_instance_id, null from lived
+      select lived.chat_id, m.target_instance_id, null, lived.saved_at from lived
       join cloud_computer_moves m on m.source_instance_id = lived.instance_id and m.user_id = ?2
+      where lived.saved_at <= m.created_at
     )
     select distinct lived.chat_id, o.instance_id from lived
     join cloud_computers o

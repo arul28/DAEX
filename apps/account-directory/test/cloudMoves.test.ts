@@ -482,6 +482,40 @@ describe("one thing at a time on a computer", () => {
     expect((await ask(action, body)).status).toBe(200);
   });
 
+  it("an app's own move that never closed its old computer says where the chats are now, also when the provider lost that computer", async () => {
+    const chatsLiveOn = async () => (await (await harness.send(OWNER, "GET", "/cloud/instances")).json() as { data: Array<{ id: string; runnerChatInstanceIds?: string[] }> })
+      .data.find((row) => row.id === "borrowed123")?.runnerChatInstanceIds?.sort();
+    seedMedium({ machine_key: "mk_source", created_at: NOW - DAY });
+    seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", moving_from: INSTANCE, created_at: NOW - 3 * HOUR });
+    provide(harness, TARGET);
+    other({ instance_id: "borrowed123", created_at: NOW - DAY });
+    provide(harness, "borrowed123");
+    harness.insert("cloud_chat_runners", { user_id: OWNER, chat_id: "chat-1", instance_id: "borrowed123", created_at: NOW });
+    const save = (chatId: string) => harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk_source", chat_id: chatId, instance_id: INSTANCE, r2_key: `chats/u/${chatId}`, updated_at: NOW });
+    save("chat-1");
+    expect(await chatsLiveOn()).toEqual([INSTANCE]);
+
+    await harness.tick();
+    expect(computer(harness, TARGET).moving_from).toBeNull();
+    expect(await chatsLiveOn()).toEqual([INSTANCE, TARGET].sort());
+    // Saved again on the old computer, which stayed: it goes on there.
+    harness.exec("update cloud_chat_copies set updated_at = ?", NOW + HOUR);
+    expect(await chatsLiveOn()).toEqual([INSTANCE]);
+    harness.exec("update cloud_chat_copies set updated_at = ?", NOW);
+
+    // The other end: the provider lost the old computer while the move still ran, with a delete it never read.
+    harness.exec("delete from cloud_computer_moves");
+    harness.exec("update cloud_computers set moving_from = ?, created_at = ? where instance_id = ?", INSTANCE, NOW, TARGET);
+    save("chat-2");
+    const setDeleted = async (deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: ["chat-2"], edit: { deleted } })).json();
+    expect(await setDeleted(true)).toEqual({ ok: true, sessionIds: ["chat-2"] });
+    harness.net.instances.delete(INSTANCE);
+    await harness.tick();
+    expect(computer(harness).deleted_at).not.toBeNull();
+    expect(await chatsLiveOn()).toEqual([TARGET]);
+    expect(await setDeleted(false)).toEqual({ ok: true, sessionIds: ["chat-2"] });
+  });
+
   it("a move makes its new computer only once a disk grow it let through is over", async () => {
     seedLarge(10);
     expect((await start()).status).toBe(201);

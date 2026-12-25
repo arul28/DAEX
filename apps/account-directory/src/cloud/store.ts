@@ -1616,12 +1616,19 @@ export function closedComputerStatements(
     `).bind(computer.instance_id, computer.user_id, args.powerReason ?? args.reason, now, computer.instance_id),
     // Before the close below clears the lane's facts.
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
-    // A move that is done: which computer took its place (`chatsOnLiveComputers`). Not while it runs: until its files
-    // are copied, the new computer holds none of its chats, and may never.
-    ...(args.reason !== "moved" ? [] : [env.DB.prepare(`
+    // Which computer took its place, for a size change it was in, whoever closes it: a close after a crash (the tick
+    // finding the computer gone) says so too. Not before: until its files are copied, the new computer holds none of
+    // its chats, and may never.
+    ...(args.reason === "account_deleted" ? [] : [env.DB.prepare(`
       insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
       select moving_from, instance_id, user_id, ? from cloud_computers where user_id = ? and moving_from = ? and deleted_at is null
-    `).bind(now, computer.user_id, computer.instance_id)]),
+    `).bind(now, computer.user_id, computer.instance_id),
+    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back there.
+    env.DB.prepare(`
+      update or ignore cloud_session_edits set machine_key = t.machine_key from cloud_computers t
+      where cloud_session_edits.user_id = ? and cloud_session_edits.machine_key = ?
+        and t.user_id = cloud_session_edits.user_id and t.moving_from = ? and t.machine_key is not null and t.deleted_at is null
+    `).bind(computer.user_id, computer.machine_key ?? "", computer.instance_id)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
@@ -1692,6 +1699,12 @@ function forgetMachineStatements(env: CloudDb, computer: ComputerRow, now: numbe
     env.DB.prepare(`delete from account_lane_index_state where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
       .bind(computer.user_id, key, ...unshared.binds),
   ];
+}
+
+/** The new computer of a size change holds the old one's chats (`chatsOnLiveComputers`), also when the old one stays. */
+export function tookPlaceStatement(env: CloudDb, move: { sourceId: string; targetId: string; userId: string }, now: number): D1PreparedStatement {
+  return env.DB.prepare("insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values (?, ?, ?, ?)")
+    .bind(move.sourceId, move.targetId, move.userId, now);
 }
 
 /** A computer the provider no longer has, though nobody here deleted it. */

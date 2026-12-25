@@ -71,6 +71,7 @@ import {
   reportCloudFailure,
   statusChangeStatements,
   takeFromDeletes,
+  tookPlaceStatement,
   withBotLink,
   type CloudEnv,
   type ComputerRow,
@@ -524,8 +525,7 @@ const moveEndedStatement = (env: CloudEnv, targetId: string): D1PreparedStatemen
 
 /** The same for a new computer that has the old one's files: the old one's chats live there now (`chatsOnLiveComputers`), however the old one went. */
 const tookPlaceStatements = (env: CloudEnv, job: JobRow, targetId: string, now: number): D1PreparedStatement[] => [
-  env.DB.prepare("insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values (?, ?, ?, ?)")
-    .bind(job.source_instance_id, targetId, job.user_id, now),
+  ...(job.source_instance_id ? [tookPlaceStatement(env, { sourceId: job.source_instance_id, targetId, userId: job.user_id }, now)] : []),
   moveEndedStatement(env, targetId),
 ];
 
