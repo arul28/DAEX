@@ -6,6 +6,8 @@
  * flattened `{ type: "agent" | "shell" }` shapes, so unwrap is tolerant.
  */
 
+import { readRecord } from "../../../shared/guards";
+
 export const CURSOR_CLOUD_CONVERSATION_RETRY_ATTEMPTS = 8;
 export const CURSOR_CLOUD_CONVERSATION_RETRY_MS = 2_000;
 
@@ -39,12 +41,6 @@ export const CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT = 3;
  * many extra reads.
  */
 export const CURSOR_CLOUD_PLACEHOLDER_NAME_READ_LIMIT = 3;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 const WRAPPED_TURN_KEYS = [
   "turns",
@@ -83,14 +79,14 @@ export type UnwrappedCloudConversationTurn =
 
 export function readCloudTextField(value: unknown): string {
   if (typeof value === "string") return value.trim();
-  const record = asRecord(value);
+  const record = readRecord(value);
   return typeof record?.text === "string" ? record.text.trim() : "";
 }
 
 export function flattenCloudConversationMessages(conversation: unknown): unknown[] {
   if (!conversation) return [];
   if (Array.isArray(conversation)) return conversation;
-  const record = asRecord(conversation);
+  const record = readRecord(conversation);
   if (!record) return [];
   if (typeof record.type === "string" && LONE_TURN_TYPES.has(record.type)) {
     return [conversation];
@@ -98,7 +94,7 @@ export function flattenCloudConversationMessages(conversation: unknown): unknown
   for (const key of WRAPPED_TURN_KEYS) {
     const value = record[key];
     if (Array.isArray(value)) return value;
-    const nested = asRecord(value);
+    const nested = readRecord(value);
     if (!nested) continue;
     for (const innerKey of WRAPPED_TURN_KEYS) {
       const inner = nested[innerKey];
@@ -112,7 +108,7 @@ export function cloudTurnFingerprint(turn: UnwrappedCloudConversationTurn): stri
   if (turn.kind === "shell") return turn.command ? `shell:${turn.command}` : null;
   if (turn.userText) return `user:${turn.userText}`;
   for (const rawStep of turn.steps) {
-    const step = asRecord(rawStep);
+    const step = readRecord(rawStep);
     if (!step) continue;
     const stepType = typeof step.type === "string" ? step.type : "";
     if (stepType !== "assistantMessage") continue;
@@ -153,14 +149,14 @@ export function fingerprintAlreadyHydrated(fingerprints: Set<string>, candidate:
 }
 
 export function unwrapCloudConversationTurn(raw: unknown): UnwrappedCloudConversationTurn | null {
-  const wrapper = asRecord(raw);
+  const wrapper = readRecord(raw);
   if (!wrapper) return null;
   const type = typeof wrapper.type === "string" ? wrapper.type : "";
-  const payload = asRecord(wrapper.turn) ?? wrapper;
+  const payload = readRecord(wrapper.turn) ?? wrapper;
 
   if (type === "shellConversationTurn" || type === "shell") {
-    const commandRecord = asRecord(payload.shellCommand) ?? asRecord(payload.command) ?? payload;
-    const outputRecord = asRecord(payload.shellOutput) ?? asRecord(payload.output);
+    const commandRecord = readRecord(payload.shellCommand) ?? readRecord(payload.command) ?? payload;
+    const outputRecord = readRecord(payload.shellOutput) ?? readRecord(payload.output);
     const command = typeof commandRecord.command === "string" ? commandRecord.command.trim() : "";
     if (!command) return null;
     const cwd = typeof commandRecord.workingDirectory === "string"
@@ -192,7 +188,7 @@ export function unwrapCloudConversationTurn(raw: unknown): UnwrappedCloudConvers
 }
 
 function stepHasVisibleContent(rawStep: unknown): boolean {
-  const step = asRecord(rawStep);
+  const step = readRecord(rawStep);
   if (!step) return false;
   const stepType = typeof step.type === "string" ? step.type : "";
   if (
@@ -212,7 +208,7 @@ export type CloudRunListItem = {
 };
 
 function parseCloudRunRecord(raw: unknown): CloudRunListItem | null {
-  const record = asRecord(raw);
+  const record = readRecord(raw);
   if (!record) return null;
   const runId = typeof record.runId === "string" && record.runId.trim()
     ? record.runId.trim()
@@ -220,7 +216,7 @@ function parseCloudRunRecord(raw: unknown): CloudRunListItem | null {
       ? record.id.trim()
       : "";
   if (!runId) return null;
-  const model = asRecord(record.model);
+  const model = readRecord(record.model);
   return {
     runId,
     status: typeof record.status === "string" ? record.status : "",
@@ -234,7 +230,7 @@ function parseCloudRunRecord(raw: unknown): CloudRunListItem | null {
 }
 
 export function cloudRunsFromList(runs: unknown): CloudRunListItem[] {
-  const record = asRecord(runs);
+  const record = readRecord(runs);
   const items = Array.isArray(runs)
     ? runs
     : Array.isArray(record?.items)

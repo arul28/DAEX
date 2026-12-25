@@ -15,6 +15,7 @@ import { isPathInside } from "../shared/pathCompare";
 import { isWindowsUncLikePath } from "../shared/utils";
 import { runGit } from "../git/git";
 import { forgetResolvedAdeLayouts } from "../../../shared/adeLayout";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Moves a DAEX data folder from its old name to its new one: a project's
@@ -111,10 +112,6 @@ export type AdeDirMigrationArgs = {
 
 const names = (kind: AdeDirMigrationKind, channel: string | null | undefined) => dataFolderNames(kind, channel ?? null);
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
@@ -175,7 +172,7 @@ function ensureLegacyLink(currentPath: string, legacyPath: string, logger: Migra
   } catch (error) {
     // Another process made it first: fine when it leads here.
     if (errorCode(error) === "EEXIST") return linkLeadsTo(legacyPath, currentPath);
-    logger?.error?.("daex_dir.link_failed", { path: legacyPath, error: errorText(error) });
+    logger?.error?.("daex_dir.link_failed", { path: legacyPath, error: errorMessage(error) });
     return false;
   }
 }
@@ -306,7 +303,7 @@ function repointMovedWorktrees(args: {
       // keeps the old spelling. Logged, not fatal, and tried again at the
       // next start (nothing records it as done).
       failed += 1;
-      args.logger?.warn?.("daex_dir.worktree_repoint_failed", { record: file, what, error: errorText(error) });
+      args.logger?.warn?.("daex_dir.worktree_repoint_failed", { record: file, what, error: errorMessage(error) });
     }
   };
   for (const name of entries.sort()) {
@@ -371,7 +368,7 @@ function repairLeftoverWorktreeRecords(args: {
       args.logger?.info?.("daex_dir.worktree_records_repaired", { parentDir: args.parentDir, changed, failed });
     }
   } catch (error) {
-    args.logger?.warn?.("daex_dir.worktree_repair_failed", { parentDir: args.parentDir, error: errorText(error) });
+    args.logger?.warn?.("daex_dir.worktree_repair_failed", { parentDir: args.parentDir, error: errorMessage(error) });
   }
 }
 
@@ -419,7 +416,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
       try {
         fs.rmdirSync(currentPath);
       } catch (error) {
-        logger?.warn?.("daex_dir.empty_remove_failed", { path: currentPath, error: errorText(error) });
+        logger?.warn?.("daex_dir.empty_remove_failed", { path: currentPath, error: errorMessage(error) });
         return { action: "both-exist", using: current };
       }
       return attempt < 2 ? migrateAdeDir(args, attempt + 1) : { action: "kept-legacy", reason: "rename-failed" };
@@ -467,7 +464,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
     try {
       return await (args.isBusy?.() ?? false);
     } catch (error) {
-      logger?.warn?.("daex_dir.busy_check_failed", { parentDir: args.parentDir, error: errorText(error) });
+      logger?.warn?.("daex_dir.busy_check_failed", { parentDir: args.parentDir, error: errorMessage(error) });
       return true;
     }
   };
@@ -495,8 +492,8 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
         ? WINDOWS_RENAME_RETRY_DELAYS_MS[retry]
         : undefined;
       if (retryDelay === undefined) {
-        logger?.warn?.("daex_dir.move_failed", { parentDir: args.parentDir, kind: args.kind, error: errorText(error) });
-        return { action: "kept-legacy", reason: "rename-failed", error: errorText(error) };
+        logger?.warn?.("daex_dir.move_failed", { parentDir: args.parentDir, kind: args.kind, error: errorMessage(error) });
+        return { action: "kept-legacy", reason: "rename-failed", error: errorMessage(error) };
       }
       await delayMs(retryDelay);
       if (attempt < 2 && isRealDirectory(currentPath)) {
@@ -519,7 +516,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
       // the resolver prefers; the stray `.ade` is left for a person to look at.
       // Git's worktree records are re-pointed all the same: they name the old
       // path, and with no link a `git worktree prune` would drop every lane.
-      logger?.error?.("daex_dir.move_unlinked", { parentDir: args.parentDir, error: errorText(error) });
+      logger?.error?.("daex_dir.move_unlinked", { parentDir: args.parentDir, error: errorMessage(error) });
       forgetResolvedAdeDirs();
       forgetResolvedAdeLayouts();
       const worktreesRepointed = repointMovedWorktrees({ projectRoot: args.parentDir, legacyDir: legacyPath, currentDir: currentPath, logger }).changed;

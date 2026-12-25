@@ -6,6 +6,7 @@ import { resolveAdeLayout } from "../../../../../shared/adeLayout";
 import { pathKey } from "../../../shared/pathCompare";
 import { getErrorMessage } from "../../../shared/utils";
 import { existingAgentSkillRoots } from "../../../skills/agentSkillRuntimeService";
+import { isRecord } from "../../../../../shared/guards";
 
 /**
  * ADE's bundled agent skills, delivered to Qwen Code through Qwen's OWN
@@ -67,10 +68,6 @@ export type QwenSkillDefaultsResult = {
   /** Why no skills were delivered. Absent when they were. */
   reason?: string;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Stable per-lane path, hashed rather than slugified.

@@ -1,5 +1,6 @@
 import type { CursorSdkErrorDetail } from "./cursorSdkProtocol";
 import { classifyCursorSdkErrorText } from "./cursorSdkProtocol";
+import { readRecord } from "../../../shared/guards";
 
 type CursorSdkRunLike = {
   agentId: string;
@@ -18,18 +19,12 @@ type CursorSdkRunStoreLike = {
   getRun?(agentId: string, runId: string): Promise<unknown>;
 };
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 function toJsonRecord(value: unknown): Record<string, unknown> | null {
-  const record = asRecord(value);
+  const record = readRecord(value);
   const toJSON = (record as { toJSON?: () => unknown } | null)?.toJSON;
   if (typeof toJSON !== "function") return null;
   try {
-    return asRecord(toJSON.call(value));
+    return readRecord(toJSON.call(value));
   } catch {
     return null;
   }
@@ -52,7 +47,7 @@ function readBooleanField(record: Record<string, unknown> | null, key: string): 
 
 export function sdkErrorDetail(error: unknown): CursorSdkErrorDetail | undefined {
   if (error == null) return undefined;
-  const record = asRecord(error);
+  const record = readRecord(error);
   const json = toJsonRecord(error);
   const rawMessage = error instanceof Error
     ? error.message
@@ -68,8 +63,8 @@ export function sdkErrorDetail(error: unknown): CursorSdkErrorDetail | undefined
   const operation = readStringField(record, "operation") ?? readStringField(json, "operation");
   const endpoint = readStringField(record, "endpoint") ?? readStringField(json, "endpoint");
   const retryAfterMs = readNumberField(record, "retryAfterMs") ?? readNumberField(json, "retryAfterMs");
-  const rateLimitReset = readNumberField(asRecord(record?.rateLimit), "reset")
-    ?? readNumberField(asRecord(json?.rateLimit), "reset");
+  const rateLimitReset = readNumberField(readRecord(record?.rateLimit), "reset")
+    ?? readNumberField(readRecord(json?.rateLimit), "reset");
   const detail: CursorSdkErrorDetail = {
     ...(rawMessage?.trim() ? { message: rawMessage.trim() } : {}),
     ...(code ? { code } : {}),
@@ -86,7 +81,7 @@ export function sdkErrorDetail(error: unknown): CursorSdkErrorDetail | undefined
 }
 
 export function sdkErrorCode(error: unknown): string | undefined {
-  const record = asRecord(error);
+  const record = readRecord(error);
   const json = toJsonRecord(error);
   const code = record?.code ?? json?.code;
   return typeof code === "string" && code.trim() ? code.trim() : undefined;
@@ -144,7 +139,7 @@ export function cursorSdkResultWithStreamFailure<T>(
   runtime: "local" | "cloud",
 ): T {
   if (!detail) return result;
-  const record = asRecord(result);
+  const record = readRecord(result);
   if (!record || record.status === "error") return result;
   const failure = cursorSdkStreamFailureDetail(detail, runtime);
   return {
@@ -158,8 +153,8 @@ export function cursorSdkResultWithStreamFailure<T>(
 }
 
 function runResultErrorDetail(result: unknown): CursorSdkErrorDetail | undefined {
-  const record = asRecord(result);
-  const error = asRecord(record?.error);
+  const record = readRecord(result);
+  const error = readRecord(record?.error);
   const message = readStringField(error, "message");
   const code = readStringField(error, "code");
   const requestId = readStringField(record, "requestId");
@@ -189,7 +184,7 @@ export async function readCursorSdkRunFailureDetail(args: {
         ? await readRun.call(store?.runs, { agentId: run.agentId, runId: run.id })
         : await store?.getRun?.(run.agentId, run.id);
       if (record) {
-        const recordData = asRecord(record);
+        const recordData = readRecord(record);
         const errorMessage =
           readStringField(recordData, "error")
           ?? readStringField(recordData, "errorMessage");

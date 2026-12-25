@@ -62,6 +62,7 @@ import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
 import { MAX_ROUTE_ATTEMPTS, pairedRuntimeFailureMessage, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
+import { isRecord } from "../../../shared/guards";
 
 const STORE_FILE_NAME = "desktop-paired-machines.json";
 const DEFAULT_PAIRING_TIMEOUT_MS = 15_000;
@@ -372,10 +373,6 @@ function accountMachineAdoptionFailureMessage(
 
 function nowIso(): string {
   return new Date().toISOString();
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function requiredString(value: unknown): string | null {

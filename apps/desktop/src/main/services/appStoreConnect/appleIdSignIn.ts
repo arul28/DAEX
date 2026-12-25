@@ -31,6 +31,7 @@ import {
   terminateAndWaitChild,
 } from "./ascProcess";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
+import { readRecord } from "../../../shared/guards";
 
 /**
  * Local-only 1-click Apple ID onboarding over DAEX's pinned `asc`.
@@ -262,10 +263,6 @@ function defaultAscWebRunner(options: {
   });
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-}
-
 function str(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -298,7 +295,7 @@ function parseLooseJson(raw: string): unknown {
 }
 
 export function parseAppleIdLoginJson(stdout: string): ParsedLoginResult {
-  const root = asRecord(parseLooseJson(stdout));
+  const root = readRecord(parseLooseJson(stdout));
   if (!root) return { publicProviderId: null, providerId: null, teamName: null, availableProviders: [] };
   const publicProviderId = str(root.publicProviderId) ?? str(root.public_provider_id) ?? str(root.issuerId) ?? str(root.issuer_id);
   const providerId = num(root.providerId ?? root.provider_id);
@@ -313,7 +310,7 @@ export function parseAppleIdLoginJson(stdout: string): ParsedLoginResult {
   const providers: AppleIdTeamOption[] = [];
   const seen = new Set<string>();
   for (const item of rawProviders) {
-    const rec = asRecord(item);
+    const rec = readRecord(item);
     if (!rec) continue;
     const pub = str(rec.publicProviderId) ?? str(rec.public_provider_id) ?? str(rec.publicId) ?? str(rec.issuerId);
     const pid = num(rec.providerId ?? rec.provider_id ?? rec.id);
@@ -436,7 +433,7 @@ function parseStrictTailJson(raw: string): unknown | null {
 export function inspectExistingDaexKey(stdout: string): InspectExistingKeyResult {
   const parsed = parseStrictTailJson(stdout);
   if (parsed === null) return { ok: false, reason: "invalid_json" };
-  const root = asRecord(parsed);
+  const root = readRecord(parsed);
   const list = Array.isArray(parsed)
     ? parsed
     : Array.isArray(root?.keys)
@@ -448,7 +445,7 @@ export function inspectExistingDaexKey(stdout: string): InspectExistingKeyResult
   let sawTeamKey = false;
   let sawIndividualKey = false;
   for (const item of list) {
-    const rec = asRecord(item);
+    const rec = readRecord(item);
     if (!rec) return { ok: false, reason: "unexpected_shape" };
     const active = rec.active !== false;
     const kind = (str(rec.kind) ?? str(rec.keyType) ?? "team").toLowerCase();
@@ -908,7 +905,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       // Even if `asc` timed out, was cancelled, or exited non-zero after
       // downloading the one-time `.p8`, inspect `keysDir` BEFORE releasing
       // `mintPreservePromise` so `cleanupSession` never wipes a downloaded key.
-      const parsed = created.exitCode === 0 ? asRecord(parseLooseJson(created.stdout)) : null;
+      const parsed = created.exitCode === 0 ? readRecord(parseLooseJson(created.stdout)) : null;
       const rawP8Path = str(parsed?.p8Path) ?? str(parsed?.privateKeyPath) ?? str(parsed?.outputPath);
       p8Path = await findDownloadedP8(keysDir, rawP8Path);
       if (p8Path) {
@@ -918,7 +915,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       finishMintPreserve();
       throw error;
     }
-    const parsed = created.exitCode === 0 ? asRecord(parseLooseJson(created.stdout)) : null;
+    const parsed = created.exitCode === 0 ? readRecord(parseLooseJson(created.stdout)) : null;
 
     if (!p8Path) {
       finishMintPreserve();

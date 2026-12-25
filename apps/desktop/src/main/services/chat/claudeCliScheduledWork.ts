@@ -9,6 +9,7 @@ import {
   type ChatScheduledWorkScheduler,
   type ChatScheduledWorkUpsert,
 } from "./chatScheduledWorkScheduler";
+import { readRecord } from "../../../shared/guards";
 
 /**
  * Native scheduled work (`ScheduleWakeup`, `CronCreate`, `CronDelete`, and the
@@ -63,10 +64,6 @@ export function claudeCronMaxAgeMs(result: Record<string, unknown> | null | unde
   return CLAUDE_RECURRING_CRON_DEFAULT_MAX_AGE_MS;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -93,26 +90,26 @@ export function extractClaudeCliScheduleEvents(
     if (!line.includes("ScheduleWakeup") && !line.includes("Cron") && !line.includes("tool_result")) continue;
     let record: Record<string, unknown> | null;
     try {
-      record = asRecord(JSON.parse(line));
+      record = readRecord(JSON.parse(line));
     } catch {
       continue;
     }
     if (!record) continue;
-    const message = asRecord(record.message);
+    const message = readRecord(record.message);
     const content = Array.isArray(message?.content) ? message!.content as unknown[] : [];
     for (const raw of content) {
-      const block = asRecord(raw);
+      const block = readRecord(raw);
       if (!block) continue;
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
         const name = baseToolName(block.name);
         if (name === "ScheduleWakeup" || name === "CronCreate" || name === "CronDelete") {
-          uses.set(block.id, { name, input: asRecord(block.input) ?? {} });
+          uses.set(block.id, { name, input: readRecord(block.input) ?? {} });
         }
         continue;
       }
       if (block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
       const use = uses.get(block.tool_use_id);
-      const result = asRecord(record.toolUseResult);
+      const result = readRecord(record.toolUseResult);
       if (!use || !result || block.is_error === true || seen.has(block.tool_use_id)) continue;
       const at = text(record.timestamp) ?? "";
       if (afterTimestamp && at && at <= afterTimestamp) continue;
@@ -217,13 +214,13 @@ export function hasPendingClaudeCliScheduleCall(lines: readonly string[]): boole
     if (!line.includes("ScheduleWakeup") && !line.includes("Cron") && !line.includes("tool_result")) continue;
     let record: Record<string, unknown> | null;
     try {
-      record = asRecord(JSON.parse(line));
+      record = readRecord(JSON.parse(line));
     } catch {
       continue;
     }
-    const content = asRecord(record?.message)?.content;
+    const content = readRecord(record?.message)?.content;
     for (const raw of Array.isArray(content) ? content : []) {
-      const block = asRecord(raw);
+      const block = readRecord(raw);
       if (!block) continue;
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
         const name = baseToolName(block.name);
@@ -245,7 +242,7 @@ export function lastClaudeCliRecordMs(lines: readonly string[]): number | null {
     } catch {
       continue;
     }
-    const stamp = asRecord(record)?.timestamp;
+    const stamp = readRecord(record)?.timestamp;
     const ms = typeof stamp === "string" ? Date.parse(stamp) : Number.NaN;
     if (Number.isFinite(ms)) return ms;
   }

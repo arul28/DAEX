@@ -77,6 +77,7 @@ import {
   tomlBasicUnescape,
   tomlBracketDepthChange,
 } from "../shared/tomlLineScan";
+import { isRecord } from "../../../shared/guards";
 
 type TrustLogger = {
   info?: (event: string, data?: Record<string, unknown>) => void;
@@ -163,10 +164,6 @@ function rewriteVendorFile(file: string, transform: Transform, options: WriteOpt
     }
   }
   return "contended";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseJsoncOrNull(text: string): unknown {

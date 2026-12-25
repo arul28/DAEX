@@ -27,6 +27,7 @@ import { PLAYBACK_STATES, toItem, toNowPlaying, type HostItem, type HostSnapshot
 import type { MusicResumeFile } from "./musicResumeFile";
 import { clampVolume, type MusicVolumeMemory } from "./musicVolume";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * The Music feature in the main process.
@@ -72,9 +73,6 @@ type AsyncCredentialStore = {
   set: (key: string, value: string) => Promise<void>;
   delete: (key: string) => Promise<void>;
 };
-
-const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
 
 export type MusicService = ReturnType<typeof createMusicService>;
 

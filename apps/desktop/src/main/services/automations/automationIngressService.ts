@@ -36,6 +36,7 @@ import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { afterWakeSettles } from "../power/wakeSettle";
+import { isRecord } from "../../../shared/guards";
 
 /** GitHub's own webhook payload limit; the hosted relay enforces the same 25 MB. */
 const MAX_GITHUB_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;
@@ -317,10 +318,6 @@ function normalizeLabels(value: unknown): string[] {
       return "";
     })
     .filter(Boolean);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
 function normalizeHeader(headers: Record<string, string | string[] | undefined>, key: string): string {

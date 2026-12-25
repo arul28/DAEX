@@ -25,6 +25,7 @@ import { BRAND } from "../../../shared/brand";
 import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefresh";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * A project's secrets, as its processes and `ade secrets` see them.
@@ -152,8 +153,6 @@ type LegacyVaultRead = {
 
 const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
 function normalizeSecretName(name: string | undefined | null): string {
   const normalized = typeof name === "string" ? name.trim() : "";
   if (!normalized) throw new AdeExpectedError("A secret needs a name.", "user");
@@ -260,7 +259,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       await Promise.all([
         refresh,
         shouldSync && service.sync().catch((error: unknown) => {
-          logger?.warn?.("project_secret.fresh_sync_failed", { error: errorText(error) });
+          logger?.warn?.("project_secret.fresh_sync_failed", { error: errorMessage(error) });
         }),
       ]);
       if (account !== service.accountUserId()) return new Map<string, ProjectSecretEntry>();
@@ -277,7 +276,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
     if (account !== passwords().accountUserId()) return new Map();
     if (settled) return settled;
     // The read keeps going for the next call; a late failure is only logged.
-    read.catch((error: unknown) => logger?.warn?.("project_secret.fresh_read_failed", { error: errorText(error) }));
+    read.catch((error: unknown) => logger?.warn?.("project_secret.fresh_read_failed", { error: errorMessage(error) }));
     return passwords().secretsSnapshot(scope());
   };
   const fresh = () => freshFor();
@@ -472,7 +471,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       try {
         file = readLegacyFile();
       } catch (error) {
-        logger?.warn?.("project_secret.legacy_unreadable", { error: errorText(error) });
+        logger?.warn?.("project_secret.legacy_unreadable", { error: errorMessage(error) });
         return { moved: 0, waiting: 0, done: false };
       }
       const vault = options.getAccountVault?.() ?? null;
@@ -486,7 +485,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       const canonical = repoScopeForRoot(projectRoot);
       if (accountReady && vault) {
         vaultRead = await readLegacyVault(vault, canonical).catch((error: unknown) => {
-          logger?.warn?.("project_secret.legacy_vault_unreadable", { error: errorText(error) });
+          logger?.warn?.("project_secret.legacy_vault_unreadable", { error: errorMessage(error) });
           return null;
         });
       }
@@ -528,7 +527,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       }
       if (accountReady) await service.sync().catch((error: unknown) => {
         // What other computers moved or deleted first, so this one neither duplicates nor brings back a secret.
-        logger?.warn?.("project_secret.legacy_pull_failed", { error: errorText(error) });
+        logger?.warn?.("project_secret.legacy_pull_failed", { error: errorMessage(error) });
       });
 
       let moved = 0;
@@ -546,7 +545,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       }
       const accountItems = adopted.flatMap(({ entry, result }) => (result.id ? [{ id: result.id, updatedAt: entry.updatedAt }] : []));
       if (accountItems.length) await service.sync().catch((error: unknown) => {
-        logger?.warn?.("project_secret.legacy_sync_failed", { error: errorText(error) });
+        logger?.warn?.("project_secret.legacy_sync_failed", { error: errorMessage(error) });
       });
       const uploaded = await service.uploadedIds(accountItems);
       // Signed out or switched account while this ran: leave every old copy for the next run.
@@ -574,7 +573,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       if (moved || waiting) logger?.info?.("project_secret.legacy_moved", { moved, waiting });
       return { moved, waiting, done: waiting === 0 && vaultChecked };
     }).catch((error: unknown): LegacySecretMoveResult => {
-      logger?.warn?.("project_secret.legacy_move_failed", { error: errorText(error) });
+      logger?.warn?.("project_secret.legacy_move_failed", { error: errorMessage(error) });
       return { moved: 0, waiting: 0, done: false };
     }).finally(() => {
       migrating = null;
@@ -606,7 +605,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
     try {
       legacy = usableLegacy();
     } catch (error) {
-      if (!warnedUnreadable) logger?.warn?.("project_secret.legacy_unreadable", { error: errorText(error) });
+      if (!warnedUnreadable) logger?.warn?.("project_secret.legacy_unreadable", { error: errorMessage(error) });
       warnedUnreadable = true;
     }
     if (!legacy?.length) return current;
@@ -829,7 +828,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
           for (const entry of usableLegacy() ?? []) own.add(entry.name);
         } catch (error) {
           // Unreadable, it adds nothing to reads either (`withLegacy`).
-          logger?.warn?.("project_secret.legacy_unreadable", { error: errorText(error) });
+          logger?.warn?.("project_secret.legacy_unreadable", { error: errorMessage(error) });
         }
         const result: ProjectSecretCopyResult = { from, copied: [], replaced: [], skipped: [] };
         for (const entry of picked) {
@@ -863,7 +862,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
           } catch (error) {
             const done = [...result.copied, ...result.replaced];
             throw new AdeExpectedError(
-              `Copying ${entry.name} failed: ${errorText(error)}${done.length ? ` (${done.join(", ")} copied before it)` : " (nothing was copied)"}. `
+              `Copying ${entry.name} failed: ${errorMessage(error)}${done.length ? ` (${done.join(", ")} copied before it)` : " (nothing was copied)"}. `
               + "Run the same command again: it skips what is already here.",
               "environment",
             );
