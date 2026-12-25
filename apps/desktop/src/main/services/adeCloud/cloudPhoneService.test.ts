@@ -862,7 +862,9 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       if (url === "https://upload.example/put") return new Response("", { status: 200 });
       if (url.endsWith("/sync/fetch")) return Response.json({ root: "/workspace/demo" });
       if (url.endsWith("/tools/app_run")) {
+        // `done` is the call's own end: the build it hands over still runs.
         return Response.json({
+          state: "done",
           result: { content: [{ type: "text", text: "Started build.\nNext: job_status {job_id: \"job-term-1\"}" }], isError: false },
         });
       }
@@ -875,6 +877,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
         }
         if (jobStatusCalls === 2) {
           return Response.json({
+            state: "done",
             result: { content: [{ type: "text", text: "Test ADE is still building and running the tests of ADE on iPhone 17 Pro after 35 s: job job-term-1.\nNext: job_status {job_id: \"job-term-1\"}; it waits up to 40 s for the result." }], isError: false },
           });
         }

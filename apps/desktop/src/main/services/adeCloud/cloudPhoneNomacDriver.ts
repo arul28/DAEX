@@ -117,6 +117,17 @@ const TERMINAL_JOB_STATES = new Set(["done", "completed", "finished", "succeeded
 const FAILED_JOB_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
 
 /**
+ * Whether an answer's last lines hand over a job that still runs. Only the last 6 count: a build log can name a job
+ * too. NoMac never hands back a finished one, so the hint alone says it runs.
+ */
+function namesRunningJob(rawText: string): boolean {
+  const tailLines = rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
+  if (tailLines.some((line) => TERMINAL_JOB_TEXT.test(line))) return false;
+  const tail = tailLines.join("\n");
+  return STILL_RUNNING.test(tail) || JOB_PATTERN.test(tail);
+}
+
+/**
  * Shared terminal-state classifier used by `answerOf` and `isNomacJobStillRunning` (#28).
  * Restricts textual job-state interpretation strictly to `job_status` responses (`isJobStatus = true`)
  * so ordinary application stdout (e.g. `History: last job failed`) is preserved verbatim without false failures.
@@ -129,16 +140,16 @@ function classifyNomacJobBody(
   const result = body?.result as { isError?: unknown; status?: unknown; state?: unknown } | undefined;
   const jobRecord = body?.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
   // Normalize both `status` and `state` at every supported level (`body`, `result`, `job`) (#28).
-  const states = [
-    body?.state,
-    body?.status,
-    result?.state,
-    result?.status,
-    jobRecord?.state,
-    jobRecord?.status,
-  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
-  const terminalState = states.find((s) => TERMINAL_JOB_STATES.has(s)) ?? null;
-  const structuredFailed = states.some((s) => FAILED_JOB_STATES.has(s));
+  const statesOf = (...values: unknown[]) => values.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
+  const callStates = statesOf(body?.state, body?.status);
+  const jobStates = statesOf(result?.state, result?.status, jobRecord?.state, jobRecord?.status);
+  const failedState = [...callStates, ...jobStates].find((s) => FAILED_JOB_STATES.has(s));
+  // The answer around the result says how the call ended (`state: "done"`), also when the job it hands over still runs.
+  // Read as the job's end, a build that still ran came back as built and a test run as finished.
+  const terminalState = failedState
+    ?? jobStates.find((s) => TERMINAL_JOB_STATES.has(s))
+    ?? (namesRunningJob(rawText) ? undefined : callStates.find((s) => TERMINAL_JOB_STATES.has(s)))
+    ?? null;
   let textFailed = false;
   if (isJobStatus) {
     const tailLines = rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
@@ -146,7 +157,7 @@ function classifyNomacJobBody(
   }
   return {
     terminalState,
-    failed: result?.isError === true || structuredFailed || textFailed,
+    failed: result?.isError === true || failedState != null || textFailed,
   };
 }
 const FILE_LINK = /https:\/\/nomac\.app\/api\/v1\/simulator\/files\/[A-Za-z0-9_.-]+/g;
@@ -193,13 +204,7 @@ export function isNomacJobStillRunning(answer: NomacAnswer, result: CloudPhoneTo
   if (classified.terminalState || classified.failed) {
     return false;
   }
-  // Inspect only the tail directive lines (last 6 non-empty lines) so build log output mentioning "job_cancel" can't false-positive.
-  const tailLines = result.text.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
-  if (tailLines.some((line) => TERMINAL_JOB_TEXT.test(line))) return false;
-  // A finished job is never handed back, so the hint alone means it still runs.
-  // Read as finished, an unfinished test run came back as a pass.
-  const tail = tailLines.join("\n");
-  return STILL_RUNNING.test(tail) || JOB_PATTERN.test(tail);
+  return namesRunningJob(result.text);
 }
 
 type NomacAnswer = { status: number; body: Record<string, unknown> | null };
