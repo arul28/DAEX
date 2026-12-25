@@ -4551,7 +4551,7 @@
 			repositoryURL = "https://github.com/PostHog/posthog-ios";
 			requirement = {
 				kind = exactVersion;
-				version = 3.93.3;
+				version = 4.8.0;
 			};
 		};
 		6A0000000000000000000A01 /* XCRemoteSwiftPackageReference "gravity-swift-sdk" */ = {
