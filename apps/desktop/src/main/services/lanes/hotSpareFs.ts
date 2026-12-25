@@ -292,6 +292,7 @@ function makeMarker(marker: string, token: string): boolean {
  * the same way, and the lock itself at the next try.
  */
 function removeLockFile(lockPath: string, content: string, stillGoes: () => boolean = () => true): boolean {
+  if (!stillGoes() || readLockFile(lockPath) !== content) return false;
   const marker = `${lockPath}.${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
   const token = randomUUID();
   markersInUse.add(token);
@@ -318,8 +319,9 @@ function removeLockFile(lockPath: string, content: string, stillGoes: () => bool
 }
 
 /** Remove a lock file that a crash left behind. False when there is none, or someone holds it. */
-export function removeStaleLockFile(lockPath: string): boolean {
-  const isStale = (): boolean => isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS);
+export function removeStaleLockFile(lockPath: string, stillInPlace: () => boolean = () => true): boolean {
+  const isStale = (): boolean => stillInPlace() && isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS);
+  if (!stillInPlace()) return false;
   const content = readLockFile(lockPath);
   return content !== null && isStale() && removeLockFile(lockPath, content, isStale);
 }

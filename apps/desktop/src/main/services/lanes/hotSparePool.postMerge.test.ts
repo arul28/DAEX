@@ -5,10 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { foldsCase } from "../../../shared/pathCase";
 import { createTestDirectoryLink } from "../../../test/symlinks";
+import * as gitModule from "../git/git";
 import { retryWindowsSyncLock } from "../shared/layers/layerFileIo";
 import { createLaneHotSparePool, renameWithWindowsRetry, type SpareDepRoot } from "./hotSparePool";
 import { STALE_CLAIM_LOCK_MS } from "./hotSpareFs";
 import { createLaneEnvironmentService } from "./laneEnvironmentService";
+import * as laneFolderRemoval from "./laneFolderRemoval";
 
 const LANE_ID = "00000001-1111-4111-8111-111111111111";
 const COMMAND = ["npm", "ci", "--offline", "--no-audit", "--no-fund"];
@@ -35,11 +37,11 @@ function redirect(poolRoot: string, dir: string, elsewhere: string): void {
 }
 
 /** Runs `work` ten minutes from now. The files are old then: their `ctime` can't be set, so `utimes` doesn't make them old. */
-async function tenMinutesLater(work: () => Promise<unknown>): Promise<void> {
+async function tenMinutesLater<T>(work: () => Promise<T>): Promise<T> {
   const now = Date.now;
   const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + STALE_CLAIM_LOCK_MS * 2);
   try {
-    await work();
+    return await work();
   } finally {
     clock.mockRestore();
   }
@@ -56,6 +58,8 @@ async function claimedLane() {
   const root = tempDir();
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=DAEX Test", "-c", "user.email=test@daex.dev", ...args], { cwd: root, stdio: "pipe" });
   git("init", "-b", "main");
+  // Avoid background `update-index --test-untracked-cache` scratch probes racing `afterEach` temp-dir removal on Windows.
+  git("config", "core.untrackedCache", "false");
   write(root, ".gitignore", ".ade/\nnode_modules/\n");
   const a = { version: "1.0.0", resolved: "https://r.test/a.tgz", integrity: "sha512-a" };
   for (const dir of ["", "apps/web/", "docs/"]) {
@@ -394,22 +398,35 @@ describe("the record of a lane whose setup copies packages itself", () => {
   it("takes nothing out of a folder that a pool folder became a link to, nor puts anything there", async () => {
     const { hooks, pool, poolFor, lane, recycle } = await claimedLane();
     const elsewhere = tempDir();
-    const dirs = ["slots", "manifests", "lane-manifests", "recycle-index"];
+    const dirs = ["slots", "manifests", "quarantine", "lane-manifests", "recycle-index"];
     const temp = ".x.meta.json.tmp-1-0a0a";
+    // Keep one ready spare so Step 4 wants to evict it when freeDisk returns 0, and put trash in quarantine for Step 5.
+    expect(await pool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    write(pool.poolRoot, "quarantine/old-trash/keep.txt", "pool");
     for (const dir of dirs) {
       for (const name of [temp, `${LANE_ID}.meta.json`, `${LANE_ID}.dep-manifest.json`, `${LANE_ID}.index`]) write(elsewhere, `${dir}/${name}`, "{}");
       fs.utimesSync(path.join(elsewhere, dir, temp), new Date(0), new Date(0));
     }
-    const files = () => dirs.map((dir) => fs.readdirSync(path.join(elsewhere, dir)));
+    write(elsewhere, "quarantine/old-trash/keep.txt", "keep");
+    const readySlotId = fs.readdirSync(path.join(pool.poolRoot, "slots")).find((name) => name.endsWith(".meta.json"))!.slice(0, -".meta.json".length);
+    write(elsewhere, `slots/${readySlotId}/keep.txt`, "keep");
+    write(elsewhere, `slots/${readySlotId}.meta.json`, "{}");
+    write(elsewhere, `manifests/${readySlotId}.dep-manifest.json`, "{}");
+    const files = () => dirs.map((dir) => fs.readdirSync(path.join(elsewhere, dir)).sort());
     const before = files();
-    // Only after maintenance looked whether the pool is in its place.
+    const removeBg = vi.spyOn(laneFolderRemoval, "removeLaneTrashInBackground");
+    // Only after maintenance looked whether the pool is in its place (triggers lowDisk eviction + quarantine sweep + Step 6).
     hooks.freeDisk = async () => {
       for (const dir of dirs) redirect(pool.poolRoot, dir, elsewhere);
-      return null;
+      return 0;
     };
-    await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
+    const res = await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
+    expect(res).toMatchObject({ evictedSpares: 0 });
+    expect(removeBg).not.toHaveBeenCalled();
     expect(fs.readdirSync(pool.poolRoot)).toContain("old-slots");
     expect(files()).toEqual(before);
+    expect(fs.readFileSync(path.join(elsewhere, "quarantine", "old-trash", "keep.txt"), "utf8")).toBe("keep");
+    expect(fs.readFileSync(path.join(elsewhere, "slots", readySlotId, "keep.txt"), "utf8")).toBe("keep");
     // A lane that has no record yet, whose setup copied packages.
     await pool.recordLaneDepManifest("other", lane, [WEB]);
     expect(files()).toEqual(before);
@@ -417,6 +434,103 @@ describe("the record of a lane whose setup copies packages itself", () => {
     expect(await recycle(fallbackRemove)).toEqual({ recycled: false, reason: "disabled" });
     expect(fallbackRemove).toHaveBeenCalledTimes(1);
     expect(files()).toEqual(before);
+  });
+
+  it("stops Steps 1 and 2 when pool folders become links during the initial git probe", async () => {
+    const { pool, poolFor } = await claimedLane();
+    const elsewhere = tempDir();
+    write(pool.poolRoot, "quarantine/q.txt", "q");
+    write(pool.poolRoot, "warm.lock", JSON.stringify({ pid: 999999, claimedAt: "2000-01-01T00:00:00.000Z" }));
+    fs.utimesSync(path.join(pool.poolRoot, "warm.lock"), new Date(0), new Date(0));
+    write(elsewhere, "slots/stale.claim.lock", JSON.stringify({ pid: 999999, claimedAt: "2000-01-01T00:00:00.000Z" }));
+    fs.utimesSync(path.join(elsewhere, "slots", "stale.claim.lock"), new Date(0), new Date(0));
+    write(elsewhere, "slots/not-a-spare.meta.json", "{}");
+    write(elsewhere, "slots/orphan-dir/keep.txt", "keep");
+    write(elsewhere, "manifests/spare-dead.dep-manifest.json", "{}");
+    write(elsewhere, "quarantine/victim/keep.txt", "keep");
+    const dirs = ["slots", "manifests", "quarantine"];
+    const snapshot = () => dirs.map((dir) => fs.readdirSync(path.join(elsewhere, dir)).sort());
+    const before = snapshot();
+    const realRunGit = gitModule.runGit;
+    const removeBg = vi.spyOn(laneFolderRemoval, "removeLaneTrashInBackground");
+    const gitSpy = vi.spyOn(gitModule, "runGit").mockImplementationOnce(async (...args: Parameters<typeof gitModule.runGit>) => {
+      const out = await realRunGit(...args);
+      for (const dir of dirs) redirect(pool.poolRoot, dir, elsewhere);
+      return out;
+    });
+    const res = await poolFor([LANE_ID]).recoverAndMaintain();
+    expect(gitSpy).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({ cleanedLocks: 0, cleanedOrphanSlots: 0, cleanedOrphanAdminDirs: 0, evictedSpares: 0 });
+    expect(removeBg).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(pool.poolRoot, "warm.lock"))).toBe(true);
+    expect(snapshot()).toEqual(before);
+    expect(fs.readFileSync(path.join(elsewhere, "slots", "orphan-dir", "keep.txt"), "utf8")).toBe("keep");
+    expect(fs.readFileSync(path.join(elsewhere, "quarantine", "victim", "keep.txt"), "utf8")).toBe("keep");
+  });
+
+  it("stops eviction and quarantine sweep when links appear mid-Step 4 or inside quarantine", async () => {
+    const { root, hooks, pool, poolFor } = await claimedLane();
+    const elsewhere = tempDir();
+    const worktreesDir = path.join(root, ".ade", "worktrees");
+    const twoSparePool = createLaneHotSparePool({
+      projectRoot: root,
+      worktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 2 }),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      getFreeDiskBytesFn: () => hooks.freeDisk(),
+      defaultRacyWaitMs: 0,
+      listActiveLaneIds: () => new Set([LANE_ID]),
+    });
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    fs.mkdirSync(path.join(pool.poolRoot, "quarantine"), { recursive: true });
+    write(elsewhere, "victim/keep.txt", "keep");
+    createTestDirectoryLink(path.join(elsewhere, "victim"), path.join(pool.poolRoot, "quarantine", "linked-trash"));
+    write(elsewhere, "quarantine/other/keep.txt", "keep");
+    write(elsewhere, "manifests/keep.dep-manifest.json", "{}");
+    const slots = fs.readdirSync(path.join(pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json")).map((n) => n.slice(0, -".meta.json".length)).sort();
+    expect(slots).toHaveLength(2);
+    for (const id of slots) {
+      write(elsewhere, `slots/${id}.meta.json`, "{}");
+      write(elsewhere, `manifests/${id}.dep-manifest.json`, "{}");
+    }
+    const removeBg = vi.spyOn(laneFolderRemoval, "removeLaneTrashInBackground").mockImplementation(() => {});
+    let redirected = false;
+    const poolWithRename = createLaneHotSparePool({
+      projectRoot: root,
+      worktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 2 }),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      getFreeDiskBytesFn: async () => 0,
+      defaultRacyWaitMs: 0,
+      listActiveLaneIds: () => new Set([LANE_ID]),
+      renameSyncFn: (src, dst) => {
+        fs.renameSync(src, dst);
+        if (!redirected) {
+          redirected = true;
+          redirect(pool.poolRoot, "quarantine", elsewhere);
+          redirect(pool.poolRoot, "manifests", elsewhere);
+        }
+      },
+    });
+    // First, verify a symlink inside a real quarantine directory is never passed to background removal.
+    hooks.freeDisk = async () => null;
+    await twoSparePool.recoverAndMaintain();
+    expect(removeBg).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(elsewhere, "victim", "keep.txt"), "utf8")).toBe("keep");
+    // Now force low-disk eviction of 2 ready spares where eviction #1 redirects quarantine & manifests mid-Step 4.
+    const res = await poolWithRename.recoverAndMaintain();
+    expect(redirected).toBe(true);
+    expect(res.evictedSpares).toBe(1);
+    expect(removeBg).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(path.join(elsewhere, "quarantine", "other", "keep.txt"), "utf8")).toBe("keep");
+    expect(fs.readFileSync(path.join(elsewhere, "manifests", "keep.dep-manifest.json"), "utf8")).toBe("{}");
+    for (const id of slots) {
+      expect(fs.existsSync(path.join(elsewhere, "slots", `${id}.meta.json`))).toBe(true);
+      expect(fs.existsSync(path.join(elsewhere, "manifests", `${id}.dep-manifest.json`))).toBe(true);
+    }
   });
 
   it("takes nothing out of a folder that a link leads to since maintenance last read the lanes", async () => {
