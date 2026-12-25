@@ -13,15 +13,13 @@ import Foundation
 public struct WindowHitCandidate: Equatable {
     public var pid: pid_t
     public var frame: CGRect
-    public var minimized: Bool
     /// The window-server id, for a background event that must name the exact
     /// window it is for. Zero when the caller only needs the process.
     public var windowId: UInt32
 
-    public init(pid: pid_t, frame: CGRect, minimized: Bool, windowId: UInt32 = 0) {
+    public init(pid: pid_t, frame: CGRect, windowId: UInt32 = 0) {
         self.pid = pid
         self.frame = frame
-        self.minimized = minimized
         self.windowId = windowId
     }
 }
@@ -63,7 +61,7 @@ public enum WindowHitTest {
                 ? laneWindowIds.contains(row.windowId) && display.intersects(row.frame)
                 : row.layer < 1000 && lanePids.contains(row.pid) && display.contains(row.frame)
             guard admitted else { return nil }
-            return WindowHitCandidate(pid: row.pid, frame: row.frame, minimized: false, windowId: row.windowId)
+            return WindowHitCandidate(pid: row.pid, frame: row.frame, windowId: row.windowId)
         }
     }
 

@@ -341,30 +341,41 @@ final class AccessibilityDriverTests: XCTestCase {
     /// its own, and the text went to the window of the user.
     func testANativeFieldGetsKeysOnlyInTheKeyWindow() throws {
         let app = NSApplication.shared
-        func type(_ web: WebKitWindow, _ makeKeyWindow: @escaping () -> Void) throws {
-            try web.driver.type(web.element, record: web.record, text: "secret", clear: false, makeKeyWindow: makeKeyWindow)
-        }
-        // The value of a field needs no keyboard.
-        let native = try WebKitWindow(isWebKit: false)
-        native.field.setAccessibilityValue("my ")
-        app.setAccessibilityFocusedWindow(WebKitWindow.Node())
-        try type(native) {}
-        XCTAssertEqual(native.field.accessibilityValue() as? String, "my secret")
-        XCTAssertEqual(native.field.focusWrites, 0)
-        // When nobody loses the keyboard, a Return can follow: it must not replace the text.
-        try type(native) { app.setAccessibilityFocusedWindow(native.window) }
-        XCTAssertEqual(native.field.accessibilityValue() as? String, "my secretsecret")
-        XCTAssertTrue(native.field.focused)
-        XCTAssertEqual(native.field.accessibilitySelectedTextRange(), NSRange(location: 15, length: 0))
-
         // A field with no value to set, which the app names as focused, as Chromium does.
         let keys = try WebKitWindow(isWebKit: false)
         keys.field.takesValue = false
         app.setAccessibilityApplicationFocusedUIElement(keys.field)
         app.setAccessibilityFocusedWindow(WebKitWindow.Node())
         var asked = 0
-        assertKeyboardRefused { try type(keys) { asked += 1 } }
-        XCTAssertEqual([asked, keys.field.focusWrites], [1, 0])
+        for wasAsked in [false, true] {
+            assertKeyboardRefused {
+                try keys.driver.type(keys.element, record: keys.record, text: "secret", clear: false, makeKeyWindow: {
+                    asked += 1
+                    return wasAsked
+                })
+            }
+        }
+        XCTAssertEqual([asked, keys.field.focusWrites], [2, 0])
+
+        // The value of a field needs no keyboard. AppKit tells the app about it only when the
+        // field has the focus of its window, and a key that follows must not replace it.
+        final class Listener: NSObject, NSTextFieldDelegate {
+            var heard: [String] = []
+            func controlTextDidChange(_ note: Notification) { heard.append((note.object as! NSTextField).stringValue) }
+        }
+        let field = NSTextField(string: "my "), listener = Listener()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 99, height: 40), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = field
+        field.delegate = listener
+        app.setAccessibilityApplicationFocusedUIElement(field.cell)
+        var value: CFTypeRef?
+        AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()), kAXFocusedUIElementAttribute as CFString, &value)
+        let element = try XCTUnwrap(value) as! AXUIElement
+        app.setAccessibilityApplicationFocusedUIElement(nil)
+        try keys.driver.type(element, record: keys.record, text: "secret", clear: false)
+        XCTAssertEqual(listener.heard, ["my secret"])
+        XCTAssertEqual(field.currentEditor()?.selectedRange, NSRange(location: 9, length: 0))
     }
 
     /// The check before a pointer click made its own list of windows. So the
@@ -407,7 +418,7 @@ final class AccessibilityDriverTests: XCTestCase {
         func hidden(in panel: CGWindowID, onScreen: [CGWindowID]) -> CGWindowID? {
             let frame = CGRect(x: 0, y: 0, width: 9, height: 9)
             return native.driver.hiddenWindowId(
-                in: WindowHitCandidate(pid: getpid(), frame: frame, minimized: false, windowId: panel), at: .zero,
+                in: WindowHitCandidate(pid: getpid(), frame: frame, windowId: panel), at: .zero,
                 rows: onScreen.map { WindowHitTest.WindowServerRow(pid: getpid(), windowId: $0, layer: 0, frame: frame) }
             )
         }

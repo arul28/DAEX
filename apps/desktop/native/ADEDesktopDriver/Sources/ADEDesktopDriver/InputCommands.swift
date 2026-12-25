@@ -148,7 +148,7 @@ extension DriverRuntime {
                 try accessibility.click(
                     element, record: record,
                     makeKeyWindow: canMoveKeyboard(of: record.pid, from: keyWindowIds(of: record.pid), laneId: laneId)
-                        ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
+                        ? { [self] in _ = makeKeyWindow(of: record, laneId: laneId) } : nil,
                     pointerHit: { [self] in pointerHit(laneId: laneId, at: $0) }
                 )
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
@@ -210,9 +210,6 @@ extension DriverRuntime {
             let key = payload["key"]?.stringValue ?? ""
             let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             let allLaneWindows = windows.listWindows(laneId: laneId)
-            let activeOpenSavePanel = allLaneWindows.last {
-                !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
-            }
             let pid: pid_t
             var resolvedIndex: JSONValue = .null
             if hasTarget(payload) {
@@ -233,7 +230,6 @@ extension DriverRuntime {
             // process owns every window of an app, on every screen.
             let laneWindows = allLaneWindows.filter { $0.pid == pid }
             let isOpenSavePanelTarget = laneWindows.contains { WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }
-                || (activeOpenSavePanel != nil && pid == activeOpenSavePanel?.pid)
             let laneWindowIds = Set(laneWindows.map(\.id))
             // The lane launched it (not merely claimed a window of it) and every
             // real window it has is on the lane: only then may ⌘Q quit it.
@@ -386,9 +382,9 @@ extension DriverRuntime {
         case "scroll":
             let direction = payload["direction"]?.stringValue ?? "down"
             let amount = payload["amount"]?.intValue ?? 3
-            /// The wheel, at a point that names the window it is for. One posted to the app
-            /// alone goes to the window below the pointer, which can be the user's.
-            func turnWheel(over frame: CGRect) throws -> [String: JSONValue] {
+            /// The wheel, for one window and also when another one covers it. A wheel posted
+            /// to the app alone goes to the window below the pointer, which can be the user's.
+            func turnWheel(over frame: CGRect, of windowId: CGWindowID?) throws -> [String: JSONValue] {
                 let visible = windows.placement(forLane: laneId).map { frame.intersection($0.frame) } ?? .null
                 guard !visible.isEmpty else {
                     throw DriverError(
@@ -399,7 +395,7 @@ extension DriverRuntime {
                 return try backgroundCommand(laneId: laneId, command: "scroll", payload: [
                     "at": .object(["x": .double(visible.midX), "y": .double(visible.midY)]),
                     "direction": .string(direction), "amount": .int(amount),
-                ])
+                ], only: windowId)
             }
             // A scroll with no target is documented ("scroll the display or a
             // target"), so it goes to the window that a `press` goes to. A target
@@ -410,7 +406,8 @@ extension DriverRuntime {
                 let index: [String: JSONValue] = ["resolvedIndex": .int(record.index)]
                 if accessibility.scrollToVisible(element, record: record, direction: direction)
                     || accessibility.moveScrollBar(near: element, direction: direction, amount: amount) { return index }
-                return try turnWheel(over: WindowControl.frame(of: element) ?? record.frame).merging(index) { $1 }
+                return try turnWheel(over: WindowControl.frame(of: element) ?? record.frame, of: record.windowId)
+                    .merging(index) { $1 }
             }
             guard let target = Self.keyTarget(in: windows.listWindows(laneId: laneId)) else {
                 throw DriverError(
@@ -422,7 +419,7 @@ extension DriverRuntime {
                accessibility.moveScrollBar(near: window, direction: direction, amount: amount) {
                 return ["resolvedIndex": .null]
             }
-            return try turnWheel(over: target.frame)
+            return try turnWheel(over: target.frame, of: target.id)
         case "drag":
             throw DriverError(
                 code: DriverErrorCode.invalidArgument,
@@ -585,18 +582,22 @@ extension DriverRuntime {
             let key = payload["key"]?.stringValue ?? ""
             let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             let allLaneWindows = useSystemFocus ? [] : windows.listWindows(laneId: laneId)
-            let activeOpenSavePanel = allLaneWindows.last {
-                !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
+            let target = Self.visibleKeyTarget(in: allLaneWindows), targetPid = target?.pid
+            let isOpenSavePanelTarget = WindowLayerPolicy.isOpenSavePanelService(bundleId: target?.bundleId)
+            // With no app to send it to, the key goes to the app in front, the user's.
+            guard useSystemFocus || targetPid != nil else {
+                throw DriverError(
+                    code: DriverErrorCode.noWindow,
+                    message: "Lane \(laneId) has no visible window to send a key to."
+                )
             }
-            let targetPid = activeOpenSavePanel?.pid ?? Self.visibleKeyTarget(in: allLaneWindows)?.pid
-            let isOpenSavePanelTarget = activeOpenSavePanel != nil && targetPid == activeOpenSavePanel?.pid
-            if !isHumanTakeover && LaneShortcut.hasCommandModifier(modifiers) {
-                guard let pid = targetPid else {
-                    throw DriverError(
-                        code: DriverErrorCode.noWindow,
-                        message: "Lane \(laneId) has no visible window to send a Command shortcut to."
-                    )
+            if !isHumanTakeover, !isOpenSavePanelTarget, let pid = targetPid, !windows.stalls.isStalled(pid: pid) {
+                let keyWindow = keyWindowIds(of: pid)
+                guard keyWindow.isEmpty || isKeyboard(of: pid, in: keyWindow, ofLane: laneId) else {
+                    throw DriverError(code: DriverErrorCode.focusRequired, message: "Keyboard focus is outside the lane. Click the lane window first.")
                 }
+            }
+            if !isHumanTakeover, LaneShortcut.hasCommandModifier(modifiers), let pid = targetPid {
                 let laneWindows = allLaneWindows.filter { $0.pid == pid }
                 let laneWindowIds = Set(laneWindows.map(\.id))
                 let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
@@ -627,7 +628,7 @@ extension DriverRuntime {
             }
         case "type":
             let allLaneWindows = useSystemFocus ? [] : windows.listWindows(laneId: laneId)
-            let targetPid = Self.visibleKeyTarget(in: allLaneWindows)?.pid
+            let target = Self.visibleKeyTarget(in: allLaneWindows), targetPid = target?.pid
             guard useSystemFocus || targetPid != nil else {
                 throw DriverError(
                     code: DriverErrorCode.noWindow,
@@ -641,7 +642,9 @@ extension DriverRuntime {
                 let focusedInLane = focused.map {
                     isFocusedWindowInLane($0, laneWindows: laneWindows, laneWindowIds: laneWindowIds)
                 } ?? false
-                guard isAppActive(targetPid), focusedInLane, accessibility.hasEditingFocus(pid: targetPid) else {
+                // The service of a system panel is never the active app.
+                guard isAppActive(targetPid) || WindowLayerPolicy.isOpenSavePanelService(bundleId: target?.bundleId),
+                      focusedInLane, accessibility.hasEditingFocus(pid: targetPid) else {
                     throw DriverError(
                         code: DriverErrorCode.focusRequired,
                         message: "Refused real type: the lane's target window is not active with a focused editable control. Click an input field first before typing."
@@ -696,11 +699,12 @@ extension DriverRuntime {
 
     /// The `background` mode: pointer events delivered to the process that
     /// owns the lane window under the point. See `BackgroundInput` for why it
-    /// needs no lease.
+    /// needs no lease. For `only`, see `backgroundHit`.
     private func backgroundCommand(
         laneId: String,
         command: String,
-        payload: [String: JSONValue]
+        payload: [String: JSONValue],
+        only windowId: CGWindowID? = nil
     ) throws -> [String: JSONValue] {
         guard let placement = windows.placement(forLane: laneId) else {
             throw DriverError(
@@ -747,7 +751,7 @@ extension DriverRuntime {
             )
         case "scroll":
             let at = try point("at")
-            target = try backgroundTarget(laneId: laneId, at: at, placement: placement, rows: rows)
+            target = try backgroundTarget(laneId: laneId, at: at, placement: placement, rows: rows, only: windowId)
             report = try backgroundInput.scroll(
                 target: target,
                 at: at,
@@ -827,11 +831,14 @@ extension DriverRuntime {
     /// `WindowHitTest.backgroundCandidates`). A panel, a sheet or a popover of another
     /// lane that shares the display is no window of this one, also when both have a
     /// window of its app. Throws when the app does not tell; see `isOfAnotherLane`.
-    private func backgroundHit(
+    /// With `only`, the other windows that the lane lists do not count: an event can go
+    /// past them. A popover or a menu still does.
+    func backgroundHit(
         laneId: String,
         at point: CGPoint,
         placement: DisplayPlacement,
-        rows: [WindowHitTest.WindowServerRow]
+        rows: [WindowHitTest.WindowServerRow],
+        only windowId: CGWindowID? = nil
     ) throws -> WindowHitCandidate? {
         let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
         return try WindowHitTest.backgroundCandidates(
@@ -839,7 +846,8 @@ extension DriverRuntime {
         ).first {
             try $0.frame.contains(point)
                 && (listed.contains($0.windowId)
-                    || !isOfAnotherLane($0, at: point, rows: rows, laneId: laneId, listed: listed))
+                    ? windowId == nil || windowId == $0.windowId
+                    : !isOfAnotherLane($0, at: point, rows: rows, laneId: laneId, listed: listed))
         }
     }
 
@@ -880,9 +888,10 @@ extension DriverRuntime {
         laneId: String,
         at point: CGPoint,
         placement: DisplayPlacement,
-        rows: [WindowHitTest.WindowServerRow]
+        rows: [WindowHitTest.WindowServerRow],
+        only windowId: CGWindowID? = nil
     ) throws -> BackgroundInput.Target {
-        guard let hit = try backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows) else {
+        guard let hit = try backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows, only: windowId) else {
             throw DriverError(
                 code: DriverErrorCode.noWindow,
                 message: "No window of this lane is under (\(Int(point.x)), \(Int(point.y))). Observe first and aim inside a window."

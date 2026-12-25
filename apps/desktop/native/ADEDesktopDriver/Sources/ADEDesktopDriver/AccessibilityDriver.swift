@@ -732,8 +732,8 @@ final class AccessibilityDriver {
     /// a corner free, or hides the whole window. A menu can name only the window that it
     /// belongs to, but the point can be in a round corner, which shows the window below.
     /// So when nothing names the window itself, only what all its free corners agree on
-    /// counts. An element of a window behind it, and of no menu, was found through it and
-    /// tells nothing. Empty when the app does not tell in time, and nil when it hangs.
+    /// counts. What is in a window behind it, and in no menu, was found through it and tells
+    /// nothing. Empty when the app does not tell in time, and nil when it hangs.
     func windowIds(
         around window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
     ) -> [CGWindowID]? {
@@ -751,8 +751,14 @@ final class AccessibilityDriver {
             if found == nil, answered.timeIntervalSince(asked) >= waitsFor { return .timedOut }
             guard answered < deadline else { return .outOfTime }
             guard let found else { return .ids([]) }
-            if let id = AXWindowBridge.windowId(of: found), behind.contains(id), !Self.isOfMenu(found) { return .ids([]) }
-            return Self.windowIds(from: found, deadline: deadline)
+            let owners = Self.windowIds(from: found, deadline: deadline)
+            guard case .ids(let ids) = owners, !ids.contains(window.windowId), !behind.isDisjoint(with: ids) else {
+                return owners
+            }
+            var reader = AXWalkReader(deadline: deadline)
+            let role = reader.string(found, kAXRoleAttribute)
+            guard !reader.timedOut else { return .timedOut }
+            return Self.menuRoles.contains(role) ? owners : .ids([])
         }
         // Inside the round corners and the arrow of a popover, where its app finds nothing.
         let inner = window.frame.insetBy(dx: min(20, window.frame.width / 4), dy: min(20, window.frame.height / 4))
@@ -772,11 +778,7 @@ final class AccessibilityDriver {
         return inside
     }
 
-    private static func isOfMenu(_ element: AXUIElement) -> Bool {
-        AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
-        let role = WindowControl.stringAttribute(element, kAXRoleAttribute)
-        return [kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXMenuBarItemRole].contains(role)
-    }
+    private static let menuRoles: Set<String?> = [kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXMenuBarItemRole]
 
     /// What an app tells about the windows that an element belongs to. One that had no
     /// time left did not answer: that is not the same as an element of no window.
@@ -1082,7 +1084,7 @@ final class AccessibilityDriver {
         // outside WebKit that takes a focus has tried this already.
         if page != nil || !takesFocus, let makeKeyWindow, !hasKeyWindow(element, record: record) {
             makeKeyWindow()
-            _ = Self.settles(within: 0.5) { isInKeyWindow(element, pid: record.pid) }
+            _ = Self.settles(within: 0.5) { hasKeyWindow(element, record: record) }
         }
         // `AXPress` answers with success here too, and the address bar keeps
         // the keyboard. The pointer can still take it.
@@ -1262,27 +1264,21 @@ final class AccessibilityDriver {
         text: String,
         clear: Bool,
         paceMs: Int = 0,
-        makeKeyWindow: @escaping () -> Void = {},
+        makeKeyWindow: @escaping () -> Bool = { false },
         shouldContinue: () -> Bool = { true }
     ) throws {
         if let page = Self.webKitPage(of: element) {
             return try typeInPage(
                 element, in: page, record: record, text: text, clear: clear, paceMs: paceMs,
-                makeKeyWindow: makeKeyWindow, shouldContinue: shouldContinue
+                makeKeyWindow: { _ = makeKeyWindow() }, shouldContinue: shouldContinue
             )
-        }
-        /// The key that follows, such as Return, goes to the field. A new focus selects all
-        /// that is in it, and a key would replace that.
-        func leaveCaretAtEnd() {
-            guard !(Self.isFocused(element) && hasKeyWindow(element, record: record)),
-                  takeFocus(element, record: record, makeKeyWindow: makeKeyWindow),
-                  Self.settles(within: 0.25, { Self.isFocused(element) }),
-                  let length = Self.stringValue(of: element)?.utf16.count else { return }
-            Self.selectText(of: element, from: length, length: 0)
         }
         var isSettable: DarwinBoolean = false
         AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
         if isSettable.boolValue {
+            // An AppKit field tells its app about a new value only while it has the focus of
+            // its window. That moves no key: they stay with the key window.
+            _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             let existing = clear ? "" : (Self.stringValue(of: element) ?? "")
             // Empty text with `clear` is a plain value write, paced or not.
             if paceMs > 0 && !text.isEmpty {
@@ -1295,7 +1291,7 @@ final class AccessibilityDriver {
                     typed.append(character)
                     RunLoopPump.typingPause(paceMs)
                 }
-                if typed.count == text.count { return leaveCaretAtEnd() }
+                if typed.count == text.count { return }
                 // Posting the whole text now would type the part already in
                 // the field a second time.
                 if !typed.isEmpty {
@@ -1305,14 +1301,18 @@ final class AccessibilityDriver {
                     )
                 }
             } else if setValue(element, to: existing + text) {
-                return leaveCaretAtEnd()
+                return
             }
         }
         // Posting is process-wide. If focus did not move to the requested
         // field, select-all and text would land in a different responder. Chromium
         // names the field as focused while another window has the keys.
-        guard takeFocus(element, record: record, makeKeyWindow: makeKeyWindow),
-              Self.settles(within: 0.25, { Self.focusedElement(pid: record.pid) == element }),
+        guard hasKeyWindow(element, record: record)
+                || makeKeyWindow() && Self.settles(within: 0.5, { hasKeyWindow(element, record: record) }) else {
+            throw keyboardRefusal(for: element, pid: record.pid)
+        }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard Self.settles(within: 0.25, { Self.focusedElement(pid: record.pid) == element }),
               hasEditingFocus(pid: record.pid), hasKeyWindow(element, record: record) else {
             throw keyboardRefusal(for: element, pid: record.pid)
         }
@@ -1322,18 +1322,6 @@ final class AccessibilityDriver {
             try postKey(pid: record.pid, keyCode: KeyCodes.table["a"]!, modifiers: [.maskCommand])
         }
         try postText(pid: record.pid, text: text, paceMs: paceMs, shouldContinue: shouldContinue)
-    }
-
-    /// Gives a field that WebKit does not draw the focus of its window, once that has the
-    /// keys of its app. False when it does not get them: `makeKeyWindow` does nothing while
-    /// the user or another lane has the keyboard of the app.
-    private func takeFocus(_ element: AXUIElement, record: ObservedElement, makeKeyWindow: () -> Void) -> Bool {
-        if !hasKeyWindow(element, record: record) {
-            makeKeyWindow()
-            guard Self.settles(within: 0.5, { hasKeyWindow(element, record: record) }) else { return false }
-        }
-        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        return true
     }
 
     // -----------------------------------------------------------------------

@@ -14,14 +14,16 @@ extension DriverRuntime {
     /// any layer: an Open panel at layer 0 lost Escape to the app's main
     /// window and stayed up, with the app modal behind it.
     static func keyTarget(in laneWindows: [DesktopWindow]) -> DesktopWindow? {
-        laneWindows.last { !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }
-            ?? visibleKeyTarget(in: laneWindows) ?? laneWindows.first
+        visibleKeyTarget(in: laneWindows) ?? laneWindows.first
     }
 
-    /// `keyTarget` with no preference for the system panel, and nil when the lane has no
-    /// visible window: a real key goes to no window that nobody sees.
+    /// `keyTarget`, or nil when the lane has no visible window: a real key goes to no
+    /// window that nobody sees.
     static func visibleKeyTarget(in laneWindows: [DesktopWindow]) -> DesktopWindow? {
         let visible = laneWindows.filter { !$0.minimized }
+        if let panel = visible.last(where: { WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }) {
+            return panel
+        }
         // Every app on the display of a Cloud Mac is listed: one that the lane does not
         // hold, or its sheet, gets no key that names no target while the lane holds
         // another one that is visible. An alert is listed only for an app of the lane
@@ -40,7 +42,7 @@ extension DriverRuntime {
         guard !panels.isEmpty, let window = laneWindows.first(where: { $0.id == record.windowId }) else { return nil }
         if let own = panels.first(where: { $0.id == window.id }) { return own }
         let service = windows.panelService(
-            behind: WindowHitCandidate(pid: window.pid, frame: window.frame, minimized: window.minimized, windowId: window.id)
+            behind: WindowHitCandidate(pid: window.pid, frame: window.frame, windowId: window.id)
         )
         return service.flatMap { service in panels.last { $0.pid == service.pid } }
     }
@@ -52,6 +54,12 @@ extension DriverRuntime {
     ) throws -> (element: AXUIElement, record: ObservedElement) {
         guard let windowId = target.record.windowId, windows.ownership.owner(ofWindow: Int(windowId)) != laneId,
               windows.listWindows(laneId: laneId, windowIds: [windowId]).isEmpty else { return target }
+        guard !windows.stalls.isStalled(pid: target.record.pid) else {
+            throw DriverError(
+                code: DriverErrorCode.windowNotReady,
+                message: "The app of this \(target.record.role) does not answer now, so DAEX cannot tell if its window is still on the lane. Try again."
+            )
+        }
         throw DriverError(
             code: DriverErrorCode.handleExpired,
             message: "The window of this \(target.record.role) is no longer on the lane. Observe again and use a fresh handle."
@@ -59,14 +67,18 @@ extension DriverRuntime {
     }
 
     /// The element's window becomes its app's key window, unless another window
-    /// must keep the keyboard.
-    func makeKeyWindow(of record: ObservedElement, laneId: String) {
+    /// must keep the keyboard. False when nothing was asked of the app.
+    @discardableResult
+    func makeKeyWindow(of record: ObservedElement, laneId: String) -> Bool {
         // One read: the window that loses the keyboard is the one that was asked about.
         let key = keyWindowIds(of: record.pid)
-        guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, from: key, laneId: laneId) else { return }
+        guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, from: key, laneId: laneId) else {
+            return false
+        }
         backgroundInput.makeKeyWindow(
             BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame), replacing: key.first
         )
+        return true
     }
 
     /// The key window of an app, then the windows that it belongs to.
@@ -84,8 +96,11 @@ extension DriverRuntime {
     /// A popover that names no window of the lane can be of another lane that has a
     /// window of the app on the same display, as in `isOfAnotherLane`.
     func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> [CGWindowID], laneId: String) -> Bool {
-        guard isAppActive(pid) else { return true }
-        let key = key()
+        !isAppActive(pid) || isKeyboard(of: pid, in: key(), ofLane: laneId)
+    }
+
+    /// Whether the window that an app's keys go to, the first of `key`, is of a lane.
+    func isKeyboard(of pid: pid_t, in key: [CGWindowID], ofLane laneId: String) -> Bool {
         let rows = onScreenRows(withDesktop: key.isEmpty).filter { row in
             if let key = key.first { return row.windowId == key }
             // Nobody types in a window with no size, or in an icon in the menu bar.
