@@ -440,11 +440,10 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
   // It has no slice while awake, so no row dims. Its saved chats must still take
   // over: the chat pane and a send read the computer as asleep only from them.
   it.each([
-    { name: "while its relay stays connected", dropped: null },
-    { name: "and its connection drops right after a read of the saved chats", dropped: "connecting" },
-  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped }) => {
-    vi.useFakeTimers();
-    const TARGET = "target-cloud";
+    { name: "while its relay stays connected", dropped: null, TARGET: "target-relay", startsAt: "2027-01-01T10:00:00Z" },
+    { name: "and its connection drops", dropped: "connecting", TARGET: "target-drops", startsAt: "2027-01-01T12:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, TARGET, startsAt }) => {
+    vi.useFakeTimers({ now: new Date(startsAt) });
     const connection = (state: string, connectedAt: string) => ({
       connections: [{
         state,
@@ -498,9 +497,15 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     // The open chat counts as a cloud view once the first read named its computer.
     const view = renderHook(() => useCloudViewOnScreen(true));
 
+    // The saved chats were just read, so only a forced read comes within 30 seconds.
+    await vi.advanceTimersByTimeAsync(50_000);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(savedCopies()).toBeUndefined();
+
     boxState = "asleep";
     if (dropped) emit(connection(dropped, "first"));
-    await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 62_000);
+    await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 12_000);
     expect(machineOnline(TARGET)).toBe(false);
     expect(savedCopies()).toEqual(["chat-1"]);
 

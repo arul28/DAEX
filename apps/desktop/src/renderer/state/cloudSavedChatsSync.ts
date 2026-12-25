@@ -1429,6 +1429,5 @@ export function shouldHoldThreadCommentOnDevice(
   if (isSavedChatsPin(pin)) return true;
   if (!isCloudPin(pin)) return false;
   const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId];
-  // The open tab's own computer has a slice only once its saved chats were read.
-  return slice != null ? !slice.online : connectionOnlineByTargetId.get(pin.targetId) === false;
+  return slice != null && !slice.online;
 }

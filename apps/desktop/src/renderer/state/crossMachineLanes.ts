@@ -3863,9 +3863,13 @@ function applyReachability(): void {
     } else if (bound?.state === "connected" && bound.reconnectingSinceMs == null && !asleepOnItsConnection(boundTargetId)) {
       runtime.dropsByMachineId.delete(boundTargetId);
       restingCloud.machineIds.delete(boundTargetId);
-    } else if (bound && bound.state !== "connected" && !runtime.dropsByMachineId.has(boundTargetId)) {
-      // It has no rows here, so the pass below records no drop for it: without
-      // this one the account is never asked whether it went to sleep.
+    } else if (
+      bound && bound.state !== "connected"
+      && !store.crossMachineLanesByMachineId[boundTargetId]
+      && !runtime.dropsByMachineId.has(boundTargetId)
+    ) {
+      // With no rows here, the pass below records no drop for it: without this
+      // one the account is never asked whether it went to sleep.
       runtime.dropsByMachineId.set(boundTargetId, { droppedAtMs: nowMs, sawAttempt: false, attemptFailed: false });
     }
   }
@@ -4390,7 +4394,11 @@ function probeRestingCloudComputers(): void {
   const lifecycle = runtime.lifecycle;
   const listMachines = window.ade?.cloud?.listMachines;
   if (!cloudReadsWanted(lifecycle) || !isAdeAvailable(listMachines)) return;
-  if (droppedCloudConnections(Date.now()).length === 0 && asleepConnectedCloudConnections().length === 0) return;
+  const dropped = droppedCloudConnections(Date.now());
+  if (dropped.length === 0 && asleepConnectedCloudConnections().length === 0) return;
+  // A computer can wake and drop again while the read runs: the answer is about
+  // the drop it was asked for, never a later one.
+  const askedDrops = new Map(dropped.map((connection) => [connection.target.id, runtime.dropsByMachineId.get(connection.target.id)]));
   restingCloud.probing = true;
   void listMachines().then(
     (result) => {
@@ -4398,12 +4406,14 @@ function probeRestingCloudComputers(): void {
       let changed = false;
       let fellAsleep = false;
       for (const connection of droppedCloudConnections(Date.now())) {
+        const targetId = connection.target.id;
+        if (askedDrops.has(targetId) && askedDrops.get(targetId) !== runtime.dropsByMachineId.get(targetId)) continue;
         const box = cloudBoxForMachine(result.machines, {
           machineKey: cloudKeyOfConnection(connection),
           hostname: connection.target.hostname,
         });
         if (!box || !cloudMachineResting(box.state)) continue;
-        restingCloud.machineIds.set(connection.target.id, null);
+        restingCloud.machineIds.set(targetId, null);
         changed = true;
         fellAsleep = true;
       }

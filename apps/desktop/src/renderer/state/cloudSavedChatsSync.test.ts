@@ -13,7 +13,6 @@ import {
   noteCloudSavedChatsDeleted,
   refreshCloudSavedChats,
   sendWithCloudWakeMark,
-  shouldHoldThreadCommentOnDevice,
 } from "./cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editRestingWorkGroup, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
@@ -572,13 +571,11 @@ describe("settling a saved cloud chat with no live computer", () => {
     expect(machineOnline("target-active-cloud")).toBe(false);
     expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
 
-    expect(shouldHoldThreadCommentOnDevice(false, activePin)).toBe(true);
 
     // Reconnecting without an asleep mark returns the active tab to live RPCs.
     noteCloudConnectionStates([activeConn as never]);
     expect(machineOnline("target-active-cloud")).toBe(true);
     expect(cloudMachineKeyAtRest(activePin)).toBeNull();
-    expect(shouldHoldThreadCommentOnDevice(false, activePin)).toBe(false);
 
     // A computer removed from the connections does not read as online again.
     noteCloudConnectionStates([]);
