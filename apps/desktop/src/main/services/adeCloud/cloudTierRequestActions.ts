@@ -141,7 +141,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       const from = cloudTierOfMachine(box, tiers);
       if (from?.id === to.id) throw new Error(`It's already ${to.label}.`);
       const computerName = (box as CloudLaneMachine).lane?.laneName ?? box.name ?? box.instanceId;
-      const waits = "Nothing changes until they confirm; keep working or end your turn. DAEX tells you in this chat when they keep the size, or once the change is done.";
+      const waits = `Nothing changes until they confirm; keep working or end your turn. ${BRAND.NAME} tells you in this chat when they keep the size, or once the change is done.`;
       return await oneAtATime(chatSessionId, async () => {
         const cards = await deps.approvals?.readCards?.(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT) ?? [];
         const asked = requestsForComputer(cards, chatSessionId, box.instanceId);
@@ -167,7 +167,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         await closeRequests(chatSessionId, open.filter((entry) => entry !== same));
         logger.info?.("cloud.tier_requested", { instanceId: box.instanceId, toSizeId: to.id, fromSizeId: from?.id ?? null, repeated: same !== null });
         const asking = same
-          ? `You already asked the person to change ${computerName} to ${to.label}, and that card is still open in this chat: ${BRAND.NAME} put your new reason on it.`
+          ? `You already asked the person to change ${computerName} to ${to.label}, and that card is still open in this chat: ${BRAND.NAME} put your reason on it.`
           : `Asked the person in this chat to change ${computerName} to ${to.label}.`;
         return { requested: true, requestId, message: `${asking} ${waits}` };
       });
@@ -241,7 +241,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           // Shown at once, and marked told before the send: a report of the same end meanwhile is a no-op.
           await mark(deliver ? told : toldBefore);
           await closeOthers();
-          return deliver ? { deliver, message, unmark: () => mark(toldBefore) } : null;
+          return deliver ? { deliver, message, unmark: () => oneAtATime(chatSessionId, () => mark(toldBefore)) } : null;
         });
         if (!telling) return { answered: true, toldAgent: false };
         const { deliver, message, unmark } = telling;

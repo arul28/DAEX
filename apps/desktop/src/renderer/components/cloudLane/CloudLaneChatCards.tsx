@@ -311,7 +311,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
   if (answered || dismissed) {
     return (
       <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-answered")}>
-        The agent asked to change {request.computerName} to {request.toLabel}. {answered ? card.subtitle : "You kept its size."}
+        The agent asked to change {request.computerName} to {request.toLabel}. {answered ? card.subtitle : `You kept ${request.computerName} at its size.`}
       </p>
     );
   }

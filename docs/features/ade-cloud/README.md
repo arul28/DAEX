@@ -2976,8 +2976,9 @@ never a pin.
   A chat keeps one open card per computer (`cloudTierRequestActions.ts`): asked
   again for the same size, the open card takes the new reason; for another size, a
   new card replaces it. The first answer closes the chat's other open cards about
-  that computer. An answer stands for a repeat for a day, or until the person writes
-  in the chat: the agent gets that answer and no card is posted.
+  that computer. A no, or a yes whose change hasn't ended, stands for a repeat of
+  that size for a day or until the person writes in the chat: the agent gets that
+  answer and no card is posted.
 
 ### Lanes, chats and saved work from the CLI
 
