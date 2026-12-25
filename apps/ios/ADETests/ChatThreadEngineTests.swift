@@ -1223,7 +1223,11 @@ extension ChatThreadEngineTests {
     }
     // While the boundary page is still in flight, the held frame must not leak
     // onto `model.frame` and a concurrent `loadOlder` must join the same fetch.
-    XCTAssertNil(model.frame)
+    // The empty frame that ends the read of the saved copy may be there already.
+    let held = await model.engine.flush()
+    XCTAssertEqual(held?.ingestDiagnostics.awaitingBoundaryPage, true)
+    model.applyPendingFrame()
+    XCTAssertEqual(texts(model.frame), [])
     let joinedLoad = Task { await registry.loadOlder(key) }
     fetchFinish?.resume(returning: ChatThreadOlderPageInput(
       sessionId: sessionId,
