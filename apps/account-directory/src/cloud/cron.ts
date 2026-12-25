@@ -1,6 +1,6 @@
 import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
 import { unverifiedFreeAccountCheck } from "./freePlanGithub";
-import { syncAdPricesInTick, syncPhonePricesInTick } from "./adPrice";
+import { syncAdPricesInTick, syncComputerPrice, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
 import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessages";
@@ -27,11 +27,13 @@ import { createComputerProvider } from "./computerProvider";
 import { runMacDriveUpkeep } from "./macDrives";
 import { isMacRow, runMacTick } from "./macProvider";
 import { runPlanLimitChecks } from "./planCleanup";
+import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
 import { computersInJobs } from "./jobs";
+import { KEEP_AWAKE_STATE_COMMAND, onlyTimerKeepsAwake } from "./computerCommands";
 import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
-import { runCloudAutoUpdates, updateBootStatements } from "./updates";
+import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
 import {
   withBotLinks,
   PENDING_TIMEOUT_MS,
@@ -40,6 +42,8 @@ import {
   diskDayStatement,
   hasNoFreePlan,
   freeShareSql,
+  freeWakeStatements,
+  freeWindowGuard,
   goneFromProviderStatements,
   groupByUser,
   hoursState,
@@ -85,6 +89,11 @@ const NO_CHECK_IN_MS = 10 * 60_000;
 const ASK_SIGN_IN_UNTIL_MS = 5 * 60_000;
 /** Most of them asked in one tick: when the account server itself was away, every computer looks silent. */
 const ASK_SIGN_IN_PER_TICK = 8;
+/** An awake computer whose reports name no agent at work for this long is asked what keeps it awake (`updateKeptAwakeByTimer`). */
+const NO_AGENT_WORK_MS = 6 * 60 * 60_000;
+const ASK_WHY_AWAKE_TIMEOUT_MS = 15_000;
+/** Most of them asked in one run of the ten-minute checks: each may start an update. */
+const ASK_WHY_AWAKE_PER_RUN = 8;
 /** A grow the provider hasn't reported yet is left alone this long, so the tick can't give its room away. */
 const DISK_GROW_SETTLE_MS = 10 * 60_000;
 /** Exec gets this long; the command gives itself 40 s. */
@@ -586,7 +595,7 @@ export function prepareStopBackupReportId(stdout: string): string | null {
  */
 async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
   const unseen = computers.filter((computer) => (computer.free_wake_until == null || computer.free_wake_until <= now) && silentMs(computer, now) > NO_CHECK_IN_MS);
-  await runWithConcurrency(await unexpectedlySilent(env, unseen, now), 4, async (computer) => {
+  await runWithConcurrency(await withoutJoiningOrInJob(env, unseen, now), 4, async (computer) => {
     try {
       // It may run and only be signed out: asked while it is awake, so its person reads that and not "offline".
       await recordIfSignedOut(env, provider, computer, now);
@@ -608,12 +617,16 @@ async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computer
     const ms = silentMs(computer, now);
     return !foundSignedOut(computer) && ms > ASK_SIGN_IN_AFTER_MS && ms <= ASK_SIGN_IN_UNTIL_MS;
   });
-  const due = await unexpectedlySilent(env, silent, now);
-  // Others each minute: the ones that give no answer stay in the list, and must not take every question.
-  const first = due.length > 0 ? (Math.floor(now / 60_000) * ASK_SIGN_IN_PER_TICK) % due.length : 0;
-  await runWithConcurrency([...due.slice(first), ...due.slice(0, first)].slice(0, ASK_SIGN_IN_PER_TICK), 4, async (computer) => {
+  const due = await withoutJoiningOrInJob(env, silent, now);
+  await runWithConcurrency(nextInTurn(due, ASK_SIGN_IN_PER_TICK, 60_000, now), 4, async (computer) => {
     await recordIfSignedOut(env, provider, computer, now);
   });
+}
+
+/** Others at each run: the ones that give no useful answer stay in the list, and must not take every question. */
+function nextInTurn<T>(due: T[], perRun: number, runEveryMs: number, now: number): T[] {
+  const first = due.length > 0 ? (Math.floor(now / runEveryMs) * perRun) % due.length : 0;
+  return [...due.slice(first), ...due.slice(0, first)].slice(0, perRun);
 }
 
 /** How long an awake computer has said nothing; 0 for one at rest. */
@@ -624,9 +637,13 @@ function silentMs(computer: TickComputer, now: number): number {
   return now - Math.max(computer.last_seen_at ?? 0, computer.status_changed_at ?? computer.awake_since, computer.update_started_at ?? 0);
 }
 
-/** Silent computers without those that are silent for a reason: one that joins its account, or one in a server job. */
-async function unexpectedlySilent(env: CloudEnv, silent: TickComputer[], now: number): Promise<TickComputer[]> {
-  if (silent.length === 0) return [];
+/**
+ * The computers without those a step here must leave alone: one that joins its
+ * account, or one in a server job. When either can't be read, a step on silent
+ * computers goes on with those that checked in before; `unread: "none"` waits.
+ */
+async function withoutJoiningOrInJob(env: CloudEnv, computers: TickComputer[], now: number, unread: "checked_in" | "none" = "checked_in"): Promise<TickComputer[]> {
+  if (computers.length === 0) return [];
   // Unread, any computer that never checked in may be a launch's still joining: those wait for a tick that reads.
   const joining = await computersJoiningLaunches(env, now).catch((error: unknown) => {
     reportCloudFailure("cloud.launch_joining_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -637,8 +654,69 @@ async function unexpectedlySilent(env: CloudEnv, silent: TickComputer[], now: nu
     reportCloudFailure("cloud.jobs_read_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;
   });
-  return silent.filter((computer) => (inJobs ? !inJobs.has(computer.instance_id) : computer.last_seen_at != null)
+  if (unread === "none" && (!joining || !inJobs)) return [];
+  return computers.filter((computer) => (inJobs ? !inJobs.has(computer.instance_id) : computer.last_seen_at != null)
     && (joining ? !joining.has(computer.instance_id) : computer.last_seen_at != null));
+}
+
+/**
+ * What a computer's own note can't say, read after its answer (that can take a while): a sign-in asked for, a
+ * person's last act or a queued message (as for an idle sleep), and a move or a disk grow, which a restart would end.
+ */
+async function updateMustWait(env: CloudEnv, computer: ComputerRow, now: number): Promise<boolean> {
+  const settled = await env.DB.prepare(`
+    select 1 as ok from cloud_computers c where c.instance_id = ? and c.disk_reserved_at is null and c.moving_from is null
+      and not exists (select 1 from cloud_computers m where m.moving_from = c.instance_id and m.deleted_at is null)
+  `).bind(computer.instance_id).first<{ ok: number }>();
+  return !settled || (await computersSigningIn(env, now)).includes(computer.instance_id) || await idleSleepBusy(env, computer, now) != null;
+}
+
+/**
+ * An update for a computer that never rests. A computer updates itself at a
+ * wake or when it is idle, and a chat's timer that is always due within
+ * minutes lets neither come: it stays on its old version for good, and a fault
+ * of that version that keeps it awake is never repaired. A sleep would not end
+ * it, as the same timer wakes it again. So one with no agent at work for hours
+ * is asked what keeps it awake, and when only a timer does, it takes the
+ * update an idle computer takes. The timer goes on after it.
+ */
+async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
+  // Its brain checks in, so the note it wrote is what it sees now (versions before 1.2.153 write it on a change only).
+  const awake = computers.filter((computer) => !isMacRow(computer) && computer.status === "running" && computer.idle_claimed_at == null
+    && now - (computer.status_changed_at ?? now) >= NO_AGENT_WORK_MS && silentMs(computer, now) <= NO_CHECK_IN_MS);
+  if (awake.length === 0) return;
+  const rows = (await env.DB.prepare(`
+    select instance_id from cloud_computer_activity
+    where instance_id in (select value from json_each(?)) and busy = 1 and running_agents = 0 and coalesce(agents_quiet_since, reported_at) <= ?
+  `).bind(JSON.stringify(awake.map((computer) => computer.instance_id)), now - NO_AGENT_WORK_MS).all<{ instance_id: string }>()).results ?? [];
+  const quiet = new Set(rows.map((row) => row.instance_id));
+  const targets = await readUpdateTargets(env);
+  const behind: Array<{ computer: TickComputer; target: string }> = [];
+  for (const computer of await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none")) {
+    await followAccountTrack(env, computer, now, { targets });
+    const target = automaticUpdateTarget(computer, targets, now);
+    if (target) behind.push({ computer, target });
+  }
+  await runWithConcurrency(nextInTurn(behind, ASK_WHY_AWAKE_PER_RUN, OWNER_CHECK_INTERVAL_MS, now), 4, async ({ computer, target }) => {
+    try {
+      // A command wakes a computer at rest, and the row can be a little behind.
+      if ((await provider.getInstance(computer.instance_id)).status !== "running") return;
+      const state = await provider.exec(computer.instance_id, KEEP_AWAKE_STATE_COMMAND, ASK_WHY_AWAKE_TIMEOUT_MS);
+      const onlyTimer = state.exitCode === 0 && onlyTimerKeepsAwake(state.stdout);
+      logCloud("cloud.long_awake_asked", { instanceId: computer.instance_id, awakeMs: now - computer.status_changed_at!, onlyTimer, target });
+      if (!onlyTimer || await updateMustWait(env, computer, now)) return;
+      await startCloudUpdate(env, provider, computer, {
+        reason: "idle",
+        target,
+        expectsReport: true,
+        now,
+        onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
+      });
+    } catch (error) {
+      if (error instanceof CloudUpdateInProgressError) return;
+      reportCloudFailure("cloud.long_awake_update_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    }
+  });
 }
 
 async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances: CloudInstance[], computers: TickComputer[], now: number): Promise<void> {
@@ -673,6 +751,11 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
     await runPlanLimitChecks(env, computers, now);
   } catch (error) {
     reportCloudFailure("cloud.plan_cleanup_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
+  try {
+    await updateKeptAwakeByTimer(env, provider, computers, now);
+  } catch (error) {
+    reportCloudFailure("cloud.long_awake_update_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
   // The hidden awake cap: a wake through ADE waits or is refused at it, but a request
   // straight to a computer wakes it too, so an account past it is reported here.
@@ -809,10 +892,31 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   }
 }
 
+/**
+ * Writes the free time of an earlier day (an update's window) to its day while the computer stays awake. It is
+ * otherwise written when the stretch closes, and the reconcile of that day, which runs next, would charge it. A
+ * window of today stays: a sign-in that finishes still charges its wait from it.
+ */
+function recordEndedFreeWindow(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
+  const start = computer.free_wake_started_at;
+  if (start == null || computer.free_wake_until == null || computer.free_wake_until > now || utcDay(start) === utcDay(now)) return [];
+  // The window alone: a rate change since this tick read the row moves `awake_since` and keeps the window.
+  const guard = freeWindowGuard(computer);
+  const statements = [
+    ...freeWakeStatements(env, computer, now, guard),
+    env.DB.prepare(`update cloud_computers set free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
+      .bind(computer.instance_id, ...guard.binds),
+  ];
+  computer.free_wake_started_at = null;
+  computer.free_wake_until = null;
+  return statements;
+}
+
 async function settleOpenStretches(env: CloudEnv, computers: TickComputer[], now: number): Promise<void> {
   const statements: D1PreparedStatement[] = [];
   for (const computer of computers) {
     if (computer.awake_since == null || computer.awake_since > now) continue;
+    statements.push(...recordEndedFreeWindow(env, computer, now));
     // Guarded: a sleep since this tick read the row has already charged this stretch.
     statements.push(...restartStretchStatements(env, computer, now));
   }
