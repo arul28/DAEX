@@ -638,8 +638,8 @@ async function onText(
   // A conversation can move to a new thread (another device, a new contact): answers follow the newest one.
   await env.DB.prepare(`
     update scout_texts set space_id = ?, sender_id = ?, last_text_at = ?, warned_first_at = null, warned_last_at = null, problem = null, problem_at = null
-      where user_id = ? and state = 'on'
-  `).bind(line.spaceId, line.senderId, now, row.user_id).run();
+      where user_id = ? and state = 'on' and bot_id = ?
+  `).bind(line.spaceId, line.senderId, now, row.user_id, row.bot_id).run();
   for (const file of content.files) await mark(env, file, row.user_id, "file", now);
   await deliver(env, row, { v: 1, type: "text", id: message.id, botId: row.bot_id!, text, files: content.files.map((id) => ({ id })) }, now, waitUntil, deps);
   hold(waitUntil, sendPhoton(env, line, { type: "typing", active: true }));
@@ -676,7 +676,7 @@ async function onVote(
     await unmark(env, id);
     throw error;
   }
-  await env.DB.prepare("update scout_texts set last_text_at = ?, warned_first_at = null, warned_last_at = null where user_id = ? and state = 'on'").bind(now, row.user_id).run();
+  await env.DB.prepare("update scout_texts set last_text_at = ?, warned_first_at = null, warned_last_at = null where user_id = ? and state = 'on' and bot_id = ?").bind(now, row.user_id, row.bot_id).run();
 }
 
 /** `POST /cloud/scout-texts/webhook`: Photon's signature is the proof. A 503 makes Photon send it again (`RETRY_FOR_MS`). */

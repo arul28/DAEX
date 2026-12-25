@@ -6548,8 +6548,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   @Published var scoutTextWake: ScoutTextWake?
   /// Ends that mark when the wake never comes up.
   var scoutTextWakeEnd: Task<Void, Never>?
+  /// The last text each scout's mark is done with: no news when its page comes back.
+  var scoutTextsDone: [String: Date] = [:]
   /// Moves on each account change, so a wake answer that arrives after it is dropped.
-  private var cloudWakeAccountEpoch: UInt64 = 0
+  private(set) var cloudWakeAccountEpoch: UInt64 = 0
   #if DEBUG
   private var capturesOutboundEnvelopesForTesting = false
   private var capturedOutboundEnvelopesForTesting: [(type: String, requestId: String?, projectId: String?)] = []
