@@ -177,6 +177,65 @@ final class LaneKeyboardTests: XCTestCase {
         XCTAssertNil(runtime.windows.listWindows().first { $0.id == id(sheet) }?.sheetOf)
     }
 
+    /// The alert and the palettes of an app were listed for each lane on the display, so
+    /// Return in one lane pressed the button of an alert in the app of another.
+    func testALaneNeitherSeesNorAnswersTheAlertOfAnAppOfAnotherLane() throws {
+        [laneA, laneB].forEach { place($0, isPrimary: true) }
+        let alert = Self.window(), palette = Self.window(), delete = Button()
+        delete.setAccessibilityRole(.button)
+        delete.setAccessibilityEnabled(true)
+        alert.setAccessibilityDefaultButton(delete)
+        NSApplication.shared.setAccessibilityWindows([ofA, alert, palette])
+        NSApplication.shared.setAccessibilityFocusedWindow(alert)
+        // The lane B has an app of its own, which gets no event here.
+        let otherApp = getppid()
+        runtime.windows.stalls.noteStall(pid: otherApp)
+        entries = [
+            entry(alert, at: CGPoint(x: 400, y: 100), layer: WindowLayerPolicy.modalPanel),
+            entry(palette, at: CGPoint(x: 400, y: 100), layer: 3),
+            entry(ofA, at: CGPoint(x: 0, y: 100)), entry(ofB, at: CGPoint(x: 400, y: 100), pid: otherApp),
+        ]
+        func press(_ lane: String) throws {
+            _ = try runtime.input(DriverRequest(id: "1", op: "input", fields: [
+                "laneId": .string(lane), "mode": .string("accessibility"), "command": .string("press"),
+                "payload": .object(["key": .string("return")]),
+            ]))
+        }
+        // The lane A holds a window of the app, or waits for its first one.
+        for isHeld in [true, false] {
+            if !isHeld { runtime.windows.ownership.unpark(windowId: ofA.windowNumber) }
+            let listed = runtime.windows.listWindows(laneId: laneB)
+            XCTAssertTrue(Set(listed.map(\.id)).isDisjoint(with: [id(alert), id(palette)]))
+            // The other lane lists a window that waits to be parked, so its alert is refused.
+            XCTAssertEqual(
+                runtime.pointerHit(laneId: laneB, at: CGPoint(x: 450, y: 150))?.windowId, isHeld ? id(ofB) : nil
+            )
+            XCTAssertThrowsError(try press(laneB))
+            XCTAssertEqual(delete.presses, 0)
+            let own = runtime.windows.listWindows(laneId: laneA)
+            XCTAssertTrue(Set(own.map(\.id)).isSuperset(of: [id(alert), id(palette)]))
+            XCTAssertEqual(DriverRuntime.keyTarget(in: own)?.id, id(alert))
+        }
+        try press(laneA)
+        XCTAssertEqual(delete.presses, 1)
+    }
+
+    /// The release of an app gave the windows of the other lanes back too.
+    func testAReleaseLeavesTheWindowsOfOtherLanes() {
+        let sheet = Self.window(), users = Self.window()
+        ofA.setAccessibilityChildren([Self.sheetElement(of: sheet)])
+        NSApplication.shared.setAccessibilityWindows([ofA, ofB, users])
+        entries += [entry(sheet, at: CGPoint(x: 0, y: 130)), entry(users, at: CGPoint(x: 0, y: 500))]
+        let frame = ofA.frame
+        XCTAssertEqual(
+            Set(runtime.windows.moveWindowsToMainScreen(pid: getpid(), laneId: laneB)), [id(ofB), id(users)]
+        )
+        XCTAssertEqual(ofA.frame, frame)
+        XCTAssertNotEqual(ofB.frame, frame)
+        XCTAssertEqual(runtime.windows.ownership.owner(ofWindow: ofA.windowNumber), laneA)
+        XCTAssertNil(runtime.windows.ownership.owner(ofWindow: ofB.windowNumber))
+    }
+
     /// The app of two lanes was watched for the last one only. When that lane let go of
     /// it, nobody parked the next windows of the other lane.
     func testTheWatchOfAnAppGoesToALaneThatStillHoldsAWindow() throws {
@@ -207,7 +266,13 @@ final class LaneKeyboardTests: XCTestCase {
             }
             // One that opened just before is not of the other lane either.
             entries.append(entry(Self.window(), at: CGPoint(x: 400, y: 500)))
-            if isRelease { windows.release(windowId: id(ofB)) } else { windows.clearPlacement(laneId: laneB) }
+            if isRelease {
+                // Only the app that the lane launched goes back whole, without the windows of other lanes.
+                let opened = isLaunched ? [id(users), try XCTUnwrap(newWindows().first)] : []
+                XCTAssertEqual(windows.release(windowId: id(ofB)).map { Set($0.releasedWindowIds) }, Set([id(ofB)] + opened))
+            } else {
+                windows.clearPlacement(laneId: laneB)
+            }
             XCTAssertEqual(tracker.laneId(forPid: pid), laneC, "the last one that took a window")
             XCTAssertEqual(newWindows(), [], "the user keeps the windows that were there")
             let next = Self.window()
@@ -242,13 +307,32 @@ final class LaneKeyboardTests: XCTestCase {
             assertRefusesEveryCommand(of: laneB)
             XCTAssertTrue(canMoveKeyboard(laneA))
         }
+        // One that names no other window can be of any lane that shares the display.
+        popover.setAccessibilityTopLevelUIElement(nil)
+        entries.removeFirst(2)
+        entries.insert(entry(popover, at: CGPoint(x: 0, y: 500), layer: 101), at: 0)
+        NSApplication.shared.setAccessibilityFocusedWindow(popover)
+        for isPrimary in [true, false] {
+            [laneA, laneB].forEach { place($0, isPrimary: isPrimary) }
+            assertRefusesEveryCommand(of: laneB)
+            place(laneA, isPrimary: false, on: users.id)
+            XCTAssertTrue(canMoveKeyboard(laneB), "no other lane has a window of the app here")
+        }
+        [laneA, laneB].forEach { place($0, isPrimary: true) }
+        NSApplication.shared.setAccessibilityFocusedWindow(ownPopover)
+        XCTAssertTrue(canMoveKeyboard(laneB))
+        popover.setAccessibilityTopLevelUIElement(ofA)
 
         // Nobody types there, so a click of the other lane went into the popover above
         // its window, or a field below was "covered".
         isInFront = false
         var found: [(frame: CGRect, element: AXUIElement)] = [], asked = 0
-        runtime.accessibility = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }) { _, point in
+        var late: TimeInterval = 0, lateFrom = Int.max
+        runtime.accessibility = AccessibilityDriver(
+            handles: HandleRegistry(), log: { _ in }, now: { Date().addingTimeInterval(late) }
+        ) { _, point in
             asked += 1
+            if asked >= lateFrom { late += TimeInterval(AXTimeouts.walkRead) }
             return found.first { $0.frame.contains(point) }?.element
         }
         func show(_ windows: [(window: NSWindow, x: Double)]) throws {
@@ -291,6 +375,28 @@ final class LaneKeyboardTests: XCTestCase {
             assertRefusesEveryCommand(of: laneB)
             assertRefuses("drag", of: laneB, ["from": point(410), "to": point(450)])
         }
+
+        // The round corner of a menu shows the window below it, and the rest of the menu
+        // names the window that it belongs to.
+        let hole = CGRect(x: 445, y: 145, width: 10, height: 10)
+        found = [(hole, try axElement(of: ofB)), (display.bounds, try axElement(of: ofA))]
+        XCTAssertEqual(hit(laneB), id(ofB), "the menu of the other lane took the click")
+        XCTAssertEqual(hit(laneA), id(ownPopover))
+        found[1].element = try axElement(of: ofB)
+        found.insert((CGRect(x: 700, y: 300, width: 40, height: 40), try axElement(of: ofA)), at: 1)
+        assertRefusesEveryCommand(of: laneB)
+        // A slow app has no time left to tell whose popover is around that hole.
+        found = [(hole, try axElement(of: ofB)), (display.bounds, try axElement(of: ownPopover))]
+        XCTAssertEqual(hit(laneB), id(ownPopover))
+        ownPopover.setAccessibilityTopLevelUIElement(ofA)
+        XCTAssertEqual(hit(laneB), id(ofB))
+        for call in [1, 2] {
+            (asked, late, lateFrom) = (0, 0, call)
+            XCTAssertNil(hit(laneB), "late in call \(call)")
+        }
+        (late, lateFrom) = (0, .max)
+        ownPopover.setAccessibilityTopLevelUIElement(ofB)
+        found = [(display.bounds, try axElement(of: ofB))]
 
         // An app that hangs is not asked again.
         asked = 0
@@ -351,13 +457,22 @@ final class LaneKeyboardTests: XCTestCase {
 
     private func entry(
         _ window: NSWindow, at origin: CGPoint, size: CGSize = CGSize(width: 300, height: 200), layer: Int = 0,
-        isOnScreen: Bool = true
+        isOnScreen: Bool = true, pid: pid_t = getpid()
     ) -> [String: Any] {
         [
-            kCGWindowOwnerPID as String: getpid(), kCGWindowNumber as String: id(window), kCGWindowLayer as String: layer,
+            kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id(window), kCGWindowLayer as String: layer,
             kCGWindowBounds as String: CGRect(origin: origin, size: size).dictionaryRepresentation,
             kCGWindowIsOnscreen as String: isOnScreen, kCGWindowName as String: "Demo",
         ]
+    }
+
+    private final class Button: NSAccessibilityElement {
+        var presses = 0
+
+        override func accessibilityPerformPress() -> Bool {
+            presses += 1
+            return true
+        }
     }
 
     private static func window() -> NSWindow {

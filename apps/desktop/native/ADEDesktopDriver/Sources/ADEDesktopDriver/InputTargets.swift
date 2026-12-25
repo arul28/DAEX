@@ -19,7 +19,8 @@ extension DriverRuntime {
             return openSavePanel
         }
         // Every app on the display of a Cloud Mac is listed: the sheet of one that the
-        // lane does not hold gets no key that names no target.
+        // lane does not hold gets no key that names no target. An alert is listed only
+        // for an app of the lane (`WindowControl.listWindows`).
         let held = Set(laneWindows.filter { $0.laneId != nil }.map(\.id))
         return visible.last {
             $0.layer >= WindowLayerPolicy.modalPanel
@@ -50,6 +51,8 @@ extension DriverRuntime {
     /// menu bar panel, on the desktop, or in the window of another lane. Nobody
     /// loses the keyboard when a window of this lane has it already. An app that
     /// names no key window can have it in any window, so each must be the lane's.
+    /// A key popover that names no window of the lane can be of another lane that has
+    /// a window of the app on the same display, as in `isOfAnotherLane`.
     func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> [CGWindowID], laneId: String) -> Bool {
         guard isAppActive(pid) else { return true }
         let key = key()
@@ -61,10 +64,11 @@ extension DriverRuntime {
         }
         let ids = key.isEmpty ? rows.map(\.windowId) : [key[0]]
         guard !windows.isHeldByAnotherLane(ids + key, than: laneId) else { return false }
+        lazy var listed = Set(windows.listWindows(laneId: laneId).map(\.id))
+        if !key.isEmpty, windows.sharesApp(pid, onDisplayOf: laneId), listed.isDisjoint(with: key) { return false }
         // Nobody sits at a DAEX Cloud Mac, whose main display is the lane's: only
         // another lane can lose the keyboard there.
         if windows.isPrimaryDisplayLane(laneId) { return true }
-        let listed = Set(windows.listWindows(laneId: laneId).map(\.id))
         return ids.allSatisfy { id in
             listed.contains(id)
                 || rows.contains { $0.windowId == id && windows.isOnDisplay(ofLane: laneId, $0.frame) }
