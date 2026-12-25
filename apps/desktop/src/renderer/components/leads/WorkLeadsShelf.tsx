@@ -78,14 +78,15 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
         data-session-id={item.session.id}
         data-session-row-action=""
         data-lead-tile={item.session.id}
-        data-selected={highlighted ? "true" : undefined}
+        data-selected={selected ? "true" : undefined}
+        // Dedicated DOM channel for multi-selected tiles (kept separate from `data-selected` for the open chat).
         data-multi-selected={multiSelected ? "true" : undefined}
         aria-pressed={highlighted}
         onClick={(event) => onSelect(item, event)}
         onContextMenu={(event) => onContextMenu(item, event)}
         className={cn(
           "group relative flex w-full min-w-0 flex-col items-center gap-1.5 rounded-xl bg-transparent pb-0.5 pt-1 text-center outline-none transition-colors focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]",
-          multiSelected && "bg-fg/[0.06] ring-1 ring-accent/45",
+          multiSelected && "bg-fg/[0.06] ring-1 ring-accent/35",
         )}
       >
         <div className="relative flex items-center justify-center">

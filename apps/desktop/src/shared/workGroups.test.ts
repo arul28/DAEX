@@ -46,7 +46,7 @@ function makeSession(overrides: Partial<CrossLaneSpawnSession> & { id: string })
 }
 
 describe("workGroups cross-machine identity and Focus folding", () => {
-  it("unifies cross-machine group ids and resolves cross-lane / remote:<device>:<chat> coordinators without altering same-lane visual nesting", () => {
+  it("unifies cross-machine group ids, resolves cross-lane / remote:<device>:<chat> coordinators, and excludes stale subagents without altering same-lane visual nesting", () => {
     const detId = createSessionWorkGroupId("DAEX Cloud Machine Cards");
     expect(detId).toMatch(/^grp_daex-cloud-machine-cards_[0-9a-f]{12}$/);
     expect(createSessionWorkGroupId("  daex   cloud machine cards ")).toBe(detId);

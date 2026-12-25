@@ -217,10 +217,36 @@ function isBusyAgentRow(session: TerminalSessionSummary, row: WorkRowFocus): boo
   return !row.holdsOut && (row.status === "working" || row.status === "waiting") && isAgentSession(session);
 }
 
-type LaneFocusRows = {
+export type LaneFocusRows = {
   rowBySessionId: ReadonlyMap<string, WorkRowFocus | null>;
   busyIds: ReadonlySet<string>;
 };
+
+export type LaneFocusRowsArgs = {
+  sessions: readonly TerminalSessionSummary[];
+  filingBuckets: ReadonlyMap<string, SessionFilingBucket>;
+  laneWaiting: boolean;
+  seenAtBySessionId: Readonly<Record<string, string>>;
+  nestedSessionIds: ReadonlySet<string>;
+  busySubagentParentIds?: ReadonlySet<string>;
+  /** The clock for the stall and wake rules; the caller re-runs this when a deadline passes. */
+  nowMs?: number;
+};
+
+/** Every row of one lane, computed once, and the ids of the lane's busy agent rows. */
+export function buildLaneFocusRows(args: LaneFocusRowsArgs): LaneFocusRows {
+  return laneFocusRows(
+    args.sessions,
+    (session) => isWorkRowSeen(session, args.seenAtBySessionId[session.id]),
+    {
+      filingBuckets: args.filingBuckets,
+      laneWaiting: args.laneWaiting,
+      nestedSessionIds: args.nestedSessionIds,
+      busySubagentParentIds: args.busySubagentParentIds,
+      nowMs: args.nowMs,
+    },
+  );
+}
 
 /** Every row of one lane, computed once, and the ids of the lane's busy agent rows. */
 function laneFocusRows(
@@ -308,33 +334,17 @@ export const EMPTY_WORK_SEEN_AT: Readonly<Record<string, string>> = {};
  * finished parent is Waiting rather than Done: the subagent wakes it when its
  * turn ends, so its real Done is still to come.
  */
-export function summarizeLaneFocus(args: {
-  sessions: readonly TerminalSessionSummary[];
-  filingBuckets: ReadonlyMap<string, SessionFilingBucket>;
-  laneWaiting: boolean;
-  seenAtBySessionId: Readonly<Record<string, string>>;
-  nestedSessionIds: ReadonlySet<string>;
-  busySubagentParentIds?: ReadonlySet<string>;
+export function summarizeLaneFocus(args: LaneFocusRowsArgs & {
   launching?: number;
-  /** The clock for the stall and wake rules; the caller re-runs this when a deadline passes. */
-  nowMs?: number;
+  /** Optional precomputed `buildLaneFocusRows` result (e.g. from `laneFocusRowsCached`). */
+  laneRows?: LaneFocusRows;
 }): WorkLaneFocus {
   const launching = args.launching ?? 0;
   let status: WorkLaneFocusStatus | null = launching > 0 ? "working" : null;
   let busy = launching;
   let heldOut = false;
   let failed = false;
-  const lane = laneFocusRows(
-    args.sessions,
-    (session) => isWorkRowSeen(session, args.seenAtBySessionId[session.id]),
-    {
-      filingBuckets: args.filingBuckets,
-      laneWaiting: args.laneWaiting,
-      nestedSessionIds: args.nestedSessionIds,
-      busySubagentParentIds: args.busySubagentParentIds,
-      nowMs: args.nowMs,
-    },
-  );
+  const lane = args.laneRows ?? buildLaneFocusRows(args);
   for (const session of args.sessions) {
     const row = lane.rowBySessionId.get(session.id);
     if (!row) continue;
@@ -350,9 +360,10 @@ export function summarizeLaneFocus(args: {
 /**
  * Count top-level finished/done agent chats (clean finishes, stopped, ended)
  * in `visibleSessions`, using `rosterSessions` to recognize resting
- * `awaitingOwnWorkAt` coordinators that are Waiting on a busy launched chat.
+ * `awaitingOwnWorkAt` coordinators that are Waiting on a busy launched chat
+ * and helpers deferred to a busy launcher in the same lane.
  * Excludes running, waiting, needs_you, failed, stale/stalled, snoozed,
- * settled, nested rows, and plain shells.
+ * settled, deferred busy-launcher helpers, nested rows, and plain shells.
  */
 export function countDoneAgentSessions(args: {
   visibleSessions: readonly TerminalSessionSummary[];
@@ -363,19 +374,19 @@ export function countDoneAgentSessions(args: {
   nestedSessionIds: ReadonlySet<string>;
   busySubagentParentIds?: ReadonlySet<string>;
   nowMs?: number;
+  /** Optional precomputed `buildLaneFocusRows` result for `rosterSessions` (e.g. from `laneFocusRowsCached`). */
+  laneRows?: LaneFocusRows;
 }): number {
   if (args.visibleSessions.length === 0) return 0;
-  const lane = laneFocusRows(
-    args.rosterSessions,
-    (session) => isWorkRowSeen(session, args.seenAtBySessionId[session.id]),
-    {
-      filingBuckets: args.filingBuckets,
-      laneWaiting: args.laneWaiting,
-      nestedSessionIds: args.nestedSessionIds,
-      busySubagentParentIds: args.busySubagentParentIds,
-      nowMs: args.nowMs,
-    },
-  );
+  const lane = args.laneRows ?? buildLaneFocusRows({
+    sessions: args.rosterSessions,
+    filingBuckets: args.filingBuckets,
+    laneWaiting: args.laneWaiting,
+    seenAtBySessionId: args.seenAtBySessionId,
+    nestedSessionIds: args.nestedSessionIds,
+    busySubagentParentIds: args.busySubagentParentIds,
+    nowMs: args.nowMs,
+  });
   let count = 0;
   for (const session of args.visibleSessions) {
     if (!isAgentSession(session) || args.nestedSessionIds.has(session.id)) continue;
@@ -387,7 +398,9 @@ export function countDoneAgentSessions(args: {
         busySubagentParentIds: args.busySubagentParentIds,
         nowMs: args.nowMs,
       });
-    if (row && row.status === "done" && !row.failed && !row.missedWake) count += 1;
+    if (!row) continue;
+    if (deferredToBusyLauncher(session, row, lane.busyIds)) continue;
+    if (row.status === "done" && !row.failed && !row.missedWake) count += 1;
   }
   return count;
 }
@@ -573,5 +586,107 @@ export function workFocusQueueBuckets(args: WorkFocusQueueArgs): WorkFocusQueueB
     }
     if (row.status === "done") done.push(session.id);
   }
+  return { urgent, done };
+}
+
+const EMPTY_FOCUS_SESSIONS: readonly TerminalSessionSummary[] = [];
+const EMPTY_FOCUS_ID_SET: ReadonlySet<string> = new Set();
+
+/**
+ * Partition a roster into the three Focus queue slices — ungrouped lane chats,
+ * unfolded Workstream Group chats (plus nested children), and active Leads
+ * (plus nested children) — guarding each `.filter(...)` behind a cheap
+ * `.some(...)` scan so the common case allocates nothing.
+ */
+export function selectFocusQueueSlices(args: {
+  sessions: readonly TerminalSessionSummary[];
+  /** Skip the ungrouped slice altogether (e.g. when a single foreign lane is folded). */
+  skipUngrouped?: boolean;
+  excludedFromUngroupedIds?: ReadonlySet<string>;
+  unfoldedGroupIds?: ReadonlySet<string>;
+  activeLeadOwnedIds?: ReadonlySet<string>;
+}): {
+  ungrouped: readonly TerminalSessionSummary[];
+  unfoldedGroup: readonly TerminalSessionSummary[];
+  leads: readonly TerminalSessionSummary[];
+} {
+  const { sessions, skipUngrouped, excludedFromUngroupedIds, unfoldedGroupIds, activeLeadOwnedIds } = args;
+  const ungrouped = skipUngrouped
+    ? EMPTY_FOCUS_SESSIONS
+    : excludedFromUngroupedIds && excludedFromUngroupedIds.size > 0
+        && sessions.some((session) => excludedFromUngroupedIds.has(session.id))
+      ? sessions.filter((session) => !excludedFromUngroupedIds.has(session.id))
+      : sessions;
+  const unfoldedGroup = unfoldedGroupIds && unfoldedGroupIds.size > 0
+    && sessions.some((session) => unfoldedGroupIds.has(session.id))
+    ? sessions.filter((session) => unfoldedGroupIds.has(session.id))
+    : EMPTY_FOCUS_SESSIONS;
+  const leads = activeLeadOwnedIds && activeLeadOwnedIds.size > 0
+    && sessions.some((session) => activeLeadOwnedIds.has(session.id))
+    ? sessions.filter((session) => activeLeadOwnedIds.has(session.id))
+    : EMPTY_FOCUS_SESSIONS;
+  return { ungrouped, unfoldedGroup, leads };
+}
+
+export type AppendFocusQueueSlicesArgs = Omit<WorkFocusQueueArgs, "sessions" | "foldedLaneIds"> & {
+  /** Optional base buckets (for example, from an ungrouped pass that respected `foldedLaneIds`). */
+  base?: WorkFocusQueueBuckets;
+  /** Slices evaluated with lane folding bypassed and deduplicated into the result in order. */
+  slices: readonly (readonly TerminalSessionSummary[])[];
+};
+
+/**
+ * Evaluate one or more Focus queue slices (with lane folding bypassed) and
+ * append their urgent/done ids onto optional `base` buckets without duplicates.
+ *
+ * Lazily builds the dedup set only when a second non-empty source appends ids,
+ * keeping the common no-group/no-Lead case allocation-free.
+ */
+export function appendFocusQueueSlices(args: AppendFocusQueueSlicesArgs): WorkFocusQueueBuckets {
+  const base = args.base;
+  const baseNonEmpty = Boolean(base && (base.urgent.length > 0 || base.done.length > 0));
+  let urgent: string[] | null = null;
+  let done: string[] | null = null;
+  let seenIds: Set<string> | null = null;
+
+  for (const slice of args.slices) {
+    if (slice.length === 0) continue;
+    const extra = workFocusQueueBuckets({
+      sessions: slice,
+      filingBuckets: args.filingBuckets,
+      foldedLaneIds: EMPTY_FOCUS_ID_SET,
+      laneWaiting: args.laneWaiting,
+      seenAtBySessionId: args.seenAtBySessionId,
+      nestedSessionIds: args.nestedSessionIds,
+      busySubagentParentIds: args.busySubagentParentIds,
+      nowMs: args.nowMs,
+    });
+    if (extra.urgent.length === 0 && extra.done.length === 0) continue;
+    if (!urgent || !done) {
+      if (!baseNonEmpty) {
+        urgent = extra.urgent;
+        done = extra.done;
+        continue;
+      }
+      urgent = [...base!.urgent];
+      done = [...base!.done];
+    }
+    if (!seenIds) {
+      seenIds = new Set<string>([...urgent, ...done]);
+    }
+    for (const id of extra.urgent) {
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      urgent.push(id);
+    }
+    for (const id of extra.done) {
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      done.push(id);
+    }
+  }
+
+  if (!urgent || !done) return base ?? { urgent: [], done: [] };
+  if (base && urgent.length === base.urgent.length && done.length === base.done.length) return base;
   return { urgent, done };
 }

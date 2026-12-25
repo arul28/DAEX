@@ -2,7 +2,11 @@ import { useEffect, useMemo, useRef } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import type { SessionFilingBucket } from "../../lib/terminalAttention";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
-import { workFocusQueueBuckets, type WorkFocusQueueBuckets } from "./workLaneFocus";
+import {
+  appendFocusQueueSlices,
+  selectFocusQueueSlices,
+  type WorkFocusQueueBuckets,
+} from "./workLaneFocus";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 
@@ -81,7 +85,7 @@ export function useWorkFocusQueueReport({
   excludedFromUngroupedLaneIds?: ReadonlySet<string>;
   /** Sessions anchored upstairs inside an unfolded Workstream Group (keep in Focus even if their lane folded). */
   unfoldedGroupSessionIds?: ReadonlySet<string>;
-  /** Active Leads anchored on the top Leads shelf (keep in Focus even if an unrelated chat in their origin lane folded). */
+  /** Active Leads anchored on the top Leads shelf plus their tucked subagents/shells (keep in Focus even if an unrelated chat in their origin lane folded). */
   activeLeadSessionIds?: ReadonlySet<string>;
   nowMs: number;
   onChange?: (items: readonly WorkFocusQueueItem[], workingCount: number) => void;
@@ -99,45 +103,30 @@ export function useWorkFocusQueueReport({
     pushQueueItems(localBuckets.done, localById, null, false, done);
     for (const row of foreignRows) {
       if (!row.binding) continue;
+      const binding = row.binding;
       const compositeLaneId = `${row.machineId}:${row.lane.id}`;
-      const laneFolded = foldedForeignLaneIds.has(compositeLaneId);
+      const { ungrouped, unfoldedGroup, leads } = selectFocusQueueSlices({
+        sessions: row.sessions,
+        skipUngrouped: foldedForeignLaneIds.has(compositeLaneId),
+        excludedFromUngroupedIds: excludedFromUngroupedLaneIds,
+        unfoldedGroupIds: unfoldedGroupSessionIds,
+        activeLeadOwnedIds: activeLeadSessionIds,
+      });
+      if (ungrouped.length + unfoldedGroup.length + leads.length === 0) continue;
       const filingBuckets = filingBucketsFor(row.sessions);
       const nestedSessionIds = foreignNesting.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_ID_SET;
       const byId = new Map(row.sessions.map((session) => [session.id, session] as const));
-      const seenRowIds = new Set<string>();
-      const evaluateSlice = (slice: readonly TerminalSessionSummary[]) => {
-        if (slice.length === 0) return;
-        const buckets = workFocusQueueBuckets({
-          sessions: slice,
-          filingBuckets,
-          foldedLaneIds: EMPTY_ID_SET,
-          laneWaiting: () => false,
-          seenAtBySessionId,
-          nestedSessionIds,
-          busySubagentParentIds: busyParents,
-          nowMs,
-        });
-        const freshUrgent = buckets.urgent.filter((id) => !seenRowIds.has(id));
-        for (const id of freshUrgent) seenRowIds.add(id);
-        const freshDone = buckets.done.filter((id) => !seenRowIds.has(id));
-        for (const id of freshDone) seenRowIds.add(id);
-        pushQueueItems(freshUrgent, byId, row.binding ?? null, true, urgent);
-        pushQueueItems(freshDone, byId, row.binding ?? null, false, done);
-      };
-      if (!laneFolded) {
-        const ungroupedSessions = excludedFromUngroupedLaneIds && excludedFromUngroupedLaneIds.size > 0
-          ? row.sessions.filter((s) => !excludedFromUngroupedLaneIds.has(s.id))
-          : row.sessions;
-        evaluateSlice(ungroupedSessions);
-      }
-      if (unfoldedGroupSessionIds && unfoldedGroupSessionIds.size > 0) {
-        const unfoldedGroupSessions = row.sessions.filter((s) => unfoldedGroupSessionIds.has(s.id));
-        evaluateSlice(unfoldedGroupSessions);
-      }
-      if (activeLeadSessionIds && activeLeadSessionIds.size > 0) {
-        const leadSessions = row.sessions.filter((s) => activeLeadSessionIds.has(s.id));
-        evaluateSlice(leadSessions);
-      }
+      const rowBuckets = appendFocusQueueSlices({
+        slices: [ungrouped, unfoldedGroup, leads],
+        filingBuckets,
+        laneWaiting: () => false,
+        seenAtBySessionId,
+        nestedSessionIds,
+        busySubagentParentIds: busyParents,
+        nowMs,
+      });
+      pushQueueItems(rowBuckets.urgent, byId, binding, true, urgent);
+      pushQueueItems(rowBuckets.done, byId, binding, false, done);
     }
     const combined = [...urgent, ...done];
     if (!excludedSessionIds || excludedSessionIds.size === 0) return combined;

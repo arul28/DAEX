@@ -404,8 +404,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       ...work.runningFiltered,
       ...work.awaitingInputFiltered,
       ...work.endedFiltered,
+      ...work.settledFiltered.filter((session) => session.pinned),
       ...work.snoozedFiltered,
-      ...work.settledFiltered,
+      ...work.settledFiltered.filter((session) => !session.pinned),
     ],
     [work.awaitingInputFiltered, work.endedFiltered, work.runningFiltered, work.settledFiltered, work.snoozedFiltered],
   );
