@@ -228,7 +228,9 @@ struct LiveInspectMacDesktopReply: Decodable {
   struct Observation: Decodable {
     var id: String?
     var capturedAt: String?
-    var screenshotPath: String
+    /// Nil when the host captured no picture: the capture failed, or an older
+    /// host does not take one for this command.
+    var screenshotPath: String?
     var display: Display
     var elements: [Element]
     var elementCount: Int?

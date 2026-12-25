@@ -695,7 +695,7 @@ describe("macDesktopService start", () => {
       await expect(service.click({ laneId, x: 12, y: 34 })).rejects.toThrow(/--local/);
       expect(driver.calls.some((call) => call.op === MAC_DESKTOP_DRIVER_OPS.input)).toBe(false);
       await service.stop({ laneId });
-      await expect(service.observe({ laneId })).rejects.toThrow(/stopped/);
+      await expect(service.observe({ laneId, includeScreenshot: false })).rejects.toThrow(/stopped/);
       await service.start({ laneId });
       expect(await service.getStatus({ laneId })).not.toHaveProperty("lastCloseReason");
     } finally {

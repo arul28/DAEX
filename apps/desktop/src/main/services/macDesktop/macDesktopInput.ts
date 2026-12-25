@@ -254,7 +254,8 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
   const now = deps.now;
 
   async function observeInternal(
-    args: MacDesktopObserveArgs & {
+    args: Omit<MacDesktopObserveArgs, "includeScreenshot"> & {
+      includeScreenshot?: boolean;
       caption?: string | null;
       /**
        * A watch probe's read: not retained for element handles, not counted

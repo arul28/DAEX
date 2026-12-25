@@ -11597,9 +11597,10 @@ struct WorkToolsMacDesktopRecording: Codable, Equatable {
 
 /// The newest frame captured on the lane's screen. `screenshotPath` is opaque
 /// and goes straight back to `workTools.readObservationPreview`, exactly like a
-/// `WorkToolsObservation.path`.
+/// `WorkToolsObservation.path`. Nil when the host read the screen's elements and
+/// captured no picture.
 struct WorkToolsMacDesktopObservation: Codable, Equatable {
-  var screenshotPath: String
+  var screenshotPath: String?
   var caption: String?
   /// Optional on newer hosts; the phone can still show the frame when the
   /// accessibility walk reports that it stopped early.
