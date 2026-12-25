@@ -188,23 +188,25 @@ describe("one thing at a time on a computer", () => {
   const other = (row: Row) => seedComputer(harness, { instance_id: "other12345", ...row });
   const GROW: Row = { cpu: 4, memory: 8, disk: 24, computerIdle: true, origin: "auto" };
 
-  it.each<[string, () => void, Row]>([
+  it.each<[string, () => void, Row, string?]>([
     ["a size change of a server move's old computer", () => live("move", { source_instance_id: INSTANCE }), { sizeId: "medium" }],
     ["its own disk grow, while a server move copies from it", () => live("move", { source_instance_id: INSTANCE }), GROW],
     ["a disk grow of a server move's new computer", () => live("move", { source_instance_id: "gone", target_instance_id: INSTANCE }), GROW],
     ["a size change while an app's own move copies from it", () => other({ moving_from: INSTANCE }), { sizeId: "medium" }],
     ["a size change of the new computer of an app's own move", () => harness.exec("update cloud_computers set moving_from = 'other12345'"), { sizeId: "medium" }],
     ["a disk grow while a copy of it is made", () => live("copy", { source_instance_id: INSTANCE }), GROW],
-  ])("refuses %s", async (_label, seed, body) => {
+    ["an update while a server move copies from it", () => live("move", { source_instance_id: INSTANCE }), {}, "update"],
+    ["an update of the new computer of an app's own move", () => harness.exec("update cloud_computers set moving_from = 'other12345'"), {}, "update"],
+  ])("refuses %s", async (_label, seed, body, action = "resize") => {
     seedComputer(harness, { type: "default", cpu: 2, memory_gb: 4, disk_gb: 20 });
     provide(harness).resources = { cpu: 2, memory: 4, disk: 20 };
     seed();
 
-    const response = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, body);
+    const response = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/${action}`, body);
 
     expect([response.status, (await refusal(response)).code]).toEqual([409, "computer_busy"]);
-    expect(providerCalls(harness, /POST .*\/resize$/)).toEqual([]);
-    expect(computer(harness)).toMatchObject({ cpu: 2, disk_gb: 20, disk_reserved_at: null });
+    expect(providerCalls(harness, /POST .*\/(resize|update)$/)).toEqual([]);
+    expect(computer(harness)).toMatchObject({ cpu: 2, disk_gb: 20, disk_reserved_at: null, update_state: null });
   });
 
   it("a move that starts while a disk grow reads the disk wins: the grow reserves nothing and never restarts the computer", async () => {

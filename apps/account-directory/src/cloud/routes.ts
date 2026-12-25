@@ -2474,6 +2474,9 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
   if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  // It restarts the computer, as a resize does. A move that starts beside it waits it out (`moves.ts`).
+  const busy = await computerJobBusy(env, computer.instance_id);
+  if (busy) return fail("computer_busy", busy, 409);
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.

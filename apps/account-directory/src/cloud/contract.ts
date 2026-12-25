@@ -188,8 +188,8 @@ import type { CloudPlanId } from "./billingPaths";
  * the launch's own computer, before its agent started, each step once. 409
  * `size_kept` says why not (`CloudAutoSizeRefusal` in `error.reason`); on
  * success the repository's setup is remembered as needing that size.
- * 409 `computer_busy` refuses every resize, a disk grow too, while the
- * computer moves to another one or is part of a server job.
+ * 409 `computer_busy` refuses every resize, a disk grow too, and every update
+ * while the computer moves to another one or is part of a server job.
  * The checkout and portal URLs open in the person's browser and come back to
  * a plain page; read `GET /cloud/account` again to see what changed.
  * `POST /cloud/billing/checkout`, `/portal` and `/free-unlock` take an

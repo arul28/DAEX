@@ -2889,8 +2889,8 @@ never a pin.
   slim job bar above the prompt (`CloudLaneChatStatus`), and Cancel works until
   the copy starts.
   - One at a time. While a computer moves (either end) or is part of any server
-    job, a resize and a disk grow, the computer's own too, answer 409
-    `computer_busy` (`computerJobBusy`): either would restart it in the middle of
+    job, a resize, a disk grow and an update, the computer's own too, answer 409
+    `computer_busy` (`computerJobBusy`): each would restart it in the middle of
     the copy. The disk reservation is written under the same rule
     (`notInJobSql`), so a job that starts beside it wins. A move in turn doesn't
     start on a computer in a job, being updated, growing its disk or held by a
