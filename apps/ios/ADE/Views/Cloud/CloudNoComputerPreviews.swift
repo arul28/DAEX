@@ -119,6 +119,11 @@ enum CloudNoComputerPreviews {
       return AnyView(CloudLaneStatusFixture(kind: .stopping))
     case "duo-cloud-status-mac":
       return AnyView(CloudLaneStatusFixture(kind: .mac))
+    case "duo-cloud-status-borrowed":
+      // A Linux lane whose chat borrowed a Mac: the Mac's own sheet.
+      return AnyView(CloudLaneStatusFixture(kind: .borrowed))
+    case "duo-cloud-status-borrowed-header":
+      return AnyView(CloudLaneStatusFixture(kind: .borrowed, opensSheet: false))
     case "duo-cloud-status-held":
       // Asleep, and kept after a failed save: Keep and Delete anyway.
       return AnyView(CloudLaneStatusFixture(kind: .held))
@@ -780,8 +785,10 @@ private struct CloudLaunchRowsFixture: View {
 /// sleep (no Wake) and a Mac. The account, the computer and its status read
 /// are seeded; nothing reaches an account server.
 private struct CloudLaneStatusFixture: View {
-  enum Kind { case awake, asleep, stopping, mac, held, signedOut }
+  enum Kind { case awake, asleep, stopping, mac, held, signedOut, borrowed }
   let kind: Kind
+  /// False shows the header alone.
+  var opensSheet = true
   /// What shows the computer's state: its status sheet over a chat, or a page of the CTO or scout that lives on it.
   enum Page { case chat, cto, scoutSettings }
   var page = Page.chat
@@ -793,6 +800,9 @@ private struct CloudLaneStatusFixture: View {
 
   private static let deviceId = "preview-cloud-lane-device"
   private static let machineKey = "mk-cloud-lane"
+  private static let chatId = "preview-borrowing-chat"
+  private static let borrowedMacId = "mac0running"
+  private var laneAwake: Bool { kind == .awake || kind == .borrowed }
   private var fleetKey: String { HiddenMachineStore.fleetKey(deviceId: Self.deviceId) }
 
   var body: some View {
@@ -848,12 +858,16 @@ private struct CloudLaneStatusFixture: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
-          if seeded { CloudLaneHeaderStateButton(fleetKey: fleetKey, turnRunning: true) }
+          if seeded { CloudLaneHeaderStateButton(fleetKey: fleetKey, turnRunning: true, chatId: Self.chatId) }
         }
       }
     }
     .sheet(isPresented: $open) {
-      CloudLaneStatusSheet(fleetKey: fleetKey, turnRunning: true)
+      if kind == .borrowed {
+        CloudLaneStatusSheet(fleetKey: fleetKey, turnRunning: true, borrowedInstanceId: Self.borrowedMacId, chatRunsOnCloudComputer: true)
+      } else {
+        CloudLaneStatusSheet(fleetKey: fleetKey, turnRunning: true)
+      }
     }
     // The seeded status read: no account server answers here.
     .environment(\.cloudLaneStatusReader, CloudLaneStatusReader { [live] _ in
@@ -868,7 +882,7 @@ private struct CloudLaneStatusFixture: View {
     .task {
       seed()
       seeded = true
-      open = true
+      open = opensSheet
     }
   }
 
@@ -880,7 +894,7 @@ private struct CloudLaneStatusFixture: View {
     let status: String
     var extra = ""
     switch kind {
-    case .awake: status = "running"
+    case .awake, .borrowed: status = "running"
     case .asleep, .held: status = "asleep"
     case .signedOut:
       status = "running"
@@ -892,7 +906,7 @@ private struct CloudLaneStatusFixture: View {
     }
     // An awake computer and the Mac take the ids the seeded account prices
     // (`CloudPreviews`), so their sheets show the price line.
-    let instanceId = kind == .awake ? "zodqsue74s" : kind == .mac ? "mac0running" : "inst-lane-1"
+    let instanceId = laneAwake ? "zodqsue74s" : kind == .mac ? "mac0running" : "inst-lane-1"
     // A Mac as the server lists one (`macInstanceOf`: type mac, 6 CPU, 8 GB, 20 GB).
     if kind != .mac {
       // What uses the disk and the files git ignores, as an awake Linux computer last measured them.
@@ -902,7 +916,13 @@ private struct CloudLaneStatusFixture: View {
     if let decoded = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(instance.utf8)) {
       sync.cloudServerInstances = [decoded]
     }
-    let machine = #"{"machineKey":"\#(Self.machineKey)","deviceId":"\#(Self.deviceId)","name":"cloud-lane-1","platform":"\#(kind == .mac ? "darwin" : "linux")","deviceType":"server","online":\#(kind == .awake || kind == .mac),"lastSeenAt":\#(now)}"#
+    if kind == .borrowed {
+      let mac = #"{"id":"\#(Self.borrowedMacId)","name":"DAEX Cloud Mac","status":"running","pastDue":false,"type":"mac","os":"mac","mac":{"state":"running","since":\#(now - 600_000),"drive":{"sizeGb":20,"usedGb":7.5}},"resources":{"cpu":6,"memory":8,"disk":20},"metadata":{},"runnerChatId":"\#(Self.chatId)","runnerProjectOrigin":"github.com/octocat/hello-world"}"#
+      if let decoded = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(mac.utf8)) {
+        sync.cloudServerInstances.append(decoded)
+      }
+    }
+    let machine = #"{"machineKey":"\#(Self.machineKey)","deviceId":"\#(Self.deviceId)","name":"cloud-lane-1","platform":"\#(kind == .mac ? "darwin" : "linux")","deviceType":"server","online":\#(laneAwake || kind == .mac),"lastSeenAt":\#(now)}"#
     if let decoded = try? JSONDecoder().decode(AccountMachine.self, from: Data(machine.utf8)) {
       AccountService.shared.seedPreviewMachines([decoded], loaded: true)
     }
@@ -919,8 +939,8 @@ private struct CloudLaneStatusFixture: View {
     let memoryHistory = (0..<12).map { index -> String in
       #"{"at":\#(now - Double(12 - index) * 300_000),"value":\#(5_400_000_000 + Double(index) * 120_000_000)}"#
     }.joined(separator: ",")
-    let liveJSON = kind == .awake || kind == .mac
-      ? #"{"status":"running","awakeSince":\#(now - 1_080_000),"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":6871947673,"limitBytes":21474836480},"verdicts":{"cpu":"healthy","memory":"healthy","disk":"healthy","overall":"healthy"},"cpu":{"percent":24.5,"cores":\#(kind == .mac ? 6 : 4),"at":\#(now),"history":[\#(history)]},"memoryUsage":{"usedBytes":6871947673,"limitBytes":8589934592,"at":\#(now),"history":[\#(memoryHistory)]},"runCost":{"accruedMilli":240,"rateMilliPerHour":800,"computedAt":\#(now),"estimated":true},"restarts":0}"#
+    let liveJSON = laneAwake || kind == .mac
+      ? #"{"status":"running","awakeSince":\#(now - 1_080_000),"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":6871947673,"limitBytes":21474836480},"verdicts":{"cpu":"healthy","memory":"healthy","disk":"healthy","overall":"healthy"},"cpu":{"percent":24.5,"cores":\#(kind == .mac || kind == .borrowed ? 6 : 4),"at":\#(now),"history":[\#(history)]},"memoryUsage":{"usedBytes":6871947673,"limitBytes":8589934592,"at":\#(now),"history":[\#(memoryHistory)]},"runCost":{"accruedMilli":240,"rateMilliPerHour":800,"computedAt":\#(now),"estimated":true},"restarts":0}"#
       : #"{"status":"\#(status)","disk":{"usedBytes":6400000000,"limitBytes":20000000000}}"#
     live = try? JSONDecoder().decode(CloudComputerLiveStatus.self, from: Data(liveJSON.utf8))
   }
