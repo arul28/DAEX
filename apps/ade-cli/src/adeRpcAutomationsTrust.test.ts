@@ -3,13 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDefaultLeadConfig } from "../../desktop/src/shared/lead";
-import { createAdeRpcRequestHandler } from "./adeRpcServer";
+import { createAdeRpcRequestHandler, createCtoActionCaller } from "./adeRpcServer";
 
 const roots: string[] = [];
 const prevEnableAutomations = process.env.ADE_ENABLE_AUTOMATIONS;
 const prevDefaultRole = process.env.ADE_DEFAULT_ROLE;
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (prevEnableAutomations == null) delete process.env.ADE_ENABLE_AUTOMATIONS;
   else process.env.ADE_ENABLE_AUTOMATIONS = prevEnableAutomations;
   if (prevDefaultRole == null) delete process.env.ADE_DEFAULT_ROLE;
@@ -171,6 +172,21 @@ describe("a chat's reports about itself over RPC", () => {
       expect(taken?.isError, `${action}: ${JSON.stringify(taken)}`).toBeFalsy();
     }
     expect(written).toEqual(["chat-1", "terminal-1", "child-chat"]);
+  });
+
+  // The brain calls for a Scout over one connection that has no chat of its own.
+  it("holds a Scout's in-process call to the Scout's own chat", async () => {
+    const { runtime, written } = reportFixture();
+    vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
+    const scout = await createCtoActionCaller({ runtime, serverVersion: "test" });
+    const report = (domain: string, action: string, args: Record<string, unknown>) =>
+      scout("run_ade_action", { domain, action, args }, { chatSessionId: "chat-1" });
+    for (const [domain, action, more] of reports) {
+      expect(JSON.stringify(await report(domain, action, { sessionId: "other-chat", ...more })), action).toMatch(/may only report on itself/);
+    }
+    expect(written).toEqual([]);
+    await report("session", "setSessionStatusNote", { sessionId: "chat-1", note: "Reading" });
+    expect(written).toEqual(["chat-1"]);
   });
 
   it("takes no report from a side chat, about itself or from the person's terminal", async () => {

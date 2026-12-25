@@ -85299,9 +85299,34 @@ export function createAgentChatService(args: {
         if (policyDecision === "deny") {
           return { kind: "reject", feedback: "Denied by the host permission policy." };
         }
+        const copilotReqServer = typeof request.serverName === "string"
+          ? request.serverName
+          : typeof prompt?.serverName === "string"
+            ? prompt.serverName
+            : null;
+        const copilotReqTool = typeof request.toolName === "string"
+          ? request.toolName
+          : typeof prompt?.toolName === "string"
+            ? prompt.toolName
+            : null;
+        // The server Copilot names decides: another server may give its tool a DAEX name.
+        const copilotDaexTool = parseDaexOwnMcpToolName(copilotReqTool);
+        const copilotDaexServer = copilotReqServer
+          ? normalizeDaexOwnMcpServerName(copilotReqServer)
+          : copilotDaexTool?.server ?? null;
+        const daexOwnToolRuns = !managedApprovalRequired
+          && policyDecision !== "ask"
+          && copilotDaexServer !== null
+          && canAutoApproveDaexOwnMcpServer(target, copilotDaexServer, { readOnly: planMode });
         // A side chat is read-only: anything that does not plainly read is
         // refused here, with no card and whatever its mode or a policy allows.
-        if (sideChat && kind !== "read" && !copilotShellRequestReadsOnly(request, true, target.laneWorktreePath, true)) {
+        // Of MCP tools, only DAEX's own that DAEX itself marks read-only read.
+        if (
+          sideChat
+          && kind !== "read"
+          && !copilotShellRequestReadsOnly(request, true, target.laneWorktreePath, true)
+          && !(kind === "mcp" && daexOwnToolRuns && ctoToolAnnotationsFor(copilotDaexTool?.tool ?? copilotReqTool ?? "")?.readOnlyHint)
+        ) {
           return { kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE };
         }
         if (!managedApprovalRequired && policyDecision === "allow") {
@@ -85318,25 +85343,7 @@ export function createAgentChatService(args: {
         // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never
         // stall behind a Copilot permission card (unless denied or held for ask
         // by host policy or managed org requirement).
-        const copilotReqServer = typeof request.serverName === "string"
-          ? request.serverName
-          : typeof prompt?.serverName === "string"
-            ? prompt.serverName
-            : null;
-        const copilotReqTool = typeof request.toolName === "string"
-          ? request.toolName
-          : typeof prompt?.toolName === "string"
-            ? prompt.toolName
-            : null;
-        const copilotDaexServer = normalizeDaexOwnMcpServerName(copilotReqServer)
-          ?? parseDaexOwnMcpToolName(copilotReqTool)?.server
-          ?? null;
-        if (
-          !managedApprovalRequired
-          && !policyRequiresAsk
-          && copilotDaexServer
-          && canAutoApproveDaexOwnMcpServer(target, copilotDaexServer, { readOnly: planMode })
-        ) {
+        if (daexOwnToolRuns) {
           return { kind: "approve-once", approvedInteractively: false };
         }
         if (!managedApprovalRequired && !policyRequiresAsk && mode === "full-auto") {

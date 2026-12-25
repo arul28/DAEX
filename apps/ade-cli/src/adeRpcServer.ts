@@ -9361,7 +9361,7 @@ async function runTool(args: {
     if (isOwnStatusAction(domain, action)) {
       // Whose report this is comes from the connection, never the arguments;
       // the registry refuses one about another chat, and any from a side chat.
-      const boundSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+      const boundSessionId = stampedChatSessionIdOf(session, callerCtx) ?? asOptionalTrimmedString(trustedChatSessionId);
       if (boundSessionId) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
       scopedObjectArgs = withOwnStatusCaller(scopedObjectArgs, boundSessionId);
     }

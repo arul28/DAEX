@@ -490,6 +490,29 @@ describe("copilot chat runtime", () => {
     expect(cards()).toEqual([]);
   });
 
+  it("lets a side chat with DAEX's own operator tools call the ones that read, and no look-alike", async () => {
+    const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat("plan");
+    const main = await service.createSession({ laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto" });
+    await service.dispose({ sessionId });
+    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), identityKey: "cto", sideChatParentSessionId: main.id, copilotSdkSessionId: "forked" });
+    const turns = events.filter(({ event }) => event.type === "done").length;
+    await service.sendMessage({ sessionId, text: "Which chats run?" });
+    await waitFor(() => events.filter(({ event }) => event.type === "done").length > turns);
+
+    const ask = (serverName: string, toolName: string, more: Record<string, unknown> = {}) =>
+      mockState.copilotPooled.bridge.onPermissionRequest(sessionId, "waiter-1", { kind: "mcp", serverName, toolName, readOnly: true, ...more });
+    await expect(ask("daex-cto", "listChats")).resolves.toEqual({ kind: "approve-once", approvedInteractively: false });
+    for (const [server, tool, more] of [
+      ["daex-cto", "createLane"],
+      ["daex-cto", "callCtoTool"],
+      ["daex-cto", "listChats", { managedApprovalRequired: true }],
+      ["daex-apps", "listChats"],
+      ["linear", "listChats"],
+      ["linear", "mcp__daex-cto__listChats"],
+    ] as const) await expect(ask(server, tool, more), `${server} ${tool}`).resolves.toEqual({ kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
+    expect(cards()).toEqual([]);
+  });
+
   it("rewinds the exact turn picked, even when another turn reads the same", async () => {
     // Copilot keys its rewind points by each prompt's `user.message` event, and
     // records the prompt with ADE's context ahead of what the user typed. Two

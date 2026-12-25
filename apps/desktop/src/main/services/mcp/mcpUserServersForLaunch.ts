@@ -31,7 +31,7 @@ import { mcpServerDefinitionFromConfig } from "../../../shared/mcpServerImport";
 import type { NativeMcpBlock } from "../chat/mcpRegistryLaunch";
 import { pathsEqual } from "../shared/pathCompare";
 import { codexHomeDir } from "./codexMcpOff";
-import { claudeProjectServers, isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
+import { claudeProjectServers, codexProjectMcpServers, isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
 import { serverLaunchEnv, withDirectLaunchEnv, type NpxDirectCommand, type NpxDirectLauncher } from "./npxDirectLaunch";
 
 type StdioCandidate = { command: string; args: string[] };
@@ -114,8 +114,7 @@ type CodexPlan = {
 export function codexNativeServers(args: CodexUserServersArgs): NativeMcpServer[] {
   const accountHome = codexHomeDir(args.env);
   const baseHome = codexHomeDir(args.baseEnv ?? process.env);
-  const projectText = readText(path.join(args.cwd, ".codex", "config.toml"));
-  const project = projectText ? parseCodexMcpServers(projectText) : {};
+  const project = codexProjectMcpServers(args.cwd);
   const text = readText(path.join(accountHome, "config.toml")) ?? "";
   const parsed = parseCodexMcpServers(text);
   // `codexConfiguredMcpServerNames` also reads an inline `mcp_servers = {…}`, which has names and no entries here.
@@ -138,8 +137,7 @@ function codexPlan(args: CodexUserServersArgs): CodexPlan {
   const skip = new Set(args.skipNames ?? []);
   // A project's own `.codex/config.toml` can redefine a server; an overlay
   // built from the user's definition would replace the project's.
-  const projectText = readText(path.join(args.cwd, ".codex", "config.toml"));
-  for (const name of Object.keys(projectText ? parseCodexMcpServers(projectText) : {})) skip.add(name);
+  for (const name of Object.keys(codexProjectMcpServers(args.cwd))) skip.add(name);
 
   const accountHome = codexHomeDir(args.env);
   const own = codexServers(accountHome);

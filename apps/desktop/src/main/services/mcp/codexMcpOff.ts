@@ -1,7 +1,7 @@
 /**
  * `-c mcp_servers.<name>.enabled=false` for every server in the config.toml
  * files a Codex with this env reads in `cwd` (its `CODEX_HOME` and the
- * project's `.codex/config.toml`), for a Codex run that needs none of the
+ * project's, `codexProjectConfigTexts`), for a Codex run that needs none of the
  * user's servers (a background utility, a fork, a voice call).
  *
  * `-c mcp_servers={}` does not do this: Codex merges an override table into
@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { codexConfiguredMcpServerNames } from "../../../shared/callerMcpServers";
-import { codexServerTransports, readText } from "./mcpProviderConfigScan";
+import { codexProjectConfigTexts, codexServerTransports, readText } from "./mcpProviderConfigScan";
 
 /** The config home a Codex with this env reads: `CODEX_HOME`, else `~/.codex`. */
 export function codexHomeDir(env: NodeJS.ProcessEnv | Record<string, string | undefined>): string {
@@ -36,11 +36,13 @@ export function codexConfiguredMcpServers(codexHome: string, cwd?: string | null
   const servers = new Map<string, { command?: string; url?: string }>();
   const home = readText(path.join(codexHome, "config.toml"));
   for (const name of home == null ? [] : codexConfiguredMcpServerNames(home)) servers.set(name, {});
-  const project = cwd?.trim() ? readText(path.join(cwd.trim(), ".codex", "config.toml")) : null;
-  if (project == null) return servers;
-  const transports = codexServerTransports(project);
-  for (const name of codexConfiguredMcpServerNames(project)) {
-    if (!servers.has(name)) servers.set(name, transports.get(name) ?? {});
+  const ofHome = new Set(servers.keys());
+  for (const project of codexProjectConfigTexts(cwd)) {
+    const transports = codexServerTransports(project);
+    for (const name of codexConfiguredMcpServerNames(project)) {
+      // A nearer file may only switch a server that a folder above defines.
+      if (!ofHome.has(name) && !Object.keys(servers.get(name) ?? {}).length) servers.set(name, transports.get(name) ?? {});
+    }
   }
   return servers;
 }

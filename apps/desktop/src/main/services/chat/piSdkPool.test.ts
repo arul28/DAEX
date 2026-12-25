@@ -174,6 +174,21 @@ describe("Pi SDK worker policy pooling", () => {
       releasePiSdkConnection(poolKey, other.generation);
     }
   });
+
+  it("keeps a living worker when an MCP sign-in renews, and replaces it for another server", async () => {
+    const poolKey = `pi-policy:${Math.random()}`;
+    const withServer = (name: string, token: string): WorkerPolicy => ({
+      mcp: { approval: true, userConfig: false, servers: { [name]: { url: "https://mcp.test", headers: { Authorization: token } } } },
+    });
+    const worker = new FakePiChild(true);
+    const first = await acquire(poolKey, worker, undefined, withServer("docs", "Bearer one"));
+    const renewed = await acquire(poolKey, new FakePiChild(true), undefined, withServer("docs", "Bearer two"));
+    expect(renewed.pooled).toBe(first.pooled);
+    const other = await acquire(poolKey, new FakePiChild(true), undefined, withServer("mail", "Bearer two"));
+    expect(other.pooled).not.toBe(first.pooled);
+    expect(worker.exitCode).toBe(0);
+    releasePiSdkConnection(poolKey, other.generation);
+  });
 });
 
 describe("Pi SDK pool release", () => {

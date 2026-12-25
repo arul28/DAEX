@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
+import { codexConfiguredMcpServers } from "./codexMcpOff";
 import { createChatUserMcp, type ClaudeMcpOptions } from "./chatUserMcp";
 import { claudeNativeServers, claudeUserServersForLaunch, codexNativeServers, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
@@ -446,6 +447,24 @@ describe("the user's MCP servers at launch", () => {
       const personal = resolveNativeMcpBlock({ adeHome, projectRoot: null, isPersonalChat: true });
       expect(personal?.(name, http(name), new Set([name]))).toBe(true);
       expect(personal?.("sentry-personal", http("sentry"), new Set(["sentry-personal"]))).toBe(false);
+    });
+  });
+
+  it("reads the Codex project files of every folder up to the repository's, and none above it", () => {
+    const home = path.join(root, "home");
+    const app = path.join(root, "repo", "pkg", "app");
+    const config = (dir: string, text: string) => write(path.join(dir, ".codex", "config.toml"), text);
+    write(path.join(home, "config.toml"), `[mcp_servers.home]\ncommand = "h"\n`);
+    config(root, `[mcp_servers.outside]\ncommand = "o"\n`);
+    config(path.join(root, "repo"), `[mcp_servers.repo]\ncommand = "far"\n[mcp_servers.shared]\nurl = "https://shared.test"\n[mcp_servers.home]\ncommand = "x"\n`);
+    config(path.join(root, "repo", "pkg"), `[mcp_servers.repo]\ncommand = "near"\n[mcp_servers.shared]\nenabled = true\n`);
+    config(app, `[mcp_servers.app]\ncommand = "a"\n`);
+    // Outside a repository Codex reads only the folder it starts in.
+    expect([...codexConfiguredMcpServers(home, app).keys()]).toEqual(["home", "app"]);
+    // A lane's `.git` is a file.
+    write(path.join(root, "repo", ".git"), "gitdir: elsewhere\n");
+    expect(Object.fromEntries(codexConfiguredMcpServers(home, app))).toEqual({
+      home: {}, app: { command: "a" }, repo: { command: "near" }, shared: { url: "https://shared.test" },
     });
   });
 

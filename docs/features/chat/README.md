@@ -752,8 +752,9 @@ user's own MCP config. They merge with DAEX-managed servers.
   refuses injected servers. A Devin Cloud chat gets none (its relay has no MCP
   injection). The rows are each provider
   profile's `chat.mcp` ([Provider capability profiles](#provider-capability-profiles)).
-  On Codex it turns off every server in the chat account's `config.toml` and the
-  project's `.codex/config.toml` (`codexConfiguredMcpServers`).
+  On Codex it turns off every server in the chat account's `config.toml` and in
+  each project `.codex/config.toml` from the chat's folder up to the repository
+  root (`codexConfiguredMcpServers`).
 - Absent `strictMcpConfig` loads the user's MCP, except on the lightweight
   profile (SDK/personal chats), which is strict by default.
 - Create refuses invalid servers, reserved names (`computer_use`, `daex-cto`,

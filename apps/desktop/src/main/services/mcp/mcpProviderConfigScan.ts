@@ -731,6 +731,29 @@ function folderAndAbove(cwd: string): string[] {
 }
 
 /**
+ * The project `.codex/config.toml` files a Codex in `cwd` reads, nearest first:
+ * one per folder from `cwd` up to the one that holds `.git`. Outside a
+ * repository it reads only `cwd`'s (measured on Codex 0.163).
+ */
+export function codexProjectConfigTexts(cwd: string | null | undefined): string[] {
+  if (!cwd?.trim()) return [];
+  const dirs = folderAndAbove(cwd.trim());
+  const rootAt = dirs.findIndex((dir) => fs.existsSync(path.join(dir, ".git")));
+  return dirs.slice(0, rootAt + 1 || 1)
+    .map((dir) => readText(path.join(dir, ".codex", "config.toml")))
+    .filter((text): text is string => text !== null);
+}
+
+/** The servers of those files as Codex merges them: the nearer folder's fields win. */
+export function codexProjectMcpServers(cwd: string): Record<string, Record<string, unknown>> {
+  const servers: Record<string, Record<string, unknown>> = {};
+  for (const text of codexProjectConfigTexts(cwd).reverse()) {
+    for (const [name, entry] of Object.entries(parseCodexMcpServers(text))) servers[name] = { ...servers[name], ...entry };
+  }
+  return servers;
+}
+
+/**
  * What every MCP server a provider loads on its own for a chat in `cwd` runs
  * or dials: its own config files (the account's config home from `env`, the
  * machine login's from `baseEnv`, and the project's files). Best-effort, like
@@ -754,7 +777,7 @@ export function providerLoadedMcpServers(provider: string, args: ProviderLoadedM
       for (const file of distinctPaths([env, baseEnv].map((candidate) => path.join(codexConfigHome(homesFor(candidate)), "config.toml")))) {
         tables.push(tomlServerTable(file));
       }
-      tables.push(tomlServerTable(path.join(args.cwd, ".codex", "config.toml")));
+      tables.push(codexProjectMcpServers(args.cwd));
       break;
     case "copilot":
       tables.push(jsonServerTable(path.join(copilotConfigHome(homesFor(env)), "mcp-config.json"), "mcpServers"));

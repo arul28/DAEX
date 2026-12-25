@@ -359,7 +359,9 @@ function withSortedKeys(value: unknown): unknown {
 /**
  * Everything a worker is started with that decides what it may do. A worker
  * keeps it for life, so one that can write is never handed to a read-only
- * chat, nor the other way round. Hashed, because `mcp` carries secrets.
+ * chat, nor the other way round. MCP servers count by name only: a renewed
+ * sign-in or an edited server is no other access, and a running chat keeps
+ * the servers it started with.
  */
 function workerPolicySignature(args: AcquirePiSdkConnectionArgs): string {
   const names = (list: readonly string[] | undefined): string[] | null => (list ? [...list].sort() : null);
@@ -371,7 +373,9 @@ function workerPolicySignature(args: AcquirePiSdkConnectionArgs): string {
     noTools: args.noTools ?? null,
     approvalTools: names(args.approvalTools) ?? [],
     extensions: args.extensions === true,
-    mcp: args.mcp ?? null,
+    mcp: args.mcp
+      ? { approval: args.mcp.approval, userConfig: args.mcp.userConfig, servers: Object.keys(args.mcp.servers ?? {}).sort() }
+      : null,
     activityScope: normalizedActivityScope(args.activityScope),
   })), "utf8").digest("hex");
 }
