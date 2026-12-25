@@ -466,7 +466,7 @@ struct WorkLeadPromotionCard: View {
           .padding(.trailing, 24)
           LaneChipFlowLayout(spacing: 12, lineSpacing: 4) {
             perk("Groups \(threads)", symbol: "square.stack.3d.up")
-            perk("Tracks progress in one place", symbol: "safari")
+            perk("Tracks progress in one place", symbol: "location.north.circle")
             perk("Pings only when needed", symbol: "bell")
           }
           makeLeadButton
