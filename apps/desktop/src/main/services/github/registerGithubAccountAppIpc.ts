@@ -10,7 +10,7 @@ import type {
 import { createAccountAppTokenClient, type AccountAppTokenClient } from "../../../shared/github/accountAppTokenClient";
 import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { GITHUB_ACCOUNT_APP_TOKEN_KEY } from "../../../shared/github/accountAppTokenClient";
-import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
+import { updateCredentialKeyAsync, updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import { isTrustedAdeRendererSender } from "../ipc/trustedRendererSender";
 import { openExternalUrl } from "../shared/externalLinks";
 import { captureGithubAppConnectionAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
@@ -64,6 +64,9 @@ export function registerGithubAccountAppIpc(args: {
       read: () => args.credentialStore.getSync(GITHUB_ACCOUNT_APP_TOKEN_KEY) ?? null,
       update: (mutator) => {
         updateCredentialKeySync(args.credentialStore, GITHUB_ACCOUNT_APP_TOKEN_KEY, mutator);
+      },
+      updateAsync: async (mutator) => {
+        await updateCredentialKeyAsync(args.credentialStore, GITHUB_ACCOUNT_APP_TOKEN_KEY, mutator);
       },
       identity: () => `account-app:${args.credentialStore.credentialStoreIdentity?.() ?? "unnamed"}`,
     },

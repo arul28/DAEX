@@ -8,7 +8,15 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   readHistoryFileRange,
   readHistoryFileSize,
+  type ReadHistoryFileRangeOptions,
 } from "../storage/historyCompression";
+
+function historyRangeOptions(
+  signal?: AbortSignal,
+  supersessionScope?: string | null,
+): AbortSignal | ReadHistoryFileRangeOptions | undefined {
+  return supersessionScope ? { signal, supersessionScope } : signal;
+}
 
 /**
  * Byte-window pager for chat transcript JSONL files.
@@ -81,6 +89,7 @@ export async function readTranscriptHistoryPage(args: {
   beforeOffset: number;
   maxBytes?: number | null;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<TranscriptHistoryPageRead> {
   return await readHistoryPage(args, { parseOmittedRow: true });
 }
@@ -123,10 +132,12 @@ async function readHistoryPage(
     beforeOffset: number;
     maxBytes?: number | null;
     signal?: AbortSignal;
+    supersessionScope?: string | null;
   },
   options: { parseOmittedRow: boolean },
 ): Promise<TranscriptHistoryPageRead> {
   const { transcriptPath, sessionId } = args;
+  const rangeOptions = historyRangeOptions(args.signal, args.supersessionScope);
   const beforeOffset = Number.isFinite(args.beforeOffset) ? Math.floor(args.beforeOffset) : 0;
   if (beforeOffset <= 0) return { ...EMPTY_PAGE };
 
@@ -147,7 +158,7 @@ async function readHistoryPage(
       transcriptPath,
       readStart,
       end - readStart,
-      args.signal,
+      rangeOptions,
     );
     startOffset = readStart;
     if (readStart === 0) break;
@@ -167,6 +178,7 @@ async function readHistoryPage(
         end,
         parse: options.parseOmittedRow,
         ...(args.signal ? { signal: args.signal } : {}),
+        ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
       });
     }
     readBytes = Math.min(CHAT_EVENT_HISTORY_PAGE_MAX_BYTES, readBytes * 2);
@@ -392,14 +404,16 @@ async function readOmittedRowPage(args: {
   /** False: stand in without parsing, as for a row past the parse bound. */
   parse: boolean;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<TranscriptHistoryPageRead> {
-  const { transcriptPath, sessionId, end, signal } = args;
+  const { transcriptPath, sessionId, end, signal, supersessionScope } = args;
+  const rangeOptions = historyRangeOptions(signal, supersessionScope);
   let rowStart = 0;
   let scan = args.searchBefore;
   while (scan > 0) {
     signal?.throwIfAborted();
     const chunkStart = Math.max(0, scan - OMITTED_ROW_SCAN_CHUNK_BYTES);
-    const chunk = await readHistoryFileRange(transcriptPath, chunkStart, scan - chunkStart, signal);
+    const chunk = await readHistoryFileRange(transcriptPath, chunkStart, scan - chunkStart, rangeOptions);
     if (chunk.length < scan - chunkStart) throw new Error(HISTORY_CHANGED_DURING_READ);
     const newline = chunk.lastIndexOf(0x0a);
     if (newline >= 0) {
@@ -422,6 +436,7 @@ async function readOmittedRowPage(args: {
     rowBytes: end - rowStart,
     parse: args.parse,
     ...(signal ? { signal } : {}),
+    ...(supersessionScope ? { supersessionScope } : {}),
   });
   if (standIn) {
     page.envelopes.push(standIn);
@@ -442,17 +457,19 @@ async function omittedRowStandIn(args: {
   rowBytes: number;
   parse: boolean;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<AgentChatEventEnvelope | null> {
-  const { transcriptPath, sessionId, rowStart, rowBytes, signal } = args;
+  const { transcriptPath, sessionId, rowStart, rowBytes, signal, supersessionScope } = args;
+  const rangeOptions = historyRangeOptions(signal, supersessionScope);
   let fields: OmittedRowFields;
   if (args.parse && rowBytes <= OMITTED_ROW_PARSE_MAX_BYTES) {
-    const row = await readHistoryFileRange(transcriptPath, rowStart, rowBytes, signal);
+    const row = await readHistoryFileRange(transcriptPath, rowStart, rowBytes, rangeOptions);
     if (row.length < rowBytes) throw new Error(HISTORY_CHANGED_DURING_READ);
     const parsed = parseOmittedRowFields(row.toString("utf8"), sessionId);
     if (!parsed) return null;
     fields = parsed;
   } else {
-    const head = await readHistoryFileRange(transcriptPath, rowStart, 1024, signal);
+    const head = await readHistoryFileRange(transcriptPath, rowStart, 1024, rangeOptions);
     const leading = LEADING_ENVELOPE_FIELDS.exec(head.toString("utf8"));
     const rowSessionId = leading ? decodeJsonStringBody(leading[1]!) : null;
     // A row that names another chat is dropped, as a parsed one would be.
@@ -506,8 +523,10 @@ async function probeSequencedRowAtOrAfter(args: {
   offset: number;
   size: number;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<SequencedRowProbe | null> {
-  const { transcriptPath, sessionId, size, signal } = args;
+  const { transcriptPath, sessionId, size, signal, supersessionScope } = args;
+  const rangeOptions = historyRangeOptions(signal, supersessionScope);
   // Find the first line start at or after `offset`.
   let lineStart: number;
   if (args.offset <= 0) {
@@ -521,7 +540,7 @@ async function probeSequencedRowAtOrAfter(args: {
         transcriptPath,
         scan,
         Math.min(SEQUENCE_PROBE_CHUNK_BYTES, size - scan),
-        signal,
+        rangeOptions,
       );
       if (chunk.length === 0) break;
       const newline = chunk.indexOf(0x0a);
@@ -540,7 +559,7 @@ async function probeSequencedRowAtOrAfter(args: {
     let row: Buffer | null = null;
     let rowEnd = -1;
     while (true) {
-      const chunk = await readHistoryFileRange(transcriptPath, lineStart, length, signal);
+      const chunk = await readHistoryFileRange(transcriptPath, lineStart, length, rangeOptions);
       const newline = chunk.indexOf(0x0a);
       if (newline >= 0) {
         row = chunk.subarray(0, newline);
@@ -561,7 +580,7 @@ async function probeSequencedRowAtOrAfter(args: {
             transcriptPath,
             skip,
             Math.min(SEQUENCE_PROBE_CHUNK_BYTES, size - skip),
-            signal,
+            rangeOptions,
           );
           if (next.length === 0) break;
           const skipNewline = next.indexOf(0x0a);
@@ -598,6 +617,7 @@ export async function findTranscriptOffsetForSequence(args: {
   sessionId: string;
   sequence: number;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<number> {
   const size = await readHistoryFileSize(args.transcriptPath);
   let lo = 0;
@@ -628,6 +648,7 @@ export async function readTranscriptHistoryPageBeforeSequence(args: {
   beforeSequence: number;
   maxBytes?: number | null;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
   /**
    * Rows the caller will show the client; the rest (filtered after this
    * read) cannot serve as the client's next cursor. Default: every row.
@@ -641,12 +662,14 @@ export async function readTranscriptHistoryPageBeforeSequence(args: {
     sessionId: args.sessionId,
     sequence: beforeSequence,
     ...(args.signal ? { signal: args.signal } : {}),
+    ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
   });
   const pageArgs = {
     transcriptPath: args.transcriptPath,
     sessionId: args.sessionId,
     maxBytes: args.maxBytes,
     ...(args.signal ? { signal: args.signal } : {}),
+    ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
   };
   let page = await readTranscriptHistoryPage({ ...pageArgs, beforeOffset });
   // Invariant: the reply holds a row the client can use as its next cursor
@@ -720,8 +743,10 @@ export async function readTranscriptHistoryPageAfterOffset(args: {
   afterOffset: number;
   maxBytes?: number | null;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<TranscriptHistoryNewerPageRead> {
-  const { transcriptPath, sessionId, signal } = args;
+  const { transcriptPath, sessionId, signal, supersessionScope } = args;
+  const rangeOptions = historyRangeOptions(signal, supersessionScope);
   const afterOffset = Number.isFinite(args.afterOffset) ? Math.max(0, Math.floor(args.afterOffset)) : 0;
   const size = await readHistoryFileSize(transcriptPath);
   const emptyAt = (offset: number, hasNewer = false): TranscriptHistoryNewerPageRead => ({
@@ -742,7 +767,7 @@ export async function readTranscriptHistoryPageAfterOffset(args: {
   while (true) {
     signal?.throwIfAborted();
     const length = Math.min(size - readStart, readBytes + (afterOffset - readStart));
-    const slice = await readHistoryFileRange(transcriptPath, readStart, length, signal);
+    const slice = await readHistoryFileRange(transcriptPath, readStart, length, rangeOptions);
     const reachedEnd = readStart + slice.length >= size;
     let bodyStart = afterOffset - readStart;
     if (afterOffset > 0 && slice[0] !== 0x0a) {
@@ -751,7 +776,7 @@ export async function readTranscriptHistoryPageAfterOffset(args: {
         if (reachedEnd) return emptyAt(afterOffset);
         if (readBytes >= CHAT_EVENT_HISTORY_PAGE_MAX_BYTES) {
           // The cursor sits inside a row too large to page: start after it.
-          const rowEnd = await findRowEndAfter({ transcriptPath, from: readStart + slice.length, size, signal });
+          const rowEnd = await findRowEndAfter({ transcriptPath, from: readStart + slice.length, size, signal, supersessionScope });
           if (rowEnd == null) return emptyAt(afterOffset);
           return await readTranscriptHistoryPageAfterOffset({ ...args, afterOffset: rowEnd });
         }
@@ -780,7 +805,7 @@ export async function readTranscriptHistoryPageAfterOffset(args: {
     // the leftover bytes never make a normal row look too large.
     if (startOffset > afterOffset) return await readTranscriptHistoryPageAfterOffset({ ...args, afterOffset: startOffset });
     if (readBytes >= CHAT_EVENT_HISTORY_PAGE_MAX_BYTES) {
-      const rowEnd = await findRowEndAfter({ transcriptPath, from: readStart + slice.length, size, signal });
+      const rowEnd = await findRowEndAfter({ transcriptPath, from: readStart + slice.length, size, signal, supersessionScope });
       if (rowEnd == null) return emptyAt(startOffset);
       const standIn = await omittedRowStandIn({
         transcriptPath,
@@ -789,6 +814,7 @@ export async function readTranscriptHistoryPageAfterOffset(args: {
         rowBytes: rowEnd - startOffset,
         parse: true,
         ...(signal ? { signal } : {}),
+        ...(supersessionScope ? { supersessionScope } : {}),
       });
       return {
         envelopes: standIn ? [standIn] : [],
@@ -812,7 +838,9 @@ async function findRowEndAfter(args: {
   from: number;
   size: number;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<number | null> {
+  const rangeOptions = historyRangeOptions(args.signal, args.supersessionScope);
   let scan = args.from;
   while (scan < args.size) {
     args.signal?.throwIfAborted();
@@ -820,7 +848,7 @@ async function findRowEndAfter(args: {
       args.transcriptPath,
       scan,
       Math.min(OMITTED_ROW_SCAN_CHUNK_BYTES, args.size - scan),
-      args.signal,
+      rangeOptions,
     );
     if (chunk.length === 0) return null;
     const newline = chunk.indexOf(0x0a);
@@ -859,12 +887,14 @@ export async function readTranscriptHistoryWindowAroundSequence(args: {
   aroundSequence: number;
   maxBytes?: number | null;
   signal?: AbortSignal;
+  supersessionScope?: string | null;
 }): Promise<TranscriptHistoryWindowRead> {
   const pageBytes = clampHistoryPageBytes(args.maxBytes);
   const common = {
     transcriptPath: args.transcriptPath,
     sessionId: args.sessionId,
     ...(args.signal ? { signal: args.signal } : {}),
+    ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
   };
   const sequence = Number.isFinite(args.aroundSequence) ? Math.max(1, Math.floor(args.aroundSequence)) : 1;
   const anchorOffset = await findTranscriptOffsetForSequence({ ...common, sequence });

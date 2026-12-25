@@ -25,7 +25,7 @@ import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
 import { readProjectFolderStates } from "./projectFolderPresence";
 import { assertProjectRootReadable } from "./projectRootAccess";
-import { copyProjectHomeFrom, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
+import { copyProjectHomeFrom, findProjectHome, openProjectHome, openProjectHomeAsync, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -1476,6 +1476,11 @@ export function openLocalProjectHome(projectRoot: string, logger: OpenProjectHom
   return openProjectHome(root, { known: assertLocalProjectDataAvailable(root) !== null, logger });
 }
 
+export async function openLocalProjectHomeAsync(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): Promise<string> {
+  const root = normalizeRoot(projectRoot);
+  return await openProjectHomeAsync(root, { known: assertLocalProjectDataAvailable(root) !== null, logger });
+}
+
 /**
  * Brings the settings of the projects over that no host opened yet, so their
  * names and icons show, and a backup of DAEX's home holds them. One project
@@ -1492,7 +1497,7 @@ export async function openProjectHomesInBackground(
       const [state] = await readProjectFolderStates([record]);
       if (state !== "present" || findProjectHome(record.rootPath)) continue;
       await assertProjectRootReadable(record.rootPath);
-      openLocalProjectHome(record.rootPath, options.logger);
+      await openLocalProjectHomeAsync(record.rootPath, options.logger);
     } catch (error) {
       options.logger.warn("project_home.background_open_failed", { root: record.rootPath, error: error instanceof Error ? error.message : String(error) });
     }

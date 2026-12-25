@@ -1954,6 +1954,11 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       });
     };
   }
+  const readOptionalSupersessionScope = (value: unknown): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed.slice(0, 128) : undefined;
+  };
   if (typeof base.getChatEventHistory === "function") {
     service.getChatEventHistory = (args?: unknown, positionalOptions?: unknown) => {
       const actionArgs = positionalOptions === undefined ? args : [args, positionalOptions];
@@ -1962,12 +1967,14 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const maxBytes = readOptionalIntegerActionField(options.maxBytes, "maxBytes");
       const afterOffset = readOptionalIntegerActionField(options.afterOffset, "afterOffset");
       const historyGeneration = readOptionalIntegerActionField(options.historyGeneration, "historyGeneration");
+      const supersessionScope = readOptionalSupersessionScope(options.supersessionScope);
       return agentChatService.getChatEventHistory(sessionId, {
         ...(options.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
         ...(maxEvents !== undefined ? { maxEvents } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(afterOffset !== undefined ? { afterOffset } : {}),
         ...(historyGeneration !== undefined ? { historyGeneration } : {}),
+        ...(supersessionScope !== undefined ? { supersessionScope } : {}),
       });
     };
   }
@@ -1985,11 +1992,13 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       // `beforeOffset`, which is why every client still sends it.
       const aroundSequence = readOptionalIntegerActionField(options.aroundSequence, "aroundSequence");
       const afterOffset = readOptionalIntegerActionField(options.afterOffset, "afterOffset");
+      const supersessionScope = readOptionalSupersessionScope(options.supersessionScope);
       return agentChatService.getChatEventHistoryPage(sessionId, {
         beforeOffset,
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(aroundSequence !== undefined ? { aroundSequence } : {}),
         ...(afterOffset !== undefined ? { afterOffset } : {}),
+        ...(supersessionScope !== undefined ? { supersessionScope } : {}),
       });
     };
   }
@@ -2002,6 +2011,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const maxBytes = readOptionalIntegerActionField(record.maxBytes, "maxBytes");
       const afterOffset = readOptionalIntegerActionField(record.afterOffset, "afterOffset");
       const historyGeneration = readOptionalIntegerActionField(record.historyGeneration, "historyGeneration");
+      const supersessionScope = readOptionalSupersessionScope(record.supersessionScope);
       const includeSummary = record.includeSummary === true;
       const includeSessions = record.includeSessions === true;
       const includeAiStatus = record.includeAiStatus === true;
@@ -2018,6 +2028,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ...(maxBytes !== undefined ? { maxBytes } : {}),
           ...(afterOffset !== undefined ? { afterOffset } : {}),
           ...(historyGeneration !== undefined ? { historyGeneration } : {}),
+          ...(supersessionScope !== undefined ? { supersessionScope } : {}),
         }),
       );
       const summaryPromise = includeSummary && typeof agentChatService.getSessionSummary === "function"

@@ -1,4 +1,8 @@
-import { THREAD_COMMENT_GONE_MESSAGE, THREAD_COMMENT_MISSING_MESSAGE } from "../../../shared/threadComments";
+import {
+  THREAD_COMMENT_GONE_MESSAGE,
+  THREAD_COMMENT_MISSING_MESSAGE,
+  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
+} from "../../../shared/threadComments";
 import { BRAND } from "../../../shared/brand";
 import { ipcErrorMessage, isConnectionTroubleText } from "../../lib/format";
 
@@ -22,6 +26,15 @@ export function isThreadCommentGone(error: unknown): boolean {
   const text = threadCommentRawError(error);
   return text.includes(THREAD_COMMENT_GONE_MESSAGE) || text.includes(THREAD_COMMENT_MISSING_MESSAGE);
 }
+
+/** The host's refusal of a tick on a guest's comment whose text changed since. */
+export function isThreadCommentRevisionChanged(error: unknown): boolean {
+  return threadCommentRawError(error).includes(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
+}
+
+/** Why a send stopped: a guest's comment it was taking no longer has the text the owner ticked. */
+export const GUEST_COMMENT_CHANGED_NOT_SENT =
+  "Not sent. A guest's comment you ticked changed before your message went out. Review it and press Send again.";
 
 /** True when a failed comment write is a flaky or offline link, not the host's refusal. */
 export function isTransientThreadCommentError(error: unknown): boolean {
