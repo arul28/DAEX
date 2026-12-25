@@ -592,7 +592,6 @@ private struct WorkTeamMemberTranscript: View {
               .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
-            .scrollIndicators(.hidden)
           }
         } else {
           ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)

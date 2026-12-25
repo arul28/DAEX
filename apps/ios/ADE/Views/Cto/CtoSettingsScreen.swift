@@ -1014,6 +1014,8 @@ struct CtoInstructionsEditor: View {
         .font(.body)
         .foregroundStyle(ADEColor.textPrimary)
         .scrollContentBackground(.hidden)
+        // The page around it hides its own indicator; long text keeps one.
+        .scrollIndicators(.automatic)
         .padding(8)
         .frame(minHeight: minHeight)
         .accessibilityLabel("Standing instructions")

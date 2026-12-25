@@ -481,7 +481,6 @@ struct WebhookDeliveryDetailContent: View {
       }
       .padding(16)
     }
-    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 

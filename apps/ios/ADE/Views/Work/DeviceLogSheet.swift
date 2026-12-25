@@ -273,7 +273,6 @@ struct DeviceLogSheet: View {
               }
           }
           .listStyle(.plain)
-          .scrollIndicators(.hidden)
           // The newest line stays in view until the person scrolls up.
           .defaultScrollAnchor(.bottom)
           .safeAreaInset(edge: .bottom, spacing: 0) {
