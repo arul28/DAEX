@@ -635,8 +635,8 @@ describe("DAEX Voice account-directory routes", () => {
       expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
     }
 
-    // 6. Legacy pre-0157 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging,
-    //    and a deploy-gap row (`settled_at = null, initial_hold_micros = 0`) repairs `initial_hold_micros` on /voice/usage.
+    // 6. Legacy pre-0157 already-settled (`initial_hold_micros = 0`) and rolling-deploy backfilled (`auth_token_hash = null`)
+    //    rows release residual holds cleanly without double-charging, while unsettled rows still book their full hold at expiry.
     {
       const legacyEnv = await freshPaidEnv("user_legacy");
       await legacyEnv.DB.batch([
