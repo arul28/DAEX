@@ -390,17 +390,15 @@ hold DAEX PR-watch wakes until the turn ends. Poll ONCE with
 `node scripts/ship-poll.mjs --pr <n> --text` (bare `<n>` and `--json` also
 work), then when `next` is `wait`:
 
-- **CI or review bots still running:** arm DAEX's PR watch OR durable timer and
-  **end the turn immediately**:
-  - `daex prs watch <pr>` (or `daex prs ship <pr>`) — event-driven wake on CI/review changes; OR
-  - `daex chat scheduled-work create --in 12m --prompt "/ship <pr>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler).
+- **CI or review bots still running:** ALWAYS arm a durable timer (and optionally `daex prs watch <pr>` for faster wakes) and **end the turn immediately**:
+  - **Mandatory timer:** `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler). Preserve ALL original `/ship` arguments (including `--stack-ready --base <parent>` when in stack mode).
+  - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer, and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
   Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
-  running, and `--in 30m` when only a person is left. Pass the same `/ship`
-  arguments this run was given.
+  running, and `--in 30m` when only a person is left.
 - **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
   NEVER sleep until the reset timestamp and NEVER merge with unread threads.
-  Schedule one wake past reset with `daex chat scheduled-work create --in <mins-until-reset+1>m --prompt "/ship <pr>" --text`
-  (or `ScheduleWakeup`) and **end the turn immediately**.
+  Schedule one wake past reset with `daex chat scheduled-work create --in <mins-until-reset+1>m --prompt "/ship <original-args>" --text`
+  (or `ScheduleWakeup`, preserving all original `/ship` flags) and **end the turn immediately**.
 
 **Standalone terminal outside DAEX (no DAEX runtime):** Use `ScheduleWakeup`
 when available (Claude Code CLI); otherwise write the state file and stop with

@@ -62,7 +62,15 @@ export type AdeRuntimeKind =
  * MCP-server lines live in the shared `## ADE` block, which every one of these
  * prompts carries.
  */
-const adeScheduledWorkGuidance = "**Waking this chat:** for PR CI/reviews use `daex prs watch <pr>` (or `daex prs watch 12,13 --on merge --base main`), for multi-minute commands use `daex terminal watch --command \"<cmd>\"`, for GitHub/Linear/callbacks use `daex chat wait-event <event>` (see `daex chat events-list`), and for a timer use `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. End the turn after arming — never poll with `sleep` or background `.output` loops. Details: **daex-cli-control-plane**.";
+function buildAdeScheduledWorkGuidance(isNonGithub: boolean): string {
+  const prClause = isNonGithub
+    ? ""
+    : "for PR CI/reviews use `daex prs watch <pr>` (or `daex prs watch 12,13 --on merge --base main`), ";
+  const eventsClause = isNonGithub
+    ? "for callbacks/events use `daex chat wait-event <event>` (see `daex chat events-list`)"
+    : "for GitHub/Linear/callbacks use `daex chat wait-event <event>` (see `daex chat events-list`)";
+  return `**Waking this chat:** ${prClause}for same-session multi-minute commands use \`daex terminal watch --command "<cmd>"\` (output-based, does not survive a restart — verify exit status on wake), ${eventsClause}, and for a durable timer that survives restarts use \`daex chat scheduled-work create --in 12m --prompt "<task>" --text\`. End the turn after arming — never poll with \`sleep\` or background \`.output\` loops. Details: **daex-cli-control-plane**.`;
+}
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
 
@@ -106,61 +114,64 @@ function describeSubagentRouting(runtime: AdeRuntimeKind): string {
   return buildNativeSubagentRoutingGuidance(runtime);
 }
 
-function describeRuntime(runtime: AdeRuntimeKind): string[] {
+function describeRuntime(runtime: AdeRuntimeKind, isNonGithub = false): string[] {
+  const scheduledWorkGuidance = buildAdeScheduledWorkGuidance(isNonGithub);
   switch (runtime) {
-    case "claude-agent-sdk-query":
+    case "claude-agent-sdk-query": {
+      const prClause = isNonGithub ? "" : "For PR CI/reviews use `daex prs watch <pr>`, ";
       return [
         "**Runtime:** DAEX Work chat on the Claude Agent SDK.",
         describeSubagentRouting(runtime),
-        "**Wake-ups:** `ScheduleWakeup`, `CronCreate` and `/loop` use DAEX's durable scheduler. For PR CI/reviews use `daex prs watch <pr>`, for multi-minute builds/tests prefer `daex terminal watch --command \"<cmd>\"` (not background `Bash` + `.output` polling), and end the turn after arming — never run `sleep` loops. Details: **daex-cli-control-plane**.",
+        `**Wake-ups:** \`ScheduleWakeup\`, \`CronCreate\` and \`/loop\` use DAEX's durable scheduler (survives restarts). ${prClause}${isNonGithub ? "For" : "for"} same-session multi-minute builds/tests prefer \`daex terminal watch --command "<cmd>"\` (not background \`Bash\` + \`.output\` polling; verify exit status on wake), and end the turn after arming — never run \`sleep\` loops. Details: **daex-cli-control-plane**.`,
       ];
+    }
     case "claude-code-cli":
       return [
         "**Runtime:** DAEX Work chat running Claude Code CLI as a subprocess; DAEX owns the lane, transcript and follow-ups.",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "codex-cli":
       return [
         "**Runtime:** DAEX Work chat running the Codex CLI; DAEX hosts slash commands, attachments and the lane.",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "codex-app-server":
       return [
         "**Runtime:** DAEX Work chat on the Codex app-server; DAEX hosts slash commands, attachments and the lane.",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "cursor-sdk":
       return [
         "**Runtime:** DAEX Work chat on the Cursor SDK.",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "droid-sdk":
       return [
         "**Runtime:** DAEX Work chat on the Factory Droid SDK (local Droid CLI).",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "copilot-sdk":
       return [
         "**Runtime:** DAEX Work chat on the GitHub Copilot SDK (installed Copilot CLI).",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "pi-sdk":
       return [
         "**Runtime:** DAEX Work chat on the user's Pi SDK; DAEX owns the transcript and lane, Pi its session file and credentials.",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
       ];
     case "opencode":
       return [
         "**Runtime:** DAEX Work chat wrapping an OpenCode session.",
         describeSubagentRouting(runtime),
-        adeScheduledWorkGuidance,
+        scheduledWorkGuidance,
         openCodeBackgroundWorkGuidance,
       ];
   }
@@ -283,6 +294,9 @@ export function buildCodingAgentSystemPrompt(args: {
       : ["If requirements are unclear, make the safest reasonable assumption and continue. State the assumption in the final answer."]),
   ];
 
+  const codeHostKind = args.codeHostKind ?? resolveCodeHostKindForCwd(args.cwd);
+  const isNonGithub = codeHostKind === "daex" || codeHostKind === "local";
+
   return [
     `${ADE_AGENT_PROMPT_OPENING} ${args.cwd}.`,
     laneWriteScopeSentence("Edit files and run mutating commands only inside this worktree, unless DAEX relaunches you in another lane. Reading outside it is fine."),
@@ -290,7 +304,7 @@ export function buildCodingAgentSystemPrompt(args: {
       ? [
           "",
           "## Runtime Environment",
-          ...describeRuntime(runtime),
+          ...describeRuntime(runtime, isNonGithub),
           ...[describeAdeCloudComputer()].filter((line): line is string => line != null),
         ]
       : []),
@@ -313,7 +327,7 @@ export function buildCodingAgentSystemPrompt(args: {
       // The runtime block already names the subagent route.
       subagentRouteStated: Boolean(runtime),
       computerUseDirectiveIncluded: args.computerUseDirectiveIncluded === true,
-      codeHostKind: args.codeHostKind ?? resolveCodeHostKindForCwd(args.cwd),
+      codeHostKind,
     }),
     // The activity line belongs with the Work row line that ends the block above.
     ...(args.sessionActivityGuidance ? [args.sessionActivityGuidance] : []),

@@ -23,8 +23,10 @@ import { fileURLToPath } from "node:url";
 /** Status checks that are review bots, not CI. */
 const REVIEW_BOT_CHECK = /coderabbit|greptile|devin|bugbot|codex|copilot/i;
 /** A bot comment that says the bot did not review, or will not review the next push. */
-const BOT_NOTICE = /couldn['’]?t run|usage limit|review limit reached|rate[- ]limit|0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
-const PENDING_CHECK_STATES = new Set(["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"]);
+const BOT_NOTICE = /couldn['’]?t run|usage limit|review limit reached|rate[- ]limit|\b0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
+/** Stricter matcher for check-run / commit-status descriptions so normal review text does not false-positive. */
+const CHECK_BOT_NOTICE = /\b(?:couldn['’]?t run|usage limit|review limit reached|review(?:s)? (?:rate[- ]?limited|paused|skipped)|rate[- ]?limited|skipped\b[^.\n]*(?:limit|too many files|exceed)|exceed(?:s|ed)? the (?:file )?limit)\b/i;
+const PENDING_CHECK_STATES = new Set(["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED", "STALE"]);
 const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "action_required"]);
 /** A run or job that stopped before it could pass or fail: rerun it, do not fix code for it. */
 const INTERRUPTED_CONCLUSIONS = new Set(["cancelled", "timed_out"]);
@@ -146,27 +148,41 @@ export function parseOutsideDiffFindings(reviewBody, reviewId) {
  * once all outside-diff findings are resolved.
  */
 export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
-  const body = String(commentBody ?? "").replace(/\r\n/g, "\n");
-  if (!/<!--\s*greptile_outside_diff\s*-->/i.test(body) && !/<h3>\s*Comments Outside Diff\s*<\/h3>/i.test(body)) {
-    return [];
-  }
-  if (/No findings outside the diff remain/i.test(body)) return [];
+  const raw = String(commentBody ?? "").replace(/\r\n/g, "\n");
+  const markerMatch = /<!--\s*greptile_outside_diff\s*-->|<h3>\s*Comments Outside Diff\s*<\/h3>/i.exec(raw);
+  if (!markerMatch) return [];
+  // Restrict parsing to the outside-diff section, stopping at any subsequent top-level heading.
+  const afterMarker = raw.slice(markerMatch.index + markerMatch[0].length);
+  const sectionStart = afterMarker.replace(/^\s*(?:<h3>\s*Comments Outside Diff\s*<\/h3>\s*)?/i, "");
+  const nextHeading = sectionStart.search(/\n(?:#{1,3}\s+|<h[1-3]\b[^>]*>)/i);
+  const scoped = nextHeading === -1 ? sectionStart : sectionStart.slice(0, nextHeading);
+  // Strip fenced code blocks so `- removed` diff lines inside a finding never create phantom bullets.
+  const body = scoped
+    .replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm, "")
+    .replace(/^~~~[^\n]*\n[\s\S]*?^~~~[ \t]*$/gm, "");
   const findings = [];
   const bullets = [...body.matchAll(/^- ([^\n]+(?:\n(?!- ).*)*)/gm)];
   for (const match of bullets) {
     const block = match[1] ?? "";
     const firstLine = block.split("\n")[0] ?? "";
     const severity = /<img\b[^>]*\balt=["'](P\d+|critical|major|minor|trivial|high|medium|low)["']/i.exec(firstLine)?.[1]?.toLowerCase() ?? null;
-    const rawTitle = /\*\*([\s\S]+?)\*\*/.exec(firstLine)?.[1] ?? "";
+    const boldMatch = /\*\*([\s\S]+?)\*\*/.exec(firstLine);
+    const rawTitle = boldMatch?.[1] ?? "";
+    const hrefLoc = /href=["']https?:\/\/github\.com\/[^/]+\/[^/]+\/blob\/[0-9a-f]+\/([^"'#]+)#L(\d+)/i.exec(firstLine);
+    const locSearchTarget = boldMatch ? firstLine.slice(boldMatch.index + boldMatch[0].length) : firstLine;
+    const backtickLoc = [...locSearchTarget.matchAll(/`([^`\s]+):(\d+)(?:-\d+)?`/g)].find((candidate) => {
+      const p = candidate[1];
+      return (p.includes("/") || p.includes(".")) && !/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})$/i.test(p);
+    }) ?? null;
+    const filePath = backtickLoc?.[1] ?? hrefLoc?.[1] ?? null;
+    const line = backtickLoc ? Number(backtickLoc[2]) : hrefLoc ? Number(hrefLoc[2]) : null;
+    if (!severity && !rawTitle && !filePath) continue;
     const title = rawTitle.replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1").trim()
       || cleanReviewHtmlText(firstLine).slice(0, 160);
     if (!title) continue;
-    const backtickLoc = /`([^`\s]+):(\d+)(?:-\d+)?`/.exec(firstLine);
-    const hrefLoc = /href=["']https?:\/\/github\.com\/[^/]+\/[^/]+\/blob\/[0-9a-f]+\/([^"'#]+)#L(\d+)/i.exec(firstLine);
-    const filePath = backtickLoc?.[1] ?? hrefLoc?.[1] ?? null;
-    const line = backtickLoc ? Number(backtickLoc[2]) : hrefLoc ? Number(hrefLoc[2]) : null;
+    // Hash path + title without line number so shifting lines do not reopen addressed findings.
     const digest = createHash("sha256")
-      .update(`${filePath ?? ""}|${line ?? ""}|${title.toLowerCase()}`)
+      .update(`${filePath ?? ""}|${title.toLowerCase()}`)
       .digest("hex")
       .slice(0, 12);
     findings.push({
@@ -179,10 +195,24 @@ export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
       line,
     });
   }
+  if (findings.length === 0) return [];
   return findings;
 }
 
 const isBot = (login) => /\[bot\]$/.test(login ?? "");
+
+/** Canonical identity so check names ("Cursor Bugbot") and bot logins ("cursor[bot]") dedupe cleanly without substring collisions. */
+function canonicalBotIdentity(name) {
+  const raw = String(name ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  if (/^coderabbit(?:ai)?(?:\[bot\]|$|\s)/.test(raw)) return "coderabbit";
+  if (/^greptile(?:[- ]apps|[- ]review)?(?:\[bot\]|$|\s)/.test(raw)) return "greptile";
+  if (/^(?:cursor(?:\[bot\]|\s+bugbot)|bugbot)$/.test(raw)) return "cursor-bugbot";
+  if (/^devin(?:[- ]ai[- ]integration|\s+review|\[bot\])?$/.test(raw)) return "devin";
+  if (/^(?:chatgpt-codex-connector\[bot\]|codex(?:\[bot\]|\s+review)?)$/.test(raw)) return "codex";
+  if (/^(?:github\s+)?copilot(?:-pull-request-reviewer)?(?:\[bot\]|$|\s)/.test(raw)) return "copilot";
+  return raw.replace(/\[bot\]$/, "");
+}
 
 /**
  * The poll summary. Pure: every input is data the caller fetched.
@@ -273,17 +303,14 @@ export function summarizePoll({
   const reviewFindings = [
     ...reviews
       .filter((review) => isBot(review.user?.login))
-      .flatMap((review) => [
-        ...parseOutsideDiffFindings(review.body, review.id),
-        ...parseGreptileOutsideDiffFindings(review.body, review.id),
-      ].map((finding) => ({
+      .flatMap((review) => parseOutsideDiffFindings(review.body, review.id).map((finding) => ({
         ...finding,
         author: review.user.login,
         submittedAt: review.submitted_at,
         ...(review.commit_id ? { commitId: review.commit_id } : {}),
       }))),
     ...issueComments
-      .filter((comment) => isBot(comment.user?.login))
+      .filter((comment) => /^greptile/i.test(comment.user?.login ?? ""))
       .flatMap((comment) => parseGreptileOutsideDiffFindings(comment.body, comment.id).map((finding) => ({
         ...finding,
         author: comment.user.login,
@@ -307,14 +334,41 @@ export function summarizePoll({
 
   // A bot whose newest word is a notice: one that could not run reviewed
   // nothing. A notice the same bot has since followed with a review is history.
+  // Keep `created_at` for ordinary issue comments so sticky walkthrough edits
+  // (e.g. CodeRabbit) never clobber a review notice and late edits to an old
+  // failure comment never resurrect it as current-head.
+  const currentHeadCleanReviewBots = new Set(
+    reviews
+      .filter((review) => isBot(review.user?.login) && pr.headRefOid && review.commit_id === pr.headRefOid
+        && String(review.body ?? "").trim() && !BOT_NOTICE.test(review.body ?? ""))
+      .map((review) => canonicalBotIdentity(review.user.login)),
+  );
+  const isWalkthroughSummary = (body) =>
+    /<!--\s*(?:walkthrough_start|This is an auto-generated comment:\s*summarize\b)/i.test(body);
   const newestByBot = new Map();
   const botEntries = [
-    ...issueComments.map((item) => ({ kind: "issue", at: item.updated_at ?? item.created_at ?? "", item })),
+    ...issueComments
+      .filter((item) => !isWalkthroughSummary(String(item.body ?? "")))
+      .map((item) => {
+        const body = String(item.body ?? "");
+        const isStickyNotice = CHECK_BOT_NOTICE.test(body)
+          && /<!--\s*(?:This is an auto-generated comment:\s*rate limited|greptile|coderabbit|bugbot|devin)/i.test(body);
+        return {
+          kind: "issue",
+          at: (isStickyNotice ? item.updated_at : null) ?? item.created_at ?? "",
+          item,
+        };
+      }),
     ...reviews.map((item) => ({ kind: "review", at: item.submitted_at ?? item.created_at ?? "", item })),
   ];
   for (const entry of botEntries) {
     const login = entry.item.user?.login;
     if (!isBot(login) || !String(entry.item.body ?? "").trim()) continue;
+    // Current-head clean review evidence takes precedence over a sticky issue-comment notice.
+    if (entry.kind === "issue" && BOT_NOTICE.test(entry.item.body ?? "")
+      && currentHeadCleanReviewBots.has(canonicalBotIdentity(login))) {
+      continue;
+    }
     const previous = newestByBot.get(login);
     if (!previous || entry.at > previous.at) newestByBot.set(login, entry);
   }
@@ -333,7 +387,8 @@ export function summarizePoll({
         .replace(/^\[![A-Z]+\]\s*/g, "")
         .trim())
       .filter(Boolean);
-    const line = cleanedLines.find((part) => BOT_NOTICE.test(part))
+    const line = cleanedLines.find((part) => /couldn['’]?t run|usage limit|review limit reached|\b0 remain\b|not posted on this PR|review(?:s)? (?:paused|skipped)/i.test(part))
+      ?? cleanedLines.find((part) => BOT_NOTICE.test(part))
       ?? cleanedLines[0]
       ?? "";
     const commitId = kind === "review" && typeof item.commit_id === "string" && item.commit_id.trim()
@@ -354,19 +409,21 @@ export function summarizePoll({
   // GitHub's status color (e.g. CodeRabbit reports state: "success" with
   // description: "Review rate limited" or "Review skipped: ...").
   for (const check of botChecks) {
-    const desc = String(check.description ?? "").trim();
-    if (!desc || !BOT_NOTICE.test(desc)) continue;
-    const checkBrand = REVIEW_BOT_CHECK.exec(check.name)?.[0]?.toLowerCase() ?? check.name.toLowerCase();
+    if (pending(check)) continue;
+    const desc = String(check.description ?? "").replace(/\s+/g, " ").trim();
+    if (!desc || !CHECK_BOT_NOTICE.test(desc)) continue;
+    const checkId = canonicalBotIdentity(check.name);
     const alreadyCurrentNotice = [...noticeByBot.values()].some((existing) =>
-      existing.currentHead && existing.bot.toLowerCase().includes(checkBrand));
+      existing.currentHead && canonicalBotIdentity(existing.bot) === checkId);
     if (alreadyCurrentNotice) continue;
     noticeByBot.set(`check:${check.name}`, {
       bot: check.name,
-      at: pr.headRefOid ?? "",
+      at: check.completedAt ?? check.updatedAt ?? null,
       notice: desc.slice(0, 200),
       currentHead: true,
       source: "check",
       checkState: String(check.state ?? "").toUpperCase(),
+      ...(pr.headRefOid ? { commitId: pr.headRefOid } : {}),
     });
   }
   const botNotices = [...noticeByBot.values()];
@@ -376,8 +433,16 @@ export function summarizePoll({
   const merged = pr.state === "MERGED";
   // Only a conflict with the base needs a rebase. Being behind is normal while
   // other PRs land; GitHub merges the branch onto the current base itself.
-  const conflicting = pr.mergeStateStatus === "DIRTY";
-  const behindBase = behindBy > 0 || pr.mergeStateStatus === "BEHIND" || conflicting;
+  const mergeStateStatus = pr.mergeStateStatus ? String(pr.mergeStateStatus).toUpperCase() : null;
+  const conflicting = mergeStateStatus === "DIRTY"
+    || pr.mergeable === false
+    || String(pr.mergeable ?? "").toUpperCase() === "CONFLICTING";
+  const mergeableUnknown = !conflicting && (
+    mergeStateStatus === "UNKNOWN"
+    || pr.mergeable === null
+    || String(pr.mergeable ?? "").toUpperCase() === "UNKNOWN"
+  );
+  const behindBase = behindBy > 0 || mergeStateStatus === "BEHIND" || conflicting;
   const unaddressedThreads = openThreads.filter((thread) => !thread.addressed);
   const fixWork = ciFailed.length > 0 || unaddressedThreads.length > 0 || reviewFindings.length > 0
     || newComments.length > 0 || localAhead;
@@ -392,6 +457,7 @@ export function summarizePoll({
   else if (fixWork) next = "fix";
   else if (ciInterrupted.length > 0) next = "rerun";
   else if (openThreads.length > 0) next = "resolve-threads";
+  else if (mergeableUnknown) next = "wait";
   else if (pr.isDraft) next = "mark-ready";
   else next = "merge";
   // Unread threads are not zero threads: never call the PR ready on them.
@@ -402,6 +468,7 @@ export function summarizePoll({
     headSha: pr.headRefOid,
     baseBranch: pr.baseRefName,
     merged,
+    mergeStateStatus,
     behindBase,
     conflicting,
     ciRunning,
@@ -435,36 +502,99 @@ function isRateLimited(error) {
   return /rate limit/i.test(`${error?.stderr ?? ""} ${error?.message ?? ""}`);
 }
 
-/** When the GraphQL bucket resets, read from `rate_limit` (which spends no quota). */
-function graphqlResetAt() {
+/** When a rate-limit bucket (`graphql` or `core`) resets, read from `rate_limit` (which spends no quota). */
+function rateLimitResetAt(resource = "graphql") {
   try {
-    const reset = Number(run("gh", ["api", "rate_limit", "-q", ".resources.graphql.reset"]));
+    const reset = Number(run("gh", ["api", "rate_limit", "-q", `.resources.${resource}.reset`]));
     return reset > 0 ? new Date(reset * 1_000).toISOString() : null;
   } catch {
     return null;
   }
 }
 
-function originRepo(root) {
-  const url = run("git", ["remote", "get-url", "origin"], { cwd: root });
-  const match = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(url);
-  if (!match) throw new Error(`cannot read the GitHub repository from origin (${url})`);
+function parseGithubRemoteUrl(url) {
+  const match = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(String(url ?? "").trim());
+  if (!match) return null;
   return [match[1], match[2]];
 }
 
-/** `gh pr view` over REST, in its field names, for when GraphQL is spent. */
-function restPr(owner, repo, prRef, branch) {
-  let number = prRef ? /(\d+)\/?$/.exec(String(prRef))?.[1] : null;
-  if (!number) {
-    const [found] = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/pulls?head=${owner}:${branch}&state=all&per_page=1`]));
+/**
+ * Parse an explicit PR reference into a typed target so REST never guesses
+ * numbers out of branch names or ignores a PR URL's owner/repo.
+ */
+export function parsePrRef(prRef) {
+  if (prRef == null || String(prRef).trim() === "") return { kind: "branch" };
+  const raw = String(prRef).trim();
+  const urlMatch = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(raw);
+  if (urlMatch) return { kind: "url", owner: urlMatch[1], repo: urlMatch[2], number: urlMatch[3] };
+  const numMatch = /^#?(\d+)$/.exec(raw);
+  if (numMatch) return { kind: "number", number: numMatch[1] };
+  return { kind: "other", raw };
+}
+
+/**
+ * Resolve the GitHub `[owner, repo]` for REST-first PR lookup. On fork checkouts
+ * (`upstream` remote present, or `gh-resolved=base` set on another remote), defer
+ * to `gh pr view` unless `gh-resolved=base` explicitly names the GitHub base repo
+ * for a numeric PR lookup.
+ */
+function resolveRestRepo(root, refKind) {
+  let resolvedRemote = null;
+  try {
+    const lines = run("git", ["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"], { cwd: root })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const line of lines) {
+      const m = /^remote\.(.+)\.gh-resolved\s+(\S+)$/.exec(line.trim());
+      if (m && m[2] === "base") {
+        resolvedRemote = m[1];
+        break;
+      }
+    }
+  } catch {
+    // No gh-resolved config; inspect remotes below.
+  }
+  const remotes = run("git", ["remote"], { cwd: root }).split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+  if (resolvedRemote && resolvedRemote !== "origin") {
+    if (refKind === "branch") {
+      throw new Error(`fork checkout targets ${resolvedRemote}; falling back to gh pr view`);
+    }
+    const url = run("git", ["remote", "get-url", resolvedRemote], { cwd: root });
+    const parsed = parseGithubRemoteUrl(url);
+    if (!parsed) throw new Error(`cannot read GitHub repository from ${resolvedRemote} (${url})`);
+    return parsed;
+  }
+  if (!resolvedRemote && remotes.includes("upstream")) {
+    throw new Error("fork checkout has upstream remote without gh-resolved; falling back to gh pr view");
+  }
+  const url = run("git", ["remote", "get-url", "origin"], { cwd: root });
+  const parsed = parseGithubRemoteUrl(url);
+  if (!parsed) throw new Error(`cannot read the GitHub repository from origin (${url})`);
+  return parsed;
+}
+
+/** `gh pr view` over REST, in its field names, to conserve the shared GraphQL bucket. */
+function restPr(owner, repo, parsedRef, branch) {
+  let number;
+  if (parsedRef.kind === "url" || parsedRef.kind === "number") {
+    number = parsedRef.number;
+  } else if (parsedRef.kind === "branch") {
+    if (!branch) throw new Error("not on a branch: pass --pr <n>");
+    const headParam = encodeURIComponent(`${owner}:${branch}`);
+    const openList = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/pulls?head=${headParam}&state=open&per_page=1`]));
+    const found = openList[0]
+      ?? JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/pulls?head=${headParam}&state=all&per_page=1`]))[0];
     if (!found) throw new Error(`no PR found for branch ${branch}`);
     number = found.number;
+  } else {
+    throw new Error(`not a PR number or GitHub PR URL: ${parsedRef.raw}`);
   }
   const data = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/pulls/${number}`]));
   return {
     number: data.number,
     state: data.merged_at ? "MERGED" : String(data.state).toUpperCase(),
     isDraft: Boolean(data.draft),
+    mergeable: data.mergeable ?? null,
     mergeStateStatus: String(data.mergeable_state ?? "unknown").toUpperCase(),
     headRefOid: data.head.sha,
     headRefName: data.head.ref,
@@ -477,52 +607,87 @@ function restPr(owner, repo, prRef, branch) {
 // it as interrupted by its state.
 const FAILED_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "action_required", "startup_failure"]);
 
-/** The `gh pr checks` bucket for a REST check run. */
+/** The `gh pr checks` bucket for a REST check run (mirrors `cli/cli` aggregate.go). */
 function checkBucket(done, conclusion) {
-  if (!done) return "pending";
+  if (!done || conclusion === "stale") return "pending";
   if (conclusion === "cancelled") return "cancel";
   if (FAILED_CHECK_CONCLUSIONS.has(conclusion)) return "fail";
   if (conclusion === "skipped" || conclusion === "neutral") return "skipping";
-  return "pass";
+  if (conclusion === "success") return "pass";
+  return "pending";
 }
 
-/** `gh pr checks` over REST (check runs + commit statuses), for when GraphQL is spent. */
-function restChecks(owner, repo, sha) {
-  const runs = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100`]))
-    .flatMap((page) => page.check_runs ?? []);
+function extractCheckRunDescription(checkRun) {
+  const title = String(checkRun.output?.title ?? "").replace(/\s+/g, " ").trim();
+  const summaryLines = String(checkRun.output?.summary ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const summaryNotice = summaryLines.find((line) => CHECK_BOT_NOTICE.test(line));
+  if (title && summaryNotice && !title.toLowerCase().includes(summaryNotice.toLowerCase())) {
+    return `${title} — ${summaryNotice}`.slice(0, 300);
+  }
+  return (summaryNotice ?? title).slice(0, 300) || null;
+}
+
+/**
+ * Pure normalizer for REST check runs + commit statuses so independent checks
+ * sharing a name across apps/suites never overwrite each other and queued
+ * reruns (`started_at: null`) beat older completed runs via monotonic `id`.
+ */
+export function normalizeRestChecks(runs = [], statuses = []) {
   const newestRun = new Map();
   for (const checkRun of runs) {
-    const previous = newestRun.get(checkRun.name);
-    if (!previous || String(checkRun.started_at ?? "") > String(previous.started_at ?? "")) newestRun.set(checkRun.name, checkRun);
+    const appKey = String(checkRun.app?.id ?? checkRun.app?.slug ?? "");
+    const suiteKey = REVIEW_BOT_CHECK.test(checkRun.name) ? "" : String(checkRun.check_suite?.id ?? "");
+    const dedupeKey = `${appKey}\0${suiteKey}\0${checkRun.name}`;
+    const previous = newestRun.get(dedupeKey);
+    const isNewer = !previous || (
+      checkRun.id != null && previous.id != null
+        ? Number(checkRun.id) > Number(previous.id)
+        : (checkRun.status !== "completed" && previous.status === "completed" && !checkRun.started_at)
+          || String(checkRun.started_at ?? "") > String(previous.started_at ?? "")
+    );
+    if (isNewer) newestRun.set(dedupeKey, checkRun);
   }
   const fromRuns = [...newestRun.values()].map((checkRun) => {
     const done = checkRun.status === "completed";
     const conclusion = String(checkRun.conclusion ?? "");
-    const description = [checkRun.output?.title, checkRun.output?.summary]
-      .map((part) => String(part ?? "").trim())
-      .filter(Boolean)
-      .join(" — ")
-      .slice(0, 300) || null;
+    const description = extractCheckRunDescription(checkRun);
     return {
       name: checkRun.name,
       state: (done ? conclusion : checkRun.status).toUpperCase(),
       bucket: checkBucket(done, conclusion),
       link: checkRun.html_url ?? checkRun.details_url ?? null,
+      completedAt: checkRun.completed_at ?? checkRun.started_at ?? null,
       ...(description ? { description } : {}),
     };
   });
-  const statuses = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/commits/${sha}/status`])).statuses ?? [];
-  const fromStatuses = statuses.map((status) => {
-    const description = String(status.description ?? "").trim() || null;
-    return {
+  const seenContexts = new Set();
+  const fromStatuses = [];
+  for (const status of statuses) {
+    if (seenContexts.has(status.context)) continue;
+    seenContexts.add(status.context);
+    const description = String(status.description ?? "").replace(/\s+/g, " ").trim() || null;
+    fromStatuses.push({
       name: status.context,
       state: String(status.state).toUpperCase(),
       bucket: status.state === "pending" ? "pending" : status.state === "success" ? "pass" : "fail",
       link: status.target_url ?? null,
+      updatedAt: status.updated_at ?? status.created_at ?? null,
       ...(description ? { description } : {}),
-    };
-  });
+    });
+  }
   return [...fromRuns, ...fromStatuses];
+}
+
+/** `gh pr checks` over REST (paginated check runs + paginated combined commit statuses). */
+function restChecks(owner, repo, sha) {
+  const runs = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100`]))
+    .flatMap((page) => page.check_runs ?? []);
+  const statuses = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/commits/${sha}/status?per_page=100`]))
+    .flatMap((page) => page.statuses ?? []);
+  return normalizeRestChecks(runs, statuses);
 }
 
 function fetchThreads(owner, repo, number) {
@@ -550,14 +715,23 @@ const USAGE = "Usage: node scripts/ship-poll.mjs [<pr-number-or-url>] [--pr <n>]
 
 export function parseArgs(argv) {
   const options = { pr: null, statePath: null, text: false, help: false };
+  const requireValue = (flag, nextIndex) => {
+    const value = argv[nextIndex];
+    if (!value || value.startsWith("-")) throw new Error(`${flag} requires a value`);
+    return value;
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (arg === "--pr") options.pr = argv[++index];
-    else if (arg === "--state") options.statePath = argv[++index];
-    else if (arg === "--text") options.text = true;
+    if (arg === "--pr") {
+      if (options.pr) throw new Error(`PR specified more than once: ${arg}`);
+      options.pr = requireValue(arg, ++index).replace(/^#/, "");
+    } else if (arg === "--state") {
+      options.statePath = requireValue(arg, ++index);
+    } else if (arg === "--text") options.text = true;
     else if (arg === "--json") options.text = false;
     else if (arg === "--help" || arg === "-h") options.help = true;
-    else if (!arg.startsWith("-") && !options.pr && /^(?:#?\d+|https?:\/\/\S+\/pull\/\d+\/?)$/i.test(arg)) {
+    else if (!arg.startsWith("-") && /^(?:#?\d+|https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+(?:[/?#]\S*)?)$/i.test(arg)) {
+      if (options.pr) throw new Error(`PR specified more than once: ${arg}`);
       options.pr = arg.replace(/^#/, "");
     } else throw new Error(`Unknown option: ${arg}`);
   }
@@ -565,24 +739,39 @@ export function parseArgs(argv) {
 }
 
 export function formatText(summary) {
-  const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${summary.behindBase ? " (behind base)" : ""}`];
+  const mergeSuffix = summary.mergeStateStatus === "UNKNOWN"
+    ? " (mergeability computing)"
+    : summary.mergeStateStatus === "BLOCKED"
+      ? " (blocked by branch protection)"
+      : summary.behindBase
+        ? " (behind base)"
+        : "";
+  const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${mergeSuffix}`];
   if (summary.ciDispatch) lines.push(`ci: no CI on this head (base is not ${CI_PR_BASE}); start it: ${summary.ciDispatch}`);
   lines.push(`ci: ${summary.ciSeen ? "" : "no CI run on this head yet, "}${summary.ciRunning.length} running, ${summary.ciFailed.length} failed, ${summary.ciInterrupted.length} cancelled or timed out${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}${summary.ciInterrupted.map((check) => `\n  STOPPED ${check.name} ${check.link ?? ""}`).join("")}${summary.ciReruns.map((command) => `\n  RERUN ${command}`).join("")}`);
   lines.push(`review bots running: ${summary.pendingReviewBots.join(", ") || "none"}`);
   if (summary.rateLimitNotes?.length) lines.push(`rate limit: ${summary.rateLimitNotes.join("; ")}`);
   lines.push(summary.threadsUnavailable ? `open threads: NOT READ (${summary.threadsUnavailable})` : `open threads: ${summary.openThreads.length}${summary.openThreads.map((thread) => `\n  ${thread.addressed ? "answer+resolve" : "FIX"} ${thread.commentId} ${thread.author} ${thread.path ?? ""}${thread.outdated ? " (outdated)" : ""}`).join("")}`);
   lines.push(`review-body findings: ${summary.reviewFindings.length}${summary.reviewFindings.map((finding) => {
+    const badge = finding.kind === "architecture"
+      ? `[architecture${finding.severity ? `/${finding.severity}` : ""}]`
+      : finding.kind === "outside-diff"
+        ? `[outside-diff${finding.severity ? `/${finding.severity}` : ""}]`
+        : finding.severity
+          ? `[${finding.severity}]`
+          : "";
     const loc = finding.path
       ? `${finding.path}${finding.line != null ? `:${finding.line}` : ""}`
-      : finding.kind === "architecture"
-        ? `[architecture${finding.severity ? `/${finding.severity}` : ""}]`
-        : "";
-    return `\n  ${finding.key} ${finding.author}${loc ? ` ${loc}` : ""} ${finding.title}`;
+      : "";
+    return `\n  ${finding.key} ${finding.author}${badge ? ` ${badge}` : ""}${loc ? ` ${loc}` : ""} ${finding.title}`;
   }).join("")}`);
   lines.push(`new comments: ${summary.newComments.length}${summary.newComments.map((comment) => `\n  ${comment.id} ${comment.author} (${comment.type})`).join("")}`);
   const currentNotices = summary.currentHeadBotNotices ?? summary.botNotices.filter((notice) => notice.currentHead !== false);
   const historicalNotices = summary.historicalBotNotices ?? summary.botNotices.filter((notice) => notice.currentHead === false);
-  lines.push(`bot notices (current head): ${currentNotices.length}${currentNotices.map((notice) => `\n  ${notice.bot}: ${notice.notice}`).join("")}`);
+  lines.push(`bot notices (current head): ${currentNotices.length}${currentNotices.map((notice) => {
+    const tag = notice.source === "check" ? ` [check${notice.checkState ? `: ${notice.checkState}` : ""}]` : "";
+    return `\n  ${notice.bot}${tag}: ${notice.notice}`;
+  }).join("")}`);
   if (historicalNotices.length > 0) {
     lines.push(`bot notices (historical): ${historicalNotices.length}${historicalNotices.map((notice) => `\n  ${notice.bot} (${notice.commitId ? notice.commitId.slice(0, 7) : notice.at}): ${notice.notice}`).join("")}`);
   }
@@ -604,7 +793,7 @@ function main() {
   let graphqlSpent = false;
   const noteGraphqlSpent = (what) => {
     if (!graphqlSpent) {
-      const resetAt = graphqlResetAt();
+      const resetAt = rateLimitResetAt("graphql");
       rateLimitNotes.push(`GitHub GraphQL rate limit spent${resetAt ? `; resets ${resetAt}` : ""}`);
     }
     graphqlSpent = true;
@@ -613,22 +802,34 @@ function main() {
   let pr;
   let owner;
   let repo;
-  let usedRestPr = false;
+  const parsedRef = parsePrRef(options.pr);
   try {
-    [owner, repo] = originRepo(root);
-    pr = restPr(owner, repo, options.pr, branch);
-    usedRestPr = true;
+    if (parsedRef.kind === "url") {
+      owner = parsedRef.owner;
+      repo = parsedRef.repo;
+    } else if (parsedRef.kind === "number" || parsedRef.kind === "branch") {
+      [owner, repo] = resolveRestRepo(root, parsedRef.kind);
+    } else {
+      throw new Error(`delegating non-numeric PR ref to gh pr view: ${parsedRef.raw}`);
+    }
+    pr = restPr(owner, repo, parsedRef, branch);
   } catch (restError) {
+    if (isRateLimited(restError)) {
+      const resetAt = rateLimitResetAt("core");
+      rateLimitNotes.push(`GitHub REST rate limit spent${resetAt ? `; resets ${resetAt}` : ""}`);
+    }
     try {
       pr = JSON.parse(run("gh", [
         "pr", "view", ...(options.pr ? [options.pr] : []),
-        "--json", "number,state,isDraft,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
+        "--json", "number,state,isDraft,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
       ]));
       [owner, repo] = new URL(pr.url).pathname.split("/").filter(Boolean);
-    } catch (error) {
-      if (!isRateLimited(error)) throw restError;
-      noteGraphqlSpent("PR read over REST");
-      throw restError;
+    } catch (ghError) {
+      if (isRateLimited(ghError)) {
+        const resetAt = rateLimitResetAt("graphql");
+        throw new Error(`GitHub GraphQL rate limit spent${resetAt ? `; resets ${resetAt}` : ""} (after REST error: ${restError.message})`);
+      }
+      throw ghError;
     }
   }
   if (!owner || !repo) {
@@ -637,27 +838,47 @@ function main() {
   const statePath = options.statePath
     ?? path.join(root, ".ade", "shipLane", `${pr.headRefName.replaceAll("/", "__")}.json`);
   let checks;
-  if (usedRestPr || graphqlSpent) {
+  try {
     checks = restChecks(owner, repo, pr.headRefOid);
-  } else {
+  } catch (restChecksError) {
+    if (!isRateLimited(restChecksError)) throw restChecksError;
+    const resetAt = rateLimitResetAt("core");
+    rateLimitNotes.push(`GitHub REST rate limit spent${resetAt ? `; resets ${resetAt}` : ""}`);
     let checksJson;
     try {
-      checksJson = run("gh", ["pr", "checks", String(pr.number), "--json", "name,state,bucket,link"]);
+      checksJson = run("gh", [
+        "pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
+        "--json", "name,state,bucket,link,description",
+      ]);
     } catch (error) {
       checksJson = String(error.stdout ?? "").trim();
       if (!checksJson && /no checks reported/i.test(String(error.stderr ?? ""))) checksJson = "[]";
-      if (!checksJson && isRateLimited(error)) noteGraphqlSpent("checks read over REST");
-      else if (!checksJson) throw error;
+      if (!checksJson) throw error;
     }
-    checks = graphqlSpent ? restChecks(owner, repo, pr.headRefOid) : JSON.parse(checksJson || "[]");
+    checks = JSON.parse(checksJson || "[]");
   }
-  const workflowRuns = JSON.parse(run("gh", [
-    "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
-    "-q", "[.workflow_runs[] | {id, name, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
-  ]) || "[]");
-  const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
-  const issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);
-  const reviews = slurp(`repos/${owner}/${repo}/pulls/${pr.number}/reviews`);
+  let workflowRuns;
+  let issueComments;
+  let reviews;
+  let behindBy;
+  try {
+    workflowRuns = JSON.parse(run("gh", [
+      "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
+      "-q", "[.workflow_runs[] | {id, name, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
+    ]) || "[]");
+    const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
+    issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);
+    reviews = slurp(`repos/${owner}/${repo}/pulls/${pr.number}/reviews`);
+    behindBy = Number(run("gh", [
+      "api", `repos/${owner}/${repo}/compare/${pr.baseRefName}...${pr.headRefOid}`, "-q", ".behind_by",
+    ])) || 0;
+  } catch (restReadError) {
+    if (isRateLimited(restReadError)) {
+      const resetAt = rateLimitResetAt("core");
+      throw new Error(`GitHub REST rate limit spent${resetAt ? `; resets ${resetAt}` : ""} while reading mandatory PR surfaces`);
+    }
+    throw restReadError;
+  }
   // Thread resolution exists only in GraphQL: with that bucket spent the
   // threads are unread, and the poll says so instead of reporting none.
   let threads = [];
@@ -671,13 +892,10 @@ function main() {
     }
   }
   if (graphqlSpent) {
-    threadsUnavailable = rateLimitNotes[0] ?? "GitHub GraphQL rate limit spent";
+    threadsUnavailable = rateLimitNotes.find((note) => /GraphQL rate limit spent/i.test(note)) ?? "GitHub GraphQL rate limit spent";
   }
-  const behindBy = Number(run("gh", [
-    "api", `repos/${owner}/${repo}/compare/${pr.baseRefName}...${pr.headRefOid}`, "-q", ".behind_by",
-  ])) || 0;
   let localAhead = false;
-  if (branch === pr.headRefName) {
+  if (branch && branch === pr.headRefName) {
     try {
       localAhead = Number(run("git", ["rev-list", "--count", `${pr.headRefOid}..HEAD`], { cwd: root })) > 0;
     } catch {

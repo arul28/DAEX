@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { formatText, parseArgs, parseGreptileOutsideDiffFindings, parseOutsideDiffFindings, summarizePoll } from "./ship-poll.mjs";
+import {
+  formatText,
+  normalizeRestChecks,
+  parseArgs,
+  parseGreptileOutsideDiffFindings,
+  parseOutsideDiffFindings,
+  parsePrRef,
+  summarizePoll,
+} from "./ship-poll.mjs";
 
 // A CodeRabbit review body as GitHub returns it, cut to the finding it carries.
 const CODERABBIT_REVIEW_BODY = [
@@ -370,17 +378,32 @@ test("separates current-head bot notices from historical notices in JSON and tex
   assert.match(text, /coderabbitai\[bot\] \(old0000\)/);
 });
 
-test("parseArgs accepts --json, positional PR refs, and --help while rejecting unknown flags", () => {
+test("parseArgs and parsePrRef validate PR selectors without guessing repo or branch numbers", () => {
   assert.deepEqual(parseArgs(["3497", "--json"]), { pr: "3497", statePath: null, text: false, help: false });
   assert.deepEqual(parseArgs(["#3497", "--text"]), { pr: "3497", statePath: null, text: true, help: false });
-  assert.deepEqual(parseArgs(["https://github.com/arul28/ADE/pull/3497"]), {
-    pr: "https://github.com/arul28/ADE/pull/3497",
+  assert.deepEqual(parseArgs(["--pr", "#3497"]), { pr: "3497", statePath: null, text: false, help: false });
+  assert.deepEqual(parseArgs(["https://github.com/other/repo/pull/3497/files"]), {
+    pr: "https://github.com/other/repo/pull/3497/files",
     statePath: null,
     text: false,
     help: false,
   });
   assert.equal(parseArgs(["--help"]).help, true);
   assert.throws(() => parseArgs(["--bogus"]), /Unknown option: --bogus/);
+  assert.throws(() => parseArgs(["--pr"]), /--pr requires a value/);
+  assert.throws(() => parseArgs(["--pr", "--text"]), /--pr requires a value/);
+  assert.throws(() => parseArgs(["--state"]), /--state requires a value/);
+  assert.throws(() => parseArgs(["3497", "--pr", "9"]), /PR specified more than once/);
+
+  assert.deepEqual(parsePrRef("https://github.com/other/repo/pull/42/files"), {
+    kind: "url",
+    owner: "other",
+    repo: "repo",
+    number: "42",
+  });
+  assert.deepEqual(parsePrRef("#3497"), { kind: "number", number: "3497" });
+  assert.deepEqual(parsePrRef("feat-v2"), { kind: "other", raw: "feat-v2" });
+  assert.deepEqual(parsePrRef(null), { kind: "branch" });
 });
 
 const GREPTILE_OUTSIDE_DIFF_COMMENT = [
@@ -433,20 +456,145 @@ test("parses Greptile outside-diff issue comments as fix work and clears when re
     6902865353,
   );
   assert.deepEqual(cleared, []);
+
+  // Adversarial cases: fenced code diff lines, quoting the resolved sentence,
+  // host:port in title, shifting line numbers, and non-Greptile authors.
+  const tricky = [
+    "<!-- greptile_outside_diff -->",
+    "<h3>Comments Outside Diff</h3>",
+    '- <img alt="P1" src="x">&nbsp;**UI logs `127.0.0.1:18765` and "No findings outside the diff remain." too early** `scripts/ship-poll.mjs:153` <a href="https://github.com/arul28/DAEX/blob/abcdef0/scripts/ship-poll.mjs#L153">▶</a>',
+    "```diff",
+    "- const oldLine = true;",
+    "```",
+    "## Unrelated Footer",
+    "- Footnote bullet",
+  ].join("\n");
+  const parsedTricky = parseGreptileOutsideDiffFindings(tricky, 999);
+  assert.equal(parsedTricky.length, 1);
+  assert.equal(parsedTricky[0].path, "scripts/ship-poll.mjs");
+  assert.equal(parsedTricky[0].line, 153);
+  assert.equal(parsedTricky[0].severity, "p1");
+  // Shifting line number keeps the same deterministic key.
+  const shifted = parseGreptileOutsideDiffFindings(tricky.replaceAll("153", "160"), 999);
+  assert.equal(shifted[0].key, parsedTricky[0].key);
+  // A non-Greptile bot quoting the marker cannot inject a Greptile finding.
+  const nonGreptile = poll({
+    reviews: [{ id: 55, user: { login: "coderabbitai[bot]" }, state: "COMMENTED", submitted_at: "2026-10-05T17:40:00Z", body: tricky }],
+    issueComments: [{ id: 56, user: { login: "coderabbitai[bot]" }, created_at: "2026-10-05T17:40:00Z", body: tricky }],
+  });
+  assert.equal(nonGreptile.reviewFindings.length, 0);
+  assert.match(formatText(open), /\[outside-diff\/p2\]/);
 });
 
-test("surfaces green review-bot check statuses whose description says rate limited or skipped", () => {
+test("surfaces degraded review-bot check notices cleanly while avoiding false positives and walkthrough clobbering", () => {
   const summary = poll({
     checks: [
       CI_PASS,
-      { name: "CodeRabbit", state: "SUCCESS", bucket: "pass", description: "Review rate limited" },
-      { name: "Greptile Review", state: "SUCCESS", bucket: "pass", description: "Base review — 12 files reviewed, 0 comments added." },
+      { name: "CodeRabbit", state: "SUCCESS", bucket: "pass", description: "Review rate limited", updatedAt: "2026-10-05T17:41:00Z" },
+      { name: "Greptile Review", state: "SUCCESS", bucket: "pass", description: "Reviewed rate limit handling — 10 remaining tasks; 12 files reviewed." },
+      { name: "Codex", state: "SUCCESS", bucket: "pass", description: "Review skipped: 153 files exceed the limit of 100" },
+      { name: "Cursor Bugbot", state: "SUCCESS", bucket: "pass", description: "Bugbot couldn't run - usage limit reached" },
+    ],
+    issueComments: [
+      { id: 301, user: { login: "cursor[bot]" }, created_at: "2026-10-05T17:39:00Z", body: "Bugbot couldn't run - usage limit reached" },
+      { id: 302, user: { login: "my-codex-helper[bot]" }, created_at: "2026-10-05T17:39:00Z", body: "rate-limit notice from custom helper" },
     ],
   });
   assert.equal(summary.next, "merge");
-  assert.equal(summary.currentHeadBotNotices.length, 1);
-  assert.equal(summary.currentHeadBotNotices[0].bot, "CodeRabbit");
-  assert.equal(summary.currentHeadBotNotices[0].source, "check");
-  assert.match(summary.currentHeadBotNotices[0].notice, /Review rate limited/);
-  assert.match(formatText(summary), /bot notices \(current head\): 1[\s\S]*CodeRabbit: Review rate limited/);
+  // Cursor Bugbot check dedupes against cursor[bot], Greptile normal text is ignored,
+  // and custom my-codex-helper[bot] does not suppress Codex check notice.
+  assert.deepEqual(
+    summary.currentHeadBotNotices.map((n) => n.bot).sort(),
+    ["CodeRabbit", "Codex", "cursor[bot]", "my-codex-helper[bot]"],
+  );
+  const cr = summary.currentHeadBotNotices.find((n) => n.bot === "CodeRabbit");
+  assert.equal(cr?.source, "check");
+  assert.equal(cr?.at, "2026-10-05T17:41:00Z");
+  assert.equal(cr?.commitId, "abc1234567");
+  assert.match(formatText(summary), /CodeRabbit \[check: SUCCESS\]: Review rate limited/);
+
+  // CodeRabbit editing its walkthrough after a review must NOT hide the review's notice.
+  const withWalkthroughEdit = poll({
+    reviews: [{
+      id: 400,
+      commit_id: "abc1234567",
+      user: { login: "coderabbitai[bot]" },
+      state: "COMMENTED",
+      submitted_at: "2026-10-05T17:35:00Z",
+      body: "Your plan provides up to 2 included reviews per hour; 0 remain after this review.",
+    }],
+    issueComments: [{
+      id: 401,
+      user: { login: "coderabbitai[bot]" },
+      created_at: "2026-10-05T17:31:00Z",
+      updated_at: "2026-10-05T17:45:00Z",
+      body: "<!-- walkthrough_start -->\nSummary of changes",
+    }],
+  });
+  assert.equal(withWalkthroughEdit.currentHeadBotNotices.length, 1);
+  assert.match(withWalkthroughEdit.currentHeadBotNotices[0].notice, /0 remain/);
+
+  // Editing an old pre-push failure comment after a clean current-head review does not resurrect it.
+  const notResurrected = poll({
+    reviews: [{
+      id: 402,
+      commit_id: "abc1234567",
+      user: { login: "cursor[bot]" },
+      state: "COMMENTED",
+      submitted_at: "2026-10-05T17:36:00Z",
+      body: "Bugbot reviewed your changes and found no bugs.",
+    }],
+    issueComments: [{
+      id: 403,
+      user: { login: "cursor[bot]" },
+      created_at: "2026-10-05T16:00:00Z",
+      updated_at: "2026-10-05T17:45:00Z",
+      body: "Bugbot couldn't run - usage limit reached",
+    }],
+  });
+  assert.deepEqual(notResurrected.currentHeadBotNotices, []);
+});
+
+test("normalizeRestChecks preserves independent same-named checks and queued reruns; UNKNOWN mergeability waits", () => {
+  const checks = normalizeRestChecks([
+    { id: 10, name: "External", status: "completed", conclusion: "failure", started_at: "2026-10-05T17:31:00Z", app: { id: 1 }, check_suite: { id: 100 } },
+    { id: 11, name: "External", status: "completed", conclusion: "success", started_at: "2026-10-05T17:32:00Z", app: { id: 2 }, check_suite: { id: 101 } },
+    { id: 20, name: "test-desktop (1)", status: "completed", conclusion: "failure", started_at: "2026-10-05T17:31:00Z", app: { id: 9 }, check_suite: { id: 200 } },
+    { id: 25, name: "test-desktop (1)", status: "queued", conclusion: null, started_at: null, app: { id: 9 }, check_suite: { id: 200 } },
+  ], [
+    { context: "ci-pass", state: "success", description: "all green" },
+  ]);
+  assert.equal(checks.filter((c) => c.name === "External").length, 2);
+  const rerun = checks.find((c) => c.name === "test-desktop (1)");
+  assert.equal(rerun?.bucket, "pending");
+  const polled = poll({ checks });
+  assert.equal(polled.next, "wait");
+  assert.equal(polled.ciFailed.some((c) => c.name === "External"), true);
+
+  // UNKNOWN mergeability or mergeable: null defers merge and mark-ready.
+  const unknownOpen = poll({
+    pr: { state: "OPEN", isDraft: false, mergeable: null, mergeStateStatus: "UNKNOWN", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(unknownOpen.next, "wait");
+  assert.match(formatText(unknownOpen), /mergeability computing/);
+  const unknownDraft = poll({
+    pr: { state: "OPEN", isDraft: true, mergeable: null, mergeStateStatus: "UNKNOWN", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(unknownDraft.next, "wait");
+
+  // Stale completed check runs stay pending (matching `gh pr checks`) so they never trigger merge.
+  const staleChecks = normalizeRestChecks([
+    { id: 30, name: "ci-pass", status: "completed", conclusion: "success", started_at: "2026-10-05T17:31:00Z", app: { id: 9 }, check_suite: { id: 300 } },
+    { id: 31, name: "test-desktop (2)", status: "completed", conclusion: "stale", started_at: "2026-10-05T17:31:00Z", app: { id: 9 }, check_suite: { id: 300 } },
+  ], []);
+  assert.equal(staleChecks.find((c) => c.name === "test-desktop (2)")?.bucket, "pending");
+  assert.equal(poll({ checks: staleChecks }).next, "wait");
+
+  // BLOCKED exposes mergeStateStatus explicitly for branch-protection policy.
+  const blocked = poll({
+    pr: { state: "OPEN", isDraft: false, mergeable: true, mergeStateStatus: "BLOCKED", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(blocked.mergeStateStatus, "BLOCKED");
+  assert.equal(blocked.next, "merge");
+  assert.match(formatText(blocked), /blocked by branch protection/);
 });

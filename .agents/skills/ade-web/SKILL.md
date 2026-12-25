@@ -99,7 +99,7 @@ daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --back
 daex browser wait --tab <tab-id> --load-state network-idle --text
 daex browser switch --tab <tab-id> --text
 daex browser panel --text
-daex browser wait --tab <tab-id> --text "Work" --text                                                       # confirm hydrated UI, not "Starting DAEX"
+daex browser wait --tab <tab-id> --text-match "Work" --text                                                 # confirm hydrated UI, not "Starting DAEX"
 ```
 
 Verify the rendered UI with `daex browser text --tab <tab-id> --text` (or
@@ -111,7 +111,14 @@ or raw Playwright/Puppeteer):
 daex browser proof --tab <tab-id> --caption "Work UI rendered" --text   # prints cite: line to paste in reply
 ```
 
-On Windows PowerShell, start Vite detached with `Start-Process node -ArgumentList 'node_modules/vite/bin/vite.js','--port',$port,'--strictPort' -PassThru` and save `$p.Id` to `.ade/cache/ade-web-vite.pid` (stop later with `Stop-Process -Id (Get-Content ...)`).
+On Windows PowerShell 5.1, start Vite detached from the worktree root with hidden window + redirected logs and write a BOM-free PID file:
+
+```powershell
+$port = (Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.port").Trim()
+$p = Start-Process node -WorkingDirectory "$WORKTREE_ROOT/apps/desktop" -ArgumentList 'node_modules/vite/bin/vite.js','--port',$port,'--strictPort' -WindowStyle Hidden -RedirectStandardOutput "$WORKTREE_ROOT/.ade/cache/ade-web-vite.log" -RedirectStandardError "$WORKTREE_ROOT/.ade/cache/ade-web-vite.err.log" -PassThru
+[IO.File]::WriteAllText("$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid", "$($p.Id)")
+# Stop later: Stop-Process -Id ([int](Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"))
+```
 
 ## Important constraints
 
