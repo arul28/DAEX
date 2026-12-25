@@ -308,10 +308,11 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── Out ── */
 
-  /** One send, in order after the ones before it. */
+  /** One send, in order after the ones before it. Dropped once texting has moved or was set up again: it was for the last phone. */
   const send = (body: CloudScoutTextSend): Promise<Sent> => {
+    const own = state;
     const run = async (): Promise<Sent> => {
-      for (let attempt = 0; !disposed; attempt += 1) {
+      for (let attempt = 0; !disposed && state === own; attempt += 1) {
         try {
           const api = await deps.api();
           if (!api) throw new Error("signed out");
@@ -344,15 +345,16 @@ export function createBotTexting(deps: BotTextingDeps) {
   const sendKept = async (botId: BotId, { key, text }: Outgoing): Promise<Sent> => {
     // Signed out, turned off or on another computer: it waits for the line (`connect`), and a new setup drops it.
     if (!currentKey) return "failed";
+    const own = state;
     const sent = await send({ botId, kind: "text", text, key });
-    if (disposed || state.botId !== botId) return sent;
+    if (disposed || state !== own) return sent;
     if (sent === "failed") {
       if (!outgoingTimer) {
         nextOutgoingRetryAt = now() + OUTGOING_RETRY_MS;
         outgoingTimer = setTimeout(() => {
           outgoingTimer = null;
           nextOutgoingRetryAt = null;
-          flushOutgoing(botId);
+          void flushOutgoing(botId);
         }, OUTGOING_RETRY_MS);
         outgoingTimer.unref?.();
       }
@@ -379,11 +381,16 @@ export function createBotTexting(deps: BotTextingDeps) {
     return sendKept(botId, entry);
   };
   /** Tries again what never went out, oldest first. */
-  function flushOutgoing(botId: BotId): void {
+  async function flushOutgoing(botId: BotId): Promise<void> {
     if (disposed || !currentKey || state.botId !== botId) return;
     state.outgoing = state.outgoing.filter((entry) => now() - entry.at < OUTGOING_KEEP_MS);
     if (!state.outgoing.length) nextOutgoingRetryAt = null;
     save();
+    if (!state.outgoing.length) return;
+    // They can be hours old, on a computer that slept: another phone may be set up by now.
+    const own = state;
+    await hear();
+    if (disposed || !currentKey || state !== own) return;
     for (const entry of state.outgoing) void sendKept(botId, entry);
   }
 
@@ -770,26 +777,27 @@ export function createBotTexting(deps: BotTextingDeps) {
     retryDrainTimer.unref?.();
   };
 
-  const receive = async (request: { rawBody: Buffer }): Promise<{ outcome: string }> => {
+  const receive = async (request: { rawBody: Buffer; receivedAt?: string }): Promise<{ outcome: string }> => {
     const event = eventOf(request.rawBody);
     if (!event) return { outcome: "ignored" };
-    if (event.botId !== state.botId || !currentKey) {
-      // Every scout's texts share one hook, and this computer may not have heard yet that texting moved.
-      const heard = await deps.pull().catch(() => false);
-      refresh();
-      if (event.botId !== state.botId || !currentKey) {
-        // For a scout nobody texts any more: old, and dropped.
-        if (heard && deps.texting()?.botId !== event.botId) return { outcome: "ignored" };
-        // Another computer's now, or not known yet: left on the relay.
-        const tried = (tries.get(event.id) ?? 0) + 1;
-        tries.set(event.id, tried);
-        if (tried < HANDLE_TRIES) drainSoon();
-        throw new Error(heard ? "texting moved to another computer" : "the account's scouts couldn't be read");
-      }
-      tries.delete(event.id);
+    // Every scout's texts share one hook, and this computer may not have heard yet that texting moved, or was set up again.
+    const isOurs = () => event.botId === state.botId && currentKey !== "";
+    const known = isOurs();
+    const heard = await hear();
+    if (!isOurs()) {
+      // For a scout nobody texts any more: old, and dropped.
+      if (heard && deps.texting()?.botId !== event.botId) return { outcome: "ignored" };
+      // Another computer's now, or not known yet: left on the relay.
+      const tried = (tries.get(event.id) ?? 0) + 1;
+      tries.set(event.id, tried);
+      if (tried < HANDLE_TRIES) drainSoon();
+      throw new Error(heard ? "texting moved to another computer" : "the account's scouts couldn't be read");
     }
+    if (!known) tries.delete(event.id);
     const botId = state.botId;
     if (!botId || state.seen.includes(event.id)) return { outcome: "ignored" };
+    // Sent before texting was set up again, maybe from another phone: old, like what waited here then.
+    if (Date.parse(request.receivedAt ?? "") < Date.parse(state.at ?? "")) return { outcome: "ignored" };
     try {
       await handle(botId, event);
     } catch (error) {
@@ -1124,7 +1132,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
       logger.info("bots.texting_connected", { botId });
       drain.start();
-      flushOutgoing(botId);
+      void flushOutgoing(botId);
       askAgainForLost(botId);
       waitForQuiet(botId);
       // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.
@@ -1161,6 +1169,13 @@ export function createBotTexting(deps: BotTextingDeps) {
       }, CONNECT_RETRY_MS[Math.min(attempt, CONNECT_RETRY_MS.length - 1)]!).unref?.();
     });
   };
+
+  /** Reads the account's scouts now. False when it couldn't: what this computer knows still holds. */
+  async function hear(): Promise<boolean> {
+    const heard = await deps.pull().catch(() => false);
+    refresh();
+    return heard;
+  }
 
   /** The account's scouts changed (or this brain started): connect, move or stop. Cheap when nothing did. */
   function refresh(): void {
