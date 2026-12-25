@@ -104,7 +104,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: "Who gets the Free plan?",
-      a: `Anyone with a GitHub account gets ${BRAND.CLOUD_NAME} Free. If the account is under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month.`,
+      a: `Anyone. You can start ${BRAND.CLOUD_NAME} Free without GitHub or a card, and it comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month. Connect GitHub for the full daily amount of Free Models. If you use a GitHub account under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free is limited to one account per computer and per GitHub account.`,
     },
     {
       q: "Where are ads and Free Models?",
@@ -112,7 +112,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
         <>
           The ad price runs in the US, Canada, the UK and Australia
           {withAds?.ads ? `, where ${BRAND.CLOUD_NAME} costs ${withAds.ads.discountPct}% less with ads on` : ""}.{" "}
-          {ADS_FREE_PLAN_SENTENCE} Free Models (GPT-6, DeepSeek, GLM and Muse, with a fresh allowance every day and no AI account or key) are available in the US, Canada, the UK and Australia for now.
+          {ADS_FREE_PLAN_SENTENCE} Free Models (GPT-6, DeepSeek and GLM, with a fresh allowance every day and no AI account or key) are available in the US, Canada, the UK and Australia for now.
         </>
       ),
     },
