@@ -622,7 +622,8 @@ switch (command) {
     const sent = (first.sent ?? 0) + (second.sent ?? 0);
     const open = sumOutcomes(second, (key) => OPEN_OUTCOME.test(key));
     const skipped = sumOutcomes(first, (key) => key.startsWith("skipped:") && !OPEN_OUTCOME.test(key));
-    const capped = second["skipped:already_skipped_cap"] ?? 0;
+    // The second pass asks again (frequency_cap) once the first try is 10 minutes old.
+    const capped = (second["skipped:already_skipped_cap"] ?? 0) + (second["skipped:frequency_cap"] ?? 0);
     console.log(`This run: sent ${sent}, skipped ${skipped}, failed or waiting ${open}.`);
     if (capped) console.log(`${capped} of the skipped got another DAEX email in the last days. Run the same command again in 3 days to reach them.`);
     if (open) endUnfinished(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
