@@ -8,13 +8,14 @@ import {
   CLOUD_SCOUTS_TO_TAKE_FILE, MOVE_EXIT_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, adoptScoutsCommand, landScoutsCommand, leaveScoutsToTakeCommand, moveArchiveUrl, moveCopyProblem,
   moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf, stopTakingScoutsCommand,
 } from "../src/cloud/computerCommands";
-import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudMoveRecord } from "../src/cloud/contract";
+import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudInstance, type CloudMoveRecord } from "../src/cloud/contract";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { runCloudMoves } from "../src/cloud/moves";
 import { createCloudProvider } from "../src/cloud/provider";
 import { createComputer } from "../src/cloud/routes";
 import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
+import { cloudMovedFilesGb, cloudMoveFit } from "../../desktop/src/shared/cloudMoveFit";
 
 /**
  * A server move against what else can happen to its computers: a resize, an
@@ -120,10 +121,15 @@ describe("a move onto a smaller disk", () => {
     ["a measure from two days of work ago", 10, NOW - 2 * DAY, /\b48 GB.*\b20 GB/],
   ])("a 48 GB Large with %s to a 20 GB Medium", async (_label, files, measuredAt, said) => {
     seedLarge(files, measuredAt);
+    const { data } = (await (await harness.send(OWNER, "GET", "/cloud/instances")).json()) as { data: CloudInstance[] };
+    const shown = data.find((entry) => entry.id === INSTANCE)!;
 
     const response = await start();
 
     expect(response.status).toBe(said ? 403 : 201);
+    // The apps' size picker says the same from the same list, before anyone clicks. Only the server knows how old is too old.
+    const stale = files != null && NOW - measuredAt > DAY;
+    expect(cloudMoveFit({ diskGb: shown.resources?.disk, maxGb: 20, movedGb: cloudMovedFilesGb(shown.diskUsage) }).fits).toBe(stale || !said);
     if (!said) return;
     const error = await refusal(response);
     expect(error.code).toBe("disk_limit");

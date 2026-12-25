@@ -9,13 +9,11 @@ import {
   cloudSizeKinds,
   cloudSizeNoun,
   cloudTierFacts,
-  cloudTierHoldsDisk,
   cloudTierHoursAt,
   cloudTierUsesHours,
   isCloudTierId,
   type CloudSizeId,
   type CloudTier,
-  type CloudTierShape,
 } from "../../../shared/cloudTiers";
 import { CLOUD_CREDIT_WORDS, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { CloudSizeIcon } from "../remoteTargets/cloudBrand";
@@ -48,8 +46,7 @@ export function CloudSizeStepper({
   fullPrice = false,
   markId = null,
   markLabel = "Now",
-  currentDiskGb = null,
-  currentShape = null,
+  refusalOf,
   extraKind = null,
   disabled = false,
 }: {
@@ -68,10 +65,8 @@ export function CloudSizeStepper({
   /** One size gets a tag: the size the computer has now. */
   markId?: CloudSizeId | null;
   markLabel?: string;
-  /** The disk of the computer being resized. A disk never shrinks, so a size whose cap is below it says it can't take it. */
-  currentDiskGb?: number | null;
-  /** That computer's kind and shape now, so grandfathered disks stay allowed on matching sizes (`cloudTierHoldsDisk`). */
-  currentShape?: CloudTierShape | null;
+  /** Why the computer being changed can't take a size (`tierChangeRefusal`); null when it can. */
+  refusalOf?: (tier: CloudTier) => string | null;
   extraKind?: CloudSizeExtraKind | null;
   disabled?: boolean;
 }) {
@@ -85,7 +80,6 @@ export function CloudSizeStepper({
   const extraOn = extraKind?.on === true;
   const steps = kinds.find((kind) => kind.type === shown.type)!.sizes;
   const at = steps.indexOf(shown);
-  const holds = (tier: CloudTier) => cloudTierHoldsDisk(tier, currentDiskGb, currentShape);
 
   const pickStep = (index: number) => {
     const next = steps[Math.min(steps.length - 1, Math.max(0, index))]!;
@@ -96,8 +90,8 @@ export function CloudSizeStepper({
     if (disabled) return;
     if (!kind) return extraKind?.onPick();
     if (!extraOn && kind.type === shown.type) return;
-    // A size that takes this computer's disk, where the kind has one.
-    const fitting = kind.sizes.filter(holds);
+    // A size this computer can change to, where the kind has one.
+    const fitting = refusalOf ? kind.sizes.filter((size) => refusalOf(size) == null) : kind.sizes;
     onPick(kind.sizes.find((size) => size.id === last.current.get(kind.type))?.id
       ?? cloudSizeInKind(fitting.length ? { ...kind, sizes: fitting } : kind, shown).id);
   };
@@ -183,7 +177,7 @@ export function CloudSizeStepper({
             words={words}
             priced={priced}
             fullPrice={fullPrice}
-            tooSmallForGb={holds(shown) ? null : currentDiskGb}
+            refusal={refusalOf?.(shown) ?? null}
           />
         </>
       )}
@@ -225,15 +219,14 @@ function StepArrow({ side, to, disabled, onStep }: { side: "smaller" | "bigger";
 }
 
 /** What the size shown costs, how long the hours left last on it, and what it runs. */
-function StepFacts({ id, tier, leftMilli, words, priced, fullPrice, tooSmallForGb }: {
+function StepFacts({ id, tier, leftMilli, words, priced, fullPrice, refusal }: {
   id: string;
   tier: CloudTier;
   leftMilli: number | null;
   words: CloudUnitWords;
   priced: { view: CloudAdsView | null } | null;
   fullPrice: boolean;
-  /** The computer's disk, when this size can't hold it. */
-  tooSmallForGb: number | null;
+  refusal: string | null;
 }) {
   const facts = cloudTierFacts(tier, words);
   // The price this start pays now: with ads while they are on, unless it pays the full one.
@@ -250,11 +243,7 @@ function StepFacts({ id, tier, leftMilli, words, priced, fullPrice, tooSmallForG
       {left ? <span className="adecs-left"><b className="kit-num" data-face="ui">{left.big}</b> {left.rest}</span> : null}
       <span className="adecs-price kit-num" data-face="ui">{capitalizeCloudPhrase(price)}</span>
       <span className="adecs-runs">{facts.runs}</span>
-      {tooSmallForGb != null ? (
-        <span style={{ color: noticeTone("warning").text }}>
-          {`Can't hold this computer's ${tooSmallForGb} GB disk. A disk never shrinks.`}
-        </span>
-      ) : null}
+      {refusal ? <span style={{ color: noticeTone("warning").text }}>{refusal}</span> : null}
     </div>
   );
 }

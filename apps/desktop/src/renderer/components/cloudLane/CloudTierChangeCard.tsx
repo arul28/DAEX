@@ -12,7 +12,6 @@ import {
   cloudSizeRank,
   cloudSizeShortLabel,
   cloudTierChangeRateText,
-  cloudTierHoldsDisk,
   cloudTierHoursOnText,
   type CloudSizeId,
   type CloudTier,
@@ -31,7 +30,7 @@ import { Banner } from "../ui/notice";
 import { noticeTone } from "../ui/notice/noticeTones";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, changeCloudLaneTier, cloudLaneChangesAvailable } from "./cloudLaneActions";
 import { CloudSizeStepper } from "./CloudSizeStepper";
-import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, tierChangeDiskOnlyWait, type TierChangeComputer } from "./cloudTierChangeFacts";
+import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, tierChangeDiskOnlyWait, tierChangeRefusal, type TierChangeComputer } from "./cloudTierChangeFacts";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -306,9 +305,12 @@ export function CloudTierChangeCard({
   const adsView = cloudPricingOf(account) && !computer?.cloudChatRunner ? cloudAdsViewOf(account) : null;
   const hours = hoursText(leftMilli, to, words, adsView);
   const currentDiskGb = computer?.diskGb ?? null;
-  // A disk never shrinks: a size whose cap is below it is refused, so it can't be started.
-  const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb, fromShape);
-  const diskLine = to && changed ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb, from: fromShape }) : null;
+  // A size this computer's disk or files don't fit is refused, so it can't be started.
+  const refusalOf = (tier: CloudTier) => tierChangeRefusal({ to: tier, computer, from: fromShape });
+  const refusal = to ? refusalOf(to) : null;
+  const diskFits = refusal == null;
+  // The picker says a refusal itself.
+  const diskLine = !to || !changed ? null : !refusal ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb }) : pickable ? null : refusal;
   const diskGrow = useMemo(
     () => (to && (diskMode || (changed && !move)) ? tierChangeDiskChoices({ account, to, currentGb: currentDiskGb }) : { choices: [], why: null }),
     [account, changed, currentDiskGb, diskMode, move, to],
@@ -392,8 +394,7 @@ export function CloudTierChangeCard({
             words={words}
             priced={adsView ? { view: adsView } : null}
             markId={facts.fromSizeId}
-            currentDiskGb={currentDiskGb}
-            currentShape={fromShape}
+            refusalOf={refusalOf}
             // Not before the list says what the computer is now.
             disabled={to == null}
           />

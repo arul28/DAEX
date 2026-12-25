@@ -4,6 +4,8 @@ import {
   type CloudMachine,
 } from "../../../shared/adeCloud";
 import { androidFirstStartNeedMb } from "../../../shared/androidDisk";
+import { BRAND } from "../../../shared/brand";
+import { cloudMovedFilesGb, cloudMoveFit } from "../../../shared/cloudMoveFit";
 import { cloudSizeShortLabel, cloudTierFacts, cloudTierHoldsDisk, cloudTiers, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
 
 /**
@@ -20,6 +22,8 @@ export type TierChangeComputer = {
   diskGb: number | null;
   /** What uses it, from the computer's own last measure; null before one. */
   usedGb: number | null;
+  /** The part of that a move to the other kind copies (`cloudMovedFilesGb`). */
+  movedGb?: number | null;
   /** Its kind and shape now, for keeping a grandfathered disk across caps (`cloudTierHoldsDisk`). */
   type?: CloudMachine["type"];
   cpu?: number | null;
@@ -35,6 +39,7 @@ export function tierChangeComputerOf(machine: Pick<CloudMachine, "type" | "resou
   return {
     diskGb: machine.resources?.diskGb ?? null,
     usedGb: machine.diskUsage?.totalGb ?? null,
+    movedGb: cloudMovedFilesGb(machine.diskUsage),
     type: machine.type,
     cpu: machine.resources?.cpu ?? null,
     memoryGb: machine.resources?.memoryGb ?? null,
@@ -45,18 +50,40 @@ export function tierChangeComputerOf(machine: Pick<CloudMachine, "type" | "resou
 
 const roundGb = (gb: number) => Math.max(0, Math.floor(gb * 10) / 10);
 
+/** GB as people read them, never rounded down: a move that needs 20.4 GB doesn't fit 20. */
+const gbUp = (gb: number) => Math.ceil(gb * 10) / 10;
+
+/**
+ * Why the computer can't change to this size, or null when it can. A resize
+ * keeps the disk, which never shrinks; a move to the other kind copies the
+ * files, so only they must fit. The server refuses the same ones, before it
+ * makes anything.
+ */
+export function tierChangeRefusal(input: { to: CloudTier; computer: TierChangeComputer | null; from: CloudTierShape | null }): string | null {
+  const { to, computer, from } = input;
+  const diskGb = computer?.diskGb ?? null;
+  const name = cloudSizeShortLabel(to);
+  const max = to.diskMaxGb;
+  if (!from || (from.type === "vm") === (to.type === "vm")) {
+    if (cloudTierHoldsDisk(to, diskGb, from)) return null;
+    return `${name} holds a disk of up to ${max} GB, and this computer's disk is ${diskGb} GB. A disk can't shrink, so pick a size that holds it.`;
+  }
+  const fit = cloudMoveFit({ diskGb, maxGb: max, movedGb: computer?.movedGb });
+  if (fit.fits) return null;
+  if (fit.neededGb == null) {
+    return `${name} holds ${max} GB, this computer's disk is ${diskGb} GB, and ${BRAND.NAME} hasn't measured how much of it is used. Clear caches on this computer measures it.`;
+  }
+  return `This computer has ${gbUp(computer!.movedGb!)} GB of files to copy, so the move needs a ${gbUp(fit.neededGb)} GB disk, and ${name} holds ${max} GB. Pick a size that holds that, or clear caches first.`;
+}
+
 /**
  * One line on the disk at the new size: a size change keeps the disk as it is
  * ("Disk stays 4 GB; Medium lets it grow to 20 GB."); a move gets a new computer.
  */
-export function tierChangeDiskLine(input: { to: CloudTier; move: boolean; currentGb: number | null; from?: CloudTierShape | null }): string | null {
-  const { to, move, currentGb, from = null } = input;
+export function tierChangeDiskLine(input: { to: CloudTier; move: boolean; currentGb: number | null }): string | null {
+  const { to, move, currentGb } = input;
   const max = to.diskMaxGb;
   const name = cloudSizeShortLabel(to);
-  // A move keeps the old disk too, so the same rule holds for it.
-  if (!cloudTierHoldsDisk(to, currentGb, from)) {
-    return `${name} holds a disk of up to ${max} GB, and this computer's disk is ${currentGb} GB. A disk can't shrink, so pick a size that holds it.`;
-  }
   if (move) return max != null ? `The new computer's disk can grow to ${max} GB at ${name}.` : null;
   if (currentGb == null) return max != null ? `The disk keeps its size; ${name} lets it grow to ${max} GB.` : null;
   if (max != null && max > currentGb) return `Disk stays ${currentGb} GB; ${name} lets it grow to ${max} GB.`;

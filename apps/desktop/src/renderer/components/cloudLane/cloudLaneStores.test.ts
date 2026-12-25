@@ -4,7 +4,7 @@ import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
 import { cloudTierHoldsDisk, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { cloudLaneWithoutComputerForBinding } from "./cloudLaneStores";
-import { tierChangeComputerOf, tierChangeDiskLine } from "./cloudTierChangeFacts";
+import { tierChangeComputerOf, tierChangeRefusal } from "./cloudTierChangeFacts";
 
 function kept(laneId: string, formerInstanceId: string, formerMachineKey: string | null): CloudLaneWithoutComputer {
   return {
@@ -91,7 +91,7 @@ describe("grandfathered and legacy disks stay allowed on matching sizes (keepsIt
     expect(cloudTierHoldsDisk(tiers[toId], diskGb, from)).toBe(fits);
   });
 
-  it("tierChangeComputerOf carries shape facts so tierChangeDiskLine allows legacy vm-4x32 -> X-Large", () => {
+  it("tierChangeComputerOf carries shape facts so tierChangeRefusal allows legacy vm-4x32 -> X-Large", () => {
     const computer = tierChangeComputerOf({
       type: "vm",
       resources: { cpu: 4, memoryGb: 32, diskGb: 100 },
@@ -99,7 +99,7 @@ describe("grandfathered and legacy disks stay allowed on matching sizes (keepsIt
       state: "stopped",
     });
     const from: CloudTierShape = { type: computer.type ?? null, cpu: computer.cpu ?? null, memoryGb: computer.memoryGb ?? null };
-    expect(tierChangeDiskLine({ to: tiers.xlarge, move: false, currentGb: computer.diskGb, from })).toBe("Disk stays 100 GB.");
-    expect(tierChangeDiskLine({ to: tiers.large, move: false, currentGb: computer.diskGb, from })).toContain("up to 48 GB");
+    expect(tierChangeRefusal({ to: tiers.xlarge, computer, from })).toBeNull();
+    expect(tierChangeRefusal({ to: tiers.large, computer, from })).toContain("up to 48 GB");
   });
 });

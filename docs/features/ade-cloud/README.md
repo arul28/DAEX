@@ -144,7 +144,7 @@ Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
 account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts` (the
 size model every surface reads), `cloudMentions.ts` (`@cloud:linux`,
 `@cloud:linux?size=<tier>`, `@cloud:mac`),
-`cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`,
+`cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`, `cloudMoveFit.ts`,
 `cloudTierRequest.ts`.
 
 UI: `renderer/components/settings/cloudDashboard/*`,
@@ -3032,7 +3032,9 @@ never a pin.
     copies, not by the disk (`moveFit.ts`): the files its last usage report
     counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
     maximum. No report from its last time awake, or no room, refuses with the
-    numbers, the sizes that fit and Clear caches. The report can be old, so after
+    numbers, the sizes that fit and Clear caches. The desktop and web size picker says
+    the same before the click (`shared/cloudMoveFit.ts`), except for a report that
+    is too old, which only the server knows. The report can be old, so after
     the wake, before any chat stops, the `fit` step measures the files that would
     be copied and the free disk of the new computer; no room there undoes the
     move: the new computer goes and the old one stays as it was, awake. The size

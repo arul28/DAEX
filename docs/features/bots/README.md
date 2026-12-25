@@ -180,8 +180,8 @@ chat: until `bots.status` names it (`homeDeviceId`), a kept message waits, and a
 message that names the old chat goes to the scout's chat there (`locateChat` in
 `cli.ts`). The new-scout and Move sheets and Settings › Computer pick the size
 while the computer isn't made yet (`ScoutCloudSize`, iPhone `BotCloudSize`):
-Small unless the person picks another, kept as `sizeId` on the cloud home and
-sent with the start. Afterwards Settings › Computer shows its size and changes
+Small unless the person picks another, kept as `sizeId` (and `shapeId` for a size with no
+tier) on the cloud home and sent with the start. Afterwards Settings › Computer shows its size and changes
 it. A scout that moved off DAEX Cloud while its computer is still there goes
 back to that one (`CloudInstance.botId`), so the Move sheet shows its size
 instead of asking. A size of the other kind (Standard or Full) moves the scout
