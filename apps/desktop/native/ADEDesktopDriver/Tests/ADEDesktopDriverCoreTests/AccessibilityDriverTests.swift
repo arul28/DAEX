@@ -242,48 +242,75 @@ final class AccessibilityDriverTests: XCTestCase {
     /// success, and the field shows it only when its window is key.
     func testANativeFieldIsClickedOnlyWhenItGetsTheKeyboard() throws {
         let app = NSApplication.shared
-        let native = try WebKitWindow(isWebKit: false)
-        native.page.setAccessibilityRole(.group)
+        func appKitWindow() throws -> WebKitWindow {
+            let native = try WebKitWindow(isWebKit: false)
+            native.page.setAccessibilityRole(.group)
+            return native
+        }
+        let native = try appKitWindow()
         native.field.showsFocus = { [unowned native] in app.accessibilityFocusedWindow() as? WebKitWindow.Node === native.window }
         app.setAccessibilityFocusedWindow(WebKitWindow.Node())
         // The user works in the other window, and it keeps the keyboard.
         assertLeftToThePointer(native, makeKeyWindow: nil)
+        XCTAssertEqual(native.field.focusWrites, 0)
         try native.click { app.setAccessibilityFocusedWindow(native.window) }
         XCTAssertTrue(native.field.isAccessibilityFocused())
         // The field has the keyboard now. Its `AXConfirm` is its Return key.
-        let writes = native.field.focusWrites
         try native.click {}
-        XCTAssertEqual(native.field.focusWrites, writes)
-        XCTAssertEqual(native.field.confirms, 0)
+        XCTAssertEqual([native.field.focusWrites, native.field.confirms], [1, 0])
+        native.field.focused = false
+        native.showSheet()
+        assertKeyboardRefused { try native.click {} }
+        XCTAssertEqual(native.field.focusWrites, 1)
+
+        // A field in the Save panel of a sandboxed app names no window. The app
+        // names the panel, but the field takes a focus only once that is key.
+        let panel = try appKitWindow()
+        panel.field.setAccessibilityWindow(nil)
+        panel.field.setAccessibilityTopLevelUIElement(nil)
+        var isKey = false
+        panel.field.showsFocus = { isKey }
+        try panel.click { isKey = true }
+        XCTAssertTrue(panel.field.isAccessibilityFocused())
 
         // A field that lists a press answers it with success, also when it is
         // disabled or gives the focus back. The press comes after the keyboard.
-        let pressed = try WebKitWindow(isWebKit: false)
+        let pressed = try appKitWindow()
         pressed.record.actions = ["AXPress"]
-        pressed.field.setAccessibilityEnabled(true)
-        try pressed.click {}
-        XCTAssertEqual([pressed.field.focusWrites, pressed.field.presses], [1, 1])
+        for isEnabled in [true, false] {
+            pressed.field.setAccessibilityEnabled(isEnabled)
+            try pressed.click {}
+            XCTAssertEqual([pressed.field.focusWrites, pressed.field.presses], [1, 1])
+        }
         for takesFocus in [true, false] {
-            let refused = try WebKitWindow(isWebKit: false)
+            let refused = try appKitWindow()
             refused.record.actions = ["AXPress"]
-            refused.field.setAccessibilityEnabled(takesFocus)
+            refused.field.setAccessibilityEnabled(true)
             refused.field.takesFocus = takesFocus
             refused.field.showsFocus = { false }
             assertLeftToThePointer(refused)
         }
 
         // In Chromium a field stays its page's focus while the address bar has
-        // the keyboard, and it can move the focus on to a date picker.
-        let bar = try WebKitWindow(), picker = try WebKitWindow(role: .button)
-        for movesOn in [false, true] {
+        // the keyboard, and only the app's own answer tells that.
+        let bar = try appKitWindow(), other = try WebKitWindow(role: .button)
+        for named in [bar.field, nil] {
             let chromium = try WebKitWindow(isWebKit: false)
             chromium.field.focused = true
+            app.setAccessibilityApplicationFocusedUIElement(named)
+            assertLeftToThePointer(chromium)
+        }
+        // It can move the focus on to a date picker. A dialog of the page that
+        // covers the field takes the focus back too.
+        for isCovered in [false, true] {
+            let chromium = try WebKitWindow(isWebKit: false)
             app.setAccessibilityApplicationFocusedUIElement(bar.field)
-            if movesOn {
-                chromium.field.onFocus = { app.setAccessibilityApplicationFocusedUIElement(picker.field) }
-                XCTAssertNoThrow(try chromium.click {}, "a second click would close the picker")
+            chromium.field.onFocus = { app.setAccessibilityApplicationFocusedUIElement(other.field) }
+            if isCovered {
+                chromium.front = chromium.windowElement
+                assertKeyboardRefused { try chromium.click {} }
             } else {
-                assertLeftToThePointer(chromium)
+                XCTAssertNoThrow(try chromium.click {}, "a second click would close the picker")
             }
         }
     }
@@ -306,12 +333,15 @@ final class AccessibilityDriverTests: XCTestCase {
         native.field.setAccessibilityWindow(below)
         native.field.setAccessibilityTopLevelUIElement(below)
         NSApplication.shared.setAccessibilityFocusedWindow(below)
+        native.record.actions = ["AXPress"]
+        native.field.setAccessibilityEnabled(true)
         native.pointerWindow = CGWindowID(popover.windowNumber)
         assertLeftToThePointer(native)
         for other in [CGWindowID(below.windowNumber), nil] {
             native.pointerWindow = other
             assertKeyboardRefused { try native.click {} }
         }
+        XCTAssertEqual(native.field.presses, 0)
 
         // The window server looks through a window with no opacity.
         func entry(_ id: UInt32, alpha: Double?) -> [String: Any] {
@@ -599,7 +629,7 @@ private final class WebKitWindow {
             identifier: nil, help: nil, enabled: true, focused: false,
             // Every field of a page lists a press, also a disabled one. A native one does not.
             actions: isWebKit ? ["AXPress", "AXShowMenu", "AXScrollToVisible"] : ["AXShowMenu", "AXConfirm"],
-            frame: .zero, windowId: nil, pid: getpid(), parentIndex: nil
+            frame: .zero, windowId: 1, pid: getpid(), parentIndex: nil
         )
         field.onFocus = { [unowned self] in if pageTakesFocus { page.focused = true } }
     }

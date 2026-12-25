@@ -906,7 +906,10 @@ final class AccessibilityDriver {
         // A field that takes no focus, such as a disabled one, still answers a
         // focus, and in a page a press, with success.
         var settable: DarwinBoolean = false
-        AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &settable)
+        let answer = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &settable)
+        // Each question to an app that hangs takes a second or more, and every
+        // lane waits for the answer.
+        guard answer != .cannotComplete else { throw Self.hangRefusal }
         let takesFocus = settable.boolValue
         func press() -> Bool { record.actions.contains(kAXPressAction) && Self.perform(element, kAXPressAction) }
 
@@ -924,12 +927,13 @@ final class AccessibilityDriver {
                 _ = press()
                 return
             }
-        } else if takesFocus {
-            let outcome = focusField(element, pid: record.pid, makeKeyWindow: makeKeyWindow)
-            if outcome == .held, Self.isTrue(element, kAXEnabledAttribute) { _ = press() }
-            if outcome != .refused { return }
+        } else if takesFocus, clickOtherField(
+            element, record: record, makeKeyWindow: makeKeyWindow, pointerWindow: pointerWindow
+        ) {
+            return
         }
-        // `takeKeyboard` has given a dialog that was just answered its moment to go.
+        // A field that takes a focus has given a dialog that was just answered
+        // its moment to go.
         guard Self.settles(within: takesFocus ? 0 : 0.5, { !isBelowDialog(element, pid: record.pid) }) else {
             throw Self.dialogRefusal
         }
@@ -946,9 +950,10 @@ final class AccessibilityDriver {
             let hasStayed = after == page ? named == page : after != nil && after == before
             if !hasStayed, named != nil || isReachable(element, record: record, pointerWindow: pointerWindow) { return }
         }
-        // In a window that is not key, a pointer click only makes it key.
-        // (A popover names itself as its window, and the app names the one below.)
-        if let makeKeyWindow, !isInKeyWindow(element, pid: record.pid),
+        // In a window that is not key, a pointer click only makes it key. A field
+        // outside WebKit that takes a focus has tried this already.
+        // (A WebKit popover names itself as its window, and the app names the one below.)
+        if page != nil || !takesFocus, let makeKeyWindow, !isInKeyWindow(element, pid: record.pid),
            record.windowId == nil || record.windowId != keyWindowId(pid: record.pid) {
             makeKeyWindow()
             _ = Self.settles(within: 0.5) { isInKeyWindow(element, pid: record.pid) }
@@ -957,9 +962,9 @@ final class AccessibilityDriver {
         // the keyboard. The pointer can still take it.
         let isReachable = isReachable(element, record: record, pointerWindow: pointerWindow)
         // When something covers a field that never takes the keyboard, or the
-        // user works in its app, the page still hears a press. It hears none on
-        // a disabled field, or on a box around a field.
-        if !takesFocus, !isReachable || makeKeyWindow == nil, Self.isTrue(element, kAXEnabledAttribute),
+        // user works in its app, a WebKit page still hears a press. It hears none
+        // on a disabled field, or on a box around a field.
+        if page != nil, !takesFocus, !isReachable || makeKeyWindow == nil, Self.isTrue(element, kAXEnabledAttribute),
            !Self.hasInside(element, { ObservedElement.typedRoles.contains($1.string($0, kAXRoleAttribute) ?? "") }),
            press() { return }
         throw Self.pointerRefusal(for: record, isReachable: isReachable)
@@ -980,7 +985,7 @@ final class AccessibilityDriver {
             // Accessibility looks through the windows of other apps, and through
             // some of the app's own, such as the one of Siri beside a text field.
             // Only the window that the pointer click goes to tells what covers.
-            if let window = Self.windowId(around: found), window != front { return false }
+            guard front == Self.windowId(around: found) ?? record.windowId else { return false }
             lock.lock()
             for (id, records) in recordsByObservation where records.indices.contains(record.index)
                 && records[record.index].handle == record.handle {
@@ -1010,9 +1015,20 @@ final class AccessibilityDriver {
     }
 
     /// The window an element is in. A native field in a sheet names the window
-    /// below as its own, so its top level is asked first.
+    /// below as its own, so its top level is asked first. A field in the Open or
+    /// Save panel of a sandboxed app names neither, but its parents lead to it.
     private static func topLevel(of element: AXUIElement) -> AXUIElement? {
-        elementAttribute(element, kAXTopLevelUIElementAttribute) ?? elementAttribute(element, kAXWindowAttribute)
+        if let named = elementAttribute(element, kAXTopLevelUIElementAttribute)
+            ?? elementAttribute(element, kAXWindowAttribute) { return named }
+        var current = elementAttribute(element, kAXParentAttribute)
+        for _ in 0..<80 {
+            guard let node = current else { return nil }
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            let role = WindowControl.stringAttribute(node, kAXRoleAttribute)
+            if role == kAXWindowRole || role == kAXSheetRole { return node }
+            current = elementAttribute(node, kAXParentAttribute)
+        }
+        return nil
     }
 
     private static func isInside(_ inner: AXUIElement, _ element: AXUIElement) -> Bool {
@@ -1253,37 +1269,60 @@ final class AccessibilityDriver {
         return takeWindow() && Self.settles(within: 0.5, holds)
     }
 
-    private enum FocusOutcome { case held, movedOn, refused }
-
-    /// Gives a field that WebKit does not draw the keyboard. AppKit answers a
-    /// focus with success in a window that is not key too, and the key window
-    /// keeps the keyboard. So the app is asked where the focus is, and the
-    /// answer to the focus itself proves nothing.
-    private func focusField(_ element: AXUIElement, pid: pid_t, makeKeyWindow: (() -> Void)?) -> FocusOutcome {
-        guard Self.settles(within: 0.5, { !isBelowDialog(element, pid: pid) }) else { return .refused }
-        func isHeld() -> Bool {
+    /// Clicks a field that WebKit does not draw, and that takes a focus. AppKit
+    /// answers a focus with success in a window that is not key too, and the key
+    /// window keeps the keyboard. So the app is asked where the focus is, and
+    /// only then comes the press that the field may list. False when the field
+    /// did not get the keyboard.
+    private func clickOtherField(
+        _ element: AXUIElement,
+        record: ObservedElement,
+        makeKeyWindow: (() -> Void)?,
+        pointerWindow: (CGPoint) -> CGWindowID?
+    ) -> Bool {
+        let pid = record.pid, page = Self.webPage(of: element)
+        guard Self.settles(within: 0.5, { !isBelowDialog(element, pid: pid) }) else { return false }
+        func holds() -> Bool {
             // While the user works in another window of the app, this means only
-            // that a page there focused the field. AppKit shows no such focus.
-            guard isInKeyWindow(element, pid: pid) else { return makeKeyWindow == nil && Self.isFocused(element) }
-            guard let focused = Self.focusedElement(pid: pid) else { return Self.isFocused(element) }
-            // A field stays its page's focus while the address bar has the keyboard.
+            // that a page focused the field.
+            guard isInKeyWindow(element, pid: pid) else {
+                return makeKeyWindow == nil && page != nil && Self.isFocused(element)
+            }
+            // A field stays the focus of its page while the address bar has the
+            // keyboard, so there only the app's own answer is a proof.
+            guard let focused = Self.focusedElement(pid: pid) else { return page == nil && Self.isFocused(element) }
+            // With a list open, Chromium names its active option.
             return Self.isInside(focused, element)
-                || Self.isFocused(element) && Self.webPage(of: focused) == Self.webPage(of: element)
+                || page != nil && Self.webPage(of: focused) == page && Self.isFocused(element)
         }
-        if isHeld() { return .held }
-        if let makeKeyWindow, !isInKeyWindow(element, pid: pid) {
-            makeKeyWindow()
-            guard Self.settles(within: 0.5, { isInKeyWindow(element, pid: pid) }) else { return .refused }
+        let isKey = isInKeyWindow(element, pid: pid)
+        if !isKey || !holds() {
+            // An app in the background can have no key window at all. It still
+            // names one, but no focused element: a Save panel took no focus then.
+            if let makeKeyWindow, !isKey || Self.focusedElement(pid: pid) == nil {
+                makeKeyWindow()
+                guard Self.settles(within: 0.5, { isInKeyWindow(element, pid: pid) }) else { return false }
+            } else if !isKey, page == nil {
+                return false
+            }
+            let before = isInKeyWindow(element, pid: pid) ? Self.focusedElement(pid: pid) : nil
+            let wasInFront = isReachable(element, record: record, pointerWindow: pointerWindow)
+            let focus = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            guard AXCallResult.wasDelivered(rawError: focus.rawValue) else { return false }
+            guard Self.settles(within: 0.25, holds) else {
+                // The field can move the focus on, to a date picker that it
+                // opened. The click is done then, and a second one could close
+                // the picker. A dialog that covers the field moves the focus
+                // too. After a refusal, the old field or what is around this one
+                // has the focus.
+                guard wasInFront, let before, let after = Self.focusedElement(pid: pid) else { return false }
+                return after != before && !Self.isInside(element, after) && !isBelowDialog(element, pid: pid)
+            }
         }
-        let before = Self.focusedElement(pid: pid)
-        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        if Self.settles(within: 0.25, isHeld) { return .held }
-        // The field can move the focus on, to a date picker that it opened. The
-        // click is done then, and a second one could close the picker. After a
-        // refusal, the old field or what is around this one has the focus.
-        guard isInKeyWindow(element, pid: pid), let after = Self.focusedElement(pid: pid),
-              after != before, !Self.isInside(element, after) else { return .refused }
-        return .movedOn
+        if record.actions.contains(kAXPressAction), Self.isTrue(element, kAXEnabledAttribute) {
+            _ = Self.perform(element, kAXPressAction)
+        }
+        return true
     }
 
     /// Whether an element's window has its app's keys.
@@ -1326,6 +1365,11 @@ final class AccessibilityDriver {
     private static let dialogRefusal = DriverError(
         code: DriverErrorCode.focusRequired,
         message: "A dialog on this window has the keyboard. Answer it first: click one of its buttons or press escape. Then type."
+    )
+
+    private static let hangRefusal = DriverError(
+        code: DriverErrorCode.focusRequired,
+        message: "The app did not answer, so the text field got no click. Observe the app again, then click."
     )
 
     /// Whether a sheet, or an alert that blocks its app, keeps the keyboard.
