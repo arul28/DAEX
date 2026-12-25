@@ -398,6 +398,23 @@ it.each(["failed", "retrying"])("makes no computer for a launch that another Ret
   expect(rows("select state, error from cloud_launches")).toEqual([{ state, error: "Refused." }]);
 });
 
+it("makes no computer for a launch whose account is deleted while it starts", async () => {
+  const { env, exec, rows, project, starts, launch } = await setup();
+  // The deletion lands after every check let the launch in, as its computer is reserved. The next launch is refused at once.
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (sql.includes("insert into cloud_computers")) exec("insert into account_erasures (user_id, deleted_at) values (?, 1)", owner);
+    return prepare(sql);
+  };
+  for (const answer of [await launch(project.origin), await launch(project.origin)]) {
+    expect([answer.status, await answer.json()]).toMatchObject([404, { error: { code: "not_found" } }]);
+  }
+  expect(rows("select * from account_erasures")).toHaveLength(1);
+  expect(starts).toHaveLength(0);
+  expect(rows("select instance_id from cloud_computers")).toEqual([]);
+  expect(rows("select * from cloud_launches where state <> 'failed'")).toEqual([]);
+});
+
 it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
   const { env, exec, send, token } = await unverifiedProject();
   env.CLOUD_PHONE_ACCESS = "all";

@@ -5,6 +5,9 @@ import type { ProductSurvey } from "../../../../shared/types/productSurveys";
 import { onboardingSettledBeforeThisLaunch } from "../../../onboarding/onboardingProgress";
 import { unaskedAllowed } from "../../../onboarding/unaskedBudget";
 
+/** See `main.ts`: written out at each use, or the bundler keeps the code. */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+
 const SurveyCard = lazy(() => import("./SurveyCard"));
 
 /**
@@ -29,6 +32,7 @@ export function SurveyHost(): JSX.Element | null {
   const [survey, setSurvey] = useState<ProductSurvey | null>(null);
 
   useEffect(() => {
+    if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness) return undefined;
     const bridge = window.ade?.analytics?.surveys;
     if (!bridge || !onboardingSettledBeforeThisLaunch()) return undefined;
     let cancelled = false;

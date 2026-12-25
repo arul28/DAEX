@@ -206,14 +206,26 @@ class StdioRpcProcess {
   private nextId = 1;
   private stdout = "";
   private stderr = "";
+  private inputClosed = false;
+  private outputClosed = false;
+  private exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  private lastInputWrite: Promise<Error | null> = Promise.resolve(null);
   private readonly pending = new Map<number, PendingRequest>();
 
   constructor(private readonly child: ChildProcessWithoutNullStreams) {
+    child.stdin.on("error", () => undefined);
+    child.stdin.once("close", () => {
+      this.inputClosed = true;
+    });
     child.stdout.on("data", (chunk) => this.handleStdout(chunk.toString("utf8")));
+    child.stdout.once("close", () => {
+      this.outputClosed = true;
+    });
     child.stderr.on("data", (chunk) => {
       this.stderr += chunk.toString("utf8");
     });
     child.once("exit", (code, signal) => {
+      this.exited = { code, signal };
       const error = new Error(`ADE stdio RPC process exited before response: code=${code} signal=${signal} stderr=${this.stderr.trim()}`);
       for (const [id, pending] of this.pending) {
         this.pending.delete(id);
@@ -251,28 +263,49 @@ class StdioRpcProcess {
         reject(new Error(`Timed out waiting for ${method}. stderr=${this.stderr.trim()}`));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8", (error) => {
-        if (!error) return;
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(error);
+      this.lastInputWrite = new Promise<Error | null>((resolveWrite) => {
+        this.child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8", (error) => {
+          resolveWrite(error ?? null);
+          if (!error) return;
+          this.pending.delete(id);
+          clearTimeout(timer);
+          reject(error);
+        });
       });
     });
+  }
+
+  async waitForInputWritten(): Promise<void> {
+    const error = await this.lastInputWrite;
+    if (error) throw error;
   }
 
   closeInput(): void {
     this.child.stdin.end();
   }
 
-  /** Closes both pipes, as an ended SSH channel does. */
-  disconnect(): void {
-    this.child.stdin.destroy();
-    this.child.stdout.destroy();
+  private destroyAndWaitClose(
+    stream: NodeJS.EventEmitter & { destroy(): unknown },
+    isClosed: () => boolean,
+  ): Promise<void> {
+    if (isClosed()) return Promise.resolve();
+    return new Promise((resolve) => {
+      stream.once("close", () => resolve());
+      stream.destroy();
+    });
   }
 
-  /** Closes only the end that reads the answers. */
-  closeOutput(): void {
-    this.child.stdout.destroy();
+  /** Closes both pipes, as an ended SSH channel does, waiting for Node stream teardown. */
+  async disconnect(): Promise<void> {
+    await Promise.all([
+      this.destroyAndWaitClose(this.child.stdin, () => this.inputClosed),
+      this.destroyAndWaitClose(this.child.stdout, () => this.outputClosed),
+    ]);
+  }
+
+  /** Closes only the end that reads the answers, waiting for Node's `"close"` event. */
+  closeOutput(): Promise<void> {
+    return this.destroyAndWaitClose(this.child.stdout, () => this.outputClosed);
   }
 
   /** The next bytes on stdout, whatever they are. */
@@ -281,14 +314,18 @@ class StdioRpcProcess {
   }
 
   waitForExit(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+    if (this.exited) return Promise.resolve(this.exited);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`ADE stdio RPC process did not exit. stderr=${this.stderr.trim()}`));
-      }, REQUEST_TIMEOUT_MS);
-      this.child.once("exit", (code, signal) => {
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         clearTimeout(timer);
         resolve({ code, signal });
-      });
+      };
+      const timer = setTimeout(() => {
+        this.child.off("exit", onExit);
+        reject(new Error(`ADE stdio RPC process did not exit. stderr=${this.stderr.trim()}`));
+      }, REQUEST_TIMEOUT_MS);
+      timer.unref();
+      this.child.once("exit", onExit);
     });
   }
 
@@ -432,14 +469,18 @@ describe("ade rpc --stdio daemon bridge", () => {
     const brain = await startHeldBrain();
     const relay = brain.relay();
     try {
-      relay.request("ade/initialize").catch(() => undefined);
+      // Exceeds the OS pipe buffer (~64 KB) while staying under RELAY_EARLY_INPUT_MAX_BYTES (8 MB),
+      // so `waitForInputWritten()` resolves only after the relay has read stdin and noted `{`.
+      const padding = "x".repeat(2 * 1024 * 1024);
+      relay.request("ade/initialize", reached ? undefined : { padding }).catch(() => undefined);
+      await relay.waitForInputWritten();
       const handshake = await brain.nextRequest(relay);
       expect(handshake.method).toBe("ade/initialize");
       if (reached) {
         handshake.answer({ runtimeInfo: { defaultRole: "cto" } });
         expect((await brain.nextRequest(relay)).method).toBe("ade/initialize");
       }
-      relay.disconnect();
+      await relay.disconnect();
       await expect(relay.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
     } finally {
       relay.kill();
@@ -456,9 +497,13 @@ describe("ade rpc --stdio daemon bridge", () => {
     const brain = await startHeldBrain(true);
     const relay = brain.relay();
     try {
-      relay.request("ade/initialize").catch(() => undefined);
+      // Exceeds the OS pipe buffer (~64 KB) while staying under RELAY_EARLY_INPUT_MAX_BYTES (8 MB),
+      // so `waitForInputWritten()` resolves only after the relay has read stdin and noted `{`,
+      // including on Windows where stdin reads run on a libuv thread-pool thread.
+      relay.request("ade/initialize", { padding: "x".repeat(2 * 1024 * 1024) }).catch(() => undefined);
+      await relay.waitForInputWritten();
       const handshake = await brain.nextRequest(relay);
-      relay.closeOutput();
+      await relay.closeOutput();
       // This CLI's own build, but older: the one mismatch a relay repairs by itself.
       const cliEntryPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "cli.ts");
       handshake.answer({ runtimeInfo: { defaultRole: "cto", buildHash: "0".repeat(64), cliEntryPath } });

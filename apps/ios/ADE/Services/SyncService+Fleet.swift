@@ -42,6 +42,9 @@ extension SyncService {
   /// and `remoteMachineChat(sessionId:)` first, then other non-focused machines,
   /// then the focused machine. The focused machine's chats are in the phone's
   /// own roster, not in `machineFleet`.
+  ///
+  /// `preferredMachineKey` with `preferredProjectId` name one copy: the chat is
+  /// there or nowhere, because another copy can have a chat with the same id.
   func fleetChatLocation(
     sessionId: String,
     preferredMachineKey: String? = nil,
@@ -62,41 +65,50 @@ extension SyncService {
       }
       return nil
     }
-    func find(on machineKey: String) -> SyncFleetChatLocation? {
-      let projects = machineKey == focusedMachineKey
+    func find(on machineKey: String, projectId: String? = nil) -> SyncFleetChatLocation? {
+      let projects = (machineKey == focusedMachineKey
         ? rosterProjectsIncludingOlderChats
-        : machineFleet?.machine(for: machineKey)?.projects
-      return projects.flatMap { find(in: $0, machineKey: machineKey) }
+        : machineFleet?.machine(for: machineKey)?.projects) ?? []
+      return find(
+        in: projectId.map { id in projects.filter { $0.projectId == id } } ?? projects,
+        machineKey: machineKey
+      )
     }
+    let route = remoteMachineChat(sessionId: trimmed)
+    // The chat's own copy first: a copied folder has chats with the same ids.
+    let routed = route.flatMap { find(on: $0.machineKey, projectId: $0.projectId) }
     if let key = preferredMachineKey {
-      if let preferredProjectId {
-        let projects = key == focusedMachineKey ? rosterProjectsIncludingOlderChats : machineFleet?.machine(for: key)?.projects
-        let named = projects?.filter { $0.projectId == preferredProjectId }
-        if let found = find(in: named ?? [], machineKey: key) { return found }
-      }
+      if let preferredProjectId { return find(on: key, projectId: preferredProjectId) }
+      if let routed, routed.machineKey == key { return routed }
       if let found = find(on: key) { return found }
     }
-    if let key = remoteMachineChat(sessionId: trimmed)?.machineKey,
-       key != preferredMachineKey, let found = find(on: key) {
-      return found
-    }
+    if let routed { return routed }
+    if let key = route?.machineKey, key != preferredMachineKey, let found = find(on: key) { return found }
     // Resting (unpaired) DAEX Cloud rosters too: a sleeping computer's chats live there.
     for machine in (machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? [])
     where machine.machineKey != focusedMachineKey {
       if let found = find(in: machine.projects, machineKey: machine.machineKey) { return found }
     }
-    return focusedMachineKey.flatMap(find(on:))
+    return focusedMachineKey.flatMap { find(on: $0) }
+  }
+
+  /// Where a chat that `sessionId`'s chat names (its parent or a child) lives:
+  /// in that chat's own copy of the project, else wherever it is listed.
+  func relatedChatLocation(_ relatedId: String, of sessionId: String) -> SyncFleetChatLocation? {
+    let own = leadOwner(of: sessionId)
+    return own.machineKey.flatMap {
+      fleetChatLocation(sessionId: relatedId, preferredMachineKey: $0, preferredProjectId: own.projectId)
+    } ?? fleetChatLocation(sessionId: relatedId, preferredMachineKey: own.machineKey)
   }
 
   /// The lane id that opens the chat at `location`: plain for the focused
   /// machine's open project, else namespaced, also for the focused machine's
-  /// other checkouts.
+  /// other checkouts. It names its checkout when another copy there has the lane.
   func navigationLaneId(of location: SyncFleetChatLocation) -> String {
-    let isPlain = location.machineKey == focusedMachineKey
-      && !focusedMachineOtherCheckouts().contains { $0.projectId == location.projectId }
-    return isPlain
-      ? location.chat.laneId
-      : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
+    let checkout = checkoutsOfActiveProject(on: location.machineKey).first { $0.projectId == location.projectId }
+    if checkout == nil, location.machineKey == focusedMachineKey { return location.chat.laneId }
+    let laneId = workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
+    return checkout.map { self.laneId(laneId, inCheckout: $0) } ?? laneId
   }
 }
 

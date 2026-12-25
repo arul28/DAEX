@@ -776,8 +776,14 @@ tabs or a tab gets new content.
   (`fleet|<machineKey>|<laneId>`, the focused one's key too).
   `remoteLaneRepo(laneId:)` finds the checkout that holds a lane, and every
   command, file read and chat route uses that checkout's project id and root.
-  A lane id that two copies on one machine list (a folder copied with its
-  `.ade`) is refused, unless the caller names the project or the id names it.
+  A lane id that two copies on one machine have (a folder copied with its
+  `.ade`), also when one has it archived (`workKnownLaneIds`), is refused,
+  unless the caller names the project or the id names it. A named copy is never
+  changed for another one. Chat ids repeat in such a folder too: a Lead's
+  delete takes only the threads of its own copy (`workLeadThreads`), and a chat
+  asked for in one copy is there or nowhere (`fleetChatLocation`). A lane or
+  file that a launch reopens under the focused computer's name keeps that id
+  until the computer says which copies it has (`ownLaneId`).
   Lists that show both copies (Lanes, Files, the PR links and lane picker) add
   the copy's project id to just those ids, after a U+0001 character:
   `fleet|<machineKey>|<laneId>\u{1}<projectId>` (`SyncCopyLaneIds`, made once

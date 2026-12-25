@@ -547,72 +547,11 @@ final class AccountProjectsJoinTests: XCTestCase {
   /// or answer nobody.
   @MainActor
   func testCommandsForTheOpenComputersOtherCloneNameThatClone() async throws {
-    let defaults = UserDefaults.standard
-    let savedDefaults = [
-      "ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.connectionDraft",
-      "ade.sync.autoReconnectPausedByUser", "ade.sync.activeProjectHostIdentity", "ade.sync.remoteCommandDescriptors",
-    ].map { ($0, defaults.object(forKey: $0)) }
-    let database = DatabaseService(
-      baseURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    )
-    let service = SyncService(database: database)
-    service.beginOutboundEnvelopeCaptureForTesting()
-    service.configureConnectedTransportForTesting()
-    defer {
-      service.endOutboundEnvelopeCaptureForTesting()
-      service.disconnect(clearCredentials: false)
-      for (key, value) in savedDefaults { defaults.set(value, forKey: key) }
-      database.close()
-    }
-    try service.applyHelloPayloadForTesting([
-      "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
-      "features": ["crossProjectChat": true],
-    ])
-    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "chat.approve", "chat.openBundle"].map {
-      SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
-    })
-    service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
-      MobileProjectSummary(
-        id: id, displayName: "Repo", rootPath: "/\(id)/Repo", repoOwner: "owner", repoName: "repo",
-        laneCount: 1, isAvailable: true, isCached: true
-      )
-    })
-    service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
-    // "lane-both" is in both: a folder copied with its `.ade`.
-    let lead = SessionLeadConfig(promotedAt: "2026-12-24T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
-    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: ["main", "clone"].map { id in
-      RemoteRosterProject(
-        projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
-        booted: true, runningCount: 0, attentionCount: 0,
-        lanes: ["lane-\(id)", "lane-both"].map {
-          RemoteRosterLane(id: $0, name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)
-        },
-        chats: [
-          RemoteRosterChat(
-            id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
-            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil,
-            lead: id == "clone" ? lead : nil
-          ),
-        ],
-        repoOriginUrl: "https://github.com/owner/repo.git"
-      )
-    }))
+    let (service, database, lead) = try serviceWithTwoClones()
     let machineKey = try XCTUnwrap(service.focusedMachineKey)
 
     func sent(_ action: String, _ run: @escaping @MainActor () async -> Void) async throws -> (projectId: String?, args: [String: Any]?) {
-      service.resetOutboundEnvelopeCaptureForTesting()
-      let task = Task { await run() }
-      var id: String?
-      for _ in 0..<50 where id == nil {
-        await Task.yield()
-        id = service.capturedOutboundRequestIdsForTesting(type: "command")
-          .first { service.capturedCommandForTesting(requestId: $0)?.action == action }
-      }
-      let requestId = try XCTUnwrap(id, action)
-      let command = (service.capturedCommandForTesting(requestId: requestId)?.projectId, service.capturedCommandArgsForTesting(requestId: requestId))
-      service.completeCapturedRequestForTesting(requestId: requestId, result: ["ok": true])
-      await task.value
-      return command
+      try await self.sent(action, by: service, run)
     }
 
     let lane = try await sent("lanes.rename") {
@@ -652,12 +591,14 @@ final class AccountProjectsJoinTests: XCTestCase {
     // answered about it is not the only one.
     let archivedId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-archived")
     SyncLaneCheckouts.shared.note(laneId: archivedId, projectId: "clone")
-    defer { SyncLaneCheckouts.shared.clear() }
     XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .one(copies[1]))
     var archived = try XCTUnwrap(laneRemoteRosterSnapshots(clone).first).lane
     archived.id = "lane-archived"
     try database.replaceLaneSnapshots([archived])
     XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .ambiguous(machineName: "Mac Studio"))
+    // Nor when one copy lists it and the other has it archived.
+    SyncLaneCheckouts.shared.note(laneId: workRemoteLaneId(machineKey: machineKey, laneId: "lane-main"), projectId: "clone")
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-main"), .ambiguous(machineName: "Mac Studio"))
 
     // The clone's Lead is found before its chat opens, and from either scope
     // an open chat has; a chat of the clone names the clone for its lane.
@@ -673,6 +614,230 @@ final class AccountProjectsJoinTests: XCTestCase {
     }
     XCTAssertEqual(bundle.projectId, "clone")
     XCTAssertEqual(bundle.args?["laneId"] as? String, "lane-both")
+  }
+
+  /// Two copies of a folder have a Lead with one id. Deleting it, from either
+  /// copy, names only that copy's threads: the other copy's are live work.
+  @MainActor
+  func testALeadDeleteNeverNamesTheThreadsOfTheOtherCopy() throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let mainLead = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats.first { $0.id == "lead" })
+    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let cloneLead = try XCTUnwrap(clone.chats.first { $0.id == "lead" })
+
+    func threads(of lead: TerminalSessionSummary, listed: [TerminalSessionSummary]) -> [String] {
+      service.leadDeletePlan(
+        for: lead,
+        sessions: service.leadDeleteCandidateSessions(of: lead, additional: listed),
+        chatSummaries: [:],
+        listedCount: 0
+      )?.threads.map(\.id).sorted() ?? []
+    }
+
+    let listed = clone.chats.map { workRemoteChatRow($0, in: clone) }
+    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: listed), ["thread-both", "thread-main"])
+    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: []), ["thread-both", "thread-main"])
+
+    service.setRemoteMachineChatScope(
+      sessionId: "lead", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
+    )
+    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: listed), ["thread-both", "thread-clone"])
+    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: []), ["thread-both", "thread-clone"])
+  }
+
+  /// A lane's delete goes to the copy its id means, never to the open project
+  /// because that one is open; and nowhere while two copies can be meant.
+  @MainActor
+  func testALaneDeleteGoesToTheCopyItsIdMeans() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+
+    let named = try await sent("lanes.delete", by: service) {
+      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+    }
+    XCTAssertEqual(named.projectId, "clone")
+    XCTAssertEqual(named.args?["laneId"] as? String, "lane-both")
+
+    let onlyThere = try await sent("lanes.delete", by: service) {
+      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone"))
+    }
+    XCTAssertEqual(onlyThere.projectId, "clone")
+
+    let ambiguous = await firstSent("lanes.delete", by: service) {
+      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both"))
+    }
+    XCTAssertNil(ambiguous)
+
+    // A lane restored in the clone comes back under an id that leads there,
+    // although the open project has a lane with it too.
+    var restored: String?
+    let lane = try XCTUnwrap(laneRemoteRosterSnapshots(clone).first { $0.lane.id.hasSuffix("lane-both") }).lane
+    var reply = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(lane)) as? [String: Any])
+    reply["id"] = "lane-both"
+    _ = try await sent(
+      "lanes.restoreDeleted", by: service,
+      result: ["lane": reply, "branchName": "lane-both", "restoredUncommitted": true]
+    ) {
+      restored = try? await service.restoreDeletedLane(
+        "deleted", targetProjectId: clone.markedProjectId, targetProjectRootPath: clone.rootPath
+      ).lane.id
+    }
+    XCTAssertEqual(restored, workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+  }
+
+  /// A chat asked for in one copy is there or nowhere: another copy's chat with
+  /// the same id is other work.
+  @MainActor
+  func testAChatNamedWithItsCopyIsNotFoundInAnother() throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    func project(of chatId: String, in projectId: String?) -> String? {
+      service.fleetChatLocation(
+        sessionId: chatId, preferredMachineKey: service.focusedMachineKey, preferredProjectId: projectId
+      )?.projectId
+    }
+    XCTAssertEqual(project(of: "lead", in: "clone"), "clone")
+    XCTAssertNil(project(of: "thread-main", in: "clone"))
+    XCTAssertEqual(project(of: "thread-main", in: nil), "main")
+  }
+
+  /// The lane a launch reopens was in the clone. Until the computer says which
+  /// copies it has, its id must not be saved as one of the open project's.
+  @MainActor
+  func testARestoredLaneOfTheCloneStaysThereBeforeTheRosterArrives() throws {
+    let (service, _, _) = try serviceWithTwoClones(rosterArrives: false)
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let scope = service.screenScope
+    let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone")
+    AppRestorationStore.shared.setRoute(LanesTabRoute(laneId: laneId), for: .lanes, scope: scope)
+    addTeardownBlock { @MainActor in
+      AppRestorationStore.shared.setRoute(nil as LanesTabRoute?, for: .lanes, scope: scope)
+    }
+    let model = LanesRootModel(sync: service, fleet: MachineFleet(), pinnedLaneIds: LanePins(storage: ""))
+    XCTAssertEqual(model.route.laneId, laneId)
+    XCTAssertTrue(model.isWaiting(forLane: laneId))
+  }
+
+  /// The next account's chat with an old one's id must not be sent to the old
+  /// account's computer.
+  @MainActor
+  func testAnAccountThatLeavesTakesTheRoutesOfItsChats() throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    service.setRemoteMachineChatScope(
+      sessionId: "old-chat", machineKey: "machine:old-mac", projectId: "old-project", projectRootPath: "/old"
+    )
+    service.removeAllPairingsForSignOut()
+    XCTAssertNil(service.remoteMachineChat(sessionId: "old-chat"))
+  }
+
+  /// The open project "main" and the copy "clone", both on the open computer.
+  @MainActor
+  private func serviceWithTwoClones(rosterArrives: Bool = true) throws -> (SyncService, DatabaseService, SessionLeadConfig) {
+    let defaults = UserDefaults.standard
+    let savedDefaults = [
+      "ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.connectionDraft",
+      "ade.sync.autoReconnectPausedByUser", "ade.sync.activeProjectHostIdentity", "ade.sync.remoteCommandDescriptors",
+    ].map { ($0, defaults.object(forKey: $0)) }
+    let database = DatabaseService(
+      baseURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    )
+    let service = SyncService(database: database)
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    addTeardownBlock { @MainActor in
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false)
+      for (key, value) in savedDefaults { UserDefaults.standard.set(value, forKey: key) }
+      SyncLaneCheckouts.shared.clear()
+      database.close()
+    }
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
+      "features": ["crossProjectChat": true],
+    ])
+    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "lanes.delete", "lanes.restoreDeleted", "chat.approve", "chat.openBundle"].map {
+      SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
+    })
+    service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
+      MobileProjectSummary(
+        id: id, displayName: "Repo", rootPath: "/\(id)/Repo", repoOwner: "owner", repoName: "repo",
+        laneCount: 1, isAvailable: true, isCached: true
+      )
+    })
+    service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
+    // "lane-both" and the Lead "lead" are in both: a folder copied with its
+    // `.ade`. Each copy's Lead has a thread of its own, and "thread-both".
+    let lead = SessionLeadConfig(promotedAt: "2026-12-24T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
+    guard rosterArrives else { return (service, database, lead) }
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: try ["main", "clone"].map { id in
+      RemoteRosterProject(
+        projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
+        booted: true, runningCount: 0, attentionCount: 0,
+        lanes: ["lane-\(id)", "lane-both"].map {
+          RemoteRosterLane(id: $0, name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)
+        },
+        chats: [
+          try rosterChat("lead", leadOf: lead),
+          try rosterChat("thread-\(id)", parentId: "lead"),
+          try rosterChat("thread-both", parentId: "lead"),
+          RemoteRosterChat(
+            id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
+            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil,
+            lead: id == "clone" ? lead : nil
+          ),
+        ],
+        repoOriginUrl: "https://github.com/owner/repo.git"
+      )
+    }))
+    return (service, database, lead)
+  }
+
+  private func rosterChat(_ id: String, leadOf lead: SessionLeadConfig? = nil, parentId: String? = nil) throws -> RemoteRosterChat {
+    let parent = parentId.map { #","orchestrationParentSessionId":"\#($0)","spawnKind":"subagent""# } ?? ""
+    var chat = try JSONDecoder().decode(RemoteRosterChat.self, from: Data(
+      #"{"id":"\#(id)","laneId":"lane-both","title":"\#(id)","toolType":"claude-chat","status":"idle"\#(parent)}"#.utf8
+    ))
+    chat.lead = lead
+    return chat
+  }
+
+  /// The command `action` that `run` sends, answered with `result`. Nil when it
+  /// sends none.
+  @MainActor
+  private func firstSent(
+    _ action: String,
+    by service: SyncService,
+    result: Any = ["ok": true],
+    _ run: @escaping @MainActor () async -> Void
+  ) async -> (projectId: String?, args: [String: Any]?)? {
+    service.resetOutboundEnvelopeCaptureForTesting()
+    let task = Task { await run() }
+    var id: String?
+    for _ in 0..<50 where id == nil {
+      await Task.yield()
+      id = service.capturedOutboundRequestIdsForTesting(type: "command")
+        .first { service.capturedCommandForTesting(requestId: $0)?.action == action }
+    }
+    guard let requestId = id else {
+      task.cancel()
+      return nil
+    }
+    let command = (service.capturedCommandForTesting(requestId: requestId)?.projectId, service.capturedCommandArgsForTesting(requestId: requestId))
+    service.completeCapturedRequestForTesting(requestId: requestId, result: result)
+    await task.value
+    return command
+  }
+
+  @MainActor
+  private func sent(
+    _ action: String,
+    by service: SyncService,
+    result: Any = ["ok": true],
+    _ run: @escaping @MainActor () async -> Void
+  ) async throws -> (projectId: String?, args: [String: Any]?) {
+    let command = await firstSent(action, by: service, result: result, run)
+    return try XCTUnwrap(command, action)
   }
 
   private func projectId(_ seed: String) -> String {

@@ -12,13 +12,12 @@ import {
 import { notMarkerSql } from "./adPrice";
 import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
-import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, claimComputerDelete, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, notUpdatingSql, nudgeJob, readJob, registerJobKind, runJob, unclaimComputerDelete, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
+import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, claimComputerDelete, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, unclaimComputerDelete, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
 import { isMacRow } from "./macProvider";
 import { CloudProviderError } from "./provider";
 import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
-import { CloudUpdateInProgressError, isUpdateOrRollbackInFlight } from "./updates";
 
 /**
  * "Free the computer, keep the lane", run by the server (a `cloud_jobs` kind,
@@ -480,7 +479,7 @@ export async function handleFreeStart(request: Request, env: CloudEnv, computer:
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      select ?, ?, ?, ?, ?, ?, '{}', 'checking', 'check', ?, ?, ?, ?, ?, ? where ${jobMayStartSql(notUpdatingSql)}
+      select ?, ?, ?, ?, ?, ?, '{}', 'checking', 'check', ?, ?, ?, ?, ?, ? where ${jobMayStartSql()}
     `).bind(
       freeId, FREE_JOB_KIND, computer.user_id, computer.instance_id, computer.name ?? computer.instance_id, computer.machine_key,
       `Checking ${computer.name ?? "the computer"}…`, JSON.stringify(facts), now, now, now, now + JOB_RECORD_TTL_MS, computer.instance_id, deleteClaimCutoff(now),
@@ -489,9 +488,7 @@ export async function handleFreeStart(request: Request, env: CloudEnv, computer:
       const winner = await winnerRecord();
       if (winner) return winner;
       const why = await jobStartRefusal(env, computer.instance_id, now);
-      if (why) return fail(why.code, why.message, 409);
-      const since = await ownedComputer(env, computer.user_id, computer.instance_id);
-      return since && isUpdateOrRollbackInFlight(since) ? fail("update_in_progress", new CloudUpdateInProgressError().message, 409) : fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
+      return fail(why?.code ?? "computer_busy", why?.message ?? COMPUTER_RESIZING_MESSAGE, 409);
     }
   } catch (error) {
     const winner = await winnerRecord();

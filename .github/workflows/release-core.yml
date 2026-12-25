@@ -277,6 +277,12 @@ jobs:
           ADE_BUILD_SOURCEMAPS: "1"
         run: node scripts/sentry/inject-debug-ids.mjs
 
+      # The mode that opens the app past the sign-in screen must not be in the
+      # JS, and these bytes are about to be signed and reach installed apps as a
+      # layer. Each packaging job checks its own package too.
+      - name: Check the build has no dev harness code
+        run: cd apps/desktop && node scripts/validate-packaged-tree.mjs
+
       # A real release must sign: a missing key fails here. A windows_proof or
       # preview run without the key packs unsigned layers and publishes none.
       - name: Compute shell-compat.json and pack the signed JS layers

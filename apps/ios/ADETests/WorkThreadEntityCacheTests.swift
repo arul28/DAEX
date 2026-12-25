@@ -1311,7 +1311,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(mergedMulti.sessions.first { $0.id == "c-2" }?.laneId, copy2Primary)
     let target2 = try XCTUnwrap(syncRemoteLaneTarget(args: ["laneId": copy2Primary]))
     XCTAssertEqual(target2.checkoutProjectId, "proj-2")
-    XCTAssertEqual(try syncLaneCheckout(for: target2, in: [checkout1, checkout2], namedProjectId: nil, answeredBy: { _ in nil })?.projectId, "proj-2")
+    XCTAssertEqual(try syncLaneCheckout(for: target2, in: [checkout1, checkout2], namedProjectId: nil, answeredBy: { _ in [] })?.projectId, "proj-2")
 
     // Focused-machine other checkout sharing "primary" with open project also gets `\u{1}<projectId>`.
     let focusedRoster = RemoteRosterProject(

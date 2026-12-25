@@ -2944,8 +2944,8 @@ no answer starts no move.
   The new one's DAEX is stopped first, with any handoff still running or asked
   for there, so no home is written after the account was read. An undo that can't
   take them back keeps both computers and says so, also when the account doesn't
-  say which one has the scouts: both then stay the scout's computers. Until the
-  undo knows which computer has the scouts (`scoutsOn`), or while the old computer
+  say which one has the scouts, or the new one couldn't be stopped: both then stay
+  the scout's computers. Until the undo knows which computer has the scouts (`scoutsOn`), or while the old computer
   is gone and the new one isn't ready, their messages wait (`undoHolds`); an undo
   of a plain lane move holds none, as the old computer works on.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
@@ -3067,28 +3067,36 @@ never a pin.
     holds, answers 409. One that ended with no answer from the provider
     (`resize_unanswered` in `cloud_power_log`) can be tried again at once; its
     claim ends once the provider's list shows it done, or after 10 minutes
-    (`cron.ts`). The one that went over it keeps its own claim until its own
-    answer, also when the first one lands late. A move in turn doesn't start on
-    a computer in a job, being updated or rolled back, resized or held by a
-    delete (`moveCollision`, and
-    again in the write that starts it, `jobMayStartSql`); nor does Free computer,
-    and a copy only waits out an update. A failed update rolls back only once no
-    job works on the computer.
+    (`cron.ts`), also when the list shows no disk. The one that went over it keeps its own claim until its own
+    answer, also when the first one lands late. A move, a copy and Free computer
+    in turn don't start on a computer in a job, being updated or rolled back
+    (409 `update_in_progress`), resized or held by a delete (`moveCollision`, and
+    again in the write that starts it, `jobMayStartSql`).
+  - An update and a resize never run on one computer at once: a resize waits for
+    the update's boot report or its rollback's (409 `update_in_progress`), and an
+    update waits for the resize and for a delete that began (`startCloudUpdate`,
+    `jobStartRefusal`). A failed update rolls back only once no job, resize or
+    delete works on the computer.
   - A move that waits for the agents (`wait_idle`, up to a day) still lets the
     computer grow its disk, and makes nothing until that grow is over. A wake
     during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
     (`serverJobHolds`), also while a failed move's undo still runs: the files may
-    be half on each. The computer's own idle sleep, the idle cleanup and a
-    cheaper plan's pick wait for the job too, and the idle cleanup for a resize;
-    a person's Delete doesn't wait for one. Every delete claims the
+    be half on each. The computer's own idle sleep, the idle cleanup, a
+    cheaper plan's pick and the end of an automation's run wait for the job too,
+    and for a resize, an update and an app's own move (`cleanupBusy`,
+    `claimComputerDelete`'s `waits`); a project's delete keeps such a computer and
+    says why. A person's own Delete goes over those three. Every delete claims the
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409
     `computer_deleting`). A delete runs to its end when its caller goes away; a
     claim left by one that died counts for nothing after 20 minutes
-    (`deleteClaimCutoff`), and the computer reads as its own status again. The
+    (`deleteClaimCutoff`), and the computer reads as its own status again. When the
+    provider deleted the computer but its row couldn't be closed
+    (`ComputerCloseError`), the claim and the lane's keep mark stay: the next tick
+    finds the computer gone, closes the row and keeps the lane. The
     move is over once it ends, also when its old computer stays: the new one can be resized, updated
     or moved again at once (`notMovingSql`).
   - A move to a size whose disk is smaller than the computer's goes by what it

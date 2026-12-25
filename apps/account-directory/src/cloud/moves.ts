@@ -52,7 +52,6 @@ import {
   UNDO_STEP,
   deleteClaimCutoff,
   jobMayStartSql,
-  notUpdatingSql,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -1336,8 +1335,6 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
   const target = await ownedComputer(env, job.user_id, targetId);
   if (!target) return true;
   const why = { who: "move", reason: MOVE_UNDONE_DELETE_REASON };
-  // Also when the delete below is owed: until it goes, the Scout's computer is the old one alone.
-  await unlinkBotStatement(env, target.instance_id, ctx.now).run();
   try {
     await deleteComputer(env, ctx.provider, target, why, ctx.now);
   } catch (error) {
@@ -1346,6 +1343,9 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
     // The old computer is free again: its next move or resize doesn't wait for this delete.
     await moveEndedStatement(env, target.instance_id).run();
   }
+  // Also when the delete is owed: until it goes, the Scout's computer is the old one alone. Not before it: a try that
+  // ends halfway leaves a computer that the next one may keep (`keepTarget`).
+  await unlinkBotStatement(env, target.instance_id, ctx.now).run();
   return true;
 }
 
@@ -1365,11 +1365,13 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   // Before the account is read: a run still going there, or an ask left on its disk (`keepTarget`), would take the Scouts
   // from the old computer afterwards, which works on.
   const asked = factsOf(job).handoffAt != null;
-  if (asked) await stopTakingScouts(job, ctx);
+  const stopped = !asked || await stopTakingScouts(job, ctx);
   // A Scout that went over and couldn't be brought back lives on the new computer: its computer, its messages, and what its
   // chats borrowed (`tookPlaceStatement`) are that one's. Otherwise the new one took nobody's place. Null: the account
-  // didn't say. Then each keeps what it has, also as the Scout's computer, and the person is told to look.
-  const over = asked ? await scoutsHomedOn(env, job.user_id, computerAddress(target, job.target_machine_key)).catch(() => null) : [];
+  // didn't say, or a run that couldn't be stopped may still take one. Then each keeps what it has, also as the Scout's
+  // computer, and the person is told to look.
+  const homed = asked ? await scoutsHomedOn(env, job.user_id, computerAddress(target, job.target_machine_key)).catch(() => null) : [];
+  const over = stopped || homed?.length ? homed : null;
   const scoutsOver = Boolean(over?.length);
   await ctx.save({ facts_json: withFacts(job, { scoutsOn: scoutsOver ? "target" : "source" }) });
   // Its DAEX was held down for the copy (`receiveHomeOnceCommand`) or for the undo (`stopTakingScouts`): it stays, so it runs.
@@ -1533,7 +1535,7 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ? where ${jobMayStartSql(notUpdatingSql)}
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ? where ${jobMayStartSql()}
         and ${noBotLaunch}
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),

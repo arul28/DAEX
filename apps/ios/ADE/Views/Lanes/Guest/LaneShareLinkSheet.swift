@@ -553,7 +553,7 @@ struct LaneShareLinkSheet: View {
 
   private func ownerContent(_ visit: LaneShareLinkVisit) -> some View {
     let laneId = visit.ownerLaneId
-    let machine = syncService.laneShareLiveCopy(accountMachineKey: visit.ownerMachineKey, laneId: laneId).machine
+    let machine = syncService.laneShareOwnerCopy(visit)
     return statusCard(
       symbol: "person.crop.circle.badge.checkmark",
       tint: ADEColor.accent,

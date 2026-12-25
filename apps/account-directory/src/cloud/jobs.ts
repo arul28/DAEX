@@ -264,7 +264,8 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
         const attempts = job.attempts + 1;
         const giveUp = !done && attempts >= MAX_UNDO_ATTEMPTS;
         if (giveUp) reportCloudFailure("cloud.job_undo_gave_up", { jobId, job: job.kind });
-        const patch = giveUp ? await kind.undoGaveUp?.(env, job, ctx).catch((error: unknown) => {
+        // Read again: the try just now may have saved what it did (`ctx.save`), and `job` is from before it.
+        const patch = giveUp ? await readJob(env, jobId).then((latest) => kind.undoGaveUp?.(env, latest ?? job, ctx)).catch((error: unknown) => {
           reportCloudFailure("cloud.job_undo_failed", { jobId, job: job.kind, message: errorText(error) });
           return undefined;
         }) : undefined;
@@ -377,6 +378,7 @@ export const COMPUTER_IN_JOB_MESSAGE = "This computer is being moved, copied or 
 export const COMPUTER_IN_MOVE_MESSAGE = "This computer is in the middle of a move. Try again when the move is done.";
 /** The other way round: a move of a computer whose resize is still on its way (`disk_reserved_at`). */
 export const COMPUTER_RESIZING_MESSAGE = "This computer is changing its size or disk. Try again in a few minutes.";
+export const COMPUTER_UPDATING_MESSAGE = "This computer is already updating. Try again in a few minutes.";
 
 /** A server move's first step while it waits for its agents (`timing: "idle"`, up to a day): it does nothing to either computer yet. */
 export const MOVE_WAIT_STEP = "wait_idle";
@@ -426,24 +428,40 @@ export const notUpdatingSql = (alias: string): string => `(coalesce(${alias}.upd
   and not (coalesce(${alias}.update_state, '') = 'failed' and coalesce(${alias}.update_reason, '') in ('rollback', 'wake_rollback') and ${alias}.update_started_at is not null))`;
 
 /**
- * SQL: the computer is there, and no resize, delete, move or other job works on
- * it, for the write that starts a job on it (`jobStartRefusal` says which one
- * did). `cloud_jobs_one_live` holds only a job's source to one, not its new
- * computer. Binds its id and `deleteClaimCutoff`.
+ * SQL: the computer is there, and no resize, update, delete, move or other job
+ * works on it, for the write that starts a job on it (`jobStartRefusal` says
+ * which one did). An update's rollback waits for the job, so a job never waits
+ * for the update. `cloud_jobs_one_live` holds only a job's source to one, not
+ * its new computer. Binds its id and `deleteClaimCutoff`.
  */
-export const jobMayStartSql = (also: (alias: string) => string = () => "1"): string =>
-  `exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.disk_reserved_at is null and ${notDeletingSql("c")} and ${notInJobSql("c")} and ${also("c")})`;
+export const jobMayStartSql = (): string =>
+  `exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.disk_reserved_at is null and ${notUpdatingSql("c")} and ${notDeletingSql("c")} and ${notInJobSql("c")})`;
 
 export const COMPUTER_ALREADY_DELETING_MESSAGE = "DAEX Cloud is deleting this computer already. Nothing else was deleted.";
 
-/** Why `jobMayStartSql` held a job back; null when nothing it names does (any more). */
-export async function jobStartRefusal(env: CloudEnv, instanceId: string, now: number): Promise<{ code: "computer_busy" | "computer_deleting"; message: string } | null> {
-  const row = await env.DB.prepare("select disk_reserved_at, idle_deleting_at from cloud_computers where instance_id = ? and deleted_at is null")
-    .bind(instanceId).first<{ disk_reserved_at: number | null; idle_deleting_at: number | null }>();
+/** Why `jobMayStartSql` held a job back, or an update couldn't take the computer (`startCloudUpdate`); null when nothing it names does (any more). */
+export async function jobStartRefusal(env: CloudEnv, instanceId: string, now: number): Promise<{ code: "computer_busy" | "computer_deleting" | "update_in_progress"; message: string } | null> {
+  const row = await env.DB.prepare("select idle_deleting_at from cloud_computers where instance_id = ? and deleted_at is null")
+    .bind(instanceId).first<{ idle_deleting_at: number | null }>();
   if ((row?.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE };
   const busy = await computerJobBusy(env, instanceId);
-  if (busy) return { code: "computer_busy", message: busy };
-  return row?.disk_reserved_at != null ? { code: "computer_busy", message: COMPUTER_RESIZING_MESSAGE } : null;
+  return busy ? { code: "computer_busy", message: busy } : await changeInFlight(env, instanceId);
+}
+
+/** SQL: no resize, update or move (an app's too) of the `cloud_computers` row `alias` is on its way. */
+const notChangingSql = (alias: string): string => `${alias}.disk_reserved_at is null and ${notUpdatingSql(alias)} and ${notMovingSql(alias)}`;
+
+async function changeInFlight(env: CloudEnv, instanceId: string): Promise<{ code: "computer_busy" | "update_in_progress"; message: string } | null> {
+  const row = await env.DB.prepare(`
+    select c.disk_reserved_at is not null as resizing, not ${notUpdatingSql("c")} as updating from cloud_computers c where c.instance_id = ? and c.deleted_at is null
+  `).bind(instanceId).first<{ resizing: number; updating: number }>();
+  if (row?.resizing) return { code: "computer_busy", message: COMPUTER_RESIZING_MESSAGE };
+  return row?.updating ? { code: "update_in_progress", message: COMPUTER_UPDATING_MESSAGE } : null;
+}
+
+/** Why a delete nobody asks for just now waits (`claimComputerDelete`'s `waits`), before the minutes its save takes; null when it may go on. */
+export async function cleanupBusy(env: CloudEnv, instanceId: string): Promise<string | null> {
+  return await computerJobBusy(env, instanceId, HOLDS_COMPUTER) ?? (await changeInFlight(env, instanceId))?.message ?? null;
 }
 
 /**
@@ -455,21 +473,24 @@ export async function jobStartRefusal(env: CloudEnv, instanceId: string, now: nu
  * Given back with `unclaimComputerDelete` when nothing was deleted.
  * `claimed`: the caller took the claim itself, at this same `now` (two deletes
  * can read the same millisecond, so the time alone doesn't say so). `ownJob`:
- * the job that deletes it, which is no reason to say no.
+ * the job that deletes it, which is no reason to say no. `waits`: nobody asks
+ * for this delete just now (a cleanup, the end of an automation's run), so it
+ * waits for a resize, an update and an app's move too; a person's own delete
+ * goes over those.
  */
 export async function claimComputerDelete(
   env: CloudEnv,
   instanceId: string,
   now: number,
-  { claimed: held = false, ownJob = null }: { claimed?: boolean; ownJob?: string | null } = {},
+  { claimed: held = false, ownJob = null, waits = false }: { claimed?: boolean; ownJob?: string | null; waits?: boolean } = {},
 ): Promise<{ code: "computer_busy" | "computer_deleting"; message: string } | null> {
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and (${notDeletingSql("cloud_computers")} or idle_deleting_at = ?)
-      and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}
+      and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}${waits ? ` and ${notChangingSql("cloud_computers")}` : ""}
   `).bind(now, instanceId, deleteClaimCutoff(now), held ? now : null, ownJob).run();
   if (claimed.meta.changes === 1) return null;
-  const busy = await serverJobHolds(env, instanceId, null, ownJob);
+  const busy = await serverJobHolds(env, instanceId, null, ownJob) ?? (waits ? await cleanupBusy(env, instanceId) : null);
   if (busy) return { code: "computer_busy", message: busy };
   // Closed already: nothing to claim, and the delete finishes what is left.
   const open = await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first();

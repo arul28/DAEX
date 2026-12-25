@@ -1,4 +1,4 @@
-import { deletedAccountKey, deletedKeyOf, isDeletedAccountKey } from "./deletedAccount";
+import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletedKeyOf, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
@@ -142,12 +142,15 @@ const createsPaused = (env: Pick<CloudEnv, "CLOUD_CREATES_PAUSED">): boolean => 
 export type NewWork = "create" | "move" | "copy" | "launch";
 
 /**
- * The owner's kill switch, then the account's hourly limit, for new work.
- * A move replaces a computer, so the kill switch lets it through; it still
- * counts against the hourly limit of new computers. Null when the work may
- * go on, else the refusal to answer.
+ * A deleted account, the owner's kill switch, then the account's hourly limit,
+ * for new work. A deleted account's sign-in token works for up to an hour more,
+ * but what it would start is deleted again within minutes, and its deletion
+ * removed the launches the hourly limit counts. A move replaces a computer, so
+ * the kill switch lets it through; it still counts against the hourly limit of
+ * new computers. Null when the work may go on, else the refusal to answer.
  */
 export async function newWorkRefusal(env: CloudEnv, userId: string, what: NewWork, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
+  if (await deletionRecorded(env, userId)) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
   if (what !== "move" && createsPaused(env)) {
     captureCloudSafety(env, waitUntil, userId, "creates_paused", what, now);
     return fail("creates_paused", CREATES_PAUSED_MESSAGE, 503);
@@ -157,12 +160,12 @@ export async function newWorkRefusal(env: CloudEnv, userId: string, what: NewWor
 
 /**
  * A 429 when the account made {@link CREATES_PER_HOUR} computers in the last
- * hour (deleted ones count, also the ones its own deletion moved to its hash;
- * a reservation the provider refused is released and doesn't), else null.
+ * hour (deleted ones count; a reservation the provider refused is released
+ * and doesn't), else null.
  */
 async function createRateRefusal(env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
-  const row = await env.DB.prepare("select count(*) as n from cloud_computers where user_id in (?, ?) and created_at > ?")
-    .bind(userId, await deletedAccountKey(userId), now - HOUR_MS).first<{ n: number }>();
+  const row = await env.DB.prepare("select count(*) as n from cloud_computers where user_id = ? and created_at > ?")
+    .bind(userId, now - HOUR_MS).first<{ n: number }>();
   if ((row?.n ?? 0) < CREATES_PER_HOUR) return null;
   await rateLimited(env, userId, "creates", row?.n ?? 0, now, waitUntil);
   return fail("rate_limited", TOO_MANY_CREATES_MESSAGE, 429);
@@ -179,13 +182,10 @@ async function launchRateRefusal(env: CloudEnv, userId: string, now: number, wai
 
 /** Saved once per account, kind and hour: a client retrying in a loop must not write a row per try. */
 async function rateLimited(env: CloudEnv, userId: string, what: "creates" | "launches", count: number, now: number, waitUntil: CloudWaitUntil): Promise<void> {
-  // A deleted account's sign-in token still works for up to an hour.
-  const who = await deletedKeyOf(env, userId) ?? userId;
-  captureCloudSafety(env, waitUntil, who, "rate_limited", what, now);
-  const keyFor = (id: string): string => `rate_limited:${what}:${id}:${Math.floor(now / HOUR_MS)}`;
+  captureCloudSafety(env, waitUntil, userId, "rate_limited", what, now);
   // A record, not an email: it never gets `sent_at`, so it is never taken over.
-  const claimed = await claimAlertKey(env, await alertKeysOf(keyFor(userId), userId, keyFor(who)), "rate_limited", who, now, false);
-  if (claimed) await reportCloudAbuse(env, "rate_limited", who, { what, count }, now);
+  const claimed = await claimAlertKey(env, await alertKeysOf(`rate_limited:${what}:${userId}:${Math.floor(now / HOUR_MS)}`, userId), "rate_limited", userId, now, false);
+  if (claimed) await reportCloudAbuse(env, "rate_limited", userId, { what, count }, now);
 }
 
 /* ---- One free unlock per card ---- */

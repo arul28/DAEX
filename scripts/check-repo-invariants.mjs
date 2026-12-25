@@ -38,8 +38,8 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
- *  13. A Worker that bundles `apps/worker-common` lists it in its
- *      `deploy-web.yml` filter, so a change to the shared code deploys it.
+ *  13. The `deploy-web.yml` filter of each web surface lists every file that
+ *      the surface bundles, so a change to shared code deploys it.
  *  14. A new D1 migration has a four-digit number that no other one has.
  *  15. A top-level function whose name starts with `_` is named somewhere
  *      besides its declaration. ESLint's unused check skips `_` names, so a
@@ -931,54 +931,155 @@ const DEV_HARNESS_DEFINES = [
   ["apps/desktop/vite.webclient.config.ts", '"false"'],
 ];
 const DEV_HARNESS_GUARD = 'typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__';
+/** Every way a condition may go on after the guard: how main, the boot shim, the preload and a page each know the mode is on. */
+const DEV_HARNESS_CONDITION = new RegExp([
+  '!app.isPackaged && process.env.ADE_DEV_HARNESS === "1"',
+  // The boot shim asks before `DAEX_*` names are folded into `ADE_*`.
+  '!app.isPackaged && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")',
+  "devHarnessActive",
+  "process.argv.includes(DEV_HARNESS_ARGV)",
+  "window.ade?.app?.devHarness",
+].map((rest) => `${DEV_HARNESS_GUARD} && ${rest}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll(" ", "\\s+")).join("|"), "g");
+/** Any name of the mode: the build flag, both variables, the argument, and what the app calls it. */
+const DEV_HARNESS_NAME = /DEV_HARNESS|[dD]evHarness/;
+/** The only places a name may stand outside a guarded branch. None of them does anything by itself. */
+const DEV_HARNESS_DECLARATIONS = [
+  /declare const __ADE_DEV_HARNESS__: boolean \| undefined;/g,
+  /let devHarnessActive = false;/g,
+  /export const DEV_HARNESS_ARGV = "--ade-dev-harness=__ADE_DEV_HARNESS_ACTIVE__";/g,
+  /\bdevHarness\?: boolean;/g,
+  // An import, under its own name.
+  /(?<=\bimport\s*\{[^{}]*)\bDEV_HARNESS_ARGV\b(?=\s*[,}])/g,
+];
+
+/** The index after the bracket that closes the one at `open`. `shape` is code with its text blanked. */
+function afterClosing(shape, open) {
+  let depth = 0;
+  for (let i = open; i < shape.length; i += 1) {
+    if ("([{".includes(shape[i])) depth += 1;
+    else if (")]}".includes(shape[i]) && (depth -= 1) === 0) return i + 1;
+  }
+  return shape.length;
+}
+
+/** The index of the first of `marks` at or after `from` that is in no bracket opened since. */
+function indexOutsideBrackets(shape, marks, from) {
+  for (let i = from; i < shape.length; i += 1) {
+    if (marks.includes(shape[i])) return i;
+    if ("([{".includes(shape[i])) i = afterClosing(shape, i) - 1;
+  }
+  return shape.length;
+}
+
+/**
+ * `text` without the code a bundler drops when `__ADE_DEV_HARNESS__` is false:
+ * what an `if (<guard>)` or a `(<guard> ? … : …)` runs when it holds, and a
+ * `!(<guard>)`. The guard has to be the whole condition: with an `||` after it,
+ * or in a name, the code stays in the build. An `else` stays too.
+ */
+function withoutDroppedHarnessCode(text) {
+  const code = withoutComments(text);
+  const shape = withoutComments(text, { blankText: true });
+  const kept = [];
+  let from = 0;
+  const drop = (start, end) => {
+    if (start < from) return;
+    kept.push(code.slice(from, start));
+    from = end;
+  };
+  const logger = code.search(/(?<!\bexport\s+)\bfunction logDevHarness\(/);
+  const dropLogger = () => {
+    // Main's own logger for the mode: a function nothing calls is dropped, and any call counts here.
+    if (logger >= 0) drop(logger, afterClosing(shape, shape.indexOf("{", afterClosing(shape, shape.indexOf("(", logger)))));
+  };
+  let loggerDropped = false;
+  for (const match of code.matchAll(DEV_HARNESS_CONDITION)) {
+    const start = match.index;
+    if (!loggerDropped && logger < start) {
+      dropLogger();
+      loggerDropped = true;
+    }
+    const before = code.slice(Math.max(0, start - 20), start);
+    const next = start + match[0].length + code.slice(start + match[0].length).search(/\S|$/);
+    if (code[next] === ")" && /\bif\s*\(\s*$/.test(before)) {
+      const branch = next + 1 + code.slice(next + 1).search(/\S|$/);
+      drop(start, code[branch] === "{" ? afterClosing(shape, branch) : indexOutsideBrackets(shape, ";\n", branch) + 1);
+    } else if (code[next] === ")" && /!\(\s*$/.test(before)) {
+      drop(start, next);
+    } else if (code[next] === "?" && /\(\s*$/.test(before)) {
+      drop(start, indexOutsideBrackets(shape, ":", next + 1));
+    }
+  }
+  if (!loggerDropped) dropLogger();
+  kept.push(code.slice(from));
+  return kept.join("");
+}
 
 /**
  * The harness skips the sign-in screen, so its code must not reach a person.
  * A bundler drops a branch only when the guard is written in the condition
- * itself: a const or function made from it keeps the code.
+ * itself, so every name of the mode has to be in such a branch.
  */
 export function checkDevHarnessGuards(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   for (const [rel, value] of DEV_HARNESS_DEFINES) {
     const file = path.join(root, rel);
     if (!fileExistsCached(file, cache)) continue;
-    if (!withoutComments(readFileFromCacheOrDisk(file, cache)).includes(`__ADE_DEV_HARNESS__: ${value},`)) {
-      errors.push(`${rel}: must define \`__ADE_DEV_HARNESS__: ${value}\`, or a shipped build can hold the --harness mode.`);
+    const config = withoutComments(readFileFromCacheOrDisk(file, cache));
+    // Once: a second one, further down, would win.
+    if (!config.includes(`__ADE_DEV_HARNESS__: ${value},`) || config.split("__ADE_DEV_HARNESS__").length !== 2) {
+      errors.push(`${rel}: must define \`__ADE_DEV_HARNESS__: ${value}\`, once, or a shipped build can hold the --harness mode.`);
     }
   }
   for (const top of ["main", "preload", "renderer", "shared"]) {
     const dir = path.join(root, "apps/desktop/src", top);
     if (!fs.existsSync(dir)) continue;
     for (const { file, text } of readSources(dir, cache)) {
-      if (!/ADE_DEV_HARNESS|devHarnessActive/.test(text)) continue;
-      const rel = path.relative(root, file).replaceAll(path.sep, "/");
-      const code = withoutComments(text).replace(/\s+/g, " ");
-      if (/(?:=|=>|\breturn) *\(?typeof __ADE_DEV_HARNESS__/.test(code)) {
-        errors.push(`${rel}: keeps the __ADE_DEV_HARNESS__ guard in a name. Write it out in each condition, or the bundler keeps the code.`);
-      }
-      const unguarded = code
-        .replaceAll("declare const __ADE_DEV_HARNESS__: boolean | undefined;", "")
-        .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1"`, "")
-        // The boot shim asks before `DAEX_*` names are folded into `ADE_*`.
-        .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")`, "")
-        .replaceAll("delete process.env.ADE_DEV_HARNESS;", "")
-        .replaceAll(`${DEV_HARNESS_GUARD} && devHarnessActive`, "")
-        .replaceAll(DEV_HARNESS_GUARD, "")
-        .replace(/let devHarnessActive = false;|devHarnessActive = true;/g, "");
-      if (/ADE_DEV_HARNESS(?:__)?\b|devHarnessActive/.test(unguarded)) {
-        errors.push(`${rel}: uses the --harness mode without \`${DEV_HARNESS_GUARD}\` (and \`!app.isPackaged\` where it turns on).`);
-      }
+      if (!DEV_HARNESS_NAME.test(text)) continue;
+      const left = DEV_HARNESS_DECLARATIONS.reduce((code, allowed) => code.replace(allowed, ""), withoutDroppedHarnessCode(text));
+      const found = left.split("\n").find((line) => DEV_HARNESS_NAME.test(line));
+      if (found === undefined) continue;
+      errors.push(
+        `${path.relative(root, file).replaceAll(path.sep, "/")}: \`${found.trim().slice(0, 120)}\` can put the --harness mode in a shipped build. `
+          + `Write \`${DEV_HARNESS_GUARD}\` out as the start of an \`if (…)\`, \`(… ? … : …)\` or \`!(…)\` condition, followed by \`&&\` and one of the forms in DEV_HARNESS_CONDITION, and nothing else.`,
+      );
     }
   }
   return errors;
 }
 
+const CODE_FILE_RE = /\.[cm]?[jt]sx?$/;
 const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
-// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `typeof import("…")` and `import("…").Name` are types.
-const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
+// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `import type`, `import { type Name }`, `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b|\{\s*(?:type\s+[\w$]+(?:\s+as\s+[\w$]+)?\s*(?:,\s*|(?=\})))+\})(?:(?:[\w$]+\s*,?\s*)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^{}"'`;]*\})?\s*from\s*)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
+
+const IMPORT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".json"];
+const CSS_IMPORT_RE = /@(?:import|config|plugin)\s+["']([^"']+)["']/g;
+
+/** The specifiers that `file` imports at runtime, each with the file it names in this repository. */
+function runtimeImports(file, cache = null) {
+  const css = file.endsWith(".css");
+  if (!css && !CODE_FILE_RE.test(file)) return [];
+  const source = readFileFromCacheOrDisk(file, cache);
+  const imports = [...withoutComments(source).matchAll(css ? CSS_IMPORT_RE : RUNTIME_IMPORT_RE)];
+  if (imports.length === 0) return [];
+  const code = withoutComments(source, { blankText: true });
+  // Text in a string or a template that looks like an import is blank in `code`.
+  return imports.filter((match) => code[match.index + match[0].search(/\S/)] !== " ").map(([, fixed, required, called]) => {
+    const specifier = fixed ?? required ?? called;
+    if (!specifier.startsWith(".")) return { specifier };
+    const base = path.resolve(path.dirname(file), specifier.replace(/\?.*$/, ""));
+    const target = [
+      ...IMPORT_EXTENSIONS.map((ext) => base + ext),
+      ...IMPORT_EXTENSIONS.map((ext) => path.join(base, `index${ext}`)),
+      ...(path.extname(base) ? [base, base.replace(/\.([cm]?)js$/, ".$1ts"), base.replace(/\.js$/, ".tsx")] : []),
+    ].find((candidate) => fileExistsCached(candidate, cache));
+    return { specifier, target };
+  });
+}
 
 /**
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
@@ -995,18 +1096,13 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT, { cache =
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const [, fixed, required, called] of withoutComments(readFileFromCacheOrDisk(file, cache)).matchAll(RUNTIME_IMPORT_RE)) {
-      const specifier = fixed ?? required ?? called;
+    for (const { specifier, target } of runtimeImports(file, cache)) {
       if (/^electron(?:\/|$)/.test(specifier)) {
         const chain = [];
         for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
         errors.push(`${chain.join(" <- ")}: the brain loads this import of electron. Use "import type", or give it the value from a desktop-only file.`);
       }
-      if (!specifier.startsWith(".")) continue;
-      const base = path.resolve(path.dirname(file), specifier);
-      const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
-        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fileExistsCached(candidate, cache));
-      if (target) queue.push([target, file]);
+      if (target && CODE_FILE_RE.test(target)) queue.push([target, file]);
     }
   }
   return errors;
@@ -1543,49 +1639,69 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
 }
 
 const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
-const WORKER_COMMON_ENTRY = /^ *- "apps\/worker-common\/\*\*"\r?$/m;
+/** Where the bundles start, besides the `main` that a Worker's `wrangler.jsonc` names. */
+const DEPLOY_WEB_PAGES = {
+  website: ["apps/web/src/main.tsx", "apps/web/src/entry-server.tsx"],
+  webclient: ["apps/desktop/src/renderer/webclient/main.tsx", "apps/desktop/src/renderer/webclient/linkStatus/main.ts"],
+};
 
 const isWorkerTsEntry = (entry) => /\.tsx?$/.test(entry.name);
 
-/** Whether a TypeScript file in `srcDirs` reaches `targetDir` through relative imports, in any number of steps. */
-function importsReach(srcDirs, targetDir, cache = null) {
-  const queue = srcDirs.filter((dir) => fs.existsSync(dir)).flatMap((dir) =>
-    fs.readdirSync(dir, { recursive: true }).filter((file) => /\.tsx?$/.test(file)).map((file) => path.join(dir, file)));
-  const seen = new Set(queue);
-  while (queue.length > 0) {
-    const file = queue.pop();
-    if (file.startsWith(targetDir + path.sep)) return true;
-    for (const [, specifier] of readFileFromCacheOrDisk(file, cache).matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
-      const base = path.resolve(path.dirname(file), specifier);
-      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fileExistsCached(name, cache));
-      if (next && !seen.has(next)) {
-        seen.add(next);
-        queue.push(next);
-      }
-    }
-  }
-  return false;
-}
+/** The one-word list entries of a piece of `deploy-web.yml`. */
+const deployWebGlobs = (yaml) => [...yaml.matchAll(/^ *- (["']?)([^"'\s]+)\1\s*?(?: #.*)?\r?$/gm)].map((match) => match[2]);
 
 /**
- * `deploy-web.yml` deploys a Worker only when a path in its filter changed. A
- * Worker that bundles `apps/worker-common` without listing it there keeps
- * running the old shared code (its Sentry scrubber, say) after a merge.
+ * `deploy-web.yml` deploys a surface only when a path in its filter changed. A
+ * surface that bundles a file its filter does not list keeps running the old
+ * code (a Worker's Sentry scrubber, say) after a merge.
  */
-export function checkWorkerCommonDeploys(root = DEFAULT_ROOT, { cache = null } = {}) {
-  const appsDir = path.join(root, "apps");
-  const shared = path.join(appsDir, "worker-common");
-  const workers = fs.readdirSync(appsDir).filter((app) =>
-    fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))
-    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared, cache));
-  const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+export function checkDeployWebPaths(root = DEFAULT_ROOT, { cache = null } = {}) {
+  const workflow = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8");
+  const [triggerText, filterText = ""] = workflow.split(/^ +filters: \|\r?$/m);
+  const entries = new Map(Object.entries(DEPLOY_WEB_PAGES));
+  for (const app of fs.readdirSync(path.join(root, "apps"))) {
+    const config = path.join(root, "apps", app, "wrangler.jsonc");
+    if (!fs.existsSync(config)) continue;
+    const main = /^\s*"main":\s*"([^"]+)"/m.exec(fs.readFileSync(config, "utf8"))?.[1] ?? "<main>";
+    const surface = app === "web" ? "website" : app;
+    entries.set(surface, [path.posix.join("apps", app, main), ...(entries.get(surface) ?? [])]);
+  }
   const errors = [];
-  if (!WORKER_COMMON_ENTRY.test(triggers)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
-  for (const worker of workers) {
-    const job = worker === "web" ? "website" : worker;
-    const filter = new RegExp(`^ +${job}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "";
-    if (!WORKER_COMMON_ENTRY.test(filter)) {
-      errors.push(`${DEPLOY_WEB_REL}: ${job} bundles apps/worker-common, so its filter must list apps/worker-common/**.`);
+  if (/^ *- ["']?!/m.test(workflow)) errors.push(`${DEPLOY_WEB_REL}: a path that starts with "!" hides files from this check. List what deploys.`);
+  const triggers = deployWebGlobs(triggerText);
+  for (const [surface, starts] of entries) {
+    const filter = deployWebGlobs(new RegExp(`^ +${surface}:\\r?\\n((?:(?: +(?:-|#).*)?\\r?\\n)+)`, "m").exec(filterText)?.[1] ?? "");
+    const patterns = filter.map((glob) => new RegExp(`^${glob.split(/(\*\*?)/).map((part) =>
+      part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("")}$`));
+    const missing = [];
+    const queue = starts.map((rel) => path.join(root, rel));
+    const seen = new Set(queue);
+    for (const file of queue) {
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (!fileExistsCached(file, cache)) {
+        errors.push(`${rel}: ${surface} does not start here. Correct DEPLOY_WEB_PAGES, or \`main\` in wrangler.jsonc.`);
+        continue;
+      }
+      if (!patterns.some((pattern) => pattern.test(rel))) missing.push(rel);
+      for (const { specifier, target } of runtimeImports(file, cache)) {
+        // A package comes from a lockfile, which the filters list by hand.
+        if (!specifier.startsWith(".") || specifier.includes("/node_modules/") || seen.has(target)) continue;
+        if (target) {
+          seen.add(target);
+          queue.push(target);
+        } else {
+          errors.push(`${rel}: this check cannot find the file that "${specifier}" names, so it cannot follow what ${surface} bundles.`);
+        }
+      }
+    }
+    if (missing.length > 0) {
+      const names = missing.sort().slice(0, 12).join(", ") + (missing.length > 12 ? ` and ${missing.length - 12} more` : "");
+      errors.push(`${DEPLOY_WEB_REL}: ${surface} bundles files that its filter must list: ${names}.`);
+    }
+    const silent = filter.filter((glob) =>
+      !triggers.some((trigger) => trigger === glob || (trigger.endsWith("/**") && glob.startsWith(trigger.slice(0, -2)))));
+    if (silent.length > 0) {
+      errors.push(`${DEPLOY_WEB_REL}: on.push.paths must cover what the ${surface} filter lists: ${silent.join(", ")}.`);
     }
   }
   return errors;
@@ -1864,7 +1980,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosSvgArcFlags(root, { cache }),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
-    ...checkWorkerCommonDeploys(root, { cache }),
+    ...checkDeployWebPaths(root, { cache }),
     ...checkSettingsMap(root, { cache }),
     ...checkD1MigrationNumbers(root, migrationsOnMain),
     ...(prefetched?.underscoreErrors ?? checkUnderscoreFunctionsHaveCallers(root)),

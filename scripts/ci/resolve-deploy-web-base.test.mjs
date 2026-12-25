@@ -376,6 +376,73 @@ test("blocks rollbacks across sequential reruns, rerun bases, and newer failed r
   assert.deepEqual(rerunBAgainstRerunBase, { deployAll: false, sha: SHA_B, reason: "superseded", runId: 190 });
 });
 
+test("a cancelled newer run stops an older deploy when it may have deployed, and only then", async () => {
+  const started = { total_count: 9, jobs: [{ id: 1, name: "website", conclusion: "success" }] };
+  const inQueue = { total_count: 0, jobs: [] };
+  const refused = { ok: false, status: 403, json: async () => ({}) };
+  const base = makeRun({ id: 100, head_sha: SHA_A, run_started_at: "2026-12-25T18:00:00Z" });
+  const cancelled = (overrides) =>
+    makeRun({ id: 102, conclusion: "cancelled", head_sha: SHA_C, run_started_at: "2026-12-25T18:10:00Z", ...overrides });
+  const resolve = (eventName, headSha, runs, jobs, runAttempt = "2") =>
+    resolveDeployWebBase({
+      eventName,
+      repository: "arul28/DAEX",
+      runId: "99",
+      runAttempt,
+      headSha,
+      token: "tok",
+      fetchImpl: routedFetch(runs, { 102: jobs }),
+      isAncestor: isLinearAncestor,
+      hasResolverInTree: () => true,
+    });
+
+  for (const event of ["push", "workflow_dispatch"]) {
+    const newer = cancelled({ event });
+    for (const jobs of [started, refused]) {
+      const superseded = { deployAll: false, reason: "superseded", runId: 102 };
+      assert.deepEqual(await resolve("push", SHA_B, [newer, base], jobs), { ...superseded, sha: SHA_B });
+      assert.deepEqual(await resolve("workflow_dispatch", SHA_A, [newer, base], jobs), { ...superseded, sha: SHA_A });
+      // No successful run in the list, and one of a commit that main no longer has.
+      assert.deepEqual(await resolve("push", SHA_B, [newer], jobs), { ...superseded, sha: SHA_B });
+      const foreign = makeRun({ id: 101, head_sha: "e".repeat(40) });
+      assert.deepEqual(await resolve("push", SHA_B, [newer, foreign], jobs), { ...superseded, sha: SHA_B });
+      // The newer run is older than the last success when only a rerun of B deployed since.
+      const rerunOfB = makeRun({ id: 103, run_attempt: 2, head_sha: SHA_B, run_started_at: "2026-12-25T18:20:00Z" });
+      assert.deepEqual(await resolve("push", SHA_B, [rerunOfB, newer, base], jobs), { ...superseded, sha: SHA_B });
+    }
+  }
+
+  // A first attempt needs proof: a newer run was most likely still in the queue, and a failed read must not stop a deploy.
+  for (const [event, reason] of [["push", "cancelled_run_jobs_check_failed"], ["workflow_dispatch", "cancelled_dispatch_since_base"]]) {
+    const newer = cancelled({ event });
+    assert.equal((await resolve("push", SHA_B, [newer, base], started, "1")).reason, "superseded");
+    assert.deepEqual(await resolve("push", SHA_B, [newer, base], refused, "1"), { deployAll: true, sha: "", reason, runId: 102 });
+  }
+
+  // A rerun that cannot read the list of runs may be stale, so it stops too.
+  for (const eventName of ["push", "workflow_dispatch"]) {
+    const { deployAll, reason } = await resolveDeployWebBase({
+      eventName, repository: "arul28/DAEX", runId: "99", runAttempt: "2", headSha: SHA_B, token: "tok", fetchImpl: async () => refused,
+    });
+    assert.deepEqual({ deployAll, reason }, { deployAll: false, reason: "unverified_rerun" });
+  }
+
+  // A run cancelled in the queue deployed nothing, so what it would have replaced still deploys.
+  assert.deepEqual(await resolve("push", SHA_B, [cancelled(), base], inQueue), {
+    deployAll: false, sha: SHA_A, reason: "resolved", runId: 100,
+  });
+  assert.deepEqual(await resolve("push", SHA_B, [cancelled({ event: "workflow_dispatch" }), base], inQueue, "1"), {
+    deployAll: true, sha: "", reason: "cancelled_dispatch_since_base", runId: 102,
+  });
+  assert.equal((await resolve("workflow_dispatch", SHA_A, [cancelled(), base], inQueue)).reason, "workflow_dispatch");
+  // A partial deploy of the same commit or of an older one is no reason to stop.
+  for (const head_sha of [SHA_B, SHA_C]) {
+    assert.deepEqual(await resolve("push", SHA_C, [cancelled({ head_sha }), base], started), {
+      deployAll: true, sha: "", reason: "cancelled_running_push_since_base", runId: 102,
+    });
+  }
+});
+
 test("fails open across ancestry failures, HTTP 4xx/5xx, timeouts, network throws, and malformed payloads", async () => {
   const diverged = await resolveDeployWebBase({
     eventName: "push",
@@ -514,8 +581,9 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
   const headSha = git(["rev-parse", "HEAD"]);
 
   const outputPath = path.join(dir, "github_output");
-  const symlinkPath = path.join(dir, "resolve-link.mjs");
-  fs.symlinkSync(SCRIPT_PATH, symlinkPath);
+  // Windows makes a link to a folder (a junction) without administrator rights, but not one to a file.
+  fs.symlinkSync(path.dirname(SCRIPT_PATH), path.join(dir, "linked"), "junction");
+  const symlinkPath = path.join(dir, "linked", path.basename(SCRIPT_PATH));
 
   const server = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
@@ -540,8 +608,8 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
     );
 
     const supersededOut = path.join(dir, "superseded_output");
-    const status = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [symlinkPath], {
+    const rerun = (args) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [symlinkPath, ...args], {
         cwd: repoDir,
         env: {
           ...process.env,
@@ -559,7 +627,10 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
       child.on("error", reject);
       child.on("exit", (code) => resolve(code));
     });
-    assert.equal(status, 1);
+    // Each deploy job of a rerun runs `--check`, which must not add outputs to the job.
+    assert.equal(await rerun(["--check"]), 1);
+    assert.equal(fs.existsSync(supersededOut), false);
+    assert.equal(await rerun([]), 1);
     assert.equal(
       fs.readFileSync(supersededOut, "utf8"),
       `sha=${parentSha}\ndeploy_all=false\nreason=superseded\n`,

@@ -3569,6 +3569,10 @@ describe("ADE Cloud plan cleanup", () => {
       answerExecs(quiet, [cleanLane]);
       harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { seedComputer(harness, { instance_id: "pending_move_target", moving_from: INSTANCE, status: "provisioning", created_at: NOW }); } });
     }, false, true],
+    ["another delete of it that began while it saved: that one's freeze stays", () => {
+      answerExecs(quiet, [cleanLane]);
+      harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE); } });
+    }, false, false],
     ["asleep, rested with every lane saved: freed with no start and no command", () => {
       harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ? where instance_id = ?", NOW - HOUR, INSTANCE);
       harness.net.instances.get(INSTANCE)!.status = "sleeping";
@@ -8948,6 +8952,10 @@ describe("ADE Cloud iPhone", () => {
     expect((await again.json() as { phone: { id: string } }).phone.id).toBe("ses_new");
     expect(calls).toEqual(["nomac"]);
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toHaveLength(1);
+    // The account is deleted, up to a minute before the tick runs that: no new phone.
+    harness.exec("delete from cloud_phones");
+    harness.insert("account_erasures", { user_id: OWNER, deleted_at: NOW });
+    expect([(await startPhone()).status, calls]).toEqual([404, ["nomac"]]);
   });
 
   it("a start whose answer was lost keeps the next starts on that provider until one finds its phone", async () => {

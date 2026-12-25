@@ -1094,7 +1094,7 @@ extension WorkRootListScreen {
     let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
     let lane = lanes.first(where: { $0.id == laneId })
     let pullRequest = pullRequests.first(where: { $0.laneId == laneId })
-    let target = syncService.laneDeeplinkTarget(laneId: laneId)
+    let target = syncService.laneDeeplinkTarget(laneId: syncService.laneId(laneId, ofChat: session.id))
     UIPasteboard.general.string = workSessionDeepLink(
       sessionId: session.id,
       laneId: target.laneId,

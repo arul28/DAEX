@@ -7,6 +7,7 @@ import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type 
 import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type CloudCheckoutResult, type CloudFreeUnlockResult, type CloudPlanCleanupPick } from "./contract";
 import { freeModelsHoldOf, unlockFreePlanWithCard } from "./freePlanGithub";
 import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks";
+import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
 import { accountEmail, sendCloudEmail } from "./email";
 import { json } from "./http";
 import { cloudReturnPageHtml } from "./returnPage";
@@ -243,6 +244,12 @@ async function expireOpenCheckouts(env: CloudEnv, customer: string): Promise<voi
   }
 }
 
+/** The account, for what Stripe is asked for it. A deleted one's sign-in token works for up to an hour more: refused before Stripe is asked anything. */
+async function loadLiveAccount(env: CloudEnv, userId: string, now: number): Promise<AccountRow> {
+  if (await deletionRecorded(env, userId)) throw new CloudBillingError("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+  return loadAccount(env, userId, now);
+}
+
 /**
  * Checkout for a plan. A paid account asking for its other plan changes it in
  * place (`changePaidPlan`); a downgrade carries the person's pick (`cleanup`).
@@ -258,7 +265,7 @@ export async function createCheckoutUrl(
 ): Promise<CloudCheckoutResult> {
   const plan = requested ?? "plus";
   const { planPrice } = billingConfig(env, plan);
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   // The apps show the test plan (`ownerAccounts.ts`), so a change picked from
   // them could charge something other than what it says: none while a test runs.
   if (hasAccountTest(account)) {
@@ -383,7 +390,7 @@ const CARD_REFUSED_MESSAGE = "This card can't unlock free credits. Pick a plan, 
  */
 export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: BillingReturnUrlFor, ctx: { now: number; waitUntil?: CloudWaitUntil }): Promise<CloudFreeUnlockResult> {
   const waitUntil: CloudWaitUntil = ctx.waitUntil ?? ((promise) => { void promise; });
-  const account = await loadAccount(env, userId, ctx.now);
+  const account = await loadLiveAccount(env, userId, ctx.now);
   if (account.free_card_unlocked_at != null) return { url: null, unlocked: true };
   // `freeModelsHoldOf`: on a Free account with no card on file; a check still running clears on its own.
   const hold = freeModelsHoldOf(account);
@@ -405,7 +412,8 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
         captureCloudFreePlan(env, waitUntil, userId, "card_refused", null, ctx.now);
         throw new CloudBillingError("card_refused", claim === "taken" ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, 409);
       }
-      await unlockFreePlanWithCard(env, account, "card_on_file", { now: ctx.now, waitUntil });
+      // Nothing changed: another request unlocked it, or the account was deleted meanwhile, which this refuses.
+      if (!await unlockFreePlanWithCard(env, account, "card_on_file", { now: ctx.now, waitUntil })) await loadLiveAccount(env, userId, ctx.now);
       return { url: null, unlocked: true };
     }
     const customer = await ensureCustomer(env, account, ctx.now);
@@ -795,7 +803,7 @@ export async function pickPlanCleanup(env: CloudEnv, userId: string, planId: unk
 }
 
 export async function createPortalUrl(env: CloudEnv, userId: string, back: BillingReturnUrlFor, now: number): Promise<{ url: string }> {
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   if (!account.stripe_customer_id) throw new CloudBillingError("no_billing", "There's nothing to manage until you've bought a plan.", 409);
   try {
     const session = await stripeRequest(env, "POST", "/billing_portal/sessions", {
@@ -875,7 +883,7 @@ async function holdsExtraHoursItem(env: CloudEnv, subscriptionId: string): Promi
 }
 
 export async function setExtraHours(env: CloudEnv, userId: string, enabled: boolean, now: number): Promise<void> {
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   if (accountRules(account) !== "paid") throw new CloudBillingError("needs_paid_plan", "Extra credits need a paid plan.", 403);
   if (enabled && (!account.stripe_subscription_id || stripeRules(account) !== "paid")) {
     throw new CloudBillingError("needs_paid_plan", "Extra credits need a paid subscription on file. Pick a plan in Settings › DAEX Cloud to subscribe first.", 403);

@@ -1,0 +1,19 @@
+name: Stop a stale deploy
+description: >-
+  Fails a deploy-web.yml job that would put older code over a newer deploy.
+  "Re-run failed jobs" keeps the first answer of the `changes` job, so each
+  deploy job asks again when it is a rerun. Run it after actions/checkout and
+  actions/setup-node. The job's token needs `actions: read`.
+
+runs:
+  using: composite
+  steps:
+    - if: github.run_attempt > 1
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        # The checkout holds one commit. The check compares commits, so it needs
+        # main's history, but no file contents.
+        git fetch --quiet --no-tags --filter=blob:none --unshallow origin main
+        node scripts/ci/resolve-deploy-web-base.mjs --check

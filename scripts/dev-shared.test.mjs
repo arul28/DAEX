@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { assertHarnessIsolationPaths, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
+import { assertHarnessIsolationPaths, HARNESS_LAUNCH_ID_NAME, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
 import { prepareHarness } from "./dev-harness.mjs";
 import {
   electronAppDataPath,
@@ -29,6 +30,8 @@ import {
   devRuntimeEnv,
   devRuntimeLogPath,
   ensureRuntime,
+  isInterrupted,
+  isPidAlive,
   resolveDevAppVersion,
   runtimeMismatchReason,
   resolveDefaultDevSocketPath,
@@ -40,7 +43,10 @@ import {
   resolveDetachedDevInvocation,
   printDevIsolationReport,
   repoRoot,
+  run,
+  runUntilInterrupted,
   shutdownRuntime,
+  waitForStartedRuntime,
 } from "./dev-shared.mjs";
 
 test("uses a per-user Windows named pipe for the default dev runtime", () => {
@@ -82,15 +88,34 @@ test("repairs every way a Windows shell mangles a named pipe", () => {
     "C:\\Program Files\\Git\\.\\pipe\\foo",
     "D:\\tools\\Git\\pipe\\foo",
     "C:/Users/alice/scoop/apps/git/current/usr/pipe/foo",
+    // Bash without quotes: `\\.\pipe\foo` and `\\\\.\\pipe\\foo` lose half or all of their backslashes.
+    "\\.pipefoo",
+    "\\.pipe\\foo",
+    "\\\\.\\pipe\\foo\\",
+    "//./pipe/foo/",
   ]) {
     assert.equal(onWindows(mangled), "\\\\.\\pipe\\foo", mangled);
   }
   // An install folder no rule knows by name, as the shell itself names it.
-  for (const shell of [{ EXEPATH: "D:\\apps\\bash\\usr\\bin" }, { MSYSTEM_PREFIX: "D:/apps/bash/mingw64" }]) {
-    assert.equal(onWindows("D:/apps/bash/pipe/foo", { ...WINDOWS_ENV, ...shell }), "\\\\.\\pipe\\foo");
+  for (const shell of [
+    { EXEPATH: "D:\\apps\\bash\\usr\\bin" },
+    { EXEPATH: "D:\\apps\\bash\\bin" },
+    { WD: "D:\\apps\\bash\\usr\\bin\\" },
+    { MSYS2_ROOT: "D:\\apps\\bash" },
+    { MSYSTEM_PREFIX: "D:/apps/bash/mingw64" },
+    { MSYSTEM_PREFIX: "/mingw64", PATH: "C:\\Windows;D:\\apps\\bash\\usr\\bin;D:\\tools" },
+  ]) {
+    assert.equal(onWindows("D:/apps/bash/pipe/foo", { ...WINDOWS_ENV, ...shell }), "\\\\.\\pipe\\foo", JSON.stringify(shell));
   }
+  // A folder that only looks like the shell's is a file path, with a pipe named after the whole of it.
+  assert.match(onWindows("D:/work/usr/pipe/foo"), /^\\\\\.\\pipe\\ade-runtime-[a-f0-9]{12}-foo-[a-f0-9]{8}$/);
+  assert.equal(onWindows("//./pipe/a/b"), "\\\\.\\pipe\\a\\b");
   assert.equal(onWindows("//?/pipe/foo"), "\\\\?\\pipe\\foo");
   assert.equal(onWindows("tcp://127.0.0.1:9999"), "tcp://127.0.0.1:9999");
+  // The CLI and the app know the scheme in lower case only.
+  for (const platform of ["win32", "linux"]) {
+    assert.equal(resolveDevSocketPath("TCP://127.0.0.1:9999", platform, WINDOWS_ENV), "tcp://127.0.0.1:9999");
+  }
 });
 
 test("a Unix socket path is one pipe on Windows, whichever shell passed it", () => {
@@ -121,7 +146,9 @@ test("a standard socket spelled out is the one a launch without --socket uses", 
 
 test("every runtime socket gets a bridge the desktop can listen on", () => {
   const bridge = (socket, platform) => devDesktopBridgeSocketPath(socket, platform, WINDOWS_ENV);
-  assert.equal(bridge("//./pipe/foo", "win32"), "\\\\.\\pipe\\foo-bridge");
+  for (const spelled of ["//./pipe/foo", "//./pipe/foo/", "\\\\.\\pipe\\foo\\", "\\.\\pipe\\foo"]) {
+    assert.equal(bridge(spelled, "win32"), "\\\\.\\pipe\\foo-bridge", spelled);
+  }
   // A TCP runtime's bridge is a local socket of its own, never `tcp://…-bridge.sock`.
   assert.match(bridge("tcp://127.0.0.1:9999", "linux"), /^\/tmp\/[^/]*127\.0\.0\.1[^/]*9999[^/]*\.sock$/);
   assert.match(bridge("tcp://127.0.0.1:9999", "win32"), /^\\\\\.\\pipe\\ade-runtime-/);
@@ -367,6 +394,130 @@ test("cleanup stops the brain it started, not one that took its socket since", a
   const unnamed = await startFakeBrain(t);
   await assert.rejects(shutdownRuntime(unnamed.socketPath, { pid: 4242 }), /now pid unknown/);
   assert.deepEqual(unnamed.methods, ["ade/initialize"]);
+});
+
+test("waiting for a started brain ends at one deadline, whatever stays silent", async (t) => {
+  const brain = await startFakeBrain(t, { pid: 4242 });
+  assert.equal(await waitForStartedRuntime(brain.socketPath, { brainPid: Promise.resolve(4242), timeoutMs: 5_000 }), 4242);
+  assert.equal(await waitForStartedRuntime(brain.socketPath, { timeoutMs: 5_000 }), null);
+
+  // The console host never names the brain under it.
+  await assert.rejects(
+    waitForStartedRuntime(brain.socketPath, { brainPid: new Promise(() => {}), timeoutMs: 100 }),
+    /Timed out waiting to learn which process/,
+  );
+  // The brain takes the connection and never answers.
+  const mute = net.createServer((socket) => socket.on("error", () => {}).resume());
+  await new Promise((resolve) => mute.listen(0, "127.0.0.1", resolve));
+  t.after(() => mute.close());
+  await assert.rejects(
+    waitForStartedRuntime(`tcp://127.0.0.1:${mute.address().port}`, { brainPid: 4242, timeoutMs: 100 }),
+    /Timed out waiting for ADE dev runtime ade\/initialize/,
+  );
+});
+
+test("stopping a launch ends the command it runs and what that started", async (t) => {
+  const dir = tempDir("daex-dev-run-");
+  const script = path.join(dir, "tree.cjs");
+  // Both processes hold a connection, which closes when they are gone.
+  fs.writeFileSync(script, `
+    const [port, name] = process.argv.slice(2);
+    require("node:net").connect(Number(port), "127.0.0.1").on("error", () => {}).write(name);
+    if (name === "parent") require("node:child_process").spawn(process.execPath, [__filename, port, "child"], { stdio: "ignore" });
+  `);
+  const open = new Set();
+  let onChange = () => {};
+  const until = (done) => new Promise((resolve) => {
+    onChange = () => { if (done()) resolve(); };
+    onChange();
+  });
+  const server = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.once("data", (name) => {
+      open.add(String(name));
+      socket.once("close", () => { open.delete(String(name)); onChange(); });
+      onChange();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const events = new EventEmitter();
+  const launch = runUntilInterrupted(
+    (signal) => run(process.execPath, [script, String(server.address().port), "parent"], {}, { signal, graceMs: 200 }),
+    { events, exit: () => assert.fail("one signal must not end the launcher itself") },
+  );
+  await until(() => open.size === 2);
+  events.emit("SIGTERM");
+  await assert.rejects(launch, isInterrupted);
+  await until(() => open.size === 0);
+  assert.equal(events.listenerCount("SIGTERM"), 0);
+
+  // Stopped before it began: nothing starts.
+  await assert.rejects(run(process.execPath, [script, "1", "parent"], {}, { signal: AbortSignal.abort() }), isInterrupted);
+});
+
+test("a Ctrl+C that ends the command first is a stop, and a command that fails by itself is not", async () => {
+  const dir = tempDir("daex-dev-ctrl-c-");
+  const [script, pidFile] = [path.join(dir, "command.cjs"), path.join(dir, "pid")];
+  fs.writeFileSync(script, `
+    require("node:fs").writeFileSync(process.argv[2], String(process.pid));
+    if (process.argv[3] === "SIGINT") { setInterval(() => {}, 1000); process.kill(process.pid, "SIGINT"); }
+    else process.exit(3);
+  `);
+  const command = (how, signal) => run(process.execPath, [script, pidFile, how], {}, { signal });
+
+  const events = new EventEmitter();
+  const launch = runUntilInterrupted((signal) => command("exit", signal), { events, exit: () => assert.fail("one signal") });
+  const isGone = () => {
+    const pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : 0;
+    return pid > 0 && !isPidAlive(pid);
+  };
+  while (!isGone()) await new Promise(setImmediate);
+  events.emit("SIGINT");
+  await assert.rejects(launch, isInterrupted);
+
+  await assert.rejects(command("exit", new AbortController().signal), /exited with code 3/);
+  // Off Windows a command says that a signal ended it.
+  if (process.platform !== "win32") await assert.rejects(command("SIGINT", new AbortController().signal), isInterrupted);
+
+  // What a stop breaks in the launch is not a failure either.
+  const broken = runUntilInterrupted((signal) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("socket closed")));
+  }), { events });
+  events.emit("SIGINT");
+  await assert.rejects(broken, isInterrupted);
+});
+
+test("a second signal cleans up and leaves, and one Ctrl+C is one signal", async () => {
+  const events = new EventEmitter();
+  const seen = [];
+  let end;
+  const launch = runUntilInterrupted((signal) => {
+    signal.addEventListener("abort", () => seen.push("aborted"));
+    return new Promise((resolve) => { end = resolve; });
+  }, { events, leaveNow: () => seen.push("cleaned up"), exit: (code) => seen.push(code) });
+  events.emit("SIGINT");
+  // npm passes on the Ctrl+C the terminal already sent.
+  events.emit("SIGINT");
+  assert.deepEqual(seen, ["aborted"]);
+  events.emit("SIGTERM");
+  assert.deepEqual(seen, ["aborted", "cleaned up", 130]);
+  end();
+  await launch;
+
+  // Cleanup that fails still leaves.
+  const codes = [];
+  const failing = runUntilInterrupted(() => new Promise((resolve) => { end = resolve; }), {
+    events,
+    leaveNow: () => { throw new Error("busy"); },
+    exit: (code) => codes.push(code),
+  });
+  events.emit("SIGINT");
+  assert.throws(() => events.emit("SIGHUP"), /busy/);
+  assert.deepEqual(codes, [130]);
+  end();
+  await failing;
 });
 
 test("an agent shell does not see a healthy cto daemon as stale", () => {
@@ -698,6 +849,18 @@ test("the harness runs only on scratch folders, never on a real DAEX home or app
   }
   assert.throws(() => check(path.join(repoRoot, "scratch"), good.userDataPath), /DAEX checkout/);
 
+  // Compiled code: the folder Node itself reads, and DAEX's own in the user's cache folder.
+  const caches = {
+    win32: path.join(homeDir, "AppData", "Local", "ADE"),
+    darwin: path.join(homeDir, "Library", "Caches", "ADE"),
+  }[process.platform] ?? path.join(homeDir, ".cache", "ade");
+  for (const folder of [path.join(homeDir, ".daex", "compile-cache"), path.join(caches, "compile-cache")]) {
+    for (const name of ["NODE_COMPILE_CACHE", "ADE_COMPILE_CACHE_DIR", "DAEX_COMPILE_CACHE_DIR"]) {
+      assert.throws(() => check(good.adeHome, good.userDataPath, { env: { [name]: folder } }), /Harness mode refuses/, `${name} ${folder}`);
+    }
+  }
+  check(good.adeHome, good.userDataPath, { env: { NODE_COMPILE_CACHE: path.join(scratch, "compile-cache") } });
+
   // A brain's socket in a real home is that home's brain.
   const socketIn = (socket) => check(good.adeHome, good.userDataPath, { env: { ADE_RPC_SOCKET_PATH: socket } });
   assert.throws(() => socketIn(path.join(homeDir, ".daex", "sock", "ade.sock")), /refuses ADE_RPC_SOCKET_PATH/);
@@ -708,9 +871,23 @@ test("the harness runs only on scratch folders, never on a real DAEX home or app
     `\\\\.\\pipe\\ade-desktop-bridge-stable-${hash}`,
     `//./PIPE/ADE-Runtime-Stable-${hash.toUpperCase()}`,
     `\\\\.\\pipe\\ade-runtime-stable-${hash}-1.2.154-beta.6-0a1b2c3d4e5f`,
+    // Other ways to reach the same pipe on this computer.
+    ...["localhost", "127.0.0.1", "SOME-PC", "?"].map((host) => `\\\\${host}\\pipe\\ade-runtime-stable-${hash}`),
+    `\\\\.\\pipe\\x\\..\\ade-runtime-stable-${hash}\\`,
+    // What a shell leaves of it, which the CLI repairs before it connects.
+    `\\.pipeade-runtime-stable-${hash}`,
+    `\\.\\pipe\\ade-runtime-stable-${hash}`,
+    `/./pipe/ade-runtime-stable-${hash}`,
   ]) {
+    // Only Windows turns one slash in front into a pipe.
+    if (pipe.startsWith("/./") && process.platform !== "win32") continue;
     assert.throws(() => socketIn(pipe), /pipe of an installed DAEX/, pipe);
+    assert.throws(() => check(good.adeHome, good.userDataPath, { env: { ADE_RPC_URL: pipe } }), /refuses ADE_RPC_URL/, pipe);
   }
+  assert.throws(
+    () => check(good.adeHome, good.userDataPath, { env: { ADE_RPC_URL: path.join(homeDir, ".daex", "sock", "ade.sock") } }),
+    /refuses ADE_RPC_URL/,
+  );
   const devPipes = ["/tmp/ade-runtime-dev.sock", "/tmp/ade-runtime-first-run.sock", `/tmp/ade-runtime-harness-${hash}.sock`]
     .map((socket) => onWindows(socket))
     .flatMap((pipe) => [pipe, devDesktopBridgeSocketPath(pipe, "win32", WINDOWS_ENV)]);
@@ -723,8 +900,9 @@ test("the harness runs only on scratch folders, never on a real DAEX home or app
 test("the harness opens no project that leads to a person's DAEX database", (t) => {
   const tmp = fs.realpathSync.native(tempDir("daex-harness-project-"));
   const harnessRoot = path.join(tmp, "harness");
-  const check = (project) => assertHarnessIsolationPaths({
+  const check = (project, launchId) => assertHarnessIsolationPaths({
     env: {
+      [HARNESS_LAUNCH_ID_NAME]: launchId,
       ADE_HOME: path.join(harnessRoot, "home"),
       ADE_DESKTOP_USER_DATA_PATH: path.join(harnessRoot, "app"),
       ADE_TOOLS_ROOT: path.join(harnessRoot, "tools"),
@@ -789,6 +967,27 @@ test("the harness opens no project that leads to a person's DAEX database", (t) 
   fs.writeFileSync(path.join(harnessRoot, HARNESS_MARKER), "{}");
   check(own);
   assert.throws(() => check(plain), /already keeps a database/);
+
+  // So does one outside that passed when the running launch started: DAEX has made its database there since.
+  const approve = (project) => fs.writeFileSync(
+    path.join(harnessRoot, HARNESS_MARKER),
+    JSON.stringify({ approvedProjectRoot: project, databases: [], launchId: "running" }),
+  );
+  withDatabase(throwaway);
+  assert.throws(() => check(throwaway, "running"), /already keeps a database/);
+  approve(throwaway);
+  check(throwaway, "running");
+  for (const launchId of [undefined, "", "another"]) assert.throws(() => check(throwaway, launchId), /already keeps a database/);
+  // That folder only: neither one in it or beside it, nor one with a person's database above it.
+  for (const other of [folder("throwaway", "src"), plain]) assert.throws(() => check(other, "running"), /already keeps a database/);
+  const nested = withDatabase(folder("plain", "nested"));
+  approve(nested);
+  assert.throws(() => check(nested, "running"), /already keeps a database/);
+  // A link put in its place leads to a project nobody approved.
+  const swapped = path.join(tmp, "swapped");
+  fs.symlinkSync(plain, swapped, "junction");
+  approve(swapped);
+  assert.throws(() => check(swapped, "running"), /already keeps a database/);
 });
 
 test("a harness launch keeps nothing of the shell's DAEX, and refuses what is not scratch", async () => {
@@ -804,6 +1003,8 @@ test("a harness launch keeps nothing of the shell's DAEX, and refuses what is no
     ADE_RPC_SOCKET_PATH: "/tmp/real.sock",
     ADE_DEV_RUNTIME_SYNC: "1",
     ADE_DEV_HARNESS: "1",
+    // The terminal of an installed DAEX names the cache in the user's own folder.
+    NODE_COMPILE_CACHE: path.join(os.homedir(), ".daex", "compile-cache"),
   };
   const harness = await prepareHarness({ harnessRoot, env });
   assert.deepEqual(env, {
@@ -812,6 +1013,7 @@ test("a harness launch keeps nothing of the shell's DAEX, and refuses what is no
     ADE_DEV_ALLOW_ALT_HOME: "1",
     ADE_TOOLS_ROOT: path.join(harnessRoot, "tools"),
     ADE_COMPILE_CACHE_DIR: path.join(harnessRoot, "compile-cache"),
+    NODE_COMPILE_CACHE: path.join(harnessRoot, "compile-cache"),
     ADE_HOME: path.join(harnessRoot, "home"),
     ADE_DESKTOP_USER_DATA_PATH: path.join(harnessRoot, "desktop-app"),
   });
@@ -843,6 +1045,98 @@ test("a harness launch keeps nothing of the shell's DAEX, and refuses what is no
   }
 });
 
+test("a harness project passes again on every restart, inside its folder or not", async () => {
+  const tmp = tempDir("daex-harness-restart-");
+  const harnessRoot = path.join(tmp, "root");
+  const outside = path.join(tmp, "throwaway");
+  fs.mkdirSync(outside);
+  // Not there yet: a harness makes a folder in its own root.
+  const inside = path.join(harnessRoot, "projects", "one");
+  const makeDatabase = (projectRoot) => {
+    const file = path.join(projectRoot, ".ade", "ade.db");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // Beside the old one first, so the file system cannot give both the same number.
+    fs.writeFileSync(`${file}.new`, "");
+    fs.renameSync(`${file}.new`, file);
+  };
+  const launch = async (projectRoot) => {
+    const env = {};
+    const harness = await prepareHarness({ harnessRoot, projectRoot, env });
+    assert.equal(harness.projectRoot, projectRoot);
+    return { ...harness, restart: () => assertHarnessIsolationPaths({ env: { ...env, ADE_PROJECT_ROOT: projectRoot }, checkoutRoot: repoRoot }) };
+  };
+  for (const projectRoot of [inside, outside]) {
+    const first = await launch(projectRoot);
+    // The brain opens the project before the first rebuild restarts Electron, which checks again.
+    makeDatabase(projectRoot);
+    first.restart();
+    first.finish(true);
+    (await launch(projectRoot)).finish(true);
+  }
+  // A folder in it is another project, with a database above it, and asking for one costs the first nothing.
+  fs.mkdirSync(path.join(outside, "src"));
+  await assert.rejects(launch(path.join(outside, "src")), /already keeps a database/);
+  (await launch(outside)).finish(true);
+
+  // Another database in its place is not the one the harness made.
+  makeDatabase(outside);
+  await assert.rejects(launch(outside), /already keeps a database/);
+  // Nor is one made after a launch that failed before it had any.
+  fs.rmSync(path.join(outside, ".ade"), { recursive: true });
+  const failed = await launch(outside);
+  failed.finish(false);
+  makeDatabase(outside);
+  assert.throws(() => failed.restart(), /already keeps a database/);
+  await assert.rejects(launch(outside), /already keeps a database/);
+
+  // Outside, it is a typing mistake. And a refused launch leaves nothing that makes the next one fail.
+  await assert.rejects(prepareHarness({ harnessRoot, projectRoot: path.join(tmp, "missing"), env: {} }), /does not exist/);
+  const refused = path.join(tmp, "refused");
+  await assert.rejects(
+    prepareHarness({
+      harnessRoot: refused,
+      projectRoot: path.join(refused, "one"),
+      socketPath: path.join(os.homedir(), ".ade", "sock", "ade.sock"),
+      env: {},
+    }),
+    /refuses ADE_DEV_RUNTIME_SOCKET_PATH/,
+  );
+  assert.equal(fs.existsSync(refused), false);
+});
+
+test("Electron's entry keeps a harness out of the user's compile cache", () => {
+  const app = tempDir("daex-electron-entry-");
+  fs.copyFileSync(path.join(repoRoot, "apps", "desktop", "electron.cjs"), path.join(app, "electron.cjs"));
+  fs.mkdirSync(path.join(app, "dist", "main"), { recursive: true });
+  fs.writeFileSync(
+    path.join(app, "dist", "main", "bootShim.cjs"),
+    'exports.bootDesktop = () => console.log(JSON.stringify(require("node:module").getCompileCacheDir() ?? null));\n',
+  );
+  const person = path.join(app, "person");
+  const cacheOf = (env) => {
+    const { NODE_COMPILE_CACHE: _cache, NODE_DISABLE_COMPILE_CACHE: _off, ...shell } = process.env;
+    for (const name of Object.keys(shell)) if (/^(?:ADE|DAEX)_/i.test(name)) delete shell[name];
+    const { stdout, stderr } = spawnSync(process.execPath, [path.join(app, "electron.cjs")], {
+      encoding: "utf8",
+      env: { ...shell, HOME: person, USERPROFILE: person, LOCALAPPDATA: path.join(person, "Local"), XDG_CACHE_HOME: path.join(person, ".cache"), ...env },
+    });
+    assert.equal(stderr, "");
+    return JSON.parse(stdout);
+  };
+  const isIn = (dir, folder) => fs.realpathSync.native(dir).startsWith(fs.realpathSync.native(folder) + path.sep);
+
+  const [one, two] = [path.join(app, "one"), path.join(app, "two")];
+  // Not even a folder named for it: nothing has checked yet that it is scratch.
+  for (const flag of ["ADE_DEV_HARNESS", "DAEX_DEV_HARNESS"]) {
+    for (const env of [{}, { ADE_COMPILE_CACHE_DIR: one }, { DAEX_COMPILE_CACHE_DIR: two }]) {
+      assert.equal(cacheOf({ [flag]: "1", ...env }), null, flag);
+    }
+  }
+  for (const folder of [person, one, two]) assert.equal(fs.existsSync(folder), false, folder);
+  assert.ok(isIn(cacheOf({ ADE_COMPILE_CACHE_DIR: one, DAEX_COMPILE_CACHE_DIR: two }), two));
+  assert.ok(isIn(cacheOf({}), person));
+});
+
 test("the TypeScript 7 wrapper finds a hoisted compiler and keeps one build info per tsconfig", () => {
   const root = fs.realpathSync.native(tempDir("ade-ts7-sized-"));
   const web = path.join(root, "apps", "web");
@@ -852,12 +1146,12 @@ test("the TypeScript 7 wrapper finds a hoisted compiler and keeps one build info
     fs.copyFileSync(new URL(name, import.meta.url), path.join(root, "scripts", name));
   }
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ devDependencies: { "typescript-native": "7" } }));
-  const run = (...args) => spawnSync(process.execPath, [path.join(root, "scripts", "run-ts7-sized.mjs"), ...args], {
-    cwd: web,
+  const tscIn = (cwd, ...args) => spawnSync(process.execPath, [path.join(root, "scripts", "run-ts7-sized.mjs"), ...args], {
+    cwd,
     encoding: "utf8",
   });
 
-  const missing = run("-p", "tsconfig.json");
+  const missing = tscIn(web, "-p", "tsconfig.json");
   assert.equal(missing.status, 1);
   assert.ok(missing.stderr.includes(`Run npm install in ${root}.`), missing.stderr);
 
@@ -866,7 +1160,7 @@ test("the TypeScript 7 wrapper finds a hoisted compiler and keeps one build info
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, "tsc"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
   fs.writeFileSync(path.join(bin, "..", "package.json"), JSON.stringify({ type: "module" }));
-  const argsOf = (...args) => JSON.parse(run(...args).stdout);
+  const argsOf = (...args) => JSON.parse(tscIn(web, ...args).stdout);
   const buildInfo = (...args) => {
     const passed = argsOf(...args);
     return path.basename(passed[passed.indexOf("--tsBuildInfoFile") + 1]);
@@ -880,4 +1174,14 @@ test("the TypeScript 7 wrapper finds a hoisted compiler and keeps one build info
   assert.deepEqual(argsOf("--incremental=false"), ["--incremental", "false"]);
   assert.deepEqual(argsOf("--incremental=false", "--pretty=false", "--outDir=a=b"), ["--incremental", "false", "--pretty", "false", "--outDir", "a=b"]);
   assert.deepEqual(argsOf("--incremental", "--tsBuildInfoFile=x.tsbuildinfo"), ["--incremental", "--tsBuildInfoFile", "x.tsbuildinfo"]);
+  // `tsc -b` refuses a build info file (TS5094), and these check no project.
+  for (const flag of ["-b", "--build", "-v", "--version", "-h", "--help", "--all", "--init", "--showConfig"]) {
+    assert.deepEqual(argsOf(flag), [flag]);
+  }
+
+  // Reached by a link from outside, it is the same project with the same compiler and build info.
+  const linked = path.join(fs.realpathSync.native(tempDir("ade-ts7-linked-")), "web");
+  fs.symlinkSync(web, linked, "junction");
+  const viaLink = tscIn(linked, "-p", "tsconfig.json");
+  assert.equal(viaLink.stdout, tscIn(web, "-p", "tsconfig.json").stdout, viaLink.stderr);
 });

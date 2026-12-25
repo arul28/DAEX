@@ -42,7 +42,8 @@ import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
 import { reportCloudFailure, type CloudEnv } from "./cloud/store";
-import { hasInternalFlag } from "./cloud/email";
+import { deletedAccountKey, deletionRecorded } from "./cloud/deletedAccount";
+import { hasInternalFlag, lookupClerkUser } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
@@ -159,6 +160,7 @@ type ClerkUserData = {
   user_id?: unknown;
   revoked_session_id?: unknown;
   created_at?: unknown;
+  updated_at?: unknown;
   deleted?: unknown;
   external_accounts?: Array<{ provider?: unknown }>;
   password_enabled?: unknown;
@@ -302,6 +304,29 @@ function json(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
+/** The list of deletions surely knows a deleted account for this long: it goes after the last repeat, at 24 h (`accountErasure.ts`). */
+const DELETIONS_KNOWN_MS = 23 * 3_600_000;
+
+/**
+ * Whether the account of a `user.created` or `user.updated` is deleted, so nothing may be written under its ID: Clerk
+ * delivers a refused event again for days, and no repeat of the deletion would clean what a late one writes. An event is
+ * never later than its account's deletion, so a recent one needs only the list. For an older one Clerk is asked.
+ * Throws when Clerk can't answer (or no key is set to ask with), so that it delivers again.
+ */
+async function accountIsGone(env: SignupAnalyticsEnv & { DB: D1Database }, userId: string, eventAt: number): Promise<boolean> {
+  if (await deletionRecorded(env, userId)) return true;
+  if (Date.now() - eventAt <= DELETIONS_KNOWN_MS) return false;
+  const { kind } = await lookupClerkUser(env, userId);
+  if (kind !== "found" && kind !== "missing") throw new Error(`Clerk lookup: ${kind}`);
+  return kind === "missing";
+}
+
+/** A late event whose account couldn't be checked, reported: Clerk delivers it again. */
+function accountCheckFailed(error: unknown): Response {
+  reportCloudFailure("signup.account_check_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
+  return json(502, { error: "account_check_failed" });
+}
+
 export async function handleSignupAnalyticsRequest(
   request: Request,
   env: SignupAnalyticsEnv,
@@ -403,8 +428,14 @@ export async function handleSignupAnalyticsRequest(
     if (!updatedUserId || updatedUserId.length > 512) return json(400, { error: "bad_user" });
     if (env.DB) {
       const account = parseClerkUserData(payload.data);
-      const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : Date.now();
+      const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp
+        : typeof payload.data?.updated_at === "number" ? payload.data.updated_at : Date.now();
       if (account) {
+        try {
+          if (await accountIsGone({ ...env, DB: env.DB }, updatedUserId, eventAt)) return json(200, { ignored: true });
+        } catch (error) {
+          return accountCheckFailed(error);
+        }
         try {
           await upsertClerkAccountCache(env.DB, updatedUserId, account, eventAt, { throwOnError: true });
         } catch (error) {
@@ -436,32 +467,43 @@ export async function handleSignupAnalyticsRequest(
     const failure = await eraseAccountData(erasureEnv, userId);
     if (failure) return json(502, { error: failure.error });
   }
-  // The sign-up's address, hashed, for the daily report's burst alarm (`cloud/abuseSignals.ts`). Never fails the webhook.
+  let gone = false;
   if (payload.type === "user.created" && env.DB) {
-    const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : Date.now();
-    const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : createdAtMs;
-    const account = parseClerkUserData(payload.data);
-    if (account) await upsertClerkAccountCache(env.DB, userId, account, eventAt);
-    // The day-2 getting-started email (`welcomeEmail.ts`). Nothing else makes
-    // its row, so a failed write asks Clerk to deliver again; every step of a
-    // `user.created` is safe to repeat (the row and the address keep the first).
+    const sentAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : null;
+    const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : sentAt ?? Date.now();
+    const eventAt = sentAt ?? createdAtMs;
     try {
-      await scheduleWelcomeEmail(env.DB, { userId, signedUpAtMs: createdAtMs, internal: hasInternalFlag(payload.data) });
+      gone = await accountIsGone({ ...env, DB: env.DB }, userId, eventAt);
     } catch (error) {
-      reportCloudFailure("welcome_email.schedule_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
-      return json(502, { error: "welcome_email_schedule_failed" });
+      return accountCheckFailed(error);
     }
+    if (!gone) {
+      const account = parseClerkUserData(payload.data);
+      if (account) await upsertClerkAccountCache(env.DB, userId, account, eventAt);
+      // The day-2 getting-started email (`welcomeEmail.ts`). Nothing else makes
+      // its row, so a failed write asks Clerk to deliver again; every step of a
+      // `user.created` is safe to repeat (the row and the address keep the first).
+      try {
+        await scheduleWelcomeEmail(env.DB, { userId, signedUpAtMs: createdAtMs, internal: hasInternalFlag(payload.data) });
+      } catch (error) {
+        reportCloudFailure("welcome_email.schedule_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
+        return json(502, { error: "welcome_email_schedule_failed" });
+      }
+    }
+    // The sign-up's address, hashed, for the daily report's burst alarm (`cloud/abuseSignals.ts`), a deleted account's
+    // under its own hash. Never fails the webhook.
     // One-step sign-in made this account from here (Clerk's Backend API), so the request Clerk saw was this
     // Worker's own: its address and user agent are not the person's. That sign-in records the person's own
     // address itself (`githubApp/accountAuthRoutes.ts`): recorded here, every such account would share one.
     const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
-    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
+    const signedUpAs = gone ? await deletedAccountKey(userId) : userId;
+    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, signedUpAs, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
-    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
+    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, signedUpAs, ipHash, Date.now());
     // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
     // failed write asks Clerk to deliver again, after which every step above repeats safely.
     const signupCode = signupMetadata(payload.data).daex_signup_code;
-    if (signupCode !== undefined) {
+    if (signupCode !== undefined && !gone) {
       try {
         await redeemCodeAtSignUp({ ...env, DB: env.DB } as CloudEnv, userId, signupCode, {
           now: Date.now(),
@@ -475,11 +517,13 @@ export async function handleSignupAnalyticsRequest(
     }
     // After the promo step. A failed write asks Clerk to deliver again, like the steps above; the outbox key keeps
     // the report to one.
-    try {
-      await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, madeHere ? null : signupClientIp(payload), madeHere ? null : signupUserAgent(payload), createdAtMs);
-    } catch (error) {
-      reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
-      return json(502, { error: "gravity_report_failed" });
+    if (!gone) {
+      try {
+        await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, madeHere ? null : signupClientIp(payload), madeHere ? null : signupUserAgent(payload), createdAtMs);
+      } catch (error) {
+        reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
+        return json(502, { error: "gravity_report_failed" });
+      }
     }
   }
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });
@@ -508,7 +552,8 @@ export async function handleSignupAnalyticsRequest(
         is_internal: isInternal,
         $set: { is_internal: isInternal },
         $set_once: {
-          clerk_user_id: userId,
+          // A deleted account's sign-up still counts, as its deletion does, but doesn't name it.
+          ...(gone ? {} : { clerk_user_id: userId }),
           signed_up_at: signedUpAt,
           signup_surface: origin.surface,
           signup_source: origin.source,

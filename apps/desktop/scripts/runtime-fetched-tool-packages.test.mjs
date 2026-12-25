@@ -240,7 +240,13 @@ test("the harness check reads every archive of a universal app", async (t) => {
   };
   const good = await archive("app-arm64", "start();");
   const bad = await archive("app-x64", HARNESS_CODE);
-  const loadsRule = await archive("app-shim", 'require("./harnessIsolation.cjs")');
+  // Each trace alone is enough: the rule's own file, either switch, and what a page asks.
+  const traces = await Promise.all([
+    'require("./harnessIsolation.cjs")',
+    'if (process.env.ADE_DEV_HARNESS === "1") skip();',
+    'if (process.env.DAEX_DEV_HARNESS === "1") skip();',
+    "if (window.ade?.app?.devHarness) skip();",
+  ].map((code, index) => archive(`app-trace-${index}`, code)));
   // What electron-builder leaves in `app.asar` beside the per-arch ones.
   const stub = await archive("app");
 
@@ -252,7 +258,7 @@ test("the harness check reads every archive of a universal app", async (t) => {
   for (const archives of [[bad, good], [good, bad]]) {
     await assert.rejects(check(archives), /app-x64\.asar holds dev harness code .* in main\/main\.cjs/);
   }
-  await assert.rejects(check([loadsRule]), /app-shim\.asar holds dev harness code/);
+  for (const trace of traces) await assert.rejects(check([trace]), /app-trace-\d\.asar holds dev harness code/);
   await assert.rejects(check([]), /No app archive/);
   await assert.rejects(check([stub]), /No app archive/);
 });
