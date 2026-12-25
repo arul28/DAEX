@@ -14,6 +14,7 @@ import {
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
@@ -456,6 +457,12 @@ describe("Antigravity chats", () => {
     const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
     await service.updateSession({ sessionId: onKey.id, modelId: "qwen/of-the-key" });
     expect((await service.getSessionSummary(onKey.id))?.modelId).toBe("qwen/of-the-key");
+    // The preset brought this model, so the chat cannot leave the preset and keep it.
+    const presetId = encodeRoutePresetId({ harness: "qwen", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "qwen/of-the-preset" });
+    const { id: onPreset } = await create({ model: "gemini-4-neon" });
+    await service.updateSession({ sessionId: onPreset, presetId });
+    expect(await service.getSessionSummary(onPreset)).toMatchObject({ provider: "qwen", modelId: "qwen/of-the-preset" });
+    await expect(service.updateSession({ sessionId: onPreset, modelId: "qwen/of-the-preset", presetId: null })).rejects.toThrow("has no model");
   });
 });
 

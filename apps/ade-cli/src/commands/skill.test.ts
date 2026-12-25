@@ -171,11 +171,11 @@ describe("ade skill (bundled agent skills)", () => {
       skill("kit", "own");
       link(place("notes", "private", "SKILL.md"), "kit", "leak-kit", "SKILL.md");
       link(place("notes", "mine"), "home", ".claude", "skills", "mine");
-      // A package of a monorepo links to the skills at the top of the checkout.
-      const app = ["project", "packages", "app"];
+      // A package of a monorepo links to the skills at the top of the checkout. Its name can start with two dots.
+      const app = ["project", "..app"];
       fs.mkdirSync(place("project", ".git"), { recursive: true });
       skill("project", ".agents", "skills", "shared");
-      link(path.join("..", "..", "..", "..", ".agents", "skills", "shared"), ...app, ".claude", "skills", "from-top");
+      link(path.join("..", "..", "..", ".agents", "skills", "shared"), ...app, ".claude", "skills", "from-top");
       link(place("notes", "private"), ...app, ".claude", "skills", "leak-folder");
       link(place("notes", "private", "SKILL.md"), ...app, ".claude", "skills", "leak-file", "SKILL.md");
       link(place("notes"), ...app, ".codex", "skills");

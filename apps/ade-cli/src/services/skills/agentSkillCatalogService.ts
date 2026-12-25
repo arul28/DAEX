@@ -126,7 +126,7 @@ function isInside(root: string, target: string): boolean {
   const normRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
   const normTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
   const relative = path.relative(normRoot, normTarget);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 /** DAEX's data folder, except its skills and the checkouts of lanes. */

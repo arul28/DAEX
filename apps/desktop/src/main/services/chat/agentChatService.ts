@@ -54009,11 +54009,12 @@ export function createAgentChatService(args: {
     runtime: CodexRuntime,
     id: string | number,
     request: PendingInputRequest,
+    decision: "accept" | "accept_for_session" = "accept_for_session",
   ): boolean => {
     const key = sessionApprovalGrantKey(request);
     if (!key || !managed.sessionApprovalGrants?.has(key)) return false;
     if (permissionPolicyDeniesByFallback(managed.session)) return false;
-    runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept_for_session") });
+    runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex(decision) });
     return true;
   };
 
@@ -54249,7 +54250,8 @@ export function createAgentChatService(args: {
         cwd: params.cwd ?? null,
         reason: params.reason ?? null,
       };
-      if (answerCodexRequestFromSessionGrant(managed, runtime, id, request)) return;
+      // A plan accepts one time, also when the person allowed the command for the session.
+      if (answerCodexRequestFromSessionGrant(managed, runtime, id, request, planGuarded ? "accept" : undefined)) return;
       if (declineCodexApprovalByPolicy(managed, runtime, id, { decision: mapApprovalDecisionForCodex("decline") }, request, {
         kind: "command",
         description,
@@ -80018,6 +80020,10 @@ export function createAgentChatService(args: {
       if (preflight === "deny") {
         return denyCursorHook(req.reason ?? "DAEX denied this Cursor tool call.");
       }
+      // A host that denies by fallback shows no card, so the call would wait for an answer that never comes.
+      if (permissionPolicyDeniesByFallback(managed.session)) {
+        return denyCursorHook(`${BRAND.NAME} permission policy denied this Cursor tool call.`);
+      }
 
       const itemId = req.id || randomUUID();
       const request = buildCursorSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null);
@@ -105370,13 +105376,13 @@ export function createAgentChatService(args: {
   /**
    * The model a switch names, checked: known here, on the account's own list
    * (an ACP provider), and (Cursor) runnable on its SDK. Throws when not.
-   * `credential` is the saved key that the switch brings, or null when it drops
-   * the chat's own.
+   * `route` says what else the switch changes: the saved key that it brings
+   * (null drops the chat's own), and whether it leaves the chat's preset.
    */
   const resolveRequestedModelSwitch = async (
     managed: ManagedChatSession,
     modelId: AgentChatUpdateSessionArgs["modelId"] | null,
-    credential?: string | null,
+    route: { credentialId?: string | null; leavesPreset?: boolean } = {},
   ): Promise<{
     descriptor: ModelDescriptor;
     nextProvider: AgentChatProvider;
@@ -105394,12 +105400,15 @@ export function createAgentChatService(args: {
     // The registry makes a row for any `moonshot/<name>`, and the agent runs an
     // unknown one on its own default with no error. As when a chat starts, only
     // `default` and a saved key's model are not on the list. The model that the
-    // chat already runs is no switch (a settings save sends it again).
+    // chat already runs is no switch (a settings save sends it again), unless the
+    // key or the preset that brought it goes.
     if (isAcpChatProvider(nextProvider)) {
+      const credential = route.credentialId;
       const keptCredential = credential === undefined && nextProvider === managed.session.provider ? managed.session.credentialId : credential;
       const keyBringsModel = Boolean(keptCredential?.trim()) && isHarnessPresetBody(nextProvider);
-      const keepsCredential = credential === undefined || (credential ?? "") === (managed.session.credentialId ?? "");
-      const runsAlready = keepsCredential && nextProvider === managed.session.provider && descriptor.id === managed.session.modelId;
+      const keepsRoute = (credential === undefined || (credential ?? "") === (managed.session.credentialId ?? ""))
+        && !(route.leavesPreset && managed.session.presetId);
+      const runsAlready = keepsRoute && nextProvider === managed.session.provider && descriptor.id === managed.session.modelId;
       if (!keyBringsModel && !runsAlready && acpModelName(nextProvider, nextModelId).toLowerCase() !== "default") {
         const row = await resolveAcpModelByName(nextProvider, nextModelId);
         if (!row) {
@@ -105601,22 +105610,25 @@ export function createAgentChatService(args: {
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && (title !== undefined || manuallyNamed !== undefined)) {
       throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
     }
-    // A reconfigure can restart the provider under the rerun's rollback.
-    if (
-      modelId !== undefined
-      || requestedPresetIdArg !== undefined
-      || reasoningEffort !== undefined
-      || fastMode !== undefined
-      || requestedMcpServers !== undefined
-    ) {
-      assertNoRerunInFlight(managed);
-    }
-    // A reconnect ends by writing the thread it got onto the chat, over the new model's.
-    const changesModel = (modelId !== undefined && modelId !== managed.session.modelId)
-      || (requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null));
-    if (changesModel && continuityRecoveryInFlight.has(sessionId)) {
-      throw markExpected(new Error(`${BRAND.NAME} is reconnecting this chat. Change its model when that is done.`), "user");
-    }
+    const assertNoCompetingChange = (): void => {
+      // A reconfigure can restart the provider under the rerun's rollback.
+      if (
+        modelId !== undefined
+        || requestedPresetIdArg !== undefined
+        || reasoningEffort !== undefined
+        || fastMode !== undefined
+        || requestedMcpServers !== undefined
+      ) {
+        assertNoRerunInFlight(managed);
+      }
+      // A reconnect ends by writing the thread it got onto the chat, over the new model's.
+      const changesModel = (modelId !== undefined && modelId !== managed.session.modelId)
+        || (requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null));
+      if (changesModel && continuityRecoveryInFlight.has(sessionId)) {
+        throw markExpected(new Error(`${BRAND.NAME} is reconnecting this chat. Change its model when that is done.`), "user");
+      }
+    };
+    assertNoCompetingChange();
     // Checked before anything else changes, so a refusal leaves the chat as
     // it was. Roots are read per send, so a change mid-turn is safe.
     const nextAttachmentRoots = validatePersonalAttachmentRoots(requestedAttachmentRoots, personalHostPathContext());
@@ -105687,7 +105699,12 @@ export function createAgentChatService(args: {
         presetId: requestedPresetId,
       };
     } else if (modelId !== undefined) {
-      requestedModel = await resolveRequestedModelSwitch(managed, modelId, policy.clearCredential === true ? null : policy.credentialId);
+      requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
+        credentialId: policy.clearCredential === true ? null : policy.credentialId,
+        leavesPreset: requestedPresetIdArg === null,
+      });
+      // The check can wait for a provider's list, and a rerun or a reconnect can start in that time.
+      assertNoCompetingChange();
     }
     if (requestedModel && managed.session.sideChatParentSessionId && requestedModel.nextProvider !== managed.session.provider) {
       throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);

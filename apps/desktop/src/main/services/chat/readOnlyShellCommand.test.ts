@@ -684,7 +684,9 @@ describe("folders on disk", () => {
     const reads = ["git status", "git log -1", "git diff", "git branch", "git show HEAD:a.ts"];
     const passed = (): string[] => reads.filter((command) => shellCommandIsReadOnly(command, "bash", { cwd: checkout, root: checkout }));
     expect(passed()).toEqual(reads);
-    fs.writeFileSync(path.join(hooks, "post-index-change"), "");
+    // Git for Windows runs the `.exe` too and does not look at `PATHEXT`.
+    vi.stubEnv("PATHEXT", ".CMD");
+    fs.writeFileSync(path.join(hooks, process.platform === "win32" && owner === "git" ? "post-index-change.exe" : "post-index-change"), "");
     expect(passed()).toEqual([]);
   });
 

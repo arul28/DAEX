@@ -201,11 +201,12 @@ export class ShellFolders {
    * Whether git runs a file of the checkout when a read such as `git status`
    * writes the index: `core.hooksPath` can name a folder of the project, or of
    * the checkout that a lane comes from. Git runs only the exact name, so the
-   * `post-index-change.sample` of a new repository does not count. The disk is
-   * asked too: macOS can take another spelling for the same name.
+   * `post-index-change.sample` of a new repository does not count. Git for
+   * Windows also takes `.exe`, whatever `PATHEXT` says. The disk is asked too:
+   * macOS can take another spelling for the same name.
    */
   hasIndexHook(top: string): boolean {
-    const isHook = (rest: string): boolean => rest === "" || (process.platform === "win32" && programEndings().includes(rest));
+    const isHook = (rest: string): boolean => rest === "" || (process.platform === "win32" && [".exe", ...programEndings()].includes(rest));
     return this.settingsOf(top).hooks.some((folder) => this.hasName(folder, "post-index-change", isHook) || this.realPlaces(folder, "post-index-change").length > 0);
   }
 

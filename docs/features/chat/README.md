@@ -772,10 +772,13 @@ ignored and logged once.
   no approval for plain MCP calls. In plan mode a `daex` or `gh` read leaves the
   sandbox without a card only when the policy names a `sandboxRoot`.
 - **Cursor:** the worker does not hold the policy, so it sends every MCP call of
-  such a chat to the host (`hostDecidesCursorHook`), also with full access.
+  such a chat to the host (`hostDecidesCursorHook`), also with full access. A tool
+  that the policy allows runs without a card, but the path guard and plan mode still
+  refuse it. With `fallback: "deny"` no call gets a card.
 - **Plan mode and side chats:** an "allow" of the policy opens only a call that
   reads. On an ACP agent the answer is `allow_once`, never "always". Any other call
-  gets the `fallback` (`policyVerdictInPosture`).
+  gets the `fallback` (`policyVerdictInPosture`). A Codex command that a person allowed
+  for the session is also accepted only once there.
 - `PERMISSION_POLICY_SUPPORT` in `shared/hostSessionConfig.ts` is the source of
   truth. See [DAEX SDK](../sdk/README.md#permission-policy-and-approvals).
 

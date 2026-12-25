@@ -758,7 +758,7 @@ refused when a tracked link, or the file that the setting names, leads to a file
 from git's index file, and `gitPathSettings.ts` reads the settings from the config files of
 the checkout and the person (not from the system's file). Git is refused when its folder of hooks (`core.hooksPath`,
 or its own) has a `post-index-change` hook, because `git status` runs that one. Only the exact name
-counts (on Windows also with an ending of `PATHEXT`): git puts `post-index-change.sample` in new
+counts (on Windows also with `.exe` or an ending of `PATHEXT`): git puts `post-index-change.sample` in new
 repositories and never runs it. Other settings
 of the person can also name a program that a read runs, for example `core.fsmonitor`,
 `filter.<name>.clean` and `diff.external`. The check does not judge these, also when the
@@ -823,8 +823,8 @@ shell itself and only shows its arguments, so its call can have an operator in `
 variable counts only by its exact name, with no quote or `\` in the name, and when the shell
 expands it (`posixShellRunsCli`):
 `$daex_cli_path` disappears there, and the next word is the program. That also happens to
-`$DAEX_CLI_PATH` without quotes when it is not set. So there only an option with a letter
-(`--help`) and the groups in `ADE_GROUPS_OF_NO_PROGRAM` pass, for example `lanes`. No known program has
+`$DAEX_CLI_PATH` without quotes when it is not set. So there only the plain name of an option
+(`--help`, not `-x/run`, which is a file of the project) and the groups in `ADE_GROUPS_OF_NO_PROGRAM` pass, for example `lanes`. No known program has
 such a name. All others, for example `git`, `status` and `chat`, need
 `"$DAEX_CLI_PATH"` with quotes. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
 refused when a folder where the shell can be has a file such as `git.cmd` for one of its
@@ -855,7 +855,8 @@ The renderer resolves a `ModelDescriptor`; `createSession` stores `shortId` as
 
 - An ACP agent runs an unknown model on its own default with no error. So a start and
   a switch refuse a name that is not on the account's list (`resolveAcpModelByName`).
-  `default`, a saved key's model and the model that the chat already runs pass.
+  `default`, a saved key's model and the model that the chat already runs pass. That
+  last one is checked again when the switch drops the key or the preset that brought it.
 - Live ACP model reports merge into curated rows
   (`replaceDynamicAcpModelDescriptors`, `resolveAcpModelDescriptor`).
 - **Served-model mismatch** (`servedModelMismatch.ts`): spellings, context tiers,

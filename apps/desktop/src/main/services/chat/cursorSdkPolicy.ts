@@ -1105,7 +1105,7 @@ export function evaluateCursorSdkHook(args: {
       : "This chat is read-only (plan/ask). Present the plan before making changes.";
     return "deny";
   }
-  if (hostMcpVerdict === "ask") return "ask";
+  if (hostMcpVerdict) return hostMcpVerdict;
   if (args.policy.approvalPolicy === "never") return "allow";
   if (args.request.risk === "read") return "allow";
   const grantKey = cursorSdkSessionApprovalKey(args.request);

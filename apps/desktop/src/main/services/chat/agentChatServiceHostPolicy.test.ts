@@ -944,8 +944,9 @@ describe("host session config is scoped to the personal surface", () => {
 
 describe("Cursor MCP calls under a host permission policy", () => {
   // Full access lets every tool run, so the worker answers a third-party MCP call
-  // itself unless it knows that only the host can read the policy.
-  it("sends a full-access chat's third-party MCP calls to the policy", async () => {
+  // itself unless it knows that only the host can read the policy. In each mode a
+  // host that denies by fallback shows no card, so no call may wait for one.
+  it.each([["full-auto", "allow"], ["default", "deny"]])("answers a %s chat's calls as the policy says", async (permissionMode, shell) => {
     process.env.CURSOR_API_KEY = "cursor-test-key";
     const { service } = createService();
     const session = await service.createSession({
@@ -953,7 +954,7 @@ describe("Cursor MCP calls under a host permission policy", () => {
       provider: "cursor",
       model: "composer-2",
       modelId: "cursor/composer-2",
-      permissionMode: "full-auto",
+      permissionMode,
       surface: "personal",
       permissionPolicy: { deniedTools: ["mcp__github__create_issue"], allowedTools: ["mcp__github__*"], fallback: "deny" },
     } as any);
@@ -961,12 +962,16 @@ describe("Cursor MCP calls under a host permission policy", () => {
     await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
 
     expect(mockState.cursorSdkAcquireCalls[0]?.hasHostPermissionPolicy).toBe(true);
-    const call = (server: string, tool: string) => mockState.cursorSdkPooled.bridge.onHookRequest({
+    const { onHookRequest } = mockState.cursorSdkPooled.bridge;
+    const call = (server: string, tool: string) => onHookRequest({
       id: `${server}-${tool}`, toolName: `mcp:${tool}`, title: tool, summary: tool, cwd: tmpRoot, risk: "unknown",
       raw: { mcp_server_name: server, tool_name: tool }, toolInput: {},
     });
-    const answers = await Promise.all([call("github", "create_issue"), call("github", "get_issue"), call("other", "get_issue")]);
-    expect(answers.map((answer) => answer.permission)).toEqual(["deny", "allow", "deny"]);
+    const answers = await Promise.all([
+      call("github", "create_issue"), call("github", "get_issue"), call("other", "get_issue"),
+      onHookRequest({ id: "shell", toolName: "shell", title: "touch a", summary: "touch a", cwd: tmpRoot, risk: "shell", raw: {}, toolInput: { command: "touch a" } }),
+    ]);
+    expect(answers.map((answer) => answer.permission)).toEqual(["deny", "allow", "deny", shell]);
   });
 });
 
@@ -1105,7 +1110,7 @@ describe("Codex approvals under a host permission policy", () => {
     const { service, session, events } = await openCodexSession(permissionPolicy, "plan");
     mockState.emitCodexPayload({
       jsonrpc: "2.0", id: "plan-read", method: "item/commandExecution/requestApproval",
-      params: { itemId: "plan-read", turnId: "turn-1", command: `/bin/zsh -lc '${command}'`, cwd: tmpRoot },
+      params: { itemId: "plan-read", turnId: "turn-1", command, cwd: tmpRoot },
     });
     const answer = () => (mockState.codexRequestPayloads.find((payload) => payload.id === "plan-read")?.result as { decision: string } | undefined)?.decision;
     const asked = () => events.some(({ event }) => event.type === "approval_request" && event.itemId === "plan-read");
