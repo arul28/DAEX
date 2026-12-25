@@ -2161,6 +2161,8 @@ type MachineDrop = {
   sawAttempt: boolean;
   /** That dial has since finished without reaching `connected`. */
   attemptFailed: boolean;
+  /** The open tab's own computer: its saved chats were read for this drop. */
+  savedChatsRead?: boolean;
 };
 
 const runtime: SyncRuntime = {
@@ -3828,6 +3830,7 @@ function applyReachability(): void {
   const localSlotIds = new Set(thisMachineOtherCheckouts().map(({ slotId }) => slotId));
   for (const slotId of localSlotIds) reachable.push(slotId);
   const boundTargetId = runtime.scope.boundTargetId;
+  let readBoundSavedChats = false;
   if (boundTargetId) {
     const bound = connectivity.get(boundTargetId);
     if (bound?.state === "connected" && bound.reconnectingSinceMs != null && !restingCloud.machineIds.has(boundTargetId)) {
@@ -3847,6 +3850,22 @@ function applyReachability(): void {
       // With no rows here, the pass below records no drop for it: without this
       // one the account is never asked whether it went to sleep.
       runtime.dropsByMachineId.set(boundTargetId, { droppedAtMs: nowMs, sawAttempt: false, attemptFailed: false });
+    }
+    // Its saved chats take over when the floor ends, as another machine's rows
+    // dim: the account may never call it asleep (deleted, failed, or no answer).
+    const drop = runtime.dropsByMachineId.get(boundTargetId);
+    if (
+      drop && !drop.savedChatsRead
+      && bound && bound.state !== "connected"
+      && !store.crossMachineLanesByMachineId[boundTargetId]
+      && isCloudConnectionTarget(boundTargetId)
+    ) {
+      const readAtMs = bound.userDisconnected ? nowMs : drop.droppedAtMs + UNREACHABLE_FLOOR_MS;
+      if (nowMs < readAtMs) noteDeadline(readAtMs);
+      else {
+        drop.savedChatsRead = true;
+        readBoundSavedChats = true;
+      }
     }
   }
   const scopedMachineIds = new Set([
@@ -3998,7 +4017,7 @@ function applyReachability(): void {
   // A machine whose rows just dimmed may be an ADE Cloud computer that fell
   // asleep: its saved chats take over its rows now, not at the next snapshot
   // (ADE Web's relay can keep the connection up, so none may come).
-  if (dimmed && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
+  if ((dimmed || readBoundSavedChats) && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
 
   publishCloudConnectionStates();
   if (runtime.graceTimer) {
@@ -4579,7 +4598,7 @@ function publishCloudConnectionStates(): void {
       asleepCloudIds.add(id);
     }
   }
-  noteCloudConnectionStates(runtime.connections, asleepCloudIds);
+  noteCloudConnectionStates(runtime.connections, asleepCloudIds, connectionSnapshotSeen);
 }
 
 /** Forgets every per-machine record. Used by teardown and by scope changes. */

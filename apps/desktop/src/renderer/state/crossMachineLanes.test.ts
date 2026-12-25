@@ -499,7 +499,9 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
   it.each([
     { name: "while its relay stays connected", dropped: null, TARGET: "target-relay", startsAt: "2027-01-01T10:00:00Z" },
     { name: "and its connection drops", dropped: "connecting", TARGET: "target-drops", startsAt: "2027-01-01T12:00:00Z" },
-  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, TARGET, startsAt }) => {
+    { name: "and the window hides before the read", dropped: "connecting", hides: true, TARGET: "target-hides", startsAt: "2027-01-01T14:00:00Z" },
+    { name: "and the account never calls it asleep", dropped: "disconnected", unlisted: true, TARGET: "target-unlisted", startsAt: "2027-01-01T16:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, TARGET, startsAt }) => {
     vi.useFakeTimers({ now: new Date(startsAt) });
     const connection = (state: string, connectedAt: string) => ({
       connections: [{
@@ -561,12 +563,24 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(savedCopies()).toBeUndefined();
 
-    boxState = "asleep";
+    boxState = unlisted ? "deleting" : "asleep";
     if (dropped) emit(connection(dropped, "first"));
-    await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 12_000);
+    if (hides) {
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(savedCopies()).toBeUndefined();
+      visibility.mockRestore();
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    // With no word of sleep, its rows wait out a short drop first.
+    if (unlisted) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(savedCopies()).toBeUndefined();
+    }
+    await vi.advanceTimersByTimeAsync(dropped ? (unlisted ? 12_000 : 2_000) : 12_000);
     expect(machineOnline(TARGET)).toBe(false);
     expect(savedCopies()).toEqual(["chat-1"]);
-    expect(commentHeldAtRead).toBe(true);
+    expect(commentHeldAtRead).toBe(!unlisted);
 
     boxState = "running";
     emit(connection("connected", "second"));
