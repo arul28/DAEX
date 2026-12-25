@@ -363,16 +363,16 @@ struct LeadAvatarDraft: Equatable {
   /// generated avatars, while preserving any newer picks tapped during the save.
   mutating func markSaved(_ edits: LeadAvatarDraft, saved: SessionLeadConfig) {
     base = saved
-    if spec == edits.spec {
+    if !pickedSpec || spec == edits.spec {
       pickedSpec = false
       spec = resolveLeadAvatarSpec(saved, seed: seed)
     }
-    if colorHex == edits.colorHex && eyeColorHex == edits.eyeColorHex {
+    if !pickedColor || (colorHex == edits.colorHex && eyeColorHex == edits.eyeColorHex) {
       pickedColor = false
       colorHex = saved.avatar.color
       eyeColorHex = saved.avatar.eyeColor
     }
-    if material == edits.material {
+    if !pickedMaterial || material == edits.material {
       pickedMaterial = false
       material = saved.avatar.material
     }
@@ -400,6 +400,8 @@ struct WorkLeadEditorFields: View {
   let seed: String
   @Binding var draft: LeadAvatarDraft
   var isGenerating: Bool = false
+  /// False while a save or demote is in flight so Regenerate cannot race it.
+  var canRegenerate: Bool = true
   /// A shape, color or finish was just picked.
   let onPick: () -> Void
   /// Nil when the machine cannot make avatars.
@@ -416,12 +418,14 @@ struct WorkLeadEditorFields: View {
     seed: String,
     draft: Binding<LeadAvatarDraft>,
     isGenerating: Bool = false,
+    canRegenerate: Bool = true,
     onPick: @escaping () -> Void,
     onRegenerate: (() -> Void)? = nil
   ) {
     self.seed = seed
     self._draft = draft
     self.isGenerating = isGenerating
+    self.canRegenerate = canRegenerate
     self.onPick = onPick
     self.onRegenerate = onRegenerate
     let initialHex = normalizeLeadHexColor(draft.wrappedValue.colorHex)
@@ -517,7 +521,7 @@ struct WorkLeadEditorFields: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(ADEColor.accent)
-            .disabled(isGenerating)
+            .disabled(isGenerating || !canRegenerate)
 
             if isGenerating {
               Text("Drawing in background… You can close this.")
@@ -733,10 +737,6 @@ struct WorkLeadCustomizeSheet: View {
   let session: TerminalSessionSummary
   /// Something about the Lead changed: the caller's list reads it again.
   let onChanged: @MainActor () async -> Void
-  /// Observes remote fleet roster updates for this Lead directly so background
-  /// avatar drawings on non-focused machines clear `isGenerating` live while
-  /// skipping saved-copy Cloud projects (which omit `lead`).
-  private let fleetLeadPublisher: AnyPublisher<SessionLeadConfig?, Never>
 
   @State private var draft: LeadAvatarDraft
   /// Last authoritative config observed from the host (save/generate reply or
@@ -754,19 +754,6 @@ struct WorkLeadCustomizeSheet: View {
     let initial = service?.currentLead(sessionId: session.id) ?? session.lead
     _draft = State(initialValue: LeadAvatarDraft(lead: initial, seed: leadAvatarSeed(title: session.title, sessionId: session.id)))
     _lastSyncedLead = State(initialValue: initial)
-    if let service, let fleet = service.machineFleet {
-      let sessionId = session.id
-      self.fleetLeadPublisher = fleet.$machines
-        .map { [weak service] machines -> SessionLeadConfig? in
-          guard case .listed(let lead) = service?.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
-          else { return nil }
-          return lead
-        }
-        .removeDuplicates()
-        .eraseToAnyPublisher()
-    } else {
-      self.fleetLeadPublisher = Empty(completeImmediately: true).eraseToAnyPublisher()
-    }
   }
 
   /// The Lead as it is now in SyncService's local DB or live fleet/hub roster.
@@ -774,12 +761,16 @@ struct WorkLeadCustomizeSheet: View {
     syncService.currentLead(sessionId: session.id)
   }
 
-  private func save() {
-    guard !saving else { return }
+  @MainActor
+  private func save(clearingError: Bool = true) {
+    // Never race an in-flight `regenerate()` (which draws a fresh `definition`
+    // on the host) or `demote()`: any picks made while `regenerate()` is
+    // running stay in `draft` and flush cleanly once `adoptGenerated` lands.
+    guard !saving, !requesting, !demoting else { return }
     saving = true
     Task {
       // One save at a time, so quick taps land in order and the last one wins.
-      while draft.hasPicks {
+      while draft.hasPicks && !requesting && !demoting {
         if let live = liveLead, live != lastSyncedLead {
           lastSyncedLead = live
           draft.follow(live)
@@ -790,7 +781,9 @@ struct WorkLeadCustomizeSheet: View {
           let saved = try await syncService.setSessionLead(sessionId: session.id, lead: config) ?? config
           lastSyncedLead = saved
           draft.markSaved(edits, saved: saved)
-          errorMessage = nil
+          if clearingError {
+            errorMessage = nil
+          }
         } catch {
           ADEHaptics.error()
           errorMessage = error.localizedDescription
@@ -806,28 +799,40 @@ struct WorkLeadCustomizeSheet: View {
     }
   }
 
+  @MainActor
   private func regenerate() {
-    guard !requesting else { return }
+    guard !requesting, !saving, !demoting else { return }
     requesting = true
     errorMessage = nil
     let requested = draft
     // Not tied to the view: closing the sheet leaves the machine drawing.
     Task {
+      var didSucceed = false
       do {
         let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
         lastSyncedLead = made
         draft.adoptGenerated(made, for: requested)
+        didSucceed = true
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
       }
       requesting = false
-      await onChanged()
+      if draft.hasPicks && !demoting {
+        // Flush any color/finish picks tapped while the host was drawing,
+        // even if generation failed, so user edits are never stranded.
+        // Preserve a generation failure banner when flushing picks succeeds.
+        save(clearingError: didSucceed)
+      } else {
+        await onChanged()
+      }
     }
   }
 
+  @MainActor
   private func demote() {
+    guard !demoting, !saving, !requesting else { return }
     demoting = true
     errorMessage = nil
     Task {
@@ -857,19 +862,20 @@ struct WorkLeadCustomizeSheet: View {
               draft: $draft,
               // Also while a drawing asked for before this sheet opened runs.
               isGenerating: requesting || effectiveLead?.avatar.generating == true,
-              onPick: save,
-              onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? regenerate : nil
+              canRegenerate: !saving && !demoting,
+              onPick: { save() },
+              onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? { regenerate() } : nil
             )
           }
 
-          Button(role: .destructive, action: demote) {
+          Button(role: .destructive, action: { demote() }) {
             Label(demoting ? "Demoting…" : "Demote to chat", systemImage: "arrow.down.circle")
               .frame(maxWidth: .infinity)
               .padding(.vertical, 10)
           }
           .buttonStyle(.bordered)
           .tint(ADEColor.danger)
-          .disabled(demoting)
+          .disabled(demoting || saving || requesting)
         }
         .padding(16)
       }
@@ -929,10 +935,28 @@ struct WorkLeadCustomizeSheet: View {
         lastSyncedLead = now
         draft.follow(now)
       }
-      .onReceive(fleetLeadPublisher) { now in
-        guard let now, now != lastSyncedLead, !saving, !requesting else { return }
-        lastSyncedLead = now
-        draft.follow(now)
+      // Observe remote fleet updates via `.task(id:)` instead of constructing a
+      // Combine publisher inside `init` so parent `.sheet` re-evaluations never
+      // tear down and rebuild subscriptions or reset deduplication. Include
+      // fleet attachment so watching starts if `machineFleet` attaches after open.
+      .task(id: "\(session.id)|\(syncService.machineFleet == nil)") {
+        guard let fleet = syncService.machineFleet else { return }
+        let sessionId = session.id
+        var lastObserved: SessionLeadConfig?
+        var hasObserved = false
+        for await machines in fleet.$machines.values {
+          var found: SessionLeadConfig?
+          if case .listed(let lead) = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines) {
+            found = lead
+          }
+          if hasObserved && found == lastObserved { continue }
+          hasObserved = true
+          lastObserved = found
+          if let now = found, now != lastSyncedLead, !saving, !requesting {
+            lastSyncedLead = now
+            draft.follow(now)
+          }
+        }
       }
     }
   }

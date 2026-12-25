@@ -1,3 +1,4 @@
+import { oneLine } from "./ansiStrip";
 import { BRAND } from "./brand";
 import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest } from "./types/chat";
 import { isUserOnlyConsentCard } from "./types/macDesktop";
@@ -20,7 +21,7 @@ const MAX_OPTION_CHARS = 200;
 const MAX_OPTIONS = 12;
 
 function clip(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = oneLine(text);
   return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
 }
 
@@ -52,7 +53,7 @@ export function describePendingInputForAgent(sessionId: string, request: Pending
   const item = isCommandId(sessionId) ? commandFlag("--item", itemId) : null;
   const base = `ade chat respond ${sessionId} ${item}`;
   const heading = clip(request.title?.trim() || request.description?.trim() || "Input requested", MAX_QUESTION_CHARS);
-  const lines: string[] = [`Item ${itemId} (${request.kind}): ${heading}`];
+  const lines: string[] = [`Item ${oneLine(itemId)} (${oneLine(request.kind)}): ${heading}`];
   const answerable = pendingInputIsAnswerable(request);
   const questions = request.questions ?? [];
 
@@ -186,32 +187,34 @@ export function resolvePendingInputResponse(
   } else if (requests.length > 1) {
     throw new Error(
       `Chat ${sessionId} has ${requests.length} pending inputs; pick one with --item <id>:\n`
-      + requests.map((entry) => `  ${pendingInputItemId(entry)}  ${entry.kind}  ${entry.title ?? entry.description ?? ""}`.trimEnd()).join("\n"),
+      + requests.map((entry) => `  ${[pendingInputItemId(entry), entry.kind, entry.title ?? entry.description ?? ""].map(oneLine).join("  ")}`.trimEnd()).join("\n"),
     );
   } else {
     request = requests[0] ?? null;
   }
   if (requestedItemId && !request && listed && requests.length > 0) {
     throw new Error(
-      `Chat ${sessionId} has no pending input ${requestedItemId}. Pending: ${requests.map(pendingInputItemId).join(", ")}`,
+      `Chat ${sessionId} has no pending input ${oneLine(requestedItemId)}. Pending: ${requests.map((entry) => oneLine(pendingInputItemId(entry))).join(", ")}`,
     );
   }
   const itemId = request ? pendingInputItemId(request) : requestedItemId!;
+  // Another computer can send the card: its ids and text are printed on one line.
+  const shownId = oneLine(itemId);
   const answerable = request ? pendingInputIsAnswerable(request) : true;
   const questions = request?.questions ?? [];
   const picksOrAnswers = optionArgs.length > 0 || answerArgs.length > 0;
   if (picksOrAnswers && !request) {
-    throw new Error(`Could not read input ${itemId} on chat ${sessionId} to match --option/--answer; use --answers-json or --text.`);
+    throw new Error(`Could not read input ${shownId} on chat ${sessionId} to match --option/--answer; use --answers-json or --text.`);
   }
   const cardOptions = approvalCardOptions(request);
   if (picksOrAnswers && !answerable && (answerArgs.length > 0 || cardOptions.length === 0)) {
-    throw new Error(`Input ${itemId} is an approval, not a question: use --approve, --approve-session, or --deny.`);
+    throw new Error(`Input ${shownId} is an approval, not a question: use --approve, --approve-session, or --deny.`);
   }
   // A pick is itself a decision: beside --deny or --cancel it could only
   // contradict it, and some hosts read the pick first.
   if (!answerable && (optionArgs.length > 0 || flags.answersJson !== undefined)
     && (flags.decision === "decline" || flags.decision === "cancel")) {
-    throw new Error(`Input ${itemId}: --option and --answers-json pick an answer; use --deny or --cancel on its own.`);
+    throw new Error(`Input ${shownId}: --option and --answers-json pick an answer; use --deny or --cancel on its own.`);
   }
   let decision: AgentChatApprovalDecision;
   if (flags.decision) {
@@ -220,7 +223,7 @@ export function resolvePendingInputResponse(
     decision = "accept";
   } else {
     throw new Error(
-      `Input ${itemId} is an approval (${request?.title ?? request?.description ?? request?.kind}): add --approve, --approve-session, or --deny.`,
+      `Input ${shownId} is an approval (${oneLine(request?.title ?? request?.description ?? request?.kind ?? "")}): add --approve, --approve-session, or --deny.`,
     );
   }
 
@@ -228,7 +231,7 @@ export function resolvePendingInputResponse(
   const notesById: Record<string, string> = Object.create(null);
   let selection: string[] = [];
   const describeOptions = (options: readonly { label: string }[]): string =>
-    options.map((option, index) => `${index + 1}) ${option.label}`).join(", ");
+    options.map((option, index) => `${index + 1}) ${oneLine(option.label)}`).join(", ");
   const applyValue = (questionIndex: number, raw: string, mustMatch: boolean): void => {
     const question = questions[questionIndex];
     const options = question ? optionsForQuestion(request, question, questionIndex) : request?.options ?? [];
@@ -256,7 +259,7 @@ export function resolvePendingInputResponse(
     const value = spec.slice(separator + 1);
     const questionIndex = /^\d+$/.test(key) ? Number(key) - 1 : questions.findIndex((question) => question.id === key);
     if (questionIndex < 0 || questionIndex >= Math.max(questions.length, 1)) {
-      throw new Error(`--answer ${key}: input ${itemId} has ${questions.length} question(s); number them from 1 or use a question id.`);
+      throw new Error(`--answer ${key}: input ${shownId} has ${questions.length} question(s); number them from 1 or use a question id.`);
     }
     applyValue(questionIndex, value, false);
   }

@@ -42,7 +42,8 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
   if (isWindowsPlatform(options.platform)) {
     return quoteWindowsArg(arg);
   }
-  if (/^[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
+  // zsh, the macOS shell, reads a leading `=` as a program to look up (`=ls`).
+  if (/^(?!=)[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
   if (/[\n\r\t\v\f]/.test(arg)) {
     const escaped = arg
       .replace(/\\/g, "\\\\")
@@ -58,6 +59,16 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
 }
 
 /**
+ * One word of a command that is printed for a person or an agent to run: bare
+ * when no shell on `platform` acts on it, so a plain command reads as typed. A
+ * `\` separates folders on Windows only; a POSIX shell takes it off.
+ */
+export function quotePrintedWord(word: string, platform: ShellPlatform = currentShellPlatform()): string {
+  const plain = isWindowsPlatform(platform) ? /^(?!=)[\w@%+=:,./\\-]+$/ : /^(?!=)[\w@%+=:,./-]+$/;
+  return plain.test(word) ? word : quoteShellArg(word, { platform });
+}
+
+/**
  * An id that goes into a suggested command as it is. It can come from another
  * computer, and a person or an agent pastes the command into a shell this app
  * does not know: no spaces or quotes, nothing a shell acts on, and never a
@@ -69,17 +80,28 @@ export function isCommandId(value: string): boolean {
   return COMMAND_ID.test(value);
 }
 
-/** Characters cmd.exe or PowerShell acts on, even inside quotes of the other one. */
-const WINDOWS_SHELL_SYNTAX = /[&|<>^%$`"'();!{}\r\n]/;
+/**
+ * The values cmd.exe and PowerShell both read as they are, bare or (with a
+ * space) in double quotes: letters and digits of any script, and the marks of
+ * ids, names and paths. The list names what is safe, because what is not goes
+ * on: PowerShell splits a bare `a,b` in two arguments, starts a comment at `#`
+ * and a splat at `@`, and ends a string at the typographic quotes “ ” „; cmd.exe
+ * splits a batch file's arguments at `=`.
+ */
+const WINDOWS_PLAIN_VALUE = /^[\p{L}\p{N}_.\\/][\p{L}\p{M}\p{N}_.:@+~\\/ -]*$/u;
+
+/** A terminal acts on these before any shell quoting counts. */
+const CONTROL_CHARACTER = /\p{Cc}/u;
 
 /**
  * `flag value` for a command a person or an agent runs, or null when nothing
- * makes the value safe: it would read as a flag, or it needs quotes on Windows,
- * where the shell is not known and cmd.exe and PowerShell quote in different ways.
+ * makes the value safe: it would read as a flag, it holds a control character,
+ * or it is no plain value on Windows, where the shell is not known and cmd.exe
+ * and PowerShell quote in different ways.
  */
 export function commandFlag(flag: string, value: string, platform: ShellPlatform = currentShellPlatform()): string | null {
-  if (!value || value.startsWith("-")) return null;
-  if (isWindowsPlatform(platform) && WINDOWS_SHELL_SYNTAX.test(value)) return null;
+  if (!value || value.startsWith("-") || CONTROL_CHARACTER.test(value)) return null;
+  if (isWindowsPlatform(platform) && !WINDOWS_PLAIN_VALUE.test(value)) return null;
   return `${flag} ${isWindowsPlatform(platform) ? quoteWindowsArg(value) : quoteTypedPosixArg(value)}`;
 }
 

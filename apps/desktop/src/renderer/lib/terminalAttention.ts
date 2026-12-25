@@ -353,6 +353,17 @@ export function sessionFilingBucket(
 }
 
 /**
+ * Whether a row files on the Settled shelf. A pin outranks settling, as it
+ * does for a lane: a pinned chat stays up in the active run.
+ */
+export function filesAsSettled(
+  bucket: SessionFilingBucket | null | undefined,
+  session: Pick<TerminalSessionSummary, "pinned">,
+): boolean {
+  return bucket === "settled" && !session.pinned;
+}
+
+/**
  * Resolve relationship-aware filing without changing a child session's real
  * runtime state. A non-chat helper attached to a settled or snoozed chat files
  * with its parent unless it currently needs the user's attention.

@@ -298,6 +298,17 @@ describe("copilot chat runtime", () => {
     await expect(denyFallbackChat.ask({ kind: "shell", toolName: "zsh", fullCommandText: "echo hi" })).resolves.toMatchObject({
       kind: "reject",
     });
+    // Nor does it wait for a card when the policy's allow does not count: a sandbox bypass, the organization's own rule, a write in plan mode.
+    const denyFallbackPlan = await openCopilotChat("plan", {
+      permissionPolicy: { allowedTools: ["bash", "shell"], fallback: "deny" },
+    });
+    const refused = await Promise.all([
+      denyFallbackChat.ask({ kind: "shell", toolName: "bash", fullCommandText: "echo hi", requestSandboxBypass: true }),
+      denyFallbackChat.ask({ kind: "shell", toolName: "bash", fullCommandText: "echo hi", managedApprovalRequired: true }),
+      denyFallbackPlan.ask({ kind: "shell", fullCommandText: "npm test" }),
+    ]);
+    expect(refused.map((answer) => answer.kind)).toEqual(["reject", "reject", "reject"]);
+    await expect(denyFallbackPlan.ask({ kind: "shell", fullCommandText: "git status" })).resolves.toMatchObject({ kind: "approve-once" });
   });
 
   // Who answered decides whether Copilot records the decision as the

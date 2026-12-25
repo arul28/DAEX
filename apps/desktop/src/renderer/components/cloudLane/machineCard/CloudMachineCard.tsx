@@ -252,7 +252,7 @@ export type CloudMachineCardActions = {
   onKeep?: () => void;
   onDeleteAnyway?: () => void;
   onDeleteLane?: () => void;
-  /** Override for the footer delete button label (defaults to "Delete lane"; borrowed runners say "Delete runner"). */
+  /** Override for the footer delete button label (defaults to "Delete lane"). */
   deleteLabel?: string;
   onFree?: () => void;
   onCloudPage: () => void;

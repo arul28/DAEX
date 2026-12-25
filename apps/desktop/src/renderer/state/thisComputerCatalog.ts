@@ -36,6 +36,7 @@ function sameFolders(a: readonly RecentProjectSummary[], b: readonly RecentProje
       && (folder.gitOriginUrl ?? null) === (other.gitOriginUrl ?? null)
       && folder.isMain === other.isMain
       && folder.holdsCto === other.holdsCto
+      && folder.folderState === other.folderState
       && folder.worktreeOf?.rootPath === other.worktreeOf?.rootPath;
   });
 }
@@ -221,6 +222,8 @@ function withCatalogFacts(recent: RecentProjectSummary, folder: RecentProjectSum
     ...(!recent.worktreeOf && folder.worktreeOf ? { worktreeOf: folder.worktreeOf } : {}),
     ...(!recent.isMain && folder.isMain ? { isMain: true } : {}),
     ...(!recent.holdsCto && folder.holdsCto ? { holdsCto: true } : {}),
+    // Not for a folder the recents found deleted: that is the newer answer.
+    ...(recent.exists && !recent.folderState && folder.folderState ? { folderState: folder.folderState } : {}),
   };
   return Object.keys(missing).length > 0 ? { ...recent, ...missing } : recent;
 }

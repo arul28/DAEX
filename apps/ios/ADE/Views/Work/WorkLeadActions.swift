@@ -44,7 +44,7 @@ extension SyncService {
       sessionId: sessionId,
       focusedMachineKey: focusedMachineKey,
       machines: machines,
-      copy: copy
+      copy: copy.flatMap { mayHaveMovedToAnotherCloudComputer($0) ? nil : $0 }
     )
   }
 
@@ -56,7 +56,8 @@ extension SyncService {
   /// A folder copied with its `.ade` has threads with the same ids, and the
   /// first row of an id wins: the rows of the Lead's own copy come first, and
   /// each row says which copy it is of, so the delete never takes the threads
-  /// of another copy.
+  /// of another copy. A resting DAEX Cloud computer's saved copies stay last: a
+  /// thread that moved to a new computer has its live row there.
   func leadDeleteCandidateSessions(
     of lead: TerminalSessionSummary,
     additional: [TerminalSessionSummary]
@@ -89,7 +90,7 @@ extension SyncService {
     if let home = leadHomeOutsideOpenProject(lead) {
       let projects = home.machineKey == focusedMachineKey
         ? rosterProjectsIncludingOlderChats
-        : others.first { $0.machineKey == home.machineKey }?.projects ?? []
+        : others.first { $0.machineKey == home.machineKey && !$0.usesSavedProjects }?.projects ?? []
       append(projects: projects.filter { $0.projectId == home.projectId }, machineKey: home.machineKey)
     }
     for row in additional where seen.insert(row.id).inserted { result.append(row) }
@@ -141,12 +142,14 @@ extension SyncService {
     let borrowedByLead = cloudBorrowedInstances(deletingChats: [lead.id], keepsSubagents: true)
     let ownIds = Set(borrowedByLead.map(\.id))
     let borrowedByAll = cloudBorrowedInstances(deletingChats: Set(threads.map(\.id) + [lead.id]))
+    let leadRest = cloudSessionRest(for: lead)
     return WorkLeadDeletePlan(
       lead: lead,
       threads: threads,
       threadCount: count,
       cloudCount: Set(cloudKeys).count,
-      leadComputerGone: cloudSessionRest(for: lead) == .deleted,
+      leadComputerGone: leadRest == .deleted,
+      leadComputerAsleep: leadRest == .asleep,
       deletedThreadIds: deletedThreadIds,
       borrowedByLead: borrowedByLead,
       borrowedByThreads: borrowedByAll.filter { !ownIds.contains($0.id) }
@@ -250,6 +253,9 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
   /// True when the Lead's own DAEX Cloud computer is gone (saved copies only):
   /// server deletion cascades to all saved threads and cannot be undone.
   var leadComputerGone: Bool = false
+  /// True when the Lead's own DAEX Cloud computer is asleep: choosing "Delete
+  /// Lead, keep threads" wakes that computer so its threads can be preserved.
+  var leadComputerAsleep: Bool = false
   /// Managed threads whose own DAEX Cloud computer is already deleted (saved
   /// copies only): deleting threads permanently destroys these copies.
   var deletedThreadIds: Set<String> = []
@@ -291,7 +297,10 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
     case (true, false): stayComputers = "their own computers"
     case (true, true): stayComputers = "their own live computers"
     }
-    let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way."].compactMap { $0 }
+    let asleepNote: String? = leadComputerAsleep
+      ? "Keeping threads will wake this Lead’s sleeping \(Brand.cloudName) computer."
+      : nil
+    let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way.", asleepNote].compactMap { $0 }
     return parts.joined(separator: " ")
   }
 }

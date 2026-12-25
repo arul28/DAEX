@@ -1,7 +1,13 @@
 import type { TerminalSessionSummary } from "../../../shared/types";
 import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
 import type { SessionFilingBucket } from "../../lib/terminalAttention";
-import { summarizeLaneFocus, type WorkLaneFocus } from "./workLaneFocus";
+import {
+  buildLaneFocusRows,
+  summarizeLaneFocus,
+  type LaneFocusRows,
+  type LaneFocusRowsArgs,
+  type WorkLaneFocus,
+} from "./workLaneFocus";
 
 export { parseIsoTimestampCached };
 
@@ -31,20 +37,87 @@ export function lastActivityMsForSessions(
 
 type SummarizeLaneFocusArgs = Parameters<typeof summarizeLaneFocus>[0];
 
-type CachedLaneFocusEntry = {
+type CachedLaneFingerprint = {
   filingBuckets: ReadonlyMap<string, SessionFilingBucket>;
   laneWaiting: boolean;
   seenAtBySessionId: Readonly<Record<string, string>>;
   nestedSessionIds: ReadonlySet<string>;
   busySubagentParentIds: ReadonlySet<string> | undefined;
-  launching: number;
   nowMs: number;
   buckets: Array<SessionFilingBucket | undefined>;
   seenAt: Array<string | undefined>;
   nested: boolean[];
   busyParent: boolean[];
+};
+
+type CachedLaneFocusEntry = CachedLaneFingerprint & {
+  launching: number;
   result: WorkLaneFocus;
 };
+
+type CachedLaneFocusRowsEntry = CachedLaneFingerprint & {
+  result: LaneFocusRows;
+};
+
+function laneFingerprintMatches(
+  cached: CachedLaneFingerprint,
+  args: LaneFocusRowsArgs & { nowMs: number },
+): boolean {
+  if (cached.laneWaiting !== args.laneWaiting || cached.nowMs !== args.nowMs) return false;
+  if (
+    cached.filingBuckets === args.filingBuckets
+    && cached.seenAtBySessionId === args.seenAtBySessionId
+    && cached.nestedSessionIds === args.nestedSessionIds
+    && cached.busySubagentParentIds === args.busySubagentParentIds
+  ) {
+    return true;
+  }
+  const sessions = args.sessions;
+  for (let i = 0; i < sessions.length; i += 1) {
+    const id = sessions[i]!.id;
+    if (
+      cached.buckets[i] !== args.filingBuckets.get(id)
+      || cached.seenAt[i] !== args.seenAtBySessionId[id]
+      || cached.nested[i] !== args.nestedSessionIds.has(id)
+      || cached.busyParent[i] !== (args.busySubagentParentIds?.has(id) ?? false)
+    ) {
+      return false;
+    }
+  }
+  cached.filingBuckets = args.filingBuckets;
+  cached.seenAtBySessionId = args.seenAtBySessionId;
+  cached.nestedSessionIds = args.nestedSessionIds;
+  cached.busySubagentParentIds = args.busySubagentParentIds;
+  return true;
+}
+
+function captureLaneFingerprint(args: LaneFocusRowsArgs & { nowMs: number }): CachedLaneFingerprint {
+  const sessions = args.sessions;
+  const len = sessions.length;
+  const buckets = new Array<SessionFilingBucket | undefined>(len);
+  const seenAt = new Array<string | undefined>(len);
+  const nested = new Array<boolean>(len);
+  const busyParent = new Array<boolean>(len);
+  for (let i = 0; i < len; i += 1) {
+    const id = sessions[i]!.id;
+    buckets[i] = args.filingBuckets.get(id);
+    seenAt[i] = args.seenAtBySessionId[id];
+    nested[i] = args.nestedSessionIds.has(id);
+    busyParent[i] = args.busySubagentParentIds?.has(id) ?? false;
+  }
+  return {
+    filingBuckets: args.filingBuckets,
+    laneWaiting: args.laneWaiting,
+    seenAtBySessionId: args.seenAtBySessionId,
+    nestedSessionIds: args.nestedSessionIds,
+    busySubagentParentIds: args.busySubagentParentIds,
+    nowMs: args.nowMs,
+    buckets,
+    seenAt,
+    nested,
+    busyParent,
+  };
+}
 
 const stableFilteredRosterCache = new WeakMap<
   readonly TerminalSessionSummary[],
@@ -91,6 +164,34 @@ export function filterRosterStable(
 }
 
 const laneFocusCache = new WeakMap<readonly TerminalSessionSummary[], CachedLaneFocusEntry>();
+const laneFocusRowsCache = new WeakMap<readonly TerminalSessionSummary[], CachedLaneFocusRowsEntry>();
+
+/**
+ * Per-lane WeakMap cache around `buildLaneFocusRows`, keyed by the lane's
+ * session-array reference. Shared by `summarizeLaneFocusCached` and
+ * `countDoneAgentSessions` so Working-shelf done counts reuse the already
+ * derived per-row focus states without re-running canonical state or stall
+ * checks on every tick.
+ */
+export function laneFocusRowsCached(args: LaneFocusRowsArgs): LaneFocusRows {
+  // Without an explicit clock, `buildLaneFocusRows` reads `Date.now()`; skip
+  // caching so wall-clock callers never see a stale deadline.
+  if (args.nowMs === undefined) return buildLaneFocusRows(args);
+
+  const argsWithNow = args as LaneFocusRowsArgs & { nowMs: number };
+  const sessions = args.sessions;
+  const cached = laneFocusRowsCache.get(sessions);
+  if (cached && laneFingerprintMatches(cached, argsWithNow)) {
+    return cached.result;
+  }
+
+  const result = buildLaneFocusRows(args);
+  laneFocusRowsCache.set(sessions, {
+    ...captureLaneFingerprint(argsWithNow),
+    result,
+  });
+  return result;
+}
 
 /**
  * Per-lane WeakMap cache around `summarizeLaneFocus`, keyed by the lane's
@@ -104,65 +205,19 @@ export function summarizeLaneFocusCached(args: SummarizeLaneFocusArgs): WorkLane
   // caching so wall-clock callers never see a stale deadline.
   if (args.nowMs === undefined) return summarizeLaneFocus(args);
 
+  const argsWithNow = args as SummarizeLaneFocusArgs & { nowMs: number };
   const sessions = args.sessions;
   const launching = args.launching ?? 0;
   const cached = laneFocusCache.get(sessions);
-  if (cached && cached.laneWaiting === args.laneWaiting && cached.launching === launching && cached.nowMs === args.nowMs) {
-    if (
-      cached.filingBuckets === args.filingBuckets
-      && cached.seenAtBySessionId === args.seenAtBySessionId
-      && cached.nestedSessionIds === args.nestedSessionIds
-      && cached.busySubagentParentIds === args.busySubagentParentIds
-    ) {
-      return cached.result;
-    }
-    let unchanged = true;
-    for (let i = 0; i < sessions.length; i += 1) {
-      const id = sessions[i]!.id;
-      if (
-        cached.buckets[i] !== args.filingBuckets.get(id)
-        || cached.seenAt[i] !== args.seenAtBySessionId[id]
-        || cached.nested[i] !== args.nestedSessionIds.has(id)
-        || cached.busyParent[i] !== (args.busySubagentParentIds?.has(id) ?? false)
-      ) {
-        unchanged = false;
-        break;
-      }
-    }
-    if (unchanged) {
-      cached.filingBuckets = args.filingBuckets;
-      cached.seenAtBySessionId = args.seenAtBySessionId;
-      cached.nestedSessionIds = args.nestedSessionIds;
-      cached.busySubagentParentIds = args.busySubagentParentIds;
-      return cached.result;
-    }
+  if (cached && cached.launching === launching && laneFingerprintMatches(cached, argsWithNow)) {
+    return cached.result;
   }
 
-  const result = summarizeLaneFocus(args);
-  const len = sessions.length;
-  const buckets = new Array<SessionFilingBucket | undefined>(len);
-  const seenAt = new Array<string | undefined>(len);
-  const nested = new Array<boolean>(len);
-  const busyParent = new Array<boolean>(len);
-  for (let i = 0; i < len; i += 1) {
-    const id = sessions[i]!.id;
-    buckets[i] = args.filingBuckets.get(id);
-    seenAt[i] = args.seenAtBySessionId[id];
-    nested[i] = args.nestedSessionIds.has(id);
-    busyParent[i] = args.busySubagentParentIds?.has(id) ?? false;
-  }
+  const laneRows = args.laneRows ?? laneFocusRowsCached(args);
+  const result = summarizeLaneFocus({ ...args, laneRows });
   laneFocusCache.set(sessions, {
-    filingBuckets: args.filingBuckets,
-    laneWaiting: args.laneWaiting,
-    seenAtBySessionId: args.seenAtBySessionId,
-    nestedSessionIds: args.nestedSessionIds,
-    busySubagentParentIds: args.busySubagentParentIds,
+    ...captureLaneFingerprint(argsWithNow),
     launching,
-    nowMs: args.nowMs,
-    buckets,
-    seenAt,
-    nested,
-    busyParent,
     result,
   });
   return result;

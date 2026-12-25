@@ -2909,14 +2909,16 @@ final class DatabaseService {
   }
 
   /// Roll one row's `lead_json` back to `previous`, only while it still holds `written`.
+  /// Returns `true` if a row matched `written` and was updated, `false` when the CAS skipped.
+  @discardableResult
   func restoreSessionLead(
     sessionId: String,
     to previous: SessionLeadConfig?,
     ifStill written: SessionLeadConfig?
-  ) throws {
+  ) throws -> Bool {
     let previousJson = SessionLeadConfigCoding.encode(previous)
     let writtenJson = SessionLeadConfigCoding.encode(written)
-    try withLock {
+    return try withLock {
       let changed = try execute(
         "update terminal_sessions set lead_json = ? where id = ? and lead_json is ?"
       ) { statement in
@@ -2934,7 +2936,9 @@ final class DatabaseService {
       }
       if changed > 0 {
         notifyDidChange(touchedTables: ["terminal_sessions"])
+        return true
       }
+      return false
     }
   }
 

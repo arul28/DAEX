@@ -23,7 +23,7 @@ import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
 import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
-import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
+import { borrowedLead } from "./borrowedLead";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
@@ -464,7 +464,7 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
   const runnerWarning = borrowedRunnersWarningForLanes([row.laneId], "lane", row.sessions);
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
-    message: withBorrowedLead(
+    message: borrowedLead(
       runnerWarning,
       row.kept
         ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`

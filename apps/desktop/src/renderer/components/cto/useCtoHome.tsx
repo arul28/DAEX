@@ -8,9 +8,8 @@ import { originUrlForBinding } from "../lanes/laneMachines";
 import { localOriginOf } from "../projects/accountProjectCopies";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
 import { rememberCtoHomeResolution } from "../../state/ctoHome";
-import { useActiveRepositoryCopies } from "../../state/repositoryScope";
-import { pickCtoCheckout } from "../../../shared/crossMachineHandoff";
-import { machineIdOfSlot } from "../../../shared/machineIdentity";
+import { useActiveRepositoryTab } from "../../state/repositoryScope";
+import { useCtoFolders } from "../../state/useRepositoryCopies";
 import {
   ctoHomeRecordFor,
   ctoHomeStorageKeys,
@@ -19,6 +18,7 @@ import {
   readLocalCtoHome,
   resolveCtoHomeMachine,
   STILL_IDENTIFYING_THIS_COMPUTER,
+  withCtoFolder,
   type CtoHomeMachineRecord,
 } from "./ctoHomeMachine";
 import { ctoHomeCloudInstanceId } from "../../../shared/ctoHomeMachine";
@@ -106,7 +106,7 @@ function useRepoOrigin(binding: OpenProjectBinding | null): { loaded: boolean; o
 export function useCtoHome(active: boolean, readOnly = false): CtoHomeState {
   const binding = useAppStore((state) => state.projectBinding);
   const scopeKey = useAppStore(selectActiveProjectStateKey);
-  const { machines, thisMachineDeviceName, settled } = useProjectMachines(active);
+  const { machines: projectMachines, thisMachineDeviceName, settled } = useProjectMachines(active);
   const { loaded: originLoaded, origin } = useRepoOrigin(binding);
   const keys = useMemo(
     () => ctoHomeStorageKeys({ gitOriginUrl: origin, binding }),
@@ -170,21 +170,18 @@ export function useCtoHome(active: boolean, readOnly = false): CtoHomeState {
 
   // The home is a computer, and it can hold two folders of this repository:
   // the CTO's own folder there answers, whichever folder the tab has open.
-  const copies = useActiveRepositoryCopies(active);
-  const ctoFolderPin = useCallback((machine: ProjectMachine): OpenProjectBinding | null => {
-    const machineId = machineIdOfSlot(machine.machineId);
-    return pickCtoCheckout(copies.filter((copy) => copy.machineId === machineId && copy.address))?.address ?? machine.pin;
-  }, [copies]);
-  const home = useMemo(() => {
-    const machine = stored.record ? resolveCtoHomeMachine(stored.record, machines) : null;
-    if (!machine?.pin) return machine;
-    const folder = ctoFolderPin(machine);
-    return folder?.key === machine.pin.key ? machine : { ...machine, pin: folder };
-  }, [ctoFolderPin, machines, stored.record]);
+  const folders = useCtoFolders(useActiveRepositoryTab(), active);
+  const machines = useMemo(() => projectMachines.map((machine) => withCtoFolder(machine, folders)), [folders, projectMachines]);
+  const home = useMemo(
+    () => (stored.record ? resolveCtoHomeMachine(stored.record, machines) : null),
+    [machines, stored.record],
+  );
   const choose = useCallback(async (
-    machine: ProjectMachine,
+    picked: ProjectMachine,
     options?: { cloudInstanceId?: string | null },
   ): Promise<CtoAdoptAccountCopyResult | null> => {
+    // The folder list can be newer than the row that was picked.
+    const machine = withCtoFolder(picked, folders);
     // This computer is recorded by its account device id; without it no other
     // machine could ever find the CTO here, so the choice waits for it.
     if (machine.isThisMachine && !machine.deviceId) throw new Error(STILL_IDENTIFYING_THIS_COMPUTER);
@@ -213,14 +210,14 @@ export function useCtoHome(active: boolean, readOnly = false): CtoHomeState {
           sessionId: null,
         }
         : null;
-      adopted = await adopt({ home: record, ...(fromHome ? { fromHome } : {}) }, ctoFolderPin(machine)).catch(() => null);
+      adopted = await adopt({ home: record, ...(fromHome ? { fromHome } : {}) }, machine.pin).catch(() => null);
     }
     if (readGeneration.current === chooseGen) {
       setStored({ key: storeKey, loaded: true, record, localOnly: !synced });
     }
     return adopted;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctoFolderPin, keys.accountScope, keys.localKey, storeKey, stored.record, thisMachineDeviceName, binding?.key]);
+  }, [folders, keys.accountScope, keys.localKey, storeKey, stored.record, thisMachineDeviceName, binding?.key]);
 
   const state = useMemo<Omit<CtoHomeState, "choose">>(() => {
     const base = {

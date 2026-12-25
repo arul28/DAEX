@@ -232,6 +232,7 @@ import {
   parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
 import type { AgentMachineBridge, MachineCallRequest } from "./services/account/agentMachineBridge";
+import { errorMessage } from "./services/account/machineBridge";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
 import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
 import { mayDeleteRemoteWorkCopy, parentSessionLookup, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
@@ -463,7 +464,7 @@ export type MultiProjectRpcHandlerOptions = {
   crossScopeChats?: Pick<
     CrossScopeChats,
     "rememberLocalCaller" | "recordRemoteChild" | "acceptRemoteWake" | "locateChat"
-  > & Partial<Pick<CrossScopeChats, "findChat">> | null;
+  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince">> | null;
   projectRegistry?: ProjectRegistry;
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
@@ -2220,8 +2221,8 @@ async function sameRepositoryCheckout(records: readonly ProjectRecord[], identit
     return Boolean(theirs) && sameRepositoryOnThisComputer(theirs, identity, accountUserId);
   });
   if (checkouts.length === 0) return undefined;
-  const presence = await readProjectFolderPresence(checkouts);
-  const picked = pickLiveCheckout(checkouts.map((record, index) => ({ ...record, exists: presence[index] })));
+  const marks = await readProjectFolderMarks(checkouts);
+  const picked = pickLiveCheckout(checkouts.map((record, index) => ({ ...record, ...marks[index] })));
   return records.find((record) => record.projectId === picked?.projectId);
 }
 
@@ -5607,6 +5608,7 @@ export function createMultiProjectRpcRequestHandler(
       }
       // The caller's chat is this connection's own claim, exactly the trust
       // every local `ade` call already carries; never a request field.
+      const requestedAt = Date.now();
       const requester = callerChatSessionId();
       let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
       // Deleting a copy by its id goes there as its owner's own release, so
@@ -5668,13 +5670,12 @@ export function createMultiProjectRpcRequestHandler(
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
       const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
-      const requestedAt = Date.now();
       // Propagate the parent's Workstream Group (or auto-plan one for a
       // cross-machine spawn) so parent and remote child share the exact same
       // group id instead of splitting into duplicate groups.
       const workGroupSlot = startsOwnChild ? childWorkGroupSlot(forwardMethod, forwardParams) : null;
       const callerRuntimeForWorkGroup =
-        startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.read()
+        startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.asked
           ? (located?.runtime ?? await locateSessionRuntime(callerChat).catch((error: unknown) => {
               captureError(error, {
                 level: "warning",
@@ -5821,10 +5822,25 @@ export function createMultiProjectRpcRequestHandler(
             requestedAt,
           });
           // Emit `subagent_started` into the parent immediately so desktop and
-          // iOS show the remote child card while it runs.
+          // iOS show the remote child card while it runs. If the caller Lead
+          // graduated to a Scout while `bridge.call` was in flight, emit onto
+          // the rebound Scout instead of the deleted Lead.
+          let notifyParentId = callerChat;
+          let notifyRuntime = located?.runtime ?? null;
           try {
-            located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
-              parentSessionId: callerChat,
+            const rebound = options.crossScopeChats?.parentReboundSince?.(callerChat, requestedAt) ?? null;
+            if (rebound) {
+              notifyParentId = rebound.to;
+              const target = options.crossScopeChats?.locateChatBootingIfFound
+                ? await options.crossScopeChats.locateChatBootingIfFound(rebound.to, rebound.toScope ?? null)
+                : await options.crossScopeChats?.locateChat(rebound.to, {
+                  boot: false,
+                  ...(rebound.toScope ? { hint: rebound.toScope } : {}),
+                }) ?? null;
+              notifyRuntime = target?.runtime ?? null;
+            }
+            notifyRuntime?.agentChatService?.notifyRemoteChildSpawned?.({
+              parentSessionId: notifyParentId,
               childSessionId,
               laneId: spawned.laneId,
               label: spawned.label,
@@ -5836,7 +5852,15 @@ export function createMultiProjectRpcRequestHandler(
               machineName: answer.machine.name,
             });
           } catch (error) {
-            console.warn("[remote-child] could not emit subagent_started into parent chat", error);
+            (notifyRuntime?.logger ?? located?.runtime.logger ?? machineProjectLogger).warn(
+              "remote_child.spawn_notify_failed",
+              {
+                childSessionId,
+                notifyParentId,
+                machineKey: answer.machine.machineKey,
+                error: errorMessage(error),
+              },
+            );
           }
         }
         return answer;
@@ -6022,7 +6046,7 @@ export function createMultiProjectRpcRequestHandler(
       const accountUserId = records.some((record) => record.accountProjectId)
         ? getMachineAccountStores(machineProjectLogger).accountUserId()
         : null;
-      // Additive: older callers ignore `exists`, `worktreeOf`, `isMain`, `holdsCto`,
+      // Additive: older callers ignore `exists`, `folderState`, `worktreeOf`, `isMain`, `holdsCto`,
       // `accountProjectId` and `githubRepoId`, and an unknown answer is left out
       // (`worktreeOf: null` is an answer: the folder is no worktree).
       return withMainFolders(decorated, accountUserId).map((record, index) => {

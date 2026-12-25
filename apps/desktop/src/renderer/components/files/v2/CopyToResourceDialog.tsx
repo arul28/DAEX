@@ -14,6 +14,7 @@ import { BRAND } from "../../../../shared/brand";
 import { formatBytes } from "../../../../shared/formatting";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget } from "../../../lib/openExternal";
+import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
 import { useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
 import { showToast } from "../../app/toast/toastStore";
@@ -73,7 +74,7 @@ function defaultSelectedKey(
   sourcePinKey: string,
   sourceWorkspaceId: string,
 ): string | null {
-  const otherMachine = options.find((opt) => !opt.disabledReason && opt.pin && opt.pin.key !== sourcePinKey);
+  const otherMachine = options.find((opt) => !opt.disabledReason && opt.pin && !sameBindingKey(opt.pin.key, sourcePinKey));
   if (otherMachine) return otherMachine.key;
   const otherLane = options.find(
     (opt) => !opt.disabledReason && opt.pin && (opt.laneId ?? "") !== sourceWorkspaceId,

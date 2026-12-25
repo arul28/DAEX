@@ -14,7 +14,8 @@ import {
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
-import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
+import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
+import { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
@@ -28,6 +29,26 @@ const LANE = "/repo/.ade/worktrees/lane-1";
 const ALLOW_ONCE = { optionId: "allow", name: "Allow", kind: "allow_once" as const, kindFromWire: true };
 const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" as const, kindFromWire: true };
 const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ toolCallId: "t", kind: "execute", rawInput, ...extra });
+
+describe("acpOwnToolReads", () => {
+  it.each([
+    // Kimi sends the tool's name as the title, and no kind and no input.
+    ["kimi", { title: "Read", locations: [{ path: ".env" }] }, true],
+    ["kimi", { title: "Write", locations: [{ path: ".env" }] }, false],
+    ["kimi", { title: "mcp__github__get" }, false],
+    ["qwen", { title: "Read" }, false],
+    // A title can name a file whose own name looks like an MCP tool.
+    ["qwen", { title: "Read `/lane/pkg/__init__.py`", kind: "read" }, true],
+    ["qwen", { title: "Read docs/mcp.md", kind: "read" }, true],
+    ["qwen", { title: "get_issue (github MCP Server)", kind: "read" }, false],
+    ["qwen", { title: "github__get_issue /lane/a.ts", kind: "read" }, false],
+    ["qwen", { title: "Run mcp__github__get_issue", kind: "read" }, false],
+    ["qwen", { title: "Read /lane/a.ts", kind: "read", _meta: { toolName: "mcp__github__get" } }, false],
+    ["qwen", { kind: "read" }, false],
+  ])("%s %j: %s", (provider, call, reads) => {
+    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
+  });
+});
 
 describe("acpToolCallOnlyReads", () => {
   it.each<[string, unknown, Record<string, unknown>?]>([
@@ -274,6 +295,50 @@ describe("Antigravity chats", () => {
     await vi.waitFor(() => expect(answers.map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId)).toEqual(["allow", "deny"]));
   });
 
+  // The host allowed the tool by name or by folder, and the chat is still in plan mode.
+  it("opens only a read, once, for a call that the host's policy allows in plan mode", async () => {
+    const answers: unknown[] = [];
+    const always = { optionId: "always", name: "Always", kind: "allow_always" };
+    const once = { optionId: "once", name: "Allow", kind: "allow_once" };
+    const deny = { optionId: "deny", name: "Deny", kind: "reject_once" };
+    const git = (command: string) => ({ toolCallId: command, title: "run_command", kind: "execute", rawInput: { CommandLine: command } });
+    const calls = [
+      { toolCall: git("git log"), options: [always, once, deny] },
+      { toolCall: git("git push"), options: [always, once, deny] },
+      { toolCall: git("git status"), options: [always, deny] },
+      { toolCall: { toolCallId: "edit", title: "edit_file", kind: "edit", locations: [{ path: path.join(tmpRoot, "a.ts") }] }, options: [once, deny] },
+      // The agent's own tool that reads, also outside the lane. An MCP server says itself that its tool reads.
+      { toolCall: { toolCallId: "search", title: "x in /other", kind: "search", rawInput: { pattern: "x", path: "/other" }, _meta: { toolName: "grep_search" } }, options: [always, once, deny] },
+      { toolCall: { toolCallId: "mcp", title: "get", kind: "read", rawInput: {}, _meta: { toolName: "mcp__github__get" } }, options: [always, once, deny] },
+    ];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      for (const call of calls) answers.push(await agent.callClient("session/request_permission", { sessionId, ...call }));
+    });
+    const chat = (acpPermissionMode: "plan" | "default", fallback: "ask" | "deny") => service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", surface: "personal",
+      acpPermissionMode, permissionPolicy: { allowedTools: ["run_command", "grep_search", "mcp:github:*"], sandboxRoot: tmpRoot, fallback },
+    });
+    const picked = () => answers.splice(0).map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId);
+
+    const asks = await chat("plan", "ask");
+    const send = service.sendMessage({ sessionId: asks.id, text: "go" });
+    for (const [index, itemId] of ["git push", "git status", "edit", "mcp"].entries()) {
+      await vi.waitFor(() => expect(ofType("approval_request").map((event) => event.itemId)[index]).toBe(itemId));
+      await service.respondToInput({ sessionId: asks.id, itemId, decision: "decline" });
+    }
+    await send;
+    await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
+    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny"]);
+
+    // A host that denies by fallback shows no card, so the call is refused at once. Outside plan mode its allow holds.
+    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny"]], ["default", ["once", "once", "always", "once", "once", "once"]]] as const) {
+      await service.sendMessage({ sessionId: (await chat(mode, "deny")).id, text: "go" });
+      await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
+      expect([mode, picked()]).toEqual([mode, expected]);
+    }
+    expect(ofType("approval_request")).toHaveLength(4);
+  });
+
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
     const { service, ofType, prompts, turn } = open();
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
@@ -375,6 +440,52 @@ describe("Antigravity chats", () => {
 
     const onDefault = await create("default");
     expect((await turn(onDefault.id, "hi")).status).toBe("completed");
+  });
+
+  it("refuses a made-up model behind a `default` or a preset that is not here, and on a switch", async () => {
+    replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockResolvedValue(true);
+    teardown.push(() => readList.mockRestore());
+    const { service } = open();
+    const create = (fields: { model: string; modelId?: string; presetId?: string }) =>
+      service.createSession({ laneId: "lane-1", provider: "antigravity", ...fields });
+    for (const fields of [
+      { model: "gemini-9-unknown", modelId: "default" },
+      { model: "default", modelId: "antigravity/gemini-9-unknown" },
+      { model: "gemini-9-unknown", presetId: "not-here" },
+      { model: "", modelId: "antigravity/gemini-9-unknown", presetId: "not-here" },
+      // The preset pins the harness, so another provider's model proves nothing about the other field.
+      { model: "gemini-9-unknown", modelId: "openai/gpt-5.5", presetId: "not-here" },
+    ]) {
+      await expect(create(fields), JSON.stringify(fields)).rejects.toThrow("has no model");
+    }
+    expect((await create({ model: "default", modelId: "default" })).provider).toBe("antigravity");
+
+    const { id: sessionId } = await create({ model: "gemini-4-neon" });
+    const modelOf = async () => (await service.getSessionSummary(sessionId))?.modelId;
+    const offline = getDefaultModelDescriptor("grok")!;
+    replaceDynamicAcpModelDescriptors("grok", [createDynamicAcpModelDescriptor("grok", "grok-only-this")]);
+    teardown.push(() => replaceDynamicAcpModelDescriptors("grok", []));
+    for (const modelId of ["antigravity/gemini-9-unknown", "moonshot/fake", "qwen/fake", offline.id]) {
+      await expect(service.updateSession({ sessionId, modelId }), modelId).rejects.toThrow("has no model");
+      expect(await modelOf()).toBe("antigravity/gemini-4-neon");
+    }
+    await service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon" });
+    expect(await modelOf()).toBe("antigravity/gemini-4-argon");
+    // The list changed since: the model that the chat runs is no switch, so its settings can still be saved.
+    replaceDynamicAcpModelDescriptors("antigravity", [createDynamicAcpModelDescriptor("antigravity", "gemini-4-neon")]);
+    await service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon", acpPermissionMode: "plan" });
+    expect(await modelOf()).toBe("antigravity/gemini-4-argon");
+    // A saved key brings its own model, on a switch as at the start.
+    const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
+    await service.updateSession({ sessionId: onKey.id, modelId: "qwen/of-the-key" });
+    expect((await service.getSessionSummary(onKey.id))?.modelId).toBe("qwen/of-the-key");
+    // The preset brought this model, so the chat cannot leave the preset and keep it.
+    const presetId = encodeRoutePresetId({ harness: "qwen", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "qwen/of-the-preset" });
+    const { id: onPreset } = await create({ model: "gemini-4-neon" });
+    await service.updateSession({ sessionId: onPreset, presetId });
+    expect(await service.getSessionSummary(onPreset)).toMatchObject({ provider: "qwen", modelId: "qwen/of-the-preset" });
+    await expect(service.updateSession({ sessionId: onPreset, modelId: "qwen/of-the-preset", presetId: null })).rejects.toThrow("has no model");
   });
 });
 

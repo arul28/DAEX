@@ -50,23 +50,35 @@ daex usage limits --all-machines --text
   punctuation, then whole words; only a unique match counts;
   `selectAccountMachine`). A flag quoted together with its value is refused.
 - The project there is `--project` (`--machine-project` where `--project` is
-  taken), else this repo's checkout by normalized origin. `--personal` targets
+  taken): a project id, name or path there, an account project id, `owner/name`,
+  or a GitHub or DAEX repository address. Else this repo's checkout by normalized origin. `--personal` targets
   projectless chats. This shell's lane is never sent.
 - An offline machine fails at once with its last-seen time; nothing queues.
   `--all-machines` reports each failing machine as a row.
 - `--all-machines` reads every clone of this repo on each machine, never a Git
   worktree registered beside it (`repositoryCheckouts` in `cliAllMachines.ts`),
   a session id once per machine. A second clone's rows name its folder.
+  `projects.list` says of each folder `exists: true` or `false` (deleted), or
+  `folderState`: `driveMissing` (its drive is not plugged in) or `unknown` (its
+  disk does not answer now; with `exists: true` it did before). A clone that may
+  be there is read in place of a deleted or `driveMissing` one. A clone here whose
+  disk does not answer, and a `driveMissing` folder the command names, are a row
+  that says so. The CLI looks at neither folder itself.
 - `--all-machines` with `--project-root <project id|owner/name>` (or
   `--machine-project`) reads that project's folders here too, never the current
   folder's (`localSide`). With no folder of it here, only the other machines are
-  read, and stderr says so.
+  read, and stderr says so. A project id of this computer means nothing on another
+  one: a machine that sent no project list is asked by the repository's address.
 - `--machine` without `--machine-project` goes to one folder there: the
-  repository's main one, else the one a person opened last (`pickLiveCheckout`).
+  repository's main one, else the one a person opened last. A folder whose drive
+  is not plugged in goes after every one that may be there; a slow disk keeps its
+  place (`pickLiveCheckout`, which the desktop's copies follow too).
 - A Git worktree registered as a project is used only when a command names it by
   its own id, path or name. When a machine has the repository only as a worktree,
   the command is refused with the worktree's path and id, and `--clone` makes a
   real copy there.
+  `--project-root <project id|owner/name>` on this computer follows the same
+  rule, and a worktree is never published as the account's copy.
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets

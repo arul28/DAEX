@@ -3,10 +3,12 @@
 import { createElement, type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, RecentProjectSummary, TerminalSessionSummary } from "../../shared/types";
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
+import { buildRepositoryCopies, type RepositoryTab } from "../../shared/repositoryTab";
+import { withCtoFolder } from "../components/cto/ctoHomeMachine";
 import { AppStoreProvider, createProjectAppStore, useAppStore, type CrossMachineMachineLanes } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
 import { rowShowsConnected, sessionOwnerBindings } from "./cloudRestingRows";
@@ -25,6 +27,8 @@ import {
   useCloudViewOnScreen,
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
+  resolveThisMachineBindingForOrigin,
+  resolveThisMachineCtoBinding,
 } from "./crossMachineLanes";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { publishAccountStatus } from "../lib/account";
@@ -255,6 +259,46 @@ function pinnedMachineReads(read: (request: MachineReadRequest, binding: unknown
 }
 
 describe("this computer's other checkouts of the tab's repository", () => {
+  it("never answers with a Git worktree for the repository, also one marked main", () => {
+    const origin = "git@github.com:acme/repo-a.git";
+    const folder = (rootPath: string, extra: Partial<RecentProjectSummary> = {}): RecentProjectSummary =>
+      ({ rootPath, displayName: "Repo A", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...extra });
+    const worktree = folder("/work/wt", { isMain: true, worktreeOf: { rootPath: "/work/repo-a", displayName: "repo-a" } });
+    const clone = folder("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree, clone], origin)?.rootPath).toBe("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree], origin, new Set([worktree.rootPath]))).toBeNull();
+    // The CTO alone can live in one: another folder here would be a second, empty CTO.
+    const ctoAt = (...folders: RecentProjectSummary[]) => resolveThisMachineCtoBinding(folders, ["https://github.com/acme/old-name", origin])?.rootPath ?? null;
+    const main = { ...clone, isMain: true };
+    const holder = { ...worktree, isMain: false, holdsCto: true };
+    expect(ctoAt(main, holder)).toBe("/work/wt");
+    expect(ctoAt(holder)).toBe("/work/wt");
+    expect(ctoAt(worktree, folder("/work/second"), main)).toBe("/work/repo-a");
+    expect(ctoAt(worktree)).toBeNull();
+    expect(ctoAt(main, { ...holder, exists: false })).toBe("/work/repo-a");
+    expect(ctoAt({ ...holder, gitOriginUrl: "git@github.com:acme/other.git" }, folder("/work/no-origin", { gitOriginUrl: null }))).toBeNull();
+  });
+
+  // The machine list says a computer with only a worktree has no copy, but every CTO call needs the CTO's folder there.
+  it.each([
+    ["reaches the CTO in a Git worktree that is the computer's only folder", true, { hasRepo: true, routable: true, rootPath: "/box/wt" }],
+    ["never takes a worktree the CTO does not live in", false, { hasRepo: false, routable: false, rootPath: null }],
+  ])("%s", (_label, holdsCto, expected) => {
+    const tab: RepositoryTab = { kind: "account", id: "ap_1", displayName: "repo-a", iconDataUrl: null, host: "github.com", repoKeys: ["repo:github.com/acme/repo-a"] };
+    const folders = buildRepositoryCopies(tab, {
+      accountCopies: null,
+      connections: [{
+        state: "connected",
+        target: { id: "box", name: "Box", hostname: "box" },
+        projects: [{ projectId: "wt", rootPath: "/box/wt", displayName: "repo-a", gitOriginUrl: "git@github.com:acme/repo-a.git", exists: true, holdsCto, worktreeOf: { rootPath: "/gone/repo-a", displayName: "repo-a" } }],
+      }],
+      thisMachine: null,
+    } as unknown as Parameters<typeof buildRepositoryCopies>[1], { withCtoWorktree: true });
+    const box = { machineId: "box", machineName: "Box", online: true, pin: null, hasRepo: false, routable: false } as unknown as Parameters<typeof withCtoFolder>[0];
+    const { hasRepo, routable, pin } = withCtoFolder(box, folders);
+    expect({ hasRepo, routable, rootPath: pin?.rootPath ?? null }).toEqual(expected);
+  });
+
   it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {
     const origin = "git@github.com:acme/repo-a.git";
     const folder = (rootPath: string, extra: Record<string, unknown> = {}) => ({
@@ -488,7 +532,11 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
   it.each([
     { name: "while its relay stays connected", dropped: null, TARGET: "target-relay", startsAt: "2027-01-01T10:00:00Z" },
     { name: "and its connection drops", dropped: "connecting", TARGET: "target-drops", startsAt: "2027-01-01T12:00:00Z" },
-  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, TARGET, startsAt }) => {
+    { name: "and the window hides before the read", dropped: "connecting", hides: true, TARGET: "target-hides", startsAt: "2027-01-01T14:00:00Z" },
+    { name: "and the account never calls it asleep", dropped: "disconnected", unlisted: true, TARGET: "target-unlisted", startsAt: "2027-01-01T16:00:00Z" },
+    { name: "and it is deleted before its connection drops", dropped: "disconnected", gone: "deleted", TARGET: "target-deleted", startsAt: "2027-01-01T18:00:00Z" },
+    { name: "and it is not paired here any more", dropped: null, gone: "removed", TARGET: "target-removed", startsAt: "2027-01-01T20:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, gone, TARGET, startsAt }) => {
     vi.useFakeTimers({ now: new Date(startsAt) });
     const connection = (state: string, connectedAt: string) => ({
       connections: [{
@@ -508,14 +556,14 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
       cloudAccess: { read: async () => ({ enabled: true, state: "on" }), onChanged: () => () => undefined },
       cloud: {
         onStatusChanged: () => () => undefined,
-        listMachines: async () => ({ state: "ok", machines: [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
+        listMachines: async () => ({ state: "ok", machines: boxState === "deleted" ? [] : [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
         savedChats: {
           list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), {
             nextCursor: null,
             chats: [{
               machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
               laneId: "lane-1", laneName: "Lane One", status: "active", toolType: "claude-chat", provider: null, model: null,
-              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: "exists" },
+              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: boxState === "deleted" ? "deleted" : "exists" },
             }],
           }),
         },
@@ -537,7 +585,8 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
       boundTargetId: TARGET,
       boundProjectId: "proj",
     });
-    const savedCopies = () => useAppStore.getState().crossMachineLanesByMachineId[TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
+    // One that is not paired here any more has no connection to show them under.
+    const savedCopies = (removed = gone === "removed") => useAppStore.getState().crossMachineLanesByMachineId[removed ? "cloud-saved:key-cloud" : TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(machineOnline(TARGET)).toBe(true);
     expect(savedCopies()).toBeUndefined();
@@ -550,18 +599,56 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(savedCopies()).toBeUndefined();
 
-    boxState = "asleep";
+    if (gone) {
+      // The last read leaves the chats to the connection that still stands, and the next one is due in 30 seconds.
+      if (gone === "deleted") {
+        boxState = "deleted";
+        await vi.advanceTimersByTimeAsync(31_000);
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(savedCopies()).toBeUndefined();
+      }
+      emit(dropped ? connection(dropped, "first") : { connections: [], connectedCount: 0 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(machineOnline(TARGET)).toBe(false);
+      expect(savedCopies()).toEqual(["chat-1"]);
+      stop();
+      view.unmount();
+      return;
+    }
+
+    boxState = unlisted ? "deleting" : "asleep";
     if (dropped) emit(connection(dropped, "first"));
-    await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 12_000);
+    if (hides) {
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(savedCopies()).toBeUndefined();
+      visibility.mockRestore();
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    // With no word of sleep, its rows wait out a short drop first.
+    if (unlisted) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(savedCopies()).toBeUndefined();
+    }
+    await vi.advanceTimersByTimeAsync(dropped ? (unlisted ? 12_000 : 2_000) : 12_000);
     expect(machineOnline(TARGET)).toBe(false);
     expect(savedCopies()).toEqual(["chat-1"]);
-    expect(commentHeldAtRead).toBe(true);
+    expect(commentHeldAtRead).toBe(!unlisted);
+    if (hides) {
+      // Removed while it sleeps: its chats stay listed, whenever the last read was.
+      emit({ connections: [], connectedCount: 0 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(savedCopies()).toBeUndefined();
+      expect(savedCopies(true)).toEqual(["chat-1"]);
+    }
 
     boxState = "running";
     emit(connection("connected", "second"));
     await vi.advanceTimersByTimeAsync(2_000);
     expect(machineOnline(TARGET)).toBe(true);
     expect(savedCopies()).toBeUndefined();
+    expect(savedCopies(true)).toBeUndefined();
     stop();
     view.unmount();
   });

@@ -19,13 +19,14 @@ import {
 } from "../../../shared/adeCloud";
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRateText, isCloudMacMachine, type CloudComputerOs } from "../../../shared/cloudMac";
+import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
 import type { CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { BRAND } from "../../../shared/brand";
 import type { CloudDeviceWork } from "./cloudAgentActions";
 
 export const RUNNER_PERSON_PLACE =
-  `Run it from a ${BRAND.NAME} chat so ${BRAND.NAME} can ask you, or manage runners in Settings › ${BRAND.CLOUD_NAME}.`;
+  `Run it from a ${BRAND.NAME} chat so ${BRAND.NAME} can ask you, or manage borrowed computers in Settings › ${BRAND.CLOUD_NAME}.`;
 
 export type CloudRunnerCard = {
   action: "spend" | "delete" | "person_only";
@@ -87,7 +88,7 @@ const macSize = (offer: MacOffer): string => `${offer.cpu} CPU, ${offer.memoryGb
 /** Sentences joined by a space, without the empty ones. */
 const sentences = (...parts: Array<string | null>): string => parts.filter(Boolean).join(" ");
 
-/** Wakes the runner this chat already borrowed. `usesHours: false` when it costs nothing. */
+/** Wakes the computer this chat already borrowed. `usesHours: false` when it costs nothing. */
 export function wakeRunnerCard(box: CloudMachine, os: CloudComputerOs, context: CardContext): CloudRunnerCard {
   return os === "mac" || isCloudMacMachine(box) ? wakeMacCard(context) : wakeLinuxCard(box, context);
 }
@@ -102,9 +103,9 @@ function wakeMacCard(context: CardContext): CloudRunnerCard {
   const detailLine = onCloud ? secondComputerNote({ newComputer: false, fullPrice: saysFullPrice }) : null;
   return {
     action: "spend",
-    title: `Wake this chat's ${CLOUD_MAC_NAME} runner`,
-    question: `Wake this chat's ${CLOUD_MAC_NAME} runner?`,
-    body: sentences(`${BRAND.NAME} wakes this chat's ${CLOUD_MAC_NAME} runner. It uses ${rate} while it runs.`, detailLine),
+    title: `Wake this chat's ${borrowedComputerNoun("mac")}`,
+    question: `Wake this chat's ${borrowedComputerNoun("mac")}?`,
+    body: sentences(`${BRAND.NAME} wakes the ${CLOUD_MAC_NAME} this chat borrowed. It uses ${rate} while it runs.`, detailLine),
     confirm: "Wake the Mac",
     macStart: true,
     personPlace: RUNNER_PERSON_PLACE,
@@ -130,6 +131,7 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
   const fullRate = hoursRate != null
     ? cloudRateText({ fullMilli: Math.round(hoursRate * 1000), adMilli: null }, null, words, "hour")
     : "";
+  const borrowed = `the ${BRAND.CLOUD_NAME} computer this chat borrowed`;
   let specsLine: string;
   let body: string;
   let detailLine: string | null = null;
@@ -140,19 +142,19 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
     detailLine = secondComputerNote({ newComputer: false, fullPrice: !free && saysFullPrice });
     specsLine = [size, price].filter(Boolean).join(" · ");
     body = sentences(
-      `${BRAND.NAME} wakes this chat's ${BRAND.CLOUD_NAME} runner (${size || `${BRAND.CLOUD_NAME} computer`}).`,
+      `${BRAND.NAME} wakes ${borrowed}${size ? ` (${size})` : ""}.`,
       !free && fullRate ? `It uses ${fullRate} while it runs.` : null,
       detailLine,
     );
   } else {
     const use = hoursUse ?? (box.hoursRate != null ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.` : "");
     specsLine = [size, use].filter(Boolean).join(". ");
-    body = `${BRAND.NAME} wakes this chat's ${BRAND.CLOUD_NAME} runner (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`;
+    body = `${BRAND.NAME} wakes ${borrowed}${specsLine ? ` (${specsLine})` : ""}.`;
   }
   return {
     action: "spend",
-    title: `Wake this chat's ${BRAND.CLOUD_NAME} runner`,
-    question: `Wake this chat's ${BRAND.CLOUD_NAME} runner?`,
+    title: `Wake this chat's ${borrowedComputerNoun("linux")}`,
+    question: `Wake this chat's ${borrowedComputerNoun("linux")}?`,
     body,
     confirm: "Wake it",
     ...(free ? { usesHours: false as const } : {}),
@@ -174,8 +176,8 @@ export function startMacRunnerCard(offer: MacOffer, context: CardContext): Cloud
     : offer.keeps || null;
   return {
     action: "spend",
-    title: `Start a ${CLOUD_MAC_NAME} runner for this chat`,
-    question: `Start a ${CLOUD_MAC_NAME} runner for this chat?`,
+    title: `Borrow a ${CLOUD_MAC_NAME} for this chat`,
+    question: `Borrow a ${CLOUD_MAC_NAME} for this chat?`,
     body: sentences(
       `${BRAND.NAME} starts a private ${CLOUD_MAC_NAME} (${macSize(offer)}) for this chat to run tools on${whileLocal(onCloud)}. It uses ${rate} while it runs.`,
       detailLine,
@@ -203,8 +205,8 @@ export function startLinuxRunnerCard(tier: CloudTier, context: CardContext): Clo
   const detailLine = onCloud ? secondComputerNote({ newComputer: true, fullPrice: !free && saysFullPrice }) : null;
   return {
     action: "spend",
-    title: `Start a ${BRAND.CLOUD_NAME} runner for this chat`,
-    question: `Start a ${tier.label} ${BRAND.CLOUD_NAME} runner for this chat?`,
+    title: `Borrow a ${BRAND.CLOUD_NAME} computer for this chat`,
+    question: `Borrow a ${tier.label} ${BRAND.CLOUD_NAME} computer for this chat?`,
     body: sentences(
       `${BRAND.NAME} starts a private ${computer} for this chat to run tools on${whileLocal(onCloud)}.`,
       fullRate ? `It uses ${fullRate} while it runs.` : hoursUse,

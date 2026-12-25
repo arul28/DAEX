@@ -409,6 +409,16 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
         isDirectory: true,
       }),
     ).rejects.toThrow(/inside itself/i);
+    // The same folder, opened under another spelling of its path.
+    const here = makeMemoryFilesApi(makeBinding("local:/repo", "local"), { "dir/a.txt": new Uint8Array([1]) });
+    const respelled = makeMemoryFilesApi(makeBinding("local:/repo/", "local"), {});
+    await expect(
+      copyBetweenWorkspaces({
+        source: { files: here.api, workspaceId: "ws-1", path: "dir" },
+        destination: { files: respelled.api, workspaceId: "ws-1", path: "dir/nested" },
+        isDirectory: true,
+      }),
+    ).rejects.toThrow(/inside itself/i);
 
     await expect(
       copyBetweenWorkspaces({

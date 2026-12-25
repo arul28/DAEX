@@ -162,6 +162,19 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// carries (`CloudSavedChatRow.settings`), for its stand-in summary while
   /// its computer rests. Hosts never send it.
   var savedSettings: [String: RemoteJSONValue]? = nil
+  /// Stable chat creation timestamp (`TerminalSessionSummary.startedAt`), so
+  /// Created-mode sort order does not mutate on every message. Optional for
+  /// older hosts that omit it.
+  var startedAt: String? = nil
+  /// Passive attribution for `--no-parent` launched chats (`launchedBySessionId`).
+  /// Optional for older hosts that omit it.
+  var launchedBySessionId: String? = nil
+  /// Live Jev coordinator verdict (`awaitingOwnWorkAt`) for cross-machine chats.
+  /// Optional for older hosts that omit it.
+  var awaitingOwnWorkAt: String? = nil
+  /// Open work count for a live turn (`turnOpenWorkCount`, `0` enables 5m
+  /// turn-stall detection on cross-machine chats). Optional for older hosts.
+  var turnOpenWorkCount: Int? = nil
 }
 
 extension RemoteRosterChat {
@@ -240,6 +253,8 @@ extension RemoteRosterChat {
     merged.toolType = nonEmptyRosterValue(toolType) ?? local.toolType
     merged.chatSessionId = nonEmptyRosterValue(chatSessionId) ?? local.chatSessionId
     merged.identityKey = nonEmptyRosterValue(identityKey) ?? local.identityKey
+    merged.startedAt = nonEmptyRosterValue(startedAt) ?? nonEmptyRosterValue(local.startedAt)
+    merged.launchedBySessionId = nonEmptyRosterValue(launchedBySessionId) ?? nonEmptyRosterValue(local.launchedBySessionId)
     // The roster is authoritative here: every host that sends this field omits
     // it once the side chat ends, and a host too old to send it has none. A
     // local fallback would bring an ended side chat back.
@@ -1285,6 +1300,7 @@ extension RemoteRosterChat {
   func asTerminalSessionSummary(laneName: String) -> TerminalSessionSummary {
     let strings = sessionStatusStrings
     let lifecycleTimestamp = lifecycleFreshness?.timestamp ?? ""
+    let effectiveStartedAt = nonEmptyRosterValue(startedAt) ?? lifecycleTimestamp
     var session = TerminalSessionSummary(
       id: id,
       laneId: laneId,
@@ -1298,7 +1314,7 @@ extension RemoteRosterChat {
       title: (title?.isEmpty == false ? title! : "Untitled chat"),
       // "disposed" is the Stopped phase (`workCanonicalSessionState`).
       status: stoppedForRest == true ? "disposed" : strings.status,
-      startedAt: lifecycleTimestamp,
+      startedAt: effectiveStartedAt,
       endedAt: status == .ended || stoppedForRest == true ? lifecycleTimestamp : nil,
       lastActivityAt: lifecycleTimestamp.isEmpty ? nil : lifecycleTimestamp,
       archivedAt: archived == true ? lifecycleTimestamp : nil,
@@ -1330,6 +1346,7 @@ extension RemoteRosterChat {
     )
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
+    session.launchedBySessionId = nonEmptyRosterValue(launchedBySessionId)
     session.workGroup = workGroup
     session.lead = lead
     session.isRosterProjected = true
@@ -1341,6 +1358,9 @@ extension RemoteRosterChat {
     // are built only from here.
     session.toolUse = toolUse?.uses
     session.currentTurnStartedAt = currentTurnStartedAt
+    session.nextWakeAt = nonEmptyRosterValue(nextWakeAt)
+    session.awaitingOwnWorkAt = nonEmptyRosterValue(awaitingOwnWorkAt)
+    session.turnOpenWorkCount = turnOpenWorkCount
     // The roster says "waiting on you" without the pending item the owning
     // machine holds. The provider asked, so the row reads Needs you here as it
     // does on that machine, not as a quiet chat.
@@ -1377,7 +1397,7 @@ extension RemoteRosterChat {
       "provider": provider,
       "model": model,
       "status": summaryStatus,
-      "startedAt": at,
+      "startedAt": nonEmptyRosterValue(startedAt) ?? at,
       "lastActivityAt": at,
     ]
     if let title = nonEmptyTrimmed(title) { payload["title"] = title }
@@ -1391,6 +1411,21 @@ extension RemoteRosterChat {
     if let spawnKind = spawnKind?.wireValue { payload["spawnKind"] = spawnKind }
     if let parentId = nonEmptyTrimmed(orchestrationParentSessionId) {
       payload["orchestrationParentSessionId"] = parentId
+    }
+    if let launcherId = nonEmptyRosterValue(launchedBySessionId) {
+      payload["launchedBySessionId"] = launcherId
+    }
+    if let nextWakeAt = nonEmptyRosterValue(nextWakeAt) {
+      payload["nextWakeAt"] = nextWakeAt
+    }
+    if let awaitingOwnWorkAt = nonEmptyRosterValue(awaitingOwnWorkAt) {
+      payload["awaitingOwnWorkAt"] = awaitingOwnWorkAt
+    }
+    if let turnOpenWorkCount {
+      payload["turnOpenWorkCount"] = turnOpenWorkCount
+    }
+    if let currentTurnStartedAt = nonEmptyRosterValue(currentTurnStartedAt) {
+      payload["currentTurnStartedAt"] = currentTurnStartedAt
     }
     // A resting ADE Cloud chat's saved settings: its own thinking level and
     // Fast, not the defaults. Only the keys the summary reads as text or a

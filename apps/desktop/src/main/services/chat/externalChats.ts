@@ -941,6 +941,13 @@ export type ExternalParentRouter = {
    */
   deleteSubagentsElsewhere?(parentSessionIds: readonly string[]): void;
   /**
+   * These coordinator/scout parent chats were permanently deleted without
+   * cascading into project feature-lane chats: discards any uncommitted
+   * preflight links, prunes active mirrored cards for those parents, and
+   * cancels only still-provisioning DAEX Cloud launches (no `machineKey` yet).
+   */
+  cancelProvisioningForDeletedParents?(parentSessionIds: readonly string[]): void;
+  /**
    * The chat on this machine that started `foreignSessionId`, a chat on
    * another machine as it is named here (`remote:<device>:<chat>`), and a
    * lookup of the chats above that one, whichever open scope holds each. Null

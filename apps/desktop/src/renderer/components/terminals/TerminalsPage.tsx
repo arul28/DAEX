@@ -146,8 +146,8 @@ import { writeClientLayout } from "../ui/clientLayoutStore";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
 import { PENDING_SELECTION_TTL_MS, takePendingWorkSessionSelection } from "../../lib/workSessionRequests";
 import { BRAND } from "../../../shared/brand";
+import { borrowedLead } from "../cloudLane/borrowedLead";
 import { borrowedRunnersWarningForChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
-import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { noteTipMoment } from "../../onboarding/tipMoments";
 
@@ -404,9 +404,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       ...work.runningFiltered,
       ...work.awaitingInputFiltered,
       ...work.endedFiltered,
-      ...work.settledFiltered,
+      ...work.settledFiltered.filter((session) => session.pinned),
+      ...work.snoozedFiltered,
+      ...work.settledFiltered.filter((session) => !session.pinned),
     ],
-    [work.awaitingInputFiltered, work.endedFiltered, work.runningFiltered, work.settledFiltered],
+    [work.awaitingInputFiltered, work.endedFiltered, work.runningFiltered, work.settledFiltered, work.snoozedFiltered],
   );
 
   // Rows the sidebar renders from another machine's slice. Bulk actions used to
@@ -1075,16 +1077,15 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const confirmed = await confirmDialog({
         title: "Delete chat?",
         // The chat's own title on one truncated line; the hint stays one line too.
-        message: (
+        message: borrowedLead(runnerWarning, (
           <>
-            {runnerWarning ? <span className="block font-medium text-fg">{runnerWarning}</span> : null}
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
             <span className="block whitespace-nowrap">
               {permanent ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
             </span>
             <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
           </>
-        ),
+        )),
         icon: <Trash size={16} weight="duotone" />,
         confirmLabel: "Delete chat",
         // Wide enough that a typical long chat title shows in full.
@@ -1118,10 +1119,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
       const recoverable = agentCli && !cloudComputerGone(pin);
       if (!(await readBorrowersOnce(pin))) return;
-      const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
+      const runnerWarning = borrowedRunnersWarningForChats([session.id], "session", [session]);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
-        message: withBorrowedLead(
+        message: borrowedLead(
           runnerWarning,
           recoverable
             ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
@@ -1177,15 +1178,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const label = (session.goal ?? session.title).trim() || "this session";
         const agentCli = isTrackedAgentCliSession(session);
         if (!(await readBorrowersOnce(runtimePin ?? resolveSessionRuntimePin(session)))) return;
-        const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
+        const runnerWarning = borrowedRunnersWarningForChats([session.id], "session", [session]);
         const confirmed = await confirmDialog({
           title: "Stop and delete session",
-          message: withBorrowedLead(
+          message: borrowedLead(
             runnerWarning,
             agentCli
               ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
               : `Stop the runtime for "${label}" and permanently delete it?\n\nThis terminates the running process and removes the saved session from ${BRAND.NAME}.`,
-            "\n\n",
           ),
           confirmLabel: "Stop & delete",
           destructive: true,
@@ -1327,12 +1327,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     if (!(await readBorrowersOnce(...deletable.map(resolveSessionRuntimePin)))) return;
     const runnerWarning = borrowedRunnersWarningForChats(
       deletable.map((session) => session.id),
-      deletable.length === 1 ? "chat" : "chats",
+      deletable.length === 1 ? "session" : "sessions",
       deletable,
     );
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: withBorrowedLead(
+      message: borrowedLead(
         runnerWarning,
         lost
           ? `${lost === deletable.length ? "This can't be undone" : `${lost} of them can't come back`}: ${lost === 1 ? "its" : "their"} computer was deleted. Any subagents are deleted too.`
@@ -1415,15 +1415,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       if (!(await readBorrowersOnce(...targets.map(resolveSessionRuntimePin)))) return;
       const runnerWarning = borrowedRunnersWarningForChats(
         targets.map((session) => session.id),
-        targets.length === 1 ? "chat" : "chats",
+        targets.length === 1 ? "session" : "sessions",
         targets,
       );
       const confirmed = await confirmDialog({
         title: "Stop and delete sessions",
-        message: withBorrowedLead(
+        message: borrowedLead(
           runnerWarning,
           `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Any subagents are deleted too.`,
-          "\n\n",
         ),
         confirmLabel: "Stop & delete",
         destructive: true,
@@ -1472,7 +1471,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         setDeletingSessionId((current) => (current === "bulk" ? null : current));
       }
     })();
-  }, [deleteSelectedSession, selectedSessions, setSessionActionError, work]);
+  }, [deleteSelectedSession, resolveSessionRuntimePin, selectedSessions, setSessionActionError, work]);
 
   const finalizeCliResumeResult = useCallback(
     async (

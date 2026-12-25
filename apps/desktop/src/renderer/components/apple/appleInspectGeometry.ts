@@ -252,7 +252,8 @@ function semanticRef(element: IosSimulatorSnapshotElement): string {
 }
 
 function shellQuote(value: string): string {
-  if (/^[A-Za-z0-9_.:/=@+-]+$/u.test(value)) return value;
+  // zsh reads a leading `=` as a program to look up.
+  if (/^(?!=)[A-Za-z0-9_.:/=@+-]+$/u.test(value)) return value;
   return `'${value.replace(/'/gu, `'\\''`)}'`;
 }
 

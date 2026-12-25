@@ -1,18 +1,21 @@
-import { useMemo } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { isLinkedWorktree, type LinkedWorktreeFlags } from "../../../shared/linkedWorktree";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { sameRepository } from "../../../shared/repositoryAliases";
-import type { OpenProjectBinding, RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { OpenProjectBinding, RecentProjectSummary, RemoteRuntimeConnectionStatus } from "../../../shared/types";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { logRendererDebugEvent } from "../../lib/debugLog";
-import { sameBindingKey } from "../../lib/pathUtils";
+import { bindingComparisonKey, localPathKey, sameBindingKey, sameLocalPath } from "../../lib/pathUtils";
 import { useAccountProjectList, useThisMachineKey } from "../../state/accountProjectListStore";
-import { localProjectBindingForRoot, rootAppStoreApi } from "../../state/appStore";
+import { localProjectBindingForRoot, rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import { originUrlForBinding } from "../lanes/laneMachines";
+import { useActiveRepositoryReader } from "../../state/repositoryScope";
+import { useLiveThisComputerCatalog } from "../../state/thisComputerCatalog";
+import { originUrlForBinding, projectOriginMemoryVersion, subscribeProjectOriginMemory } from "../lanes/laneMachines";
 import { isLiveLaneShare } from "./laneShareModel";
 
 /**
@@ -35,7 +38,40 @@ export type LaneShareTopology = {
   connections: readonly RemoteRuntimeConnectionStatus[];
   projects: readonly AccountProjectView[] | null;
   machineNames: Readonly<Record<string, string>>;
+  /** This computer's folders as its brain registers them, opened in this window or not. */
+  localProjects: readonly RecentProjectSummary[];
+  /**
+   * The window's open tabs and the origins it knows, as one string. `openTabPins`
+   * and `originUrlForBinding` read both when they are called, so a tab opened or
+   * an origin learned later makes a new topology.
+   */
+  tabsKey: string;
 };
+
+/**
+ * What a read over every copy depends on: it runs again when this changes. It
+ * holds only what `openTabPins` and `pinsForRequest` answer from, in an order of
+ * its own: every list here is sorted by last use, and opening a project is no
+ * reason to ask each computer again.
+ */
+export function laneShareTopologyKey(topology: LaneShareTopology): string {
+  const sorted = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).sort();
+  return JSON.stringify([
+    topology.activePin ? bindingComparisonKey(topology.activePin.key) : null,
+    topology.thisMachineKey,
+    sorted(openTabPins(topology).map((route) => [bindingComparisonKey(route.pin.key), route.machineKey, route.repoKey])),
+    sorted(topology.localProjects.map((folder) =>
+      [localPathKey(folder.rootPath), folder.exists !== false, isLinkedWorktree(folder), accountRepoScopeKey(folder.gitOriginUrl ?? null)])),
+    sorted(topology.connections.filter((entry) => entry.state === "connected").map((entry) => [
+      entry.target.id,
+      entry.target.pairedMachine?.machineKey ?? null,
+      sorted(entry.projects.map((project) =>
+        [project.projectId, project.exists !== false, isLinkedWorktree(project), project.accountProjectId ?? null, accountRepoScopeKey(project.gitOriginUrl)])),
+    ])),
+    topology.projects && sorted(topology.projects.map((project) =>
+      [project.id, project.repoKey, project.aliases, sorted(project.copies.map((copy) => [copy.machineKey, copy.checkoutId, copy.rootPath]))])),
+  ]);
+}
 
 export function connectionOf(connections: readonly RemoteRuntimeConnectionStatus[], targetId: string): RemoteRuntimeConnectionStatus | null {
   return connections.find((entry) => entry.target.id === targetId) ?? null;
@@ -62,7 +98,7 @@ export function openTabPins(topology: LaneShareTopology): ReachablePin[] {
   for (const binding of bindings) {
     // DAEX Cloud's tab answers through the account, not a computer's lane store.
     if (isAdeCloudBinding(binding)) continue;
-    if (pins.some((entry) => entry.pin.key === binding.key)) continue;
+    if (pins.some((entry) => sameBindingKey(entry.pin.key, binding.key))) continue;
     if (binding.kind === "local") {
       pins.push({ pin: binding, machineKey: topology.thisMachineKey, repoKey: accountRepoScopeKey(originUrlForBinding(binding)) });
       continue;
@@ -79,10 +115,21 @@ export function openTabPins(topology: LaneShareTopology): ReachablePin[] {
   return pins;
 }
 
+type RoutedFolder = LinkedWorktreeFlags & { isMain?: boolean };
+
+/** Clones before Git worktrees, and the main clone before the others. */
+function clonesFirst(a: RoutedFolder, b: RoutedFolder): number {
+  return Number(isLinkedWorktree(a)) - Number(isLinkedWorktree(b)) || Number(Boolean(b.isMain)) - Number(Boolean(a.isMain));
+}
+
 /**
- * Every copy of `request`'s project on its computer (main copy first) when no
- * open tab holds it, or all matching copies on that machine when multiple
- * checkouts exist so approve can fall back past a checkout that lacks the lane.
+ * Every folder of `request`'s project on its computer (main copy first), so
+ * approve can fall back past a checkout that lacks the lane. On this computer
+ * that is the account's copies and the folders only its brain knows.
+ *
+ * A Git worktree opened as a project comes last. It is no copy of the
+ * repository, but it is a project with lanes and shares of its own, and only
+ * its own runtime can answer for them.
  */
 export function pinsForRequest(
   request: { machineKey: string; repoKey: string; projectLabel?: string | null },
@@ -91,10 +138,15 @@ export function pinsForRequest(
   const projects = topology.projects;
   const project = projects?.find((entry) => sameRepository(entry.repoKey, request.repoKey, projects)) ?? null;
   if (topology.thisMachineKey && sameMachineKey(request.machineKey, topology.thisMachineKey)) {
-    const copies = (project?.copies ?? [])
+    const folderAt = (rootPath: string) => topology.localProjects.find((folder) => sameLocalPath(folder.rootPath, rootPath));
+    const listed = (project?.copies ?? [])
       .filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey))
-      .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
-    return copies.map((copy) => ({
+      .map((copy) => ({ rootPath: copy.rootPath, isMain: copy.isMain, worktreeOf: folderAt(copy.rootPath)?.worktreeOf }));
+    const unlisted = topology.localProjects.filter((folder) =>
+      folder.kind !== "remote" && folder.exists !== false
+      && sameRepository(accountRepoScopeKey(folder.gitOriginUrl ?? null), request.repoKey, projects)
+      && !listed.some((copy) => sameLocalPath(copy.rootPath, folder.rootPath)));
+    return [...listed, ...unlisted].sort(clonesFirst).map((copy) => ({
       pin: localProjectBindingForRoot(copy.rootPath, project?.name ?? request.projectLabel ?? "Project"),
       machineKey: topology.thisMachineKey,
       repoKey: project?.repoKey ?? request.repoKey,
@@ -107,7 +159,7 @@ export function pinsForRequest(
       (project != null && entry.accountProjectId === project.id)
       || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
     ))
-    .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+    .sort(clonesFirst);
   const target = connection.target;
   return candidates.map((found) => ({
     pin: {
@@ -131,9 +183,15 @@ export function pinsForRequest(
 function homeOfPin(pin: OpenProjectBinding, topology: LaneShareTopology): { machineKey: string; repoKey: string } | null {
   const connection = pin.kind === "remote" ? connectionOf(topology.connections, pin.targetId) : null;
   const machineKey = pin.kind === "local" ? topology.thisMachineKey : connection?.target.pairedMachine?.machineKey ?? null;
-  const listed = pin.kind === "remote" ? connection?.projects.find((entry) => entry.projectId === pin.projectId) : null;
-  const repoKey = accountRepoScopeKey(originUrlForBinding(pin) ?? listed?.gitOriginUrl ?? null);
-  return machineKey && repoKey ? { machineKey, repoKey } : null;
+  if (!machineKey) return null;
+  const listed = pin.kind === "remote"
+    ? connection?.projects.find((entry) => entry.projectId === pin.projectId)
+    : topology.localProjects.find((folder) => sameLocalPath(folder.rootPath, pin.rootPath));
+  // A checkout whose origin is not known yet is still the account's copy at its place.
+  const repoKey = accountRepoScopeKey(originUrlForBinding(pin) ?? listed?.gitOriginUrl ?? null)
+    ?? topology.projects?.find((project) => project.copies.some((copy) => sameMachineKey(copy.machineKey, machineKey)
+      && (pin.kind === "remote" ? copy.checkoutId === pin.projectId : sameLocalPath(copy.rootPath, pin.rootPath))))?.repoKey;
+  return repoKey ? { machineKey, repoKey } : null;
 }
 
 /** The other checkouts of `pin`'s repository on its computer. */
@@ -200,16 +258,63 @@ export async function ownSharesAcrossCheckouts(
   return { shares: [...held.values()], owners };
 }
 
+/** The lanes this window already lists, as the app store holds them. */
+type ListedLanes = {
+  projectBinding: { key: string } | null;
+  lanes: readonly { id: string; laneType?: string | null }[];
+  crossMachineLanesByMachineId: Readonly<Record<string, { binding?: { key: string } | null; lanes: readonly { id: string; laneType?: string | null }[] }>>;
+};
+
+/**
+ * The lane's type as this window already knows it, from the lists of `pins`
+ * only: a lane id says nothing alone, since a folder copied with its `.ade`
+ * holds the same ids. Null when none of them lists it. A caller then takes the
+ * lane as the main checkout, so Collaborate never drops its warning about it.
+ */
+export function laneTypeOnCheckouts(laneId: string, pins: readonly { key: string }[], state: ListedLanes): string | null {
+  for (const pin of pins) {
+    const lists = [
+      ...(sameBindingKey(pin.key, state.projectBinding?.key) ? [state.lanes] : []),
+      ...Object.values(state.crossMachineLanesByMachineId)
+        .filter((slice) => sameBindingKey(slice.binding?.key, pin.key))
+        .map((slice) => slice.lanes),
+    ];
+    for (const lanes of lists) {
+      const lane = lanes.find((entry) => entry.id === laneId);
+      if (lane) return lane.laneType ?? null;
+    }
+  }
+  return null;
+}
+
+/** The checkout the Sharing page reads through, and whether its tab is the active one. */
+export function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
+  const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
+  const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
+  const tabActive = sameBindingKey(boundKey, activeKey);
+  const pin = useActiveRepositoryReader(tabActive);
+  return { boundKey, active: tabActive && pin != null, pin };
+}
+
 /** What this window can reach now, for the calls above. */
 export function useLaneShareTopology(activePin: OpenProjectBinding | null): LaneShareTopology {
   const thisMachineKey = useThisMachineKey(true);
   const { snapshot } = useRemoteConnectionSnapshot(true);
   const accountList = useAccountProjectList();
+  const localProjects = useLiveThisComputerCatalog(true);
+  const originVersion = useSyncExternalStore(subscribeProjectOriginMemory, projectOriginMemoryVersion, projectOriginMemoryVersion);
+  const openTabs = useRootAppStore((s) => [
+    s.projectBinding?.key ?? "",
+    ...s.openRemoteProjectTabs.map((tab) => tab.key),
+    ...s.openProjectTabRoots,
+  ].join("|"));
   return useMemo(() => ({
     activePin,
     thisMachineKey,
     connections: snapshot?.connections ?? [],
     projects: accountList.state === "ready" ? accountList.projects : null,
     machineNames: accountList.machineNames ?? {},
-  }), [accountList, activePin, snapshot, thisMachineKey]);
+    localProjects,
+    tabsKey: `${openTabs}\n${originVersion}`,
+  }), [accountList, activePin, localProjects, openTabs, originVersion, snapshot, thisMachineKey]);
 }

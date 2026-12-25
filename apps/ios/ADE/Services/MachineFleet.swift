@@ -1218,20 +1218,22 @@ final class MachineFleet: ObservableObject {
   /// customize sheet read the authoritative config without waiting for the next
   /// roster delta. When `ifStill` is supplied, only updates a row whose current
   /// `lead` still matches.
+  @discardableResult
   func applyLocalSessionLeadUpdate(
     sessionId: String,
     lead: SessionLeadConfig?,
     machineKey: String,
     projectId: String,
     ifStill expectedLead: SessionLeadConfig?? = nil
-  ) {
+  ) -> Bool {
     guard connections[machineKey]?.applyLocalSessionLeadUpdate(
       sessionId: sessionId,
       lead: lead,
       projectId: projectId,
       ifStill: expectedLead
-    ) == true else { return }
+    ) == true else { return false }
     publish()
+    return true
   }
 
   /// Republish with the order and live set of the last reconcile. Roster

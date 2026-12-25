@@ -167,7 +167,7 @@
 /* "Keep its chats to read later" in a cloud lane's delete. */
 .adecl-keep-chats { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--color-fg); cursor: pointer; }
 .adecl-keep-chats input { margin-top: 2px; accent-color: var(--adec-400); }
-.adecl-keep-chats > span { display: flex; flex-direction: column; gap: 1px; }
+.adecl-keep-chats-words { display: flex; flex-direction: column; gap: 1px; }
 
 /* The change-size dialog uses the ADE Cloud page's size cards (B14-23). */
 .adecl-tier-cards { margin-bottom: 12px; }

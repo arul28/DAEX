@@ -105,6 +105,32 @@ describe("cross-machine handoff boundaries", () => {
       picked: "opened",
     },
     {
+      label: "a main folder on a drive that is not plugged in, which an older brain sends no answer for, never beats a clone that is there",
+      checkouts: [
+        { id: "unplugged", lastOpenedAt: 900, isMain: true },
+        { id: "clone", lastOpenedAt: 100, exists: true },
+        { id: "deleted", lastOpenedAt: 950, isMain: true, exists: false },
+      ],
+      picked: "clone",
+    },
+    {
+      label: "a main folder on a drive that its brain says is not plugged in never beats a clone, also one on a slow disk",
+      checkouts: [
+        { id: "unplugged", lastOpenedAt: 900, isMain: true, folderState: "driveMissing" as const },
+        { id: "clone", lastOpenedAt: 100, folderState: "unknown" as const },
+        { id: "deleted", lastOpenedAt: 950, isMain: true, exists: false },
+      ],
+      picked: "clone",
+    },
+    {
+      label: "a main folder on a disk that did not answer in time keeps its place before a clone that is there",
+      checkouts: [
+        { id: "slow", lastOpenedAt: 100, isMain: true, folderState: "unknown" as const },
+        { id: "clone", lastOpenedAt: 900, exists: true },
+      ],
+      picked: "slow",
+    },
+    {
       label: "an older brain that sends no folder check: the most recent wins",
       checkouts: [{ id: "a", lastOpenedAt: 100 }, { id: "b", lastOpenedAt: 900 }],
       picked: "b",

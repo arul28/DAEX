@@ -25,8 +25,8 @@ import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
 import { NoProjectCopyNotice } from "./ProjectCopyScope";
-import { borrowedRunnersWarningForChats, borrowedRunnersWarningForLanes, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
-import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
+import { borrowedLead } from "../cloudLane/borrowedLead";
+import { borrowedRunnersWarningForLanesAndChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 
 /**
  * Settings → Deleted & Archived → Archive: every lane, chat and shell you
@@ -444,18 +444,13 @@ export function ArchiveSection() {
         ...(item.parentChatId ? { orchestrationParentSessionId: item.parentChatId, spawnKind: "subagent" as const } : {}),
       }));
     if (!(await readBorrowersOnce(...targets.map((row) => row.pin)))) return;
-    const laneWarning = laneIds.length > 0
-      ? borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", extraSessions)
-      : null;
-    const chatWarning = chatIds.length > 0
-      ? borrowedRunnersWarningForChats(chatIds, chatIds.length === 1 ? "chat" : "chats", extraSessions)
-      : null;
+    const runnerWarning = borrowedRunnersWarningForLanesAndChats(laneIds, chatIds, extraSessions);
     const baseMessage = hasLane
       ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
       : "Gone for good — transcripts too. Any subagents are deleted too.";
     const ok = await confirmDialog({
       title: `Delete ${describeRefs(refs)}?`,
-      message: withBorrowedLead(laneWarning, withBorrowedLead(chatWarning, baseMessage)),
+      message: borrowedLead(runnerWarning, baseMessage),
       confirmLabel: "Delete",
       destructive: true,
     });

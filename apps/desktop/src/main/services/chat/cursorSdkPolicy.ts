@@ -6,7 +6,7 @@ import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
-import { evaluateMcpToolApprovalPolicy, parseMcpToolName } from "../../../shared/permissionPolicy";
+import { evaluateMcpToolApprovalPolicy, evaluatePermissionPolicy, parseMcpToolName, type PermissionPolicyDecision } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
@@ -291,6 +291,11 @@ function isCursorMcpToolName(toolName: string): boolean {
     || lower.startsWith("mcp_");
 }
 
+/** Cursor's own tools for the resources of an MCP server (`ListMcpResources`, `FetchMcpResource`, which can also save a file). */
+function isCursorMcpResourceTool(toolName: string): boolean {
+  return !isCursorMcpToolName(toolName) && /mcp_?resource/.test(normalizeToolName(toolName));
+}
+
 /**
  * MCP tool name reported by Cursor's `preToolUse` hook envelope
  * (`mcp_tool_name` / `mcpToolName`) or carried in `request.toolName`
@@ -315,17 +320,45 @@ export function extractCursorHookMcpToolName(
 }
 
 /**
- * Whether a Cursor hook targets a DAEX-owned MCP server name (`daex-cto` or
- * `daex-apps`) via Cursor's envelope `mcp_server_name`. The worker uses this
- * to delegate such hooks to the host, which owns session provenance and
- * `hostPermissionPolicy`.
+ * Whether the host decides a Cursor hook, not the worker: a call to a DAEX-owned
+ * MCP server (`daex-cto`, `daex-apps`), because the host owns session provenance,
+ * and every MCP call of a chat with a host permission policy (`hasHostPolicy`),
+ * which the worker does not hold.
  */
-export function isDaexOwnCursorMcpHook(
+export function hostDecidesCursorHook(
   request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+  hasHostPolicy: boolean,
 ): boolean {
-  if (!isCursorMcpToolName(request.toolName)) return false;
   const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
-  return Boolean(server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+  const isMcpName = isCursorMcpToolName(request.toolName);
+  if (hasHostPolicy && (server || isMcpName || isCursorMcpResourceTool(request.toolName))) return true;
+  return Boolean(isMcpName && server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+}
+
+/** The host policy's answer to a call that goes to an MCP server, or null for any other call. */
+function hostVerdictOnCursorMcp(policy: AgentChatPermissionPolicy, request: CursorSdkHookRequest): PermissionPolicyDecision | null {
+  const server = extractCursorHookMcpServerName(request.raw) ?? parseMcpToolName(request.toolName)?.server;
+  if (isCursorMcpResourceTool(request.toolName)) {
+    // Only the input names the server of a resource, and Cursor asks that one.
+    const asked = server ?? readString(asRecord(request.toolInput)?.server);
+    const judge = (rules: Partial<AgentChatPermissionPolicy>, toolName: string) =>
+      evaluatePermissionPolicy({ ...rules, fallback: "ask" }, { toolName, provider: "cursor" });
+    // A rule can name Cursor's tool or the server, so `fallback` answers only when neither has one.
+    const verdicts = [request.toolName, `mcp:${asked ?? "*"}:${request.toolName}`].map((toolName) => judge(policy, toolName));
+    if (verdicts.includes("deny")) return "deny";
+    // Without a server the call lists them all, also one where a rule refuses it.
+    const refusedOnOne = !asked && policy.deniedTools?.some((rule) => {
+      const named = parseMcpToolName(rule);
+      return named ? judge({ deniedTools: [rule] }, `mcp:${named.server}:${request.toolName}`) === "deny" : /^\s*mcp/i.test(rule);
+    });
+    if (verdicts.includes("allow") && !refusedOnOne) return "allow";
+  } else if (server) {
+    return evaluateMcpToolApprovalPolicy(policy, server, extractCursorHookMcpToolName(request));
+  } else if (!isCursorMcpToolName(request.toolName)) {
+    return null;
+  }
+  // No rule can be read against a server that nobody named, a `deniedTools` one included.
+  return policy.fallback === "deny" ? "deny" : "ask";
 }
 
 function daexOwnCursorMcpServer(
@@ -1050,16 +1083,10 @@ export function evaluateCursorSdkHook(args: {
    */
   hostPermissionPolicy?: AgentChatPermissionPolicy | null;
 }): "allow" | "deny" | "ask" {
-  const mcpServer = extractCursorHookMcpServerName(args.request.raw);
-  const hostMcpVerdict = args.hostPermissionPolicy && mcpServer
-    ? evaluateMcpToolApprovalPolicy(
-      args.hostPermissionPolicy,
-      mcpServer,
-      extractCursorHookMcpToolName(args.request),
-    )
-    : null;
+  const hostMcpVerdict = args.hostPermissionPolicy ? hostVerdictOnCursorMcp(args.hostPermissionPolicy, args.request) : null;
   if (hostMcpVerdict === "deny") {
-    args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer} tool call.`;
+    const mcpServer = extractCursorHookMcpServerName(args.request.raw) ?? parseMcpToolName(args.request.toolName)?.server;
+    args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer ?? "MCP"} tool call.`;
     return "deny";
   }
 
@@ -1103,7 +1130,7 @@ export function evaluateCursorSdkHook(args: {
       : "This chat is read-only (plan/ask). Present the plan before making changes.";
     return "deny";
   }
-  if (hostMcpVerdict === "ask") return "ask";
+  if (hostMcpVerdict) return hostMcpVerdict;
   if (args.policy.approvalPolicy === "never") return "allow";
   if (args.request.risk === "read") return "allow";
   const grantKey = cursorSdkSessionApprovalKey(args.request);
@@ -1134,10 +1161,22 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   return folder !== null && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder);
 }
 
-/** The folder a read-only chat's command is judged in and runs in (`allowCursorCall`): the one it names, or the chat's. */
+/** Every spelling of a shell call's folder: `cwd`, `workingDirectory`, `working_directory`. */
+function isShellFolderKey(key: string): boolean {
+  return ["cwd", "workingdirectory"].includes(normalizedObjectKey(key));
+}
+
+/**
+ * The folder a read-only chat's command is judged in and runs in (`allowCursorCall`):
+ * the one it names, or the chat's. Null when it names two, because this check
+ * cannot know which one Cursor takes.
+ */
 function cursorShellFolder(request: CursorSdkHookRequest): ReadOnlyShellOptions | null {
-  const named = asRecord(request.toolInput)?.cwd ?? "";
-  return typeof named === "string" ? folderOfCall(request.cwd, named) : null;
+  const named = new Set(Object.entries(asRecord(request.toolInput) ?? {})
+    .filter(([key, value]) => isShellFolderKey(key) && value !== undefined && value !== null && value !== "")
+    .map(([, value]) => value));
+  const [folder = ""] = named;
+  return named.size < 2 && typeof folder === "string" ? folderOfCall(request.cwd, folder) : null;
 }
 
 export function denyCursorHook(reason: string): CursorSdkHookDecision {
@@ -1156,11 +1195,13 @@ export function allowCursorHook(): CursorSdkHookDecision {
  * The answer for a call that `evaluateCursorSdkHook` allows. Cursor keeps one
  * shell open, and a call that names no folder runs where an earlier `cd` left
  * it, which no hook says. So in a read-only chat the answer names the folder
- * that the command was judged in.
+ * that the command was judged in, and only that one.
  */
 export function allowCursorCall(request: CursorSdkHookRequest, policy: Pick<CursorSdkPermissionPolicy, "approvalPolicy">): CursorSdkHookDecision {
   const folder = policy.approvalPolicy === "read-only" && request.risk === "shell" ? cursorShellFolder(request) : null;
-  return folder ? { permission: "allow", updated_input: { ...asRecord(request.toolInput), cwd: folder.cwd } } : allowCursorHook();
+  if (!folder) return allowCursorHook();
+  const rest = Object.entries(asRecord(request.toolInput) ?? {}).filter(([key]) => !isShellFolderKey(key));
+  return { permission: "allow", updated_input: { ...Object.fromEntries(rest), cwd: folder.cwd } };
 }
 
 export function approvalPolicyLabel(policy: CursorSdkApprovalPolicy): string {

@@ -88,7 +88,8 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
-import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
+import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
+import { withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
@@ -339,32 +340,33 @@ function withCallerAccess(
 }
 
 /**
- * Normalizes any explicit `workGroup` and strips CLI lineage control flags
- * (`noParent`) from a cloud launch's `chat.create` payload before storage.
+ * Normalizes any explicit `workGroup`, strips CLI lineage control flags
+ * (`noParent`), and strips `lead` for non-person callers from a cloud launch's
+ * `chat.create` payload before storage.
  */
-function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"]): {
+function readCloudLaunchCreateWorkGroup(
+  rawCreate: ChatLaunchChatArgs["create"],
+  options: { allowLead: boolean },
+): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
-  explicitWorkGroup: SessionWorkGroup | null;
-  explicitlyUngrouped: boolean;
+  /** The caller's choice: a group, `null` for ungrouped, `undefined` to inherit. */
+  requestedWorkGroup: SessionWorkGroup | null | undefined;
 } {
   const {
     noParent: rawNoParent,
     workGroup: rawWorkGroup,
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
-  const explicitWorkGroup = normalizeSessionWorkGroup(rawWorkGroup);
-  if (rawWorkGroup !== undefined && rawWorkGroup !== null && !explicitWorkGroup) {
-    throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
-  }
+  const requestedWorkGroup = readRequestedWorkGroup(rawWorkGroup);
+  const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
   return {
     create: {
-      ...rest,
-      ...(explicitWorkGroup ? { workGroup: explicitWorkGroup } : {}),
+      ...baseCreate,
+      ...(requestedWorkGroup ? { workGroup: requestedWorkGroup } : {}),
     },
     noParent: rawNoParent === true,
-    explicitWorkGroup,
-    explicitlyUngrouped: rawWorkGroup === null,
+    requestedWorkGroup,
   };
 }
 
@@ -1244,6 +1246,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      * first start, since the server may give it a new computer.
      */
     async lane_launch(rawArgs?: unknown) {
+      const requestedAt = Date.now();
       const args = record(rawArgs);
       const asked = record(args.launch) as unknown as ChatLaunchArgs;
       // A CLI session needs a window to start its terminal in, which a brain
@@ -1267,7 +1270,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
-      const createWorkGroup = asked.chat?.create ? readCloudLaunchCreateWorkGroup(asked.chat.create) : null;
+      const createWorkGroup = asked.chat?.create
+        ? readCloudLaunchCreateWorkGroup(asked.chat.create, { allowLead: approval.by === "person" })
+        : null;
       const launch: ChatLaunchArgs = {
         ...asked,
         ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
@@ -1290,6 +1295,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         originUrl: text(args, "originUrl") ?? deps.projectOriginUrl?.() ?? null,
         madeByChat: madeByChat(approval),
         caller: { chatSessionId, permissionLevel: callerLevel },
+        requestedAt,
       };
       // The same id on a launch that failed before its computer's brain took
       // it is a retry, and the server may make it a new computer: it passes
@@ -1346,8 +1352,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           && !approval.automation
           && !approval.viaAdeMcp
           && !createWorkGroup?.noParent
-          && !createWorkGroup?.explicitWorkGroup
-          && !createWorkGroup?.explicitlyUngrouped
+          && createWorkGroup?.requestedWorkGroup === undefined
           && typeof deps.approvals?.planWorkGroup === "function";
         const runStart = async () => {
           let launchForStart = launch;

@@ -32,6 +32,7 @@ import { cn } from "../ui/cn";
 import { Z_LAYERS } from "../ui/zLayers";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { confirmHighRiskShare, useLaneShareDefaults } from "./laneShareDefaults";
+import { laneTypeOnCheckouts } from "./laneShareRoutes";
 import { LANE_SHARE_UNDO_MS, removeLaneShareWithUndo, revokeGivenShares, undoLaneShareRemoval } from "./laneShareActions";
 import {
   formatLaneShareAgo,
@@ -115,7 +116,7 @@ export type LaneSharePanelProps = {
   focusGrantId?: string | null;
   /**
    * The lane is the main checkout: a guest's agents would run in the
-   * repository root on its current branch. Unset: read from this tab's lanes.
+   * repository root on its current branch. Unset: read from the lanes this window lists.
    */
   isPrimary?: boolean;
   onClose: () => void;
@@ -131,25 +132,12 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const requests = React.useMemo(() => allRequests.filter((request) => request.laneId === laneId), [allRequests, laneId]);
   const { defaults } = useLaneShareDefaults();
   const onCloud = useAdeCloudLaneForBinding(props.pin ?? null) != null;
-  const primaryFromStore = useAppStore((s) => {
-    if (props.isPrimary != null) return false;
-    const targetPinKey = props.pin?.key ?? null;
-    if (!targetPinKey || targetPinKey === s.projectBinding?.key) {
-      const own = s.lanes.find((lane) => lane.id === laneId);
-      if (own) return own.laneType === "primary";
-    }
-    const slices = Object.values(s.crossMachineLanesByMachineId);
-    if (targetPinKey) {
-      const matched = slices.find((slice) => slice.binding?.key === targetPinKey)?.lanes.find((lane) => lane.id === laneId);
-      if (matched) return matched.laneType === "primary";
-    }
-    for (const slice of slices) {
-      const found = slice.lanes.find((lane) => lane.id === laneId);
-      if (found) return found.laneType === "primary";
-    }
-    return s.lanes.find((lane) => lane.id === laneId)?.laneType === "primary";
+  const laneType = useAppStore((s) => {
+    const target = pin ?? s.projectBinding;
+    return target ? laneTypeOnCheckouts(laneId, [target], s) : null;
   });
-  const isPrimary = props.isPrimary ?? primaryFromStore;
+  // A lane no list names yet counts as the main checkout, so its warning is never missing.
+  const isPrimary = props.isPrimary ?? (laneType === null || laneType === "primary");
   const displayLaneName = laneDisplayName({ name: laneName, laneType: isPrimary ? "primary" : "worktree" });
   const [now] = React.useState(() => Date.now());
 

@@ -8,9 +8,10 @@ import {
   scheduledWakeState,
   sessionStatusPresentation,
   sessionStatusShoutsLabel,
+  sessionTurnStallMs,
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
-import { isHiddenFromWork, type TerminalSessionSummary } from "./types/sessions";
+import { isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
 import { isLeadSession } from "./lead";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
@@ -61,6 +62,8 @@ export type SpawnNestingSession = Pick<
   | "usageLimitResume"
   | "chatActivityMode"
   | "nextWakeAt"
+  | "currentTurnStartedAt"
+  | "turnOpenWorkCount"
   | "archivedAt"
   | "identityKey"
   | "sideChatParentSessionId"
@@ -119,6 +122,11 @@ export function isChatToolType(toolType: string | null | undefined): boolean {
 /** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
 export function isLiveChatToolType(toolType: string | null | undefined): boolean {
   return isChatToolType(toolType) && toolType !== "t3-chat";
+}
+
+/** Agent chats and tracked agent CLIs; plain shells are not agents. */
+export function isWorkAgentSession(session: Pick<TerminalSessionSummary, "toolType">): boolean {
+  return isChatToolType(session.toolType) || isTrackedAgentCliToolType(session.toolType);
 }
 
 /** What a session is, in the words lane surfaces use: an agent chat, an agent CLI in a terminal, or a shell. */
@@ -458,14 +466,25 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
  * Does this subagent keep its parent's work open? True while it is mid-turn or
  * parked on a scheduled wake that has not come due (`scheduledWakeState`): it
  * reports back and wakes its parent when that turn ends, so the parent's real
- * Done is still to come. An archived, snoozed, settled, finished or failed
- * child does not.
+ * Done is still to come. An archived, snoozed, settled, stale/stalled, finished,
+ * or failed child does not — a stale run, or a live turn silent past the stall
+ * bar with no open work (`sessionTurnStallMs`), must not lift a resting
+ * cross-lane or cross-machine parent into Waiting and bury the parent/group in
+ * Working.
  */
 export function subagentKeepsParentBusy(child: SpawnNestingSession, nowMs: number = Date.now()): boolean {
   if (child.archivedAt) return false;
   const phase = spawnNestingPhase(child, nowMs);
   if (isSessionFiledAsSnoozed(child, phase, nowMs)) return false;
-  if (phase === "starting" || phase === "running" || phase === "stale") return true;
+  if (phase === "starting" || phase === "running") {
+    // A live turn that went silent past the stall bar with no open work may be
+    // dead (`sessionTurnStallMs`), long before the three-hour stale bar moves
+    // its phase. Treat it like a stale run unless a scheduled wake still
+    // promises a report; a turn with open work never stalls, so a legitimate
+    // long-running command keeps its parent busy.
+    return sessionTurnStallMs(child, nowMs) === null
+      || scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
+  }
   return (phase === "ready" || phase === "idle") && scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
 }
 

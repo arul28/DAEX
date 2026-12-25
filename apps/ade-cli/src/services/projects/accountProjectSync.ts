@@ -20,9 +20,10 @@ import { ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE } from "../../../../account-dire
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isInsideTempFolder } from "../../../../desktop/src/main/services/shared/pathCompare";
 import type { ProjectAccountLink, ProjectRecord, ProjectRegistry } from "./projectRegistry";
-import type { ProjectFolderState } from "./projectFolderPresence";
+import type { readProjectFolderMarks } from "./projectFolderPresence";
 import type { GithubRepoLookup, GithubRepoLookupResult } from "./githubRepoLookup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
 import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
 
 /**
@@ -35,8 +36,9 @@ import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
  * 1. The heartbeat answer carries the list's cursor. When it differs from the
  *    one held here, read what changed (`GET /account/projects?since=`).
  * 2. Build this machine's copies from the registry: projects the person
- *    opened, with a GitHub origin, not a test registration, not gone, and
- *    not inside a folder a tool owns (`.git`, `node_modules`, `.ade/worktrees`,
+ *    opened, with a GitHub origin, not a test registration, not gone, not a
+ *    Git worktree of another checkout (wherever it is), and not inside a
+ *    folder a tool owns (`.git`, `node_modules`, `.ade/worktrees`,
  *    `.claude/worktrees`, the OS temp folders). A project opened on purpose
  *    (desktop, phone, `ade` with a path) counts anywhere else, a hidden
  *    folder such as `~/.config/nvim` too; any other one only in a real folder
@@ -89,6 +91,10 @@ const PULL_BACKOFF_BASE_MS = 60 * 1000;
 const PULL_BACKOFF_MAX_MS = 30 * 60 * 1000;
 /** Even with no visible change, look at the folders again this often (a deleted folder). */
 const FULL_RECHECK_MS = 30 * 60 * 1000;
+/** How long a run waits for the disk to say which folders are there. A new folder it does not hear of is not published. */
+const FOLDER_READ_BUDGET_MS = 1_000;
+/** When a new folder that could not be read is looked at again. */
+const UNREAD_FOLDER_RECHECK_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_LIST_BODY_BYTES = 24 * 1024 * 1024;
 /** Path segments that mark a scratch folder. */
@@ -152,7 +158,7 @@ export type AccountProjectSyncOptions = {
   /** The account signed in on this machine now, or null. */
   getAccountUserId: () => string | null;
   lookupRepo: GithubRepoLookup;
-  readFolderStates: (records: readonly { rootPath: string }[]) => Promise<ProjectFolderState[]>;
+  readFolderMarks: typeof readProjectFolderMarks;
   isDevTestMachine: () => boolean;
   fetchImpl?: typeof fetch;
   watchChanges?: boolean;
@@ -560,6 +566,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
   let queued: AccountProjectHeartbeat | null = null;
   let stopped = false;
   let runs = 0;
+  /** New folders the last check held back because it could not read them. */
+  let unreadFolders = 0;
   /** List reads that failed in a row; the next one waits a backoff, not 30 minutes. */
   let pullFailures = 0;
   /**
@@ -645,7 +653,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     return true;
   };
 
-  const eligibleCandidates = async (machineKey: string): Promise<Candidate[]> => {
+  const eligibleCandidates = async (machineKey: string, userId: string): Promise<Candidate[]> => {
     const withIdentity: Candidate[] = [];
     for (const record of options.registry.list()) {
       if (record.catalogVisibility !== "recent" || record.registrationSource === "test") continue;
@@ -689,8 +697,21 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
     // A folder that is gone is not a copy. A drive that is not plugged in, or
     // a check that ran out of time, keeps the copy: it is still the person's.
-    const states = await options.readFolderStates(withIdentity.map((candidate) => candidate.record));
-    return withIdentity.filter((_candidate, index) => states[index] !== "gone");
+    // Nor is a Git worktree: its repository's copy is its main checkout. A
+    // folder whose Git files gave no answer may be one, also when the folder
+    // itself is there. So only a copy this account already has stays; any
+    // other is published once it is read.
+    const marks = await options.readFolderMarks(withIdentity.map((candidate) => candidate.record), { budgetMs: FOLDER_READ_BUDGET_MS });
+    let unread = 0;
+    const eligible = withIdentity.filter(({ record }, index) => {
+      const mark = marks[index]!;
+      if (mark.exists === false || isLinkedWorktree(mark)) return false;
+      if (mark.worktreeOf === null || (record.accountProjectId && record.accountProjectUserId === userId)) return true;
+      unread += 1;
+      return false;
+    });
+    unreadFolders = unread;
+    return eligible;
   };
 
   const runLookups = async (candidates: Candidate[], state: AccountProjectSyncState, limit: number): Promise<void> => {
@@ -852,7 +873,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         if (!await pull(latest, state)) throw new Error("Project refresh failed");
         if (stopped || options.getAccountUserId() !== userId) return;
         // Now, not at the next heartbeat: until then a push here goes to the frozen DAEX copy.
-        await migrateOrigins(await eligibleCandidates(latest.machineKey), state, userId);
+        await migrateOrigins(await eligibleCandidates(latest.machineKey, userId), state, userId);
         if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
         writeState(options.adeDir, state);
         lastGate = null;
@@ -902,7 +923,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     // Signed out or switched while the read ran: drop what was read.
     if (options.getAccountUserId() !== userId) return;
 
-    const candidates = await eligibleCandidates(event.machineKey);
+    const candidates = await eligibleCandidates(event.machineKey, userId);
     if (await migrateOrigins(candidates, state, userId)) dirty = true;
     if (stopped || options.getAccountUserId() !== userId) return;
     const lookupsBefore = JSON.stringify(state.repoLookups);
@@ -1022,6 +1043,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
           ...(pullFailures > 0 && state.cursor !== event.accountProjectsCursor
             ? [at + backoff(PULL_BACKOFF_BASE_MS, PULL_BACKOFF_MAX_MS, pullFailures)]
             : []),
+          ...(unreadFolders > 0 ? [at + UNREAD_FOLDER_RECHECK_MS] : []),
         ),
       }
       : null;
@@ -1074,7 +1096,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     if (!userId) return { ok: false, code: "signed_out", message: `Sign in to ${BRAND.NAME} on this computer first.` };
     const loadedBefore = readAccountProjectState(options.adeDir, logger);
     const machineKeyHint = stateForAccount(loadedBefore, userId).published?.machineKey ?? "";
-    const candidates = await eligibleCandidates(machineKeyHint);
+    const candidates = await eligibleCandidates(machineKeyHint, userId);
     const target = candidates.find((candidate) => candidate.record.projectId === checkoutId);
     if (!target) {
       return { ok: false, code: "not_a_copy", message: `That folder is not a GitHub project ${BRAND.NAME} lists on this computer.` };

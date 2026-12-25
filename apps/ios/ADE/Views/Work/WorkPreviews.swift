@@ -1321,7 +1321,8 @@ private struct WorkStreamGroupsPreviewHost: View {
       searchText: "",
       organization: .byLane,
       orderedLanes: WorkPreviewData.rootLanes,
-      pullRequests: WorkPreviewData.rootPullRequests
+      pullRequests: WorkPreviewData.rootPullRequests,
+      foldBusyLanes: true
     )
   }
 
@@ -1520,6 +1521,11 @@ private struct WorkStreamGroupsPreviewHost: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                   }
+                } header: {
+                  WorkShelfUngroupedHeader(count: rows.count, wide: false)
+                    .listRowBackground(ADEColor.pageBackground)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(rowInsets)
                 }
                 .id("\(group.id):ungrouped")
               }

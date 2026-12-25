@@ -757,7 +757,9 @@ one. `git blame` does the same with the file of the setting `blame.ignoreRevsFil
 refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
 from git's index file, and `gitPathSettings.ts` reads the settings from the config files of
 the checkout and the person (not from the system's file). Git is refused when its folder of hooks (`core.hooksPath`,
-or its own) has a `post-index-change` hook, because `git status` runs that one. Other settings
+or its own) has a `post-index-change` hook, because `git status` runs that one. Only the exact name
+counts (on Windows also with `.exe` or an ending of `PATHEXT`): git puts `post-index-change.sample` in new
+repositories and never runs it. Other settings
 of the person can also name a program that a read runs, for example `core.fsmonitor`,
 `filter.<name>.clean` and `diff.external`. The check does not judge these, also when the
 program is a file of the project. The check starts no program: that
@@ -774,7 +776,8 @@ another computer (`\\host\share`), another name of a file (`x::$DATA`) and a sta
 whose name ends in a dot or a space are refused.
 
 A `jq` or `gh --jq` filter that
-reads the environment or another file is refused, and so are
+reads the environment or another file is refused (`modulemeta` prints the first line of a file
+in its error), and so are the `jq` options that name one (`-f`, `-L`, `--library-path`),
 `/proc/<process>` and `gh auth status -t`. `gh` passes only when each address and each
 repository in the line is on github.com (`ghMayAskOtherHost`), because the request takes the
 text of the line with it. A chat for GitHub Enterprise gets a card for these. `find`, `rg`, `grep`, `uniq`, `sort`,
@@ -784,8 +787,11 @@ Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
-plan/ask gets `shell` behind the read-only hook; Pi gets `bash` (and
-`powershell` on Windows) behind `withPiReadOnlyShell`; OpenCode and Copilot
+plan/ask gets `shell` behind the read-only hook, which refuses a call that names two
+folders (`cwd`, `workingDirectory`, `working_directory`) and answers with only the
+`cwd` that it judged; Pi gets `bash` (and
+`powershell` on Windows) behind `withPiReadOnlyShell`, where a shell that DAEX does not
+know must read in every dialect of the computer (`shellCommandIsReadOnlyInShell`); OpenCode and Copilot
 answer a plan's shell ask `once` when it reads, but not when a host policy says
 `ask` (on OpenCode, any host policy); Grok, Kimi, Qwen, Devin and
 Antigravity allow an `execute` request once when it reads. Droid and Muse keep
@@ -801,7 +807,11 @@ first `@` for a program that Git for Windows may bring (it reads its arguments
 again), `%NAME%` in `cmd.exe`, and
 `&`, `|`, `<`, `>`, `^`, `%` in the words of a `.cmd` file, which `daex` is on
 Windows. PowerShell also refuses a cmdlet option that stores its output in a
-variable, and a line that starts with a variable without `&`. `shellWords.ts`
+variable, and a line that starts with a variable without `&`. After `&`, the CLI's
+variable counts only when PowerShell expands it: `& '$env:DAEX_CLI_PATH'` names a file of
+the project. In `$env:DAEX_CLI_BIN"_DIR/daex"` the name ends at the quote, so this is another
+variable. `$null` as a target counts only without quotes, because `> '$null'` writes a
+file with that name. `shellWords.ts`
 splits the line, `shellFolders.ts` looks at the disk.
 To `cmd.exe` a `'` is a part of a name. It starts `'git'.cmd` of the project for `'git' status`,
 so a program's name with a `'` is refused on Windows. It also runs what follows the `|` in
@@ -813,8 +823,9 @@ shell itself and only shows its arguments, so its call can have an operator in `
 variable counts only by its exact name, with no quote or `\` in the name, and when the shell
 expands it (`posixShellRunsCli`):
 `$daex_cli_path` disappears there, and the next word is the program. That also happens to
-`$DAEX_CLI_PATH` without quotes when it is not set, so then `--help` after a command and
-`git` are refused. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
+`$DAEX_CLI_PATH` without quotes when it is not set, and a value with a space starts the part
+before the space. So a POSIX shell line needs the quotes: `"$DAEX_CLI_PATH" lanes list` or
+`"$DAEX_CLI_BIN_DIR/daex" lanes list`. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
 refused when a folder where the shell can be has a file such as `git.cmd` for one of its
 programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
 program gives it, so on Windows a bash line must read as written and in that form
@@ -841,6 +852,10 @@ The renderer resolves a `ModelDescriptor`; `createSession` stores `shortId` as
 | Copilot | `session.setModel` live | live | live |
 | ACP | coordinator after every entry ([acp spec](acp-providers-spec.md#model-and-effort-selection)) | teardown + rejoin | config option |
 
+- An ACP agent runs an unknown model on its own default with no error. So a start and
+  a switch refuse a name that is not on the account's list (`resolveAcpModelByName`).
+  `default`, a saved key's model and the model that the chat already runs pass. That
+  last one is checked again when the switch drops the key or the preset that brought it.
 - Live ACP model reports merge into curated rows
   (`replaceDynamicAcpModelDescriptors`, `resolveAcpModelDescriptor`).
 - **Served-model mismatch** (`servedModelMismatch.ts`): spellings, context tiers,

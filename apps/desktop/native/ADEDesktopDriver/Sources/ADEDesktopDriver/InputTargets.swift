@@ -24,14 +24,25 @@ extension DriverRuntime {
         } ?? laneWindows.first
     }
 
-    /// The element's window becomes its app's key window, unless the user is
-    /// working in that app: their own window keeps the keyboard.
-    func makeKeyWindow(of record: ObservedElement) {
-        guard let windowId = record.windowId, !isAppActive(record.pid) else { return }
+    /// The element's window becomes its app's key window, unless another window
+    /// must keep the keyboard.
+    func makeKeyWindow(of record: ObservedElement, laneId: String) {
+        // One read: the window that loses the keyboard is the one that was asked about.
+        let key = accessibility.keyWindowId(pid: record.pid)
+        guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, from: key, laneId: laneId) else { return }
         backgroundInput.makeKeyWindow(
-            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame),
-            replacing: accessibility.keyWindowId(pid: record.pid)
+            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame), replacing: key
         )
+    }
+
+    /// Whether a lane can move the keyboard of an app from its `key` window. In
+    /// an app that is in front, a person can be typing: in a window of their own, in
+    /// a menu bar panel, on the desktop, or in the window of another lane. Nobody
+    /// loses the keyboard when a window of this lane has it already.
+    func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> CGWindowID?, laneId: String) -> Bool {
+        guard isAppActive(pid) else { return true }
+        guard let key = key() else { return false }
+        return windows.listWindows(laneId: laneId).contains { $0.id == key }
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {
@@ -54,21 +65,29 @@ extension DriverRuntime {
 
     /// The frames of every ADE lane display on this Mac — this helper's and
     /// any other ADE helper's, which all share one vendor id — plus `lane`.
+    /// A display in a mirror set is none: while a person controls this Mac from
+    /// a phone, `PhysicalScreenFit` shows their own desktop on one.
     static func adeDisplayFrames(including lane: CGRect) -> [CGRect] {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [lane] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [lane] }
         return [lane] + ids.prefix(Int(count))
-            .filter { VirtualDisplayIdentity.isADEDisplay($0) }
+            .filter { VirtualDisplayIdentity.isADEDisplay($0) && CGDisplayIsInMirrorSet($0) == 0 }
             .map { CGDisplayBounds($0) }
     }
 
-    /// Every on-screen window-server entry, front to back.
+    /// Every on-screen window-server entry that can be seen, front to back.
     static func onScreenRows() -> [WindowHitTest.WindowServerRow] {
-        let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return raw.compactMap { entry in
-            guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+        rows(of: CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+    }
+
+    /// An entry with no opacity covers nothing: the window server gives it no
+    /// click, and an app can keep such a window over its whole screen.
+    static func rows(of entries: [[String: Any]]) -> [WindowHitTest.WindowServerRow] {
+        entries.compactMap { entry in
+            guard (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let pid = entry[kCGWindowOwnerPID as String] as? Int32,
                   let number = entry[kCGWindowNumber as String] as? UInt32,
                   let layer = entry[kCGWindowLayer as String] as? Int,
                   let bounds = entry[kCGWindowBounds as String] as? [String: Any],
