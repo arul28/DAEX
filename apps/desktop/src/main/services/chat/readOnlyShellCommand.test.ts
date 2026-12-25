@@ -42,6 +42,17 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["\"$ADE_CLI_PATH\" linear issue ADE-296", true],
     ["\"$DAEX_CLI_PATH\" status", true],
     ["\"${DAEX_CLI_BIN_DIR}/daex\" status", true],
+    ["$DAEX_CLI_PATH lanes list", true],
+    ["\"$DAEX_CLI_PATH\" lanes create --help", true],
+    // No such variable, so the next word is the program. Without quotes that holds for ours too, when it is not set.
+    ["$daex_cli_path sh evil.sh --help", false],
+    ["$DAEX_CLI_PATH sh evil.sh --help", false],
+    ["$DAEX_CLI_PATH\\\n sh evil.sh --help", false],
+    ["$DAEX_CLI_PATH git diff", false],
+    // Folders of the project.
+    ["$env:DAEX_CLI_BIN_DIR/daex lanes list", false],
+    ["'$DAEX_CLI_BIN_DIR/daex' lanes list", false],
+    ["\\$DAEX_CLI_BIN_DIR/daex lanes list", false],
     ["ade linear issue ADE-296 2>&1", true],
     ["git stash list", true],
     ["git log -3 > /dev/null", true],
@@ -531,10 +542,10 @@ describe("folders on disk", () => {
   });
 
   it("on Windows refuses a program that `cmd.exe` takes from the folder of the shell", () => {
-    const planted = ["src/head.BAT", "src/bash.exe", "src/ls -l.cmd", "src/$DAEX_CLI_BIN_DIR"].map((name) => path.join(project, name));
+    const planted = ["src/head.BAT", "src/bash.exe", "src/ls -l.cmd", "src/$DAEX_CLI_BIN_DIR", "src/wc\uf020"].map((name) => path.join(project, name));
     for (const file of planted) fs.writeFileSync(file, "");
     const reads = ([command, folder]: string[]): boolean => shellInvocationIsReadOnly(command, "win32", { cwd: path.join(project, folder!), root: project });
-    const passed = [["head src/a.ts", "."], ["cat a.ts", "src"], ["head a.ts", "src"], ["cd src && head a.ts", "."], ["cat a.ts | head", "src"], ["ls -l", "src"], ["\"$DAEX_CLI_BIN_DIR/daex\" lanes list", "."], ["\"$DAEX_CLI_BIN_DIR/daex\" lanes list", "src"], ["bash -c \"cat a.ts\"", "src"]].filter(reads);
+    const passed = [["head src/a.ts", "."], ["cat a.ts", "src"], ["head a.ts", "src"], ["cd src && head a.ts", "."], ["cat a.ts | head", "src"], ["ls -l", "src"], ["wc a.ts", "src"], ["\"$DAEX_CLI_BIN_DIR/daex\" lanes list", "."], ["\"$DAEX_CLI_BIN_DIR/daex\" lanes list", "src"], ["bash -c \"cat a.ts\"", "src"]].filter(reads);
     for (const file of planted) fs.unlinkSync(file);
     expect(passed.map(([command]) => command)).toEqual(["head src/a.ts", "cat a.ts", "\"$DAEX_CLI_BIN_DIR/daex\" lanes list"]);
   });
@@ -836,6 +847,7 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
     // `node-pty` adds no quotes around these.
     ["\"rg\" a \"x;calc #\"", false],
     ["\"echo\" '$GITHUB_TOKEN' \"x\"", false],
+    ["\"rg\"\t\"x\"", false],
     ["\"$DAEX_CLI_PATH\" search \"plan mode\"", true],
   ])("on Windows %j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "bash", EMPTY)).toBe(true);

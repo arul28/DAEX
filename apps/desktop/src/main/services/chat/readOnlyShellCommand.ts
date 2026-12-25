@@ -30,7 +30,7 @@ import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
 import { ShellFolders, TooManyPlacesError } from "./shellFolders";
-import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
+import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, posixShellRunsCli, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
  * `cwd` is the folder the command runs in. A link, a repository inside the
@@ -441,8 +441,10 @@ const TRUSTED_SHELL = /^\/(bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^\
 /** The same on Windows. Elsewhere `c:/windows/bash` is a path in the working folder. */
 const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/](windowspowershell[\\/]v1\.0[\\/])?|program files[\\/]powershell[\\/]\d+(-preview)?[\\/])[^\\/]+$/i;
 
-function adeCommandIsReadOnly(args: string[]): boolean {
-  if (argvAlwaysShowsHelp(args)) return true;
+/** `mayVanish`: the CLI is a variable without quotes, so when it is not set, the first of `args` is the program. */
+function adeCommandIsReadOnly(args: string[], mayVanish: boolean): boolean {
+  if (mayVanish && args[0] === "git") return false;
+  if (argvAlwaysShowsHelp(args) && !(mayVanish && !args[0]!.startsWith("-"))) return true;
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -833,6 +835,8 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   const program = programName(words[0]);
   if (!program) return false;
   if (options.programs && !options.programs.has(program)) return false;
+  const isVariable = words[0]!.text.startsWith("$");
+  if (dialect === "bash" && isVariable && !posixShellRunsCli(words[0]!)) return false;
   // An argument the shell would rewrite cannot be judged from its text.
   if (words.slice(1).some((word) => word.unsafe)) return false;
   const args = words.slice(1).map((word) => word.text);
@@ -853,7 +857,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
-  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
+  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, dialect === "bash" && isVariable && !words[0]!.quoted);
   // `-o` is "or" here.
   if (program === "find") return operandsWithReadingOptions("find", args) !== null;
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;
@@ -940,12 +944,13 @@ function listingPipedIntoFileSearch(segments: Segment[]): boolean {
 /**
  * `node-pty` (Qwen) adds no quotes around a line that starts and ends with a `"`.
  * What is in quotes and what is not then change places for `bash.exe`, so
- * nothing in the line may start another command or show a variable. Only the
- * `$` of `"$DAEX_CLI_PATH"` at the start stays a letter.
+ * nothing in the line may start another command or show a variable, and a tab
+ * can be a part of the program's name. Only the `$` of `"$DAEX_CLI_PATH"` at the
+ * start stays a letter.
  */
 function quotesCanSwap(command: string): boolean {
   const line = command.trim();
-  return line.startsWith('"') && line.endsWith('"') && /[;&|<>$\r\n]/.test(line.slice(2));
+  return line.startsWith('"') && line.endsWith('"') && /[;&|<>$\t\r\n]/.test(line.slice(2));
 }
 
 /**

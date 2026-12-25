@@ -30,8 +30,10 @@ export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location
  * zsh can also expand `^` and `#` (option `EXTENDED_GLOB`), but `HEAD^` and
  * `a#b` are plain words when no file has a matching name. `globStart` is the
  * text that such a name starts with, for a look at the disk.
+ *
+ * `quoted`: a quote is in it, so it stays a word when its variable is empty.
  */
-export type Word = { text: string; unsafe: boolean; globStart?: string };
+export type Word = { text: string; unsafe: boolean; globStart?: string; quoted?: boolean };
 /** One command; `piped` when a `|` feeds it, `joined` when the one before it decides whether it runs, `called` when PowerShell's `&` runs it. */
 export type Segment = Word[] & { piped?: boolean; joined?: "&&" | "||"; called?: boolean };
 /** Longer than any read a person or an agent writes, and short enough for every pattern in this file and in `readOnlyShellCommand.ts`. */
@@ -74,6 +76,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   let wordStarted = false;
   let wordUnsafe = false;
   let wordQuoted = false;
+  let wordStays = false;
   let wordGlobStart: string | undefined;
   // Where zsh's `x~y` (x, but not y) can start; it is a glob only next to a `^` or `#`.
   let wordTilde = Infinity;
@@ -93,12 +96,13 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
       // `cd '~/x'` looks for a folder named `~`.
       if (dialect === "bash" && wordQuoted && word.startsWith("~") && FOLDER_PROGRAMS.has(words[0]?.text ?? "")) return false;
-      words.push({ text: word, unsafe: wordUnsafe, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
+      words.push({ text: word, unsafe: wordUnsafe, quoted: wordStays, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
     }
     word = "";
     wordStarted = false;
     wordUnsafe = false;
     wordQuoted = false;
+    wordStays = false;
     wordGlobStart = undefined;
     wordTilde = Infinity;
     wordList = false;
@@ -160,6 +164,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       quote = char;
       wordStarted = true;
       wordQuoted = true;
+      wordStays = true;
       continue;
     }
     if (char === "\\" && dialect === "bash") {
@@ -345,8 +350,17 @@ export function argumentsFromCmd(command: string): Segment[][] {
 const CLI_PATH_VARIABLE = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH(\})?$`, "i");
 /** The CLI under its bin-dir variable: `$DAEX_CLI_BIN_DIR/daex.cmd` (either variable name, either command name). */
 const CLI_BIN_DIR_COMMAND = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_BIN_DIR(\})?[\\/]${ADE_CLI_NAME_SOURCE}(\.cmd|\.exe|\.ps1)?$`, "i");
+const POSIX_CLI_VARIABLE = new RegExp(String.raw`^\$(${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)|\{${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)\})([\\/]|$)`);
 
-
+/**
+ * Whether a POSIX shell puts a path in the place of a first word that
+ * `programName` takes for the CLI. It has no `$daex_cli_path` and no
+ * `$env:DAEX_CLI_PATH`, so there the next word is the program. A `$` that is
+ * quoted or escaped is a letter in the name of a file.
+ */
+export function posixShellRunsCli(first: Word): boolean {
+  return first.unsafe && POSIX_CLI_VARIABLE.test(first.text);
+}
 
 /**
  * The program a command's first word names, or null when this check cannot

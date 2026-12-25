@@ -794,14 +794,18 @@ so a program's name with a `'` is refused on Windows. It also runs what follows 
 it is refused there, also in a read such as `rg "a|b" src`. `argumentsFromCmd` reads the
 names that a program can get, and the disk is looked at for all of them. Codex starts the
 shell itself and only shows its arguments, so its call can have an operator in `'…'`
-(`joinedArguments`). `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
+(`joinedArguments`). In a POSIX shell the CLI's
+variable counts only by its exact name and when the shell expands it (`posixShellRunsCli`):
+`$daex_cli_path` disappears there, and the next word is the program. That also happens to
+`$DAEX_CLI_PATH` without quotes when it is not set, so then `--help` after a command and
+`git` are refused. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
 refused when a folder where the shell can be has a file such as `git.cmd` for one of its
 programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
 program gives it, so on Windows a bash line must read as written and in that form
 (`lineForGitBash`). `bash` can also be the one of WSL, so the script of a `bash -lc` call
 has no quotes and no `\` there, except from Codex. `node-pty`, which Qwen uses, adds no
 quotes around a line that starts and ends with a `"`, so such a line is refused when it has
-an operator or a `$` after its first word, also around a PowerShell call. An example is
+an operator, a tab or a `$` after its first word, also around a PowerShell call. An example is
 `"$DAEX_CLI_PATH" linear issue X | rg "foo"`.
 
 
