@@ -84,7 +84,7 @@ export function HoverButton({
 
 /**
  * Renders one grouped block of the lane menu. Shared by the lane divider's menu
- * and by the "Lane ▸" submenu on a singleton lane's session card, so both read
+ * and by the "Lane ▸" submenu on each session card, so both read
  * the same groups out of `buildLaneMenuGroups`.
  */
 function LaneMenuEntryView({
