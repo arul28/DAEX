@@ -1343,35 +1343,51 @@ export function quarantineAndRemoveDir(
   renameSyncFn: (src: string, dst: string) => void,
   logger: Logger,
   guards?: { isSourceInPlace?: () => boolean; isQuarantineInPlace?: () => boolean },
-): void {
+): boolean {
   let sourceRealPath: string;
   try {
     const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });
-    if (!st || st.isSymbolicLink()) return;
-    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return;
+    if (!st) return true;
+    if (st.isSymbolicLink()) {
+      // Unlink only the link itself (never its target) when called without an explicit source guard
+      // (e.g. rollback of a claimed path so a stale link never blocks fallback `git worktree add`).
+      if (!guards?.isSourceInPlace) {
+        try {
+          fs.unlinkSync(dirToRemove);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return false;
     sourceRealPath = fs.realpathSync.native(dirToRemove);
   } catch {
-    return;
+    return false;
   }
   try {
-    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return;
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return false;
     fs.mkdirSync(quarantineDir, { recursive: true });
-    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return;
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return false;
     const quarantineRealPath = fs.realpathSync.native(quarantineDir);
     const targetName = `${label}-${randomBytes(4).toString("hex")}`;
     const target = path.join(quarantineDir, targetName);
     const expectedTargetRealPath = path.join(quarantineRealPath, targetName);
     renameSyncFn(dirToRemove, target);
-    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return;
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return true;
     removeLaneTrashInBackground(target, logger, { expectedRealPath: expectedTargetRealPath });
+    return true;
   } catch {
-    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return;
+    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return false;
     try {
       const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });
-      if (!st || st.isSymbolicLink() || fs.realpathSync.native(dirToRemove) !== sourceRealPath) return;
+      if (!st) return true;
+      if (st.isSymbolicLink() || fs.realpathSync.native(dirToRemove) !== sourceRealPath) return false;
     } catch {
-      return;
+      return false;
     }
     removeLaneTrashInBackground(dirToRemove, logger, { expectedRealPath: sourceRealPath });
+    return true;
   }
 }

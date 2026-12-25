@@ -541,11 +541,23 @@ describe("the record of a lane whose setup copies packages itself", () => {
     for (const id of slots) expect(fs.existsSync(path.join(elsewhere, "manifests", `${id}.dep-manifest.json`))).toBe(true);
   });
 
-  it("re-checks claimed spares during eviction, unlinks linked slot dirs safely, and fails closed on dangling slotsDir", async () => {
-    // 1. A spare claimed while freeDisk is pending is not evicted or miscounted.
+  it("re-checks claimed spares during eviction, unlinks linked slot dirs safely, pins post-dispatch quarantine removal, and fails closed on dangling slotsDir", async () => {
+    // 1. Two spares with targetCount=1, sufficient disk, neither idle: claiming one during freeDisk
+    //    must refresh remainingReady so the surviving spare is NOT evicted as excess.
     const { root, hooks, pool, poolFor } = await claimedLane();
-    expect(await pool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
-    const lane2Dir = path.join(root, ".ade", "worktrees", "lane-2");
+    const worktreesDir = path.join(root, ".ade", "worktrees");
+    const twoSparePool = createLaneHotSparePool({
+      projectRoot: root,
+      worktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 2 }),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      getFreeDiskBytesFn: async () => null,
+      defaultRacyWaitMs: 0,
+    });
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    expect(await twoSparePool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
+    const lane2Dir = path.join(worktreesDir, "lane-2");
     hooks.freeDisk = async () => {
       expect(await pool.claimSpare({
         laneId: "00000002-1111-4111-8111-111111111111",
@@ -554,25 +566,59 @@ describe("the record of a lane whose setup copies packages itself", () => {
         targetWorktreePath: lane2Dir,
         branchPreexisted: false,
       })).toMatchObject({ hit: true });
-      return 0;
+      return null;
     };
     expect(await poolFor([LANE_ID, "00000002-1111-4111-8111-111111111111"]).recoverAndMaintain()).toMatchObject({ evictedSpares: 0 });
     expect(fs.existsSync(lane2Dir)).toBe(true);
+    const remainingSlots = fs.readdirSync(path.join(pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"));
+    expect(remainingSlots).toHaveLength(1);
     hooks.freeDisk = async () => null;
 
-    // 2. A symlinked slot dir inside a real slotsDir unlinks only the link and frees the slot without touching its target.
-    expect(await pool.warmSpare({ depRootsToClone: [] })).toMatchObject({ warmed: true });
-    const slotId = fs.readdirSync(path.join(pool.poolRoot, "slots")).find((n) => n.endsWith(".meta.json"))!.slice(0, -".meta.json".length);
+    // 2. A symlinked slot dir inside a real slotsDir unlinks only the link itself and frees the slot without touching its target.
+    const slotId = remainingSlots[0]!.slice(0, -".meta.json".length);
     const elsewhere = tempDir();
     write(elsewhere, "victim/keep.txt", "keep");
     fs.rmSync(path.join(pool.poolRoot, "slots", slotId), { recursive: true, force: true });
     createTestDirectoryLink(path.join(elsewhere, "victim"), path.join(pool.poolRoot, "slots", slotId));
-    hooks.freeDisk = async () => null;
     expect(await poolFor([LANE_ID, "00000002-1111-4111-8111-111111111111"]).recoverAndMaintain()).toMatchObject({ cleanedOrphanSlots: 1 });
+    expect(fs.lstatSync(path.join(pool.poolRoot, "slots", slotId), { throwIfNoEntry: false })).toBeUndefined();
     expect(fs.existsSync(path.join(pool.poolRoot, "slots", `${slotId}.meta.json`))).toBe(false);
     expect(fs.readFileSync(path.join(elsewhere, "victim", "keep.txt"), "utf8")).toBe("keep");
 
-    // 3. A dangling junction at slotsDir during Step 6 fails closed in lanesInUse() and preserves recycling files.
+    // 3. Post-dispatch swap of quarantine to a link cannot redirect Step 5's real background remover into elsewhere.
+    write(pool.poolRoot, "quarantine/swap-entry/a.txt", "pool");
+    write(elsewhere, "quarantine/swap-entry/keep.txt", "keep");
+    let failedEvent: string | null = null;
+    const eventsLogger = {
+      debug: () => {},
+      info: () => {},
+      warn: (ev: string) => { if (ev === "lane.delete.background_remove_failed") failedEvent = ev; },
+      error: () => {},
+    } as never;
+    const realBgPool = createLaneHotSparePool({
+      projectRoot: root,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger: eventsLogger,
+      getFreeDiskBytesFn: async () => null,
+      defaultRacyWaitMs: 0,
+      listActiveLaneIds: () => new Set([LANE_ID, "00000002-1111-4111-8111-111111111111"]),
+    });
+    const realRemoveBg = laneFolderRemoval.removeLaneTrashInBackground;
+    const bgSpy = vi.spyOn(laneFolderRemoval, "removeLaneTrashInBackground").mockImplementationOnce((trashPath, logger, opts) => {
+      expect(opts?.expectedRealPath).toBeTruthy();
+      realRemoveBg(trashPath, logger, opts);
+      redirect(pool.poolRoot, "quarantine", elsewhere);
+    });
+    await realBgPool.recoverAndMaintain();
+    expect(bgSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(failedEvent).toBe("lane.delete.background_remove_failed"), { timeout: 10_000 });
+    expect(fs.readFileSync(path.join(elsewhere, "quarantine", "swap-entry", "keep.txt"), "utf8")).toBe("keep");
+    // Restore real quarantine dir for sub-case 4.
+    fs.unlinkSync(path.join(pool.poolRoot, "quarantine"));
+    fs.renameSync(path.join(pool.poolRoot, "old-quarantine"), path.join(pool.poolRoot, "quarantine"));
+
+    // 4. A dangling junction at slotsDir during Step 6 fails closed in lanesInUse() and preserves recycling files.
     write(pool.poolRoot, `recycle-index/${LANE_ID}.index`, "idx");
     const danglingTarget = path.join(elsewhere, "vanished");
     fs.mkdirSync(danglingTarget, { recursive: true });

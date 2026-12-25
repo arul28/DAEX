@@ -184,17 +184,17 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         continue;
       }
       if (dirStat?.isSymbolicLink()) {
-        // A symlink/junction inside a real `slotsDir`: unlink only the link itself (never its target)
+        // A symlink/junction inside a real `slotsDir`: unlink only the link itself (never its target;
+        // `unlinkSync` works on both Node and Electron 44.10.1 Windows junctions where `rmSync` throws EISDIR)
         // and drop the broken slot metadata so it cannot occupy a pool slot or get claimed.
         if (!isAtOwnPlace(projectRoot, slotsDir)) break;
-        if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
-        if (!isAtOwnPlace(projectRoot, slotsDir)) break;
         try {
-          fs.rmSync(dir, { force: true });
+          fs.unlinkSync(dir);
         } catch {
           knownSlotDirs.add(slotId);
           continue;
         }
+        if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
         if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaPath, { force: true });
         if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
         result.cleanedOrphanSlots += 1;
@@ -210,10 +210,11 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
         if (dirStat) {
           if (!isAtOwnPlace(projectRoot, dir) || !isPoolChildInPlace(quarantineDir)) break;
-          quarantineAndRemoveDir(dir, quarantineDir, `${slotId}-orphan`, renameSyncFn, logger, {
+          const removed = quarantineAndRemoveDir(dir, quarantineDir, `${slotId}-orphan`, renameSyncFn, logger, {
             isSourceInPlace: () => isAtOwnPlace(projectRoot, dir),
             isQuarantineInPlace: () => isPoolChildInPlace(quarantineDir),
           });
+          if (!removed) break;
         }
         if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaPath, { force: true });
         if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
@@ -286,10 +287,16 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   const lowDisk = freeBytes !== null && freeBytes < config.minFreeDiskBytes;
   const nowMs = Date.now();
 
-  readySlots.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
-  let remainingReady = readySlots.length;
+  // Refresh live ready slots after `await getFreeDiskBytesFn` so a spare claimed during the
+  // disk check does not inflate `remainingReady` and trigger excess eviction of a remaining spare.
+  const liveReadySlots = readySlots.filter((slot) => {
+    const current = readSpareSlotMeta(slotsDir, slot.slotId);
+    return Boolean(current && current.state === "ready" && current.gitWorktreeId === slot.gitWorktreeId);
+  });
+  liveReadySlots.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
+  let remainingReady = liveReadySlots.length;
 
-  for (const slot of readySlots) {
+  for (const slot of liveReadySlots) {
     const lastMs = Date.parse(slot.lastUsedAt);
     const isIdleExpired = Number.isFinite(lastMs) && nowMs - lastMs > config.maxIdleMs;
     const isExcess = !config.enabled || remainingReady > config.targetCount;
@@ -306,17 +313,21 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     if (!lock) continue;
     try {
       if (!isAtOwnPlace(projectRoot, slotsDir)) break;
-      // Re-read metadata under the eviction lock: a concurrent claim during `getFreeDiskBytesFn`
-      // may have already consumed or replaced this slot.
+      // Re-read metadata under the eviction lock: a concurrent claim may have consumed or
+      // replaced this slot between the refresh above and lock acquisition.
       const currentMeta = readSpareSlotMeta(slotsDir, slot.slotId);
-      if (!currentMeta || currentMeta.state !== "ready" || currentMeta.gitWorktreeId !== slot.gitWorktreeId) continue;
+      if (!currentMeta || currentMeta.state !== "ready") {
+        remainingReady -= 1;
+        continue;
+      }
+      if (currentMeta.gitWorktreeId !== slot.gitWorktreeId) continue;
       const dir = slotDirPath(slot.slotId);
       const dirStat = lstatSafe(dir);
       if (dirStat === "error") continue;
       if (dirStat?.isSymbolicLink()) {
         if (!isAtOwnPlace(projectRoot, slotsDir)) break;
         try {
-          fs.rmSync(dir, { force: true });
+          fs.unlinkSync(dir);
         } catch {
           continue;
         }
@@ -332,10 +343,11 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
       if (dirStat) {
         if (!isAtOwnPlace(projectRoot, dir) || !isPoolChildInPlace(quarantineDir)) break;
-        quarantineAndRemoveDir(dir, quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger, {
+        const removed = quarantineAndRemoveDir(dir, quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger, {
           isSourceInPlace: () => isAtOwnPlace(projectRoot, dir),
           isQuarantineInPlace: () => isPoolChildInPlace(quarantineDir),
         });
+        if (!removed) break;
       }
       if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(slotMetaPath(slot.slotId), { force: true });
       if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slot.slotId), { force: true });
