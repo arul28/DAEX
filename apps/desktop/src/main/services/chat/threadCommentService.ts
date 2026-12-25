@@ -332,8 +332,9 @@ export function createThreadCommentService({
     const nextIncludeInNextSend = typeof args.includeInNextSend === "boolean"
       ? args.includeInNextSend
       : guestTextChanged ? false : previous.includeInNextSend;
-    // Idempotent retry: skip rewriting disk and fanning out a redundant meta event.
-    if (!bodyChanged && nextIncludeInNextSend === previous.includeInNextSend) {
+    // Idempotent retry: skip rewriting disk and fanning out a redundant meta
+    // event. Not while the list is unsaved: that write must run, and may fail.
+    if (!bodyChanged && nextIncludeInNextSend === previous.includeInNextSend && !pendingPersist.has(args.sessionId)) {
       return previous;
     }
     const next: ChatThreadComment = {

@@ -66,7 +66,7 @@ extension LaneShareGuestStore {
         return nil
       }
     }
-    commentsBySession[sessionId] = decoded
+    setHostComments(decoded, sessionId: sessionId)
   }
 
   func createComment(
@@ -78,13 +78,10 @@ extension LaneShareGuestStore {
     suffix: String = "",
     body: String
   ) async throws {
-    let conn = try requireActiveConnection()
-    let isCurrent = commentWriteScope(conn)
     let clientId = workThreadCommentClientId()
-    let localId = "local:\(clientId)"
     let now = ISO8601DateFormatter().string(from: Date())
     let optimistic = ChatThreadComment(
-      id: localId,
+      id: "local:\(clientId)",
       sessionId: sessionId,
       messageKey: messageKey,
       messageExcerpt: messageExcerpt,
@@ -95,98 +92,37 @@ extension LaneShareGuestStore {
       updatedAt: now,
       clientId: clientId
     )
-    var current = commentsBySession[sessionId] ?? []
-    current.append(optimistic)
-    commentsBySession[sessionId] = current
-    do {
-      let raw = try await conn.sendCommand(
-        action: "chat.createThreadComment",
-        args: [
-          "sessionId": sessionId,
-          "messageKey": messageKey,
-          "messageExcerpt": messageExcerpt,
-          "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
-          "body": body,
-          "clientId": clientId,
-        ]
-      )
-      guard isCurrent() else { return }
-      if let created = try? LaneShareGuestConnection.decode(raw, as: ChatThreadComment.self) {
-        var list = commentsBySession[sessionId] ?? []
-        list.removeAll { $0.id == localId || $0.id == created.id }
-        list.append(created)
-        commentsBySession[sessionId] = list
-      } else {
-        await refreshComments(sessionId: sessionId)
-      }
-    } catch {
-      if isCurrent() { commentsBySession[sessionId]?.removeAll { $0.id == localId } }
-      throw error
-    }
+    try await writeComment(
+      .create(optimistic),
+      sessionId: sessionId,
+      action: "chat.createThreadComment",
+      args: [
+        "sessionId": sessionId,
+        "messageKey": messageKey,
+        "messageExcerpt": messageExcerpt,
+        "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
+        "body": body,
+        "clientId": clientId,
+      ]
+    )
   }
 
   func updateComment(sessionId: String, commentId: String, body: String) async throws {
-    let conn = try requireActiveConnection()
-    let isCurrent = commentWriteScope(conn)
-    let previous = commentsBySession[sessionId]?.first { $0.id == commentId }
-    replaceComment(sessionId: sessionId, commentId: commentId) { $0.body = body }
-    do {
-      let raw = try await conn.sendCommand(
-        action: "chat.updateThreadComment",
-        args: ["sessionId": sessionId, "commentId": commentId, "body": body]
-      )
-      guard isCurrent() else { return }
-      if let updated = try? LaneShareGuestConnection.decode(raw, as: ChatThreadComment.self) {
-        replaceComment(sessionId: sessionId, commentId: updated.id) { $0 = updated }
-      }
-    } catch {
-      // Only this comment goes back: others may have changed meanwhile.
-      if isCurrent(), let previous {
-        replaceComment(sessionId: sessionId, commentId: commentId) { shown in
-          if shown.body == body { shown.body = previous.body }
-        }
-      }
-      throw error
-    }
+    try await writeComment(
+      .edit(id: commentId, body: body),
+      sessionId: sessionId,
+      action: "chat.updateThreadComment",
+      args: ["sessionId": sessionId, "commentId": commentId, "body": body]
+    )
   }
 
   func deleteComment(sessionId: String, commentId: String) async throws {
-    let conn = try requireActiveConnection()
-    let isCurrent = commentWriteScope(conn)
-    let list = commentsBySession[sessionId] ?? []
-    let index = list.firstIndex { $0.id == commentId }
-    commentsBySession[sessionId]?.removeAll { $0.id == commentId }
-    do {
-      _ = try await conn.sendCommand(
-        action: "chat.deleteThreadComment",
-        args: ["sessionId": sessionId, "commentId": commentId]
-      )
-    } catch {
-      if isCurrent(), let index, commentsBySession[sessionId]?.contains(where: { $0.id == commentId }) != true {
-        var shown = commentsBySession[sessionId] ?? []
-        shown.insert(list[index], at: min(index, shown.count))
-        commentsBySession[sessionId] = shown
-      }
-      throw error
-    }
-  }
-
-  /// Whether a comment write still belongs to the share it started on.
-  private func commentWriteScope(_ conn: LaneShareGuestConnection) -> () -> Bool {
-    let grantId = activeGrantId
-    let epoch = accountEpoch
-    return { [weak self] in
-      guard let self else { return false }
-      return activeGrantId == grantId && accountEpoch == epoch && activeConnection === conn
-    }
-  }
-
-  private func replaceComment(sessionId: String, commentId: String, _ change: (inout ChatThreadComment) -> Void) {
-    guard var list = commentsBySession[sessionId],
-          let index = list.firstIndex(where: { $0.id == commentId })
-    else { return }
-    change(&list[index])
-    commentsBySession[sessionId] = list
+    try await writeComment(
+      .delete(id: commentId),
+      sessionId: sessionId,
+      action: "chat.deleteThreadComment",
+      args: ["sessionId": sessionId, "commentId": commentId]
+    )
   }
 
   func refreshDrafts() async {

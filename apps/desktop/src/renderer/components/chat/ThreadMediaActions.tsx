@@ -13,6 +13,7 @@ import {
   type ThreadMediaInfo,
 } from "./threadCommentAnchors";
 
+const REMEASURE_MS = 150;
 const ACTIONS_SELECTOR = "[data-thread-media-actions]";
 
 function isOnActions(target: EventTarget | null): boolean {
@@ -72,6 +73,7 @@ export function ThreadMediaActions({
   useEffect(() => {
     const root = rootRef.current;
     if (!root || !enabled) return undefined;
+    let measuredAt = 0;
     const onMove = (event: PointerEvent) => {
       const target = event.target as Element | null;
       if (isOnActions(target)) return;
@@ -82,12 +84,14 @@ export function ThreadMediaActions({
         show(null);
         return;
       }
-      // Avoid forcing a synchronous layout read on every pointermove pixel while
-      // staying on the same element/box; ResizeObserver & load listeners below
-      // re-measure if a placeholder swaps in or resizes.
+      // On the same picture, read its place only now and then: text above it can
+      // move it, but a layout read for each pixel is slow while a reply streams.
       const current = hoveredRef.current;
-      if (current && current.element === element && current.box === box) return;
-      show({ element, box, rect: box.getBoundingClientRect() });
+      const same = current?.element === element && current.box === box;
+      if (same && event.timeStamp - measuredAt < REMEASURE_MS) return;
+      measuredAt = event.timeStamp;
+      const rect = box.getBoundingClientRect();
+      if (!same || current.rect.top !== rect.top || current.rect.right !== rect.right) show({ element, box, rect });
     };
     // The buttons are portaled to <body>, so moving onto them leaves the root.
     const onLeave = (event: PointerEvent) => {

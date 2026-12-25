@@ -3,7 +3,7 @@ import {
   isLocalThreadComment,
   type ChatThreadComment,
 } from "../../../shared/threadComments";
-import { heldChat, isDeviceHeldThreadComment, subscribeHeld, withHeldChanges } from "./threadCommentsHeldOnDevice";
+import { heldChat, subscribeHeld, withHeldChanges } from "./threadCommentsHeldOnDevice";
 import { outboxChat, outboxComment, subscribeOutbox } from "./threadCommentsOutbox";
 
 /*

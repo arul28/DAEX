@@ -10464,22 +10464,25 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             return typeof turnActive === "boolean" ? { turnActive } : {};
           }
           if (foreignScope.kind !== "local") return {};
-          const [liveSummary, threadComments] = await Promise.all([
-            runWithAbortSignal(
-              () => args.agentChatService?.getSessionSummary(sessionId).catch(() => null) ?? null,
-              signal,
-              "Sync operation aborted.",
-            ),
-            args.agentChatService?.listThreadComments
-              ? runWithAbortSignal(
-                  () => Promise.resolve()
-                    .then(() => args.agentChatService!.listThreadComments({ sessionId }))
-                    .catch(() => undefined),
-                  signal,
-                  "Sync operation aborted.",
-                )
-              : Promise.resolve(undefined),
-          ]);
+          const liveSummary = await runWithAbortSignal(
+            () => args.agentChatService?.getSessionSummary(sessionId).catch(() => null) ?? null,
+            signal,
+            "Sync operation aborted.",
+          );
+          // Last, right before the send: a comment changed while this chat
+          // hydrates is not sent on its own, so only this list carries it.
+          const threadComments = await runWithAbortSignal(
+            async () => args.agentChatService?.listThreadComments?.({ sessionId }),
+            signal,
+            "Sync operation aborted.",
+          ).catch((error: unknown) => {
+            signal?.throwIfAborted();
+            args.logger.warn("sync_host.chat_subscribe_comments_failed", {
+              sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return undefined;
+          });
           return {
             ...(liveSummary
               ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
