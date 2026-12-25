@@ -702,7 +702,7 @@ struct WorkSideChatPanel: View {
               Text(cloudPrependingBorrowedDelete(
                 borrowedComputers(),
                 subject: .chat,
-                to: "It is deleted for good. You can start a new one from the chat's actions."
+                to: "The side chat is deleted for good. You can start a new one from the chat's actions."
               ))
             }
             .accessibilityIdentifier("Work.SideChat.End")

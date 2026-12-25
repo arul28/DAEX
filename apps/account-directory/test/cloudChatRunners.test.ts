@@ -12,6 +12,7 @@ import { handleCloudRequest } from "../src/cloud/routes";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
+import { memoryBucket } from "./memoryBucket";
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
 const DAY = 24 * 60 * 60 * 1000;
@@ -445,8 +446,8 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(deletes.some((entry) => entry.includes(macId))).toBe(true);
   });
 
-  it("keeps borrowed Macs untouched on keepLane, keepChats, and move deletes", async () => {
-    const { db, send } = await setupRunnerHarness({ macEnabled: true });
+  it("keeps borrowed Macs untouched on keepLane, keepChats, and move deletes, until the kept chats are deleted for good", async () => {
+    const { db, env, send } = await setupRunnerHarness({ macEnabled: true });
 
     const makeLaneWithMac = async (suffix: string, launchId: string) => {
       const laneRes = await send("POST", "/cloud/instances", {
@@ -479,11 +480,19 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect((await send("DELETE", `/cloud/instances/${b.laneId}`, { reason: "moved" })).status).toBe(200);
     expect((await send("DELETE", `/cloud/instances/${c.laneId}`, { reason: "user", keepChats: true })).status).toBe(200);
 
-    for (const macId of [a.macId, b.macId, c.macId]) {
+    const isGone = async (macId: string) => {
       const row = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ?")
         .bind(macId).first<{ deleted_at: number | null; mac_delete_after_save_at: number | null }>();
-      expect(row).toEqual({ deleted_at: null, mac_delete_after_save_at: null });
-    }
+      return row!.deleted_at != null || row!.mac_delete_after_save_at != null;
+    };
+    for (const { macId } of [a, b, c]) expect(await isGone(macId)).toBe(false);
+
+    Object.assign(env, { CLOUD_CHATS: memoryBucket() });
+    // A move clears the old computer's copies: its chats go on elsewhere. "Delete lane" on what is left ends them.
+    expect((await send("DELETE", "/cloud/chats/mk-moved/chat-moved")).status).toBe(200);
+    expect((await send("DELETE", "/cloud/chats/mk-keep-chats/lanes/lane-keep-chats?ended=1")).status).toBe(200);
+    expect(await isGone(b.macId)).toBe(false);
+    expect(await isGone(c.macId)).toBe(true);
   });
 
   it("never touches another account's runner or a borrowed Mac whose chat lives on another live computer or on the person's own machine", async () => {

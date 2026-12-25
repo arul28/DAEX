@@ -202,13 +202,13 @@ function CloudComputerHeaderPill({
   subject,
   turnRunning,
   runningKind,
-  multi = false,
+  multi,
 }: {
   subject: CloudPillSubject;
   turnRunning: boolean;
   runningKind: CloudSleepRunning;
   /** True when two or more cloud pills sit side by side in the header. */
-  multi?: boolean;
+  multi: boolean;
 }) {
   const computer = subjectComputer(subject);
   const isRunner = subject.kind === "runner";

@@ -238,7 +238,7 @@ describe("DAEX Cloud computers a chat borrowed", () => {
     const { db } = createScheduledWorkDb();
     const { service, sessionService } = createService({
       db,
-      onCloudRunnerChatEnded: (event: { sessionId: string; ended: string }) => ended.push(event),
+      cloudRunnerChats: { ended: (event: { sessionId: string; ended: string }) => ended.push(event), reopened: () => {}, moved: () => {} },
     });
     const create = async () => (await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" })).id;
     const moveAway = (sessionId: string, state: string) => db.setJson(`agent-chat-cross-machine-move:v1:${sessionId}`, {

@@ -23,7 +23,14 @@ import type {
   AgentLedgerStatusResponse,
 } from "./agentLedger";
 import { ConditionalEtagCache, InFlightGetCoalescer, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
-import { cloudSavedChatLaneUrl, cloudSavedSessionEditsUrl } from "./cloudSavedChats";
+import {
+  cloudChatsEndedSuffix,
+  cloudSavedChatLaneUrl,
+  cloudSavedChatUrl,
+  cloudSavedSessionEditsUrl,
+  type CloudSavedChatDeleteArgs,
+  type CloudSavedLaneDeleteArgs,
+} from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
   CLOUD_CHAT_PROOF_MIME,
@@ -794,11 +801,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         throw error;
       }
     },
-    deleteSavedChat: (machineKey: string, chatId: string) =>
-      request<{ deleted?: boolean }>("DELETE", `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}`),
+    deleteSavedChat: ({ machineKey, chatId, ended }: CloudSavedChatDeleteArgs) =>
+      request<{ deleted?: boolean }>("DELETE", `${cloudSavedChatUrl("", machineKey, chatId)}${cloudChatsEndedSuffix(ended)}`),
     /** Deletes a lane's saved chats, CLI/shell copies, capsules, Git summary and `@` menu under one machine key. */
-    deleteSavedChatsForLane: (machineKey: string, laneId: string) =>
-      request<{ deleted?: number }>("DELETE", cloudSavedChatLaneUrl("", machineKey, laneId)),
+    deleteSavedChatsForLane: ({ machineKey, laneId, ended }: CloudSavedLaneDeleteArgs) =>
+      request<{ deleted?: number }>("DELETE", `${cloudSavedChatLaneUrl("", machineKey, laneId)}${cloudChatsEndedSuffix(ended)}`),
     /** Settles or unsettles saved chats under one machine key without waking a computer (ADE-325). */
     settleSavedChats: (machineKey: string, chatIds: string[], settled: boolean) =>
       request<{ ok: true; chatIds: string[]; settledAt: string | null }>(

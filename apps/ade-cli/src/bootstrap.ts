@@ -4504,9 +4504,11 @@ export async function createAdeRuntime(args: {
           ? { onRemoteWorkChatEnded: args.releaseRemoteWorkOfEndedChat }
           : {}),
         // The brain registers one releaser (`brainCloudRunnerRelease.ts`), so project, personal and scout chats all reach it.
-        onCloudRunnerChatEnded: (event) => cloudRunnerReleaser()?.chatEnded(event),
-        onCloudRunnerChatReopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
-        onCloudRunnerChatMoved: (fromSessionId, toSessionId) => void cloudRunnerReleaser()?.chatMoved(fromSessionId, toSessionId),
+        cloudRunnerChats: {
+          ended: (event) => cloudRunnerReleaser()?.chatEnded(event),
+          reopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
+          moved: (fromSessionId, toSessionId) => void cloudRunnerReleaser()?.chatMoved(fromSessionId, toSessionId),
+        },
         onRemoteWorkStarted: (event) => captureRemoteWorkAnalytics({
           analytics: productAnalyticsService,
           projectId,

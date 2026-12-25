@@ -1,0 +1,45 @@
+/** What a delete question says first when the chats that go had borrowed DAEX Cloud computers. */
+
+import { BRAND } from "./brand";
+import { CLOUD_MAC_NAME, type CloudComputerOs } from "./cloudMac";
+
+export type CloudRunnerDeleteSubject = "chat" | "chats" | "lane" | "lanes" | "scout" | "items";
+
+const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
+  chat: "this chat borrowed",
+  chats: "these chats borrowed",
+  lane: "this lane's chats borrowed",
+  lanes: "these lanes' chats borrowed",
+  scout: "this scout borrowed",
+  items: "they borrowed",
+};
+
+/** "This also deletes the DAEX Cloud Mac this chat borrowed. …"; null when none were borrowed. */
+export function cloudRunnerDeleteSentence(
+  runners: readonly { os?: CloudComputerOs | null }[],
+  subject: CloudRunnerDeleteSubject,
+): string | null {
+  if (!runners.length) return null;
+  const by = BORROWED_BY_PHRASE[subject];
+  if (runners.length === 1) {
+    const what = runners[0]!.os === "mac" ? `the ${CLOUD_MAC_NAME}` : `the ${BRAND.CLOUD_NAME} computer`;
+    return `This also deletes ${what} ${by}. Anything saved only on it is gone.`;
+  }
+  const macCount = runners.filter((runner) => runner.os === "mac").length;
+  const linuxCount = runners.length - macCount;
+  const what = macCount === 1 && linuxCount === 1
+    ? `the ${BRAND.CLOUD_NAME} computer and ${CLOUD_MAC_NAME}`
+    : linuxCount === 0
+      ? `the ${macCount} ${BRAND.CLOUD_NAME} Macs`
+      : `the ${runners.length} ${BRAND.CLOUD_NAME} computers`;
+  return `This also deletes ${what} ${by}. Anything saved only on them is gone.`;
+}
+
+/** Puts the borrowed computers' sentence in front of a delete question, when there is one. */
+export function withBorrowedLead(
+  warning: string | null | undefined,
+  message: string,
+  separator = " ",
+): string {
+  return warning ? `${warning}${separator}${message}` : message;
+}

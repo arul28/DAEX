@@ -794,17 +794,14 @@ struct CloudLaneStatusSheet: View {
 
   private func powerAction(_ model: CloudLaneStatusModel, power: CloudLanePower, instance: CloudServerInstance, macPhase: CloudMacPhase?) -> PowerAction? {
     let mac = instance.isMac
-    // It lost its DAEX sign-in: that comes first, awake or not.
+    // It lost its DAEX sign-in: that comes first, awake or not. Nil: it is signed in.
+    var signingIn: Bool?
     if isBorrowed {
-      if instance.signedOut && instance.unavailable == nil {
-        let signingIn = computerActions.isSigningIn(instance.id)
-        return PowerAction(
-          title: signingIn ? "Signing in…" : CloudMacWords.signInLabel,
-          symbol: "person.crop.circle.badge.checkmark",
-          busy: computerActions.isRunning(instance.id)
-        ) { wake() }
-      }
-    } else if let fleetKey, case .signedOut(let signingIn)? = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store) {
+      if instance.signedOut && instance.unavailable == nil { signingIn = computerActions.isSigningIn(instance.id) }
+    } else if let fleetKey, case .signedOut(let running)? = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store) {
+      signingIn = running
+    }
+    if let signingIn {
       return PowerAction(
         title: signingIn ? "Signing in…" : CloudMacWords.signInLabel,
         symbol: "person.crop.circle.badge.checkmark",

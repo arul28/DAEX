@@ -4,6 +4,7 @@
  */
 
 import {
+  CLOUD_CHATS_ENDED_QUERY,
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   cloudChatRowSettingsOf,
   cloudLaneColorOf,
@@ -92,8 +93,9 @@ export type CloudSavedChatPage = CloudChatTranscriptPage;
 
 export type CloudSavedChatsListArgs = { machineKey?: string | null; projectKey?: string | null; limit?: number; cursor?: string | null };
 export type CloudSavedChatReadArgs = { machineKey: string; chatId: string; before?: number | null; limit?: number };
-export type CloudSavedChatDeleteArgs = { machineKey: string; chatId: string };
-export type CloudSavedLaneDeleteArgs = { machineKey: string; laneId: string };
+/** `ended`: the chats end with these copies, so what they borrowed goes too. Left out by a move, whose chats go on elsewhere. */
+export type CloudSavedChatDeleteArgs = { machineKey: string; chatId: string; ended?: boolean };
+export type CloudSavedLaneDeleteArgs = { machineKey: string; laneId: string; ended?: boolean };
 export type CloudSavedChatsSettleArgs = { machineKey: string; chatIds: string[]; settled: boolean };
 /** A change to chats, CLIs or shells of a computer that is not awake; it does the same to its own at its next wake. */
 export type CloudSavedSessionsEditArgs = { machineKey: string; sessionIds: string[]; edit: CloudSessionEdit };
@@ -127,6 +129,11 @@ export function cloudSavedChatPartUrl(base: string, machineKey: string, chatId: 
 
 export function cloudSavedChatLaneUrl(base: string, machineKey: string, laneId: string): string {
   return `${cloudSavedChatsUrl(base)}/${encodeURIComponent(machineKey)}/lanes/${encodeURIComponent(laneId)}`;
+}
+
+/** What a delete adds to its URL when the chats end with it. An older server ignores it. */
+export function cloudChatsEndedSuffix(ended: boolean | undefined): string {
+  return ended ? `?${CLOUD_CHATS_ENDED_QUERY}=1` : "";
 }
 
 /** `/edits`, and `/edits/applied` where a computer answers for the ones it has done. */

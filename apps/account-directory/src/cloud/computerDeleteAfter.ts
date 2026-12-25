@@ -2,7 +2,8 @@ import { deleteSavedChatsForLaneEverywhere, deleteSavedDataForMachine } from "./
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
 import { releaseBorrowedComputersForDeletedComputer, type RunnerReleaseRuntime } from "./runnerComputers";
-import { reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import type { CloudProvider } from "./provider";
+import { parseJsonColumn, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /** Another live, unmarked computer of the same account holding this `machine_key` or `lane_id`. */
 function liveOtherComputerStatement(
@@ -195,5 +196,94 @@ async function deleteMenusWithComputer(env: CloudEnv, computer: Pick<ComputerRow
   } catch (error) {
     reportCloudFailure("cloud.mention_snapshot_delete_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     return false;
+  }
+}
+
+/** Failed tries of a deleted computer's after-steps between reports (one a tick, after the first). */
+const AFTER_STEPS_REPORT_EVERY = 60;
+
+/** A delete's after-steps, as its mark keeps them (`MacDeleteAfterSave.after`), read loosely. */
+export type AfterSteps = { personDeletedLane?: unknown; laneId?: unknown; machineKey?: unknown; keepChats?: unknown; keepBackups?: unknown; botDeleted?: unknown };
+
+/**
+ * Records a retry mark on an already-closed computer row (`deleted_at is not null`)
+ * when `afterComputerDeleted` did not finish (for example a transient D1 or R2
+ * error deleting saved chats or `@` menus), so `finishAfterSteps` retries it on
+ * later cron ticks without re-invoking the provider's delete.
+ */
+export async function scheduleAfterDeleteRetry(
+  env: CloudEnv,
+  computer: Pick<ComputerRow, "instance_id" | "user_id">,
+  after: { personDeletedLane: boolean; laneId: string | null; machineKey: string | null } & AfterDeleteOptions,
+  now: number,
+  reason?: string,
+): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_computers
+    set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?),
+        mac_delete_after_save_json = ?
+    where instance_id = ? and user_id = ? and deleted_at is not null
+  `).bind(now, JSON.stringify({ ...(reason ? { reason } : {}), after }), computer.instance_id, computer.user_id).run();
+}
+
+/** Merges facts into a marked computer's mark (`mac_delete_after_save_json`). */
+export async function setMarkFacts(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "mac_delete_after_save_at">, facts: Record<string, unknown>): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_computers set mac_delete_after_save_json = json_patch(case when json_valid(mac_delete_after_save_json) then mac_delete_after_save_json else '{}' end, ?)
+    where instance_id = ? and mac_delete_after_save_at = ?
+  `).bind(JSON.stringify(facts), computer.instance_id, computer.mac_delete_after_save_at ?? null).run();
+}
+
+/**
+ * What a delete runs once its marked computer is gone (`afterComputerDeleted`), held in the closed row's mark until it
+ * ran: `afterDone` then. A failure stays for the next tick (`finishAfterSteps`), reported on the first and every
+ * `AFTER_STEPS_REPORT_EVERY` more. Never throws.
+ */
+export async function runAfterSteps(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, after: AfterSteps, now: number, reason?: unknown): Promise<void> {
+  try {
+    // The lane and key as at the delete: the close clears the row's lane.
+    const text = (value: unknown, fallback: string | null | undefined) => (typeof value === "string" ? value : fallback ?? null);
+    // Legacy non-Mac retry marks (`scheduleAfterDeleteRetry`) stored `{ after }` without `reason`;
+    // fall back to the computer's earliest delete-log reason so pre-deploy `bot_moved`/`moved` retries keep their data.
+    let effectiveReason = typeof reason === "string" ? reason : null;
+    if (effectiveReason == null && (after.keepChats !== true || after.keepBackups !== true)) {
+      const logged = await env.DB.prepare(
+        "select reason from cloud_delete_log where user_id = ? and instance_id = ? order by created_at asc limit 1",
+      ).bind(computer.user_id, computer.instance_id).first<{ reason: string }>();
+      effectiveReason = logged?.reason ?? null;
+    }
+    const finished = await afterComputerDeleted(
+      env,
+      { ...computer, lane_id: text(after.laneId, computer.lane_id), machine_key: text(after.machineKey, computer.machine_key) },
+      after.personDeletedLane === true,
+      afterDeleteOptionsFor(effectiveReason, after),
+      { provider, now },
+    );
+    // Done only when every step went: a step that failed is tried again at the next tick.
+    if (!finished) throw new Error("A step after the delete didn't finish.");
+    await setMarkFacts(env, computer, { afterDone: true });
+  } catch (error) {
+    const prior = parseJsonColumn<{ afterTries?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.instance_id, column: "mac_delete_after_save_json" });
+    const afterTries = (typeof prior?.afterTries === "number" ? prior.afterTries : 0) + 1;
+    await setMarkFacts(env, computer, { afterTries, afterTriedAt: now }).catch(() => undefined);
+    if (afterTries === 1 || afterTries % AFTER_STEPS_REPORT_EVERY === 0) {
+      reportCloudFailure("cloud.mac_delete_after_steps_failed", { instanceId: computer.instance_id, tries: afterTries, message: error instanceof Error ? error.name : "unknown" });
+    }
+  }
+}
+
+/**
+ * Deleted computers whose after-steps (`runAfterSteps`) haven't run to the end: tried again, a share of the tick, the
+ * longest waiting first (by the last try, else the mark), so rows that keep failing never hold the rest back.
+ */
+export async function finishAfterSteps(env: CloudEnv, provider: CloudProvider, now: number, markSql: (path: string) => string, limit: number): Promise<void> {
+  const rows = (await env.DB.prepare(`
+    select * from cloud_computers where deleted_at is not null and mac_delete_after_save_at is not null
+      and ${markSql("$.after")} is not null and ${markSql("$.afterDone")} is null
+    order by coalesce(${markSql("$.afterTriedAt")}, mac_delete_after_save_at) limit ?
+  `).bind(limit).all<ComputerRow>()).results ?? [];
+  for (const computer of rows) {
+    const why = parseJsonColumn<{ after?: AfterSteps; reason?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.instance_id, column: "mac_delete_after_save_json" });
+    await runAfterSteps(env, provider, computer, why?.after ?? {}, now, why?.reason);
   }
 }

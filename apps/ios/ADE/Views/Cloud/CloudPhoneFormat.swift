@@ -768,6 +768,7 @@ enum CloudBorrowedDeleteSubject: Equatable {
   case chats
   case lane
   case lanes
+  case scout
 }
 
 /// First sentence of a chat or lane delete confirmation when the target(s)
@@ -783,6 +784,7 @@ func cloudBorrowedDeleteSentence(
   case .chats: owner = "these chats borrowed"
   case .lane: owner = "this lane's chats borrowed"
   case .lanes: owner = "these lanes' chats borrowed"
+  case .scout: owner = "this scout borrowed"
   }
   let macCount = borrowed.filter(\.isMac).count
   let what: String

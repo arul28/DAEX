@@ -284,7 +284,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
         const page: Awaited<ReturnType<CloudApiClient["savedChats"]>> = await api.savedChats({ machineKey, limit: SAVED_CHAT_PAGE, cursor });
         const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && listed(chat) && deletable(chat));
         for (const chat of mine) {
-          await api.deleteSavedChat(chat.machineKey, chat.chatId);
+          await api.deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
           deleted += 1;
         }
         cursor = page.nextCursor ?? null;

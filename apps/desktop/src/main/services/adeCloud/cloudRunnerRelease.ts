@@ -23,6 +23,7 @@ import type {
   CloudRunnerChatMoveResponse,
 } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudMachine, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult } from "../../../shared/adeCloud";
+import type { CloudAccessState } from "../providerLogins/providerLoginSyncShared";
 import { getErrorMessage } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
 
@@ -35,9 +36,9 @@ const RETRY_MAX_MS = 15 * 60_000;
 const NO_ACCESS_RETRY_MS = 6 * 60 * 60_000;
 const MAX_PENDING_ENTRIES = 2_000;
 const MAX_RECENTLY_DELETED = 500;
+/** A delete DAEX Cloud itself still refuses after this long and this many tries is given up. */
 const MAX_ENTRY_AGE_MS = 7 * 24 * 60 * 60_000;
-
-export type CloudRunnerAccessState = "ready" | "no_access" | "signed_out" | "unreadable";
+const GIVE_UP_ATTEMPTS = 10;
 
 export type CloudRunnerReleaseMachines = {
   list(): Promise<CloudMachinesResult>;
@@ -53,7 +54,7 @@ type CloudRunnerReleaseDeps = {
   /** Same cloud machine handle the runner actions use (`createCloudMachines`). */
   machines: () => Promise<CloudRunnerReleaseMachines> | CloudRunnerReleaseMachines;
   /** Distinguishes "no DAEX Cloud" (wait for hours) from "offline/unreadable" (retry soon). */
-  accessState: () => Promise<CloudRunnerAccessState>;
+  accessState: () => Promise<CloudAccessState>;
   logger?: {
     info?(event: string, meta?: Record<string, unknown>): void;
     warn?(event: string, meta?: Record<string, unknown>): void;
@@ -273,13 +274,13 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     }
   };
 
-  /** Tries an entry again later, or gives up on one older than `MAX_ENTRY_AGE_MS`. */
+  /** Tries an entry again later. Only one that was refused (`errors`) can be given up: offline or without access, it waits. */
   const retryLater = (entry: PendingRunnerDelete, delayMs = retryDelayMs(entry.attempts + 1), errors: string[] = []): void => {
     entry.attempts += 1;
-    const expired = now() - entry.deletedAt >= MAX_ENTRY_AGE_MS;
+    const expired = errors.length > 0 && entry.attempts >= GIVE_UP_ATTEMPTS && now() - entry.deletedAt >= MAX_ENTRY_AGE_MS;
     if (expired) pending.delete(entryKey(entry.accountId, entry.sessionId));
     else entry.nextRetryAt = now() + delayMs;
-    if (expired || errors.length > 0) {
+    if (errors.length > 0) {
       logger.warn?.(expired ? "cloud.runner_delete_expired" : "cloud.runner_delete_retry", {
         sessionId: entry.sessionId,
         attempts: entry.attempts,
@@ -427,13 +428,11 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
         scheduleNextFlush();
         return;
       }
-      if (event.ended === "archived") {
-        const accountId = currentAccountId();
-        if (!accountId) return;
-        const job = sleepRunnersForArchivedChat(sessionId, accountId);
-        activeArchives.add(job);
-        void job.finally(() => activeArchives.delete(job));
-      }
+      const accountId = currentAccountId();
+      if (!accountId) return;
+      const job = sleepRunnersForArchivedChat(sessionId, accountId);
+      activeArchives.add(job);
+      void job.finally(() => activeArchives.delete(job));
     },
 
     /** Cancels any pending delete for a chat that was reopened from Recently deleted or unarchived. */
@@ -462,10 +461,13 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
      * when it fails, the computers stay with the old id and nothing is deleted.
      */
     async chatMoved(fromChatId: string, toChatId: string): Promise<void> {
-      if (disposed || !currentAccountId()) return;
+      if (disposed) return;
       try {
-        const access = await deps.accessState();
-        if (access === "signed_out" || access === "no_access") return;
+        const access = currentAccountId() ? await deps.accessState() : "signed_out";
+        if (access === "signed_out" || access === "no_access") {
+          logger.info?.("cloud.runner_chat_move_skipped", { fromChatId, toChatId, access });
+          return;
+        }
         const { moved } = await (await deps.machines()).moveRunnerChat({ fromChatId, toChatId });
         if (moved > 0) logger.info?.("cloud.runner_chat_moved", { fromChatId, toChatId, moved });
       } catch (error) {

@@ -18,7 +18,7 @@ import {
   type CloudMachine,
 } from "../../../shared/adeCloud";
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRateText, isCloudMacMachine, type CloudComputerOs } from "../../../shared/cloudMac";
 import type { CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { BRAND } from "../../../shared/brand";
@@ -74,12 +74,12 @@ function pricesFor({ account, onCloud }: CardContext) {
 
 /** What a chat on a DAEX Cloud computer adds to a borrow card: this is a second computer, and what that means. */
 function secondComputerNote(input: { newComputer: boolean; fullPrice: boolean; keeps?: string | null }): string {
-  return [
+  return sentences(
     "It's a second computer, next to the one this chat runs on.",
     input.newComputer ? "It takes one more of your plan's computers." : null,
     input.fullPrice ? "Full price: this chat's ads cover its own computer." : null,
-    input.keeps || null,
-  ].filter(Boolean).join(" ");
+    input.keeps ?? null,
+  );
 }
 
 const macSize = (offer: MacOffer): string => `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive`;
@@ -88,7 +88,7 @@ const macSize = (offer: MacOffer): string => `${offer.cpu} CPU, ${offer.memoryGb
 const sentences = (...parts: Array<string | null>): string => parts.filter(Boolean).join(" ");
 
 /** Wakes the runner this chat already borrowed. `usesHours: false` when it costs nothing. */
-export function wakeRunnerCard(box: CloudMachine, os: "linux" | "mac", context: CardContext): CloudRunnerCard {
+export function wakeRunnerCard(box: CloudMachine, os: CloudComputerOs, context: CardContext): CloudRunnerCard {
   return os === "mac" || isCloudMacMachine(box) ? wakeMacCard(context) : wakeLinuxCard(box, context);
 }
 

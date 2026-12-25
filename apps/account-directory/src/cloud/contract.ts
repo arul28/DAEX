@@ -403,6 +403,9 @@ export const CLOUD_PATHS = {
  */
 export const CLOUD_MODELS_FREE_QUERY = "freeModels";
 
+/** `DELETE /cloud/chats/:m/:chat` and `…/lanes/:lane` with `=1`: the chats end here, so the computers they borrowed go too. A move leaves it out. */
+export const CLOUD_CHATS_ENDED_QUERY = "ended";
+
 /**
  * The query field an app or a computer names the DAEX Free Models it knows in
  * (their aliases, comma-separated), on `GET /cloud/models` and on every

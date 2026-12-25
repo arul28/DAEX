@@ -388,7 +388,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
     // A chat with no known copy is found by the scan of its lane's computers below.
     if (!machineKey) continue;
     machineKeys.add(machineKey);
-    await savedChats.delete({ machineKey, chatId: session.id });
+    await savedChats.delete({ machineKey, chatId: session.id, ended: true });
     deletedOnKey.add(keyChat(machineKey, session.id));
     removed.add(session.id);
   }
@@ -397,7 +397,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
   let cut = false;
   for (const machineKey of machineKeys) {
     try {
-      await savedChats.deleteLane({ machineKey, laneId: row.laneId });
+      await savedChats.deleteLane({ machineKey, laneId: row.laneId, ended: true });
       for (const session of row.sessions) {
         const loc = savedChatLocationForSession(session.id);
         const locKey = loc?.readMachineKey ?? loc?.machineKey ?? null;
@@ -425,7 +425,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
           || !sameMachineKey(chat.machineKey, machineKey)
           || deletedOnKey.has(keyChat(chat.machineKey, chat.chatId))
         ) continue;
-        await savedChats.delete({ machineKey: chat.machineKey, chatId: chat.chatId });
+        await savedChats.delete({ machineKey: chat.machineKey, chatId: chat.chatId, ended: true });
         deletedOnKey.add(keyChat(chat.machineKey, chat.chatId));
         removed.add(chat.chatId);
       }

@@ -338,6 +338,12 @@ async function chatsLivingElsewhere(
   return onComputers;
 }
 
+/** Whether this computer is still the one `chatId` borrowed: a chat that moved on took it along (`handleRunnerChatMove`). */
+export async function isBorrowedBy(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id">, chatId: string): Promise<boolean> {
+  return await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ? and user_id = ? and chat_id = ?")
+    .bind(computer.instance_id, computer.user_id, chatId).first() != null;
+}
+
 /**
  * Marks a borrowed computer's delete owed (`owedDeletes.ts`), before the
  * provider is asked: from this write it charges nothing and is gone for the
@@ -451,7 +457,11 @@ export async function releaseBorrowedComputersForChats(
     }
 
     if (claimed.length > 0 && provider) {
-      const finish = Promise.all(claimed.map(({ runner, owed }) => tryOwedDelete(env, provider, runner, owed, now)));
+      const finish = Promise.all(claimed.map(async ({ runner, owed }) => {
+        // Its chat moved on between the read and the mark, or this can't be read: the sweep looks again (`deleteStillOwed`).
+        if (!owed.runnerChatId || !await isBorrowedBy(env, runner, owed.runnerChatId).catch(() => false)) return;
+        await tryOwedDelete(env, provider, runner, owed, now);
+      }));
       if (waitUntil) waitUntil(finish);
       else await finish;
     }
@@ -478,6 +488,24 @@ export function releaseBorrowedComputersForDeletedComputer(
     ...runtime,
     exclude: { instanceId: computer.instance_id, machineKey: computer.machine_key },
   });
+}
+
+/**
+ * Releases what saved chats borrowed when their copies on one computer are deleted for good (`CLOUD_CHATS_ENDED_QUERY`;
+ * call BEFORE the delete): one chat, or a lane's.
+ */
+export function releaseBorrowedComputersForSavedChats(
+  env: CloudEnv,
+  userId: string,
+  machineKey: string,
+  { chatId = null, laneId = null }: { chatId?: string | null; laneId?: string | null },
+  runtime: RunnerReleaseRuntime = {},
+): Promise<boolean> {
+  const readChatIds = async () => ((await env.DB.prepare(`
+    select chat_id from ${SAVED_RUNNER_OWNERS_SQL}
+    where user_id = ?1 and lower(machine_key) = lower(?2) and (?3 is null or chat_id = ?3) and (?4 is null or lane_id = ?4)
+  `).bind(userId, machineKey, chatId, laneId).all<{ chat_id: string }>()).results ?? []).map((row) => row.chat_id);
+  return releaseBorrowedComputersForChats(env, userId, readChatIds, { ...runtime, exclude: { instanceId: null, machineKey }, ...(laneId ? { laneId } : {}) });
 }
 
 /**

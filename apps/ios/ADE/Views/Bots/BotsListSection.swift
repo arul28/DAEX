@@ -698,9 +698,13 @@ extension View {
         }
         Button("Keep it", role: .cancel) {}
       } message: { target in
-        Text(target.kind == .cto
-          ? "Its chat, memory, routines and local triggers go for good on every computer."
-          : "Its chat, memory, routines and local triggers go for good, on every computer.")
+        Text(cloudPrependingBorrowedDelete(
+          SyncMenuSafePublisher.shared.service.cloudBorrowedInstances(deletingChats: Set([target.status?.sessionId].compactMap { $0 })),
+          subject: .scout,
+          to: target.kind == .cto
+            ? "Its chat, memory, routines and local triggers go for good on every computer."
+            : "Its chat, memory, routines and local triggers go for good, on every computer."
+        ))
       }
       .alert(
         "Couldn't delete",

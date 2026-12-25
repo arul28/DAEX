@@ -10,7 +10,7 @@ import { useReadRetryOnReconnect, useRemoteConnectionSnapshot } from "../../stat
 import { useAppStore } from "../../state/appStore";
 import { adeCloudLaneComputerForMachine, isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
-import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, cloudMacOfferOf } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
 import { isCloudPhoneMissingAnswer, type CloudDeviceRunnerSize } from "../../../shared/types/deviceSources";
 import { BRAND } from "../../../shared/brand";
 import { cloudMachineRunsAndroid } from "../../../shared/adeCloud";
@@ -297,7 +297,8 @@ export function useToolMachines(runtimePin: OpenProjectBinding | null, active: b
     // Chats can pick DAEX Cloud as a borrowed runner right from the device picker;
     // a chat on a cloud computer can only borrow the other OS.
     if (cloudEnabled || cloudAccount != null) {
-      const hostCloudOs = !chatOnCloud ? null : onCloudMac ? "mac" : "linux";
+      let hostCloudOs: CloudComputerOs | null = null;
+      if (chatOnCloud) hostCloudOs = onCloudMac ? "mac" : "linux";
       if (canBorrowCloudRunnerOs("linux", hostCloudOs)) {
         out.push({
           key: "ade-cloud-runner:linux",

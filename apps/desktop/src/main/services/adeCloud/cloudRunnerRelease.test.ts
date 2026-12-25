@@ -3,9 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudMachine, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult } from "../../../shared/adeCloud";
+import type { CloudAccessState } from "../providerLogins/providerLoginSyncShared";
 import {
   createCloudRunnerReleaser,
-  type CloudRunnerAccessState,
   type CloudRunnerReleaseMachines,
 } from "./cloudRunnerRelease";
 
@@ -165,7 +165,7 @@ describe("createCloudRunnerReleaser", () => {
     const filePath = makeTempFile();
     const clock = createFakeClock();
     let online = false;
-    let access: CloudRunnerAccessState = "no_access";
+    let access: CloudAccessState = "no_access";
     let signedInAccount: string | null = "https://api.example|user_a";
     let boxes: CloudMachine[] = [makeRunner({ instanceId: "mac_offline", runnerChatId: "chat_off" })];
     const deleted: string[] = [];
@@ -188,7 +188,7 @@ describe("createCloudRunnerReleaser", () => {
       filePath,
       accountId: () => signedInAccount,
       machines: makeMachines,
-      accessState: async (): Promise<CloudRunnerAccessState> => (online ? "ready" : "unreadable"),
+      accessState: async (): Promise<CloudAccessState> => (online ? "ready" : "unreadable"),
       now: clock.now,
       setTimeout: clock.setTimeout,
       clearTimeout: clock.clearTimeout,

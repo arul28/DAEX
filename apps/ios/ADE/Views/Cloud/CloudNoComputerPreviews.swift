@@ -887,8 +887,8 @@ private struct CloudLaneStatusFixture: View {
   }
 
   private func seed() {
-    // A Pro account offered the Mac, with ads on.
-    _ = CloudPreviews.view("duo-cloud-v3-pro-on-sizes-mac")
+    // A Pro account offered the Mac, with ads on; a cloud chat's borrowed Mac is at full price.
+    _ = CloudPreviews.view(kind == .borrowed ? "duo-cloud-v3-pro-on-borrowed" : "duo-cloud-v3-pro-on-sizes-mac")
     let sync = syncService
     let now = Date().timeIntervalSince1970 * 1000
     let status: String
@@ -917,10 +917,7 @@ private struct CloudLaneStatusFixture: View {
       sync.cloudServerInstances = [decoded]
     }
     if kind == .borrowed {
-      let mac = #"{"id":"\#(Self.borrowedMacId)","name":"DAEX Cloud Mac","status":"running","pastDue":false,"type":"mac","os":"mac","mac":{"state":"running","since":\#(now - 600_000),"drive":{"sizeGb":20,"usedGb":7.5}},"resources":{"cpu":6,"memory":8,"disk":20},"metadata":{},"runnerChatId":"\#(Self.chatId)","runnerProjectOrigin":"github.com/octocat/hello-world"}"#
-      if let decoded = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(mac.utf8)) {
-        sync.cloudServerInstances.append(decoded)
-      }
+      CloudBorrowedPreviews.seed(chatId: Self.chatId, laneId: nil, instanceId: Self.borrowedMacId)
     }
     let machine = #"{"machineKey":"\#(Self.machineKey)","deviceId":"\#(Self.deviceId)","name":"cloud-lane-1","platform":"\#(kind == .mac ? "darwin" : "linux")","deviceType":"server","online":\#(laneAwake || kind == .mac),"lastSeenAt":\#(now)}"#
     if let decoded = try? JSONDecoder().decode(AccountMachine.self, from: Data(machine.utf8)) {
@@ -939,8 +936,10 @@ private struct CloudLaneStatusFixture: View {
     let memoryHistory = (0..<12).map { index -> String in
       #"{"at":\#(now - Double(12 - index) * 300_000),"value":\#(5_400_000_000 + Double(index) * 120_000_000)}"#
     }.joined(separator: ",")
+    // 18 minutes at this computer's rate.
+    let rateMilli: Double = kind == .borrowed ? 30_000 : kind == .mac ? 24_000 : 800
     let liveJSON = laneAwake || kind == .mac
-      ? #"{"status":"running","awakeSince":\#(now - 1_080_000),"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":6871947673,"limitBytes":21474836480},"verdicts":{"cpu":"healthy","memory":"healthy","disk":"healthy","overall":"healthy"},"cpu":{"percent":24.5,"cores":\#(kind == .mac || kind == .borrowed ? 6 : 4),"at":\#(now),"history":[\#(history)]},"memoryUsage":{"usedBytes":6871947673,"limitBytes":8589934592,"at":\#(now),"history":[\#(memoryHistory)]},"runCost":{"accruedMilli":240,"rateMilliPerHour":800,"computedAt":\#(now),"estimated":true},"restarts":0}"#
+      ? #"{"status":"running","awakeSince":\#(now - 1_080_000),"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":6871947673,"limitBytes":21474836480},"verdicts":{"cpu":"healthy","memory":"healthy","disk":"healthy","overall":"healthy"},"cpu":{"percent":24.5,"cores":\#(kind == .mac || kind == .borrowed ? 6 : 4),"at":\#(now),"history":[\#(history)]},"memoryUsage":{"usedBytes":6871947673,"limitBytes":8589934592,"at":\#(now),"history":[\#(memoryHistory)]},"runCost":{"accruedMilli":\#(rateMilli * 0.3),"rateMilliPerHour":\#(rateMilli),"computedAt":\#(now),"estimated":true},"restarts":0}"#
       : #"{"status":"\#(status)","disk":{"usedBytes":6400000000,"limitBytes":20000000000}}"#
     live = try? JSONDecoder().decode(CloudComputerLiveStatus.self, from: Data(liveJSON.utf8))
   }

@@ -28,7 +28,7 @@ import {
   isAdeCloudComputer,
   isAdeCloudMac,
 } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs } from "../../desktop/src/shared/cloudMac";
+import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, type CloudComputerOs } from "../../desktop/src/shared/cloudMac";
 import { DEVICE_PICK_KINDS, isDevicePickKind } from "../../desktop/src/shared/devicePicks";
 import {
   CLOUD_COMPUTER_LIST_BUDGET_MS,
@@ -833,7 +833,7 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null, prov
   const canBorrowLinux = canBorrowCloudRunnerOs("linux", hostCloudOs);
   const canBorrowMac = roster.cloudCanRun.includes("Mac") && canBorrowCloudRunnerOs("mac", hostCloudOs);
   if (!underRemoteMcp() && (canBorrowLinux || canBorrowMac) && (roster.cloudKeys !== null || roster.cloudCanRun.length > 0)) {
-    const addRunnerRow = (kind: DeviceKind, what: string, runnerOs?: "linux" | "mac"): void => {
+    const addRunnerRow = (kind: DeviceKind, what: string, runnerOs?: CloudComputerOs): void => {
       if (only && only !== kind) return;
       const id = formatDeviceId({ kind, source: { kind: "cloud" } });
       runnerCloudRows.push({
