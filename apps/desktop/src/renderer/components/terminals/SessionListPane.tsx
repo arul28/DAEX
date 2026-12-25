@@ -88,6 +88,7 @@ import {
   collectWorkGroupFocus,
   countDoneAgentSessions,
   floatReturnedLanes,
+  isVisibleEffectiveLead,
   mergeNestedChildToRootParentMaps,
   selectFocusQueueSlices,
   workFocusQueueBuckets,
@@ -2294,7 +2295,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     void optimisticLeadVersion;
     const ids = new Set<string>();
     const add = (session: TerminalSessionSummary) => {
-      if (!session.archivedAt && resolveEffectiveLead(session.id, session.lead)) ids.add(session.id);
+      if (!session.archivedAt && !isHiddenFromWork(session) && resolveEffectiveLead(session.id, session.lead)) ids.add(session.id);
     };
     for (const session of allSessionsUnfiltered) {
       if (!unfilteredQuietIdSet.has(session.id)) add(session);
@@ -2952,15 +2953,19 @@ export const SessionListPane = React.memo(function SessionListPane({
       seenAtBySessionId: workSeenAtBySessionId,
       busySubagentParentIds,
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
+      sessionById: clockSessionById,
+      isLead: isEffectiveLead,
       nowMs: stallNowMs,
     });
   }, [
     allSessionsUnfiltered,
     busySubagentParentIds,
+    clockSessionById,
     clockSessions,
     filingBucketsForForeignSessions,
     foldBusyLanesActive,
     foreignRows,
+    isEffectiveLead,
     localEffectiveFilingBuckets,
     stallNowMs,
     unfilteredActiveLeadIdSet,
@@ -3048,6 +3053,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       rootIds: unfoldedRoots,
       excludeIds: unfilteredActiveLeadIdSet,
       stopAtIds: unfilteredActiveLeadIdSet,
+      shouldStopAt: (id) => isVisibleEffectiveLead(clockSessionById.get(id), isEffectiveLead),
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       into: owned,
     });
@@ -3059,7 +3065,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     return next;
   }, [
     allSessionsUnfiltered,
+    clockSessionById,
     foreignRows,
+    isEffectiveLead,
     unfilteredActiveLeadIdSet,
     unfilteredCrossRosterNestedToRoot,
     unfilteredForeignNestingByCompositeId,
@@ -3090,6 +3098,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       ],
       rootIds: unfilteredActiveLeadIdSet,
       stopAtIds: unfilteredActiveLeadIdSet,
+      shouldStopAt: (id) => isVisibleEffectiveLead(clockSessionById.get(id), isEffectiveLead),
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       into: owned,
     });
@@ -3101,7 +3110,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     return next;
   }, [
     allSessionsUnfiltered,
+    clockSessionById,
     foreignRows,
+    isEffectiveLead,
     unfilteredActiveLeadIdSet,
     unfilteredCrossRosterNestedToRoot,
     unfilteredForeignNestingByCompositeId,

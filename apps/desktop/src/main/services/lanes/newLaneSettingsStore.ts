@@ -44,6 +44,7 @@ import { createFileVersionTracker, writeFileAtomic } from "../state/durableFile"
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { getSharedAccountAuthService } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { isRecord } from "../../../shared/guards";
 
 /**
  * The repository's keys in the account (`repositoryKeys`): saved to its current
@@ -218,10 +219,6 @@ function asBranchNaming(value: unknown): LaneBranchNaming | null {
 
 function sameNaming(a: LaneBranchNaming | undefined, b: LaneBranchNaming | undefined): boolean {
   return JSON.stringify(asBranchNaming(a)) === JSON.stringify(asBranchNaming(b));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function asLaneTemplates(value: unknown): LaneTemplate[] | null {

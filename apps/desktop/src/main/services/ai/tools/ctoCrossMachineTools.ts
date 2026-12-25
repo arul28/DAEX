@@ -36,6 +36,7 @@ import {
 import { executableTool } from "./executableTool";
 import { DEFAULT_ADE_TOOL_BUDGET_MS, REMOTE_CALL_ALLOWANCE_MS } from "./toolDeadline";
 import { remoteMachineLongCallBudgetMs } from "../../localRuntime/localRuntimeTimeoutPolicy";
+import { isRecord } from "../../../../shared/guards";
 
 /** Creating a worktree on a large repository takes a while. */
 export const REMOTE_LANE_CREATE_TIMEOUT_MS = 120_000;
@@ -64,10 +65,6 @@ export const CREATE_REMOTE_LANE_BUDGET_MS = REMOTE_LANE_CREATE_TIMEOUT_MS + REMO
 export type CtoRemoteLane = Partial<LaneSummary> & { id: string };
 /** A chat row from another machine's `chat.listSessions` / `getSessionSummary`. */
 export type CtoRemoteChat = Partial<AgentChatSessionSummary> & { sessionId: string };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /** "To restart it." as it reads after "wants to": no "to", capital or full stop of its own. */
 function plainPurpose(purpose: string): string {
