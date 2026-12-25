@@ -29,7 +29,7 @@ import {
 } from "./shared";
 import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { insertEvent, pruneEventsAfterDelivery, retentionCutoff } from "./eventRetention";
+import { pruneEventsAfterDelivery, retentionCutoff } from "./eventRetention";
 import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
 
 export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
@@ -400,12 +400,13 @@ async function holdHookDelivery(
   const { body, encoding } = decodeBody(delivery.bytes);
   const eventId = crypto.randomUUID();
   const receivedAt = new Date().toISOString();
-  await insertEvent(env, env.DB
+  await env.DB
     .prepare(`
       insert into custom_hook_events(event_id, hook_id, account_id, method, query, headers_json, body, body_encoding, received_at)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
-    .bind(eventId, hook.hook_id, hook.account_id, delivery.method, query, JSON.stringify(headers), body, encoding, receivedAt));
+    .bind(eventId, hook.hook_id, hook.account_id, delivery.method, query, JSON.stringify(headers), body, encoding, receivedAt)
+    .run();
 
   await runAfterResponse(ctx, async () => {
     await Promise.all([

@@ -22,7 +22,7 @@ import {
 } from "./shared";
 import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { authenticateAccount, readBearerToken } from "./auth";
-import { insertEvent, pruneEventsAfterDelivery } from "./eventRetention";
+import { pruneEventsAfterDelivery } from "./eventRetention";
 import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransient";
 
 type CursorCloudEventRow = {
@@ -458,7 +458,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
   }
 
   const receivedAt = new Date().toISOString();
-  await insertEvent(env, env.DB
+  await env.DB
     .prepare(`
       insert or ignore into cursor_events(event_id, event_type, status, agent_id, received_at, body, account_id, secret_id)
       values (?, ?, ?, ?, ?, ?, ?, ?)
@@ -472,7 +472,8 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
       rawBody,
       matchedSecret.account_id,
       matchedSecret.id,
-    ));
+    )
+    .run();
   // Once the event is durably inserted, trim per-secret cap and run periodic
   // retention pruning after the response when the runtime offers waitUntil.
   await runAfterResponse(ctx, async () => {
@@ -530,15 +531,19 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
+      // Until December 2026 retention could empty this table, and an emptied
+      // table numbers its rows from 1 again. A cursor past the newest row is from
+      // before that, so every stored row is newer: read from the start.
       rows = (await env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, status, agent_id, received_at, body
             from cursor_events
-           where 1 = 1${accountPredicate} and rowid > ?
+           where 1 = 1${accountPredicate}
+             and rowid > (case when ? > (select max(rowid) from cursor_events) then 0 else ? end)
            order by rowid asc
            limit ?
         `)
-        .bind(...accountBinding, sequenceCursor, limit)
+        .bind(...accountBinding, sequenceCursor, sequenceCursor, limit)
         .all<CursorCloudEventRow>()).results ?? [];
     } else {
       const cursor = await env.DB

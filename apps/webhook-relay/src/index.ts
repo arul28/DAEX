@@ -86,6 +86,8 @@ export default Sentry.withSentry(sentryOptions, {
       reportJobFailure(env, ctx, WORKER_NAME, "account_purge", error);
     });
     const retention = pruneAllExpiredEvents(env).catch((error: unknown) => {
+      // Sentry too, a D1 timeout included: while this fails, the database fills up.
+      Sentry.captureException(error);
       reportJobFailure(env, ctx, WORKER_NAME, "event_retention", error);
     });
     try {

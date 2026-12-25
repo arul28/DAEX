@@ -46,7 +46,7 @@ import {
 } from "./linearEvents";
 import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { insertEvent, pruneEventsAfterDelivery, retentionDays } from "./eventRetention";
+import { heldGitHubEventDays, insertGitHubEvent, pruneEventsAfterDelivery } from "./eventRetention";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
@@ -1477,7 +1477,7 @@ function keepFields(value: unknown, kept: true | KeptFields | readonly [KeptFiel
   );
 }
 
-export function slimGitHubPayloadForStorage(
+function slimGitHubPayloadForStorage(
   githubEvent: string,
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -1563,7 +1563,7 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
   ]);
   if (existing) return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   const receivedAt = new Date().toISOString();
-  const insertResult = await insertEvent(env, env.DB
+  const insertResult = await insertGitHubEvent(env, env.DB
     .prepare(`
       insert or ignore into github_events(
         project_id, event_id, github_event, github_delivery, repository_full_name,
@@ -1857,7 +1857,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     events: rows.map(rowToEvent),
     nextCursor: nextCursorForRows(rows, after),
     cursorExpired,
-    ...(ascending ? { hasMore, retentionDays: retentionDays(env, "github_events") } : {}),
+    ...(ascending ? { hasMore, retentionDays: await heldGitHubEventDays(env) } : {}),
   });
 }
 

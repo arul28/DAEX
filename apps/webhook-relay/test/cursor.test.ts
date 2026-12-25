@@ -310,6 +310,16 @@ describe("Cursor Cloud webhook relay", () => {
       env,
     );
 
+    // From before retention emptied the table and its numbers started at 1 again.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.test/cursor/events?after=seq:900", {
+        headers: { authorization: `Bearer ${WEBHOOK_SECRET}` },
+      }),
+      env,
+    );
+
+    expect(((await pastNewest.json()) as { events: Array<{ eventId: string }> }).events.map((event) => event.eventId))
+      .toEqual(["delivery-1", "delivery-2", "delivery-3"]);
     expect(missingAuth.status).toBe(401);
     expect(page.status).toBe(200);
     const body = await page.json() as {

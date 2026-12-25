@@ -342,7 +342,7 @@ GET /cloud/internal/deleted-accounts   header x-ade-event-wake-secret
   run. A refusal from the production directory, and a failed purge, are
   reported after the other accounts ran.
 
-### Retention
+## Retention
 
 `src/eventRetention.ts` deletes expired events:
 
@@ -355,11 +355,12 @@ GET /cloud/internal/deleted-accounts   header x-ade-event-wake-secret
 - Each cron run deletes up to 25 batches of 1,000 rows from each table. A
   stored delivery also starts a short sweep of its table, at most once per 10
   minutes per isolate. Never put a large backlog in one `delete`: past D1's 30 s
-  limit it is rolled back and frees nothing.
-- If an insert finds the database full, the relay deletes the 500 oldest GitHub
-  events, expired or not, and tries that insert once more. It reports
-  `relay_database_full` to Sentry. ADE can read a repository's state from
-  GitHub again, so only GitHub events give way.
+  limit it is rolled back and frees nothing. A failed cron sweep goes to Sentry.
+- If a GitHub insert finds the database full, the relay reports
+  `relay_database_full` to Sentry, deletes the 500 oldest GitHub events, expired
+  or not, and tries again. The events answer then gives the age of the oldest
+  event left as `retentionDays`. Other inserts never delete anything: one
+  tenant's requests must not remove another's events.
 - A sweep keeps the newest row of `github_events`, `linear_events` and
   `cursor_events`, even when it has expired. Those tables have no
   AUTOINCREMENT: an emptied one starts again at rowid 1, behind every client's
@@ -467,8 +468,9 @@ The Worker writes single-line JSON to `npx wrangler tail`. ADE Cloud lines:
 - `hook_forward_refused`, `hook_forward_failed`, `hook_forward_dropped`
   (Sentry too), `hook_forward_gone`, `hook_forward_key_refused`.
 
-Retention lines: `event_retention_ran` (`deleted`, rows per table) and
-`relay_database_full` (`deleted`; Sentry too).
+Retention lines: `event_retention_ran` (`deleted`, rows per table),
+`event_retention_failed` (`table`, `error`; Sentry too) and
+`relay_database_full` (Sentry too).
 
 ## Source file map
 

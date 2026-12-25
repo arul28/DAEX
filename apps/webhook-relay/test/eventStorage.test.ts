@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { handleRequest, signGitHubWebhookBody, type RelayEnv } from "../src/relay";
+import { handleRequest, signCursorWebhookBody, signGitHubWebhookBody, type RelayEnv } from "../src/relay";
 import { sqliteD1 } from "./sqliteD1";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -59,7 +59,10 @@ const deliver = async (env: RelayEnv, delivery: string, githubEvent = "pull_requ
 
 const ids = (data: Data, table: string) => data.rows<{ event_id: string }>(`select event_id from ${table} order by rowid`).map((row) => row.event_id);
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("event retention", () => {
   it("deletes expired events from the cron alone, in bounded batches, and never hands out a used rowid", async () => {
@@ -81,41 +84,101 @@ describe("event retention", () => {
     hook("expired", 4 * 24);
 
     await runCron(env);
+    data.insert("cursor_events", { event_id: "next", event_type: "statusChange", status: "FINISHED", agent_id: "a", received_at: hoursAgo(0), body: "{}", secret_id: "s" });
 
     expect(ids(data, "github_events")).toEqual(["live-0"]);
     expect(ids(data, "linear_events")).toEqual(["weekend"]);
-    expect(ids(data, "cursor_events")).toEqual(["newest"]);
+    expect(data.rows("select rowid as seq, event_id from cursor_events order by rowid")).toEqual([{ seq: 2, event_id: "newest" }, { seq: 3, event_id: "next" }]);
     expect(ids(data, "custom_hook_events")).toEqual(["held"]);
     expect(data.writes.filter(({ sql }) => /delete from github_events/.test(sql)).map(({ changes }) => changes)).toEqual([1_000, 1_000, 500]);
   });
 
-  it("makes room and stores the event when the database is full, and gives up after one retry", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  it("still sweeps the other tables when one fails, and reports the failure", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const data = sqliteD1();
-    const env = relayEnv(data);
-    // Nothing has expired, so waiting for retention would leave ingest dead.
-    seedGitHub(data, 600, (index) => new Date(Date.now() - HOUR_MS + index).toISOString(), "live");
-    const isInsert = (sql: string) => /insert or ignore into github_events/.test(sql);
-    let attempts = 0;
-    const full = (roomAfterPrune: boolean) => (sql: string) => {
-      if (!isInsert(sql)) return false;
-      attempts += 1;
-      const pruned = data.writes.some((write) => /delete from github_events/.test(write.sql) && write.changes > 0);
-      if (roomAfterPrune && pruned) return false;
+    seedGitHub(data, 2, () => hoursAgo(49));
+    data.insert("custom_hook_events", { event_id: "expired", hook_id: "hook", account_id: "a", method: "POST", headers_json: "{}", body: "", received_at: hoursAgo(4 * 24) });
+    data.injectFault((sql) => {
+      if (/delete from github_events/.test(sql)) throw new Error("D1_ERROR: D1 DB storage operation exceeded timeout which caused object to be reset.");
+      return false;
+    });
+
+    await runCron(relayEnv(data));
+
+    expect(ids(data, "custom_hook_events")).toEqual([]);
+    expect(errors.mock.calls.map(([line]) => JSON.parse(line as string))).toEqual([
+      expect.objectContaining({ kind: "event_retention_failed", table: "github_events" }),
+    ]);
+  });
+});
+
+describe("a full database", () => {
+  /** D1 refuses every insert into `table`, until `room` answers true. */
+  const fill = (data: Data, table: string, room: () => boolean) => {
+    const refused = { count: 0 };
+    data.injectFault((sql) => {
+      if (!new RegExp(`into ${table}\\b`).test(sql) || room()) return false;
+      refused.count += 1;
       throw new Error("D1_ERROR: Exceeded maximum DB size");
-    };
+    });
+    return refused;
+  };
+  const freed = (data: Data) => data.writes.filter(({ sql }) => /delete from github_events/.test(sql)).map(({ changes }) => changes).filter((changes) => changes > 0);
+  // Six days of events and nothing expired: waiting for retention would leave ingest dead.
+  const seedLive = (data: Data) => seedGitHub(data, 600, (index) => hoursAgo(6 * 24 - index * 0.2), "live");
+  const env = (data: Data) => ({ ...relayEnv(data), EVENT_RETENTION_DAYS: "7", CURSOR_WEBHOOK_SECRET: "cursor-cloud-webhook-secret-32chars" });
 
-    data.injectFault(full(true));
-    expect((await deliver(env, "after-full")).status).toBe(202);
-    expect(attempts).toBe(2);
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void) => { setImmediate(run); return 0; }) as never);
+  });
+
+  it("stores a burst of GitHub events after one small delete, and says how much history is left", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ full_name: "owner/repo", permissions: { push: true } }));
+    const data = sqliteD1();
+    seedLive(data);
+    fill(data, "github_events", () => freed(data).length > 0);
+
+    const burst = await Promise.all(["d-1", "d-2", "d-3"].map((id) => deliver(env(data), id)));
+
+    expect(burst.map(({ status }) => status)).toEqual([202, 202, 202]);
+    expect(freed(data)).toEqual([500]);
     const kept = ids(data, "github_events");
-    expect(kept).toHaveLength(101);
-    expect([kept[0], kept.at(-1)]).toEqual(["live-500", "after-full"]);
+    expect(kept[0]).toBe("live-500");
+    expect(kept.slice(-3).sort()).toEqual(["d-1", "d-2", "d-3"]);
 
-    attempts = 0;
-    data.injectFault(full(false));
-    await expect(deliver(env, "still-full")).rejects.toThrow(/Exceeded maximum DB size/);
-    expect(attempts).toBe(2);
+    // ADE repairs what it missed only after an absence longer than this.
+    const page = await handleRequest(new Request("https://relay.test/github/repos/owner/repo/events?order=asc&after=seq:1", { headers: { authorization: "Bearer ghp_token" } }), env(data));
+    const { retentionDays } = await page.json() as { retentionDays: number };
+    expect(retentionDays).toBeCloseTo((6 * 24 - 500 * 0.2) / 24, 2);
+  });
+
+  it("gives up on an insert that finds no room, without deleting more and more history", async () => {
+    const data = sqliteD1();
+    seedLive(data);
+    const refused = fill(data, "github_events", () => false);
+
+    await expect(deliver(env(data), "d-1")).rejects.toThrow(/Exceeded maximum DB size/);
+
+    expect(refused.count).toBe(4);
+    expect(freed(data)).toEqual([500]);
+  });
+
+  it("never deletes GitHub events for another sender's insert", async () => {
+    const data = sqliteD1();
+    seedLive(data);
+    fill(data, "cursor_events", () => false);
+    const body = JSON.stringify({ event: "statusChange", timestamp: new Date().toISOString(), id: "agent", status: "FINISHED" });
+    const request = new Request("https://relay.test/cursor/webhook", {
+      method: "POST",
+      headers: { "x-webhook-event": "statusChange", "x-webhook-id": "d-1", "x-webhook-signature": await signCursorWebhookBody("cursor-cloud-webhook-secret-32chars", body) },
+      body,
+    });
+
+    await expect(handleRequest(request, env(data))).rejects.toThrow(/Exceeded maximum DB size/);
+
+    expect(freed(data)).toEqual([]);
   });
 });
 
@@ -155,6 +218,7 @@ describe("stored check events", () => {
     head_branch: "main", head_sha: sha, html_url: "https://github.com/owner/repo/actions/runs/51822176873",
     created_at: "2026-12-25T17:30:17Z", updated_at: "2026-12-25T17:31:18Z",
   };
+  const workflow = { id: 1, name: "CI", path: ".github/workflows/ci.yml" };
   const checkRun = { id: 160211469807, name: "build", head_sha: sha, status: "completed", conclusion: null, details_url: "https://ci.example/160211469807" };
   const commitStatus = { id: 9, sha, name: "owner/repo", context: "ci/build", state: "success", description: "Passed", target_url: "https://ci.example/9" };
 
@@ -162,6 +226,7 @@ describe("stored check events", () => {
     {
       githubEvent: "workflow_run",
       delivery: {
+        workflow: { ...workflow, state: "active", ...links("https://api.github.com/repos/owner/repo/actions/workflows/1", 3) },
         workflow_run: {
           ...run, pull_requests: pullRequests, actor: account("octocat"), triggering_actor: account("hubot"),
           repository: repository("owner/repo"), head_repository: repository("fork/repo"),
@@ -169,6 +234,7 @@ describe("stored check events", () => {
         },
       },
       stored: {
+        workflow,
         workflow_run: {
           ...run, pull_requests: keptPullRequests, actor: { login: "octocat" }, triggering_actor: { login: "hubot" }, head_repository: { full_name: "fork/repo" },
         },

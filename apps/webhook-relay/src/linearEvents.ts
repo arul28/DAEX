@@ -23,7 +23,7 @@ import { authenticateAccount, linearGraphqlUrl, readAuthorizationHeader, verifyL
 import { notifyLinearTopic, postLinearAgentAcknowledgement } from "./linearAgentCore";
 import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscribeLinearTopic } from "./linearAgent";
 import { linearEventFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { insertEvent, pruneEventsAfterDelivery } from "./eventRetention";
+import { pruneEventsAfterDelivery } from "./eventRetention";
 
 type LinearEventRow = {
   event_seq: number;
@@ -329,7 +329,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   const agentRoute = eventType === "AgentSessionEvent"
     ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
     : null;
-  await insertEvent(env, env.DB
+  await env.DB
     .prepare(`
       insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
       values (?, ?, ?, ?, ?, ?,
@@ -347,7 +347,8 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
       agentRoute?.routed ? agentRoute.accountId : null,
       organizationId,
       agentRoute?.routed ? agentRoute.accountId : null,
-    ));
+    )
+    .run();
   // Linear retries unless it sees a 2xx within 5 s, and the first agent
   // activity must land within 10 s of `created`: acknowledgements, wake-ups,
   // and periodic retention pruning run after the response when the runtime
