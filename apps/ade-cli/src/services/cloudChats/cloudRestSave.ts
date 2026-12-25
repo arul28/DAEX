@@ -228,6 +228,12 @@ type RestSaveState = {
   eventWakesDigest?: string | null;
   /** How many PR watches the server holds for this computer, as last sent; null before the first send or after a failed one. */
   prWakes?: number | null;
+  /**
+   * The computer (instance id) that sent the server a whole list of each kind.
+   * The server's list is worth more than a part of a new one only for that
+   * computer: another one, on a disk that moved or was copied, has none yet.
+   */
+  wholeListOf: { events?: string; prs?: string };
   /** Subagent copy id → the mark of what was saved (message count and last message id). */
   subagents?: Record<string, string>;
   /** Parent chat id → the activity mark its subagents were last read at. */
@@ -247,6 +253,7 @@ const emptyState = (machineKey: string | null): RestSaveState => ({
   eventWakes: null,
   eventWakesDigest: null,
   prWakes: null,
+  wholeListOf: {},
 });
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -979,6 +986,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           eventWakes: Array.isArray(parsed.eventWakes) ? parsed.eventWakes : null,
           eventWakesDigest: typeof parsed.eventWakesDigest === "string" ? parsed.eventWakesDigest : null,
           prWakes: typeof parsed.prWakes === "number" ? parsed.prWakes : null,
+          wholeListOf: parsed.wholeListOf ?? listsBeforeNoted(parsed),
           subagents: parsed.subagents ?? {},
           subagentScans: parsed.subagentScans ?? {},
           proofs: parsed.proofs ?? {},
@@ -991,6 +999,15 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       // Missing or unreadable: save everything.
     }
     return emptyState(machineKey);
+  };
+  /** From before `wholeListOf`, when only whole lists were sent: this computer's own, if the digest names it. */
+  const listsBeforeNoted = (parsed: Partial<RestSaveState>): RestSaveState["wholeListOf"] => {
+    try {
+      const sentBy = (JSON.parse(parsed.eventWakesDigest ?? "") as { instanceId?: unknown }).instanceId;
+      return instanceId && sentBy === instanceId ? { events: instanceId, prs: instanceId } : {};
+    } catch {
+      return {};
+    }
   };
   /** False when it could not be written: the disk still holds the last state. */
   const writeState = (state: RestSaveState): boolean => {
@@ -1010,7 +1027,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     api: CloudApiClient;
     state: RestSaveState;
     runtimes: readonly AdeRuntime[];
-    /** A project here didn't open: the server keeps the list it has. */
+    /** A project here didn't open: the server keeps the whole list it has of this computer (`wholeListOf`), else it gets what is known. */
     partial: boolean;
   };
   /** The events that wake this computer at rest, as the server should hold them. */
@@ -1031,8 +1048,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       state.eventWakesDigest = null;
       return writeState(state);
     };
-    // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
-    if (!confirmed && !partial && !rulesReadFailed && forgetInstalled()) {
+    // What is known is a part: the server's last good subscriptions stay instead of being wiped, where this computer has any.
+    const part = partial || rulesReadFailed === true;
+    if (!confirmed && !(part && state.wholeListOf.events === instanceId) && forgetInstalled()) {
       // One attempt per natural rest save. Failure never starts a timer,
       // keeps the computer awake, or falls back to an unfiltered topic.
       try {
@@ -1052,6 +1070,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger.warn("cloud.rest_save_event_wakes_failed");
       }
     }
+    if (confirmed && !part) state.wholeListOf = { ...state.wholeListOf, events: instanceId };
     setCoverageProblem(runtimes, partial || waitsUncovered || rulesReadFailed || !confirmed
       ? "Cloud could not confirm all event wakes. Some waits may miss events while this computer sleeps. Check connections and active waits."
       : null);
@@ -1068,12 +1087,12 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const reads = runtimes.map((runtime) => readRuntimePrWatchSnapshots(runtime, logger));
     const { watches, capped } = restPrWakeWatches(reads.flatMap((read) => read.watches));
     let serverWatched = false;
-    let outcome: WakesOutcome = "confirmed";
-    if (partial || reads.some((read) => read.failed)) {
+    const part = partial || reads.some((read) => read.failed);
+    let outcome: WakesOutcome = part ? "unconfirmed" : "confirmed";
+    if (part && state.wholeListOf.prs === instanceId) {
       // A part of the list is unknown: sending the rest would drop the server's rows
       // for the PRs that could not be read. The server keeps its last list; the
       // computer wakes itself for what it can read until the next rest sends a whole one.
-      outcome = "unconfirmed";
       logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "read_failed" });
     } else if ((watches.length > 0 || state.prWakes !== 0) && timeLeft() <= 0) {
       // Out of time: the server keeps its last list and the computer wakes itself.
@@ -1084,8 +1103,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         // An older server (null) has no PR wakes: the computer keeps its own timed wake.
         const answer = await api.setPrWakes(instanceId, watches, { timeoutMs: timeLeft() });
         state.prWakes = watches.length;
-        // Past the server's limit some PRs went unsent: the computer keeps its own wake for them.
-        serverWatched = watches.length > 0 && !capped && answer?.serverWatched === true;
+        if (!part) state.wholeListOf = { ...state.wholeListOf, prs: instanceId };
+        // Past the server's limit, or not read here, some PRs went unsent: the computer keeps its own wake for them.
+        serverWatched = watches.length > 0 && !capped && !part && answer?.serverWatched === true;
       } catch (error) {
         state.prWakes = null;
         outcome = "failed";

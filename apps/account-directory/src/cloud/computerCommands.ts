@@ -336,7 +336,7 @@ export type MoveCommandOptions = { scouts?: boolean };
  * - `bots/`, whole: the Scouts' database (chats, transcripts, routines),
  *   their memory, notes and skills, their workspaces, and what waits (texts,
  *   asks, `texting.json`). Not the old computer's claim of its Scout
- *   (`cloud-home-*.json`), its sync identity, sockets or locks.
+ *   (`cloud-home-*.json`), its sync identity, and DAEX's own sockets and locks.
  * - each Scout's browser and screen profile (`linux-desktop/lanes/<scout>`):
  *   its sign-ins, without what a browser makes again (caches) and the marks of
  *   the browser that ran here.
@@ -347,7 +347,12 @@ export type MoveCommandOptions = { scouts?: boolean };
  */
 const MOVE_SCOUTS_PY = `
 SCOUT_ID = re.compile(r"(?:cto_[a-z2-7]{20}|bot_[a-z2-7]{26})")
-BROWSER_LEFT = ("Cache", "Code Cache", "GPUCache", "GrShaderCache", "GraphiteDawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "ShaderCache", "Service Worker/CacheStorage", "cache2", "startupCache", "SingletonLock", "SingletonSocket", "SingletonCookie")
+# Every pattern below is a whole path from the home folder, and its "*" is one name: tar's own rules match anywhere and
+# across "/", which would leave behind a file of the Scout's that is only named like one of these.
+WHOLE_PATH = ["--anchored", "--no-wildcards-match-slash"]
+# In a browser's folder (Firefox keeps its one profile there), and in each profile of a Chromium.
+BROWSER_LEFT = ("GPUPersistentCache", "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "cache2", "startupCache", "SingletonLock", "SingletonSocket", "SingletonCookie")
+PROFILE_LEFT = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "Service Worker/CacheStorage")
 
 def scout_archives():
     """(excludes, paths) of each archive, from the home folder down."""
@@ -359,13 +364,14 @@ def scout_archives():
             own = [state + name + "/" for name in (".ade", ".daex")]
             left = [bots + "/cloud-home-*.json"]
             for root in own:
-                left += [root + "secrets/sync-*", root + "sock", root + "*.sock", root + "*.lock*"]
+                left += [root + "secrets/sync-*", root + "sock", root + "*.sock", root + "*.lock"]
             archives.append((left, [bots]))
         lanes = data + "/linux-desktop/lanes"
         if real_dir(os.path.join(HOME, lanes)):
             for name in sorted(os.listdir(os.path.join(HOME, lanes))):
                 if SCOUT_ID.fullmatch(name) and real_dir(os.path.join(HOME, lanes, name)):
-                    archives.append(([lanes + "/" + name + "/*/" + left for left in BROWSER_LEFT], [lanes + "/" + name]))
+                    browser = lanes + "/" + name + "/profiles/*/"
+                    archives.append(([browser + left for left in BROWSER_LEFT] + [browser + "*/" + left for left in PROFILE_LEFT], [lanes + "/" + name]))
     return archives
 `;
 
@@ -465,8 +471,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out = packer.compress(chunk)
             if out:
                 self.wfile.write(out)
-        def send_tar(exclude, paths):
-            proc = subprocess.Popen(["tar", "-C", HOME, "-cvf", "-"] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        def send_tar(exclude, paths, matching=()):
+            proc = subprocess.Popen(["tar", "-C", HOME, "-cvf", "-", *matching] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             # tar names each entry it packed on stderr ("./..."), one a line, beside its errors ("tar: ...").
             def read_names():
                 for line in proc.stderr:
@@ -486,7 +492,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if real_dir(os.path.join(HOME, data)):
                 send_tar([data + "/project_*", data + "/.lock*"], [data])
 ${options.scouts ? `        for left, paths in scout_archives():
-            send_tar(left, paths)
+            send_tar(left, paths, WHOLE_PATH)
 ` : ""}        if history:
             try:
                 with gzip.open(history, "rb") as handle:
@@ -590,7 +596,7 @@ def measure(root):
     return total
 
 ${options.scouts ? `def measure_listed(exclude, paths):
-    listed = subprocess.run(["tar", "-C", HOME, "--quoting-style=literal", "-cvf", "/dev/null"] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    listed = subprocess.run(["tar", "-C", HOME, "--quoting-style=literal", "-cvf", "/dev/null", *WHOLE_PATH] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     total, seen = 0, set()
     for name in listed.stdout.splitlines():
         try:
@@ -782,8 +788,12 @@ export type ScoutAdoption = {
   /** The computer whose Scouts this one takes over: every live Scout whose home names it. */
   fromInstanceId: string;
   fromMachineKey: string | null;
+  /** The device the old computer signed in as: a home may name only that (`daex scouts create --home this`). */
+  fromDeviceId?: string | null;
   /** The Scout this computer was launched for, whose claim it keeps from now on; none for a computer that only hosts some. */
   ownScoutId: string | null;
+  /** This computer's size, for the homes that name it from now on; none for one outside the four of the main list. */
+  sizeId?: string | null;
   /** The old computer is gone with what didn't arrive: a Scout whose files aren't whole here comes from its account copy instead of failing. */
   sourceGone?: boolean;
   /** The old computer takes back what a move that failed had handed over. */
@@ -809,13 +819,16 @@ export function adoptScoutsCommand(ask: ScoutAdoption): string {
   const run = [
     `ade cloud adopt-scouts --from ${plainWord(ask.fromInstanceId)}`,
     ...(ask.fromMachineKey ? [`--from-key ${plainWord(ask.fromMachineKey)}`] : []),
+    ...(ask.fromDeviceId ? [`--from-device ${plainWord(ask.fromDeviceId)}`] : []),
+    ...(ask.sizeId ? [`--size ${plainWord(ask.sizeId)}`] : []),
     ...(ask.ownScoutId ? [`--own-scout ${plainWord(ask.ownScoutId)}`] : []),
     ...(ask.sourceGone ? ["--source-gone"] : []),
     "--json",
   ].join(" ");
   return [
     'export PATH="$ADE_HOME/bin:$PATH"',
-    `if [ ! -e ${file}.started ]; then rm -f ${file}.exit ${file}.out; touch ${file}.started`,
+    // DAEX there takes nothing over without the mark, and each run that ends takes it away.
+    `if [ ! -e ${file}.started ]; then rm -f ${file}.exit ${file}.out; touch ${file}.started; ${SCOUTS_ARRIVING_COMMAND}`,
     `nohup sh -c 't=$(( $(date +%s) + 90 )); until ade projects list --json >/dev/null 2>&1 || [ "$(date +%s)" -ge "$t" ]; do sleep 1; done; ${run} > ${file}.out 2> ${file}.log; echo $? > ${file}.exit' > /dev/null 2>&1 < /dev/null &`,
     "fi",
     `i=0; while [ ! -e ${file}.exit ] && [ "$i" -lt ${ADOPT_WAIT_S} ]; do sleep 1; i=$((i+1)); done`,
@@ -831,8 +844,9 @@ export type ScoutAdoptionAnswer =
 
 /** Shell: leaves the ask on the new computer (`CLOUD_SCOUTS_TO_TAKE_FILE`), read as the RPC's params are (`readCloudScoutHandoffAsk`). */
 export function leaveScoutsToTakeCommand(ask: ScoutAdoption): string {
-  const left = { from: ask.fromInstanceId, fromKey: ask.fromMachineKey, ownScout: ask.ownScoutId, sourceGone: true };
-  return `d="$ADE_HOME/cloud"; mkdir -p "$d"; printf %s '${base64Of(JSON.stringify(left))}' | base64 -d > "$d/${CLOUD_SCOUTS_TO_TAKE_FILE}"`;
+  const left = { from: ask.fromInstanceId, fromKey: ask.fromMachineKey, fromDevice: ask.fromDeviceId, size: ask.sizeId, ownScout: ask.ownScoutId, sourceGone: true };
+  // Renamed into place: a write cut off halfway leaves no ask, never one DAEX there can't read.
+  return `f="$ADE_HOME/cloud/${CLOUD_SCOUTS_TO_TAKE_FILE}"; mkdir -p "$ADE_HOME/cloud"; printf %s '${base64Of(JSON.stringify(left))}' | base64 -d > "$f.tmp" && mv -f "$f.tmp" "$f"`;
 }
 
 /**

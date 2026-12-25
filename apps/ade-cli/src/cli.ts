@@ -26305,14 +26305,16 @@ function buildCloudMessagesPlan(args: string[]): CliPlan {
 }
 
 /**
- * `ade cloud adopt-scouts --from <instance id> [--from-key <machine key>] [--own-scout <id>] [--source-gone] --json`:
+ * `ade cloud adopt-scouts --from <instance id> [--from-key <machine key>] [--from-device <id>] [--size <id>] [--own-scout <id>] [--source-gone] --json`:
  * the Scouts of the computer that moved here live here from now on (`cloudScoutHandoff.ts`). The server runs it once the
  * files are in and reads the last line and the exit code: 0 when they live here, else `retry` says whether to ask again.
  */
 function buildCloudAdoptScoutsPlan(args: string[]): CliPlan {
   const from = readValue(args, ["--from"])?.trim();
-  if (!from) throw new CliUsageError("daex cloud adopt-scouts --from <computer id> [--from-key <machine key>] [--own-scout <id>] [--source-gone]");
+  if (!from) throw new CliUsageError("daex cloud adopt-scouts --from <computer id> [--from-key <machine key>] [--from-device <id>] [--size <id>] [--own-scout <id>] [--source-gone]");
   const fromKey = readValue(args, ["--from-key"])?.trim();
+  const fromDevice = readValue(args, ["--from-device"])?.trim();
+  const size = readValue(args, ["--size"])?.trim();
   const ownScout = readValue(args, ["--own-scout"])?.trim();
   return {
     kind: "execute",
@@ -26320,7 +26322,7 @@ function buildCloudAdoptScoutsPlan(args: string[]): CliPlan {
     steps: [{
       key: "result",
       method: "cloud.adoptScouts",
-      params: { from, ...(fromKey ? { fromKey } : {}), ...(ownScout ? { ownScout } : {}), ...(args.includes("--source-gone") ? { sourceGone: true } : {}) },
+      params: { from, ...(fromKey ? { fromKey } : {}), ...(fromDevice ? { fromDevice } : {}), ...(size ? { size } : {}), ...(ownScout ? { ownScout } : {}), ...(args.includes("--source-gone") ? { sourceGone: true } : {}) },
     }],
     machineOnly: true,
     minTimeoutMs: 10 * 60_000,
@@ -40542,6 +40544,7 @@ async function runServe(
           return (await api.connectScoutTexts(botId))?.hookId ?? null;
         },
         takeOwnScout: (botId) => takeOwnCloudScout(botId),
+        arriving: () => cloudScoutsArriving(layout.adeDir),
         clearArriving: () => clearCloudScoutsArriving(layout.adeDir),
         leftAskFile: cloudScoutsToTakeFile(layout.adeDir),
         holdAwake: async (work) => (holdCloudWork ? await holdCloudWork("move", 10 * 60_000, work, { noteUse: false }) : await work()),

@@ -35,7 +35,7 @@ import { computersInJobs, unclaimComputerDelete } from "./jobs";
 import { isRestingStatus } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { deleteComputerAsAsked } from "./routes";
-import { askScoutFacts, scoutFactsRelay, type AccountScoutFacts, type ScoutFactsRelay } from "./scoutFacts";
+import { askScoutFacts, homedOn, scoutFactsRelay, type AccountScoutFacts, type ScoutFactsRelay } from "./scoutFacts";
 import { ComputerCloseError, SAVED_DELETE_CLAIM_STALE_MS, logCloud, ownedComputer, reportCloudFailure } from "./store";
 
 /** The delete log reason (`chats.ts` reads it as "other"). */
@@ -45,7 +45,7 @@ const CHECK_EVERY_MS = 5 * 60_000;
 const CHECKS_PER_TICK = 50;
 const RELEASES_PER_TICK = 4;
 
-type Candidate = { instance_id: string; user_id: string; bot_id: string; machine_key: string | null };
+type Candidate = { instance_id: string; user_id: string; bot_id: string; machine_key: string | null; device_id: string | null };
 type KeptDataCandidate = Candidate & { machine_key: string; lane_id: string | null };
 
 /**
@@ -59,8 +59,9 @@ type KeptDataCandidate = Candidate & { machine_key: string; lane_id: string | nu
  * Binds: check cutoff, limit.
  */
 const CANDIDATES_SQL = `
-  select b.instance_id, b.user_id, b.bot_id, c.machine_key from cloud_bot_computers b
+  select b.instance_id, b.user_id, b.bot_id, c.machine_key, m.device_id from cloud_bot_computers b
   join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
+  left join machines m on m.user_id = c.user_id and m.machine_key = c.machine_key
   where b.launched = 1 and (b.release_checked_at is null or b.release_checked_at < ?)
     and c.deleted_at is null and c.instance_id not like 'pending:%' and c.mac_delete_after_save_at is null
     and (
@@ -76,11 +77,14 @@ const CANDIDATES_SQL = `
  * A deleted launched scout computer that still holds kept saved data or
  * backups (for example after an earlier `bot_moved`), whose `machine_key` is
  * not shared by a live computer, and not asked about in the last
- * `CHECK_EVERY_MS`. Once purged, none of the `exists` checks match so it is
+ * `CHECK_EVERY_MS`. Not while the computer that took its place in a move
+ * (`cloud_computer_moves`, however many moves on) is still there: the other
+ * scouts that went along live on that one, and their saved chats and waiting
+ * messages keep the old computer's key. Once purged, none of the `exists` checks match so it is
  * never read again. Binds: the check cutoff, the limit.
  */
 const KEPT_DATA_CANDIDATES_SQL = `
-  select b.instance_id, b.user_id, b.bot_id, c.machine_key, c.lane_id from cloud_bot_computers b
+  select b.instance_id, b.user_id, b.bot_id, c.machine_key, c.lane_id, null as device_id from cloud_bot_computers b
   join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
   where b.launched = 1 and (b.release_checked_at is null or b.release_checked_at < ?)
     and c.deleted_at is not null and c.machine_key is not null
@@ -90,6 +94,14 @@ const KEPT_DATA_CANDIDATES_SQL = `
         and o.instance_id <> c.instance_id and o.deleted_at is null and o.mac_delete_after_save_at is null
     )
     and not exists (select 1 from cloud_computers m where m.moving_from = c.instance_id and m.deleted_at is null)
+    and not exists (
+      with recursive next(instance_id) as (
+        select v.target_instance_id from cloud_computer_moves v where v.source_instance_id = c.instance_id and v.user_id = c.user_id
+        union
+        select v.target_instance_id from next join cloud_computer_moves v on v.source_instance_id = next.instance_id and v.user_id = c.user_id
+      )
+      select 1 from next join cloud_computers o on o.instance_id = next.instance_id where o.deleted_at is null
+    )
     and (
       exists (select 1 from cloud_chat_copies x where x.user_id = c.user_id and x.machine_key = c.machine_key)
       or exists (select 1 from cloud_lane_backups x where x.user_id = c.user_id and x.machine_key = c.machine_key)
@@ -155,8 +167,8 @@ async function purgeDeletedScoutKeptData(
 /** The scout is deleted for good, and no live scout's home names this computer. Unknown (no answer for the account) is no. */
 function scoutDeletedAndAlone(candidate: Candidate, facts: AccountScoutFacts | undefined): boolean {
   if (!facts?.deleted.has(candidate.bot_id)) return false;
-  return !facts.cloudHomes.some((home) => home.botId !== candidate.bot_id
-    && (home.instanceId === candidate.instance_id || (candidate.machine_key != null && home.machineKey === candidate.machine_key)));
+  return homedOn(facts, { instanceId: candidate.instance_id, machineKey: candidate.machine_key, deviceId: candidate.device_id })
+    .every((botId) => botId === candidate.bot_id);
 }
 
 /** The relay's facts for these computers' accounts and scouts (`askScoutFacts`), or null when it didn't answer: nothing is freed then. */

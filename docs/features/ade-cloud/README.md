@@ -2818,9 +2818,11 @@ before scouts is read as that project's CTO scout from its metadata.
 
 A server-run move between Standard and Full (`moves.ts`) takes every scout whose
 home is the old computer: its own (`cloud_bot_computers`, whose `launched` the
-new computer keeps), a CTO home from before scouts (`ade_cto_home`), and one the
-person moved onto a lane's computer. `make` asks the push relay which live
-scouts have their home there (`scoutFacts.ts`); no answer starts no move.
+new computer keeps), a CTO home from before scouts (`ade_cto_home`), one the
+person moved onto a lane's computer, and one made on the computer itself
+(`daex scouts create --home this`), whose home names only its device. `make`
+asks the push relay which live scouts have their home there (`scoutFacts.ts`);
+no answer starts no move.
 
 - **Who may start it.** Both computers' DAEX must report the `scout_move`
   feature (409 `computer_needs_update`; the new one's is read before anything on
@@ -2837,15 +2839,20 @@ scouts have their home there (`scoutFacts.ts`); no answer starts no move.
   `bot-asks.json`) and each scout's browser profile without its caches. **What
   never goes:** the old computer's claim (`cloud-home-*.json`), its sync id,
   sockets, locks, holds, marks and DAEX sign-in. The `fit` step counts exactly
-  the paths that are packed.
+  the paths that are packed, and leaves out by whole path only: a scout's own
+  `yarn.lock` or a folder it named `Cache` goes along.
 - **Whole databases.** The old computer's DAEX is held down (`brain.paused`) and
   waited for, 10 seconds at most, before anything is packed. The new one's is
   held down while the files land and starts once they are all in.
-- **The handoff** (`daex cloud adopt-scouts`, `cloudScoutHandoff.ts`; an agent and
-  DAEX MCP can't run it) runs on the new computer before the old one is deleted.
-  It checks the database, each scout's memory and its chat, registers the events
+- **The handoff** (`daex cloud adopt-scouts`, `cloudScoutHandoff.ts`; an agent, a
+  connected app and another computer can't run it, and it does nothing on a
+  computer no move brought scouts to) runs on the new computer before the old one
+  is deleted. It checks the database, each scout's memory and its chat, registers the events
   that wake the new computer (the person's texts too), and only then writes the
-  scouts' homes in one upload the account confirms. A scout the person deleted or
+  scouts' homes, with the new computer's size, in one upload the account confirms.
+  A project that doesn't open there doesn't hold back the wakes of the others. A
+  part of a scout's memory that its account copy has and the new computer lacks
+  comes from that copy. A scout the person deleted or
   moved elsewhere meanwhile stays as they put it. Held messages are handed over
   after it, and `delete_source` runs only when the account names no live scout on
   the old computer. When the account can't be read for 15 minutes, both computers
@@ -2861,8 +2868,8 @@ scouts have their home there (`scoutFacts.ts`); no answer starts no move.
   (`--source-gone`), its projects first. The ask also stays on its disk
   (`$ADE_HOME/cloud/scouts-to-take.json`): when the server stops asking after an
   hour, its DAEX goes on by itself, also after a restart, until the scouts live
-  there. **It can't be deleted:** it is no longer the scout's
-  computer, so nothing starts it as one, and its DAEX refuses to host a scout
+  there, after 1, 5 and then every 15 minutes. **It can't be deleted:** it is no
+  longer the scout's computer, so nothing starts it as one, and its DAEX refuses to host a scout
   whose home is elsewhere.
 - **After a server rollback** an older server doesn't know the steps of such a
   move (their names start with `scouts_`) and undoes it.

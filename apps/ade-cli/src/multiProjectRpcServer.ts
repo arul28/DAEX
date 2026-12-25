@@ -4854,6 +4854,10 @@ export function createMultiProjectRpcRequestHandler(
     }
     // The server runs this once a move's files are on this computer, before it deletes the old one.
     if (method === "cloud.adoptScouts") {
+      // It changes where the person's Scouts live. The others above a person may run from another computer (`--machine`).
+      if (callerIdentity()?.remoteMcpConnectionId || options.peerDeviceId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, `Only ${BRAND.CLOUD_NAME}'s server runs this, on the computer itself.`);
+      }
       if (!options.adoptCloudScouts) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `This runtime can't take ${BRAND.BOTS_NOUN} over.`);
       const { readCloudScoutHandoffAsk } = await import("./services/bots/cloudScoutHandoff");
       const ask = readCloudScoutHandoffAsk(params);

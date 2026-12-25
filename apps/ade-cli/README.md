@@ -619,7 +619,7 @@ ade cloud prepare-stop --for-delete --json        # ADE Cloud, before a server d
 ade cloud unfreeze --json                         # ADE Cloud, run by the server when it keeps a computer it prepared for a delete: new work is allowed again
 ade cloud save-for-rest --capsules --json         # ADE Cloud, run by the server's idle cleanup: saves shell and CLI copies, Git summaries, subagent copies and event wakes; --capsules adds the fork capsules a continue needs; prints ok, capsules, sessions, git, skipped, and error when the time ran out
 ade cloud messages drain --json                   # ADE Cloud, run by the server after a wake: sends the messages queued for this computer's chats and CLIs, in order, each once
-ade cloud adopt-scouts --from <instance id> --json # ADE Cloud, run by the server in a move: the scouts of the computer that moved here live here from now on; prints ok, scouts and warnings, or retry and error (--from-key, --own-scout, --source-gone)
+ade cloud adopt-scouts --from <instance id> --json # ADE Cloud, run by the server in a move: the scouts of the computer that moved here live here from now on; prints ok, scouts and warnings, or retry and error (--from-key, --from-device, --size, --own-scout, --source-gone)
 ade usage snapshot --text                          # live quota headroom per window, the account it belongs to, and the provider limits link
 ade usage stats --range 7d --text                  # tokens, cost, and activity for a range
 ade usage stats --scope account --text             # merged across every machine on the account

@@ -14,6 +14,7 @@ import {
   type CloudChatMessageSettings,
 } from "../../../../account-directory/src/cloud/contract";
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
+import { sendCarriesFiles } from "../../shared/adeCloud/chatQueue";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
 import { normalizeSessionWorkGroup } from "../../shared/workGroups";
@@ -811,11 +812,6 @@ function cloudConnectionQueueTarget(pin: OpenProjectBinding | null | undefined, 
   const machineKey = chatQueueMachineKey(pin, saved);
   // With no saved copy here, the server reads the chat's agent and model from its own.
   return machineKey ? { machineKey, chatId: sessionId, pinKey: saved?.pinKey ?? pin?.key, row: saved?.row ?? { provider: null, model: null } } : null;
-}
-
-/** Files, context or thread comments ride this send: the account's queue takes text only. */
-function sendCarriesFiles(args: Parameters<AgentChatApi["send"]>[0]): boolean {
-  return (args.attachments?.length ?? 0) > 0 || (args.contextAttachments?.length ?? 0) > 0 || args.includeThreadComments === true;
 }
 
 /**

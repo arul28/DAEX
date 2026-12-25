@@ -23,12 +23,13 @@ import type {
   AgentChatSteerResult,
   PendingInputRequest,
 } from "../../../shared/types";
+import { CLOUD_COMPUTER_MOVING_CODE } from "../../../../../account-directory/src/cloud/contract";
 import type { ChatEventWait } from "../../../shared/chatEventWait";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { machineScopePin } from "../../../shared/machineScope";
-import { BOT_ASK_MAX_TEXT_CHARS, isBotComputerGoneSend, isBotQueuedSend, type BotChatPushPayload, type BotId, type BotMachineTarget, type BotsCallMethod } from "../../../shared/types/bots";
+import { BOT_ASK_MAX_TEXT_CHARS, isBotComputerGoneSend, isBotQueuedSend, type BotChatPushPayload, type BotId, type BotMachineTarget, type BotQueuedSend, type BotsCallMethod } from "../../../shared/types/bots";
 import type { MachineBoundAgentChatApi, RefusedSend } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
 import { boundChatRefusal, boundChatRefusals, type PartialAgentChatApi } from "../chat/boundAgentChatApi";
@@ -38,7 +39,8 @@ import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { savedChatHistoryPage, savedChatSnapshot } from "../../state/cloudSavedChats";
 import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, refreshBots, subscribeBots, writeBotPart } from "../../state/botsStore";
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
-import { FINAL_QUEUE_REFUSAL_CODES, newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
+import { FINAL_QUEUE_REFUSAL_CODES, newClientSendId, queuedMessageOpen, sendCarriesFiles } from "../../../shared/adeCloud/chatQueue";
+import { parseCodedErrorMessage } from "../../../shared/codedError";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountScope, onAccountScope } from "../../state/accountScopedStorage";
 import { askBeforeLeaving } from "../../lib/askBeforeLeaving";
@@ -1291,6 +1293,17 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     return true;
   };
 
+  /** The account's queue took the message: its row shows in the chat at once, and the pane's own bubble goes. */
+  const noteQueued = (result: BotQueuedSend, machineKey: string, chatId: string, sentSessionId: string, text: string): void => {
+    noteBotSendQueued(botId);
+    noteAdeCloudQueuedSend(
+      { machineKey, chatId },
+      { state: "sent", messageId: result.messageId, wake: result.wake },
+      { text, provider: home.restingSummary?.provider ?? null, modelId: home.restingSummary?.modelId ?? null },
+    );
+    noteQueuedByAccount(sentSessionId);
+  };
+
   const send = async (args: Record<string, unknown>): Promise<void> => {
     const sentSessionId = typeof args.sessionId === "string" ? args.sessionId : "";
     const text = typeof args.text === "string" ? args.text : "";
@@ -1311,13 +1324,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       const clientSendId = typeof args.clientSendId === "string" ? args.clientSendId : undefined;
       const result = await call<unknown>("send", { sessionId: home.sessionId, text, ...(clientSendId ? { clientSendId } : {}) });
       if (isBotQueuedSend(result)) {
-        noteBotSendQueued(botId);
-        noteAdeCloudQueuedSend(
-          { machineKey: home.machineKey, chatId: home.sessionId },
-          { state: "sent", messageId: result.messageId, wake: result.wake },
-          { text, provider: home.restingSummary?.provider ?? null, modelId: home.restingSummary?.modelId ?? null },
-        );
-        noteQueuedByAccount(sentSessionId);
+        noteQueued(result, home.machineKey, home.sessionId, sentSessionId, text);
       } else if (isBotComputerGoneSend(result)) {
         // Its computer was deleted: a new one starts for this message. On the
         // desktop this computer's brain writes the home; the web has no brain.
@@ -1335,7 +1342,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     await home.opening?.();
     const result = await call<unknown>("send", args);
     assertSendTaken(result);
-    if (isBotQueuedSend(result)) noteBotSendQueued(botId);
+    // Its computer is awake, yet a move to a new one holds it: the queue took the words.
+    if (isBotQueuedSend(result) && home.machineKey) noteQueued(result, home.machineKey, sentSessionId, sentSessionId, text);
+    else if (isBotQueuedSend(result)) noteBotSendQueued(botId);
     else drain.noteActive();
   };
 
@@ -1372,7 +1381,14 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     send,
     // It works on a computer this window is not connected to: the account's queue takes the words there.
     steer: acting(async (args: Record<string, unknown>): Promise<AgentChatSteerResult> => {
-      if ((!home.resting || hasFiles(args)) && !(await mustWait(args))) return await call<AgentChatSteerResult>("steer", args);
+      if ((!home.resting || hasFiles(args)) && !(await mustWait(args))) {
+        try {
+          return await call<AgentChatSteerResult>("steer", args);
+        } catch (error) {
+          // No turn runs on a computer that is moving: the words go to the queue as a message, below.
+          if (parseCodedErrorMessage(error).code !== CLOUD_COMPUTER_MOVING_CODE || sendCarriesFiles(args)) throw error;
+        }
+      }
       const clientSendId = newClientSendId();
       await send({ sessionId: args.sessionId, text: args.text, displayText: args.displayText, clientSendId });
       return { steerId: clientSendId, queued: true };

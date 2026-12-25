@@ -846,7 +846,15 @@ describe("createCloudRestSave PR wakes", () => {
 
     await rest("instance-1");
     expect(server.get("instance-1")).toEqual([repo]);
-    // A move or copy forks the disk: same machine key and saved state, new computer.
+    // A move or copy forks the disk: same machine key and saved state, new computer. A state from before the lists' owner was noted says it too.
+    const saved = JSON.parse(fs.readFileSync(stateFile, "utf8")) as { wholeListOf?: unknown };
+    delete saved.wholeListOf;
+    fs.writeFileSync(stateFile, JSON.stringify(saved));
+    await rest("instance-1b", true);
+    expect(server.get("instance-1b")).toEqual([]);
+    fs.writeFileSync(stateFile, JSON.stringify(saved));
+    await rest("instance-1", true);
+    expect(server.get("instance-1")).toEqual([repo]);
     await rest("instance-2");
     expect(server.get("instance-2")).toEqual([repo]);
 
@@ -908,7 +916,9 @@ describe("createCloudRestSave PR wakes", () => {
     const putEventWakes = vi.fn((_instance: string, topics: string[], _filters?: Record<string, RoutineEventFilter[]>) => answers({ topics, waitFilterVersion: 1 }));
     const setPrWakes = vi.fn((_instance: string, list: unknown[]) => answers({ watches: list.length, serverWatched: true }));
     const flushChats = vi.fn(async () => ({}) as CloudChatUploadPendingResult);
+    const onPrWakesSynced = vi.fn();
     const saver = createCloudRestSave({
+      onPrWakesSynced,
       adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-move-")), instanceId: "instance-new", logger: { info: () => {}, warn: () => {} },
       api: async () => ({ putEventWakes, setPrWakes }) as unknown as CloudApiClient, machineKey: () => "machine-new", accountUserId: () => "user-1",
       // Its texted Scout's home isn't written yet, so nothing here names the hook.
@@ -918,18 +928,29 @@ describe("createCloudRestSave PR wakes", () => {
     up = false;
     expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "failed", prs: "failed" });
     up = true;
-    // A project that doesn't open: the server's list isn't replaced by a part of it.
+    // A project that doesn't open: the server has no list of this computer yet, so it gets what is known, each time there is news.
     whole = false;
-    putEventWakes.mockClear();
-    expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "unconfirmed", prs: "unconfirmed" });
-    expect(putEventWakes).not.toHaveBeenCalled();
+    for (const hook of ["hook-texts", "hook-new-texts"]) {
+      for (const call of [putEventWakes, setPrWakes]) call.mockClear();
+      expect(await saver.registerWakes({ textsHookId: hook })).toEqual({ events: "unconfirmed", prs: "unconfirmed" });
+      const [instance, topics, filters] = putEventWakes.mock.calls[0]!;
+      expect([instance, [...topics].sort()]).toEqual(["instance-new", ["github-repo:acme/widgets", "hooks-account:user-1"]]);
+      expect(JSON.stringify(filters!["hooks-account:user-1"])).toContain(hook);
+      expect(setPrWakes.mock.calls).toEqual([["instance-new", [expect.objectContaining({ prNumber: 7 })], expect.anything()]]);
+      // The server doesn't watch the PRs of the project that didn't open: the computer goes on waking itself.
+      expect(onPrWakesSynced).toHaveBeenLastCalledWith(false);
+    }
+    // It opens, and its events are ones the server has already: the list is whole now.
     whole = true;
-    expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "confirmed", prs: "confirmed" });
+    expect(await saver.registerWakes({ textsHookId: "hook-new-texts" })).toEqual({ events: "confirmed", prs: "confirmed" });
+    expect([putEventWakes.mock.calls.length, setPrWakes.mock.calls.length]).toEqual([1, 2]);
+    expect(onPrWakesSynced).toHaveBeenLastCalledWith(true);
 
-    const [instance, topics, filters] = putEventWakes.mock.calls.at(-1)!;
-    expect([instance, [...topics].sort()]).toEqual(["instance-new", ["github-repo:acme/widgets", "hooks-account:user-1"]]);
-    expect(JSON.stringify(filters!["hooks-account:user-1"])).toContain("hook-texts");
-    expect(setPrWakes).toHaveBeenLastCalledWith("instance-new", [expect.objectContaining({ prNumber: 7 })], expect.anything());
+    // From here the server has a whole list, which a part of one never replaces.
+    whole = false;
+    for (const call of [putEventWakes, setPrWakes]) call.mockClear();
+    expect(await saver.registerWakes({ textsHookId: "hook-other" })).toEqual({ events: "unconfirmed", prs: "unconfirmed" });
+    expect([putEventWakes.mock.calls, setPrWakes.mock.calls]).toEqual([[], []]);
     expect(flushChats).not.toHaveBeenCalled();
   });
 

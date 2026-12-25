@@ -106,6 +106,33 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("cancelled");
   });
 
+  it("a deleted scout's old computer keeps the saved chats of the scouts that moved on with it, until the computer they moved to goes too", async () => {
+    const MIDDLE = "middle123456";
+    let cloudHomes = [{ botId: OTHER_BOT, instanceId: MADE, machineKey: "key-new" }];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: { fetch: async () => Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [BOT], cloudHomes }] }) },
+    });
+    // Two moves, from the scout's first computer over a second to the one that is there now.
+    seedComputer(harness, { status: "deleted", awake_since: null, deleted_at: NOW - HOUR, machine_key: "key-scout", bot_id: BOT });
+    seedComputer(harness, { instance_id: MIDDLE, status: "deleted", awake_since: null, deleted_at: NOW - MINUTE, machine_key: "key-middle" });
+    seedComputer(harness, { instance_id: MADE, machine_key: "key-new" });
+    harness.exec("update cloud_bot_computers set launched = 1");
+    for (const [from, to] of [[INSTANCE, MIDDLE], [MIDDLE, MADE]]) harness.insert("cloud_computer_moves", { source_instance_id: from, target_instance_id: to, user_id: OWNER, created_at: NOW });
+    harness.insert("cloud_chat_messages", { user_id: OWNER, machine_key: "key-scout", chat_id: "guest-chat", message_id: "m-1", instance_id: MADE, via_launch: 0, seq: 1, body_sealed: "sealed", state: "queued", created_at: NOW, updated_at: NOW });
+    const kept = async () => {
+      clock += 10 * MINUTE;
+      await runBotComputerReleases(harness.env as never, createCloudProvider("provider-key"), clock);
+      return harness.rows("select chat_id from cloud_chat_messages").length;
+    };
+    expect(await kept()).toBe(1);
+
+    cloudHomes = [];
+    harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, MADE);
+    expect(await kept()).toBe(0);
+  });
+
   it("supports Pricing v3 adProof, active discovery, cancel copy, and resting wake for bot launches", async () => {
     const turnOn = () => harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
     const launch = (launchId = LAUNCH, botId = BOT) => harness.send(OWNER, "POST", "/cloud/launches", { launchId, kind: "bot", bot: { botId, name: "Ops" } });

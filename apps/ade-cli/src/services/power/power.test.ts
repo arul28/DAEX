@@ -2320,7 +2320,8 @@ describe("cloud prepare-stop before a delete", () => {
     const runtimes = [scouts, project] as never;
 
     await prepareCloudComputerToStop({ runtimes, timeoutMs: 40_000, syncAccount: async () => { log.push("uploaded"); } });
-    expect(log).toEqual(["stopped", "scout:move_out", "cto:move_out", "uploaded"]);
+    // Twice: the first may join an upload that began before the copies were written.
+    expect(log).toEqual(["stopped", "scout:move_out", "cto:move_out", "uploaded", "uploaded"]);
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {

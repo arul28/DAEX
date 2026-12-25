@@ -49,10 +49,10 @@ export type CloudTierChangeFacts = {
   reason: string | null;
 };
 
-/** How long a change takes, as the person reads it. A move makes a new computer and copies the lane. */
+/** How long a change takes, as the person reads it. A move makes a new computer and copies this one's files: a lane, or a Scout. */
 function waitText(move: boolean): string {
   return move
-    ? "About 5 to 10 minutes: a new computer gets the lane's files, then the old one goes. Your files and chats stay."
+    ? "About 5 to 10 minutes: a new computer gets this one's files, then this one goes. Your files and chats stay."
     : "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
 }
 

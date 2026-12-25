@@ -70,7 +70,7 @@ import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
 import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
-import { scoutsHomedOn } from "./scoutFacts";
+import { computerDeviceId, scoutsHomedOn } from "./scoutFacts";
 import {
   deleteComputer,
   endFreeWindow,
@@ -297,6 +297,8 @@ type MoveFacts = {
   deleteTries?: number;
   /** A Scout lives on the old computer: its data and its home go along (the head comment). Decided in `make`. */
   scouts?: boolean;
+  /** The device the old computer signed in as, for the Scouts whose home names only that: its account row goes with the computer. */
+  sourceDeviceId?: string | null;
   /** Set before the new computer is asked to take the Scouts over: an undo takes back what it took. */
   handoffAt?: number;
   /** What didn't go quite right, for the end's sentence and the log. */
@@ -596,7 +598,7 @@ async function make(env: CloudEnv, job: JobRow, ctx: JobContext, params: MovePar
   if (facts.scouts == null) {
     const scouts = source.bot_id != null || ((await scoutsHomedOn(env, job.user_id, computerAddress(source, job.source_machine_key)))?.length ?? 0) > 0;
     if (scouts && !mayMoveScouts(source)) return { kind: "fail", error: SCOUTS_NEED_UPDATE, refused: true };
-    facts = { ...facts, scouts };
+    facts = { ...facts, scouts, ...(scouts ? { sourceDeviceId: await computerDeviceId(env, job.user_id, computerAddress(source, job.source_machine_key).machineKey) } : {}) };
     await ctx.save({ facts_json: JSON.stringify(facts) });
   }
   // The chats' save starts now, beside the making, on a running old computer. It stops the turns that run, so a
@@ -925,7 +927,9 @@ const handoffAsk = async (env: CloudEnv, job: JobRow, holder: ComputerRow | null
   jobId: job.job_id,
   fromInstanceId: job.source_instance_id!,
   fromMachineKey: job.source_machine_key,
+  fromDeviceId: factsOf(job).sourceDeviceId,
   ownScoutId: await ownScoutOf(env, holder),
+  sizeId: sizeOf(paramsOf(job))?.tier,
 });
 
 /**
@@ -991,7 +995,8 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
   const taken = await there();
   if (taken && taken.length === 0) return true;
   const answer = await adoptScouts(ctx, source.instance_id, {
-    jobId: job.job_id, fromInstanceId: target.instanceId, fromMachineKey: target.machineKey, ownScoutId: await ownScoutOf(env, source), back: true,
+    jobId: job.job_id, fromInstanceId: target.instanceId, fromMachineKey: target.machineKey, ownScoutId: await ownScoutOf(env, source),
+    sizeId: cloudSizeFor(source.type, source.cpu, source.memory_gb)?.tier, back: true,
   });
   logCloud("cloud.move_scouts_taken_back", { jobId: job.job_id, sourceId: source.instance_id, answer: answer.kind });
   if (answer.kind !== "done") return false;
@@ -1175,6 +1180,8 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
     const landed = await landScouts(ctx, target.instance_id);
     let answer = "waiting";
     if (landed || last) {
+      // Noted before the ask, as in `handoff`: were the old computer there again after all, the undo has Scouts to take back.
+      await ctx.save({ facts_json: withFacts(job, { handoffAt: factsOf(job).handoffAt ?? ctx.now }) });
       // The projects first: a handoff takes their automations and wakes along, and DAEX there may start on the ask as soon as it is left.
       await tryExec(ctx, target.instance_id, [...register, leaveScoutsToTakeCommand(ask)].join("\n"), EXEC_MS);
       if (landed) answer = (await adoptScouts(ctx, target.instance_id, ask)).kind;
@@ -1265,13 +1272,13 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
 async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<JobPatch> {
   const [source, target] = await Promise.all([sourceOf(env, job), targetOf(env, job)]);
   if (!target) return {};
-  // The files that arrived stay with the new computer, whether or not its DAEX took the Scouts over yet.
-  if (!source) {
+  // The files that arrived stay with the new computer, whether or not its DAEX took the Scouts over yet. The person is never told to delete the only copy.
+  if (!source || await sourceGone(ctx, source).catch(() => false)) {
     await keepTarget(env, job, ctx, target, true);
     return {};
   }
-  // Its DAEX was held down for the undo (`stopTakingScouts`): it stays, so it runs.
-  if (factsOf(job).handoffAt != null) await tryExec(ctx, target.instance_id, `${MOVE_UNPAUSE_COMMAND}\n${cloudReleaseHoldCommand("move")}`, SHORT_EXEC_MS);
+  // Its DAEX was held down for the copy (`receiveHomeOnceCommand`) or for the undo (`stopTakingScouts`): it stays, so it runs.
+  await tryExec(ctx, target.instance_id, `${MOVE_UNPAUSE_COMMAND}\n${cloudReleaseHoldCommand("move")}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   // A Scout that went over and couldn't be brought back lives on the new computer: its computer, its messages, and what its
   // chats borrowed (`tookPlaceStatement`) are that one's. Otherwise the new one took nobody's place.

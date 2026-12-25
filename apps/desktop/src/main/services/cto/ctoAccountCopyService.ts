@@ -831,14 +831,54 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   };
 
   /**
+   * Whether the account copy holds a part of this CTO whose file isn't here.
+   * An empty file is a part the person cleared, as a save reads it
+   * (`memoryLoss`). With `mayBeCut` (the copying stopped partway) a file that
+   * ends early, and one skill missing among others, count as well.
+   */
+  const copyHasMore = (copy: CtoAccountCopy, mayBeCut: boolean): boolean => {
+    const read = (name: string): string | null => {
+      try {
+        return fs.readFileSync(path.join(ctoDir, name), "utf8");
+      } catch {
+        return null;
+      }
+    };
+    const textLost = (here: string | null | undefined, there: string | null | undefined): boolean => {
+      if (!there?.trim()) return false;
+      if (here == null) return true;
+      // A cut inside a character reads as U+FFFD.
+      return mayBeCut && here.length < there.length && there.startsWith(here.replace(/\uFFFD+$/, ""));
+    };
+    const recordLost = (name: string): boolean => {
+      const here = read(name);
+      if (here == null) return true;
+      if (!mayBeCut) return false;
+      try {
+        JSON.parse(here);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    if (textLost(read("MEMORY.md"), copy.projectNotes) || textLost(read("RULES.md"), copy.rules)) return true;
+    if ((copy.openWork && recordLost("open-work.json")) || (copy.story && recordLost("story.json"))
+      || (copy.undone?.length && recordLost("learning/undone.json"))) return true;
+    if (!copy.skills?.length || !skillsTravel()) return false;
+    return !fs.existsSync(path.join(ctoDir, "skills"))
+      || (mayBeCut && copy.skills.some((skill) => textLost(args.ctoMemory.readSkill(skill.name)?.text, skill.text)));
+  };
+
+  /**
    * This CTO's own files came here with a DAEX Cloud computer that moved, for
    * the home chosen at `toChosenAt`: its account copy is older than they are
    * and is not restored over them. Call it before that home is written.
    * False when the old computer's files weren't whole either (a copy it still
-   * had to take, a restore it broke off): this home then takes the account
-   * copy, as after any move. Throws when the account can't be read.
+   * had to take, a restore it broke off), or the copy has a part that isn't
+   * here (`copyHasMore`): this home then takes the account copy, as after any
+   * move. Throws when the account can't be read.
    */
-  const noteFilesMoved = async (move: { fromDeviceId: string | null; fromChosenAt: string | null; toChosenAt: string }): Promise<boolean> => {
+  const noteFilesMoved = async (move: { fromDeviceId: string | null; fromChosenAt: string | null; toChosenAt: string; mayBeCut: boolean }): Promise<boolean> => {
     if (!args.vault || !args.repoScope()) return true;
     if (await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS) !== "ready") throw new Error("the account copy couldn't be read");
     const { copy, unreadable } = readCopyRow();
@@ -847,7 +887,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     const owner = copy?.ownerDeviceId ?? null;
     const whole = !owner || sameDevice(owner, me()) || sameDevice(owner, move.fromDeviceId)
       || Boolean(move.fromChosenAt && taken?.forChosenAt === move.fromChosenAt);
-    if (!whole) return false;
+    if (!whole || (copy && copyHasMore(copy, move.mayBeCut))) return false;
     writeJson(takenCopyPath, {
       ...taken,
       ...(copy ? { ownerDeviceId: copy.ownerDeviceId, savedAt: copy.savedAt } : {}),

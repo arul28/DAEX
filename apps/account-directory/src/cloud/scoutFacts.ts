@@ -11,7 +11,12 @@ import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 const RELAY_TIMEOUT_MS = 8_000;
 
 export type ScoutFactsRelay = { base: string; fetch: typeof fetch; secret: string };
-export type AccountScoutFacts = { deleted: Set<string>; cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }> };
+export type AccountScoutFacts = {
+  deleted: Set<string>;
+  cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }>;
+  /** The scouts whose home is a computer by its device (`daex scouts create --home this` names a DAEX Cloud one so too); none from an older relay. */
+  machineHomes: Array<{ botId: string; deviceId: string }>;
+};
 
 /** The relay the facts come from, or null where none is set up (no scouts are kept there). */
 export function scoutFactsRelay(env: CloudEnv): ScoutFactsRelay | null {
@@ -46,6 +51,8 @@ export async function askScoutFacts(relay: ScoutFactsRelay, accounts: ReadonlyMa
           instanceId: typeof home!.instanceId === "string" ? home!.instanceId : null,
           machineKey: typeof home!.machineKey === "string" ? home!.machineKey : null,
         })),
+        machineHomes: (Array.isArray(raw.machineHomes) ? raw.machineHomes as Array<Record<string, unknown> | null> : [])
+          .flatMap((home) => (typeof home?.botId === "string" && typeof home.deviceId === "string" ? [{ botId: home.botId, deviceId: home.deviceId }] : [])),
       });
     }
     return out;
@@ -55,19 +62,32 @@ export async function askScoutFacts(relay: ScoutFactsRelay, accounts: ReadonlyMa
   }
 }
 
+/** The live scouts whose home names this computer: by its id, its account key or its device. */
+export function homedOn(facts: AccountScoutFacts, computer: { instanceId: string; machineKey: string | null; deviceId: string | null }): string[] {
+  const key = computer.machineKey?.trim().toLowerCase() || null;
+  return [
+    ...facts.cloudHomes.filter((home) => home.instanceId === computer.instanceId || (key != null && home.machineKey?.trim().toLowerCase() === key)),
+    // By its device, or by its account key (`homeIsHere` in the CLI's `botHostRouter.ts`).
+    ...facts.machineHomes.filter((home) => home.deviceId === computer.deviceId || (key != null && home.deviceId.trim().toLowerCase() === key)),
+  ].map((home) => home.botId);
+}
+
+/** The device a computer signed in as (`BotHome.deviceId`), while its account row is there. */
+export async function computerDeviceId(env: CloudEnv, userId: string, machineKey: string | null): Promise<string | null> {
+  if (!machineKey) return null;
+  return (await env.DB.prepare("select device_id from machines where user_id = ? and machine_key = ?").bind(userId, machineKey).first<{ device_id: string | null }>())?.device_id ?? null;
+}
+
 /**
- * The live scouts whose home names this computer, by its id or its account
- * key: its own scout, and any other the person moved onto it. Null where no
- * relay is set up. Throws when the relay didn't answer: a caller that would
- * leave a scout behind must not read that as none.
+ * The live scouts whose home names this computer (`homedOn`): its own scout,
+ * and any other the person moved onto it. Null where no relay is set up.
+ * Throws when the relay didn't answer: a caller that would leave a scout
+ * behind must not read that as none.
  */
 export async function scoutsHomedOn(env: CloudEnv, userId: string, computer: { instanceId: string; machineKey: string | null }): Promise<string[] | null> {
   const relay = scoutFactsRelay(env);
   if (!relay) return null;
   const facts = (await askScoutFacts(relay, new Map([[userId, new Set<string>()]])))?.get(userId);
   if (!facts) throw new Error("DAEX couldn't check which Scouts live on this computer.");
-  const key = computer.machineKey?.trim().toLowerCase() || null;
-  return facts.cloudHomes
-    .filter((home) => home.instanceId === computer.instanceId || (key != null && home.machineKey?.trim().toLowerCase() === key))
-    .map((home) => home.botId);
+  return homedOn(facts, { ...computer, deviceId: await computerDeviceId(env, userId, computer.machineKey) });
 }

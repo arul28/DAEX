@@ -69,6 +69,8 @@ async function saveScoutCopies(args: Pick<Parameters<typeof prepareCloudComputer
   if (!copies.size) return;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const saved = Promise.all([...copies].map((copy) => copy.save("move_out")))
+    // Twice: the first may join a sync that began before the copies were written.
+    .then(() => args.syncAccount?.())
     .then(() => args.syncAccount?.())
     .then(() => true)
     .catch((error: unknown) => {

@@ -23,7 +23,7 @@
  */
 
 import { CLOUD_BOT_COMPUTER_GONE_CODE, CLOUD_COMPUTER_MOVING_CODE } from "../../../../../account-directory/src/cloud/contract";
-import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../shared/adeCloud/chatQueue";
+import { CLOUD_QUEUE_MESSAGE_ID_PATTERN, sendCarriesFiles } from "../../../shared/adeCloud/chatQueue";
 import { BRAND } from "../../../shared/brand";
 import { parseCodedErrorMessage } from "../../../shared/codedError";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -174,15 +174,20 @@ export function readBotsCallRequest(raw: unknown): BotsCallRequest {
   return { botId, method: method as BotsCallRequest["method"], ...(args !== undefined ? { args } : {}) };
 }
 
-/** A `chat.send` the account queue can carry: the scout's chat and plain text, nothing else. */
-function queueableSend(req: BotsCallRequest): { chatId: string; text: string; messageId: string | null } | null {
+/**
+ * A `chat.send` the account queue can carry: the scout's chat and plain text,
+ * nothing else. With `moving` no computer can take the send as it is, so the
+ * message box's own extras (what the bubble shows, the effort, empty file
+ * lists) stay behind, as in any cloud chat; one with files is still refused.
+ */
+function queueableSend(req: BotsCallRequest, moving = false): { chatId: string; text: string; messageId: string | null } | null {
   if (req.method !== "chat.send") return null;
   const args = req.args;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
   const { sessionId, text, clientSendId, ...rest } = args as Record<string, unknown>;
   if (typeof sessionId !== "string" || !sessionId.trim() || typeof text !== "string" || !text.trim()) return null;
   // Attachments, a model change or any other option needs the computer itself.
-  if (Object.values(rest).some((value) => value !== undefined && value !== null)) return null;
+  if (moving ? sendCarriesFiles(rest) : Object.values(rest).some((value) => value !== undefined && value !== null)) return null;
   // The send's own id: the window's bubble and the queue's row are one message, and a retry never sends it twice.
   const messageId = typeof clientSendId === "string" && CLOUD_QUEUE_MESSAGE_ID_PATTERN.test(clientSendId) ? clientSendId : null;
   return { chatId: sessionId.trim(), text, messageId };
@@ -385,7 +390,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
           return await callRemoteTarget(targetId, params, cloud, rpcOptions);
         } catch (error) {
           // It is moving to a new computer and took nothing: the account's queue holds the words, and the new one sends them.
-          const send = cloud && parseCodedErrorMessage(error).code === CLOUD_COMPUTER_MOVING_CODE ? queueableSend(req) : null;
+          const send = cloud && parseCodedErrorMessage(error).code === CLOUD_COMPUTER_MOVING_CODE ? queueableSend(req, true) : null;
           const machineKey = send ? deps.machineKeyOf(targetId) : null;
           const queued = send && machineKey ? await queueSend(machineKey, send) : null;
           if (queued) return queued;
