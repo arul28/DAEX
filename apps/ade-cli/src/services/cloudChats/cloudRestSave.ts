@@ -1113,7 +1113,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const laneColor = knownColor !== undefined ? knownColor : /\|(#[0-9a-f]{6})$/.exec(previousMark ?? "")?.[1] ?? null;
         // A session in the main checkout is saved under the lane this computer holds.
         const shownLane = cloudLaneOfMainCheckout(runtime.laneService, row.laneId);
-        // Its pin, snooze, settle and name can change with no new text; a row with none keeps the mark it had.
+        // Its pin, snooze, settle, name, and nesting lineage can change with no new text; a row with none keeps the mark it had.
+        const rowSpawnKind = row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null;
+        const rowChatSessionId = row.chatSessionId?.trim() || null;
+        const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
         const set = JSON.stringify({
           pinned: row.pinned || undefined,
           snoozedUntil: row.snoozedUntil || undefined,
@@ -1121,6 +1124,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           title: row.manuallyNamed ? row.title : undefined,
           laneId: shownLane?.id,
           laneName: shownLane?.name,
+          spawnKind: rowSpawnKind || undefined,
+          chatSessionId: rowChatSessionId || undefined,
+          parentChatId: rowParentChatId || undefined,
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
@@ -1167,7 +1173,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           toolType: isCli ? row.toolType ?? null : null,
           projectKey: projectKey(runtime),
           projectId: registryIdOf.get(runtime) ?? runtime.projectId,
-          parentChatId: row.orchestrationParentSessionId ?? null,
+          parentChatId: rowParentChatId,
+          spawnKind: rowSpawnKind,
+          chatSessionId: rowChatSessionId,
           status: row.status ?? null,
           lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
           laneColor,

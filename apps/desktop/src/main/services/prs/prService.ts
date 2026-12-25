@@ -810,17 +810,26 @@ function applyLinearPrLinkage(
   body: string,
   lane: LaneSummary,
   closePrimaryOnMerge: boolean,
+  includeAdeSections = true,
 ): string {
   const refs = collectLinearPrIssueReferences(lane, closePrimaryOnMerge);
-  if (!refs.length) return body;
+  if (!refs.length) return includeAdeSections ? body : ensureLinearPrIssueLinkSection(body, []);
   const withMagicWords = ensureLinearPrReferences(body, refs, { preserveExisting: false });
-  return ensureLinearPrIssueLinkSection(withMagicWords, refs);
+  return ensureLinearPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
-function applyGitHubPrLinkage(body: string, refs: GitHubPrIssueReference[]): string {
-  if (!refs.length) return body;
-  const withMagicWords = ensureGitHubPrReferences(body, refs, { preserveExisting: false });
-  return ensureGitHubPrIssueLinkSection(withMagicWords, refs);
+function applyGitHubPrLinkage(
+  body: string,
+  refs: GitHubPrIssueReference[],
+  includeAdeSections = true,
+  targetRepo?: GitHubRepoRef,
+): string {
+  if (!refs.length) return includeAdeSections ? body : ensureGitHubPrIssueLinkSection(body, []);
+  const withMagicWords = ensureGitHubPrReferences(body, refs, {
+    preserveExisting: false,
+    ...(targetRepo ? { targetRepo } : {}),
+  });
+  return ensureGitHubPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
 function applyJiraPrLinkage(body: string, keys: string[]): string {
@@ -1365,6 +1374,14 @@ function isGithubWideFailure(error: unknown): boolean {
 function isGithubRateLimitFailure(error: unknown): boolean {
   return githubAuthFailureKindOf(error) === "rate_limited";
 }
+
+/** Whether GitHub answered HTTP 404, typed rather than by substring matching. */
+function isGithubNotFoundFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return (error as { status?: unknown }).status === 404;
+}
+
+const CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS = [250, 500] as const;
 
 /**
  * The reset instant GitHub named on a rate-limit rejection, or null.
@@ -2047,12 +2064,20 @@ export function createPrService({
     body: string,
     lane: LaneSummary,
     closePrimaryOnMerge: boolean,
+    options?: { includeAdeSections?: boolean; targetRepo?: GitHubRepoRef },
   ): string => {
     const githubRefs = collectGitHubPrIssueReferencesForLaneSessions(lane.id);
+    const targetRepo = options?.targetRepo;
     // An Upstream pull request goes to somebody else's project: only the words that close its issue.
-    if (isUpstreamPrText(body)) return ensureGitHubPrReferences(body, githubRefs, { preserveExisting: false });
-    const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge);
-    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs);
+    if (isUpstreamPrText(body)) {
+      return ensureGitHubPrReferences(body, githubRefs, {
+        preserveExisting: false,
+        ...(targetRepo ? { targetRepo } : {}),
+      });
+    }
+    const includeAdeSections = options?.includeAdeSections !== false;
+    const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge, includeAdeSections);
+    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs, includeAdeSections, targetRepo);
     return applyJiraPrLinkage(withGitHub, collectJiraIssueKeysForLaneSessions(lane.id));
   };
 
@@ -2738,8 +2763,12 @@ export function createPrService({
     lanePrNumber: (lane) => getRowForLaneBranch(lane.id, normalizeBranchName(branchNameFromRef(lane.branchRef)))?.github_pr_number ?? null,
     fetchPull: (repo, prNumber) => fetchPr(repo, prNumber, { fresh: true }),
     stampBody: (text, lane, repo, prNumber) => {
-      const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane));
-      if (!prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber)) return linked;
+      const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
+      const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane), {
+        includeAdeSections: includeAdeLink,
+        targetRepo: repo,
+      });
+      if (!includeAdeLink) return linked;
       return ensureAdeDeeplinkFooter(linked, {
         repoOwner: repo.owner,
         repoName: repo.name,
@@ -2920,6 +2949,34 @@ export function createPrService({
     return target;
   };
 
+  // Parallel `addPullRequestReviewThreadReply` calls on the same PR can race
+  // inside GitHub's implicit single-comment review lifecycle and leave replies
+  // attached to an unsubmitted PENDING review draft. Serialize replies per PR.
+  const prReplyLocks = new Map<string, Promise<void>>();
+  const withPrReplyLock = async <T>(
+    repo: GitHubRepoRef,
+    prNumber: number,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`;
+    const previous = prReplyLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate, () => gate);
+    prReplyLocks.set(key, tail);
+    await previous.catch(() => {});
+    try {
+      return await run();
+    } finally {
+      release();
+      if (prReplyLocks.get(key) === tail) {
+        prReplyLocks.delete(key);
+      }
+    }
+  };
+
   /**
    * Replies in a review thread. The reply carries its REST `databaseId` as
    * `githubId`, because the comment edit endpoint takes only that number.
@@ -2927,63 +2984,231 @@ export function createPrService({
   const postReviewThreadReply = async (args: { prId: string; threadId: string; body: string }): Promise<PrReviewThreadComment> => {
     const target = await assertThreadBelongsToPr(args.prId, args.threadId);
     const { repo } = target;
-    const data = await graphqlRequest<{
-      addPullRequestReviewThreadReply?: {
-        comment?: {
-          id?: unknown;
-          databaseId?: unknown;
-          pullRequestReview?: { submittedAt?: string | null; author?: { login?: string | null } | null } | null;
-          body?: unknown;
-          url?: unknown;
-          createdAt?: unknown;
-          updatedAt?: unknown;
-          author?: { login?: unknown; avatarUrl?: unknown } | null;
+    return await withPrReplyLock(repo, target.prNumber, async () => {
+      const data = await graphqlRequest<{
+        addPullRequestReviewThreadReply?: {
+          comment?: {
+            id?: unknown;
+            databaseId?: unknown;
+            pullRequestReview?: {
+              id?: unknown;
+              state?: unknown;
+              submittedAt?: string | null;
+              body?: unknown;
+              comments?: { totalCount?: unknown } | null;
+              author?: { login?: string | null } | null;
+            } | null;
+            body?: unknown;
+            url?: unknown;
+            createdAt?: unknown;
+            updatedAt?: unknown;
+            author?: { login?: unknown; avatarUrl?: unknown } | null;
+          } | null;
         } | null;
-      } | null;
-    }>(
-      `
-        mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
-          addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
-            comment {
-              id
-              databaseId
-              pullRequestReview { submittedAt author { login } }
-              body
-              url
-              createdAt
-              updatedAt
-              author { login avatarUrl }
+      }>(
+        `
+          mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
+            addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+              comment {
+                id
+                databaseId
+                pullRequestReview {
+                  id
+                  state
+                  submittedAt
+                  body
+                  comments(first: 2) { totalCount }
+                  author { login }
+                }
+                body
+                url
+                createdAt
+                updatedAt
+                author { login avatarUrl }
+              }
             }
           }
+        `,
+        { threadId: args.threadId, body: args.body },
+        { repo },
+      );
+      const comment = data.addPullRequestReviewThreadReply?.comment;
+      if (!comment) {
+        throw new Error("GitHub did not return the review-thread reply.");
+      }
+      const commentId = asString(comment.id);
+      forgetActivityInputs(repo, target.prNumber);
+      // Record the created comment id immediately, before pending-review
+      // handling can throw: if a pending review is later submitted on GitHub,
+      // PR Watch must still recognize this reply as DAEX-authored.
+      if (commentId) {
+        recordAdeCommentForPr(target, commentId);
+      }
+      const deletePendingReply = async (): Promise<boolean> => {
+        if (!commentId) return false;
+        try {
+          await graphqlRequest(
+            `
+              mutation AdeDeletePendingReplyComment($commentId: ID!) {
+                deletePullRequestReviewComment(input: { id: $commentId }) {
+                  pullRequestReview { id }
+                }
+              }
+            `,
+            { commentId },
+            { repo },
+          );
+          return true;
+        } catch (deleteError) {
+          logger.warn("prs.reply_pending_cleanup_failed", {
+            prNumber: target.prNumber,
+            commentId,
+            error: getErrorMessage(deleteError),
+          });
+          return false;
         }
-      `,
-      { threadId: args.threadId, body: args.body },
-      { repo },
-    );
-    const comment = data.addPullRequestReviewThreadReply?.comment;
-    if (!comment) {
-      throw new Error("GitHub did not return the review-thread reply.");
-    }
-    forgetActivityInputs(repo, target.prNumber);
-    // ADE posted it for an agent: a PR watch must not wake that agent with
-    // its own reply.
-    recordAdeCommentForPr(target, asString(comment.id));
-    // GitHub can also emit an empty "commented" review for this reply.
-    // Match both its author and timestamp, never just the time of our post.
-    const review = comment.pullRequestReview;
-    if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
-      recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
-    }
-    return {
-      id: asString(comment.id) || String(randomUUID()),
-      author: asString(comment.author?.login) || "unknown",
-      authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
-      body: asString(comment.body) || null,
-      url: asString(comment.url) || null,
-      createdAt: asString(comment.createdAt) || null,
-      updatedAt: asString(comment.updatedAt) || null,
-      githubId: positiveGithubId(comment.databaseId),
-    };
+      };
+      let review = comment.pullRequestReview ?? null;
+      const reviewState = asString(review?.state).toUpperCase();
+      const reviewId = asString(review?.id);
+      const isPendingReview = reviewState === "PENDING"
+        || (!reviewState && Boolean(reviewId) && review?.submittedAt === null);
+      if (isPendingReview) {
+        const totalComments = typeof review?.comments?.totalCount === "number"
+          ? review.comments.totalCount
+          : null;
+        const hasReviewBody = Boolean(asString(review?.body).trim());
+        // Only auto-submit when the pending review contains exclusively this
+        // single reply and no draft review body, so we never publish a user's
+        // unfinished review draft.
+        if (reviewId && totalComments === 1 && !hasReviewBody) {
+          let submittedReview: {
+            id?: unknown;
+            state?: unknown;
+            submittedAt?: string | null;
+            author?: { login?: string | null } | null;
+          } | null = null;
+          let lastSubmitError: unknown = null;
+          // Retry submit once on transient failure so a single hiccup does not
+          // strand an orphaned PENDING review that blocks later replies.
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const submitted = await graphqlRequest<{
+                submitPullRequestReview?: {
+                  pullRequestReview?: {
+                    id?: unknown;
+                    state?: unknown;
+                    submittedAt?: string | null;
+                    author?: { login?: string | null } | null;
+                  } | null;
+                } | null;
+              }>(
+                `
+                  mutation AdeSubmitPendingReplyReview($reviewId: ID!) {
+                    submitPullRequestReview(input: { pullRequestReviewId: $reviewId, event: COMMENT }) {
+                      pullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const candidate = submitted.submitPullRequestReview?.pullRequestReview ?? null;
+              const candidateState = asString(candidate?.state).toUpperCase();
+              if (candidate && candidateState !== "PENDING" && candidate.submittedAt) {
+                submittedReview = candidate;
+                break;
+              }
+              lastSubmitError = new Error(`Review ${reviewId} remained ${candidateState || "unsubmitted"}`);
+            } catch (submitError) {
+              lastSubmitError = submitError;
+            }
+          }
+          if (!submittedReview) {
+            // Confirm the review's current state before deleting: if the first
+            // submit succeeded on GitHub but its response was lost, the second
+            // attempt can fail because the review is already submitted.
+            let confirmedPending = false;
+            try {
+              const check = await graphqlRequest<{
+                node?: {
+                  id?: unknown;
+                  state?: unknown;
+                  submittedAt?: string | null;
+                  author?: { login?: string | null } | null;
+                } | null;
+              }>(
+                `
+                  query AdeCheckPendingReplyReview($reviewId: ID!) {
+                    node(id: $reviewId) {
+                      ... on PullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const current = check.node ?? null;
+              const currentState = asString(current?.state).toUpperCase();
+              if (current && currentState !== "PENDING" && current.submittedAt) {
+                submittedReview = current;
+              } else if (currentState === "PENDING") {
+                confirmedPending = true;
+              }
+            } catch (checkError) {
+              logger.warn("prs.reply_pending_state_check_failed", {
+                prNumber: target.prNumber,
+                reviewId,
+                error: getErrorMessage(checkError),
+              });
+            }
+            if (!submittedReview) {
+              const reason = lastSubmitError ? ` (${getErrorMessage(lastSubmitError)})` : "";
+              if (!confirmedPending) {
+                throw new Error(
+                  `GitHub left the reply in pending review (${reviewId}) on PR #${target.prNumber} and its final state could not be confirmed${reason}. Check PR #${target.prNumber} on GitHub before retrying.`,
+                );
+              }
+              const cleanedUp = await deletePendingReply();
+              if (cleanedUp) {
+                throw new Error(
+                  `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. The draft reply was removed; safe to retry.`,
+                );
+              }
+              throw new Error(
+                `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. Submitting that pending review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
+              );
+            }
+          }
+          review = submittedReview;
+        } else {
+          const cleanedUp = await deletePendingReply();
+          if (cleanedUp) {
+            throw new Error(
+              `Reply could not be published because you have an unsubmitted pending review on PR #${target.prNumber}. The temporary reply was removed from your draft; submit or discard your pending review on GitHub, then retry.`,
+            );
+          }
+          throw new Error(
+            `Reply was attached to your unsubmitted pending review on PR #${target.prNumber} and is not visible to reviewers yet. Submitting that review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
+          );
+        }
+      }
+      // GitHub can also emit an empty "commented" review for this reply.
+      // Match both its author and timestamp, never just the time of our post.
+      if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
+        recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
+      }
+      return {
+        id: commentId || String(randomUUID()),
+        author: asString(comment.author?.login) || "unknown",
+        authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
+        body: asString(comment.body) || null,
+        url: asString(comment.url) || null,
+        createdAt: asString(comment.createdAt) || null,
+        updatedAt: asString(comment.updatedAt) || null,
+        githubId: positiveGithubId(comment.databaseId),
+      };
+    });
   };
 
   /**
@@ -8142,7 +8367,7 @@ export function createPrService({
       throw new Error("PR head commit is unavailable for inline review comments.");
     }
 
-    const { data } = await githubService.apiRequest<any>({
+    const { data } = await withPrReplyLock(repo, target.prNumber, () => githubService.apiRequest<any>({
       method: "POST",
       path: `/repos/${repo.owner}/${repo.name}/pulls/${target.prNumber}/reviews`,
       body: {
@@ -8159,7 +8384,7 @@ export function createPrService({
             }
           : {}),
       },
-    });
+    }));
 
     await refreshAfterMutation(target);
     const submittedAt = asString(data?.submitted_at) || null;
@@ -9415,7 +9640,10 @@ export function createPrService({
     const repo = await githubService.getRepoOrThrow();
     const closeLinearIssueOnMerge = args.closeLinearIssueOnMerge !== false;
     const includeAdeLink = args.includeAdeLink ?? prDeeplinkFooterEnabled();
-    const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge);
+    const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge, {
+      includeAdeSections: includeAdeLink,
+      targetRepo: repo,
+    });
     // Append the branded "Open in ADE" footer when enabled (branch link only at this point;
     // we'll PATCH the PR body with the PR-number-aware variant once we know it).
     const prBody = includeAdeLink
@@ -9436,13 +9664,16 @@ export function createPrService({
       const existingPrNumber = Number(existingPr?.number);
       if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
         const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
-        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
         // An adopted PR keeps a per-PR footer opt-out it already recorded.
         const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
         const includeAdoptedLink = args.includeAdeLink
           ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
             ? adoptedFooterRow.deeplink_footer_opted_out === 0
             : includeAdeLink);
+        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge, {
+          includeAdeSections: includeAdoptedLink,
+          targetRepo: repo,
+        });
         if (includeAdoptedLink) {
           patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
             repoOwner: repo.owner,
@@ -9550,11 +9781,14 @@ export function createPrService({
     // link is present. The footer is idempotent: if the rendered output is
     // unchanged (rare — happens when prBody was rebuilt elsewhere), we skip.
     const currentBody = typeof pr?.body === "string" ? pr.body : prBody;
-    const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge);
     // An explicit choice wins; otherwise an adopted row's per-PR choice, then
     // the effective setting (a brand-new PR has no row yet).
     const includeEnrichedLink = args.includeAdeLink
       ?? prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
+    const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge, {
+      includeAdeSections: includeEnrichedLink,
+      targetRepo: repo,
+    });
     const enrichedBody = includeEnrichedLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
           repoOwner: repo.owner,
@@ -9682,15 +9916,40 @@ export function createPrService({
       });
     });
 
-    // The PR exists on GitHub and its row is filed: a refresh refused by a
-    // spent REST quota (the GraphQL fallback above) answers with the row.
-    let refreshed: PrSummary;
-    try {
-      refreshed = await refreshOne(prId);
-    } catch (error) {
+    // The PR exists on GitHub and its row is filed: retry briefly on GitHub's
+    // read-after-write 404 lag, and fall back to the saved row if a spent REST
+    // quota, lingering 404, or transient GitHub outage blocks the immediate refresh.
+    let refreshed: PrSummary | null = null;
+    let lastRefreshError: unknown = null;
+    for (let attempt = 0; attempt <= CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (attempt > 0) {
+        await delay(CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS[attempt - 1]!);
+        if (callerSignal()?.aborted) break;
+      }
+      try {
+        refreshed = await refreshOne(prId);
+        break;
+      } catch (error) {
+        lastRefreshError = error;
+        if (!isGithubNotFoundFailure(error) || callerSignal()?.aborted) break;
+      }
+    }
+    if (!refreshed) {
       const row = getRow(prId);
-      if (!isGithubRateLimitFailure(error) || !row) throw error;
-      logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      const tolerable = isGithubRateLimitFailure(lastRefreshError)
+        || isGithubNotFoundFailure(lastRefreshError)
+        || isGithubWideFailure(lastRefreshError);
+      if (!tolerable || !row) throw lastRefreshError;
+      if (isGithubRateLimitFailure(lastRefreshError)) {
+        logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      } else {
+        logger.warn("prs.create_refresh_fallback", {
+          prId,
+          prNumber,
+          error: getErrorMessage(lastRefreshError),
+        });
+      }
+      markHotRefresh([prId]);
       refreshed = rowToSummary(row);
     }
     const withStack = withGithubStackMembership(refreshed) ?? refreshed;
@@ -9757,8 +10016,12 @@ export function createPrService({
       normalizePrCreationStrategy(existingRow?.creation_strategy) ?? "pr_target";
 
     const currentBody = typeof pr?.body === "string" ? pr.body : "";
-    const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane));
-    const patchedBody = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number)
+    const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number);
+    const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane), {
+      includeAdeSections: includeAdeLink,
+      targetRepo: repo,
+    });
+    const patchedBody = includeAdeLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
           repoOwner: repo.owner,
           repoName: repo.name,

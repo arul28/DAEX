@@ -141,6 +141,11 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   if (!kind) return null;
   const laneId = pickText(record, "laneId", 160);
   const parentChatId = pickText(record, "parentChatId", 160);
+  const rawChatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId.trim() : "";
+  const chatSessionId = rawChatSessionId.length > 0 && rawChatSessionId.length <= 160 && ROW_ID.test(rawChatSessionId)
+    ? rawChatSessionId
+    : null;
+  const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const lastActivityAt = pickText(record, "lastActivityAt", 40);
   const time = (key: string): string | null => {
     const value = pickText(record, key, 40);
@@ -157,6 +162,8 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     projectKey: pickText(record, "projectKey", 300),
     projectId: pickText(record, "projectId", 160),
     parentChatId,
+    spawnKind,
+    chatSessionId,
     status: pickText(record, "status", 40),
     lastActivityAt,
     // Not a `#rrggbb` hex: null, never a refused copy.
@@ -198,10 +205,41 @@ export async function cliSessionCopy(env: CloudEnv, keys: UserKeys, userId: stri
   return row ? await rowOf(keys, row) : null;
 }
 
+/** Saved CLI subagent session ids whose parent chat is in `parentIds`, for delete cascades. */
+export async function subagentSessionIdsUnder(
+  env: CloudEnv,
+  userId: string,
+  parentIds: readonly string[],
+  now: number,
+): Promise<string[]> {
+  if (!parentIds.length) return [];
+  const rows = (await env.DB.prepare(`
+    select machine_key, session_id, summary_sealed from cloud_session_copies
+    where user_id = ? and kind = 'cli' and parent_chat_id in (select value from json_each(?))
+  `).bind(userId, JSON.stringify(parentIds)).all<{
+    machine_key: string;
+    session_id: string;
+    summary_sealed: string | null;
+  }>()).results ?? [];
+  if (!rows.length) return [];
+  const keys = await userKeys(env, userId, now);
+  if (!keys) return [];
+  const out: string[] = [];
+  for (const row of rows) {
+    const summary = await openJson(keys, summaryAad(userId, row.machine_key, row.session_id), row.summary_sealed);
+    if (summary && typeof summary === "object" && !Array.isArray(summary) && (summary as Record<string, unknown>).spawnKind === "subagent") {
+      out.push(row.session_id);
+    }
+  }
+  return out;
+}
+
 async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> {
   const summary = await openJson(keys, summaryAad(row.user_id, row.machine_key, row.session_id), row.summary_sealed);
   const record = summary && typeof summary === "object" && !Array.isArray(summary) ? summary as Record<string, unknown> : {};
   const text = (key: string): string | null => (typeof record[key] === "string" && record[key] ? record[key] as string : null);
+  const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
+  const chatSessionId = text("chatSessionId");
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -214,6 +252,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     projectKey: row.project_key,
     projectId: text("projectId"),
     parentChatId: row.parent_chat_id,
+    ...(spawnKind ? { spawnKind } : {}),
+    ...(chatSessionId ? { chatSessionId } : {}),
     status: text("status"),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
     laneColor: cloudLaneColorOf(record.laneColor),
@@ -261,6 +301,8 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       status: input.status,
       format,
       ...(input.laneColor ? { laneColor: input.laneColor } : {}),
+      ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
+      ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
       ...(input.pinned ? { pinned: true } : {}),
       ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
       ...(input.settledAt ? { settledAt: input.settledAt } : {}),

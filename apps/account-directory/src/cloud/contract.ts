@@ -3158,6 +3158,10 @@ export type CloudSessionRowInput = {
   projectId: string | null;
   /** The chat that started it, when an agent did. */
   parentChatId: string | null;
+  /** Spawn lineage (`subagent` or `peer`) for CLI subagents; null/omitted from older computers. */
+  spawnKind?: "subagent" | "peer" | null;
+  /** Owning chat session id for an attached shell (may be `remote:<device>:<chat>`); null/omitted from older computers. */
+  chatSessionId?: string | null;
   /** `running` or `exited`, as the computer last saw it. */
   status: string | null;
   lastActivityAt: string | null;
