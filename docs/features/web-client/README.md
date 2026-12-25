@@ -68,8 +68,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   federated adapter, the pending link, owned links. It has
   no cold sign-in screen; after a sign-out or an expired session it stays
   mounted and `LaunchGate` shows the card.
-- `shell/appRoutes.ts`: `WELCOME_PATH` and the paths the mounted App owns, which
-  the boot shell and the workspace host share.
+- `shell/appRoutes.ts`: `WELCOME_PATH`, the paths the mounted App owns and
+  `isPlainStart`, which the boot shell and the workspace host share. A plain
+  start (`/`, or `/work` with no query) keeps a stored link; any other route
+  replaces it.
 - `account/cloudApi.ts`: lazy-loaded DAEX Cloud server API client factory
   (`webAccountCloudApi`) backed by `accountClient.cloudApiTransport()`, kept
   out of `account/client.ts` so signed-out startup never pulls `cloudApiClient`
@@ -81,7 +83,9 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `pendingTarget.ts` also keeps a page that has no deeplink target (Settings
   with its tab and card, `/bots`, `/activity`, Upstream) across the sign-in for
   10 minutes. `pendingPageOf` builds the kept path from known parts, so no other
-  query or hash value is stored.
+  query or hash value is stored. A sign-out drops the kept link. An
+  expired session or a change of account drops it too, unless another tab saved
+  a newer one.
 - `shell/ScreenShell.tsx`, `sessionLifecycleChrome.ts`: the startup/error frame
   and touch styling.
 - `webclient.html`, `gate.css`, `apps/desktop/tailwind.gate.config.cjs`: the
