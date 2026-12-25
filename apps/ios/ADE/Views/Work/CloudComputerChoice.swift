@@ -1,7 +1,7 @@
 import SwiftUI
 
 // The computer a new DAEX Cloud lane starts: Linux and its size, or a Mac.
-// The sizes in the Run on sheet, and the page with every size.
+// The usual sizes in the Run on sheet, and the page with every size.
 // Every number is the server's catalog's; the phone only words it.
 
 /// What a send on DAEX Cloud starts, before it starts: Linux and its size, or
@@ -10,10 +10,10 @@ import SwiftUI
 struct CloudComputerChoice {
   /// Nil: the account is offered no Mac, so the menu lists only Linux sizes.
   let offer: CloudMacOffer?
-  /// The catalog's Linux sizes, smallest first; empty before it is read.
+  /// The offered Linux sizes, Standard then Full, smallest first; empty before the catalog is read.
   let tiers: [CloudPhoneTier]
   @Binding var mac: Bool
-  /// The Linux size the start asks for (`cloudDefaultStartSizeId` until picked).
+  /// The key of the Linux size the start asks for (`cloudDefaultStartSizeId` until picked).
   @Binding var sizeId: String
   /// The person chose the size: the start sends `picked`, so the server
   /// never moves it to a bigger one on its own.
@@ -33,7 +33,7 @@ struct CloudComputerChoice {
   /// Anything to pick: a size or the Mac.
   var hasChoices: Bool { !tiers.isEmpty || offer != nil }
   /// The pill's word: "Mac", else the size ("Small").
-  var label: String { onMac != nil ? "Mac" : current?.label ?? "Small" }
+  var label: String { onMac != nil ? "Mac" : current?.shortLabel ?? "Small" }
 
   func pick(_ tier: CloudPhoneTier) {
     sizeId = tier.id
@@ -69,9 +69,9 @@ struct CloudComputerSpecLine: View {
   }
 }
 
-/// The new computer's size inside DAEX Cloud's row: the three usual sizes,
-/// then an arrow to the full page. A bigger size or the Mac, once picked
-/// there, names the arrow's part.
+/// The new computer's size inside DAEX Cloud's row: the three usual sizes
+/// (Small, Medium, Large), then an arrow to the full page. Another size or the
+/// Mac, once picked there, names the arrow's part.
 struct CloudSizeChips: View {
   let choice: CloudComputerChoice
   let onShowAll: () -> Void
@@ -80,12 +80,12 @@ struct CloudSizeChips: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Namespace private var selection
 
-  private var shown: [CloudPhoneTier] { Array(choice.tiers.prefix(3)) }
-  /// The pick when it is not one of the three: "X-Large", "Mac".
+  private var shown: [CloudPhoneTier] { Array(choice.tiers.filter(\.isTier).prefix(3)) }
+  /// The pick when it is not one of the three: "X-Large", "4 CPU, 16 GB", "Mac".
   private var otherPick: String? {
     if choice.onMac != nil { return choice.label }
     guard let current = choice.current, !shown.contains(where: { $0.id == current.id }) else { return nil }
-    return current.label
+    return current.shortLabel
   }
 
   var body: some View {
@@ -186,37 +186,49 @@ struct CloudPressStyle: ButtonStyle {
 }
 
 /// Every computer a new DAEX Cloud lane can start, one push from the Run on
-/// sheet: Linux | Mac while a Mac is offered, then a row per Linux size
-/// (shape, time left, price; what a Full computer runs) or the Mac. A pick
-/// shows on the pill at once; the page stays open until Back or Done.
+/// sheet: Standard | Full | Mac (while one is offered), then ◀ ▶ through that
+/// kind's sizes, or the Mac. A pick shows on the pill at once; the page stays
+/// open until Back or Done.
 struct CloudComputerPage: View {
   let choice: CloudComputerChoice
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @State private var macStopOpen = false
-  @Namespace private var selection
+  @State private var memory = CloudSizeMemory()
   @ScaledMetric(relativeTo: .subheadline) private var rowIcon: CGFloat = 12
 
   private var onMac: CloudMacOffer? { choice.onMac }
-  private var current: CloudPhoneTier? { choice.current }
 
-  private var pickAnimation: Animation {
-    reduceMotion ? .easeInOut(duration: 0.18) : .spring(.snappy(duration: 0.34, extraBounce: 0.06))
+  private var kinds: [CloudComputerKind] {
+    CloudSizeKind.allCases.filter { kind in choice.tiers.contains { $0.kind == kind } }.map(CloudComputerKind.linux)
+      + (choice.offer == nil ? [] : [.mac])
   }
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 14) {
-        if choice.offer != nil { kindSwitch }
+        if kinds.count > 1 {
+          CloudKindSwitch(kinds: kinds, selected: onMac != nil ? .mac : choice.current.map { .linux($0.kind) }, onSelect: pick)
+        }
         ZStack(alignment: .top) {
           if let offer = onMac {
             macCard(offer)
               .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+          } else if let current = choice.current {
+            CloudSizeStepper(
+              sizes: choice.tiers,
+              selected: current,
+              words: choice.words,
+              leftMilli: choice.leftMilli,
+              ad: choice.ad,
+              refusal: cloudTierRefusal(current, cloudStore: cloudStore),
+              onSelect: choice.pick
+            )
+            .adeKitCard()
+            .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
           } else {
-            sizeList
-              .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
+            placeholder
           }
         }
         if let footnote {
@@ -238,202 +250,41 @@ struct CloudComputerPage: View {
     .navigationTitle(choice.offer == nil ? "Computer size" : "New computer")
     .navigationBarTitleDisplayMode(.inline)
     .sensoryFeedback(.selection, trigger: choice.mac)
-    .sensoryFeedback(.selection, trigger: choice.sizeId)
     .adeInspectable("Cloud.ComputerMenu")
   }
 
-  private func price(_ tier: CloudPhoneTier) -> String {
-    choice.ad?.rate(tier.ratePair) ?? choice.words.uses(tier)
-  }
-
-  // MARK: Linux | Mac
-
-  private var kindSwitch: some View {
-    HStack(spacing: 0) {
-      kindSegment(mac: false)
-      kindSegment(mac: true)
-    }
-    .padding(3)
-    .background(ADEKit.track, in: Capsule(style: .continuous))
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("Linux or Mac")
-  }
-
-  private func kindSegment(mac: Bool) -> some View {
-    let on = choice.mac == mac
-    return Button {
-      guard !on else { return }
-      withAnimation(pickAnimation) { choice.mac = mac }
-    } label: {
-      HStack(spacing: 6) {
-        CloudKindLogo(mac: mac, size: 14)
-        Text(mac ? "Mac" : "Linux")
-          .font(.subheadline.weight(.semibold))
-      }
-      .foregroundStyle(on ? ADEColor.textPrimary : ADEColor.textSecondary)
-      .frame(maxWidth: .infinity, minHeight: 36)
-      .background {
-        if on {
-          Capsule(style: .continuous)
-            .fill(ADEColor.cardBackground)
-            .overlay(Capsule(style: .continuous).strokeBorder(CloudBrandColor.mark.opacity(0.35), lineWidth: 1))
-            .shadow(color: Color.black.opacity(0.12), radius: 3, y: 1)
-            .matchedGeometryEffect(id: "kind", in: selection)
-        }
-      }
-      .contentShape(Capsule(style: .continuous))
-    }
-    .buttonStyle(.plain)
-    .accessibilityAddTraits(on ? .isSelected : [])
-    .adeInspectable(mac ? "Cloud.ComputerMenu.Mac" : "Cloud.ComputerMenu.Linux")
-  }
-
-  // MARK: Linux sizes
-
-  @ViewBuilder
-  private var sizeList: some View {
-    VStack(spacing: 8) {
-      if choice.tiers.isEmpty {
-        ForEach(0..<3, id: \.self) { _ in
-          placeholderRow
-        }
-      } else {
-        ForEach(choice.tiers) { tier in sizeRow(tier) }
+  private func pick(_ kind: CloudComputerKind) {
+    switch kind {
+    case .mac:
+      choice.mac = true
+    case .linux(let kind):
+      // Back from the Mac to the kind it was on: the size stays, picked or not.
+      if choice.current?.kind == kind {
+        choice.mac = false
+      } else if let next = memory.size(in: kind, from: choice.current, of: choice.tiers) {
+        choice.pick(next)
       }
     }
   }
 
-  private var placeholderRow: some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text("Medium  4 CPU · 8 GB")
-        .font(.subheadline.weight(.semibold))
-      Text("8 credits an hour")
-        .font(.footnote)
+  private var placeholder: some View {
+    VStack(spacing: 6) {
+      Text("4 CPU · 8 GB").font(.title3.weight(.semibold))
+      Text("8 credits an hour").font(.footnote)
     }
     .foregroundStyle(ADEColor.textSecondary)
     .redacted(reason: .placeholder)
-    .padding(.horizontal, 14)
-    .padding(.vertical, 12)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(ADEColor.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .frame(maxWidth: .infinity)
+    .adeKitCard()
     .accessibilityLabel("Loading sizes")
   }
 
-  private func sizeRow(_ tier: CloudPhoneTier) -> some View {
-    let chosen = onMac == nil && tier.id == current?.id
-    let refusal = cloudTierRefusal(tier, cloudStore: cloudStore)
-    let now = tier.atPriceNow(cloudPricing())
-    let lasts = choice.leftMilli.map { now.hoursLeftLabel($0) }
-    let shape = "\(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB"
-    let stacks = dynamicTypeSize.isAccessibilitySize
-    let indent = rowIcon * 1.5 + 10
-    return Button {
-      withAnimation(pickAnimation) { choice.pick(tier) }
-    } label: {
-      // The desktop row: name, shape, time left and the check on one line;
-      // the price under it; a Full computer's tag and what it runs last.
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(alignment: .center, spacing: 10) {
-          CloudSizeIcon(tierId: tier.id, height: rowIcon)
-          Text(tier.label)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .layoutPriority(1)
-          if !stacks {
-            Text(shape)
-              .font(.footnote.monospacedDigit())
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-          }
-          Spacer(minLength: 6)
-          if refusal != nil {
-            Text("Needs credits")
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(ADEColor.warning)
-              .fixedSize()
-          } else if let lasts {
-            Text(lasts)
-              .font(.footnote.weight(.semibold).monospacedDigit())
-              .foregroundStyle(chosen ? CloudBrandColor.mark : ADEColor.textPrimary)
-              .lineLimit(1)
-              .fixedSize()
-          }
-          Image(systemName: "checkmark.circle.fill")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(CloudBrandColor.mark)
-            .scaleEffect(chosen ? 1 : 0.3)
-            .opacity(chosen ? 1 : 0)
-            .accessibilityHidden(true)
-        }
-        VStack(alignment: .leading, spacing: 4) {
-          if stacks {
-            Text(shape)
-              .font(.footnote.monospacedDigit())
-              .foregroundStyle(ADEColor.textMuted)
-          }
-          Text(price(tier))
-            .font(.footnote.monospacedDigit())
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-          if tier.full {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-              Text("Full computer")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(CloudBrandColor.mark)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(CloudBrandColor.violet.opacity(0.14), in: Capsule())
-                .fixedSize()
-              Text(tier.runs)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-          }
-        }
-        .padding(.leading, indent)
-      }
-      .opacity(refusal == nil ? 1 : 0.55)
-      .padding(.horizontal, 14)
-      .padding(.vertical, 12)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background { rowPlane(chosen: chosen) }
-      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-    .buttonStyle(CloudPressStyle())
-    .disabled(refusal != nil)
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(tier.label), \(shape)")
-    .accessibilityValue([lasts.map { "\($0) left" }, price(tier)].compactMap { $0 }.joined(separator: ", "))
-    .accessibilityAddTraits(chosen ? .isSelected : [])
-    .accessibilityHint(refusal ?? "")
-    .adeInspectable("Cloud.ComputerMenu.Size", metadata: ["size": tier.id])
-  }
-
-  /// The row's plane; the chosen one's violet highlight slides from row to row.
-  private func rowPlane(chosen: Bool) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-    return ZStack {
-      shape.fill(ADEColor.cardBackground)
-      shape.strokeBorder(ADEKit.edge, lineWidth: 0.75)
-      if chosen {
-        shape
-          .fill(CloudBrandColor.violet.opacity(0.12))
-          .overlay(shape.strokeBorder(CloudBrandColor.mark.opacity(0.6), lineWidth: 1.25))
-          .matchedGeometryEffect(id: "size", in: selection, isSource: true)
-          .transition(.opacity)
-      }
-    }
-  }
-
   /// Only while the size is the unpicked default: the server's rule
-  /// (`startSizeOf`) may start a Medium for a project whose setup needed it.
+  /// (`startSizeOf`) may start a bigger one for a project whose setup needed it.
   private var footnote: String? {
     guard onMac == nil, !choice.sizePicked, choice.sizeId == cloudDefaultStartSizeId, !choice.tiers.isEmpty else { return nil }
     let small = choice.tiers.first { $0.id == cloudDefaultStartSizeId }?.label ?? "Small"
-    let medium = choice.tiers.first { $0.id == "medium" }?.label ?? "Medium"
-    return "Default: \(small), or \(medium) if this project needed it."
+    return "Default: \(small), or bigger if this project needed it."
   }
 
   // MARK: Mac

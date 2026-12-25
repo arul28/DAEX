@@ -27,7 +27,12 @@ import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
-import { reloadForStaleChunk } from "../../lib/staleChunkReload";
+import {
+  cancelPendingStaleChunkReload,
+  reloadForStaleChunk,
+  subscribeStaleChunkReloading,
+  triggerManualChunkReload,
+} from "../../lib/staleChunkReload";
 
 const WELCOME_PATH = "/work";
 const LEGACY_PATHS = new Set(["/pair", "/hub"]);
@@ -107,6 +112,7 @@ function preloadSignedInWorkspace(): void {
 type BootPhase =
   | { kind: "signing-in" }
   | { kind: "booting"; message: string }
+  | { kind: "updating"; message: string }
   | { kind: "signed-out"; SignIn: React.ComponentType }
   | { kind: "signed-in"; SignedIn: React.ComponentType }
   | { kind: "error"; message: string };
@@ -129,6 +135,21 @@ export function WebClientBoot() {
 
   useEffect(() => {
     let disposed = false;
+    let bootUpdating = false;
+    const unsubscribeReloading = subscribeStaleChunkReloading((active) => {
+      if (disposed || !bootUpdating) return;
+      if (active) {
+        setPhase({ kind: "updating", message: "Loading the latest version now." });
+        return;
+      }
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      setPhase({
+        kind: "error",
+        message: offline
+          ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
+          : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`,
+      });
+    });
 
     void (async () => {
       // `?invite=<CODE>`: a friend's invite (the website's invite page) or an
@@ -314,7 +335,11 @@ export function WebClientBoot() {
       });
     })().catch((error) => {
       if (disposed) return;
-      if (reloadForStaleChunk(error)) return;
+      if (reloadForStaleChunk(error, { allowDelayed: true })) {
+        bootUpdating = true;
+        setPhase({ kind: "updating", message: "Loading the latest version now." });
+        return;
+      }
       setPhase({
         kind: "error",
         message: error instanceof Error ? error.message : String(error),
@@ -323,6 +348,8 @@ export function WebClientBoot() {
 
     return () => {
       disposed = true;
+      unsubscribeReloading();
+      if (bootUpdating) cancelPendingStaleChunkReload();
     };
   }, [accountClient]);
 
@@ -331,13 +358,25 @@ export function WebClientBoot() {
       return <ProgressScreen title="Signing in…" message="Completing secure sign-in…" />;
     case "booting":
       return <ProgressScreen title={`Starting ${BRAND.NAME}`} message={phase.message} />;
+    case "updating":
+      return (
+        <ScreenShell title={`Updating ${BRAND.NAME}…`} subtitle={phase.message}>
+          <button
+            type="button"
+            style={primaryButton({ height: 36 })}
+            onClick={() => triggerManualChunkReload()}
+          >
+            Reload now
+          </button>
+        </ScreenShell>
+      );
     case "error":
       return (
         <ScreenShell title={`${BRAND.NAME} Web couldn't start`} subtitle={phase.message}>
           <button
             type="button"
             style={primaryButton({ height: 36 })}
-            onClick={() => window.location.reload()}
+            onClick={() => triggerManualChunkReload()}
           >
             Retry
           </button>

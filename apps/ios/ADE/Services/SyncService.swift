@@ -18188,6 +18188,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         clearLead: effectiveClear
       )
     }
+    let showReplacedEdit = replaceAccountEdit(.lead, for: trimmedId)
     applyLocalSessionLead(sessionId: trimmedId, lead: effectiveLead, to: owner)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let leadPayload = leadCommandPayload(effectiveLead)
@@ -18249,6 +18250,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       }
       return authoritative
     } catch {
+      showReplacedEdit()
       var dbChanged = false
       var dbFailed = false
       do {
@@ -18344,6 +18346,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if owner.keepsPhoneRow {
         dbChanged = try database.updateSessionLeadIfNonNil(sessionId: trimmedId, to: decoded)
       }
+      if dbChanged { replaceAccountEdit(.lead, for: trimmedId) }
     } catch {
       syncChatLog.error("lead_persist_generated_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
       CrashReporting.capture(error, context: ["area": "lead.persist_generated"])

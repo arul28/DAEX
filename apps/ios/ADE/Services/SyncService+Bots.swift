@@ -72,7 +72,7 @@ struct BotRecord: Hashable {
 /// Where a scout lives (`BotHome`).
 enum BotHome: Hashable {
   case machine(deviceId: String, name: String, hostname: String?, chosenAt: String)
-  /// `sizeId`: the size the person picked for its computer; nil is Small.
+  /// `sizeId`: the key of the size the person picked for its computer (`cloudSizeKey`); nil is Small.
   case cloud(instanceId: String?, deviceId: String?, machineKey: String?, name: String?, sizeId: String? = nil, chosenAt: String)
 
   var isCloud: Bool {
@@ -101,7 +101,11 @@ enum BotHome: Hashable {
         "chosenAt": chosenAt,
       ]
       if let name { out["name"] = name }
-      if let sizeId { out["sizeId"] = sizeId }
+      // A size with no tier goes with its nearest one, for an app that reads only tiers.
+      var size = cloudSizeFields(sizeId, in: [], orNearest: true)
+      // A shape id this app can't read is kept as it is: the launch asks the catalog for it.
+      if size.isEmpty, let sizeId { size["shapeId"] = sizeId }
+      out.merge(size) { _, picked in picked }
       return out
     }
   }
@@ -741,7 +745,9 @@ enum BotRegistry {
       let machineKey = stringOrNull(object["machineKey"])
       guard instanceId.ok, deviceId.ok, machineKey.ok else { return nil }
       let name = stringOrNull(object["name"])
-      let sizeId = nonEmpty(object["sizeId"]).flatMap { cloudPhoneTierLabel(id: $0) == nil ? nil : $0 }
+      let shapeId = nonEmpty(object["shapeId"])
+      let sizeId = cloudSizeKey(shapeId: shapeId, sizeId: nonEmpty(object["sizeId"]))
+        .flatMap { shapeId == nil && cloudSizeKind(key: $0) == nil ? nil : $0 }
       return .cloud(instanceId: instanceId.value, deviceId: deviceId.value, machineKey: machineKey.value, name: name.ok ? name.value : nil, sizeId: sizeId, chosenAt: chosenAt)
     default:
       return nil
@@ -1498,7 +1504,8 @@ extension SyncService {
     madeByPerson: Bool,
     launchId: String,
     clientSendId: String?,
-    sizeId: String? = nil
+    sizeId: String? = nil,
+    in sizes: [CloudPhoneTier] = []
   ) -> RemoteJSONValue {
     var botBody: [String: RemoteJSONValue] = ["botId": .string(botId), "name": .string(name)]
     if let origin = projectOrigin.flatMap({ nonEmptyTrimmed($0) }) { botBody["projectOrigin"] = .string(origin) }
@@ -1507,7 +1514,7 @@ extension SyncService {
       "kind": .string("bot"),
       "bot": .object(botBody),
     ]
-    if let sizeId { body["sizeId"] = .string(sizeId) }
+    body.merge(cloudSizeFields(sizeId, in: sizes, orNearest: true).mapValues(RemoteJSONValue.string)) { _, asked in asked }
     if madeByPerson {
       body["madeBy"] = .object(["kind": .string("person")])
       if let messageId = nonEmptyTrimmed(clientSendId) {
@@ -1539,7 +1546,8 @@ extension SyncService {
       madeByPerson: bot.record.createdBy == .person,
       launchId: launchId,
       clientSendId: clientSendId,
-      sizeId: bot.home?.cloudSizeId
+      sizeId: bot.home?.cloudSizeId,
+      in: AccountCloudStore.shared.allSizes
     )
     return try await client.startLaunch(body)
   }
