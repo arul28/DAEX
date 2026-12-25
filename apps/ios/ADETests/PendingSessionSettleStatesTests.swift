@@ -734,6 +734,24 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(CloudSessionEdit.workGroup(nil))) as? [String: Any]
       XCTAssertEqual(sent?.keys.sorted(), ["workGroup"])
       XCTAssertTrue(sent?["workGroup"] is NSNull, "leaving a group is said, not left out")
+
+      // A chat this phone has no copy of: "in none" takes nothing, or it would hide the role the chat gets later.
+      var edits = AccountSessionEdits()
+      func hear(_ fields: String, copy: TerminalSessionSummary? = nil) throws -> Bool {
+        let row = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"M1","chatId":"session-2"\#(fields)}"#.utf8))
+        return edits.hear([row], openMachineKey: "m1", live: false, resting: true) { _ in copy }
+      }
+      XCTAssertFalse(try hear(""), "an older computer's row says nothing of either")
+      XCTAssertFalse(try hear(#","workGroup":null,"lead":null"#))
+      XCTAssertTrue(edits.isEmpty)
+      XCTAssertTrue(try hear(#","workGroup":null,\#(lead)"#), "a role given while the computer sleeps still shows")
+      XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#), "and is taken again")
+      XCTAssertTrue(edits.isEmpty, "which leaves nothing that hides the next one")
+      edits = AccountSessionEdits()
+      var copyWithLead = makeSession(id: "session-2", laneId: "lane-1")
+      copyWithLead.lead = SessionLeadConfigCoding.decode(#"{"v":1,"promotedAt":"2026-08-10T12:00:00.000Z"}"#)
+      XCTAssertNotNil(copyWithLead.lead)
+      XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#, copy: copyWithLead), "a role this phone's copy still has is taken")
     }
   }
 

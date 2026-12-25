@@ -310,6 +310,10 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var cloudServerLastReadFailed: Bool
   var cloudServerInstance: CloudServerInstance?
   var cloudReplacementInstance: CloudServerInstance?
+  /// The live borrowed computers, and the chats read for one that no list has:
+  /// an open delete question (this chat's or its side chat's) names what goes.
+  var borrowedInstances: [CloudServerInstance] = []
+  var unlistedBorrowers: [String: UnlistedBorrower] = [:]
   var cloudWakeFailure: String?
   var cloudMachineIsWaking: Bool
   /// When the text came that wakes this scout's computer now.
@@ -549,6 +553,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       cloudServerLastReadFailed: isCloudFleetKey && syncService.cloudServerLastReadFailed,
       cloudServerInstance: isCloudFleetKey ? syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey) : nil,
       cloudReplacementInstance: isProjectCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
+      borrowedInstances: syncService.liveBorrowedInstances,
+      unlistedBorrowers: syncService.unlistedBorrowers,
       cloudWakeFailure: isProjectCloudFleetKey ? syncService.cloudWakeFailure(fleetKey: sessionCloudMachineKey) : nil,
       cloudMachineIsWaking: isProjectCloudFleetKey && (sessionCloudMachineKey.map { syncService.wakingCloudMachineKeys.contains($0) } ?? false),
       scoutTextedAt: syncService.scoutTextWake.flatMap { $0.botId == syncService.botChatId(for: sessionId) ? $0.since : nil },

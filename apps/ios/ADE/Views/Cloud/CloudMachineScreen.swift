@@ -355,6 +355,9 @@ struct CloudMachineSizeCard: View {
 /// lane's saved work. Its size and caches are the cards above.
 struct CloudMachineControls: View {
   @ObservedObject var store: CloudPaneStore
+  /// An open delete question names each borrowed computer, and one can arrive after the question.
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  private var syncService: SyncService { syncPublishes.service }
   /// The phone's own account read: a connected machine's copy (`store.account`)
   /// carries that machine's country, so ads are never read from it.
   @ObservedObject private var accountStore = AccountCloudStore.shared
@@ -584,7 +587,7 @@ struct CloudMachineControls: View {
         Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.borrowerStays))
       } else {
         Text(cloudPrependingBorrowedDelete(
-          store.syncService.cloudBorrowedInstances(onComputer: machine.instanceId),
+          syncService.cloudBorrowedInstances(onComputer: machine.instanceId),
           subject: .computer,
           to: "Everything on its disk is gone for good: repos, lanes, and any work not pushed."
         ))
@@ -606,7 +609,7 @@ struct CloudMachineControls: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(heldWords.map { cloudHeldDeleteBody($0, instanceId: machine.instanceId, sync: store.syncService) } ?? "")
+      Text(heldWords.map { cloudHeldDeleteBody($0, instanceId: machine.instanceId, sync: syncService) } ?? "")
     }
     .alert(
       CloudComputerActionWords.freeTitle(machine.displayName, mac: machine.isMac),
