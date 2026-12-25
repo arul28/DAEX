@@ -48,10 +48,12 @@
  *      through another file, imports `electron`. The CLI build replaces it with
  *      a stub that throws when it loads.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import {
   COMPAT_RELATIVE_PATH,
   compareMarketingVersions,
@@ -59,6 +61,8 @@ import {
   parseMobileMinimum,
 } from "./release-tools/check-ios-minimum.mjs";
 import { readIntegerConstant } from "./release-tools/release-manifest.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_ROOT = process.cwd();
 
@@ -453,33 +457,44 @@ export function resolveBaseRef(root, explicitBaseRef) {
   return null;
 }
 
-export function checkDestructiveKvDbMigrations(root = DEFAULT_ROOT, { baseRef = null } = {}) {
+export function checkDestructiveKvDbMigrations(
+  root = DEFAULT_ROOT,
+  { baseRef = null, resolvedMergeBase, prefetchedDiff, prefetchedReleaseCompatBefore } = {},
+) {
   if (!fs.existsSync(path.join(root, KV_DB_REL)) || !fs.existsSync(path.join(root, RELEASE_COMPAT_REL))) return [];
-  const mergeBase = resolveBaseRef(root, baseRef);
+  const mergeBase = resolvedMergeBase !== undefined ? resolvedMergeBase : resolveBaseRef(root, baseRef);
   if (!mergeBase) return [];
   let kvDbDiff = "";
-  try {
-    kvDbDiff = execFileSync("git", ["diff", "--unified=0", mergeBase, "--", KV_DB_REL], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch {
-    return [];
+  if (prefetchedDiff !== undefined) {
+    kvDbDiff = prefetchedDiff;
+  } else {
+    try {
+      kvDbDiff = execFileSync("git", ["diff", "--unified=0", mergeBase, "--", KV_DB_REL], {
+        cwd: root,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } catch {
+      return [];
+    }
   }
   if (!kvDbDiff.trim()) return [];
   let releaseCompatBefore = "";
-  try {
-    releaseCompatBefore = execFileSync("git", ["show", `${mergeBase}:${RELEASE_COMPAT_REL}`], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    releaseCompatBefore = "";
+  if (prefetchedReleaseCompatBefore !== undefined) {
+    releaseCompatBefore = prefetchedReleaseCompatBefore;
+  } else {
+    try {
+      releaseCompatBefore = execFileSync("git", ["show", `${mergeBase}:${RELEASE_COMPAT_REL}`], {
+        cwd: root,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      releaseCompatBefore = "";
+    }
   }
-  const releaseCompatAfter = fs.readFileSync(path.join(root, RELEASE_COMPAT_REL), "utf8");
+  const releaseCompatAfter = readFileFromCacheOrDisk(path.join(root, RELEASE_COMPAT_REL));
   return checkDestructiveKvDbMigrationsDiff({ kvDbDiff, releaseCompatBefore, releaseCompatAfter });
 }
 
@@ -503,16 +518,10 @@ const STALE_SKILL_PATTERNS = [
   },
 ];
 
-/**
- * Prevents bundled agent skills from hard-coding credit rates (`cr/min`) or
- * conflicting Cloud iPhone idle-minute timers that drift from live server
- * config (`daex apple status` / `daex cloud status`). Matches across Markdown
- * line wraps while reporting the 1-based line number where each match starts.
- */
-export function checkAgentSkillFreshness(root = DEFAULT_ROOT) {
+function readAgentSkillMarkdownFiles(root) {
   const skillsRoot = path.join(root, AGENT_SKILLS_REL);
   if (!fs.existsSync(skillsRoot)) return [];
-  const errors = [];
+  const files = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const abs = path.join(dir, entry.name);
@@ -520,20 +529,35 @@ export function checkAgentSkillFreshness(root = DEFAULT_ROOT) {
         walk(abs);
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
         const rel = path.relative(root, abs).split(path.sep).join("/");
-        const text = fs.readFileSync(abs, "utf8");
-        for (const { label, re } of STALE_SKILL_PATTERNS) {
-          re.lastIndex = 0;
-          for (const match of text.matchAll(re)) {
-            const lineNumber = text.slice(0, match.index ?? 0).split(/\r?\n/).length;
-            errors.push(
-              `${rel}:${lineNumber}: ${label} is forbidden in bundled skills; tell agents to read live values from \`daex apple status\` / \`daex cloud status\`.`,
-            );
-          }
-        }
+        files.push({ abs, rel, text: fs.readFileSync(abs, "utf8") });
       }
     }
   };
   walk(skillsRoot);
+  return files;
+}
+
+/**
+ * Prevents bundled agent skills from hard-coding credit rates (`cr/min`) or
+ * conflicting Cloud iPhone idle-minute timers that drift from live server
+ * config (`daex apple status` / `daex cloud status`). Matches across Markdown
+ * line wraps while reporting the 1-based line number where each match starts.
+ */
+export function checkAgentSkillFreshness(root = DEFAULT_ROOT, { skillFiles = null } = {}) {
+  const files = skillFiles ?? readAgentSkillMarkdownFiles(root);
+  if (files.length === 0) return [];
+  const errors = [];
+  for (const { rel, text } of files) {
+    for (const { label, re } of STALE_SKILL_PATTERNS) {
+      re.lastIndex = 0;
+      for (const match of text.matchAll(re)) {
+        const lineNumber = text.slice(0, match.index ?? 0).split(/\r?\n/).length;
+        errors.push(
+          `${rel}:${lineNumber}: ${label} is forbidden in bundled skills; tell agents to read live values from \`daex apple status\` / \`daex cloud status\`.`,
+        );
+      }
+    }
+  }
   return errors;
 }
 
@@ -548,10 +572,10 @@ const ADE_CLI_CLOUD_IPHONE_REL = "apps/ade-cli/src/cliCloudIphone.ts";
 export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
   const cliPath = path.join(root, ADE_CLI_REL);
   const cloudPath = path.join(root, ADE_CLI_CLOUD_IPHONE_REL);
-  if (!fs.existsSync(cliPath)) return null;
+  if (!fileExistsCached(cliPath)) return null;
 
-  const cliSource = fs.readFileSync(cliPath, "utf8");
-  const cloudSource = fs.existsSync(cloudPath) ? fs.readFileSync(cloudPath, "utf8") : "";
+  const cliSource = readFileFromCacheOrDisk(cliPath);
+  const cloudSource = fileExistsCached(cloudPath) ? readFileFromCacheOrDisk(cloudPath) : "";
 
   const expoVerbs = new Set(["help"]);
   const expoBlock = /const EXPO_VERBS_AS_APPLE[^=]*=\s*\{([\s\S]*?)\};/.exec(cliSource)?.[1] ?? "";
@@ -581,8 +605,8 @@ export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
   // Physical installs, Expo relays and AppDrop have dedicated parsers.
   for (const helper of ["cliAppleDevice.ts", "cliAppleShare.ts"]) {
     const file = path.join(path.dirname(cliPath), helper);
-    if (!fs.existsSync(file)) continue;
-    for (const match of fs.readFileSync(file, "utf8").matchAll(/\bsub\s*(?:===|!==)\s*"([a-z0-9-]+)"/g)) {
+    if (!fileExistsCached(file)) continue;
+    for (const match of readFileFromCacheOrDisk(file).matchAll(/\bsub\s*(?:===|!==)\s*"([a-z0-9-]+)"/g)) {
       appleVerbs.add(match[1]);
     }
   }
@@ -606,7 +630,7 @@ export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
  * invocation in bundled skills matches a real verb in the CLI, catching
  * documentation/skill drift before it misleads agents.
  */
-export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
+export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT, { skillFiles = null } = {}) {
   const skillsRoot = path.join(root, AGENT_SKILLS_REL);
   if (!fs.existsSync(skillsRoot)) return [];
   const extracted = extractAppleAndExpoCliVerbs(root);
@@ -643,44 +667,37 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
     "when",
   ]);
 
-  const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(abs);
-      } else if (entry.isFile() && entry.name.endsWith(".md")) {
-        const rel = path.relative(root, abs).split(path.sep).join("/");
-        const text = fs.readFileSync(abs, "utf8");
-        // Preserve offsets for diagnostics when joining shell continuations.
-        const commands = text.replace(/\\\r?\n/g, (match) => " ".repeat(match.length));
-        for (const match of commands.matchAll(/\bapple\s+(?:proof(?:-bundle)?|record-start|record-stop)\b[^`\n]*?--machine(?:=|\s+)["']?cloud\b|\bapple\s+a11y-settings\b[^`\n]*?(?:--(?:no-)?(?:bold-text|reduce-motion)|--display-size)\b/g)) {
-          errors.push(`${rel}:${text.slice(0, match.index).split(/\r?\n/).length}: unsupported Cloud iPhone command ${match[0]}.`);
-        }
-        CMD_RE.lastIndex = 0;
-        for (const match of text.matchAll(CMD_RE)) {
-          const group = match[1];
-          const verb = match[2];
-          if (PROSE_AFTER_COMMAND.has(verb)) continue;
-          const valid = group === "apple" ? appleVerbs : expoVerbs;
-          if (!valid.has(verb)) {
-            const lineNumber = text.slice(0, match.index ?? 0).split(/\r?\n/).length;
-            errors.push(
-              `${rel}:${lineNumber}: unknown CLI verb \`daex ${group} ${verb}\` (not defined in ${ADE_CLI_REL} / ${ADE_CLI_CLOUD_IPHONE_REL}).`,
-            );
-          }
-        }
+  const files = skillFiles ?? readAgentSkillMarkdownFiles(root);
+  const skillTextByAbs = new Map();
+  for (const { abs, rel, text } of files) {
+    skillTextByAbs.set(abs, text);
+    // Preserve offsets for diagnostics when joining shell continuations.
+    const commands = text.replace(/\\\r?\n/g, (match) => " ".repeat(match.length));
+    for (const match of commands.matchAll(/\bapple\s+(?:proof(?:-bundle)?|record-start|record-stop)\b[^`\n]*?--machine(?:=|\s+)["']?cloud\b|\bapple\s+a11y-settings\b[^`\n]*?(?:--(?:no-)?(?:bold-text|reduce-motion)|--display-size)\b/g)) {
+      errors.push(`${rel}:${text.slice(0, match.index).split(/\r?\n/).length}: unsupported Cloud iPhone command ${match[0]}.`);
+    }
+    CMD_RE.lastIndex = 0;
+    for (const match of text.matchAll(CMD_RE)) {
+      const group = match[1];
+      const verb = match[2];
+      if (PROSE_AFTER_COMMAND.has(verb)) continue;
+      const valid = group === "apple" ? appleVerbs : expoVerbs;
+      if (!valid.has(verb)) {
+        const lineNumber = text.slice(0, match.index ?? 0).split(/\r?\n/).length;
+        errors.push(
+          `${rel}:${lineNumber}: unknown CLI verb \`daex ${group} ${verb}\` (not defined in ${ADE_CLI_REL} / ${ADE_CLI_CLOUD_IPHONE_REL}).`,
+        );
       }
     }
-  };
-  walk(skillsRoot);
+  }
   // Positive coverage matters too. A command deleted from all seven guides
   // would otherwise pass the unknown-verb check. Check the packaged help the
   // offline agent actually sees, including the verbs routed by helper modules.
   const digestPath = path.join(root, ADE_CLI_HELP_REL);
   const planPath = path.join(root, "apps/desktop/src/shared/applePlan.ts");
-  if (fs.existsSync(digestPath) && fs.existsSync(planPath)) {
+  if (fs.existsSync(digestPath) && fileExistsCached(planPath)) {
     const digest = fs.readFileSync(digestPath, "utf8");
-    const intents = /MOBILE_PLAN_INTENTS\s*=\s*\[([^\]]+)\]/.exec(fs.readFileSync(planPath, "utf8"))?.[1]?.match(/[a-z-]+/g) ?? [];
+    const intents = /MOBILE_PLAN_INTENTS\s*=\s*\[([^\]]+)\]/.exec(readFileFromCacheOrDisk(planPath))?.[1]?.match(/[a-z-]+/g) ?? [];
     const routes = intents.join("|");
     const skillCommands = {
       "daex-apple/SKILL.md": ["apple plan", "apple scaffold", "apple release", "apple release --machine cloud",
@@ -695,7 +712,8 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
     };
     for (const [guide, commands] of Object.entries(skillCommands)) {
       const file = path.join(skillsRoot, guide);
-      const body = fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\s+/g, " ") : "";
+      const rawGuide = skillTextByAbs.get(file) ?? (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+      const body = rawGuide ? rawGuide.replace(/\s+/g, " ") : "";
       for (const command of commands) {
         if (!body.includes(command)) errors.push(`${guide}: missing ${command} guidance.`);
         // The plan synopsis lists every intent. All other examples must
@@ -713,7 +731,7 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
       if (!digest.includes(`daex ${command}`)) errors.push(`${ADE_CLI_HELP_REL}: missing ${command}.`);
     }
     const appleHelp = path.join(path.dirname(path.join(root, ADE_CLI_REL)), "help/appleHelp.ts");
-    if (fs.existsSync(appleHelp) && /\bdaex\s+--socket\b/.test(fs.readFileSync(appleHelp, "utf8"))) {
+    if (fileExistsCached(appleHelp) && /\bdaex\s+--socket\b/.test(readFileFromCacheOrDisk(appleHelp))) {
       errors.push("Apple help must use the active CLI without --socket.");
     }
   }
@@ -733,6 +751,10 @@ export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT) {
     const srcDir = path.join(root, rel);
     if (!fs.existsSync(srcDir)) continue;
     for (const { file, text } of readSources(srcDir)) {
+      // Every match of SETTINGS_IN_PROJECT_FOLDER contains `.yaml`/`.json` AND
+      // one of `.ade`, `.daex`, `adeDir`, or `AdeDir`.
+      if (!text.includes(".yaml") && !text.includes(".json")) continue;
+      if (!text.includes(".ade") && !text.includes(".daex") && !text.includes("adeDir") && !text.includes("AdeDir")) continue;
       for (const match of text.matchAll(SETTINGS_IN_PROJECT_FOLDER)) {
         const line = text.slice(0, match.index).split("\n").length;
         errors.push(`${path.relative(root, file).split(path.sep).join("/")}:${line}: read a project's settings from \`openLocalProjectHome\` or \`findProjectHome\` (projectHome.ts), never from the project folder.`);
@@ -749,10 +771,24 @@ const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
 /** Source texts of a folder, read once per run; several checks scan them. */
 const sourceCache = new Map();
+/** Per-file text index populated only by `readSources` / `prewarmCaches` (never by standalone ad-hoc reads). */
+const fileTextCache = new Map();
+function readFileFromCacheOrDisk(file) {
+  const cached = fileTextCache.get(file);
+  if (cached !== undefined) return cached;
+  return fs.readFileSync(file, "utf8");
+}
+function fileExistsCached(file) {
+  return fileTextCache.has(file) || fs.existsSync(file);
+}
 function readSources(srcDir) {
   let sources = sourceCache.get(srcDir);
   if (!sources) {
-    sources = listSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
+    sources = listSources(srcDir).map((file) => {
+      const text = fs.readFileSync(file, "utf8");
+      fileTextCache.set(file, text);
+      return { file, text };
+    });
     sourceCache.set(srcDir, sources);
   }
   return sources;
@@ -810,7 +846,8 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     for (const { file, text } of readSources(path.join(srcDir, entry.name))) {
-      if (text.search(APP_GET_VERSION) < 0) continue;
+      // Every match of APP_GET_VERSION contains the literal token `getVersion`.
+      if (!text.includes("getVersion") || text.search(APP_GET_VERSION) < 0) continue;
       const rel = path.relative(root, file).replaceAll(path.sep, "/");
       if (BARE_APP_VERSION_ALLOWED.has(rel)) continue;
       const code = withoutComments(text);
@@ -842,6 +879,8 @@ const ACCOUNT_ADDRESS_READERS = new Set([
   "apps/desktop/src/main/services/usage/usageResearchUploader.ts",
 ]);
 
+const ACCOUNT_ADDRESS_ENV_RE = /\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/;
+
 /** A client asks `getSharedAccountDirectoryBaseUrl()` where to send the account token; it never works it out. */
 export function checkAccountAddressSource(root = DEFAULT_ROOT) {
   const errors = [];
@@ -853,7 +892,11 @@ export function checkAccountAddressSource(root = DEFAULT_ROOT) {
         errors.push(`${rel}: the account server's address must not depend on a project (found projectRoot or projectSecret).`);
       }
       if (ACCOUNT_ADDRESS_READERS.has(rel)) continue;
-      if (/\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/.test(withoutComments(text))) {
+      // Strict superset pre-filter: every match of ACCOUNT_ADDRESS_ENV_RE ends
+      // with either `ADE_ACCOUNT_DIRECTORY_URL` or a `CLERK_*` identifier token,
+      // which cannot contain comments in valid JS/TS.
+      if (!text.includes("ADE_ACCOUNT_DIRECTORY_URL") && !text.includes("CLERK_")) continue;
+      if (ACCOUNT_ADDRESS_ENV_RE.test(withoutComments(text))) {
         errors.push(`${rel}: reads the account server's address itself. Use getSharedAccountDirectoryBaseUrl().`);
       }
     }
@@ -877,13 +920,13 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
   const importedBy = new Map();
   const queue = BRAIN_CREDENTIAL_SERVICE_RELS
     .map((rel) => path.join(root, rel))
-    .filter((file) => fs.existsSync(file))
+    .filter((file) => fileExistsCached(file))
     .map((file) => [file, null]);
   while (queue.length > 0) {
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const [, fixed, required, called] of withoutComments(fs.readFileSync(file, "utf8")).matchAll(RUNTIME_IMPORT_RE)) {
+    for (const [, fixed, required, called] of withoutComments(readFileFromCacheOrDisk(file)).matchAll(RUNTIME_IMPORT_RE)) {
       const specifier = fixed ?? required ?? called;
       if (/^electron(?:\/|$)/.test(specifier)) {
         const chain = [];
@@ -893,7 +936,7 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
       if (!specifier.startsWith(".")) continue;
       const base = path.resolve(path.dirname(file), specifier);
       const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
-        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fs.existsSync(candidate));
+        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fileExistsCached(candidate));
       if (target) queue.push([target, file]);
     }
   }
@@ -1057,6 +1100,9 @@ export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
     if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
     const rel = path.relative(root, file).replace(/\\/g, "/");
     if (rel === WORKER_ERRORS_HELPER_REL) continue;
+    // Strict superset pre-filter: RENDERER_WORKER_CREATION_RE matches either a
+    // `?worker`/`?sharedworker` string literal or a `Worker`/`SharedWorker` token.
+    if (!text.includes("Worker") && !text.includes("?worker") && !text.includes("?sharedworker")) continue;
     const code = withoutComments(text);
     if (!RENDERER_WORKER_CREATION_RE.test(code)) continue;
     if (!WORKER_ERROR_HELPER_CALL_RE.test(code)) {
@@ -1257,6 +1303,31 @@ export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
 
 const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEWidgets"];
 
+/** iOS `.swift` and `.svg` files under `IOS_APP_SOURCES_RELS`, walked once per root. */
+const iosSourcesCache = new Map();
+function readIosSources(root) {
+  let cached = iosSourcesCache.get(root);
+  if (!cached) {
+    const swift = [];
+    const svg = [];
+    const walk = (folder) => {
+      for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+        const full = path.join(folder, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".swift")) swift.push({ file: full, text: null });
+        else if (entry.name.endsWith(".svg")) svg.push({ file: full, text: null });
+      }
+    };
+    for (const rel of IOS_APP_SOURCES_RELS) {
+      const dir = path.join(root, rel);
+      if (fs.existsSync(dir)) walk(dir);
+    }
+    cached = { swift, svg };
+    iosSourcesCache.set(root, cached);
+  }
+  return cached;
+}
+
 /**
  * The iPhone app asks a question with `.alert` or a sheet, never
  * `.confirmationDialog`: iOS 26 draws one as a narrow see-through popover
@@ -1279,19 +1350,9 @@ export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
 
 function iosSourcesUsing(root, word, pattern) {
   const files = [];
-  const walk = (folder) => {
-    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-      const full = path.join(folder, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith(".swift")) {
-        const text = fs.readFileSync(full, "utf8");
-        if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, full));
-      }
-    }
-  };
-  for (const rel of IOS_APP_SOURCES_RELS) {
-    const dir = path.join(root, rel);
-    if (fs.existsSync(dir)) walk(dir);
+  for (const entry of readIosSources(root).swift) {
+    const text = (entry.text ??= fs.readFileSync(entry.file, "utf8"));
+    if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, entry.file));
   }
   return files;
 }
@@ -1310,36 +1371,24 @@ export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
   const arc = new RegExp(
     `^${SEP}${NUMBER}${SEP}${NUMBER}${SEP}${NUMBER}${SEP}[01](?<gap>${SEP})[01](?=(?<next>.))${SEP}${NUMBER}${SEP}${NUMBER}`,
   );
-  const walk = (folder) => {
-    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-      const full = path.join(folder, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-        continue;
-      }
-      if (!entry.name.endsWith(".svg")) continue;
-      const text = fs.readFileSync(full, "utf8");
-      const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
-        [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
-          let arcs = 0;
-          let touching = false;
-          let rest = args;
-          for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
-            arcs += 1;
-            // "0 1-3" is fine: the sign starts the next number.
-            touching ||= !hit.groups.gap || /[\d.]/.test(hit.groups.next);
-            rest = rest.slice(hit[0].length);
-          }
-          return arcs > 2 && touching;
-        }));
-      if (squeezed) {
-        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws chained arcs wrong without it.`);
-      }
+  for (const entry of readIosSources(root).svg) {
+    const text = (entry.text ??= fs.readFileSync(entry.file, "utf8"));
+    const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
+      [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
+        let arcs = 0;
+        let touching = false;
+        let rest = args;
+        for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
+          arcs += 1;
+          // "0 1-3" is fine: the sign starts the next number.
+          touching ||= !hit.groups.gap || /[\d.]/.test(hit.groups.next);
+          rest = rest.slice(hit[0].length);
+        }
+        return arcs > 2 && touching;
+      }));
+    if (squeezed) {
+      errors.push(`${path.relative(root, entry.file)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws chained arcs wrong without it.`);
     }
-  };
-  for (const rel of IOS_APP_SOURCES_RELS) {
-    const dir = path.join(root, rel);
-    if (fs.existsSync(dir)) walk(dir);
   }
   return errors;
 }
@@ -1417,9 +1466,9 @@ function importsReach(srcDirs, targetDir) {
   while (queue.length > 0) {
     const file = queue.pop();
     if (file.startsWith(targetDir + path.sep)) return true;
-    for (const [, specifier] of fs.readFileSync(file, "utf8").matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+    for (const [, specifier] of readFileFromCacheOrDisk(file).matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
       const base = path.resolve(path.dirname(file), specifier);
-      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fs.existsSync(name));
+      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fileExistsCached(name));
       if (next && !seen.has(next)) {
         seen.add(next);
         queue.push(next);
@@ -1500,11 +1549,34 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   if (entries.length < 100) return [...errors, `${manifestRel}: only ${entries.length} settings could be read, so this check no longer sees the list.`];
 
   const renderer = path.join(root, "apps/desktop/src/renderer");
-  const cards = new Set();
-  for (const file of fs.readdirSync(renderer, { recursive: true })) {
-    if (!/\.tsx?$/.test(file) || /\.test\.|browserMock|settingsManifest\.ts$/.test(file)) continue;
-    for (const [, text] of fs.readFileSync(path.join(renderer, file), "utf8").matchAll(/"([a-z][\w-]+)"/g)) cards.add(text);
+  const remaining = new Set();
+  for (const { anchor } of entries) {
+    if (!BUILT_SETTINGS_ANCHOR.test(anchor) && /^[a-z][\w-]+$/.test(anchor)) remaining.add(anchor);
   }
+  const cards = new Set();
+  const CARD_ANCHOR_RE = /"([a-z][\w-]+)"/g;
+  const rendererSources = readSources(renderer);
+  // Most card anchors live under settings components; scan those first so the
+  // remaining set empties early, then fall back to every other eligible file.
+  const scanForAnchors = (preferSettings) => {
+    for (const { file, text } of rendererSources) {
+      if (remaining.size === 0) return;
+      const rel = path.relative(renderer, file);
+      if (/\.test\.|browserMock|settingsManifest\.ts$/.test(rel)) continue;
+      if (/settings/i.test(rel) !== preferSettings) continue;
+      CARD_ANCHOR_RE.lastIndex = 0;
+      let match;
+      while ((match = CARD_ANCHOR_RE.exec(text)) !== null) {
+        const candidate = match[1];
+        if (remaining.delete(candidate)) {
+          cards.add(candidate);
+          if (remaining.size === 0) return;
+        }
+      }
+    }
+  };
+  scanForAnchors(true);
+  scanForAnchors(false);
   for (const { id, tab, anchor, scope, group, onMachinePage } of entries) {
     const allowed = pages.get(tab);
     if (allowed && !allowed.has(scope)) {
@@ -1521,8 +1593,8 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
 }
 
 /** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
-function listMigrationsOnMain(root, baseRef) {
-  const mergeBase = resolveBaseRef(root, baseRef);
+function listMigrationsOnMain(root, baseRef, resolvedMergeBase) {
+  const mergeBase = resolvedMergeBase !== undefined ? resolvedMergeBase : resolveBaseRef(root, baseRef);
   if (!mergeBase) return null;
   const files = execFileSync("git", ["ls-tree", "-rz", "--name-only", mergeBase, "--", "apps"], {
     cwd: root,
@@ -1584,22 +1656,29 @@ function gitGrep(root, args) {
   }
 }
 
-/**
- * Looks for the name as a word anywhere in the code, so a callback or a string
- * lookup counts and honest code never fails. A comment line or a one-line
- * import does not count.
- */
-export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
+const UNDERSCORE_DECL_ARGS = [
+  "-nE",
+  "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?[(][^()]*[)](: [^=]*)? => [{]$)",
+  "--",
+  "apps/*/src/*.ts",
+  "apps/*/src/*.tsx",
+  "packages/*/src/*.ts",
+  "packages/*/src/*.tsx",
+];
+const UNDERSCORE_CODE_GLOBS = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
+
+function parseUnderscoreDeclarations(lines) {
   const declared = new Map();
-  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?[(][^()]*[)](: [^=]*)? => [{]$)", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+  for (const line of lines) {
     const [, file, lineNumber, name] = /^(.+?):(\d+):.*?(?:function\*?|const) *(_[\w$]*)/.exec(line);
     if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
   }
-  if (declared.size === 0) return [];
+  return declared;
+}
+
+function findUncalledUnderscoreFunctions(declared, mentionLines) {
   const mentions = new Map();
-  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
-  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
-  for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
+  for (const line of mentionLines) {
     if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*(?:\/\/.*)?$)/.test(line)) continue;
     for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
   }
@@ -1608,7 +1687,56 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
     .map(([name, places]) => `${places.join(", ")}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
 }
 
+async function gitGrepAsync(root, args) {
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["grep", "--untracked", "--no-recurse-submodules", "--no-color", "--no-column", "--no-line-number", ...args],
+      {
+        cwd: root,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+      },
+    );
+    return stdout.split(/\r?\n/).filter(Boolean);
+  } catch (err) {
+    if (err?.code === 1 || err?.status === 1) return [];
+    throw err;
+  }
+}
+
+async function checkUnderscoreFunctionsHaveCallersAsync(root) {
+  const declared = parseUnderscoreDeclarations(await gitGrepAsync(root, UNDERSCORE_DECL_ARGS));
+  if (declared.size === 0) return [];
+  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
+  const mentionLines = await gitGrepAsync(root, ["-hwF", ...names, "--", ...UNDERSCORE_CODE_GLOBS, ":(exclude)apps/web/public"]);
+  return findUncalledUnderscoreFunctions(declared, mentionLines);
+}
+
+/**
+ * Looks for the name as a word anywhere in the code, so a callback or a string
+ * lookup counts and honest code never fails. A comment line or a one-line
+ * import does not count.
+ */
+export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
+  const declared = parseUnderscoreDeclarations(gitGrep(root, UNDERSCORE_DECL_ARGS));
+  if (declared.size === 0) return [];
+  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
+  const mentionLines = gitGrep(root, ["-hwF", ...names, "--", ...UNDERSCORE_CODE_GLOBS, ":(exclude)apps/web/public"]);
+  return findUncalledUnderscoreFunctions(declared, mentionLines);
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
+  const prefetched = options.prefetched ?? null;
+  const baseRef = options.baseRef ?? null;
+  const resolvedMergeBase = prefetched
+    ? prefetched.mergeBase
+    : resolveBaseRef(root, baseRef);
+  const migrationsOnMain = prefetched
+    ? prefetched.migrationsOnMain
+    : listMigrationsOnMain(root, baseRef, resolvedMergeBase);
+  const skillFiles = prefetched?.skillFiles ?? readAgentSkillMarkdownFiles(root);
   return [
     ...checkNoSubAppSelfInstall(root),
     ...checkWorkArtifacts(root, options.trackedFiles ?? null),
@@ -1616,10 +1744,15 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkLinuxBrowserLists(root),
     ...checkPackagedAdeCliHelp(root),
     ...checkIosMinimumConsistency(root),
-    ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
+    ...checkDestructiveKvDbMigrations(root, {
+      baseRef,
+      resolvedMergeBase,
+      prefetchedDiff: prefetched?.kvDbDiff,
+      prefetchedReleaseCompatBefore: prefetched?.releaseCompatBefore,
+    }),
     ...checkKvDbSchemaFingerprintCoverage(root),
-    ...checkAgentSkillFreshness(root),
-    ...checkSkillAppleExpoCliVerbs(root),
+    ...checkAgentSkillFreshness(root, { skillFiles }),
+    ...checkSkillAppleExpoCliVerbs(root, { skillFiles }),
     ...checkNoSettingsFromProjectFolder(root),
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
@@ -1639,28 +1772,249 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDaexSecretTokenRedaction(root),
     ...checkWorkerCommonDeploys(root),
     ...checkSettingsMap(root),
-    ...checkD1MigrationNumbers(root, listMigrationsOnMain(root, options.baseRef ?? null)),
-    ...checkUnderscoreFunctionsHaveCallers(root),
+    ...checkD1MigrationNumbers(root, migrationsOnMain),
+    ...(prefetched?.underscoreErrors ?? checkUnderscoreFunctionsHaveCallers(root)),
   ];
+}
+
+async function listSourcesAsync(dir) {
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  const items = await Promise.all(
+    entries.map(async (entry) => {
+      if (entry.name === "__tests__" || entry.name === "node_modules") return [];
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return listSourcesAsync(full);
+      if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) return [full];
+      return [];
+    }),
+  );
+  return items.flat();
+}
+
+async function walkFilesAsync(dir, predicate) {
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  const items = await Promise.all(
+    entries.map(async (entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return walkFilesAsync(full, predicate);
+      if (entry.isFile() && predicate(entry.name)) return [full];
+      return [];
+    }),
+  );
+  return items.flat();
+}
+
+async function readFilesPooled(files, concurrency = 64) {
+  const results = new Array(files.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, files.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < files.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await fsp.readFile(files[index], "utf8");
+      }
+    }),
+  );
+  return results;
+}
+
+async function resolveBaseRefAsync(root, explicitBaseRef) {
+  const candidates = explicitBaseRef
+    ? [explicitBaseRef]
+    : [
+        process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF}` : "",
+        "origin/main",
+        "main",
+      ].filter(Boolean);
+  for (const ref of candidates) {
+    try {
+      const { stdout } = await execFileAsync("git", ["merge-base", ref, "HEAD"], {
+        cwd: root,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const mergeBase = stdout.trim();
+      if (mergeBase) return mergeBase;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+/**
+ * Direct CLI runs pre-populate the source/iOS/skill/worker file caches via
+ * libuv's async thread pool while running git subprocesses concurrently. Every
+ * exported check function stays synchronous and behaves identically without
+ * prewarming.
+ */
+async function prewarmForDirectRun(root) {
+  const filePrewarmPromise = (async () => {
+    const sourceDirs = [];
+    const desktopSrc = path.join(root, DESKTOP_SRC_REL);
+    if (fs.existsSync(desktopSrc)) {
+      for (const entry of await fsp.readdir(desktopSrc, { withFileTypes: true })) {
+        if (entry.isDirectory()) sourceDirs.push(path.join(desktopSrc, entry.name));
+      }
+    }
+    const cliSrc = path.join(root, "apps/ade-cli/src");
+    if (fs.existsSync(cliSrc)) sourceDirs.push(cliSrc);
+
+    const iosDirs = IOS_APP_SOURCES_RELS.map((rel) => path.join(root, rel)).filter((dir) => fs.existsSync(dir));
+    const skillsRoot = path.join(root, AGENT_SKILLS_REL);
+    const appsDir = path.join(root, "apps");
+    const workerDirs = [];
+    if (fs.existsSync(appsDir)) {
+      for (const app of await fsp.readdir(appsDir)) {
+        if (!fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))) continue;
+        for (const sub of ["src", "worker"]) {
+          const dir = path.join(appsDir, app, sub);
+          if (fs.existsSync(dir)) workerDirs.push(dir);
+        }
+      }
+    }
+
+    const [sourceLists, iosLists, skillAbsList, workerLists] = await Promise.all([
+      Promise.all(sourceDirs.map(async (dir) => [dir, await listSourcesAsync(dir)])),
+      Promise.all(iosDirs.map((dir) => walkFilesAsync(dir, (name) => name.endsWith(".swift") || name.endsWith(".svg")))),
+      fs.existsSync(skillsRoot) ? walkFilesAsync(skillsRoot, (name) => name.endsWith(".md")) : Promise.resolve([]),
+      Promise.all(workerDirs.map((dir) => walkFilesAsync(dir, (name) => /\.tsx?$/.test(name)))),
+    ]);
+
+    const allFiles = [];
+    const indexByFile = new Map();
+    const enqueue = (file) => {
+      if (!indexByFile.has(file)) {
+        indexByFile.set(file, allFiles.length);
+        allFiles.push(file);
+      }
+    };
+    for (const [, files] of sourceLists) for (const file of files) enqueue(file);
+    for (const files of iosLists) for (const file of files) enqueue(file);
+    for (const file of skillAbsList) enqueue(file);
+    for (const files of workerLists) for (const file of files) enqueue(file);
+
+    const texts = await readFilesPooled(allFiles);
+    const textOf = (file) => texts[indexByFile.get(file)];
+
+    for (const [dir, files] of sourceLists) {
+      const entries = files.map((file) => {
+        const text = textOf(file);
+        fileTextCache.set(file, text);
+        return { file, text };
+      });
+      sourceCache.set(dir, entries);
+    }
+    for (const files of workerLists) {
+      for (const file of files) fileTextCache.set(file, textOf(file));
+    }
+    const swift = [];
+    const svg = [];
+    for (const files of iosLists) {
+      for (const file of files) {
+        if (file.endsWith(".swift")) swift.push({ file, text: textOf(file) });
+        else if (file.endsWith(".svg")) svg.push({ file, text: textOf(file) });
+      }
+    }
+    iosSourcesCache.set(root, { swift, svg });
+
+    return skillAbsList.map((abs) => ({
+      abs,
+      rel: path.relative(root, abs).split(path.sep).join("/"),
+      text: textOf(abs),
+    }));
+  })();
+
+  const trackedFilesPromise = (async () => {
+    try {
+      const { stdout } = await execFileAsync("git", ["ls-files", "docs", ".cursor/plans"], {
+        cwd: root,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      return stdout
+        .split(/\r?\n/)
+        .filter((rel) => Boolean(rel) && fs.existsSync(path.join(root, rel)));
+    } catch {
+      return null;
+    }
+  })();
+
+  const mergeBaseTasksPromise = (async () => {
+    const mergeBase = await resolveBaseRefAsync(root, null);
+    if (!mergeBase) {
+      return { mergeBase: null, migrationsOnMain: null, kvDbDiff: "", releaseCompatBefore: "" };
+    }
+    const hasKvDb = fs.existsSync(path.join(root, KV_DB_REL)) && fs.existsSync(path.join(root, RELEASE_COMPAT_REL));
+    const [migrationsOnMain, kvDbResult] = await Promise.all([
+      (async () => {
+        const { stdout } = await execFileAsync("git", ["ls-tree", "-rz", "--name-only", mergeBase, "--", "apps"], {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          windowsHide: true,
+        });
+        return new Set(stdout.split("\0").filter((file) => /^apps\/[^/]+\/migrations\/[^/]+\.sql$/.test(file)));
+      })(),
+      hasKvDb
+        ? (async () => {
+            let kvDbDiff = "";
+            try {
+              const { stdout } = await execFileAsync("git", ["diff", "--unified=0", mergeBase, "--", KV_DB_REL], {
+                cwd: root,
+                encoding: "utf8",
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              });
+              kvDbDiff = stdout;
+            } catch {
+              return { kvDbDiff: "", releaseCompatBefore: "" };
+            }
+            if (!kvDbDiff.trim()) return { kvDbDiff, releaseCompatBefore: "" };
+            let releaseCompatBefore = "";
+            try {
+              const { stdout } = await execFileAsync("git", ["show", `${mergeBase}:${RELEASE_COMPAT_REL}`], {
+                cwd: root,
+                encoding: "utf8",
+                windowsHide: true,
+              });
+              releaseCompatBefore = stdout;
+            } catch {
+              releaseCompatBefore = "";
+            }
+            return { kvDbDiff, releaseCompatBefore };
+          })()
+        : Promise.resolve({ kvDbDiff: "", releaseCompatBefore: "" }),
+    ]);
+    return { mergeBase, migrationsOnMain, ...kvDbResult };
+  })();
+
+  const underscoreErrorsPromise = checkUnderscoreFunctionsHaveCallersAsync(root);
+
+  const [skillFiles, trackedFiles, mergeBaseTasks, underscoreErrors] = await Promise.all([
+    filePrewarmPromise,
+    trackedFilesPromise,
+    mergeBaseTasksPromise,
+    underscoreErrorsPromise,
+  ]);
+
+  return {
+    trackedFiles,
+    prefetched: {
+      skillFiles,
+      ...mergeBaseTasks,
+      underscoreErrors,
+    },
+  };
 }
 
 const isDirectRun = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
 if (isDirectRun) {
   const enforceBudget = !process.argv.includes("--no-budget");
-  // When run in a git checkout, check only tracked files for work-artifact bans
-  // so local untracked scratch plans do not break local runs.
-  let trackedFiles = null;
-  try {
-    trackedFiles = execFileSync("git", ["ls-files", "docs", ".cursor/plans"], {
-      cwd: DEFAULT_ROOT,
-      encoding: "utf8",
-    })
-      .split(/\r?\n/)
-      .filter((rel) => Boolean(rel) && fs.existsSync(path.join(DEFAULT_ROOT, rel)));
-  } catch {
-    trackedFiles = null;
-  }
-  const errors = runRepoInvariantsCheck(DEFAULT_ROOT, { enforceBudget, trackedFiles });
+  const { trackedFiles, prefetched } = await prewarmForDirectRun(DEFAULT_ROOT);
+  const errors = runRepoInvariantsCheck(DEFAULT_ROOT, { enforceBudget, trackedFiles, prefetched });
   if (errors.length > 0) {
     console.error("Repository invariant check failed:");
     for (const err of errors) console.error(`- ${err}`);

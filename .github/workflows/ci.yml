@@ -371,6 +371,15 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
+      # Run generated-artifact checks once in shard 1 rather than via
+      # package.json pretest, so targeted local `npm --prefix apps/ade-cli run test -- <file>`
+      # invokes Vitest directly without spawning nested npm processes.
+      - name: "ade-cli: check tools manifest"
+        if: matrix.shard == 1
+        run: cd apps/ade-cli && npm run tools:manifest:check
+      - name: "ade-cli: check remote MCP app"
+        if: matrix.shard == 1
+        run: cd apps/ade-cli && npm run mcp-app:check
       - run: cd apps/ade-cli && npm test -- --shard=${{ matrix.shard }}/2
 
   # The five Cloudflare Workers in one job, with one step per check. Every

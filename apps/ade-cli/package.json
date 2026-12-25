@@ -28,8 +28,8 @@
     "mcp-app:build": "node ./scripts/generate-remote-mcp-app.mjs",
     "mcp-app:check": "node ./scripts/generate-remote-mcp-app.mjs --check",
     "typecheck": "node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit",
-    "pretest": "npm run tools:manifest:check && npm run mcp-app:check",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:ci": "npm run tools:manifest:check && npm run mcp-app:check && npm run test"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.354",

@@ -4,14 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  checkAccountAddressSource,
   checkAgentSkillFreshness,
   checkAppVersionReads,
   checkD1MigrationNumbers,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
+  checkIosNoAppStorage,
+  checkIosNoConfirmationDialogs,
+  checkIosSvgArcFlags,
   checkKvDbSchemaFingerprintCoverage,
+  checkNoSettingsFromProjectFolder,
   checkRendererWorkerErrorHandlers,
+  checkSettingsMap,
   checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
   checkPackagedAdeCliHelp,
@@ -430,6 +436,140 @@ describe("check-repo-invariants", () => {
       const errors = checkAppVersionReads(second);
       assert.equal(errors.length, bare.length);
       bare.forEach((_, index) => assert.ok(errors.some((e) => e.includes(`src/preload/bare${index}.ts`))));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags unauthorized account server env reads including comment-separated tokens", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write(
+        "apps/ade-cli/src/services/account/sharedAccountAuthService.ts",
+        "export const base = process.env.ADE_ACCOUNT_DIRECTORY_URL;\nexport const bad = projectRoot;\n",
+      );
+      write(
+        "apps/ade-cli/src/services/account/accountAuthService.ts",
+        "export const ok = process.env.CLERK_ISSUER;\n",
+      );
+      write(
+        "apps/ade-cli/src/commented.ts",
+        "// process.env.ADE_ACCOUNT_DIRECTORY_URL\n/* env?.CLERK_JWKS_URL */\nexport const clean = 1;\n",
+      );
+      write(
+        "apps/ade-cli/src/rogue1.ts",
+        "export const u = process.env/* comment */.ADE_ACCOUNT_DIRECTORY_URL;\n",
+      );
+      write(
+        "apps/desktop/src/main/rogue2.ts",
+        "export const id = env?.CLERK_OAUTH_CLIENT_ID;\n",
+      );
+      const errors = checkAccountAddressSource(dir);
+      assert.equal(errors.length, 3);
+      assert.ok(errors.some((e) => e.includes("sharedAccountAuthService.ts") && e.includes("projectRoot")));
+      assert.ok(errors.some((e) => e.includes("rogue1.ts")));
+      assert.ok(errors.some((e) => e.includes("rogue2.ts")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags project-folder settings reads while ignoring unrelated config references", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write("apps/desktop/src/main/clean.ts", 'export const p = path.join(homeDir, "other.yaml");\n');
+      write("apps/desktop/src/main/bad1.ts", 'export const a = path.join(adeDir, "local.yaml");\n');
+      write("apps/ade-cli/src/bad2.ts", 'export const b = `${root}/.daex/lane-template-secrets.json`;\n');
+      const errors = checkNoSettingsFromProjectFolder(dir);
+      assert.equal(errors.length, 2);
+      assert.ok(errors.some((e) => e.includes("bad1.ts:1:")));
+      assert.ok(errors.some((e) => e.includes("bad2.ts:1:")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates settings map pages, scopes, and rendered card anchors via shared renderer cache", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      const entries = Array.from({ length: 100 }, (_, i) => [
+        "  {",
+        `    id: "setting-${i}",`,
+        '    tab: "general",',
+        `    anchor: "${i === 99 ? "missing-anchor" : i === 98 ? "other-component-anchor" : `card-${i}`}",`,
+        '    scope: "app",',
+        '    group: "General",',
+        "  },",
+      ].join("\n"));
+      write(
+        "apps/desktop/src/shared/settingsManifest.ts",
+        `export const SETTINGS_TAB_IDS = [\n  "general",\n] as const;\nexport const SETTINGS_ENTRIES = [\n${entries.join("\n")}\n];\n`,
+      );
+      write(
+        "docs/features/onboarding-and-settings/settings-map.md",
+        "| `general` | General | `app` |\n",
+      );
+      write(
+        "apps/desktop/src/renderer/components/settings/GeneralPage.tsx",
+        Array.from({ length: 98 }, (_, i) => `const c${i} = "card-${i}";`).join("\n"),
+      );
+      // Anchor outside settings/ must still be discovered; browserMock must still be ignored.
+      write(
+        "apps/desktop/src/renderer/components/other/Widget.tsx",
+        'export const id = "other-component-anchor";\n',
+      );
+      write(
+        "apps/desktop/src/renderer/browserMock.ts",
+        'export const ignored = "missing-anchor";\n',
+      );
+      const errors = checkSettingsMap(dir);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /setting-99.*#missing-anchor/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("checks iOS confirmationDialog, @AppStorage, and SVG arc flags via shared iOS cache", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write("apps/ios/ADE/Clean.swift", "// @AppStorage(\"k\")\n// .confirmationDialog(\"x\")\nstruct Clean {}\n");
+      write("apps/ios/ADE/BadDialog.swift", "struct Bad { var body: some View { Text(\"x\").confirmationDialog(\"t\", isPresented: $a) {} } }\n");
+      write("apps/ios/ADEWidgets/BadStorage.swift", "struct W { @AppStorage(\"foo.bar\") var x = 1 }\n");
+      write("apps/ios/ADE/Icons/bad.svg", '<svg><path d="M0 0a1 1 0 012-3 1 1 0 012-3 1 1 0 012-3"/></svg>\n');
+      write("apps/ios/ADE/Icons/good.svg", '<svg><path d="M0 0a1 1 0 0 1 2-3 1 1 0 0 1 2-3 1 1 0 0 1 2-3"/></svg>\n');
+
+      const dialogErrors = checkIosNoConfirmationDialogs(dir);
+      assert.equal(dialogErrors.length, 1);
+      assert.match(dialogErrors[0], /BadDialog\.swift/);
+
+      const storageErrors = checkIosNoAppStorage(dir);
+      assert.equal(storageErrors.length, 1);
+      assert.match(storageErrors[0], /BadStorage\.swift/);
+
+      const svgErrors = checkIosSvgArcFlags(dir);
+      assert.equal(svgErrors.length, 1);
+      assert.match(svgErrors[0], /bad\.svg/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
