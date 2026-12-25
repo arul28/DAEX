@@ -4,7 +4,7 @@ import { CLOUD_MAC_PHASE_LABEL, cloudMacPhaseOf, type CloudMacPhase } from "../.
 import { CLOUD_MADE_BY_CHAT_METADATA, type CloudMachinesResult } from "../../../shared/adeCloud";
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { CLOUD_LANE_BRANCH_METADATA, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
-import { cloudRunnerDeleteSentence, laneRunnersDeleteWarning, withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
+import { cloudRunnerDeleteSentence, runnersDeleteWarning, withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import {
   buildCloudLaneActionCard,
@@ -394,8 +394,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
   const branchLine = (branch: string | null | undefined): string | undefined => (branch ? "Its branch on GitHub stays." : undefined);
 
   /** On the delete answer itself: what goes with the lane. No chats counted can also mean they couldn't be read. */
-  const goesLine = (lane: CloudLaneEntry): string =>
-    [`Its computer, ${lane.chats > 0 ? `files and ${plural(lane.chats, "saved chat")}` : "files and any saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
+  const goesLine = (lane: CloudLaneEntry, chatCount: number): string =>
+    [`Its computer, ${chatCount > 0 ? `files and ${plural(chatCount, "saved chat")}` : "files and any saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
 
   /** What a delete would lose, from the work check (no wake for an asleep computer saved at rest). */
   const workBody = (work: CloudLaneWorkState): string => {
@@ -450,10 +450,10 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
 
   /**
    * What a delete card says first: the computers these chats and CLI sessions borrowed, which go with them. Null when
-   * none were, or when the account's computers can't be read (the card then asks without it). A lane's card says so when
-   * not all its chats could be read.
+   * none were, or when the account's computers can't be read (the card then asks without it). The card for a lane or a
+   * computer says so when not all its chats could be read.
    */
-  const borrowedLead = async (subject: "chat" | "session" | "lane", { ids = [], laneId = null, chats, subagents = false, computerIds, computerKey = null, wholeComputer = false }: {
+  const borrowedLead = async (subject: "chat" | "session" | "lane" | "computer", { ids = [], laneId = null, chats, subagents = false, computerIds, computerKey = null, wholeComputer = false }: {
     /** The chat or CLI session this delete names, */
     ids?: readonly string[];
     /** or the lane it takes with its chats and sessions. */
@@ -513,7 +513,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         const livesOn = box.runnerChatInstanceIds ?? [];
         return livesOn.every((id) => on.has(id)) && (going.has(box.runnerChatId!) || (wholeComputer && livesOn.length > 0));
       }), subject);
-      return laneRunnersDeleteWarning(named, unread && subject === "lane");
+      return subject === "lane" || subject === "computer" ? runnersDeleteWarning(named, unread, subject) : named;
     } catch (error) {
       logger.warn?.("cloud.delete_card_borrowed_read_failed", { error: getErrorMessage(error) });
       return null;
@@ -522,9 +522,10 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
 
   /** The same for a cloud computer deleted with everything on it: its lane's chats, and any other it saved. No `instanceId`: it went before. */
   const borrowedLeadOfComputer = (
+    subject: "lane" | "computer",
     computer: { instanceId?: string; machineKey: string | null; laneId: string | null },
     chats: () => Promise<SavedChatsRead> = readChats,
-  ): Promise<string | null> => borrowedLead("lane", {
+  ): Promise<string | null> => borrowedLead(subject, {
     chats,
     laneId: computer.laneId,
     computerIds: [computer.instanceId],
@@ -652,18 +653,19 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const approval = readApproval(args);
       if (args.keepChats === true) throw new AdeExpectedError(LANE_DELETE_KEEP_CHATS_GONE, "user");
       const { lane, chatRows, keptIds, chatsComplete } = await resolveLane(text(args, "lane"), { write: true });
+      // 0: the card gives no count, when not all chats were read.
+      const chatCount = chatsComplete ? lane.chats : 0;
       const account = deps.account();
       if (!lane.computer) {
         // The lane's chats are all that is left of it: deleting the lane deletes them (the server does it with its record).
         const saved = lane.backup ? ` and the work ${BRAND.NAME} saved for it (${workLine({ ahead: lane.backup.commits, dirty: lane.backup.files > 0, files: lane.backup.files })})` : "";
-        const counted = chatsComplete && lane.chats > 0;
         await deps.approve(approval, {
           action: "delete",
           title: `Delete lane "${lane.name}"`,
           question: `Delete ${lane.name}?`,
           body: async () => withBorrowedLead(
-            await borrowedLeadOfComputer({ machineKey: null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete })),
-            `The lane's ${counted ? plural(lane.chats, "saved chat") : "saved chats"}${saved} ${counted && lane.chats === 1 && !saved ? "goes" : "go"} for good. Its computer is already gone.`,
+            await borrowedLeadOfComputer("lane", { machineKey: null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete })),
+            `The lane's ${chatCount > 0 ? plural(chatCount, "saved chat") : "saved chats"}${saved} ${chatCount === 1 && !saved ? "goes" : "go"} for good. Its computer is already gone.`,
           ),
           confirm: "Delete lane",
           confirmDetail: branchLine(lane.branch),
@@ -715,7 +717,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         question: `Delete ${lane.name}?`,
         // The work check. What goes is on the answer.
         body: async () => {
-          const lead = borrowedLeadOfComputer({ instanceId, machineKey: lane.computer?.machineKey ?? null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete }));
+          const lead = borrowedLeadOfComputer("lane", { instanceId, machineKey: lane.computer?.machineKey ?? null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete }));
           work = await account.workState({ instanceId, instance });
           // Work not checked (a stopped Mac, a check that failed): what the account saved of the lane, which goes with it.
           const saved = work.unpushed === null && lane.backup
@@ -726,7 +728,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           return [await lead, workBody(work), saved].filter(Boolean).join("\n");
         },
         confirm: "Delete lane",
-        confirmDetail: goesLine(lane),
+        confirmDetail: goesLine(lane, chatCount),
         alternative: {
           label: "Keep for later",
           detail: "Pushes its work to GitHub and removes only the computer.",

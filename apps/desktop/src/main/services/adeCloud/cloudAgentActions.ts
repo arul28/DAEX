@@ -1776,7 +1776,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
         body: async () => withBorrowedLead(
-          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer({ instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
           `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
         ),
         confirm: "Delete it",

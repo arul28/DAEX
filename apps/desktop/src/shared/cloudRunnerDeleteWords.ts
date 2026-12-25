@@ -52,10 +52,10 @@ export function cloudRunnerDeleteSentence(
   return `This also deletes ${what} ${by}. Anything saved only on them is gone.`;
 }
 
-/** The same for a lane when not all its saved chats could be read (`unread`): one that nobody read can have borrowed another. */
-export function laneRunnersDeleteWarning(named: string | null, unread: boolean): string | null {
+/** The same for a lane or a computer when not all its saved chats could be read (`unread`): one that nobody read can have borrowed another. */
+export function runnersDeleteWarning(named: string | null, unread: boolean, subject: "lane" | "computer"): string | null {
   if (!unread) return named;
-  const rest = `${BRAND.NAME} couldn't read all of this lane's chats. If ${named ? "another" : "one"} of them borrowed a ${BRAND.CLOUD_NAME} computer, that computer is deleted too.`;
+  const rest = `${BRAND.NAME} couldn't read all of this ${subject}'s chats. If ${named ? "another" : "one"} of them borrowed a ${BRAND.CLOUD_NAME} computer, that computer is deleted too.`;
   return named ? `${named} ${rest}` : rest;
 }
 
