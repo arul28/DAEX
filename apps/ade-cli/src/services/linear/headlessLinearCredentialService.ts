@@ -75,8 +75,12 @@ export function createHeadlessLinearCredentialService(args: {
    */
   const tokenClientIdKey = "linear.tokenClientId.v1";
   let tokenOverride: string | null = null;
-  /** The stored token that the one in memory replaces, when the store refused the change. */
-  let unreplacedToken: string | null = null;
+  /**
+   * The stored token that the one in memory replaces, when the store refused
+   * the change. `undefined`: the store could not be read then, so it is the
+   * first token that the store shows again.
+   */
+  let unreplacedToken: string | null | undefined = null;
   let tokenDecryptionFailed = false;
 
   const readCredential = (key: string): string | null => {
@@ -108,7 +112,9 @@ export function createHeadlessLinearCredentialService(args: {
     write: () => void = () => writeCredential(tokenKey, token),
   ): void => {
     tokenOverride = token;
-    unreplacedToken = readCredential(tokenKey);
+    const stored = readCredential(tokenKey);
+    const unreadable = tokenDecryptionFailed || credentialStore.getLastReadState() === "unreadable";
+    unreplacedToken = unreadable ? undefined : stored;
     write();
     unreplacedToken = null;
   };
@@ -253,6 +259,7 @@ export function createHeadlessLinearCredentialService(args: {
    */
   const syncStoredCredential = (): LinearAccountCredential | null => {
     const stored = readStoredCredential();
+    if (stored && unreplacedToken === undefined) unreplacedToken = stored.token;
     if (stored && tokenOverride !== null && stored.token !== unreplacedToken) tokenOverride = stored.token;
     return stored;
   };
