@@ -14,7 +14,12 @@
  * The lockfiles do not change: the next `npm ci` or `npm install` puts
  * everything back, and running this again takes it away again. A hard link is
  * safe because nothing writes into these files: npm and OpenCode's postinstall
- * unlink a file before they write it, and so do this repository's scripts.
+ * unlink a file before they write it, and scripts/ci/slim-core-node-modules.sh
+ * renames a new file over it.
+ *
+ * Run it after an `npm ci`, not in a lane template that copies node_modules
+ * from another checkout: DAEX records those copies for reuse as it makes them,
+ * and a later change to one stops the reuse.
  *
  *   node scripts/slim-dev-node-modules.mjs
  *
@@ -81,7 +86,9 @@ export function reasonToKeepAll({
   const releaseVariable = RELEASE_ENV.find((name) => env[name] && env[name] !== "false" && env[name] !== "0");
   if (releaseVariable) return `${releaseVariable} is set (CI and release jobs keep every package)`;
   if (env.DAEX_KEEP_ALL_AGENT_BINARIES === "1") return "DAEX_KEEP_ALL_AGENT_BINARIES=1";
-  if (["os", "cpu", "libc"].some((name) => env[`npm_config_${name}`])) return "npm is set to install for another platform";
+  // npm reads these names in any case.
+  const npmVariable = Object.keys(env).find((name) => /^npm_config_(?:os|cpu|libc)$/i.test(name) && env[name]);
+  if (npmVariable) return `${npmVariable} is set (npm installs for another platform)`;
   return null;
 }
 

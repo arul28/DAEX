@@ -71,9 +71,10 @@ for (const target of targets) {
 }
 
 // Drops the agent CLI builds this computer cannot use (Linux x64 dev installs
-// only). It must finish before DAEX records the lane's node_modules for reuse,
-// which it does after the last setup step. Never a reason to fail an install.
-if (!passthrough.some((arg) => /^--(?:os|cpu|libc)\b/.test(arg))) {
+// only). The next `npm install` puts them back, so this runs each time. Never a
+// reason to fail an install, and never after one that installed nothing here or
+// installed for another platform.
+if (!passthrough.some((arg) => /^--(?:os|cpu|libc|dry-run|package-lock-only)(?:=|$)/.test(arg))) {
   try {
     slimDevNodeModules({ repoRoot });
   } catch (error) {

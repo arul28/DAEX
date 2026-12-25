@@ -119,16 +119,25 @@ function npmFieldExcludes(list, value) {
 }
 
 /**
- * The only packages this archive may go without:
- * - an agent CLI in `RUNTIME_FETCHED_TOOL_PACKAGES`, which it never carries;
+ * Optional speed-ups that npm drops when it cannot compile them, on any
+ * platform. `ssh2` (desktop only) runs without `cpu-features`.
+ */
+const OPTIONAL_ACCELERATORS = new Set(["cpu-features"]);
+
+/**
+ * The only packages a build may go without:
+ * - an agent CLI in `RUNTIME_FETCHED_TOOL_PACKAGES`, which no build carries;
+ * - an optional package in `OPTIONAL_ACCELERATORS`;
  * - an optional package that the lockfile limits to another os, cpu or libc
- *   than the target's (the published Linux runtime is glibc).
+ *   than the target's (the published Linux builds are glibc).
  * Any other package that is not installed would be missing on the machine that
- * runs the archive, so it fails the build.
+ * runs the build, so it fails.
  */
 function mayBeMissing(packageName, lockEntry, target) {
   if (RUNTIME_FETCHED_TOOL_PACKAGES.has(packageName)) return true;
-  if (!lockEntry?.optional) return false;
+  // npm writes `devOptional` for a package that only dev and optional ones need.
+  if (!lockEntry?.optional && !lockEntry?.devOptional) return false;
+  if (OPTIONAL_ACCELERATORS.has(packageName)) return true;
   const { platform, arch } = targetParts(target);
   return npmFieldExcludes(lockEntry.os, platform)
     || npmFieldExcludes(lockEntry.cpu, arch)
@@ -206,17 +215,21 @@ async function installCrossTargetPackage(packageName, target) {
 }
 
 /**
- * The top-level packages the archive ships for `target`: this package's
- * production dependencies and everything they need. A nested package ships
- * inside the package that holds it, so only its own dependencies are followed.
+ * The top-level packages the app at `root` ships for `target`: its production
+ * dependencies and everything they need. A nested package ships inside the
+ * package that holds it, so only its own dependencies are followed. Throws,
+ * naming each one, when a package `target` needs is not installed. For a
+ * target other than this computer's, ade-cli's missing platform packages are
+ * downloaded first; `root` elsewhere (the desktop app) is only checked.
  */
 async function collectRuntimePackages(target, root = packageRoot) {
   const rootManifest = await readJson(path.join(root, "package.json"));
   const lock = await readJson(path.join(root, "package-lock.json"));
-  const crossTarget = target !== currentTarget();
+  const installMissing = root === packageRoot && target !== currentTarget();
+  const appName = path.relative(path.join(packageRoot, "..", ".."), root).split(path.sep).join("/");
   const platformCursorPackage = `@cursor/sdk-${target}`;
   const queue = [...Object.keys(rootManifest.dependencies ?? {}), platformCursorPackage]
-    .map((packageName) => ({ packageName, issuerDir: root, neededBy: "apps/ade-cli" }));
+    .map((packageName) => ({ packageName, issuerDir: root, neededBy: appName }));
   const visited = new Set();
   const packages = [];
   const missing = new Map();
@@ -227,7 +240,7 @@ async function collectRuntimePackages(target, root = packageRoot) {
     if (isOpenCodePlatformPackage(packageName)) continue;
     if (isPackageForOtherTarget(packageName, target)) continue;
     let directory = await resolveInstalledPackage(packageName, issuerDir, root);
-    if (!directory && crossTarget && await installCrossTargetPackage(packageName, target)) {
+    if (!directory && installMissing && await installCrossTargetPackage(packageName, target)) {
       directory = await resolveInstalledPackage(packageName, issuerDir, root);
     }
     if (!directory) {
@@ -248,9 +261,9 @@ async function collectRuntimePackages(target, root = packageRoot) {
 
   if (missing.size > 0) {
     throw new Error(
-      `${missing.size} package(s) the ${target} runtime needs are not installed:\n` +
+      `${missing.size} package(s) ${appName} needs for ${target} are not installed:\n` +
         [...missing].map(([packageName, neededBy]) => `  - ${packageName} (needed by ${neededBy})\n`).join("") +
-        "Run `npm ci` in apps/ade-cli. The archive may only go without a package that package-lock.json marks " +
+        `Run \`npm ci\` in ${appName}. A build may only go without a package that package-lock.json marks ` +
         "optional and limits to another os, cpu or libc.",
     );
   }
@@ -627,6 +640,7 @@ export {
   copyCrsqliteExtension,
   crsqliteExtensionFileName,
   currentTarget,
+  validateTarget,
 };
 
 if (import.meta.url === pathToFileURL(path.resolve(process.argv[1] ?? "")).href) {

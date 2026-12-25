@@ -5,10 +5,6 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
-import runtimeBinaryPermissions from "./runtimeBinaryPermissions.cjs";
-
-const { replaceFile } = runtimeBinaryPermissions;
-
 const execFileAsync = promisify(execFile);
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -192,7 +188,6 @@ async function seedCpuFeaturesDarwinAddons() {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ade-cpu-features-"));
   const backupPath = path.join(tempDir, "cpufeatures.node");
   await fs.copyFile(addonPath, backupPath);
-  const addonMode = (await fs.stat(addonPath)).mode & 0o777;
 
   const archTargets = [
     { npmArch: "x64", lipoArch: "x86_64", targetName: "darwin-x64" },
@@ -210,9 +205,7 @@ async function seedCpuFeaturesDarwinAddons() {
       console.log(`[release:mac] Seeded ${target.targetName} cpu-features native addon: ${path.relative(appDir, preparedPath)}`);
     }
   } finally {
-    // A failed rebuild leaves no addon, and can leave no build folder either.
-    await fs.mkdir(path.dirname(addonPath), { recursive: true });
-    replaceFile(addonPath, await fs.readFile(backupPath), addonMode);
+    await fs.copyFile(backupPath, addonPath);
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 }

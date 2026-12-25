@@ -67,10 +67,15 @@ download's exit code if they cannot.
 On glibc Linux x64, `setup` then runs `scripts/slim-dev-node-modules.mjs`. It
 removes the OpenCode and Copilot builds this computer cannot be using (musl, and
 no-AVX2) and hard-links the remaining agent CLI binaries between `apps/desktop`
-and `apps/ade-cli`, about 3.2 GB in all. The lockfiles do not change. An
-`npm ci` in one app puts its packages back, so run the script again after it. It
-does nothing in CI, in release builds, on other systems, or with
-`DAEX_KEEP_ALL_AGENT_BINARIES=1`.
+and `apps/ade-cli`, about 3.2 GB in all. The lockfiles do not change. The next
+`npm ci` or `npm install` in an app puts its packages back, so run the script
+again after it. It does nothing in CI, in release builds, on other systems, or
+with `DAEX_KEEP_ALL_AGENT_BINARIES=1`.
+
+A lane template that runs `npm ci` can run the script as its last command. Do
+not add it to a template that copies `node_modules` from another checkout: DAEX
+records those copies for its spare lanes as it makes them, before the setup
+commands, and a later change makes it discard them.
 
 Use Node 24 (the version in `.nvmrc`). CI and release builds use it too. The
 `daex` CLI itself runs on Node 22.13 or newer; before 24.14 it ignores

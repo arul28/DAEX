@@ -42,7 +42,12 @@ for app in apps/desktop apps/ade-cli; do
       stub="$bin_file.slim-stub"
       printf '#!/bin/sh\nexit 1\n' > "$stub"
       if [ -x "$bin_file" ]; then chmod +x "$stub"; fi
-      mv -f "$stub" "$bin_file"
+      # On Windows a virus scanner can hold the file for a moment.
+      for attempt in 1 2 3 4 5; do
+        mv -f "$stub" "$bin_file" && break
+        [ "$attempt" -lt 5 ] || exit 1
+        sleep "$attempt"
+      done
       stubbed=$((stubbed + 1))
     done < <(find "$root" -type f -size +5M -print0)
   done

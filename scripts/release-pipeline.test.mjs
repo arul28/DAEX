@@ -1177,7 +1177,7 @@ test("only a dev install on glibc Linux x64 drops agent CLI builds, and never th
     { env: { CI: "true" } },
     { env: { ADE_RELEASE_TAG: "v1.2.3" } },
     { env: { ADE_PACKAGE_CHANNEL: "beta" } },
-    { env: { npm_config_libc: "musl" } },
+    { env: { NPM_CONFIG_LIBC: "musl" } },
   ]) assert.notEqual(reasonToKeepAll({ ...dev, ...change }), null, JSON.stringify(change));
 
   const repoRoot = tempDir("ade-slim-");
