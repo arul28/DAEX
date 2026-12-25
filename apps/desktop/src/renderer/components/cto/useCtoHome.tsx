@@ -3,10 +3,11 @@ import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
+import { captureError } from "../../../shared/sentry/capture";
 import { originUrlForBinding } from "../lanes/laneMachines";
+import { localOriginOf } from "../projects/accountProjectCopies";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
 import { rememberCtoHomeResolution } from "../../state/ctoHome";
-import { arePathsEqual } from "../../lib/pathUtils";
 import { useActiveRepositoryCopies } from "../../state/repositoryScope";
 import { pickCtoCheckout } from "../../../shared/crossMachineHandoff";
 import { machineIdOfSlot } from "../../../shared/machineIdentity";
@@ -67,7 +68,7 @@ type StoredState = {
   localOnly: boolean;
 };
 
-/** The repo origin for the tab, found from the binding stamp or the recents list. */
+/** The repo origin for the tab, found from the binding stamp, or this computer's folders. */
 function useRepoOrigin(binding: OpenProjectBinding | null): { loaded: boolean; origin: string | null } {
   const [state, setState] = useState<{ key: string | null; origin: string | null } | null>(null);
   const bindingKey = binding?.key ?? null;
@@ -82,14 +83,14 @@ function useRepoOrigin(binding: OpenProjectBinding | null): { loaded: boolean; o
       let origin: string | null = null;
       try {
         if (binding.kind === "local") {
-          const recents = await window.ade?.project?.listRecent?.();
-          origin = recents?.find((project) => arePathsEqual(project.rootPath, binding.rootPath))?.gitOriginUrl ?? null;
+          origin = await localOriginOf(binding.rootPath);
         } else {
           const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.();
           const connection = snapshot?.connections.find((entry) => entry.target.id === binding.targetId);
           origin = connection?.projects?.find((project) => project.projectId === binding.projectId)?.gitOriginUrl ?? null;
         }
-      } catch {
+      } catch (error: unknown) {
+        captureError(error, { fingerprint: ["cto-home", "repo-origin-read"], level: "warning", handled: true });
         origin = null;
       }
       if (!cancelled) setState({ key: bindingKey, origin });

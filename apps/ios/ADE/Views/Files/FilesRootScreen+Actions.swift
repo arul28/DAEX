@@ -28,10 +28,11 @@ extension FilesRootContent {
   /// waits for it.
   var canUseLiveFileActions: Bool {
     if let workspace = selectedWorkspace, workspace.machineName != nil {
-      if let parsed = workParseRemoteLaneId(workspace.id) {
+      guard let parsed = workParseRemoteLaneId(workspace.id) else { return true }
+      // The open computer's other checkout answers over the open link.
+      if parsed.machineKey != syncService.focusedMachineKey {
         return syncService.machineFleet?.isLive(parsed.machineKey) == true
       }
-      return true
     }
     return inputs.connectionState == .connected && inputs.projectHostIsLive
   }
@@ -134,14 +135,17 @@ extension FilesRootContent {
     if let remote {
       let repos = workspaceRepos()
       var answers = remote
-      for repo in repos where answers[repo.machineKey] == nil {
+      var listed: [String] = []
+      for repo in repos where !listed.contains(repo.machineKey) {
+        listed.append(repo.machineKey)
         // Dropped before it was asked here: its lanes as it last sent them.
-        guard syncService.machineFleet?.machine(for: repo.machineKey)?.answeredRecently() == true,
+        guard answers[repo.machineKey] == nil,
+          syncService.machineFleet?.machine(for: repo.machineKey)?.answeredRecently() == true,
           !shown.remoteLanes.contains(where: { $0.machineKey == repo.machineKey })
         else { continue }
-        answers[repo.machineKey] = filesRosterLanes(repo)
+        answers[repo.machineKey] = repos.filter { $0.machineKey == repo.machineKey }.flatMap(filesRosterLanes)
       }
-      shown.takeRemote(answers, listed: repos.map(\.machineKey), inUse: browser.workspacesInUse)
+      shown.takeRemote(answers, listed: listed, inUse: browser.workspacesInUse)
     }
     shown.merge()
     if final { shown.hasLoadedWorkspaces = true }
@@ -166,10 +170,11 @@ extension FilesRootContent {
 
   /// The other computers whose lanes stay listed without an answer: for a day
   /// after they last sent something (`answeredRecently`). DAEX Cloud computers
-  /// only while they are awake: see `cloudLanesAtRest`.
+  /// only while they are awake: see `cloudLanesAtRest`. The open computer's
+  /// other checkouts stay as its own lanes do.
   @MainActor
   private func workspaceRepos() -> [WorkRemoteMachineRepo] {
-    syncService.remoteReposForActiveProject().filter { repo in
+    syncService.focusedMachineOtherCheckouts() + syncService.remoteReposForActiveProject().filter { repo in
       guard let machine = syncService.machineFleet?.machine(for: repo.machineKey) else { return false }
       if machine.isCloud { return isAwakeCloudMachine(repo.machineKey) }
       return machine.listsWork || machine.answeredRecently()
@@ -309,15 +314,18 @@ private func filesRosterLanes(_ repo: WorkRemoteMachineRepo) -> [FilesRemoteLane
   }
 }
 
-/// This project's lanes on the other live machines, by machine. A machine that
-/// is not live, or whose read failed, is not in it.
+/// This project's lanes in its other checkouts on every live machine, by
+/// machine. A machine that is not live, or whose reads all failed, is not in it.
+/// With several checkouts on one, a read that failed gives its roster's lanes.
 @MainActor
 func filesRemoteMachineLanes(syncService: SyncService) async -> [String: [FilesRemoteLane]] {
-  let repos = syncService.listedRemoteReposForActiveProject().filter { repo in
-    syncService.machineFleet?.isLive(repo.machineKey) == true
-  }
+  let focusedLive = syncService.focusedMachineKey.map(syncService.isFocusedAndLive) == true
+  let repos = (focusedLive ? syncService.focusedMachineOtherCheckouts() : [])
+    + syncService.listedRemoteReposForActiveProject().filter { repo in
+      syncService.machineFleet?.isLive(repo.machineKey) == true
+    }
   guard !repos.isEmpty else { return [:] }
-  var answers: [String: [FilesRemoteLane]] = [:]
+  var read: [String: [FilesRemoteLane]] = [:]
   await withTaskGroup(of: (WorkRemoteMachineRepo, [LaneListSnapshot]?).self) { group in
     for repo in repos {
       group.addTask { @MainActor in
@@ -329,10 +337,13 @@ func filesRemoteMachineLanes(syncService: SyncService) async -> [String: [FilesR
       }
     }
     for await (repo, snapshots) in group {
-      answers[repo.machineKey] = snapshots?.map(\.lane).filter { $0.archivedAt == nil }.map {
+      read[repo.id] = snapshots?.map(\.lane).filter { $0.archivedAt == nil }.map {
         FilesRemoteLane(lane: $0, machineName: repo.machineName)
       }
     }
   }
-  return answers
+  return Dictionary(grouping: repos, by: \.machineKey).compactMapValues { checkouts in
+    guard checkouts.contains(where: { read[$0.id] != nil }) else { return nil }
+    return checkouts.flatMap { read[$0.id] ?? filesRosterLanes($0) }
+  }
 }

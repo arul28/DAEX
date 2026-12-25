@@ -29,7 +29,7 @@ struct RecentlyDeletedChatSheet: View {
   }
 
   private var source: WorkImportSource {
-    WorkImportSource(machineKey: machine.isFocused ? nil : machine.id, markedProjectId: machine.projectId, rootPath: machine.rootPath)
+    WorkImportSource(machineKey: machine.machineKey, markedProjectId: machine.projectId, rootPath: machine.rootPath)
   }
 
   var body: some View {
@@ -238,7 +238,7 @@ struct RecentlyDeletedChatSheet: View {
   // MARK: Lanes of the chat's machine
 
   /// The lanes a chat whose lane is gone can reopen into: open lanes of the
-  /// chat's own machine, never another one's. Another machine's come back
+  /// chat's own checkout, never another one's. Another machine's come back
   /// with its machine in their ids, so the reopen routes there.
   @MainActor
   private func loadLanes() async {
@@ -251,12 +251,12 @@ struct RecentlyDeletedChatSheet: View {
           next.removeAll { $0.laneType == "primary" }
         }
       } else {
-        let repo = try syncService.requireRemoteLaneRepo(machineKey: machine.id)
+        let repo = try syncService.requireCheckout(markedProjectId: machine.projectId)
         let snapshots = try await syncService.fetchRemoteLaneSnapshots(
           repo: repo,
           timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
         )
-        next = laneSnapshotsWithoutCloudMainCheckout(snapshots, machineKey: machine.id, sync: syncService).map(\.lane)
+        next = laneSnapshotsWithoutCloudMainCheckout(snapshots, machineKey: repo.machineKey, sync: syncService).map(\.lane)
       }
       next = next.filter { $0.archivedAt == nil }
       lanes = next

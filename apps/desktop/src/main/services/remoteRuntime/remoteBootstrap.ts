@@ -2171,6 +2171,13 @@ export function coerceProjectIcon(value: unknown): ProjectIcon | null {
   return { dataUrl, sourcePath, mimeType };
 }
 
+function coerceWorktreeParent(value: unknown): RemoteRuntimeProjectRecord["worktreeOf"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { rootPath, displayName } = value as Record<string, unknown>;
+  if (typeof rootPath !== "string" || !rootPath) return undefined;
+  return { rootPath, displayName: typeof displayName === "string" ? displayName : path.basename(rootPath) };
+}
+
 export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry) => {
@@ -2179,6 +2186,7 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
     const projectId = typeof record.projectId === "string" ? record.projectId : "";
     const rootPath = typeof record.rootPath === "string" ? record.rootPath : "";
     if (!projectId || !rootPath) return [];
+    const worktreeOf = coerceWorktreeParent(record.worktreeOf);
     return [{
       projectId,
       rootPath,
@@ -2199,6 +2207,7 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
           ? record.registrationSource
           : undefined,
       ...(typeof record.exists === "boolean" ? { exists: record.exists } : {}),
+      ...(worktreeOf ? { worktreeOf } : {}),
       ...(record.isMain === true ? { isMain: true } : {}),
       ...(record.holdsCto === true ? { holdsCto: true } : {}),
       ...(typeof record.accountProjectId === "string" && ACCOUNT_PROJECT_ID_PATTERN.test(record.accountProjectId)

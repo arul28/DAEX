@@ -1235,9 +1235,16 @@ struct WorkNewChatScreen: View {
     return options.first { $0.machineKey == selectedMachineKey } ?? options[0]
   }
 
-  /// The chosen machine's checkout of the focused repository (nil = primary).
+  /// The chosen machine's checkout of the focused repository (nil = primary):
+  /// the one that holds the picked lane, else the main one.
   var selectedRemoteRepo: WorkRemoteMachineRepo? {
-    selectedMachineKey.flatMap { syncService.remoteLaneRepo(machineKey: $0) }
+    selectedMachineKey.flatMap(remoteRepo(machineKey:))
+  }
+
+  private func remoteRepo(machineKey: String) -> WorkRemoteMachineRepo? {
+    workParseRemoteLaneId(selectedLaneId)?.machineKey == machineKey
+      ? syncService.remoteLaneRepo(laneId: selectedLaneId)
+      : syncService.remoteLaneRepo(machineKey: machineKey)
   }
 
   /// ADE Cloud takes files through the account server, so it needs no
@@ -2248,7 +2255,7 @@ struct WorkNewChatScreen: View {
     // A machine that is not connected is connected now (reading its lanes never wakes a cloud computer).
     let live = await machineFleet.connect(machineKey: key, wake: false)
     guard isCurrent() else { return }
-    guard let repo = syncService.remoteLaneRepo(machineKey: key) else {
+    guard let repo = remoteRepo(machineKey: key) else {
       errorMessage = "That machine has no checkout of this project."
       return
     }

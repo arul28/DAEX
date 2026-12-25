@@ -2,9 +2,11 @@ import { useAccountProjectList } from "../../state/accountProjectListStore";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { LaneSummary, OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { captureError } from "../../../shared/sentry/capture";
 import { useAppStore } from "../../state/appStore";
 import { buildAllMachineLanes } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { useLiveThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import {
   canCreateLaneOnMachine,
   deriveLaneMachineOptions,
@@ -64,7 +66,14 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
   /** The machine the user picked; "" until they pick one. */
   const [pickedMachineId, setPickedMachineId] = useState<string>("");
   /** This computer's checkouts with their origins, read while the dialog is open. */
-  const [localProjects, setLocalProjects] = useState<RecentProjectSummary[] | undefined>(undefined);
+  const [localRecents, setLocalRecents] = useState<readonly RecentProjectSummary[] | undefined>(undefined);
+  /** The folders the brain registers that the recents miss are checkouts too. */
+  const localCatalog = useLiveThisComputerCatalog(open);
+  const localProjects = useMemo(
+    () => localRecents && withCatalogFolders(localRecents, localCatalog)
+      .filter((candidate) => candidate.kind !== "remote" && candidate.exists !== false),
+    [localCatalog, localRecents],
+  );
   /** This computer's checkouts have been read (or cannot be), so the machine list is final. */
   const [localProjectsSettled, setLocalProjectsSettled] = useState(false);
 
@@ -73,7 +82,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
     if (open) return;
     setPickedMachineId("");
     // A reopen reads them again; the old list must not match machines first.
-    setLocalProjects(undefined);
+    setLocalRecents(undefined);
     setLocalProjectsSettled(false);
   }, [open]);
 
@@ -117,13 +126,11 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
       .then((projects) => {
         if (cancelled) return;
         rememberProjectOriginSummaries(projects, { replace: true });
-        setLocalProjects(projects.filter(
-          (candidate) => candidate.kind !== "remote" && candidate.exists !== false,
-        ));
+        setLocalRecents(projects);
       })
       .catch((error: unknown) => {
         // Origins then fall back to what the binding and snapshot carry.
-        console.warn("[useLaneMachineChoice] listRecent failed", error);
+        captureError(error, { fingerprint: ["lane-machine-choice", "recent-projects-read"], level: "warning", handled: true });
       })
       .finally(() => {
         if (!cancelled) setLocalProjectsSettled(true);

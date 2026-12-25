@@ -697,7 +697,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       routedRemoteMachineKey: nil,
       remoteChatMachineKey: nil,
       isRemoteMachineChat: false,
-      isRemoteMachineChatOfOpenProject: false,
+      isOtherCheckoutChatOfOpenProject: false,
       chatMachineName: "Studio",
       threadKey: ChatThreadKey(machineKey: "mac-1", sessionId: "open-chat", scope: .project("p1")),
       botChatActive: false,

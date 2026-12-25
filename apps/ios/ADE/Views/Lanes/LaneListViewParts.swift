@@ -157,8 +157,9 @@ extension LanesTabView {
       // The focused machine's rows keep their saved data and stay open while
       // its link reconnects.
       focused: LaneMachineChip(name: focusedMachineName, isLive: true),
+      focusedMachineKey: syncService.focusedMachineKey,
       byMachineKey: Dictionary(
-        remoteLanes.machines.map { machine in
+        remoteLanes.otherMachines.map { machine in
           (machine.machineKey, LaneMachineChip(
             name: machine.name, isLive: machine.isLive, isCloud: machine.isCloud, rowState: machine.rowState
           ))
@@ -171,7 +172,7 @@ extension LanesTabView {
   /// Each computer that is dialed again says so once, on its first shown row.
   private var laneReconnectNotes: [String: LaneReconnectNote] {
     var waiting: [String: LaneReconnectNote] = [:]
-    for machine in remoteLanes.machines where machine.rowState != .connected {
+    for machine in remoteLanes.otherMachines where machine.rowState != .connected {
       waiting[machine.machineKey] = LaneReconnectNote(updatedAt: machine.lastUpdateAt)
     }
     guard !waiting.isEmpty else { return [:] }
@@ -255,7 +256,7 @@ extension LanesTabView {
             machineFilter = machineFilter == .focused ? .all : .focused
           }
         }
-        ForEach(remoteLanes.machines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
+        ForEach(remoteLanes.otherMachines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
           LaneMachineFilterChip(
             title: machine.name,
             symbol: machineSymbol(machineKey: machine.machineKey, name: machine.name),
@@ -290,7 +291,7 @@ extension LanesTabView {
 
   /// "Show only <machine>" for a lane's machine, from its long-press menu.
   func showOnlyMachine(ofLaneId laneId: String) {
-    if let remote = workParseRemoteLaneId(laneId) {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != syncService.focusedMachineKey {
       machineFilter = .machine(syncService.isCloudFleetKey(remote.machineKey) ? ADECloudMachine.id : remote.machineKey)
     } else if syncService.isCloudFleetKey(syncService.focusedMachineKey) {
       machineFilter = .machine(ADECloudMachine.id)
