@@ -1681,7 +1681,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const planDiskLimitGb = isMove || size.type === "mac" ? null : accountDiskLimitOf(account);
   const startsWithin = { diskMaxGb: planDiskLimitGb == null ? size.diskMaxGb : Math.min(size.diskMaxGb, planDiskLimitGb - await planDiskGb(env, userId)) };
   let diskGb = size.type === "mac" ? size.diskMaxGb : setupStartDiskGb(startsWithin, extras.setupDiskGb);
-  const repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= startsWithin.diskMaxGb
+  let repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= startsWithin.diskMaxGb
     ? extras.repoSnapshot
     : null;
   if (repoSnapshot) {
@@ -1743,7 +1743,15 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, replacesDisk, serverMove: isMove && !extras.clientRequest, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
+  const reserve = () => reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, replacesDisk, serverMove: isMove && !extras.clientRequest, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
+  let reservation = await reserve();
+  if (!reservation.ok && "refusal" in reservation && reservation.refusal === "plan_disk" && !isMove && diskGb > DISK_ON_CREATE_GB) {
+    // Another request took some of the room since it was read: no head start, rather than no computer.
+    diskGb = DISK_ON_CREATE_GB;
+    repoSnapshot = null;
+    recordedTemplateVersion = templateVersion;
+    reservation = await reserve();
+  }
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now, waitUntil) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -2175,10 +2183,12 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     const since = await ownedComputer(env, computer.user_id, computer.instance_id);
     if (!since) return notFound();
     if ((since.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return computerDeleting(since);
-    const busy = await inJob() ?? (since.disk_reserved_at != null ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : null);
+    const busy = await inJob();
     if (busy) return busy;
+    // Before the resize on its way: waiting for that one makes no room.
     const overDisk = addsDisk ? await planDiskRefusal(env, account, nextDisk, computer.instance_id) : null;
-    return overDisk ? refuse(overDisk) : diskChanged();
+    if (overDisk) return refuse(overDisk);
+    return since.disk_reserved_at != null ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : diskChanged();
   }
 
   const resize: { cpu: number; memory: number; disk?: number } = { cpu: size.cpu, memory: size.memoryGb };

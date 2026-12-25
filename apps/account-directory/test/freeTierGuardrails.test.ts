@@ -254,18 +254,21 @@ describe("the Free plan's 60 GB of disk", () => {
     expect(held().reduce((sum, row) => sum + Number(row.disk_gb), 0)).toBe(60);
   });
 
-  it("a launch's head start takes only the room that is left", async () => {
+  it.each([["", 8], [", none when a grow takes some of it at once", 4]] as const)("a launch's head start takes only the room that is left%s", async (atOnce, startsAt) => {
     seedDisks({}, [52]);
+    if (atOnce) landBeforeIn(harness, /insert into cloud_computers/, async () => { expect((await asks.grow()).status).toBe(200); });
     harness.insert("cloud_repo_disks", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", disk_gb: 12, launch_id: "earlier", recorded_at: NOW - DAY });
 
     expect((await asks.launch()).status).toBe(201);
 
-    expect(providerCalls(harness, /POST .*\/instances$/)[0]?.body?.resources).toMatchObject({ disk: 8 });
+    expect(providerCalls(harness, /POST .*\/instances$/)[0]?.body?.resources).toMatchObject({ disk: startsAt });
   });
 
   it("a smaller grow over a bigger one with no answer keeps that one's room while it runs: refused, it gives the bigger one back", async () => {
     seedDisks({}, [56, 4]);
     growUnanswered(4);
+    // Past the limit it hears so, not to wait for the one with no answer.
+    expect(((await (await resize({ disk: 60 })).json()) as { error: Row }).error.reason).toBe("plan_disk");
     let other: Response | undefined;
     harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { other = await post("/cloud/instances/other1/resize", { ...XLARGE, disk: 48 }); } });
 
