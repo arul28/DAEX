@@ -388,7 +388,7 @@ describe("Linear webhook relay", () => {
       return { events: page.events.map((event) => event.eventId), nextCursor: page.nextCursor };
     };
 
-    // The purge of a deleted account emptied the table, so the next event is number 1.
+    // The table was emptied, so the next event is number 1.
     const healed = await read("seq:500");
     expect(healed.events).toEqual([]);
     await handleRequest(await linearWebhookRequest(linearPayload(), { delivery: "delivery-1" }), env);

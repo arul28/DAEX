@@ -366,10 +366,12 @@ GET /cloud/internal/deleted-accounts   header x-ade-event-wake-secret
   `cursor_events`, even when it has expired. Those tables have no
   AUTOINCREMENT: an emptied one starts again at rowid 1, behind every client's
   `seq:<n>` cursor.
-- The purge of a deleted account does remove newest rows. So a read with a
-  `seq:<n>` past the newest row starts from the first row, and the answer
-  replaces that cursor even when it has no events. ADE skips a delivery it
-  already has.
+- The purge of a deleted account keeps the numbers too: when the newest row is
+  the account's, an empty row with no data takes the next number first.
+- A `seq:<n>` past the newest row is from before December 2026, when neither was
+  so, or from before a restored backup. The read then starts from the first row,
+  and the answer replaces that cursor even when it has no events. ADE skips a
+  delivery it has recorded.
 
 ## Beta timer
 

@@ -162,15 +162,20 @@ describe("a full database", () => {
     expect(retentionDays).toBe(1);
   });
 
-  it("makes more room for a large event, in the same one delete", async () => {
+  it("makes room for a large event by its size, also just after a small event made too little", async () => {
     const data = sqliteD1();
-    seedLive(data, 1_200);
-    fill(data, "github_events", () => freed(data).reduce((sum, rows) => sum + rows, 0) >= 1_000);
-
+    seedLive(data, 1_600);
     const large = { ...pullOpened, pull_request: { ...pullOpened.pull_request, body: "b".repeat(1_500_000) } };
-    expect((await deliver(env(data), "d-1", "pull_request", large)).status).toBe(202);
+    data.injectFault((sql, params) => {
+      const isLarge = params.some((param) => typeof param === "string" && param.length > 1_000_000);
+      if (!/into github_events\b/.test(sql) || freed(data).includes(isLarge ? 1_000 : 500)) return false;
+      throw new Error("D1_ERROR: Exceeded maximum DB size");
+    });
 
-    expect(freed(data)).toEqual([1_000]);
+    const both = await Promise.all([deliver(env(data), "small"), deliver(env(data), "large", "pull_request", large)]);
+
+    expect(both.map(({ status }) => status)).toEqual([202, 202]);
+    expect(freed(data)).toEqual([500, 1_000]);
   });
 
   it("gives up on an insert that finds no room, after one delete and one report, however slow the delete is", async () => {

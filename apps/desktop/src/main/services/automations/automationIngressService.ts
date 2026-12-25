@@ -1588,7 +1588,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
 
-      const visitedCursors = new Set(startCursor ? [startCursor] : []);
+      // Without the start: when the relay's numbers have stepped back, a later
+      // page can end on that number again. A true loop still repeats a page's cursor.
+      const visitedCursors = new Set<string>();
       let pageCursor = startCursor;
       let lastSeenCursor = startCursor;
       let lastDeliveryAt: string | null = null;

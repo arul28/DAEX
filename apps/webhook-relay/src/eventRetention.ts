@@ -40,9 +40,13 @@ const FULL_DATABASE_PRUNE_ROWS = 500;
 /** A larger event deletes one more row for each of these bytes, up to one batch. A stored event averages 2,300 bytes, and a trimmed check event is under 1,000. */
 const FULL_DATABASE_BYTES_PER_ROW = 512;
 const FULL_DATABASE_PRUNE_INTERVAL_MS = 1_000;
-/** Tries of one insert, with waits of 300, 600 and 900 ms: far inside GitHub's 10 s. */
+/**
+ * Tries of one insert, with waits of 400, 800 and 1,200 ms: far inside GitHub's
+ * 10 s. The first two together pass the interval, so a large event that a small
+ * one's delete did not help makes its own room on its third try.
+ */
 const FULL_DATABASE_ATTEMPTS = 4;
-const FULL_DATABASE_WAIT_MS = 300;
+const FULL_DATABASE_WAIT_MS = 400;
 
 /** Days `table` keeps a row. */
 function retentionDays(env: RelayEnv, table: EventTable): number {

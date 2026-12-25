@@ -5,15 +5,16 @@ import {
   awaitAllBackgroundTasks,
   claimPeriodicRun,
   contentLengthExceedsLimit,
-  currentSequence,
   type CursorRow,
   hasValidGitHubSignatureShape,
   isRecord,
   json,
+  pageStartSql,
   parseLimit,
   parseSequenceCursor,
   quotaAddress,
   readBodyWithinLimit,
+  readPageAfter,
   readString,
   type RelayEnv,
   runAfterResponse,
@@ -532,18 +533,15 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      const sequence = await currentSequence(env.DB, "cursor_events", sequenceCursor);
-      after = `seq:${sequence}`;
-      rows = (await env.DB
+      ({ rows, after } = await readPageAfter<CursorCloudEventRow>(env.DB, "cursor_events", sequenceCursor, env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, status, agent_id, received_at, body
             from cursor_events
-           where 1 = 1${accountPredicate} and rowid > ?
+           where 1 = 1${accountPredicate} and rowid > ${pageStartSql("cursor_events")}
            order by rowid asc
            limit ?
         `)
-        .bind(...accountBinding, sequence, limit)
-        .all<CursorCloudEventRow>()).results ?? [];
+        .bind(...accountBinding, sequenceCursor, sequenceCursor, limit)));
     } else {
       const cursor = await env.DB
         .prepare(`select rowid as event_seq, event_id from cursor_events where 1 = 1${accountPredicate} and event_id = ? limit 1`)

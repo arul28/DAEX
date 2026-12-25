@@ -275,24 +275,40 @@ export function parseSequenceCursor(after: string): number | null {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+type SequencedTable = "github_events" | "linear_events" | "cursor_events";
+
 /**
- * The row number to read `table` after, for a client at `sequence`: `sequence`
- * itself, or 0 when it is past the newest row.
+ * SQL for the row number that a page of `table` starts after, for a client at
+ * `seq:<n>`: bind `n` twice. It is `n`, or 0 when `n` is past the newest row.
  *
- * SQLite numbers a new row after the table's highest one. A table that lost its
- * newest rows (a deleted account's purge, or retention before December 2026)
- * gives their numbers out again, so a cursor past the newest row is from before
- * that, and every stored row can be new to its client. ADE skips a delivery it
- * already has. Answer the result as the client's next cursor when it has no
- * rows: with its old one it would miss each event stored until the numbers pass it.
+ * SQLite numbers a new row after the table's highest one. Retention and the
+ * account purge keep the numbers going up, but until December 2026 they did not,
+ * and a restored database is behind its clients too. A cursor past the newest
+ * row is from before such a step back, so every stored row can be new to its
+ * client. ADE skips a delivery it has recorded.
  */
-export async function currentSequence(
+export function pageStartSql(table: SequencedTable): string {
+  return `(case when ? > (select coalesce(max(rowid), 0) from ${table}) then 0 else ? end)`;
+}
+
+/**
+ * Reads `page`, a statement that uses `pageStartSql`, for a client at `sequence`.
+ * `after` is the client's next cursor when the page is empty: with an old cursor
+ * past the newest row, it would miss each event stored until the numbers pass it.
+ * One batch, so no event is stored between the two reads.
+ */
+export async function readPageAfter<Row>(
   db: D1Database,
-  table: "github_events" | "linear_events" | "cursor_events",
+  table: SequencedTable,
   sequence: number,
-): Promise<number> {
-  const newest = await db.prepare(`select max(rowid) as seq from ${table}`).first<{ seq: number | null }>();
-  return sequence > (newest?.seq ?? 0) ? 0 : sequence;
+  page: D1PreparedStatement,
+): Promise<{ rows: Row[]; after: string }> {
+  const [newest, rows] = await db.batch([
+    db.prepare(`select coalesce(max(rowid), 0) as seq from ${table}`),
+    page,
+  ]) as [D1Result<{ seq: number }>, D1Result<Row>];
+  const steppedBack = sequence > (newest.results[0]?.seq ?? 0);
+  return { rows: rows.results, after: `seq:${steppedBack ? 0 : sequence}` };
 }
 
 // GitHub-style `sha256=<hex>` HMAC webhook signatures (GitHub and Cursor).

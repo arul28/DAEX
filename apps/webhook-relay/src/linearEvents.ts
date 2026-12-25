@@ -5,14 +5,15 @@ import {
   type AccountMappingRow,
   awaitAllBackgroundTasks,
   contentLengthExceedsLimit,
-  currentSequence,
   type CursorRow,
   encoder,
   isRecord,
   json,
+  pageStartSql,
   parseLimit,
   parseSequenceCursor,
   readBodyWithinLimit,
+  readPageAfter,
   readString,
   type RelayEnv,
   requireWebSocketUpgrade,
@@ -494,22 +495,19 @@ export async function handleListLinearEvents(
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      const sequence = await currentSequence(env.DB, "linear_events", sequenceCursor);
-      after = `seq:${sequence}`;
       // Cursored reads page OLDEST-first: with desc ordering a page larger
       // than `limit` would advance the cursor past rows it never returned,
       // silently dropping them. Ascending pages + max-seq cursor drain the
       // backlog without gaps.
-      rows = (await env.DB
+      ({ rows, after } = await readPageAfter<LinearEventRow>(env.DB, "linear_events", sequenceCursor, env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, action, received_at, body, routed_account_id
             from linear_events
-           where org_id = ?${accountPredicate} and rowid > ?
+           where org_id = ?${accountPredicate} and rowid > ${pageStartSql("linear_events")}
            order by rowid asc
            limit ?
         `)
-        .bind(organizationId, ...accountBinding, sequence, limit)
-        .all<LinearEventRow>()).results ?? [];
+        .bind(organizationId, ...accountBinding, sequenceCursor, sequenceCursor, limit)));
     } else {
       const cursor = await env.DB
         .prepare(`select rowid as event_seq, event_id from linear_events where org_id = ?${accountPredicate} and event_id = ? limit 1`)

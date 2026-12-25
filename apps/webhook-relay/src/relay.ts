@@ -5,18 +5,19 @@ import {
   base64ToBytes,
   base64UrlEncode,
   contentLengthExceedsLimit,
-  currentSequence,
   type CursorRow,
   encoder,
   evictExpiredCacheEntries,
   hasValidGitHubSignatureShape,
   isRecord,
   json,
+  pageStartSql,
   parseLimit,
   parseSequenceCursor,
   readBodyWithinLimit,
   readBoolean,
   readNested,
+  readPageAfter,
   readString,
   type RelayEnv,
   requireWebSocketUpgrade,
@@ -1661,25 +1662,24 @@ async function handleListEvents(request: Request, env: RelayEnv, projectId: stri
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
-  const after = url.searchParams.get("after")?.trim() || "";
+  let after = url.searchParams.get("after")?.trim() || "";
   let rows: GitHubEventRow[];
   let cursorExpired = false;
 
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      rows = (await env.DB
+      ({ rows, after } = await readPageAfter<GitHubEventRow>(env.DB, "github_events", sequenceCursor, env.DB
         .prepare(`
           select rowid as event_seq, event_id, github_event, github_delivery, repository_full_name,
                  summary, payload_json, received_at
             from github_events
            where project_id = ?
-             and rowid > ?
+             and rowid > ${pageStartSql("github_events")}
            order by rowid desc
            limit ?
         `)
-        .bind(projectId, sequenceCursor, limit)
-        .all<GitHubEventRow>()).results ?? [];
+        .bind(projectId, sequenceCursor, sequenceCursor, limit)));
     } else {
       const cursor = await env.DB
         .prepare("select rowid as event_seq, event_id from github_events where project_id = ? and event_id = ? limit 1")
@@ -1819,8 +1819,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      afterSequence = await currentSequence(env.DB, "github_events", sequenceCursor);
-      after = `seq:${afterSequence}`;
+      afterSequence = sequenceCursor;
     } else {
       const cursor = await env.DB
         .prepare(`select rowid as event_seq, event_id from github_events where repository_full_name = ? collate nocase${accountPredicate} and event_id = ? limit 1`)
@@ -1834,8 +1833,8 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     }
   }
 
-  const cursorPredicate = afterSequence === null ? "" : " and rowid > ?";
-  let rows = (await env.DB
+  const cursorPredicate = afterSequence === null ? "" : ` and rowid > ${pageStartSql("github_events")}`;
+  const page = env.DB
     .prepare(`
       select rowid as event_seq, event_id, github_event, github_delivery, repository_full_name,
              summary, payload_json, received_at
@@ -1847,10 +1846,12 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     .bind(
       repoFullName,
       ...accountBinding,
-      ...(afterSequence === null ? [] : [afterSequence]),
+      ...(afterSequence === null ? [] : [afterSequence, afterSequence]),
       queryLimit,
-    )
-    .all<GitHubEventRow>()).results ?? [];
+    );
+  let rows: GitHubEventRow[];
+  if (afterSequence === null) rows = (await page.all<GitHubEventRow>()).results ?? [];
+  else ({ rows, after } = await readPageAfter<GitHubEventRow>(env.DB, "github_events", afterSequence, page));
 
   const hasMore = ascending && rows.length > limit;
   if (hasMore) rows = rows.slice(0, limit);
