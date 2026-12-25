@@ -260,4 +260,76 @@ describe("PR security & resilience contracts", () => {
     expect(third.attempts).toBe(3);
     expect(third.cooldownMs).toBeGreaterThan(second.cooldownMs);
   });
+
+  it("keeps prPollingService polling on the last good interval when reading project config throws", async () => {
+    const { createPrPollingService } = await import("./prPollingService");
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const summary = {
+      id: "pr-1",
+      laneId: "lane-1",
+      projectId: "proj-1",
+      repoOwner: "acme",
+      repoName: "app",
+      githubPrNumber: 101,
+      githubUrl: "https://github.com/acme/app/pull/101",
+      githubNodeId: "node-101",
+      title: "Test PR",
+      state: "open" as const,
+      baseBranch: "main",
+      headBranch: "feature/pr-1",
+      checksStatus: "passing" as const,
+      reviewStatus: "approved" as const,
+      additions: 1,
+      deletions: 0,
+      lastSyncedAt: "2026-03-24T11:59:00.000Z",
+      createdAt: "2026-03-24T11:59:00.000Z",
+      updatedAt: "2026-03-24T11:59:00.000Z",
+    };
+    let configThrows = false;
+    const refresh = vi.fn(async () => [summary]);
+    const warn = vi.fn();
+    const prService = {
+      listAll: () => [summary],
+      discoverLanePullRequests: vi.fn(async () => [summary]),
+      refresh,
+      getHotRefreshDelayMs: () => null,
+      getHotRefreshPrIds: () => [],
+    } as any;
+    const service = createPrPollingService({
+      logger: { debug() {}, info() {}, warn, error() {} } as any,
+      prService,
+      projectConfigService: {
+        get: () => {
+          if (configThrows) throw Object.assign(new Error("ENOENT: broken symlink"), { code: "ENOENT" });
+          return { effective: { github: { prPollingIntervalSeconds: 20 } } };
+        },
+      } as any,
+      onEvent: () => {},
+    });
+    try {
+      service.start();
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(prService.discoverLanePullRequests).toHaveBeenCalledTimes(1);
+      const refreshesAfterStart = refresh.mock.calls.length;
+
+      configThrows = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(refresh).toHaveBeenCalledTimes(refreshesAfterStart + 1);
+      expect(warn).toHaveBeenCalledWith(
+        "pr.poll.config_read_failed",
+        expect.objectContaining({ fallbackIntervalMs: 20_000 }),
+      );
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(refresh).toHaveBeenCalledTimes(refreshesAfterStart + 2);
+      // Warning is throttled to once per 5 minutes even when config keeps throwing.
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
 });

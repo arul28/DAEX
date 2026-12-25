@@ -72,6 +72,55 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Allowlisted Apple/macOS NSError / OSStatus domain names paired with a signed
+ * integer error code. Only structured error token forms (`[Domain Code]`,
+ * `(underlying Domain Code)`, `Error Domain=Domain Code=Code`, or legacy
+ * allowlisted `*ErrorDomain Code` / `kCFErrorDomain* Code`) are matched so raw
+ * filenames (e.g. `com.apple.acme-layoffs 2026.mov`) or ffmpeg stderr can never
+ * reach Sentry (ADE-BRAIN-AQ).
+ */
+const ALLOWED_APPLE_ERROR_DOMAIN =
+  "(?:AVFoundation|NS[A-Z][A-Za-z0-9]*|Core[A-Z][A-Za-z0-9]*|CM|VT|CV|CG|CF|OSStatus|Mach)[A-Za-z0-9]*ErrorDomain|kCFErrorDomain[A-Za-z0-9]+|com\\.apple\\.(?:avfoundation|coremedia|corevideo|coreaudio|videotoolbox|media(?:[a-z0-9._-]{0,32}))";
+
+const STRUCTURED_MACOS_ERROR_RE = new RegExp(
+  `(?:\\[|\\(underlying\\s+)(${ALLOWED_APPLE_ERROR_DOMAIN})\\s+(-?\\d{1,10})(?:\\]|\\))|\\bError\\s+Domain=(${ALLOWED_APPLE_ERROR_DOMAIN})\\s+Code=(-?\\d{1,10})\\b|\\b((?:AVFoundation|NS[A-Z][A-Za-z0-9]*|Core[A-Z][A-Za-z0-9]*|CM|VT|CV|CG|CF|OSStatus|Mach)[A-Za-z0-9]*ErrorDomain|kCFErrorDomain[A-Za-z0-9]+)\\s+(-?\\d{1,10})\\b`,
+  "g",
+);
+
+type SanitizedMacosErrorCode = {
+  domain: string;
+  code: number;
+};
+
+/** Extracts up to 4 unique sanitized macOS error domain/code pairs from an engine failure message. */
+function extractSanitizedMacosErrorCodes(message: string): SanitizedMacosErrorCode[] {
+  const seen = new Set<string>();
+  const found: SanitizedMacosErrorCode[] = [];
+  for (const match of message.matchAll(STRUCTURED_MACOS_ERROR_RE)) {
+    const domain = match[1] ?? match[3] ?? match[5];
+    const codeText = match[2] ?? match[4] ?? match[6];
+    const code = Number(codeText);
+    if (!domain || !Number.isSafeInteger(code)) continue;
+    const key = `${domain} ${code}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    found.push({ domain, code });
+    if (found.length >= 4) break;
+  }
+  return found;
+}
+
+type SwiftFailureKind = "spawn_failed" | "timeout" | "killed" | "exit_code" | "media_error" | "unknown";
+
+function classifySwiftFailureKind(message: string, hasErrorCodes: boolean): SwiftFailureKind {
+  if (/^Could not start ade-media\b/.test(message)) return "spawn_failed";
+  if (/\btimed out after\b/i.test(message)) return "timeout";
+  if (/\bwas killed by\b/.test(message)) return "killed";
+  if (hasErrorCodes) return "media_error";
+  return /\bexited with code\b/.test(message) ? "exit_code" : "unknown";
+}
+
 function removeQuietly(file: string): void {
   try {
     fs.rmSync(file, { force: true });
@@ -193,6 +242,17 @@ export async function produceDemoVideo(args: {
   let lastAnalysis: DemoAnalysis | null = null;
   let lastReason = "";
   let failedStage: "analyze" | "render" = "analyze";
+  // Keep failure kind and extracted domain/code pairs coupled per Swift attempt
+  // so telemetry tags never mix codes from an earlier attempt with a later kind.
+  const lastSwiftFailure: { current: { kind: SwiftFailureKind; codes: SanitizedMacosErrorCode[] } | null } = { current: null };
+  const recordSwiftFailure = (error: unknown): void => {
+    const text = errorText(error);
+    const codes = extractSanitizedMacosErrorCodes(text);
+    lastSwiftFailure.current = {
+      kind: classifySwiftFailureKind(text, codes.length > 0),
+      codes,
+    };
+  };
   for (const engine of engines) {
     let analysis: DemoAnalysis;
     try {
@@ -201,6 +261,7 @@ export async function produceDemoVideo(args: {
       // A process stuck on the recording's drive: every other engine, and the
       // raw-file fallback, would read the same drive and hang the same way.
       if (args.signal?.aborted || isStuckMediaProcessError(error)) throw error;
+      if (engine.id === "swift") recordSwiftFailure(error);
       lastReason = `the recording could not be read (${errorText(error)})`;
       failedStage = "analyze";
       logger.warn("demo_video.analyze_failed", { engine: engine.id, error: errorText(error) });
@@ -249,6 +310,7 @@ export async function produceDemoVideo(args: {
         // engine and no raw fallback there (a synchronous call would freeze
         // this process with it).
         if (args.signal?.aborted || isStuckMediaProcessError(error)) throw error;
+        if (engine.id === "swift") recordSwiftFailure(error);
         lastError = error;
         removeQuietly(outputPath);
         logger.warn("demo_video.render_failed", { engine: engine.id, plain: attempt.plain, error: errorText(error) });
@@ -267,6 +329,9 @@ export async function produceDemoVideo(args: {
   if (!reportedEngineFailures.has(engineIds)) {
     reportedEngineFailures.add(engineIds);
     const stage = failedStage === "render" ? "the video could not be rendered" : "the recording could not be read";
+    const swiftFailureKind = lastSwiftFailure.current?.kind ?? null;
+    const swiftErrorCodes = lastSwiftFailure.current?.codes ?? [];
+    const primarySwiftError = swiftErrorCodes[0] ?? null;
     captureProblem(`demo_video.all_engines_failed: ${stage}`, {
       level: "warning",
       tags: {
@@ -274,8 +339,15 @@ export async function produceDemoVideo(args: {
         platform: process.platform,
         arch: process.arch,
         ...(process.platform === "linux" ? linuxHostTags() : {}),
+        ...(swiftFailureKind ? { swift_failure_kind: swiftFailureKind } : {}),
+        ...(primarySwiftError ? { swift_error_domain: primarySwiftError.domain, swift_error_code: primarySwiftError.code } : {}),
       },
-      extra: { engines: engineIds, stage: failedStage },
+      extra: {
+        engines: engineIds,
+        stage: failedStage,
+        ...(swiftFailureKind ? { swiftFailureKind } : {}),
+        ...(swiftErrorCodes.length > 0 ? { swiftErrors: swiftErrorCodes.map((entry) => `${entry.domain} ${entry.code}`) } : {}),
+      },
       fingerprint: ["demo_video", "all_engines_failed", process.platform, engineIds, failedStage],
     });
   }

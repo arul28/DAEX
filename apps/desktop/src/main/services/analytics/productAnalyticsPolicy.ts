@@ -1230,8 +1230,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "box_sleep", "box_wake", "box_sign_in", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
     // ADE Cloud's plan: the Stripe pages opened and the extra-hours switch.
     "plan_checkout", "plan_portal", "extra_on", "extra_off",
-    // The size an ADE Cloud lane starts with by default (`CLOUD_TIER_IDS`).
+    // The size a DAEX Cloud lane starts with by default (`CloudSizeId`): the
+    // four tiers and the server's sizes with no tier. Any other is dropped.
     "size_small", "size_medium", "size_large", "size_xlarge",
+    "size_c-4x16", "size_c-4x32", "size_vm-2x8", "size_vm-8x32",
     // The provider of a sign-in saved for cloud machines (`CLOUD_SIGN_INS`).
     "signin_claude", "signin_codex", "signin_cursor", "signin_droid", "signin_grok",
     "signin_copilot", "signin_devin", "signin_muse", "signin_openrouter", "signin_qwen",

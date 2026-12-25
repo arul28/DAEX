@@ -215,7 +215,7 @@ private func cloudMinutesWords(_ minutes: Int) -> String {
 /// sentence after it. Nil with no running move.
 func cloudLaneMoveLine(_ move: CloudServerMove?, laneName: String, tiers: [CloudPhoneTier]) -> CloudLaneStatusLine? {
   guard let move, !move.isFinished else { return nil }
-  let to = move.sizeId.flatMap { id in tiers.first { $0.id == id }?.label }
+  let to = cloudSizeLabel(key: move.sizeKey, in: tiers)
   let title = to.map { "Moving \(laneName) to \(cloudSizeArticle($0)) \($0) computer" } ?? "Moving \(laneName) to \(move.kindWords)"
   return CloudLaneStatusLine(key: "job", text: title, detail: cloudPhoneWords(move.message))
 }
@@ -249,13 +249,13 @@ func cloudLaneStatusModel(
   // A move that runs: the computer won't sleep on its idle clock, so that line is left out; the move's line says what happens.
   let changing = job != nil
   let tier: CloudPhoneTier? = isMac ? nil : instance?.resources.flatMap {
-    cloudPhoneTier(type: instance?.type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudPhoneTiers(account?.catalog))
+    cloudPhoneTier(type: instance?.type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudAllSizes(account?.catalog))
   }
 
   // What it is.
   let cpu = isMac ? (instance?.resources?.cpu ?? offer?.cpu) : instance?.resources?.cpu
   let memory = isMac ? (instance?.resources?.memory ?? offer?.memoryGb) : instance?.resources?.memory
-  let identity = cloudMachineIdentity(isMac: isMac, sizeLabel: tier?.label, cpu: cpu, memoryGb: memory, moving: changing)
+  let identity = cloudMachineIdentity(isMac: isMac, sizeLabel: tier?.nameBesideShape, cpu: cpu, memoryGb: memory, moving: changing)
 
   // Its state, with the setup: a computer that is on but still cloning is not ready yet.
   let shownSetup = power == .awake || power == .waking ? setup : nil

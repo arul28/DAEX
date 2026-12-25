@@ -235,12 +235,6 @@ struct CloudLaneComputerWords: Hashable {
 /// How long a wake runs before its line offers Check status (and says it is still starting).
 let cloudSlowWakeThreshold: Duration = .seconds(75)
 
-/// "Deleted in N days" for the idle cleanup's warning, in whole days (at least 1).
-func cloudDeletingSoonDays(deletesAt: Double, now: Date = Date()) -> Int {
-  let left = deletesAt / 1000 - now.timeIntervalSince1970
-  return max(1, Int((left / 86_400).rounded(.up)))
-}
-
 /// The lines at the top of a cloud lane's chat or lane detail: the
 /// computer's state, and the idle cleanup's "deleting soon" notice with
 /// Keep it. Lives in the pane's top inset, never across the fold.
@@ -272,15 +266,16 @@ struct CloudLaneStateLines: View {
       )
     let isScout = scout != nil || pageBotId != nil
     let deleting = store.deletingSoon(instanceId: instance?.id)
+    let now = Date().timeIntervalSince1970 * 1000
     // Kept after a failed save: its own words, never "deleted in N days … saved first".
-    let held = deleting.flatMap { CloudIdleHeldWords($0, now: Date().timeIntervalSince1970 * 1000) }
+    let held = deleting.flatMap { CloudIdleHeldWords($0, now: now) }
     let state = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store)
     // A chat's next message makes the new computer: its line offers the size,
     // once the account's sizes are known (no menu with nothing in it).
-    let tiers = cloudPhoneTiers(store.account?.catalog)
     let deleted = state == .deleted
       ? cloudDeletedComputerFacts(fleetKey: fleetKey, sync: syncService, store: store) ?? .unknown
       : .unknown
+    let tiers = cloudPickerSizes(store.allSizes, keeping: deleted.laneSizeId)
     // A kept Mac lane offers the sizes too, so the person can leave the Mac.
     let sizeKey = state == .deleted && context == .chat && !tiers.isEmpty
       ? fleetKey.flatMap { syncService.cloudAccountMachineKey(fleetKey: $0)?.lowercased() }
@@ -288,7 +283,7 @@ struct CloudLaneStateLines: View {
     CloudLaneStateLinesContent(
       state: state,
       showsRestingState: showsRestingState,
-      deletingDays: held == nil ? deleting.map { cloudDeletingSoonDays(deletesAt: $0.deletesAt) } : nil,
+      deleting: deleting.flatMap { CloudIdleDeletingWords($0, now: now) },
       held: held,
       deletingSizeLabel: cloudQueueSizeLabel(account: store.account),
       scoutName: scout?.name,
@@ -358,8 +353,8 @@ struct CloudLaneStateLinesContent: View {
   /// Asleep takes a line; false where the header and composer show it instead.
   /// Active wakes always show here so starting progress is immediately visible.
   var showsRestingState = true
-  /// Days until the idle cleanup deletes the computer; nil when none is due.
-  let deletingDays: Int?
+  /// The idle cleanup deletes the computer soon: when, why and what it loses; nil when none is due.
+  var deleting: CloudIdleDeletingWords? = nil
   /// The idle cleanup kept the computer because its save failed: the hold's
   /// words, Keep it and Delete anyway (as the desktop chat's hold banner).
   var held: CloudIdleHeldWords? = nil
@@ -467,8 +462,8 @@ struct CloudLaneStateLinesContent: View {
       }
       if let held {
         heldLine(held)
-      } else if let deletingDays {
-        deletingSoonLine(days: deletingDays)
+      } else if let deleting {
+        deletingSoonLine(deleting)
       }
     }
     .task(id: state == .waking && computer.macPhase != nil) {
@@ -710,14 +705,15 @@ struct CloudLaneStateLinesContent: View {
     }
   }
 
-  private func deletingSoonLine(days: Int) -> some View {
-    let when = "is deleted in \(days) \(days == 1 ? "day" : "days")"
+  private func deletingSoonLine(_ deleting: CloudIdleDeletingWords) -> some View {
+    let when = "is deleted \(deleting.time)"
     let message: String
     if isScout || nonEmptyTrimmed(scoutName) != nil {
       let subject = nonEmptyTrimmed(scoutName) ?? "This \(Brand.botNoun)"
-      message = "\(subject)'s cloud computer \(when) because it isn't being used. Its memory, skills and routines stay in your \(Brand.name) account. Your next message makes a new computer."
+      message = "\(subject)'s cloud computer \(when). \(deleting.why) Its memory, skills and routines stay in your \(Brand.name) account. Your next message makes a new computer."
     } else {
-      message = "This lane's cloud computer \(when) because it is unused. Its work that isn't on GitHub is saved in \(Brand.cloudName) first, and the lane and its chats stay. Files git ignores, such as .env, aren't saved. After that, your next message makes a new computer\(deletingSizeLabel.map { " at \($0)" } ?? "")."
+      let outside = deleting.losesOutsideLane ? " Anything outside the lane's folder, such as Docker volumes and virtual machines, isn't saved either." : ""
+      message = "This lane's cloud computer \(when). \(deleting.why) Its work that isn't on GitHub is saved in \(Brand.cloudName) first, and the lane and its chats stay. Files git ignores, such as .env, aren't saved.\(outside) After that, your next message makes a new computer\(deletingSizeLabel.map { " at \($0)" } ?? "")."
     }
     return HStack(alignment: .center, spacing: 10) {
       Image(systemName: "clock.badge.exclamationmark")

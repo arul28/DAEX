@@ -10,7 +10,7 @@ import type { AdeCardPayload, AdeCardRow } from "./adeCard";
 import { isAccountAnsweredPin, isAdeCloudTargetId } from "./adeCloud/binding";
 import type { CloudLaneJobSnapshot } from "./cloudLaneLife";
 import { savedChatsMachineKey } from "./cloudSavedChats";
-import type { CloudTierId } from "./cloudTiers";
+import { cloudSizeIdOf, type CloudSizeId } from "./cloudTiers";
 import { sameMachineKey } from "./machineAddress";
 import type { MachineProjectRef } from "./projectIdentity";
 import type { OpenProjectBinding, RemoteOpenProjectBinding } from "./types/core";
@@ -48,8 +48,14 @@ export type CloudTierRequest = {
   instanceId: string;
   /** The computer's name (the lane's name). */
   computerName: string;
-  fromSizeId: CloudTierId | null;
-  toSizeId: CloudTierId;
+  /** The size it has, as `toSizeId` names one; null when its shape is no size. */
+  fromSizeId: CloudSizeId | null;
+  /**
+   * The size asked for: its tier, or its own id when it has none. Never a
+   * nearest tier in its place: an app that knows only tiers finds no such size
+   * and refuses, so nobody says yes to a size the card doesn't name.
+   */
+  toSizeId: CloudSizeId;
   /** The new size's name ("Large"), as the card was built with it. */
   toLabel: string;
   /** The agent's reason, in its words. */
@@ -84,19 +90,20 @@ export function cloudTierRequestCardId(requestId: string): string {
 
 /**
  * `labels.rate` is the size row's words, rates now and after
- * (`cloudTierRequestRateText`: "1 credit an hour on Medium (4 now)").
+ * (`cloudTierRequestRateText`: "1 credit an hour on Medium (4 now)"), and
+ * `lessMemory` what follows it when the memory goes down (`cloudMemoryDownText`).
  * `askedAt` makes a repeat of the same words a new emit of the card, so a
  * client that holds only the end of a long chat has it.
  */
 export function buildCloudTierRequestCard(
   request: CloudTierRequest,
-  labels: { from: string | null; rate: string | null; askedAt?: string | null },
+  labels: { from: string | null; rate: string | null; lessMemory?: string | null; askedAt?: string | null },
 ): AdeCardPayload {
   const to = request.toLabel;
   const rows: AdeCardRow[] = [
     { key: ROW.computer, icon: "info", text: request.computerName, detail: request.instanceId },
     // Its text is for people; an older ADE reads the size id from its detail.
-    { key: ROW.size, icon: "info", text: labels.rate ?? `To ${to}`, detail: request.toSizeId },
+    { key: ROW.size, icon: "info", text: [labels.rate ?? `To ${to}`, labels.lessMemory].filter(Boolean).join(". "), detail: request.toSizeId },
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
     { key: ROW.reason, icon: "info", text: request.reason, detail: labels.askedAt ?? null },
@@ -134,8 +141,8 @@ export function cloudTierRequestOfCard(card: AdeCardPayload, chatSessionId: stri
     requestId,
     instanceId: computer.detail,
     computerName: computer.text,
-    fromSizeId: (row(ROW.from)?.detail as CloudTierId | undefined) ?? null,
-    toSizeId: size.detail as CloudTierId,
+    fromSizeId: cloudSizeIdOf(row(ROW.from)?.detail),
+    toSizeId: cloudSizeIdOf(size.detail) ?? size.detail as CloudSizeId,
     toLabel: row(ROW.toLabel)?.text.trim() || legacyToLabel(size.text) || size.detail,
     reason: row(ROW.reason)?.text ?? "",
     chatSessionId,
@@ -168,6 +175,8 @@ export type CloudTierRequestAnswerArgs = {
   outcome?: CloudTierRequestOutcome | null;
   /** A failed change's reason. */
   error?: string | null;
+  /** A failed move that left only the new computer (`CloudLaneJobSnapshot.keptTarget`): there is nothing to retry. */
+  keptTarget?: boolean;
 };
 
 export function isCloudTierRequestAnswer(value: unknown): value is CloudTierRequestAnswer {
@@ -190,7 +199,7 @@ export function cloudTierRequestOutcomeOfJob(job: Pick<CloudLaneJobSnapshot, "ph
  * marked told.
  */
 export function cloudTierRequestEndArgs(
-  job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error">,
+  job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error" | "keptTarget">,
   request: { requestId: string; chatSessionId: string },
 ): CloudTierRequestAnswerArgs {
   const outcome = cloudTierRequestOutcomeOfJob(job);
@@ -201,6 +210,7 @@ export function cloudTierRequestEndArgs(
     answer: job.timing,
     outcome,
     error: outcome === "failed" ? job.error : null,
+    ...(outcome === "failed" && job.keptTarget ? { keptTarget: true } : {}),
   };
 }
 
@@ -388,7 +398,7 @@ export type CloudTierRequestAgentMessage = { via: "wake" | "next_turn"; text: st
 /** The person's sentence on the card and the agent's message, for one answer and how its change ended. */
 function tierRequestWords(
   request: CloudTierRequest,
-  input: { answer: CloudTierRequestAnswer; outcome: CloudTierRequestOutcome | null; error: string | null },
+  input: ReturnType<typeof answerInput>,
 ): { sentence: string; agent: CloudTierRequestAgentMessage } {
   const { computerName: name, toLabel: to } = request;
   const why = input.error ? `: ${input.error.replace(/\.$/, "")}` : "";
@@ -405,6 +415,12 @@ function tierRequestWords(
         agent: { via: "wake", text: `The person said yes to your request: ${name} now runs at ${to}. DAEX changed the lane's computer for it; your files and this chat stayed. Carry on with the work that needed it.` },
       };
     case "failed":
+      if (input.keptTarget) {
+        return {
+          sentence: `The change to ${to} stopped${why}. ${name} is on the new computer now.`,
+          agent: { via: "wake", text: `The person said yes to your request, but the change of ${name} to ${to} stopped partway${why}. The lane is on the new computer now, at ${to}, and the old one is gone, so there is nothing to retry. Check that your files arrived before you carry on.` },
+        };
+      }
       return {
         sentence: `The change to ${to} stopped${why}.`,
         agent: { via: "wake", text: `The person said yes to your request, but the change of ${name} to ${to} stopped${why}. It keeps its size for now. The person can retry it from this chat; carry on at this size or wait for them.` },
@@ -425,14 +441,22 @@ function tierRequestWords(
   }
 }
 
-function answerInput(input: { answer: CloudTierRequestAnswer; outcome?: CloudTierRequestOutcome | null; error?: string | null }) {
-  return { answer: input.answer, outcome: input.answer === "dismiss" ? null : input.outcome ?? null, error: input.error?.trim() || null };
+/** One answer, and how the change it said yes to ended (`CloudTierRequestAnswerArgs`). */
+type AnswerInput = Pick<CloudTierRequestAnswerArgs, "answer" | "outcome" | "error" | "keptTarget">;
+
+function answerInput(input: AnswerInput) {
+  return {
+    answer: input.answer,
+    outcome: input.answer === "dismiss" ? null : input.outcome ?? null,
+    error: input.error?.trim() || null,
+    keptTarget: input.keptTarget === true,
+  };
 }
 
 /** What ADE tells the agent of one answer, and of how the change it said yes to ended. */
 export function cloudTierRequestAgentMessage(
   request: CloudTierRequest,
-  input: { answer: CloudTierRequestAnswer; outcome?: CloudTierRequestOutcome | null; error?: string | null },
+  input: AnswerInput,
 ): CloudTierRequestAgentMessage {
   return tierRequestWords(request, answerInput(input)).agent;
 }
@@ -458,10 +482,11 @@ function endedCard(card: AdeCardPayload, request: CloudTierRequest, sentence: st
 export function buildCloudTierRequestAnsweredCard(
   card: AdeCardPayload,
   request: CloudTierRequest,
-  input: { answer: CloudTierRequestAnswer; outcome?: CloudTierRequestOutcome | null; error?: string | null; told: string | null },
+  input: AnswerInput & { told: string | null },
 ): AdeCardPayload {
-  const { answer, outcome, error } = answerInput(input);
-  const { sentence } = tierRequestWords(request, { answer, outcome, error });
+  const ended = answerInput(input);
+  const { answer, outcome } = ended;
+  const { sentence } = tierRequestWords(request, ended);
   const rows: AdeCardRow[] = [{ key: ANSWER_ROW.answer, icon: "info", text: sentence, detail: answer }];
   if (outcome) rows.push({ key: ANSWER_ROW.outcome, icon: outcome === "online" ? "pass" : outcome === "failed" ? "fail" : "skipped", text: sentence, detail: outcome });
   if (input.told) rows.push({ key: ANSWER_ROW.told, icon: "info", text: "Told the agent", detail: input.told });

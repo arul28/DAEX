@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { parseAttachmentTokens } from "../../../shared/attachmentLabels";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import type { AgentChatFileRef } from "../../../shared/types";
 import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
 import {
@@ -38,7 +39,7 @@ function matchesCurrentDestination(
 /** What Home picked for a DAEX Cloud start. `operationId` is the launch id, so a retry of the same send is the same launch. */
 export type HomeCloudLaunchOptions = {
   readonly checkoutMode?: "primary";
-  readonly sizeId?: string;
+  readonly sizeId?: CloudSizeId;
   readonly os?: "linux" | "mac";
   readonly operationId?: string;
 };

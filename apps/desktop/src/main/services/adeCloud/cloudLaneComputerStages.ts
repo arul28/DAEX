@@ -22,7 +22,7 @@ import {
   takeCloudLaunchSize,
   type SetupSizeRead,
 } from "../../../shared/cloudLaunchCard";
-import { cloudTier, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudKnownSize, cloudSizeOfFields, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { CLOUD_LAUNCH_CONTENT_TYPES, CLOUD_LAUNCH_TOO_BIG_MESSAGE } from "../../../shared/cloudLaneLaunch";
 import { createCloudApiClient, CloudApiError } from "../../../shared/cloudApiClient";
@@ -135,7 +135,7 @@ export function createCloudLaneComputerStages(
     if (record.tier) return record.tier;
     try {
       const account = await (await providerClient()).getAccount();
-      record.tier = cloudTier(cloudCatalogOf(account), record.snapshot.cloud.sizeId) ?? null;
+      record.tier = cloudKnownSize(cloudCatalogOf(account), cloudSizeOfFields(record.snapshot.cloud));
     } catch (error) {
       logger.warn("cloud_lane_launch.tier_read_failed", { launchId: record.snapshot.launchId, error: getErrorMessage(error) });
     }

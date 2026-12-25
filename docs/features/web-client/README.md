@@ -191,7 +191,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   imports that bring each one in (`vite.startupReport.ts`).
 - `webclient/public/_headers` (CSP, caching), `_redirects` (SPA fallback),
   `_worker.js` + `_routes.json` (a removed chunk 404s with `no-store`, and
-  `lib/staleChunkReload.ts` reloads once).
+  `lib/staleChunkReload.ts` performs one immediate reload plus one bounded
+  25 s delayed edge-propagation retry from full-screen recovery boundaries,
+  while `withOptionalChunkImport` suppresses `vite:preloadError` reloads for
+  optional background chunks).
 - `apps/desktop/src/renderer/public/scene-frame.html`: the page chat scenes load
   in.
 

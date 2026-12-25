@@ -1,17 +1,19 @@
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { AppleLogo, CaretDown, Check, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
+import { AppleLogo, CaretDown, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import * as Popover from "@radix-ui/react-popover";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
-import { cloudTierFacts, cloudTierHoursAt, cloudTierUsesHours, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeShortLabel, cloudTierFacts, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { CLOUD_CREDIT_WORDS, type CloudUnitWords } from "../../../shared/cloudUnitWords";
-import { cloudRateText, cloudTierRateNowMilli, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
+import { cloudRateText, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
+import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
+import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
 import { CloudTierChangeDialog } from "../cloudLane/CloudTierChangeDialog";
 import { cloudLaneChangesAvailable, cloudLaneLifeAvailable, cloudLaneMovesAvailable } from "../cloudLane/cloudLaneActions";
 import { cloudLaneWithoutComputerForBinding, useCloudLanesWithoutComputer } from "../cloudLane/cloudLaneStores";
@@ -19,7 +21,7 @@ import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
 import { noticeTone } from "../ui/notice/noticeTones";
 import { ComposerStrip } from "./ProviderSignInSlot";
-import { MENU_ITEM_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
+import { MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { Z_LAYERS } from "../ui/zLayers";
@@ -38,16 +40,17 @@ import type { LaneMoveSource } from "../laneMove/laneMoveModel";
 import { BRAND } from "../../../shared/brand";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
 import { CLOUD_MAC_UNSUPPORTED } from "../../../../../account-directory/src/cloud/contract";
-import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacRateText, cloudMacShapeText, cloudMacStopText, cloudMacTimeAt, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacRateText, cloudMacShapeText, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
 
 
 /**
- * The size of a new ADE Cloud computer, on the launch shelf beside the lane
+ * The size of a new DAEX Cloud computer, on the launch shelf beside the lane
  * picker: the size icon (the cloud mark filled a quarter to full) and its
- * name, in the same chip as the machine picker. The menu says, per size, its
- * CPU, memory and disk, what it runs, how fast it uses hours, and how long
- * the hours left last there. Outside batch work a pick is also the saved size
- * (`useAdeCloudDraft`), so the next new lane starts on it.
+ * name, in the same chip as the machine picker. It opens the size picker
+ * (`CloudSizeStepper`): Standard or Full (or a Mac, where one is offered),
+ * then ◀ ▶ through that kind's sizes. Every step is a pick; outside batch work
+ * it is also the saved size (`useAdeCloudDraft`), so the next new lane starts
+ * on it. Enter or Escape closes it.
  *
  * The trigger keeps one element across sizes, so the fill moves in place.
  */
@@ -65,8 +68,8 @@ export function CloudSizeButton({
   onChooseOs,
 }: {
   tiers: readonly CloudTier[];
-  tierId: CloudTierId;
-  onChoose: (tier: CloudTierId) => void;
+  tierId: CloudSizeId;
+  onChoose: (tier: CloudSizeId) => void;
   disabled?: boolean;
   /** The account's hours left (plan and earned), for "lasts N h here"; null before the account is read. */
   hoursLeftMilli?: number | null;
@@ -76,25 +79,21 @@ export function CloudSizeButton({
   priced?: { view: CloudAdsView | null } | null;
   /** The start pays the full price whatever the ads (a CLI session): time left counts at it. */
   fullPrice?: boolean;
-  /** The DAEX Cloud Mac offer: with it, the menu starts with Linux | Mac and the button says which. */
+  /** The DAEX Cloud Mac offer: with it, the picker has a third kind and the button says which computer. */
   macOffer?: CloudMacOffer | null;
   os?: CloudComputerOs;
   onChooseOs?: (os: CloudComputerOs) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [macStopOpen, setMacStopOpen] = useState(false);
-  // The ads that price this start's time left: none for a start that pays the full price.
-  const startView = fullPrice ? null : priced?.view ?? null;
-  const priceOf = (tier: CloudTier) => (priced ? cloudRateText(cloudTierRatePair(tier), priced.view, words) : null);
+  const [byKind] = useState<CloudSizesByKind>(() => new Map());
   const macShown = Boolean(macOffer && onChooseOs);
   const mac = macShown && os === "mac" && macOffer ? macOffer : null;
   const portalContainer = usePortalContainer();
-  const idBase = useId();
   const current = tiers.find((tier) => tier.id === tierId) ?? null;
-  const label = current?.label ?? "Small";
+  const label = current ? cloudSizeShortLabel(current) : "Small";
   const currentFacts = current ? cloudTierFacts(current, words) : null;
   return (
-    <DropdownMenu.Root open={open} onOpenChange={setOpen} modal={false}>
+    <Popover.Root open={open} onOpenChange={setOpen}>
       <SmartTooltip
         forceEnabled
         content={mac ? {
@@ -103,18 +102,16 @@ export function CloudSizeButton({
         } : {
           label: macShown ? `Computer: Linux · ${label}` : `Computer size: ${label}`,
           description: current && currentFacts
-            ? `${currentFacts.specs.join(", ")}. ${priceOf(current) ?? currentFacts.rateLine}.`
+            ? `${currentFacts.specs.join(", ")}. ${priced ? cloudRateText(cloudTierRatePair(current), priced.view, words) : currentFacts.rateLine}.`
             : `The size of the new ${BRAND.CLOUD_NAME} computer.`,
         }}
       >
-        <DropdownMenu.Trigger asChild>
+        <Popover.Trigger asChild>
           <button
             type="button"
             data-ade-cloud-size
             aria-label={mac ? "Computer, Mac" : macShown ? `Computer, Linux ${label}` : `Computer size, ${label}`}
             disabled={disabled}
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={() => setOpen((value) => !value)}
             className={cn(
               "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2",
               "font-sans text-[11px] font-medium transition-colors",
@@ -129,150 +126,55 @@ export function CloudSizeButton({
             <span className="whitespace-nowrap">{mac ? "Mac" : macShown ? `Linux · ${label}` : label}</span>
             <CaretDown size={9} weight="bold" className={cn("shrink-0 transition-transform duration-150", open && "rotate-180")} aria-hidden />
           </button>
-        </DropdownMenu.Trigger>
+        </Popover.Trigger>
       </SmartTooltip>
-      <DropdownMenu.Portal container={portalContainer ?? undefined}>
-        <DropdownMenu.Content
-          aria-label={macShown ? "Computer" : "Computer size"}
-          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "w-[340px] p-1 font-sans text-[11px] text-fg/82")}
+      <Popover.Portal container={portalContainer ?? undefined}>
+        <Popover.Content
+          aria-label={macShown ? "The new computer" : "Size of the new computer"}
+          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "p-2 font-sans text-fg/82", macShown ? "w-[380px]" : "w-[330px]")}
           style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
           side="bottom"
           align="start"
           sideOffset={4}
           collisionPadding={8}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") return;
+            // Never the prompt box's send; on the size itself, the pick is made and Enter closes.
+            event.stopPropagation();
+            if ((event.target as HTMLElement).getAttribute("role") === "spinbutton") setOpen(false);
+          }}
         >
-          <div className="adec-menu-label" aria-hidden>{macShown ? "The new computer" : "Size of the new computer"}</div>
-          {macShown && macOffer && onChooseOs ? (
-            <div role="radiogroup" aria-label="Linux or Mac" className="mx-1 mb-1.5 mt-0.5 grid grid-cols-2 gap-0.5 rounded-md bg-fg/[0.05] p-0.5">
-              {(["linux", "mac"] as const).map((choice) => (
-                <DropdownMenu.Item
-                  key={choice}
-                  role="radio"
-                  aria-checked={os === choice}
-                  data-ade-cloud-os={choice}
-                  // The menu stays open: the rows under the switch change with it.
-                  onSelect={(event) => {
-                    event.preventDefault();
-                    onChooseOs(choice);
-                  }}
-                  className={cn(
-                    "flex h-6 cursor-pointer items-center justify-center gap-1 rounded-[5px] text-[11px] font-medium outline-none transition-colors",
-                    os === choice ? "bg-card text-fg/90 shadow-sm" : "text-muted-fg/70 hover:text-fg/85 data-[highlighted]:text-fg/85",
-                  )}
-                >
-                  <MachinePlatformLogo platform={choice} size={11} />
-                  {choice === "mac" ? "Mac" : "Linux"}
-                </DropdownMenu.Item>
-              ))}
-            </div>
-          ) : null}
-          {mac ? (
-            <div className="mx-1 mb-1 rounded-md bg-fg/[0.035] px-2.5 py-2" data-ade-cloud-mac-offer>
-              <div className="flex items-center gap-2">
-                <AppleLogo size={13} weight="fill" className="shrink-0 text-fg/80" aria-hidden />
-                <span className="shrink-0 text-[11.5px] font-medium text-fg/90">{mac.label || "Mac"}</span>
-                <span className="min-w-0 flex-1 truncate text-[10.5px] tabular-nums text-muted-fg/60">{cloudMacShapeText(mac)}</span>
-                {hoursLeftMilli != null ? (
-                  <span className="shrink-0 text-right text-[10.5px] font-medium tabular-nums text-fg/80" title={`Your ${words.noun} last ${cloudMacTimeAt(mac, hoursLeftMilli, startView)} on a Mac.`}>
-                    {cloudMacTimeAt(mac, hoursLeftMilli, startView)}
-                  </span>
-                ) : null}
-              </div>
-              <p className="m-0 mt-1.5 text-[10.5px] leading-snug text-muted-fg/70">macOS with Xcode, for Apple builds and the Simulator.</p>
-              <p className="m-0 mt-1 text-[10.5px] font-medium leading-snug tabular-nums text-fg/80">
-                {capitalizeCloudPhrase(cloudMacRateText(mac, words, priced?.view ?? null))}
-              </p>
-              {/* What a stop keeps, closed until asked for; an item, so arrow keys reach it, that keeps the menu open. */}
-              <DropdownMenu.Item
-                aria-expanded={macStopOpen}
-                aria-controls={`${idBase}-mac-stop`}
-                data-ade-cloud-mac-stop-toggle
-                onSelect={(event) => {
-                  event.preventDefault();
-                  setMacStopOpen((value) => !value);
-                }}
-                className="mt-1 -mx-1 inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 text-[10.5px] leading-snug text-muted-fg/70 outline-none transition-colors hover:text-fg/85 data-[highlighted]:text-fg/85"
-              >
-                What stays when it stops
-                <CaretDown size={8} weight="bold" className={cn("shrink-0 transition-transform duration-150", macStopOpen && "rotate-180")} aria-hidden />
-              </DropdownMenu.Item>
-              {macStopOpen ? (
-                <p id={`${idBase}-mac-stop`} className="m-0 mt-1 text-[10.5px] leading-snug text-muted-fg/70">
-                  {cloudMacStopText(mac)}
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-          {mac ? null : (
-          <DropdownMenu.RadioGroup
+          <CloudSizeStepper
+            tiers={tiers}
             value={tierId}
-            onValueChange={(value) => {
-              const next = tiers.find((tier) => tier.id === value);
-              if (next) onChoose(next.id);
+            byKind={byKind}
+            disabled={disabled}
+            onPick={(id) => {
+              if (mac) onChooseOs?.("linux");
+              if (id !== tierId) onChoose(id);
             }}
-          >
-            {tiers.map((tier) => {
-              const facts = cloudTierFacts(tier, words);
-              // One line per size (B14-14); what it runs is in the row's hover
-              // text, and in its description for the keyboard and screen readers.
-              const shape = `${tier.cpu} CPU · ${tier.memoryGb} GB`;
-              const runs = facts.full ? `Full computer: ${facts.runs}` : facts.runs;
-              // Hours as time at this size (Small reads "Unlimited", never a multiplier); a bigger size waits for the account.
-              // At the price this start pays now: a size free with ads now (Free's Small) reads "Unlimited" and claims no time.
-              const rateNow = { multiplierMilli: cloudTierRateNowMilli(tier, startView) };
-              const usesHours = cloudTierUsesHours(rateNow);
-              const hoursAt = usesHours && hoursLeftMilli == null ? null : cloudTierHoursAt(rateNow, hoursLeftMilli ?? 0);
-              const price = priceOf(tier);
-              const about = `${facts.specs.join(", ")}. ${runs}. ${price ?? facts.rateLine}.${usesHours && hoursAt ? ` Your ${words.noun} last ${hoursAt} here.` : ""}`;
-              const aboutId = `${idBase}-${tier.id}`;
-              return (
-                <DropdownMenu.RadioItem
-                  key={tier.id}
-                  value={tier.id}
-                  title={`${tier.label}: ${about}`}
-                  aria-label={tier.label}
-                  aria-describedby={aboutId}
-                  className={cn(MENU_ITEM_CLASS, "min-h-[30px] items-center gap-2 text-[11px]", (price || facts.full) && "flex-wrap gap-y-0.5 py-1.5", tier.id === tierId ? "text-fg/90" : "text-fg/70")}
-                >
-                  <span id={aboutId} className="sr-only">{about}</span>
-                  <span className="inline-flex h-[16px] w-[16px] shrink-0 items-center justify-center"><CloudSizeIcon tier={tier.id} size={15} /></span>
-                  <span className="shrink-0 text-[11.5px] font-medium">{tier.label}</span>
-                  <span className="min-w-0 flex-1 truncate text-[10.5px] tabular-nums text-muted-fg/60">{shape}</span>
-                  {hoursAt ? (
-                    <span className="w-[56px] shrink-0 text-right text-[10.5px] font-medium tabular-nums text-fg/80">{hoursAt}</span>
-                  ) : null}
-                  <span className="flex w-3 shrink-0 justify-end">
-                    <DropdownMenu.ItemIndicator>
-                      <Check size={11} weight="bold" className="adec-check" aria-hidden />
-                    </DropdownMenu.ItemIndicator>
-                  </span>
-                  {facts.full ? (
-                    // What a full computer adds over a size of the same shape (the Settings table's tag, the size finder's words).
-                    <span aria-hidden className="flex basis-full items-center gap-1.5 pl-6 text-[10.5px] leading-snug text-muted-fg/75">
-                      <span className="kit-tag shrink-0">Full computer</span>
-                      <span className="min-w-0 truncate">{facts.runs}</span>
-                    </span>
-                  ) : null}
-                  {price ? (
-                    // Pricing v3: both prices, on their own line under the size (the row's first line stays as it was).
-                    <span aria-hidden className="basis-full pl-6 text-[10.5px] leading-snug tabular-nums text-muted-fg/75">{price}</span>
-                  ) : null}
-                </DropdownMenu.RadioItem>
-              );
-            })}
-          </DropdownMenu.RadioGroup>
-          )}
+            leftMilli={hoursLeftMilli}
+            words={words}
+            priced={priced}
+            fullPrice={fullPrice}
+            extraKind={macShown && macOffer ? cloudMacKind({
+              offer: macOffer,
+              on: mac != null,
+              onPick: () => onChooseOs?.("mac"),
+              leftMilli: hoursLeftMilli,
+              words,
+              view: priced?.view ?? null,
+              fullPrice,
+            }) : null}
+          />
           {mac ? null : (
-            <>
-              <DropdownMenu.Separator className="my-1 h-px bg-fg/[0.06]" />
-              <div className="px-2 py-1.5 text-[10.5px] leading-snug text-muted-fg/60">
-                {words.Noun} count only while the computer is awake.
-              </div>
-            </>
+            <p className="m-0 mt-1.5 border-t border-fg/[0.06] px-1 pt-1.5 text-center text-[10.5px] leading-snug text-muted-fg/60">
+              {words.Noun} count only while the computer is awake.
+            </p>
           )}
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
-    </DropdownMenu.Root>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }
 
