@@ -329,6 +329,20 @@ describe("destructive CTO tools", () => {
     expect(result.success).toBe(true);
     expect(deleteRule).toHaveBeenCalledWith({ id: "rule-1" });
   });
+
+  it("stamps savedBy agent and strips draft.savedBy in saveAutomation", async () => {
+    const saveDraft = vi.fn().mockReturnValue({ rule: { id: "rule-new" }, rules: [] });
+    const tools = createCtoOperatorTools(runtimeShapedDeps({
+      automationPlannerService: {
+        parseNaturalLanguage: vi.fn(),
+        validateDraft: vi.fn(),
+        saveDraft,
+        simulate: vi.fn(),
+      },
+    }));
+    await tools.saveAutomation!.execute({ draft: { name: "fresh", savedBy: "person" } } as never);
+    expect(saveDraft).toHaveBeenCalledWith({ draft: { name: "fresh" }, savedBy: "agent" });
+  });
 });
 
 describe("CTO secret exposure", () => {

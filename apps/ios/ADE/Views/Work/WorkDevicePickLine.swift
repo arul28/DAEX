@@ -216,6 +216,7 @@ struct WorkDevicePickSheet: View {
         .padding(.bottom, 16)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
       }
+      .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize)
     }
     .presentationDetents([.height(min(headHeight + bodyHeight + 8, 640)), .large])

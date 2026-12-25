@@ -258,6 +258,7 @@ struct WorkLanePickerMenu: View {
         }
         .padding(.bottom, 12)
       }
+      .scrollIndicators(.hidden)
       .scrollDismissesKeyboard(.interactively)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -459,6 +460,7 @@ struct WorkStartPlaceSheet: View {
           .frame(maxWidth: 560)
           .frame(maxWidth: .infinity)
         }
+        .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
       }
       .background(ADEColor.pageBackground.ignoresSafeArea())

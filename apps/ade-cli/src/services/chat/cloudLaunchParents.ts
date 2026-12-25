@@ -36,7 +36,6 @@ export function createCloudLaunchParents(deps: {
       const wakeToken = known?.parentChatSessionId === parentChatSessionId ? known.wakeToken : randomBytes(24).toString("base64url");
       // A computer that can't ask this one whether the parent is a Lead learns how it wants its reports.
       const childReportMode = located.runtime.sessionService.get(parentChatSessionId)?.lead?.childReportMode;
-      const planned = create.workGroup ? null : service.planWorkGroupForRemoteChild(parentChatSessionId);
       chats.recordRemoteChild({
         parentChatSessionId,
         parentScope: located.scope,
@@ -57,13 +56,8 @@ export function createCloudLaunchParents(deps: {
           spawnKind,
           ...(childReportMode ? { childReportMode } : {}),
         },
-        workGroup: planned?.group ?? null,
         started(launch) {
           try {
-            const sessions = located.runtime.sessionService;
-            if (planned?.createdForParent && !sessions.get(parentChatSessionId)?.workGroup && !sessions.isManuallyUngrouped?.(parentChatSessionId)) {
-              sessions.setWorkGroup(parentChatSessionId, planned.group);
-            }
             service.notifyRemoteChildSpawned({
               parentSessionId: parentChatSessionId,
               childSessionId: launchId,

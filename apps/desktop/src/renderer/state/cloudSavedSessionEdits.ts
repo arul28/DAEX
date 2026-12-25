@@ -1,6 +1,6 @@
 /**
  * Changes to sessions of a DAEX Cloud computer that is not awake (delete,
- * rename, pin, snooze, settle). They go to the account, which shows them on
+ * rename, pin, snooze, group, settle). They go to the account, which shows them on
  * every device and keeps them for the computer's next wake; this window's rows
  * show them at once. `cloudSavedChatsSync.ts` reads the list they change.
  */
@@ -9,11 +9,12 @@ import type { OpenProjectBinding } from "../../shared/types/core";
 import type { TerminalSessionSummary } from "../../shared/types";
 import { savedChatsMachineKey, type CloudSessionEdit } from "../../shared/cloudSavedChats";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
+import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
 import { cloudConnectionMachineKey, savedChatLocation } from "./cloudSavedChats";
-import { forgetCloudSavedChatsDeleted, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, forgetCloudSavedChatsDeleted, goneCloudMachineKey, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
 import { savedTerminalAddress } from "./cloudSavedTerminals";
 
 /** `/settle` and `/edits` under `/cloud/chats/:m` take at most 200 ids; a group of rows can be larger. */
@@ -74,7 +75,7 @@ export class PartialSavedChatsSettleError extends Error {
 function slicesOfCloudMachine(machineKey: string) {
   const wanted = machineKey.toLowerCase();
   return Object.entries(rootAppStoreApi.getState().crossMachineLanesByMachineId)
-    .filter(([sliceId]) => (savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId))?.toLowerCase() === wanted)
+    .filter(([sliceId]) => (savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId) ?? goneCloudMachineKey(sliceId))?.toLowerCase() === wanted)
     .map(([, entry]) => entry);
 }
 
@@ -123,7 +124,7 @@ async function sendForSavedRows(
 }
 
 /**
- * Deletes, renames, pins, snoozes or settles sessions of a cloud computer that
+ * Deletes, renames, pins, snoozes, groups or settles sessions of a cloud computer that
  * is not awake, by their Work rows. The account shows it everywhere at once
  * and the computer does the same at its next wake; nothing wakes here. With
  * the computer deleted, the saved copies themselves are changed or deleted.
@@ -169,6 +170,7 @@ export async function editSavedCloudSessions(
         ...(edit.title !== undefined ? { title: edit.title } : {}),
         ...(edit.pinned !== undefined ? { pinned: edit.pinned } : {}),
         ...(edit.snoozedUntil !== undefined ? { snoozedUntil: edit.snoozedUntil } : {}),
+        ...(edit.workGroup !== undefined ? { workGroup: edit.workGroup } : {}),
       };
       patchSavedRows(machineKey, (sessions) => patchRows(sessions, changed, (session) => ({
         ...session,
@@ -179,6 +181,22 @@ export async function editSavedCloudSessions(
     }
   }
   return changedOrThrow([...changed], failed, error);
+}
+
+/**
+ * Puts Work rows of a cloud computer at rest in a Workstream Group, or takes
+ * them out (null). The rows are named, not looked up by their group: the
+ * caller already shows the change. Answers whether any changed, or null when
+ * the computer behind `pin` takes the change itself.
+ */
+export async function editRestingWorkGroup(
+  pin: OpenProjectBinding | null | undefined,
+  rowIds: readonly string[],
+  workGroup: SessionWorkGroup | null,
+): Promise<boolean | null> {
+  const machineKey = cloudMachineKeyAtRest(pin);
+  if (!machineKey) return null;
+  return rowIds.length > 0 && (await editSavedCloudSessions(machineKey, rowIds, { workGroup }, pin)).length > 0;
 }
 
 /** Takes deleted rows out of this window with the subagents that go with each, and keeps a late list from bringing any back. */

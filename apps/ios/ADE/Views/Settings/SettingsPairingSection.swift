@@ -433,6 +433,7 @@ struct DiscoverHostsList: View {
       }
       .listStyle(.insetGrouped)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Nearby Computers")
       .navigationBarTitleDisplayMode(.inline)

@@ -1700,10 +1700,12 @@ struct WorkFileChangeCardView: View, Equatable {
   }
 }
 
-/// A failed turn in the thread: one quiet line, no box (desktop
-/// `TurnFailureLine`). The amber glyph and the title make it hard to miss;
-/// Retry, Switch model and Details are plain text buttons. What went wrong in
-/// full waits behind Details, unless the person has to act on it first.
+/// A failed turn in the thread (desktop `TurnFailureCard`). A plain failure is
+/// one quiet line, no box: the amber glyph and the title make it hard to miss,
+/// Retry and Details are text buttons, and what went wrong waits behind
+/// Details. One the person has to act on first is a neutral card: whose failure
+/// it is as a mark, a short title, one sentence, and the way out as the filled
+/// button. Amber is only the dot on the mark.
 struct WorkTurnErrorBlockView: View, Equatable {
   nonisolated static func == (lhs: WorkTurnErrorBlockView, rhs: WorkTurnErrorBlockView) -> Bool {
     lhs.card == rhs.card
@@ -1778,7 +1780,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var authAction: WorkTurnErrorAuthAction? {
-    workTurnErrorAuthAction(
+    if card.offersGitHubConnect { return .connectGitHub }
+    return workTurnErrorAuthAction(
       title: card.title,
       body: card.body ?? "",
       technicalDetail: card.technicalDetail,
@@ -1789,7 +1792,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   private var displayTitle: String {
     workTurnErrorDisplayTitle(
       card.title,
-      authAction: authAction,
+      // GitHub isn't broken there, only not connected: the card's own title stands.
+      authAction: card.offersGitHubConnect ? nil : authAction,
       body: card.body,
       technicalDetail: card.technicalDetail
     )
@@ -1834,7 +1838,113 @@ struct WorkTurnErrorBlockView: View, Equatable {
     return parts.joined(separator: "\n\n")
   }
 
+  /// The failure has its own way out here (connect, sign in, another model): it gets the card.
+  private var isCard: Bool {
+    instruction != nil && (authAction != nil || card.offersModelSwitch)
+  }
+
   var body: some View {
+    Group {
+      if isCard { actionCard } else { line }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(displayTitle)
+    .accessibilityIdentifier("Work.TurnError.Block")
+  }
+
+  private var actionCard: some View {
+    HStack(alignment: .top, spacing: 12) {
+      if !dynamicTypeSize.isAccessibilitySize { markWell }
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(displayTitle)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+          failureCount
+        }
+        if let instruction {
+          Text(instruction)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 3)
+        }
+        cardButtons
+          .padding(.top, 11)
+        if authAction == .connectGitHub {
+          WorkTurnErrorGitHubFeedbackRow()
+            .padding(.top, 8)
+        }
+        if isDetailsOpen, !details.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            metaLine
+            detailsText
+          }
+          .padding(.top, 10)
+        }
+      }
+    }
+    .adeKitCard()
+  }
+
+  /// Whose failure it is: GitHub, the free model's maker, or DAEX Free Models.
+  private var markWell: some View {
+    ADEKitMarkWell(dot: .warn) {
+      if authAction == .connectGitHub {
+        ADEProviderMark(assetName: "ProviderGitHub", size: 19)
+      } else if let makerKey {
+        WorkProviderBareLogo(provider: makerKey, fallbackSymbol: "sparkles", tint: ADEColor.textSecondary, size: 19)
+      } else {
+        Image(systemName: card.offersModelSwitch ? "gift.fill" : "person.crop.circle")
+          .font(.system(size: 16, weight: .medium))
+          .foregroundStyle(card.offersModelSwitch ? ADEColor.accentText : ADEColor.textSecondary)
+      }
+    }
+  }
+
+  /// The mark the held model wears in the picker. Nil when every DAEX Free Model stopped.
+  private var makerKey: String? {
+    guard card.offersModelSwitch, let label = card.turnModelLabel ?? fallbackModelLabel else { return nil }
+    guard !card.stopsEveryFreeModel else { return nil }
+    return workAdeFreeModels.first { $0.displayName == label }?.maker.logoKey
+  }
+
+  private var cardButtons: some View {
+    WorkPillWrapLayout(spacing: 12, lineSpacing: 4, wrapsBeforeCutting: true) {
+      switch authAction {
+      case .connectGitHub:
+        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+      case .signIn:
+        if let onSignIn {
+          pill("Sign in", identifier: "Work.TurnError.SignIn", prominent: true, action: onSignIn)
+        }
+      case nil:
+        EmptyView()
+      }
+      if card.offersModelSwitch, let onSwitchModel {
+        pill("Switch model", identifier: "Work.TurnError.SwitchModel", prominent: authAction == nil, action: onSwitchModel)
+      }
+      HStack(spacing: 16) {
+        if let onRetry {
+          link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
+        }
+        if !details.isEmpty { detailsLink }
+      }
+    }
+  }
+
+  private func pill(_ title: String, identifier: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+    Button(title) {
+      ADEHaptics.light()
+      action()
+    }
+    .buttonStyle(ADEKitButtonStyle(prominent: prominent, adaptive: dynamicTypeSize.isAccessibilitySize))
+    .accessibilityIdentifier(identifier)
+  }
+
+  private var line: some View {
     VStack(alignment: .leading, spacing: 0) {
       headline
       VStack(alignment: .leading, spacing: 0) {
@@ -1847,30 +1957,38 @@ struct WorkTurnErrorBlockView: View, Equatable {
             .padding(.top, 2)
         }
         links
-        if authAction == .connectGitHub {
-          WorkTurnErrorGitHubFeedbackRow()
-        }
         if isDetailsOpen, !details.isEmpty {
-          Text(details)
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundStyle(ADEColor.textSecondary)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.leading, 10)
-            .overlay(alignment: .leading) {
-              Rectangle().fill(ADEColor.border.opacity(0.6)).frame(width: 1)
-            }
+          detailsText
             .padding(.bottom, 4)
-            .transition(.opacity)
-            .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
         }
       }
       .padding(.leading, 20)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel(displayTitle)
-    .accessibilityIdentifier("Work.TurnError.Block")
+  }
+
+  private var detailsText: some View {
+    Text(details)
+      .font(.system(.caption2, design: .monospaced))
+      .foregroundStyle(ADEColor.textSecondary)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.leading, 10)
+      .overlay(alignment: .leading) {
+        Rectangle().fill(ADEColor.border.opacity(0.6)).frame(width: 1)
+      }
+      .transition(.opacity)
+      .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
+  }
+
+  @ViewBuilder
+  private var failureCount: some View {
+    if card.failureCount > 1 {
+      Text("×\(card.failureCount)")
+        .font(.footnote.monospacedDigit())
+        .foregroundStyle(ADEColor.textMuted)
+        .fixedSize()
+        .accessibilityLabel("\(card.failureCount) times")
+    }
   }
 
   private var headline: some View {
@@ -1884,13 +2002,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
         .font(.footnote.weight(.medium))
         .foregroundStyle(ADEColor.textPrimary)
         .fixedSize(horizontal: false, vertical: true)
-      if card.failureCount > 1 {
-        Text("×\(card.failureCount)")
-          .font(.footnote.monospacedDigit())
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize()
-          .accessibilityLabel("\(card.failureCount) times")
-      }
+      failureCount
       Spacer(minLength: 8)
       if !dynamicTypeSize.isAccessibilitySize { metaLine }
     }
@@ -1912,48 +2024,34 @@ struct WorkTurnErrorBlockView: View, Equatable {
 
   private var links: some View {
     WorkPillWrapLayout(spacing: 16, lineSpacing: 0, wrapsBeforeCutting: true) {
-      switch authAction {
-      case .connectGitHub:
-        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
-      case .signIn:
-        if let onSignIn {
-          link("Sign in", identifier: "Work.TurnError.SignIn", tint: ADEColor.accentText, action: onSignIn)
-        }
-      case nil:
-        EmptyView()
+      // Only where another model is a way out, as on the desktop: a limit.
+      if resolvedCategory == "rate_limit", let onSwitchModel {
+        link("Switch model", identifier: "Work.TurnError.SwitchModel", action: onSwitchModel)
       }
-      // Only where another model is a way out, as in the desktop's line: a limit.
-      if card.offersModelSwitch || resolvedCategory == "rate_limit" { switchModelLink }
       if let onRetry {
         link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
       }
-      if !details.isEmpty {
-        link(isDetailsOpen ? "Hide details" : "Details", identifier: "Work.TurnError.DetailsToggle") {
-          if let onToggleDetails {
-            onToggleDetails()
-          } else {
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-              localDetailsExpanded.toggle()
-            }
-          }
+      if !details.isEmpty { detailsLink }
+    }
+  }
+
+  private var detailsLink: some View {
+    link(isDetailsOpen ? "Hide details" : "Details", identifier: "Work.TurnError.DetailsToggle") {
+      if let onToggleDetails {
+        onToggleDetails()
+      } else {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+          localDetailsExpanded.toggle()
         }
       }
     }
   }
 
-  @ViewBuilder
-  private var switchModelLink: some View {
-    if let onSwitchModel {
-      link("Switch model", identifier: "Work.TurnError.SwitchModel", action: onSwitchModel)
-    }
-  }
-
-  /// A quiet text button (desktop `TurnFailureLine`'s links). It takes taps a
-  /// little outside its words, so it is 44 points tall.
+  /// A quiet text button. It takes taps a little outside its words, so it is
+  /// 44 points tall.
   private func link(
     _ title: String,
     identifier: String,
-    tint: Color = ADEColor.textSecondary,
     disabled: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
@@ -1963,7 +2061,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
     } label: {
       Text(title)
         .font(.footnote.weight(.medium))
-        .foregroundStyle(tint)
+        .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
         .frame(minHeight: 36)
         .contentShape(Rectangle().inset(by: -4))
@@ -1980,6 +2078,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
 private struct WorkTurnErrorConnectGitHubButton: View {
   var customAction: (() -> Void)? = nil
   @ObservedObject private var github = GitHubAccountConnection.shared
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     Button {
@@ -1995,26 +2094,20 @@ private struct WorkTurnErrorConnectGitHubButton: View {
         }
       }
     } label: {
-      HStack(spacing: 5) {
+      HStack(spacing: 6) {
         if github.connecting {
           ProgressView()
             .controlSize(.mini)
             .tint(.white)
         } else {
-          Image(systemName: "arrow.triangle.branch")
-            .font(.system(size: 10.5, weight: .semibold))
+          Image("ProviderGitHub").renderingMode(.template).resizable().scaledToFit()
+            .frame(width: 14, height: 14)
+            .accessibilityHidden(true)
         }
         Text(github.connecting ? "Connecting…" : "Connect GitHub")
-          .font(.caption.weight(.semibold))
-          .lineLimit(1)
       }
-      .foregroundStyle(.white)
-      .padding(.horizontal, 11)
-      .frame(minHeight: 28)
-      .background(ADEColor.accent, in: Capsule(style: .continuous))
-      .contentShape(Capsule(style: .continuous))
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))
     .disabled(github.connecting)
     .accessibilityIdentifier("Work.TurnError.ConnectGitHub")
   }

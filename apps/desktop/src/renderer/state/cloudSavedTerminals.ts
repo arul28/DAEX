@@ -1,5 +1,6 @@
 import type { CloudSessionRow } from "../../../../account-directory/src/cloud/contract";
 import type { TerminalSessionSummary } from "../../shared/types";
+import { normalizeSessionWorkGroup } from "../../shared/workGroups";
 
 /**
  * Saved CLI and shell copies of an ADE Cloud computer that is not on, as Work
@@ -40,6 +41,7 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     cloudSavedCopy: true,
     ...(row.settledAt ? { settledAt: row.settledAt } : {}),
     ...(row.snoozedUntil ? { snoozedUntil: row.snoozedUntil } : {}),
+    workGroup: normalizeSessionWorkGroup(row.workGroup),
     ...(row.parentChatId && row.parentChatId !== row.sessionId ? { orchestrationParentSessionId: row.parentChatId } : {}),
     ...(row.spawnKind === "subagent" || row.spawnKind === "peer" ? { spawnKind: row.spawnKind } : {}),
     ...(row.chatSessionId ? { chatSessionId: row.chatSessionId } : {}),

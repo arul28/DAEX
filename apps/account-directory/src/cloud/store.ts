@@ -25,6 +25,7 @@ import {
 import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
+import { usedStatement, wakeSeenStatements } from "./timerIdle";
 
 /**
  * The computers and accounts in D1, and the one place that moves hours. Live
@@ -301,6 +302,12 @@ export type ComputerRow = {
   event_wakes?: boolean;
   /** The person pressed "Keep it": the idle clock restarts here. */
   idle_kept_at?: number | null;
+  /**
+   * A Free computer only timers woke since someone last used it: its idle clock from before them, and whether a
+   * timer is booked now (migration 0156, `timerIdle.ts`). Side tables, not on the row: hydrated by `withTimerIdle`.
+   */
+  timer_idle_since?: number | null;
+  timer_booked?: boolean;
   /** A save-and-delete run in flight. */
   idle_claimed_at?: number | null;
   /** That run's claim to delete, taken just before the provider delete; "Keep it" is refused after it. */
@@ -1405,6 +1412,8 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     computer.delete_warned_1d_at = null;
     // Awake, its lanes can change: the backups it rested with are not current any more.
     statements.push(clearBackupRestStatement(env, computer.instance_id, onlyIf));
+    // On Free only a person's use restarts the idle clock, not a timer's wake (`timerIdle.ts`).
+    statements.push(...wakeSeenStatements(env, computer.instance_id, reason, now, guard));
   }
   computer.status = status;
   computer.status_changed_at = now;
@@ -1565,6 +1574,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id),
+    usedStatement(env, computer.instance_id),
   ];
 }
 

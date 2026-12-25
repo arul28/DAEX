@@ -6137,9 +6137,30 @@ func eventCard(
         nextAction: "Switch to another model to keep going in this chat."
       )
       card.offersModelSwitch = true
+      card.stopsEveryFreeModel = true
       card.errorCategory = "rate_limit"
       return card
     case .error(let message, let detail, let category, _, let title, let nextAction):
+      if let held = workAdeFreeHeldRefusal(message: message, detail: detail) {
+        // One free model is held back while others run: the server's sentence, with each way out as a button.
+        var card = WorkEventCardModel(
+          id: envelope.id,
+          kind: "error",
+          title: held.title,
+          icon: "hourglass",
+          tint: .warning,
+          timestamp: envelope.timestamp,
+          body: message,
+          bullets: [],
+          metadata: [],
+          technicalDetail: detail,
+          nextAction: nil
+        )
+        card.offersModelSwitch = true
+        card.offersGitHubConnect = held == .connectGitHub
+        card.errorCategory = "rate_limit"
+        return card
+      }
       // Title, next action and the technical fold are already resolved on the
       // event — the host's presentation when it sent one, the per-category
       // derivation when it did not. Only the glyph and tint come from here.

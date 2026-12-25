@@ -77,6 +77,22 @@ async function sleepingComputer() {
   return { env, exec, r2, save, call, list, ids, pending, pendingPage, nudged };
 }
 
+/** Runs `step` once, after the next request read the words that wait and before it writes them. */
+function betweenReadAndWrite(box: { env: CloudEnv }, step: () => Promise<unknown>) {
+  const { DB } = box.env;
+  const prepare = DB.prepare.bind(DB);
+  DB.prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (!sql.includes("select user_id, session_id, title_sealed")) return statement;
+    DB.prepare = prepare;
+    return { bind: (...values: unknown[]) => ({ all: async () => {
+      const read = await statement.bind(...values).all();
+      await step();
+      return read;
+    } }) } as unknown as D1PreparedStatement;
+  };
+}
+
 describe("changes to a chat whose cloud computer is not awake", () => {
   it("hides a deleted chat with its subagents at once, and undo brings them all back", async () => {
     const box = await sleepingComputer();
@@ -230,6 +246,103 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await box.pending()).toMatchObject([{ sessionId: "peer", settledAt: null }]);
   });
 
+  it("keeps a chat's Workstream Group, and a removal from it, through saves and answers by any computer version", async () => {
+    const box = await sleepingComputer();
+    const sleepy = { id: "wg-sleepy", name: "Sleepy group", icon: "moon", color: "#336699" };
+    const other = { id: "wg-other", name: "Other group" };
+    const peer = async () => (await box.list()).find((chat) => chat.chatId === "peer")!;
+    const answer = async (extra: object = {}) => {
+      const [edit] = await box.pending();
+      await box.call("POST", "/applied", { applied: [{ sessionId: "peer", updatedAt: edit!.updatedAt, ...extra }] });
+    };
+
+    // A computer that says nothing leaves no key: a client can tell it from "in no group".
+    expect(await peer()).not.toHaveProperty("workGroup");
+    await box.save("peer", { workGroup: sleepy }, 2);
+    expect(await peer()).toMatchObject({ workGroup: sleepy });
+    // An older version's save, and a malformed group, are taken and change no group.
+    await box.save("peer", {}, 3);
+    await box.save("peer", { workGroup: { id: "no spaces allowed", name: "x" } }, 4);
+    expect(await peer()).toMatchObject({ workGroup: sleepy });
+
+    // Ungrouped at rest: a save from before the computer did it never brings the group back.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: null } });
+    await box.save("peer", { workGroup: sleepy }, 5);
+    expect(await peer()).toMatchObject({ workGroup: null });
+    expect(await box.pending()).toMatchObject([{ sessionId: "peer", workGroup: null }]);
+    await answer({ workGroup: true });
+    expect(await box.pending()).toEqual([]);
+    await box.save("peer", {}, 6);
+    expect(await peer()).toMatchObject({ workGroup: null });
+
+    // A name and a group from two devices both stay. An older computer did only the name: the group waits for its update.
+    // The name lands after the group's request read the words that wait, and before it wrote them.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "Older name" } });
+    betweenReadAndWrite(box, () => box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } }));
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: other } });
+    expect(await box.pending()).toMatchObject([{ title: "New name", workGroup: other }]);
+    await answer();
+    const [left] = await box.pending();
+    expect(left).toMatchObject({ sessionId: "peer", workGroup: other });
+    expect(left).not.toHaveProperty("title");
+    await box.save("peer", { title: "New name" }, 7);
+    expect(await peer()).toMatchObject({ title: "New name", workGroup: other });
+    await answer({ workGroup: true });
+    expect(await box.pending()).toEqual([]);
+
+    for (const workGroup of ["wg-x", {}, { id: "wg-x" }, { id: "../x", name: "x" }, { id: "a".repeat(200), name: "x" }]) {
+      expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup } })).toMatchObject({ error: { code: "bad_request" } });
+    }
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: { id: "wg-x", name: "n".repeat(5000), icon: "i".repeat(5000), color: "url(x)" } } });
+    expect((await peer()).workGroup).toEqual({ id: "wg-x", name: "n".repeat(80) });
+
+    // A group's name is the person's own words: sealed in both tables.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: sleepy } });
+    for (const table of ["cloud_chat_copies", "cloud_session_edits"]) {
+      const { results } = await box.env.DB.prepare(`select * from ${table}`).all();
+      expect(results.length).toBeGreaterThan(0);
+      expect(JSON.stringify(results)).not.toMatch(/Sleepy|wg-sleepy/);
+    }
+  });
+
+  it("never makes a Workstream Group change again: not one its computer finished, nor one that waits on an older computer past the chat's next use", async () => {
+    const box = await sleepingComputer();
+    const old = { id: "wg-old", name: "Old group" };
+    const peer = async () => (await box.list()).find((chat) => chat.chatId === "peer")!;
+    const at = (ms: number) => new Date(NOW + ms).toISOString();
+
+    // The computer finishes the group while a rename that read it is on its way: the rename brings nothing back.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: old } });
+    const [first] = await box.pending();
+    betweenReadAndWrite(box, () => box.call("POST", "/applied", { applied: [{ sessionId: "peer", updatedAt: first!.updatedAt, workGroup: true }] }));
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } });
+    const [rename] = await box.pending();
+    expect(rename).toMatchObject({ title: "New name" });
+    expect(rename).not.toHaveProperty("workGroup");
+
+    // A computer that does groups has yet to do this one: the chat's use ends nothing.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: old } }, "user-1", NOW + 2000);
+    await box.save("peer", { workGroup: null, lastActivityAt: at(60_000) }, 2);
+    expect(await peer()).toMatchObject({ workGroup: old });
+    // An older one can't. Its save from before the edit leaves the edit waiting; one after the chat's next use ends the group alone.
+    await box.save("peer", { lastActivityAt: at(1000) }, 3);
+    expect(await box.pending()).toMatchObject([{ title: "New name", workGroup: old }]);
+    await box.save("peer", { lastActivityAt: at(60_000) }, 4);
+    const [left] = await box.pending();
+    expect(left).toMatchObject({ title: "New name" });
+    expect(left).not.toHaveProperty("workGroup");
+    expect(await peer()).not.toHaveProperty("workGroup");
+    // Nor does its answer, on its way at that save, bring the group back.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: old } }, "user-1", NOW + 70_000);
+    const [both] = await box.pending();
+    betweenReadAndWrite(box, () => box.save("peer", { lastActivityAt: at(80_000) }, 5));
+    await box.call("POST", "/applied", { applied: [{ sessionId: "peer", updatedAt: both!.updatedAt }] });
+    expect(await box.pending()).toEqual([]);
+    // Updated, it says what the person chose there since.
+    await box.save("peer", { workGroup: { id: "wg-new", name: "New group" }, lastActivityAt: at(80_000) }, 6);
+    expect(await peer()).toMatchObject({ workGroup: { id: "wg-new" } });
+  });
+
   it("ends a delete an older computer never does once the chat is used there again, never one a current computer will do", async () => {
     const later = { lastActivityAt: new Date(NOW + DAY_MS).toISOString() };
     for (const [features, shown] of [["", ["child", "grandchild", "main", "peer", "stray"]], ["session_edits", ["peer", "stray"]]] as const) {
@@ -274,7 +387,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect((await box.list()).find((chat) => chat.chatId === "stray")).toMatchObject({ laneId: "lane-cloud", laneName: "fix login", laneColor: null });
   });
 
-  it("round-trips spawnKind and chatSessionId on saved CLI and shell copies without refusing invalid values", async () => {
+  it("round-trips spawnKind, chatSessionId and the Workstream Group on saved CLI and shell copies without refusing invalid values", async () => {
     const box = await sleepingComputer();
     const putSession = async (sessionId: string, row: Record<string, unknown>) => {
       const url = new URL(`https://dir.test/cloud/sessions/mk-1/${sessionId}`);
@@ -306,7 +419,10 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       toolType: "codex",
       parentChatId: "main",
       spawnKind: "subagent",
+      workGroup: { id: "wg-1", name: "Group" },
     });
+    // An older version saves it again, with no word of its group.
+    await putSession("cli-sub-1", { kind: "cli", title: "impl:fix", toolType: "codex", parentChatId: "main", spawnKind: "subagent" });
     await putSession("shell-attached-1", {
       kind: "shell",
       title: "Shell",
@@ -340,7 +456,9 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       kind: "cli",
       parentChatId: "main",
       spawnKind: "subagent",
+      workGroup: { id: "wg-1", name: "Group" },
     });
+    expect(byId.get("shell-attached-1")).not.toHaveProperty("workGroup");
     expect(byId.get("cli-sub-1")?.chatSessionId).toBeUndefined();
     expect(byId.get("shell-attached-1")).toMatchObject({
       kind: "shell",

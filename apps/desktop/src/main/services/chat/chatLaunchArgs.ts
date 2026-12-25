@@ -205,6 +205,7 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
     if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
     parsed.lead = lead;
   }
+  if (value.noParent === true) parsed.noParent = true;
 
   return parsed;
 }

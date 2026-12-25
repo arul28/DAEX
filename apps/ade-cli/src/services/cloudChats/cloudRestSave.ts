@@ -84,6 +84,7 @@ import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects
 import type { LanePullRequest } from "../../../../desktop/src/main/services/prs/prService";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
+import { redactedWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import type { AdeRuntime } from "../../bootstrap";
 import { canonicalGithubRepoHere } from "../projects/accountProjectAliases";
@@ -165,6 +166,8 @@ export type CloudRestSaveDeps = {
   uploadSubagentCopy?: (parentSessionId: string, copy: { chatId: string; text: string; title: string | null; lastActivityAt: string | null }) => Promise<boolean>;
   /** The chats with a saved copy on the account server, by the copy's generation (`savedCloudChats`). Left out, no proof is saved. */
   savedChats?: () => ReadonlyMap<string, number>;
+  /** When a client last changed a CLI's or shell's saved copy itself (`savedSessionEditedAt`): that copy is saved again. */
+  sessionEditedAt?: (sessionId: string) => number | undefined;
   /** The ffmpeg that makes proof pictures (`findProofFfmpeg`); tests pass their own. */
   proofFfmpeg?: () => Promise<ProofFfmpeg | null>;
   /** Every lane on the computer for its backup (`cloudLaneBackup.ts`). Left out, no backup is made. */
@@ -1117,6 +1120,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowSpawnKind = row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null;
         const rowChatSessionId = row.chatSessionId?.trim() || null;
         const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
+        const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
         const set = JSON.stringify({
           pinned: row.pinned || undefined,
           snoozedUntil: row.snoozedUntil || undefined,
@@ -1127,6 +1131,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           spawnKind: rowSpawnKind || undefined,
           chatSessionId: rowChatSessionId || undefined,
           parentChatId: rowParentChatId || undefined,
+          workGroup: workGroup || undefined,
+          editedAt: deps.sessionEditedAt?.(row.id),
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
@@ -1182,6 +1188,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           pinned: row.pinned === true,
           snoozedUntil: row.snoozedUntil ?? null,
           settledAt: row.settledAt ?? null,
+          workGroup,
         };
         // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
         const deleted = () => !runtime.sessionService.get(row.id);

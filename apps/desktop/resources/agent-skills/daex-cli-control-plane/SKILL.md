@@ -164,7 +164,8 @@ a chat you start under yourself on one is refused at creation (with or
 without `--no-report`), and so is your message to such a chat linked to you.
 Use `--no-parent` for one, and only when the user asks. They share one daily
 allowance: `daex cloud hours --text` says what is left and when it resets; at
-0% none of them runs until then.
+0% none of them runs until then. GPT-6.2 Sol and GPT-6.1 Terra can stop sooner
+(no ad to show, or no GitHub connected): tell the user what the refusal says.
 
 DAEX is a mesh. You can read, message, interrupt, or stop any chat, whoever
 started it, but act on a chat that is not yours only when the user asks.

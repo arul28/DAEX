@@ -95,6 +95,7 @@ struct LaneDetailGitActionsPane: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground)
     .listSectionSpacing(.compact)
     .contentMargins(.top, 4, for: .scrollContent)

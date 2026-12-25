@@ -88,6 +88,7 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
+import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
@@ -189,6 +190,18 @@ export type CloudChatApprovals = {
   isAutomationRun(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
+  /**
+   * Plans the Workstream Group for a cloud lane chat started by `chatSessionId`
+   * in the same repository (inheriting the caller's group or minting one for
+   * both). Returns null for scouts, automations, personal/other-repo chats, or
+   * manually ungrouped parents.
+   */
+  planWorkGroup?: (
+    chatSessionId: string,
+    options: { originUrl: string | null },
+  ) => Promise<{ group: SessionWorkGroup; createdForParent: boolean } | null>;
+  /** Persists a newly minted Workstream Group onto the calling chat after the cloud launch succeeds. */
+  setParentWorkGroup?: (chatSessionId: string, group: SessionWorkGroup) => Promise<void>;
   notice(chatSessionId: string, message: string): void;
   /** Posts a card in the chat (a tier change request). Unset where the chat service can't. */
   postCard?: (chatSessionId: string, card: AdeCardPayload) => Promise<void>;
@@ -303,6 +316,57 @@ function withCallerAccess(
   if (callerLevel !== "full-auto" && callerLevel !== "auto") return create;
   if (SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null) return create;
   return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
+}
+
+/**
+ * Normalizes any explicit `workGroup` and strips CLI lineage control flags
+ * (`noParent`) from a cloud launch's `chat.create` payload before storage.
+ */
+function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"]): {
+  create: ChatLaunchChatArgs["create"];
+  noParent: boolean;
+  explicitWorkGroup: SessionWorkGroup | null;
+  explicitlyUngrouped: boolean;
+} {
+  const {
+    noParent: rawNoParent,
+    workGroup: rawWorkGroup,
+    ...rest
+  } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
+  const explicitWorkGroup = normalizeSessionWorkGroup(rawWorkGroup);
+  if (rawWorkGroup !== undefined && rawWorkGroup !== null && !explicitWorkGroup) {
+    throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
+  }
+  return {
+    create: {
+      ...rest,
+      ...(explicitWorkGroup ? { workGroup: explicitWorkGroup } : {}),
+    },
+    noParent: rawNoParent === true,
+    explicitWorkGroup,
+    explicitlyUngrouped: rawWorkGroup === null,
+  };
+}
+
+// Serializes planWorkGroup -> host.start -> setParentWorkGroup per account+chat
+// across rebuilt action bundles so parallel cloud launches from an ungrouped
+// parent never split into two groups.
+const workGroupLaunchQueues = new Map<string, Promise<void>>();
+async function serializeWorkGroupLaunch<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
+  const previous = workGroupLaunchQueues.get(queueKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate, () => gate);
+  workGroupLaunchQueues.set(queueKey, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workGroupLaunchQueues.get(queueKey) === tail) {
+      workGroupLaunchQueues.delete(queueKey);
+    }
+  }
 }
 
 export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
@@ -1182,9 +1246,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
+      const createWorkGroup = asked.chat?.create ? readCloudLaunchCreateWorkGroup(asked.chat.create) : null;
       const launch: ChatLaunchArgs = {
         ...asked,
-        ...(asked.chat?.create ? { chat: { ...asked.chat, create: withCallerAccess(asked.chat.create, callerLevel) } } : {}),
+        ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
         cloud: { sizeId, sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
         // caller's own; the cloud computer's brain records it on the lane.
@@ -1253,6 +1318,66 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const externalStarter: "cli" | "mcp" | null = approval.by === "agent" && !approval.chatSessionId && !approval.automation
         ? (approval.viaAdeMcp ? "mcp" : approval.viaCli ? "cli" : null)
         : null;
+      const startCloudLaunch = async (madeByAgent: CloudAgentMaker | null) => {
+        const canInheritWorkGroup = !existing
+          && !laneOnly
+          && Boolean(launch.chat?.create)
+          && approval.by === "agent"
+          && Boolean(chatSessionId)
+          && !approval.automation
+          && !approval.viaAdeMcp
+          && !createWorkGroup?.noParent
+          && !createWorkGroup?.explicitWorkGroup
+          && !createWorkGroup?.explicitlyUngrouped
+          && typeof deps.approvals?.planWorkGroup === "function";
+        const runStart = async () => {
+          let launchForStart = launch;
+          let plannedWorkGroup: { group: SessionWorkGroup; createdForParent: boolean } | null = null;
+          if (canInheritWorkGroup && chatSessionId && launch.chat?.create) {
+            const isAutomation = await deps.approvals!.isAutomationRun(chatSessionId).catch((error: unknown) => {
+              logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+              return true;
+            });
+            if (!isAutomation) {
+              plannedWorkGroup = await deps.approvals!.planWorkGroup!(chatSessionId, { originUrl: startArgs.originUrl }).catch((error: unknown) => {
+                logger.warn?.("cloud.lane_launch_work_group_plan_failed", { chatSessionId, error: getErrorMessage(error) });
+                return null;
+              });
+              if (plannedWorkGroup?.group) {
+                launchForStart = {
+                  ...launch,
+                  chat: {
+                    ...launch.chat,
+                    create: { ...launch.chat.create, workGroup: plannedWorkGroup.group },
+                  },
+                };
+              }
+            }
+          }
+          const started = await host.start({ ...startArgs, args: launchForStart, madeByAgent });
+          if (
+            started.created
+            && plannedWorkGroup?.createdForParent
+            && chatSessionId
+            && started.status.launch.phase !== "failed"
+            && started.status.launch.phase !== "cancelled"
+          ) {
+            await deps.approvals?.setParentWorkGroup?.(chatSessionId, plannedWorkGroup.group).catch((error: unknown) => {
+              logger.warn?.("cloud.lane_launch_parent_work_group_failed", { chatSessionId, error: getErrorMessage(error) });
+            });
+          }
+          return started;
+        };
+        const workGroupQueueKey = `${deps.accountScope?.() ?? ""}\0${chatSessionId ?? ""}`;
+        const started = canInheritWorkGroup && chatSessionId
+          ? await serializeWorkGroupLaunch(workGroupQueueKey, runStart)
+          : await runStart();
+        if (externalStarter) {
+          rememberExternalLaunchStarter(launchId, externalStarter);
+          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
+        }
+        return started;
+      };
       if (startsMac) {
         // The server decides whether this account has a Mac (`catalog.mac`, behind `mac_computers`).
         const offer = cloudMacOfferOf(account);
@@ -1280,11 +1405,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             macOffered: true,
           },
         });
-        const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
-        if (externalStarter) {
-          rememberExternalLaunchStarter(launchId, externalStarter);
-          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
-        }
+        const started = await startCloudLaunch(yes.maker);
         return started.status;
       }
       const catalog = cloudCatalogOf(account);
@@ -1320,11 +1441,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // the hours for it (launches.ts `startSizeOf`), so it is not blocked on hours here.
         ...(tier.multiplierMilli === 0 ? { usesHours: false as const } : {}),
       });
-      const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
-      if (externalStarter) {
-        rememberExternalLaunchStarter(launchId, externalStarter);
-        rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
-      }
+      const started = await startCloudLaunch(yes.maker);
       // The server refused an outside agent (`outside_agent_free_plan`) already: its sentence is the tool's error, word for word.
       const refused = started.status.launch.cloud?.refusal;
       if (approval.by === "agent" && approval.viaAdeMcp && refused?.code === CLOUD_OUTSIDE_AGENT_FREE_CODE) {

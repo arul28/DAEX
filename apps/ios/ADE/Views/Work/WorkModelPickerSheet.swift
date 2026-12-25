@@ -1006,6 +1006,7 @@ struct WorkModelPickerSheet: View {
       }
     }
     .defaultScrollAnchor(presets.isEmpty ? .center : .top, for: .alignment)
+    .scrollIndicators(.hidden)
   }
 
   @ViewBuilder
@@ -1885,6 +1886,7 @@ struct ModelPickerContentPane: View {
       .adeKitCard(padding: nil)
       .padding(12)
     }
+    .scrollIndicators(.hidden)
     .id(isSearching)
   }
 

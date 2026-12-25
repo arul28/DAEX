@@ -2,7 +2,6 @@ import type { ChatLaunchArgs, ChatLaunchSnapshot } from "../../../shared/types";
 import type { LeadChildReportMode } from "../../../shared/lead";
 import { isPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
-import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { readLeadChildReportMode } from "../chat/externalChats";
 
 /**
@@ -33,7 +32,6 @@ const TOKEN = /^[A-Za-z0-9_-]{16,128}$/;
 /** What the parent's machine did to link a launch to the chat that started it. */
 export type CloudLaunchParentLink = {
   grant: CloudLaunchParentGrant;
-  workGroup: SessionWorkGroup | null;
   /** The launch is on its way: the parent shows its new child. */
   started(launch: ChatLaunchSnapshot): void;
 };
@@ -58,10 +56,7 @@ export function withCloudParentGrant(args: ChatLaunchArgs, link: CloudLaunchPare
   const { orchestrationParentSessionId: _parent, spawnKind: _kind, ...create } = launch.chat.create;
   return {
     ...launch,
-    chat: {
-      ...launch.chat,
-      create: { ...create, ...(link?.workGroup && !create.workGroup ? { workGroup: link.workGroup } : {}) },
-    },
+    chat: { ...launch.chat, create },
     ...(link ? { [FIELD]: link.grant } : {}),
   };
 }

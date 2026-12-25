@@ -17,6 +17,7 @@ import type {
   ChatLaunchStageStatus,
 } from "./types/chatLaunch";
 import { BRAND } from "./brand";
+import { normalizeSessionWorkGroup } from "./workGroups";
 
 /**
  * Pure helpers for chat launches, shared by the host (`chatLaunchService`),
@@ -220,6 +221,7 @@ export function createChatLaunchSnapshot(args: {
   const kind = chatLaunchKindOf(launch.kind);
   const prompt = String(launch.prompt ?? "");
   const chat = kind === "chat" ? launch.chat : undefined;
+  const workGroup = chat ? normalizeSessionWorkGroup(chat.create.workGroup) : null;
   return {
     launchId: launch.launchId,
     kind,
@@ -240,6 +242,7 @@ export function createChatLaunchSnapshot(args: {
       ...(chat?.message.contextAttachments?.length ? { contextAttachments: chat.message.contextAttachments } : {}),
     },
     modelId: launch.modelId ?? chat?.create.modelId ?? null,
+    ...(workGroup ? { workGroup } : {}),
     chatSettings: chat ? chatLaunchChatSettings(chat.create) : null,
     phase: "running",
     stages: [

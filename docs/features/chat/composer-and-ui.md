@@ -23,7 +23,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `CrossMachineHandoffModal.tsx`, `ChatHandoffDialogs.tsx`, `renderer/lib/chatHandoffIntent.ts`, `renderer/lib/handoffLaunchJobs.ts` | Handoff surfaces. |
 | `ProviderSignInCard.tsx`, `ProviderSignInSlot.tsx`, `useProviderStatusRefresh.ts`, `renderer/lib/aiDiscoveryCache.ts` | Sign-in card and provider status for the chat's machine. |
 | `ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Drafts and scheduled send ([drafts doc](drafts-and-scheduled-send.md)). |
-| `TurnFailureLine.tsx`, `UsageLimitChip.tsx`, `usageLimitResumePresentation.ts`, `chatTurnState.ts` | Failed turns, usage limits, turn state. |
+| `TurnFailureCard.tsx`, `FreeModelFailureRecovery.tsx`, `UsageLimitChip.tsx`, `usageLimitResumePresentation.ts`, `chatTurnState.ts` | Failed turns, usage limits, turn state. |
 | `chatSendStarts.ts`, `useComposerSendStart.ts` | A send this window made that the transcript does not show started yet (a slow machine, a DAEX Cloud computer waking for it): the composer and transcript show it starting until its first turn mark, its own failure, a Stop or its time limit. |
 | `chatUnconfirmedSends.ts`, `unsentMessageToast.tsx` | Unconfirmed send tracking (deduped arrival check and exact comment-batch matching) and actionable unsent-message / off-chat toasts (chat/lane/machine chips, plain-English failure reason, `Open chat` across project surfaces, replay masking). |
 | `fallbackChain/` (`FallbackChainEditor.tsx`, `FallbackChainMark.tsx`, `fallbackChainPresentation.ts`) | A chat's fallback chain: the editor (session menu, usage-limit chip) and the composer mark ([chain doc](README.md#fallback-chain-per-chat)). |
@@ -227,10 +227,14 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 ### Turns, failures and limits
 
-- A failed turn is one `TurnFailureLine` with **Retry** (resends the original
-  prompt in the same thread). Usage limits have no Retry; `UsageLimitChip`
-  owns them from `AgentChatSessionSummary.usageLimitResume`: resume countdown,
-  Cancel / Resume, and **Continue on <account>** when another account has room.
+- A failed turn is one `TurnFailureCard`. With nothing to fix it is a quiet row:
+  the title, **Retry** (resends the original prompt in the same thread) and
+  Details. With a way out (a DAEX Free Models refusal, a free model's failure)
+  it is a card: the mark of whose failure it is, one sentence, and that step as
+  the one filled button. The words are never amber; only the glyph or the
+  mark's dot is. Usage limits have no Retry; `UsageLimitChip` owns them from
+  `AgentChatSessionSummary.usageLimitResume`: resume countdown, Cancel /
+  Resume, and **Continue on <account>** when another account has room.
 - **Deferred model handoffs:** a new model in an existing chat changes only the
   composer until the next send. A `model_handoff` divider appears only when the
   provider group changes.
@@ -729,7 +733,11 @@ it.
     prompt box (`AdeFreeModelsComposerNote.tsx`); a refused turn
     (`free_models_locked`, `free_models_no_cards`, `adeFreeModelsRefusal.ts`)
     reads plainly in the transcript, and a reply refused for no ads still
-    asks for its ad so the chat can run again (`lastFinishedTurn`). The
+    asks for its ad so the chat can run again (`lastFinishedTurn`).
+    `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
+    a **Switch model** button on its row, and `free_models_connect_github`
+    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and
     its `free_models_*` code the detail, never "Authentication failed" or a

@@ -882,7 +882,8 @@ async function writeDiskBaseline(env: CloudEnv, computers: TickComputer[], now: 
  * log), a disk held that day (`cloud_disk_days`: a big one that slept all day
  * costs without one wake), any cost (`cloud_account_days`: only a
  * repository's snapshots, or only the iPhone), or a snapshot whose size, so
- * its cost, isn't known. What the day cost is the report's, which ran just before.
+ * its cost, isn't known. What the day cost is the report's, which ran just before,
+ * without DAEX Free Models (`model_cost_micros`): those run with no computer.
  */
 async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, computers: TickComputer[], day: string): Promise<void> {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
@@ -897,7 +898,7 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
     env.DB.prepare("select user_id, coalesce(largest_gb, peak_gb) as largest_gb from cloud_disk_days where day = ? and peak_gb > 0")
       .bind(day).all<{ user_id: string; largest_gb: number }>(),
     env.DB.prepare(`
-      select user_id, cost_micros as costMicros, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
+      select user_id, cost_micros - model_cost_micros as costMicros, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
         snapshot_unknown_count as unknownSnapshots, container_count as containers, vm_count as vms
       from cloud_account_days where day = ?
     `).bind(day).all<CloudDayCost & { user_id: string; costMicros: number }>(),

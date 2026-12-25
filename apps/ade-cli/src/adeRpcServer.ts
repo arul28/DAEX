@@ -165,6 +165,8 @@ import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
+import { AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../desktop/src/shared/automationHome";
+import { stableJson } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
   SCENE_PREVIEW_MAX_SOURCE_BYTES,
@@ -2385,6 +2387,55 @@ function savedRuleKeptBy(
     captureError(error, { tags: { area: "rpc.model_name_guard" }, fingerprint: ["rpc", "model_name_guard", "saved_rule_read"] });
     return none;
   }
+}
+
+function sanitizeAgentProjectConfigSaveCandidate(
+  candidate: unknown,
+  current: ReturnType<NonNullable<AdeRuntime["projectConfigService"]>["get"]> | undefined,
+): unknown {
+  if (!isRecord(candidate) || !isRecord(candidate.local) || !Array.isArray(candidate.local.automations)) {
+    return candidate;
+  }
+  const localById = new Map<string, Record<string, unknown>>();
+  for (const entry of current?.local?.automations ?? []) {
+    if (isRecord(entry) && typeof entry.id === "string" && entry.id.trim()) {
+      localById.set(entry.id.trim(), entry);
+    }
+  }
+  const effectiveById = new Map<string, Record<string, unknown>>();
+  for (const entry of current?.effective?.automations ?? []) {
+    if (isRecord(entry) && typeof entry.id === "string" && entry.id.trim()) {
+      effectiveById.set(entry.id.trim(), entry);
+    }
+  }
+  let changed = false;
+  const nextAutomations = candidate.local.automations.map((entry) => {
+    if (!isRecord(entry)) return entry;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    const existingLocal = id ? localById.get(id) : undefined;
+    const existingEffective = id ? effectiveById.get(id) : undefined;
+    if (existingLocal && stableJson(existingLocal) === stableJson(entry)) {
+      return entry;
+    }
+    if (
+      isAdeCloudHome(entry.home as string | { deviceId?: string | null; kind?: string | null } | null | undefined)
+      || isAdeCloudHome(existingLocal?.home as string | { deviceId?: string | null; kind?: string | null } | null | undefined)
+      || isAdeCloudHome(existingEffective?.home as string | { deviceId?: string | null; kind?: string | null } | null | undefined)
+    ) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, AGENT_CLOUD_HOME_FORBIDDEN);
+    }
+    changed = true;
+    const { savedBy: _ignoredSavedBy, ...cleanRule } = entry;
+    return { ...cleanRule, savedBy: "agent" };
+  });
+  if (!changed) return candidate;
+  return {
+    ...candidate,
+    local: {
+      ...candidate.local,
+      automations: nextAutomations,
+    },
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -8527,14 +8578,17 @@ async function runTool(args: {
         boundChatSessionId,
       });
     }
-    if (domain === "automations" && (action === "saveRule" || action === "setRunOn")) {
+    const isAutomationDraftSave =
+      (domain === "automations" && action === "saveRule")
+      || (domain === "automation_planner" && action === "saveDraft");
+    if (isAutomationDraftSave || (domain === "automations" && action === "setRunOn")) {
       // Authorship is stamped from the authenticated caller, never taken from
       // arguments: an agent-saved rule never inherits unattended cloud/device trust.
       if (argsList || hasScalarArg) {
-        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action} requires object arguments.`);
       }
       const { savedBy: _ignoredSavedBy, ...cleanArgs } = scopedObjectArgs;
-      if (action === "saveRule" && isRecord(cleanArgs.draft)) {
+      if (isAutomationDraftSave && isRecord(cleanArgs.draft)) {
         const { savedBy: _ignoredDraftSavedBy, ...cleanDraft } = cleanArgs.draft;
         cleanArgs.draft = cleanDraft;
       }
@@ -9324,6 +9378,18 @@ async function runTool(args: {
     }
     // Last, on the very object dispatched (positional args were refused above).
     if (personMarkedDraftAction) scopedObjectArgs = withDraftPersonMark(session, scopedObjectArgs);
+    if (domain === "project_config" && action === "save" && !mayUseUserOnlyActions(session)) {
+      const currentConfig = runtime.projectConfigService?.get();
+      if (dispatchArgsList) {
+        if (dispatchArgsList.length > 0) {
+          dispatchArgsList = [sanitizeAgentProjectConfigSaveCandidate(dispatchArgsList[0], currentConfig), ...dispatchArgsList.slice(1)];
+        }
+      } else if (hasScalarArg) {
+        dispatchScalarArg = sanitizeAgentProjectConfigSaveCandidate(dispatchScalarArg, currentConfig);
+      } else {
+        scopedObjectArgs = sanitizeAgentProjectConfigSaveCandidate(scopedObjectArgs, currentConfig) as Record<string, unknown>;
+      }
+    }
     // Take over / hand back: a tool in the person's hands is refused to every
     // agent here, whichever provider runs it, because every agent command on a
     // tool passes this line. Not the person's own desktop, which drives the tool

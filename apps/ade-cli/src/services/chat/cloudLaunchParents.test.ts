@@ -47,11 +47,9 @@ function brain(name: string, chatId: string, deps: Partial<CrossScopeChatsDeps>)
     receiveExternalChildPendingInput: vi.fn((_event: ExternalChildPendingInputEvent) => undefined),
     respondToInput: vi.fn(async (_args: Record<string, unknown>) => undefined),
     noteExternalParentUnreachable: vi.fn(),
-    planWorkGroupForRemoteChild: vi.fn(() => ({ group: { id: "group-1", name: "Restore" }, createdForParent: true })),
     notifyRemoteChildSpawned: vi.fn(() => true),
   };
-  const setWorkGroup = vi.fn();
-  const runtime = { agentChatService: chat, sessionService: { get: () => ({ workGroup: null }), setWorkGroup } };
+  const runtime = { agentChatService: chat, sessionService: { get: () => ({}) } };
   const stateDir = path.join(dir, name);
   const service = createCrossScopeChats({
     projectRegistry: { list: () => [{ projectId: name, rootPath: `/projects/${name}` }] },
@@ -64,7 +62,7 @@ function brain(name: string, chatId: string, deps: Partial<CrossScopeChatsDeps>)
     stateDir,
     ...deps,
   });
-  return { chat, service, setWorkGroup, stateDir };
+  return { chat, service, stateDir };
 }
 
 /** The parent's brain and the new computer's, each reaching the other by account machine key. */
@@ -230,9 +228,7 @@ it("the launch carries the parent's grant to the computer, and one that ends bef
   await start(LAUNCH, PARENT);
   const { mode, launch } = sent(LAUNCH);
   expect(readCloudParentGrant(launch)).toMatchObject({ parentSessionId: FOREIGN_PARENT, machineKey: "key-here", permissionLevel: "auto-edit", spawnKind: "subagent" });
-  expect(launch.chat.create.workGroup).toEqual({ id: "group-1", name: "Restore" });
   if (process.platform !== "win32") expect(mode).toBe(0o600);
-  expect(here.setWorkGroup).toHaveBeenCalledWith(PARENT, { id: "group-1", name: "Restore" });
   expect(here.chat.notifyRemoteChildSpawned).toHaveBeenCalledTimes(1);
 
   await vi.waitFor(() => expect(here.chat.deliverExternalChildCompletion).toHaveBeenCalledTimes(1));
