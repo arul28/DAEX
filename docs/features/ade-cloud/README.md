@@ -590,7 +590,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   refuses turn starts from other devices with `computer_moving`
   (`REMOTE_TURN_STARTS` in `cloudMoveMark.ts`), and clients then queue. After a
   move, sends to the old address reach the new computer (`moveMessageRouteOf`,
-  up to 4 moves deep). A failed or cancelled move gives messages back.
+  up to 4 moves deep). A failed or cancelled move gives messages back. The turn
+  starts of a scout there are refused the same way (`SCOUT_TURN_STARTS`), its
+  asks wait with the files that move, and its texts wait on the relay.
 - Clients draw held messages as the person's own bubbles
   (`cloudQueuedMessageEnvelope`, `CloudQueuedMessages.tsx`) until the transcript
   shows the same `clientSendId`; only failures and sign-in waits say so.
@@ -2812,6 +2814,48 @@ before scouts is read as that project's CTO scout from its metadata.
   ([Event filters before a wake](../automations/README.md#event-filters-before-a-wake)).
   A cloud scout takes no signed webhooks.
 
+### A move takes its scouts along
+
+A server-run move between Standard and Full (`moves.ts`) takes every scout whose
+home is the old computer: its own (`cloud_bot_computers`, whose `launched` the
+new computer keeps), a CTO home from before scouts (`ade_cto_home`), and one the
+person moved onto a lane's computer. `make` asks the push relay which live
+scouts have their home there (`scoutFacts.ts`); no answer starts no move.
+
+- **Who may start it.** Both computers' DAEX must report the `scout_move`
+  feature (409 `computer_needs_update`; the new one's is read before anything on
+  the old one stops). A start of the scout's computer and a move of it never run
+  together: whichever comes second gets 409 `computer_busy`. An app that runs
+  the move itself (`moveFromInstanceId`) still gets 409 `bot_move_unsupported`.
+- **What goes** besides the home folder: `bots/` (the scouts' database with
+  chats, routines and triggers, their memory, workspaces, `texting.json`,
+  `bot-asks.json`) and each scout's browser profile without its caches. **What
+  never goes:** the old computer's claim (`cloud-home-*.json`), its sync id,
+  sockets, locks, holds, marks and DAEX sign-in. The `fit` step counts exactly
+  the paths that are packed.
+- **Whole databases.** The old computer's DAEX is held down (`brain.paused`) and
+  waited for, 10 seconds at most, before anything is packed. The new one's is
+  held down while the files land and starts once they are all in.
+- **The handoff** (`daex cloud adopt-scouts`, `cloudScoutHandoff.ts`; an agent and
+  DAEX MCP can't run it) runs on the new computer before the old one is deleted.
+  It checks the database, each scout's memory and its chat, registers the events
+  that wake the new computer (the person's texts too), and only then writes the
+  scouts' homes in one upload the account confirms. A scout the person deleted or
+  moved elsewhere meanwhile stays as they put it. Held messages are handed over
+  after it, and `delete_source` runs only when the account names no live scout on
+  the old computer.
+- **Undo.** Files that aren't whole, or a handoff that doesn't end, undo the
+  move: homes never change before the check, and ones that did are taken back by
+  the old computer, which still has every file, before the new one is deleted.
+  An undo that can't take them back keeps both computers and says so.
+- **The old computer is gone** mid-copy: the new one takes the scouts over with
+  what arrived whole, and the rest from each scout's account copy
+  (`--source-gone`). **It can't be deleted:** it is no longer the scout's
+  computer, so nothing starts it as one, and its DAEX refuses to host a scout
+  whose home is elsewhere.
+- **After a server rollback** an older server doesn't know the steps of such a
+  move (their names start with `scouts_`) and undoes it.
+
 Other account routes: `POST /cloud/instances/:id/sign-in` (the computer's own
 DAEX sign-in, again), `POST /cloud/instances/:id/sign-ins` (remote provider
 sign-in, `CLOUD_REMOTE_SIGN_IN`), `POST /cloud/projects/computers/delete` (a
@@ -2944,6 +2988,8 @@ never a pin.
     be copied and the free disk of the new computer; no room there undoes the
     move: the new computer goes and the old one stays as it was, awake. The size
     it then names is always bigger than the one that had no room.
+  - A computer that is a scout's home takes the scout along
+    ([A move takes its scouts along](#a-move-takes-its-scouts-along)).
   - Docker images, containers and volumes, and files outside the home folder,
     aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
     computer to a standard one says so when it is refused and when it is done.

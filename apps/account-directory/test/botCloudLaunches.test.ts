@@ -106,7 +106,7 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("cancelled");
   });
 
-  it("supports Pricing v3 adProof, active discovery, move refusal, cancel copy, and resting wake for bot launches", async () => {
+  it("supports Pricing v3 adProof, active discovery, cancel copy, and resting wake for bot launches", async () => {
     const turnOn = () => harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
     const launch = (launchId = LAUNCH, botId = BOT) => harness.send(OWNER, "POST", "/cloud/launches", { launchId, kind: "bot", bot: { botId, name: "Ops" } });
     turnOn();
@@ -142,11 +142,6 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     const withBot = await (await harness.send(OWNER, "GET", `/cloud/launches?active=1&botId=${BOT}`)).json() as { launches: Array<{ launchId: string; bot?: { botId: string } }> };
     expect(withoutBot.launches).toEqual([]);
     expect(withBot.launches).toEqual([expect.objectContaining({ launchId: LAUNCH, bot: { botId: BOT, projectOrigin: null } })]);
-
-    // Standard <-> Full move on a scout computer is refused before creating any job.
-    const moved = await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/move`, { moveId: "11111111-2222-4333-8444-555555555555", to: "full" });
-    expect([moved.status, ((await moved.json()) as { error?: { code?: string } }).error?.code]).toEqual([409, "bot_move_unsupported"]);
-    expect(harness.rows("select job_id from cloud_jobs")).toEqual([]);
 
     // Cancelling an already-started bot launch uses scout copy, not lane copy.
     expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "done" })).status).toBe(200);

@@ -548,6 +548,8 @@ export type MultiProjectRpcHandlerOptions = {
   saveCloudForRest?: ((args: { capsules: boolean }) => Promise<unknown>) | null;
   /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). `sleptAt`: when the server that woke it read it asleep. */
   drainCloudMessages?: ((args: { sleptAt: number | null }) => Promise<unknown>) | null;
+  /** On a cloud computer: the Scouts of the computer that moved here live here from now on (`ade cloud adopt-scouts`, `cloudScoutHandoff.ts`). */
+  adoptCloudScouts?: ((ask: import("./services/bots/cloudScoutHandoff").CloudScoutHandoffAsk) => Promise<import("./services/bots/cloudScoutHandoff").CloudScoutHandoffResult>) | null;
   /** On a cloud computer: reads live in-memory busy state for wait-for-idle probes (`cloud.busyState`). */
   readCloudBusyState?: (() => Promise<{
     busy: boolean;
@@ -1077,6 +1079,7 @@ const RUNTIME_METHODS = new Set([
   "cloud.workState",
   "cloud.saveForRest",
   "cloud.drainMessages",
+  "cloud.adoptScouts",
   "cloud.busyState",
   "providers.remoteSignInStart",
   "providers.remoteSignInStatus",
@@ -4790,7 +4793,7 @@ export function createMultiProjectRpcRequestHandler(
     // a `cloud.call`: this machine may not have the account access `cloud` needs.
     if (
       method === "cloud.prepareStop" || method === "cloud.unfreeze" || method === "cloud.pushWork" || method === "cloud.workState"
-      || method === "cloud.saveForRest" || method === "cloud.drainMessages"
+      || method === "cloud.saveForRest" || method === "cloud.drainMessages" || method === "cloud.adoptScouts"
     ) {
       if (callerIdentityIsAgent(callerIdentity())) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "An agent can't run this on the computer.");
@@ -4848,6 +4851,14 @@ export function createMultiProjectRpcRequestHandler(
     if (method === "cloud.drainMessages") {
       if (!options.drainCloudMessages) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "This runtime can't send queued chat messages.");
       return await options.drainCloudMessages({ sleptAt: typeof params.sleptAt === "number" ? params.sleptAt : null });
+    }
+    // The server runs this once a move's files are on this computer, before it deletes the old one.
+    if (method === "cloud.adoptScouts") {
+      if (!options.adoptCloudScouts) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `This runtime can't take ${BRAND.BOTS_NOUN} over.`);
+      const { readCloudScoutHandoffAsk } = await import("./services/bots/cloudScoutHandoff");
+      const ask = readCloudScoutHandoffAsk(params);
+      if (!ask) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Name the computer they come from.");
+      return await options.adoptCloudScouts(ask);
     }
     // Lightweight read-only live busy probe for wait-for-idle clients (0 ms
     // staleness, zero exec overhead). Returns null on non-cloud brains.

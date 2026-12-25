@@ -895,6 +895,44 @@ describe("createCloudRestSave PR wakes", () => {
     expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(null);
   });
 
+  it("a computer that just took a moved one's Scouts registers its wakes with no rest save, and says when the server doesn't have them", async () => {
+    const runtime = {
+      projectId: "project-1", projectRoot: fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-move-")),
+      sessionService: { list: () => [] }, laneService: { list: async () => [] }, db: { getJson: () => null, all: () => [] },
+      prWatchService: { listActiveWatchSnapshots: () => [{ repoOwner: "acme", repoName: "widgets", githubPrNumber: 7, headSha: null, updatedAt: null, checksPending: false }] },
+      agentChatService: { eventWaitFilters: () => [{ type: "github.pr_merged", repo: "acme/widgets", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" }] },
+    } as unknown as AdeRuntime;
+    let up = true;
+    let whole = true;
+    const answers = async <T,>(value: T): Promise<T> => { if (!up) throw new Error("502"); return value; };
+    const putEventWakes = vi.fn((_instance: string, topics: string[], _filters?: Record<string, RoutineEventFilter[]>) => answers({ topics, waitFilterVersion: 1 }));
+    const setPrWakes = vi.fn((_instance: string, list: unknown[]) => answers({ watches: list.length, serverWatched: true }));
+    const flushChats = vi.fn(async () => ({}) as CloudChatUploadPendingResult);
+    const saver = createCloudRestSave({
+      adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-move-")), instanceId: "instance-new", logger: { info: () => {}, warn: () => {} },
+      api: async () => ({ putEventWakes, setPrWakes }) as unknown as CloudApiClient, machineKey: () => "machine-new", accountUserId: () => "user-1",
+      // Its texted Scout's home isn't written yet, so nothing here names the hook.
+      textsHookId: () => null, openRuntimes: async () => (whole ? [{ projectId: "project-1", runtime }] : [{ projectId: "project-1", runtime }, null]), flushChats,
+    });
+
+    up = false;
+    expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "failed", prs: "failed" });
+    up = true;
+    // A project that doesn't open: the server's list isn't replaced by a part of it.
+    whole = false;
+    putEventWakes.mockClear();
+    expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "unconfirmed", prs: "unconfirmed" });
+    expect(putEventWakes).not.toHaveBeenCalled();
+    whole = true;
+    expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "confirmed", prs: "confirmed" });
+
+    const [instance, topics, filters] = putEventWakes.mock.calls.at(-1)!;
+    expect([instance, [...topics].sort()]).toEqual(["instance-new", ["github-repo:acme/widgets", "hooks-account:user-1"]]);
+    expect(JSON.stringify(filters!["hooks-account:user-1"])).toContain("hook-texts");
+    expect(setPrWakes).toHaveBeenLastCalledWith("instance-new", [expect.objectContaining({ prNumber: 7 })], expect.anything());
+    expect(flushChats).not.toHaveBeenCalled();
+  });
+
   it("keeps a chat wait beside a saved rule the server can't check in full, and every event of that rule", () => {
     const activeHours = { start: "09:00", end: "17:00", timezone: "UTC" };
     const wait: RoutineEventFilter = { type: "linear.issue_status_changed", linearIssue: "DAEX-42", waitUntil: "2099-01-01T00:00:00Z" };

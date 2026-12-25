@@ -467,6 +467,46 @@ describe("ctoAccountCopyService across machines", () => {
     await expect(b.service.homeGate("Atlas")).resolves.toMatchObject({ ok: false });
   });
 
+  it("files that moved here with their DAEX Cloud computer are kept over the older account copy, unless the old computer never had them whole", async () => {
+    const account = createAccount();
+    const old = createMachine("device-old", account);
+    const from = homeOn(old.deviceId);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, from);
+    old.memory.writeNotes("project", "- Saved to the account");
+    await old.service.save("turn_ended");
+    // Written after the last save: only its files have it.
+    old.memory.writeNotes("project", "- Saved to the account\n- Only in the files");
+    const arrive = (deviceId: string) => {
+      const next = createMachine(deviceId, account);
+      fs.cpSync(old.adeDir, next.adeDir, { recursive: true });
+      return next;
+    };
+    const settle = async (next: ReturnType<typeof createMachine>, noted: boolean) => {
+      const home = homeOn(next.deviceId);
+      const moved = await next.service.noteFilesMoved({ fromDeviceId: from.deviceId, fromChosenAt: from.chosenAt, toChosenAt: home.chosenAt });
+      expect(moved).toBe(noted);
+      account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, home);
+      await expect(next.service.homeGate("Atlas")).resolves.toEqual({ ok: true });
+      return next.memory.readNotes("project");
+    };
+
+    const unread = arrive("device-unread");
+    unread.reach.synced = "unavailable";
+    await expect(unread.service.noteFilesMoved({ fromDeviceId: from.deviceId, fromChosenAt: from.chosenAt, toChosenAt: from.chosenAt })).rejects.toThrow();
+
+    expect(await settle(arrive("device-new"), true)).toContain("Only in the files");
+
+    // The old computer was still waiting for the copy of the scout's home before it: what it had is not the scout.
+    const mac = createMachine("device-mac", account);
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, homeOn(mac.deviceId));
+    await mac.service.homeGate("Atlas");
+    mac.memory.writeNotes("project", "- Written on the Mac");
+    tick();
+    await mac.service.save("turn_ended");
+    expect(account.copy()?.ownerDeviceId).toBe("device-mac");
+    expect(await settle(arrive("device-late"), false)).toContain("Written on the Mac");
+  });
+
   it("a move-in that couldn't read the account takes the old home's latest copy instead of overwriting it", async () => {
     const account = createAccount();
     const a = createMachine("device-a", account);

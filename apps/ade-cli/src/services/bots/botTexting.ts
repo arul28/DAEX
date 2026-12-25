@@ -76,6 +76,10 @@ export type BotTextingDeps = {
   relayBaseUrl: () => string;
   fetchImpl: typeof fetch;
   stateDir: string;
+  /** True while DAEX Cloud moves this computer to a new one: a text then waits on the relay. */
+  movingOut?: () => boolean;
+  /** True while a move has brought the scout's files here and its home isn't written yet: what is kept is its own. */
+  arriving?: () => boolean;
   /** Which run of DAEX this is; a test names its own. */
   runId?: string;
   logger: Logger;
@@ -709,6 +713,8 @@ export function createBotTexting(deps: BotTextingDeps) {
    */
   const releaseHeld = async (botId: BotId, opened = false): Promise<void> => {
     while (releasing) await releasing;
+    // The turn would be cut by the move: the texts go with this computer's files.
+    if (state.held.length && deps.movingOut?.()) return releaseHeldSoon();
     if (!state.held.length || (retryHeldTimer && !(opened && state.hostTries))) return;
     releasing = sendHeld(botId).finally(() => { releasing = null; });
     await releasing;
@@ -796,6 +802,11 @@ export function createBotTexting(deps: BotTextingDeps) {
   const receive = async (request: { rawBody: Buffer; receivedAt?: string }): Promise<{ outcome: string }> => {
     const event = eventOf(request.rawBody);
     if (!event) return { outcome: "ignored" };
+    // The turn it starts would be cut by the move: the relay keeps it for whichever computer has the scout after it.
+    if (deps.movingOut?.()) {
+      drainSoon();
+      throw new Error("this computer is moving");
+    }
     // Every scout's texts share one hook, and this computer may not have heard yet that texting moved, or was set up again.
     const isOurs = () => event.botId === state.botId && currentKey !== "";
     const known = isOurs();
@@ -1268,6 +1279,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       // Texted on another computer now. (Signed out, there is no row, and what is kept waits for the sign-in.)
       leftTimer ??= setTimeout(() => {
         leftTimer = null;
+        // It came here with a move and its home is written next: not one that left.
+        if (deps.arriving?.()) return refresh();
         if (state.botId) startFresh(state.botId, null);
       }, LEFT_MS);
       leftTimer.unref?.();

@@ -28,7 +28,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { CLOUD_MOVING_MARK_FILE } from "../../../../account-directory/src/cloud/computerCommands";
+import { CLOUD_MOVING_MARK_FILE, CLOUD_SCOUTS_ARRIVING_FILE } from "../../../../account-directory/src/cloud/computerCommands";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { codedError, isCodedError } from "../../../../desktop/src/shared/codedError";
@@ -94,6 +94,23 @@ export function isSyncTurnStart(action: string, args: unknown): boolean {
 }
 
 /**
+ * The `bots.call` methods that start a scout's turn, or go on with one: a
+ * message or an ask, an answer to a card, a retry, a voice call. Its other
+ * writes (notes, routines, settings) go on until the computer is paused: they
+ * are on its disk, which the move copies.
+ */
+const SCOUT_TURN_STARTS: ReadonlySet<string> = new Set([
+  "ask", "tidyMemory", "refreshContext", "testEventTrigger", "adoptAccountCopy",
+  "chat.send", "chat.startScout", "chat.steer", "chat.dispatchSteer", "chat.approve", "chat.respondToInput",
+  "chat.recoverTurn", "chat.restoreCancelledQueue", "chat.resolveUnprocessedMessage", "chat.recoverContinuity",
+  "chat.runScheduledWorkNow", "chat.resumeUsageLimitNow", "chat.continueUsageLimitOnAlternate",
+  "chat.startCodexRealtime", "chat.startGeminiVoice", "chat.executeGeminiVoiceTool",
+]);
+
+/** Whether a `bots.call` method starts a scout's turn (`SCOUT_TURN_STARTS`). */
+export const isScoutTurnStart = (method: unknown): boolean => typeof method === "string" && SCOUT_TURN_STARTS.has(method.trim());
+
+/**
  * Sync commands (ADE Web, the phone) that do work on this computer whose
  * name is not an ADE action's, so `cloudRemoteUseKind` can't read them: a
  * chat made or restarted, a lane made or set up, a terminal or command
@@ -132,6 +149,28 @@ export function cloudMovingOut(adeHome: string, now: number = Date.now()): boole
     // No mark (the usual case), or one ADE can't read: sends go on as before.
   }
   return false;
+}
+
+/** A handoff that never ended is given up after this: what it kept is as old as any other computer's. */
+const SCOUTS_ARRIVING_MS = 3 * 60 * 60_000;
+const scoutsArrivingFile = (adeHome: string): string => path.join(adeHome, "cloud", CLOUD_SCOUTS_ARRIVING_FILE);
+
+/**
+ * Whether scouts' files came to this computer with a move and their homes
+ * don't name it yet (`landScoutsCommand` leaves the mark, `cloudScoutHandoff.ts`
+ * takes it away): what is kept here for one is not an old stay's.
+ */
+export function cloudScoutsArriving(adeHome: string, now: number = Date.now()): boolean {
+  try {
+    return now - fs.statSync(scoutsArrivingFile(adeHome)).mtimeMs < SCOUTS_ARRIVING_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** The scouts live here now (or not at all): the mark goes. */
+export function clearCloudScoutsArriving(adeHome: string): void {
+  fs.rmSync(scoutsArrivingFile(adeHome), { force: true });
 }
 
 /**

@@ -170,6 +170,8 @@ export type CtoAccountCopyServiceArgs = {
   machineKey?: () => string | null;
   /** This machine's DAEX Cloud instance id when running on DAEX Cloud. */
   cloudInstanceId?: () => string | null;
+  /** True while DAEX Cloud moves this computer to a new one: a routine started now would be cut by the move. */
+  movingOut?: () => boolean;
   ctoState: {
     getIdentity: () => CtoIdentity;
     updateIdentity: (patch: Partial<Omit<CtoIdentity, "version" | "updatedAt">>) => unknown;
@@ -828,6 +830,34 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     return Boolean(taken && taken.forChosenAt === home.chosenAt);
   };
 
+  /**
+   * This CTO's own files came here with a DAEX Cloud computer that moved, for
+   * the home chosen at `toChosenAt`: its account copy is older than they are
+   * and is not restored over them. Call it before that home is written.
+   * False when the old computer's files weren't whole either (a copy it still
+   * had to take, a restore it broke off): this home then takes the account
+   * copy, as after any move. Throws when the account can't be read.
+   */
+  const noteFilesMoved = async (move: { fromDeviceId: string | null; fromChosenAt: string | null; toChosenAt: string }): Promise<boolean> => {
+    if (!args.vault || !args.repoScope()) return true;
+    if (await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS) !== "ready") throw new Error("the account copy couldn't be read");
+    const { copy, unreadable } = readCopyRow();
+    if (unreadable || recoveryHeld || fs.existsSync(recoveryPath)) return false;
+    const taken = readTakenRecord();
+    const owner = copy?.ownerDeviceId ?? null;
+    const whole = !owner || sameDevice(owner, me()) || sameDevice(owner, move.fromDeviceId)
+      || Boolean(move.fromChosenAt && taken?.forChosenAt === move.fromChosenAt);
+    if (!whole) return false;
+    writeJson(takenCopyPath, {
+      ...taken,
+      ...(copy ? { ownerDeviceId: copy.ownerDeviceId, savedAt: copy.savedAt } : {}),
+      forChosenAt: move.toChosenAt,
+      takenAt: new Date(now()).toISOString(),
+      transcript: "full",
+    } satisfies CtoTakenCopyRecord);
+    return true;
+  };
+
   /** True when the current home record on this machine has already landed its copy (or belongs to no remote move). */
   const isTakenForCurrentHome = (): boolean => {
     const home = readHome();
@@ -886,6 +916,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const homeIsHereNow = (): boolean => homeIsHere(readHome());
 
   const routineHoldReason = (): string | null => {
+    if (args.movingOut?.()) return `This ${BRAND.CLOUD_NAME} computer is moving; its routines run once it has.`;
     if (!homeIsHereNow()) return "The CTO lives on another computer now, and its routines run there.";
     if (fs.existsSync(recoveryPath)) return "Routines will resume when recovery finishes.";
     if (!moveInLanded()) return "The CTO is still arriving from its old home; its routines run once it has.";
@@ -1414,6 +1445,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     dropCarriedTail,
     applyCarriedRoutines: () => applyCarriedRoutines(),
     isTakenForCurrentHome,
+    noteFilesMoved,
     takenRecord: readTakenRecord,
     dispose,
   };

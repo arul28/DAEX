@@ -190,7 +190,6 @@ export function CloudTierChangeCard({
   computer = null,
   diskOnly = false,
   onShowSizes,
-  sameKindOnly = false,
 }: {
   facts: CloudTierChangeFacts;
   account: CloudAccountState | null;
@@ -220,17 +219,8 @@ export function CloudTierChangeCard({
   diskOnly?: boolean;
   /** Disk only: "Pick a bigger size" turns the card into the size change (the owner sets `diskOnly` false). */
   onShowSizes?: (() => void) | null;
-  /** A scout's computer: only sizes of its own kind. A move between Standard and Full would leave its chat behind, and the server refuses it. */
-  sameKindOnly?: boolean;
 }) {
-  const tiers = useMemo(() => {
-    const all = cloudTiers(cloudCatalogOf(account));
-    const fromType = computer?.type === "vm" ? "vm"
-      : computer?.type === "box" ? "default"
-      : all.find((tier) => tier.id === facts.fromSizeId)?.type;
-    const kind = sameKindOnly ? fromType : undefined;
-    return kind ? all.filter((tier) => tier.type === kind) : all;
-  }, [account, computer?.type, facts.fromSizeId, sameKindOnly]);
+  const tiers = useMemo(() => cloudTiers(cloudCatalogOf(account)), [account]);
   const words = cloudUnitWords(account);
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
   const diskMode = diskOnly;
