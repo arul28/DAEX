@@ -1623,12 +1623,22 @@ export function closedComputerStatements(
       insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
       select moving_from, instance_id, user_id, ? from cloud_computers where user_id = ? and moving_from = ? and deleted_at is null
     `).bind(now, computer.user_id, computer.instance_id),
-    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back there.
+    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back
+    // there. By the link, as a change that ended with both computers has no mark left; a session with later work here
+    // never went along.
     env.DB.prepare(`
-      update or ignore cloud_session_edits set machine_key = t.machine_key from cloud_computers t
+      update or ignore cloud_session_edits set machine_key = m.machine_key from (
+        select t.machine_key, l.created_at from cloud_computer_moves l
+        join cloud_computers t on t.instance_id = l.target_instance_id and t.user_id = l.user_id
+        where l.user_id = ? and l.source_instance_id = ? and t.machine_key is not null and t.deleted_at is null and t.mac_delete_after_save_at is null
+        order by l.created_at desc limit 1
+      ) m
       where cloud_session_edits.user_id = ? and cloud_session_edits.machine_key = ?
-        and t.user_id = cloud_session_edits.user_id and t.moving_from = ? and t.machine_key is not null and t.deleted_at is null
-    `).bind(computer.user_id, computer.machine_key ?? "", computer.instance_id)]),
+        and not exists (select 1 from cloud_chat_copies k where k.user_id = cloud_session_edits.user_id
+          and k.machine_key = cloud_session_edits.machine_key and k.chat_id = cloud_session_edits.session_id and k.last_activity_at > m.created_at)
+        and not exists (select 1 from cloud_session_copies k where k.user_id = cloud_session_edits.user_id
+          and k.machine_key = cloud_session_edits.machine_key and k.session_id = cloud_session_edits.session_id and k.last_activity_at > m.created_at)
+    `).bind(computer.user_id, computer.instance_id, computer.user_id, computer.machine_key ?? "")]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed

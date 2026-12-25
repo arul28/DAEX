@@ -17,6 +17,12 @@ function liveOtherComputerStatement(
   ).bind(computer.user_id, value, computer.instance_id);
 }
 
+/** The live computer that took this one's place in a size change (`cloud_computer_moves`), if any: it has the chats, and may have saved none of them yet. */
+const replacedByStatement = (env: CloudEnv, computer: Pick<ComputerRow, "user_id" | "instance_id">): D1PreparedStatement => env.DB.prepare(`
+  select 1 from cloud_computer_moves m join cloud_computers t on t.instance_id = m.target_instance_id and t.user_id = m.user_id
+  where m.user_id = ? and m.source_instance_id = ? and t.deleted_at is null and t.mac_delete_after_save_at is null limit 1
+`).bind(computer.user_id, computer.instance_id);
+
 export type AfterDeleteOptions = { keepChats?: boolean; keepBackups?: boolean; botDeleted?: boolean };
 
 /** What a computer delete keeps or purges, from its reason and any explicit flags on the request or mark. */
@@ -151,7 +157,8 @@ async function deleteEarlierScoutComputersData(
 
 /**
  * Deletes the deleted computer's saved chats, CLI/shell copies, capsules and Git
- * summaries unless another live computer shares its machine key, and when the
+ * summaries unless another live computer shares its machine key or took its
+ * place (then they stay, as after any size change), and when the
  * person deleted its lane (and no live computer or kept lane still holds that
  * lane), every earlier computer's copies of that lane too (`@` menus wait for
  * `deleteMenusWithComputer`). Never throws: false when a step failed so the
@@ -164,8 +171,8 @@ export async function deleteSavedDataWithComputer(
 ): Promise<boolean> {
   try {
     if (computer.machine_key) {
-      const liveOther = await liveOtherComputerStatement(env, computer, "machine_key", computer.machine_key).first();
-      if (!liveOther) {
+      const stays = await liveOtherComputerStatement(env, computer, "machine_key", computer.machine_key).first() ?? await replacedByStatement(env, computer).first();
+      if (!stays) {
         await deleteSavedDataForMachine(env, computer.user_id, computer.machine_key);
       }
     }

@@ -191,17 +191,18 @@ async function savedRows(env: CloudEnv, userId: string, machineKey: string | nul
 /**
  * The live computers that hold any of these sessions now, for ones whose named computer is gone: one that saved them
  * too, as a lane moves with its chats, or the one that took a saved copy's computer's place in a size change
- * (`cloud_computer_moves`) and has not saved them yet.
+ * (`cloud_computer_moves`) and has not saved them yet. One with later work on the old one never went along.
  */
 async function movedTo(env: CloudEnv, userId: string, sessionIds: string[]): Promise<Map<string, string>> {
   const rows = (await env.DB.prepare(`
-    with recursive held(id, instance_id, machine_key) as (
-      select chat_id, instance_id, machine_key from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+    with recursive held(id, instance_id, machine_key, worked_at) as (
+      select chat_id, instance_id, machine_key, coalesce(last_activity_at, 0) from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
       union
-      select session_id, instance_id, machine_key from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
+      select session_id, instance_id, machine_key, coalesce(last_activity_at, 0) from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
       union
-      select held.id, m.target_instance_id, null from held
+      select held.id, m.target_instance_id, null, held.worked_at from held
       join cloud_computer_moves m on m.source_instance_id = held.instance_id and m.user_id = ?1
+      where held.worked_at <= m.created_at
     )
     select distinct held.id, c.machine_key from held
     join cloud_computers c on c.user_id = ?1 and c.machine_key is not null and c.deleted_at is null and c.mac_delete_after_save_at is null
