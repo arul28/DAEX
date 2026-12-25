@@ -1,8 +1,9 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { buildSync } from "esbuild";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -1300,6 +1301,9 @@ describe("brain layer bytecode cache", () => {
   // Same length: V8 itself cannot tell their bytecode apart.
   const HELPER = "exports.name = () => 'helper-A';";
   const OTHER = "exports.name = () => 'helper-B';";
+  // The brain changes V8 flags like this while it runs, then loads more of its layer.
+  const DRIFT = `require("./helper.cjs");
+    require("node:v8").setFlagsFromString("--heap-growing-percent=50"); require("./other.cjs");`;
   const GOOD = JSON.stringify({ helper: "helper-A", shell: "from-shell", planted: "ERR_MODULE_NOT_FOUND" });
 
   function setup() {
@@ -1311,14 +1315,9 @@ describe("brain layer bytecode cache", () => {
     const layer = stageAndActivate({
       layersRootDir,
       component: "brain",
-      id: "5-brainlayer05",
-      version: "1.2.105",
-      seq: 5,
-      entry: "cli.cjs",
-      files: { "cli.cjs": CLI, "helper.cjs": HELPER, "other.cjs": OTHER },
-      privateKey: kp.privateKey,
-      keySet,
-      runtimeEnv: RUNTIME,
+      id: "5-brainlayer05", version: "1.2.105", seq: 5, entry: "cli.cjs",
+      files: { "cli.cjs": CLI, "helper.cjs": HELPER, "other.cjs": OTHER, "drift.cjs": DRIFT },
+      privateKey: kp.privateKey, keySet, runtimeEnv: RUNTIME,
     });
     for (const [dir, name, value] of [
       [shellNodeModules, "shell-pkg", "from-shell"],
@@ -1328,14 +1327,24 @@ describe("brain layer bytecode cache", () => {
       fs.writeFileSync(path.join(dir, name, "index.js"), `module.exports = ${JSON.stringify(value)};\n`);
     }
     const runner = path.join(root, "runner.cjs");
+    const loadsFile = path.join(root, "loads.json");
     buildSync({
       stdin: {
+        // Records what V8 itself said about each script, in load order.
         contents: `
+          import fs from "node:fs";
+          import vm from "node:vm";
           import { runEntry } from "./execStub";
+          const loads = [];
+          vm.Script = class extends vm.Script {
+            constructor(source, options) {
+              super(source, options);
+              loads.push(!options.cachedData ? "compiled" : this.cachedDataRejected === false ? "reused" : "rejected");
+            }
+          };
+          process.on("exit", () => fs.writeFileSync(${JSON.stringify(loadsFile)}, JSON.stringify(loads)));
           runEntry("brain", process.argv[2], ${JSON.stringify({
-            layersRootDir,
-            keySet,
-            runtimeEnv: RUNTIME,
+            layersRootDir, keySet, runtimeEnv: RUNTIME,
             allowedNodeModulesPaths: [shellNodeModules],
             builtinPath: path.join(root, "builtin.cjs"),
             recordStartupStrike: false,
@@ -1344,46 +1353,40 @@ describe("brain layer bytecode cache", () => {
         resolveDir: __dirname,
         loader: "ts",
       },
-      outfile: runner,
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      logLevel: "silent",
+      outfile: runner, bundle: true, platform: "node", format: "cjs", logLevel: "silent",
     });
     fs.writeFileSync(path.join(root, "builtin.cjs"), "process.stdout.write('builtin');\n");
 
-    const childEnv = (compileCache = true): NodeJS.ProcessEnv => {
-      const env: NodeJS.ProcessEnv = { ...process.env, NODE_COMPILE_CACHE: path.join(root, "cache", "node-compile") };
-      delete env.NODE_OPTIONS;
-      delete env.NODE_V8_COVERAGE;
-      delete env.NODE_DISABLE_COMPILE_CACHE;
-      if (!compileCache) env.NODE_DISABLE_COMPILE_CACHE = "1";
-      return env;
+    const cacheDir = path.join(root, "cache");
+    fs.mkdirSync(cacheDir);
+    // What Node leaves there under a default Ubuntu desktop's umask.
+    fs.chmodSync(cacheDir, 0o775);
+    const childEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env, NODE_COMPILE_CACHE: path.join(cacheDir, "node-compile") };
+      for (const name of ["NODE_OPTIONS", "NODE_V8_COVERAGE", "NODE_DISABLE_COMPILE_CACHE"]) delete env[name];
+      return { ...env, ...extra };
     };
-    const run = (options: { entry?: string; compileCache?: boolean } = {}) => {
-      const child = spawnSync(process.execPath, ["--no-warnings", runner, options.entry ?? "cli.cjs"], {
-        env: childEnv(options.compileCache),
-        encoding: "utf8",
-        windowsHide: true,
-      });
-      return { status: child.status, stdout: child.stdout, stderr: child.stderr };
+    const run = (entry = "cli.cjs", extraEnv?: NodeJS.ProcessEnv) => {
+      const options = { env: childEnv(extraEnv), encoding: "utf8", windowsHide: true } as const;
+      const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-warnings", runner, entry], options);
+      return { status, stdout, stderr };
     };
-    const cacheRoot = path.join(root, "cache", "layer-v8");
+    const loads = (): string[] => JSON.parse(fs.readFileSync(loadsFile, "utf8"));
+    const cacheRoot = path.join(cacheDir, "layer-v8");
     const runtimeDir = (): string => {
-      const layerCache = path.join(cacheRoot, layer.layerId);
-      const names = fs.readdirSync(layerCache);
+      const names = fs.readdirSync(path.join(cacheRoot, layer.layerId));
       expect(names).toHaveLength(1);
-      return path.join(layerCache, names[0]!);
+      return path.join(cacheRoot, layer.layerId, names[0]!);
     };
     const entryFor = (source: string): string => path.join(runtimeDir(), `${sha256Hex(Buffer.from(source))}.v8c`);
-    return { root, layer, runner, childEnv, run, cacheRoot, runtimeDir, entryFor };
+    return { root, layer, runner, childEnv, run, loads, cacheDir, cacheRoot, runtimeDir, entryFor };
   }
 
   const OK = { status: 0, stdout: GOOD, stderr: "" };
 
   it("reuses bytecode in the next process, keeps import() locked there, and stays off when Node's compile cache is off", () => {
-    const { run, cacheRoot, entryFor } = setup();
-    expect(run({ compileCache: false })).toEqual(OK);
+    const { run, loads, cacheRoot, entryFor } = setup();
+    expect(run("cli.cjs", { NODE_DISABLE_COMPILE_CACHE: "1" })).toEqual(OK);
     expect(fs.existsSync(cacheRoot)).toBe(false);
 
     expect(run()).toEqual(OK);
@@ -1392,14 +1395,47 @@ describe("brain layer bytecode cache", () => {
     // The warm process has another random layer token: `import()` in cached
     // bytecode must still resolve through the locked roots, never the planted copy.
     expect(run()).toEqual(OK);
-    // Only a missing or refused entry is written, so an untouched one was used.
+    expect(loads()).toEqual(["reused", "reused"]);
     expect(stamps()).toEqual(written);
+  });
+
+  it("neither reads nor writes through a linked cache folder, or when Node's own cache is outside this home", () => {
+    const { root, run, loads, cacheDir, cacheRoot } = setup();
+    const outside = { NODE_COMPILE_CACHE: path.join(root, "outside") };
+    expect(run("cli.cjs", outside)).toEqual(OK);
+    expect(fs.existsSync(cacheRoot)).toBe(false);
+    expect(run()).toEqual(OK);
+    expect(run("cli.cjs", outside)).toEqual(OK);
+    expect(loads()).toEqual(["compiled", "compiled"]);
+
+    const target = path.join(root, "target");
+    fs.cpSync(cacheDir, target, { recursive: true });
+    fs.rmSync(cacheDir, { recursive: true, maxRetries: 5 });
+    fs.symlinkSync(target, cacheDir, "junction");
+    expect(run()).toEqual(OK);
+    expect(loads()).toEqual(["compiled", "compiled"]);
+    fs.rmSync(path.join(target, "layer-v8"), { recursive: true, maxRetries: 5 });
+    expect(run()).toEqual(OK);
+    expect(fs.readdirSync(target)).toEqual(["node-compile"]);
+  });
+
+  it("stops using the cache once this process changes V8 flags, so the brain and the CLI never undo each other's entries", () => {
+    const { run, loads, runtimeDir, entryFor } = setup();
+    expect(run("other.cjs").status).toBe(0);
+    const other = fs.readFileSync(entryFor(OTHER));
+    expect(run("drift.cjs").status).toBe(0);
+    // Not even its entry for `other` is tried; `drift` itself finishes after the change.
+    expect(loads()).toEqual(["compiled", "compiled", "compiled"]);
+    expect(fs.readdirSync(runtimeDir()).sort()).toEqual([HELPER, OTHER].map((source) => path.basename(entryFor(source))).sort());
+    expect(fs.readFileSync(entryFor(OTHER)).equals(other)).toBe(true);
+    expect(run("drift.cjs").status).toBe(0);
+    expect(loads()).toEqual(["compiled", "reused", "compiled"]);
   });
 
   it("never runs damaged, swapped or rejected bytecode, and never uses bytecode for source that fails its signed hash", () => {
     const { layer, run, runtimeDir, entryFor } = setup();
     expect(run()).toEqual(OK);
-    expect(run({ entry: "other.cjs" }).status).toBe(0);
+    expect(run("other.cjs").status).toBe(0);
     const helperEntry = entryFor(HELPER);
     const good = fs.readFileSync(helperEntry);
     const runtimeKey = path.basename(runtimeDir()).split("-").at(-1)!;
@@ -1441,26 +1477,20 @@ describe("brain layer bytecode cache", () => {
   it("survives racing processes and an unusable cache folder, and drops the caches of old layers", async () => {
     const { layer, runner, childEnv, run, cacheRoot, runtimeDir } = setup();
     // No folder can be created here: the same path as a read-only or full disk.
-    fs.mkdirSync(path.dirname(cacheRoot), { recursive: true });
     fs.writeFileSync(cacheRoot, "not a folder");
     expect(run()).toEqual(OK);
     fs.unlinkSync(cacheRoot);
 
-    for (const [index, id] of ["1-old", "2-old", "3-old", "4-old"].entries()) {
-      const dir = path.join(cacheRoot, id);
-      fs.mkdirSync(path.join(dir, "runtime"), { recursive: true });
-      fs.utimesSync(dir, 1_000 + index, 1_000 + index);
+    for (const age of [1, 2, 3, 4]) {
+      fs.mkdirSync(path.join(cacheRoot, `${age}-old`, "runtime"), { recursive: true });
+      fs.symlinkSync(layer.dir, path.join(cacheRoot, `${age}-old`, "runtime", "link"), "junction");
+      fs.utimesSync(path.join(cacheRoot, `${age}-old`), age, age);
     }
-    const racing = await Promise.all(Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ["--no-warnings", runner, "cli.cjs"], { env: childEnv(), windowsHide: true });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => { stdout += String(chunk); });
-      child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-      child.once("error", reject);
-      child.once("close", (status) => resolve({ status, stdout, stderr }));
-    })));
-    expect(racing).toEqual(Array.from({ length: 6 }, () => OK));
+    // Rejects when a process fails.
+    const racing = await Promise.all(Array.from({ length: 6 }, () => (
+      promisify(execFile)(process.execPath, ["--no-warnings", runner, "cli.cjs"], { env: childEnv(), windowsHide: true })
+    )));
+    expect(racing).toEqual(Array.from({ length: 6 }, () => ({ stdout: GOOD, stderr: "" })));
     // Two whole entries and no temp files.
     expect(fs.readdirSync(runtimeDir()).map((name) => path.extname(name))).toEqual([".v8c", ".v8c"]);
     expect(fs.readdirSync(cacheRoot).sort()).toEqual(["3-old", "4-old", layer.layerId].sort());

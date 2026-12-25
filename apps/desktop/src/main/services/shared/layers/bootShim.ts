@@ -7,7 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import v8 from "node:v8";
 import vm from "node:vm";
 
-import { pathIsWithinRoot } from "../../../../shared/pathContainment";
+import { pathIsWithinRoot, samePathOnPlatform } from "../../../../shared/pathContainment";
+import { errorCodeOf } from "./layerFileIo";
 import {
   createLayerStore,
   resolvedLayerVersion,
@@ -43,7 +44,8 @@ import {
  *   signed `VerifiedLayerReader` (eliminating TOCTOU and symlink attacks).
  * - A `brain` layer's compiled bytecode may be reused from `<adeHome>/cache/layer-v8`
  *   (see `openLayerCodeCache`), only after the source bytes passed SHA-256
- *   verification and only when Node's own on-disk compile cache is already on.
+ *   verification and only when Node's own on-disk compile cache is already on
+ *   in that same home.
  * - Owns 2-strike pre-window JS layer health via one unified launch marker keyed
  *   by `${shellVersion}#${layerId ?? "builtin"}`. No native crash dump is
  *   required for JS layer strikes; OS reboots and `cleanQuit` are ignored.
@@ -575,45 +577,124 @@ const LAYER_CODE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const LAYER_CODE_CACHE_KEEP_LAYERS = 3;
 /** Runtimes of one layer: Electron-as-Node, a plain Node, and one with other V8 flags. */
 const LAYER_CODE_CACHE_KEEP_RUNTIMES = 3;
+const LAYER_CODE_CACHE_STALE_TEMP_MS = 60 * 60 * 1000;
 
 type LayerCodeCache = {
   read: (sourceSha256: string) => Buffer | null;
   write: (sourceSha256: string, produce: () => Buffer) => void;
 };
 
-/** On POSIX, `sudo daex` neither runs another user's bytecode nor leaves root's files in their home. */
-function isOwnedByThisUser(stat: fs.Stats): boolean {
-  return !process.getuid || stat.uid === process.getuid();
-}
-
-function isRealDirectory(dir: string): boolean {
+/**
+ * Node's compile cache is on, and it is this home's own `cache/node-compile`.
+ * A `NODE_COMPILE_CACHE` elsewhere, or a `layers` folder linked to another
+ * place, says nothing about who can write `<adeHome>/cache`.
+ */
+function nodeCompileCacheIsInHome(adeHome: string): boolean {
+  const dir = (Module as unknown as { getCompileCacheDir?: () => string | undefined }).getCompileCacheDir?.();
+  if (!dir) return false;
   try {
-    // `lstat` reports Windows junctions as symbolic links too.
-    return fs.lstatSync(dir).isDirectory();
+    // Real paths: `~/.ade` is a link to `~/.daex` on a machine that moved home.
+    return samePathOnPlatform(
+      fs.realpathSync.native(path.dirname(dir)),
+      fs.realpathSync.native(path.join(adeHome, "cache", "node-compile")),
+      process.platform === "win32" ? "win32" : "posix",
+    );
   } catch {
     return false;
   }
 }
 
+/**
+ * On POSIX: this user's, and nobody else can write it. So `sudo daex` neither
+ * runs another user's bytecode nor leaves root's files in their home.
+ */
+function isPrivateToThisUser(stat: fs.Stats): boolean {
+  return !process.getuid || (stat.uid === process.getuid() && (stat.mode & 0o022) === 0);
+}
+
+/** A link is refused, never followed: `lstat` reports Windows junctions as symbolic links too. */
+function inspectCacheDirectory(dir: string): "own" | "missing" | "refused" {
+  try {
+    const stat = fs.lstatSync(dir);
+    return stat.isDirectory() && isPrivateToThisUser(stat) ? "own" : "refused";
+  } catch (error) {
+    return errorCodeOf(error) === "ENOENT" ? "missing" : "refused";
+  }
+}
+
+/** Makes one level only, so a caller walking down never creates anything behind a link. */
+function ensureCacheDirectory(dir: string): boolean {
+  const found = inspectCacheDirectory(dir);
+  if (found !== "missing") return found === "own";
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch {
+    // Another `daex` command made it first, or it cannot be made: look again.
+  }
+  return inspectCacheDirectory(dir) === "own";
+}
+
+/**
+ * Removes links without entering them. Never `fs.rmSync` with `recursive`: on
+ * Windows, Electron 44's follows a junction and empties the folder behind it.
+ */
+function removeCacheTree(dir: string): void {
+  for (const name of fs.readdirSync(dir)) {
+    const entry = path.join(dir, name);
+    try {
+      if (fs.lstatSync(entry).isDirectory()) removeCacheTree(entry);
+      else fs.unlinkSync(entry);
+    } catch {
+      // Gone, or open in another process; then `rmdir` below refuses.
+    }
+  }
+  fs.rmdirSync(dir);
+}
+
 /** Best-effort: keeps `current` and the most recently written `keep - 1` sibling directories. */
 function pruneSiblingDirectories(parentDir: string, current: string, keep: number): void {
+  let names: string[];
   try {
-    const siblings = fs.readdirSync(parentDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && entry.name !== current)
-      .map((entry) => {
-        const dir = path.join(parentDir, entry.name);
-        return { dir, mtimeMs: fs.statSync(dir).mtimeMs };
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const { dir } of siblings.slice(Math.max(0, keep - 1))) {
+    names = fs.readdirSync(parentDir);
+  } catch {
+    return;
+  }
+  const siblings: { dir: string; mtimeMs: number }[] = [];
+  for (const name of names) {
+    if (name === current) continue;
+    const dir = path.join(parentDir, name);
+    try {
+      const stat = fs.lstatSync(dir);
+      if (stat.isDirectory()) siblings.push({ dir, mtimeMs: stat.mtimeMs });
+    } catch {
+      // A racing process pruned this one; the others still count.
+    }
+  }
+  siblings.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const { dir } of siblings.slice(Math.max(0, keep - 1))) {
+    try {
+      removeCacheTree(dir);
+    } catch {
+      // Open in another process on Windows; the next new layer tries again.
+    }
+  }
+}
+
+/** Best-effort: temp files of processes that were killed between the write and the rename. */
+function removeStaleTempFiles(dir: string): void {
+  try {
+    const staleBefore = Date.now() - LAYER_CODE_CACHE_STALE_TEMP_MS;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.includes(".tmp.")) continue;
+      const filePath = path.join(dir, name);
       try {
-        fs.rmSync(dir, { recursive: true, force: true });
+        if (fs.lstatSync(filePath).mtimeMs < staleBefore) fs.unlinkSync(filePath);
       } catch {
-        // Open in another process on Windows; the next new layer tries again.
+        // Gone, or open in another process.
       }
     }
   } catch {
-    // A racing process may prune the same directory.
+    // The next process that writes tries again.
   }
 }
 
@@ -634,18 +715,17 @@ function pruneSiblingDirectories(parentDir: string, current: string, keep: numbe
  * That digest detects damage and mix-ups; it is not a signature. Whoever can
  * write `<adeHome>/cache` can forge an entry, exactly as they already can for
  * the boot stub itself in Node's own `<adeHome>/cache/node-compile`. So this
- * runs only when Node's compile cache is on (`NODE_DISABLE_COMPILE_CACHE` turns
- * both off) and never adds a kind of trust the process did not already have.
- * On POSIX, files another user owns or can write are refused.
+ * runs only while Node's compile cache is on in that same folder
+ * (`NODE_DISABLE_COMPILE_CACHE` turns both off) and never adds a kind of trust
+ * the process did not already have. Every folder from `cache` down must be a
+ * real one, and on POSIX folders and files another user owns or can write are
+ * refused, before anything is read, created or pruned in them.
  *
  * Every failure (read-only disk, full disk, Windows locks) means "compile
  * normally". Returns null when the cache does not apply.
  */
 function openLayerCodeCache(reader: VerifiedLayerReader): LayerCodeCache | null {
   if (reader.manifest.component !== "brain") return null;
-  const getCompileCacheDir = (Module as unknown as { getCompileCacheDir?: () => string | undefined })
-    .getCompileCacheDir;
-  if (typeof getCompileCacheDir !== "function" || !getCompileCacheDir()) return null;
 
   // `reader.dir` is the canonical `<adeHome>/layers/brain/<layerId>`.
   const layerId = path.basename(reader.dir);
@@ -653,60 +733,85 @@ function openLayerCodeCache(reader: VerifiedLayerReader): LayerCodeCache | null 
   const layersRootDir = path.dirname(componentDir);
   const adeHome = path.dirname(layersRootDir);
   if (path.basename(componentDir) !== "brain" || resolveLayersRootDir(adeHome) !== layersRootDir) return null;
+  if (!nodeCompileCacheIsInHome(adeHome)) return null;
 
-  const cacheRoot = path.join(adeHome, "cache", LAYER_CODE_CACHE_DIRNAME);
+  const versionTag = v8.cachedDataVersionTag();
   const runtimeKey = crypto.createHash("sha256").update(JSON.stringify([
     LAYER_CODE_CACHE_FORMAT,
     Module.wrap(""),
     process.versions.node,
     process.versions.v8,
+    process.versions.electron ?? "",
+    process.versions.modules ?? "",
     process.platform,
     process.arch,
     // V8's own version + flags + CPU features tag: a run with other flags gets
     // its own directory instead of rejecting and rewriting this one each time.
-    v8.cachedDataVersionTag(),
+    versionTag,
   ])).digest("hex").slice(0, 16);
+  // The brain changes V8 flags while it runs (`brainCodeAging`, `brainHeapGrowth`).
+  // From then on V8 would refuse these entries, and entries made then would be
+  // refused by every `daex` command, so this process stops using the cache.
+  const flagsUnchanged = (): boolean => v8.cachedDataVersionTag() === versionTag;
+
+  const cacheDir = path.join(adeHome, "cache");
+  const cacheRoot = path.join(cacheDir, LAYER_CODE_CACHE_DIRNAME);
   const layerCacheDir = path.join(cacheRoot, layerId);
   const runtimeDirName = `${process.versions.v8}-${process.arch}-${runtimeKey}`;
   const runtimeDir = path.join(layerCacheDir, runtimeDirName);
+  const directories = [cacheDir, cacheRoot, layerCacheDir, runtimeDir];
   const digestOf = (sourceSha256: string, payload: Buffer): Buffer => (
     crypto.createHash("sha256").update(`${runtimeKey}\0${sourceSha256}\0`).update(payload).digest()
   );
 
-  let writable = true;
-  let prepared = false;
-  const prepareForWrite = (): void => {
-    if (prepared) return;
-    prepared = true;
-    if (!isOwnedByThisUser(fs.statSync(adeHome))) {
-      writable = false;
-      return;
+  // Each settled once per process, by the first read and the first write.
+  let readable: boolean | null = null;
+  let writable: boolean | null = null;
+  const prepareForWrite = (): boolean => {
+    if (process.getuid) {
+      // Node makes `cache` with the umask's bits: 0775 on a default Ubuntu
+      // desktop. Take the write bits away from others, as for the folders below.
+      const stat = fs.lstatSync(cacheDir);
+      if (stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o022) !== 0) {
+        fs.chmodSync(cacheDir, stat.mode & 0o7755);
+      }
     }
     const isNewLayer = !fs.existsSync(layerCacheDir);
     const isNewRuntime = !fs.existsSync(runtimeDir);
-    fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-    // Never write (or prune) through a link planted in place of our own folders.
-    if (![cacheRoot, layerCacheDir, runtimeDir].every(isRealDirectory)) {
-      writable = false;
-      return;
-    }
+    if (!directories.every(ensureCacheDirectory)) return false;
     if (isNewLayer) pruneSiblingDirectories(cacheRoot, layerId, LAYER_CODE_CACHE_KEEP_LAYERS);
     if (isNewRuntime) pruneSiblingDirectories(layerCacheDir, runtimeDirName, LAYER_CODE_CACHE_KEEP_RUNTIMES);
+    removeStaleTempFiles(runtimeDir);
+    return true;
   };
 
   return {
     read(sourceSha256) {
       let fd: number | null = null;
       try {
+        readable ??= directories.every((dir) => inspectCacheDirectory(dir) === "own");
+        if (!readable || !flagsUnchanged()) return null;
+        const filePath = path.join(runtimeDir, `${sourceSha256}.v8c`);
+        // Windows has no `O_NOFOLLOW`, so a link is refused here and a swap
+        // before the open is caught by comparing the two stats.
+        const named = fs.lstatSync(filePath);
+        if (!named.isFile()) return null;
         fd = fs.openSync(
-          path.join(runtimeDir, `${sourceSha256}.v8c`),
-          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+          filePath,
+          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
         );
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile() || stat.size <= LAYER_CODE_CACHE_DIGEST_BYTES || stat.size > LAYER_CODE_CACHE_MAX_BYTES) {
+        const opened = fs.fstatSync(fd);
+        if (
+          !opened.isFile()
+          || opened.ino !== named.ino
+          // Windows can report 0 for "unknown" on either side.
+          || (opened.dev !== 0 && named.dev !== 0 && opened.dev !== named.dev)
+          || !isPrivateToThisUser(opened)
+          || opened.size <= LAYER_CODE_CACHE_DIGEST_BYTES
+          || opened.size > LAYER_CODE_CACHE_MAX_BYTES
+        ) {
           return null;
         }
-        if (!isOwnedByThisUser(stat) || (process.platform !== "win32" && (stat.mode & 0o022) !== 0)) return null;
         const bytes = fs.readFileSync(fd);
         const payload = bytes.subarray(LAYER_CODE_CACHE_DIGEST_BYTES);
         return digestOf(sourceSha256, payload).equals(bytes.subarray(0, LAYER_CODE_CACHE_DIGEST_BYTES))
@@ -725,13 +830,14 @@ function openLayerCodeCache(reader: VerifiedLayerReader): LayerCodeCache | null 
       }
     },
     write(sourceSha256, produce) {
-      if (!writable) return;
       const filePath = path.join(runtimeDir, `${sourceSha256}.v8c`);
       const tempPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
       try {
-        prepareForWrite();
-        if (!writable) return;
+        writable ??= prepareForWrite();
+        if (!writable || !flagsUnchanged()) return;
         const payload = produce();
+        // A file `read` would refuse is only rewritten by every command.
+        if (payload.length === 0 || payload.length + LAYER_CODE_CACHE_DIGEST_BYTES > LAYER_CODE_CACHE_MAX_BYTES) return;
         fs.writeFileSync(tempPath, Buffer.concat([digestOf(sourceSha256, payload), payload]), { flag: "wx", mode: 0o600 });
       } catch {
         // Read-only or full disk: do not try again for each of the ~120 chunks.
