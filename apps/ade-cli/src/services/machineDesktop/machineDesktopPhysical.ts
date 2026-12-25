@@ -646,11 +646,17 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       });
     },
 
-    displayMode(id: string) {
-      return requireLive(id).displayMode;
+    displayMode(id: string): "virtual" | "shared" | undefined {
+      return live?.id === id && !live.ended ? live.displayMode : undefined;
     },
 
-    async changeDisplay(id: string, subscriptionId: string, sink: MacDesktopSyncStreamSink, holder: string, fit?: MachineDesktopFitSize) {
+    async changeDisplay(
+      id: string,
+      subscriptionId: string,
+      sink: MacDesktopSyncStreamSink,
+      holder: string,
+      fit?: MachineDesktopFitSize,
+    ): Promise<{ displayMode: "virtual" | "shared"; unchanged: boolean }> {
       const session = requireLive(id);
       const owner = macDesktopSubscriptionKey(sink.connectionId, subscriptionId);
       return queued(session, async () => {
@@ -662,8 +668,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         if (!session.owners.has(owner) || leaseState(session)?.holderId !== holder) {
           refuse(CODES.leaseRequired, "Take control to resize this display.");
         }
-        if (fit && session.displayMode === "virtual" && session.geometry.width === fit.width && session.geometry.height === fit.height) {
-          return session.displayMode;
+        if ((fit && session.displayMode === "virtual" && session.geometry.width === fit.width && session.geometry.height === fit.height) ||
+            (!fit && session.displayMode === "shared")) {
+          return { displayMode: session.displayMode, unchanged: true };
         }
         const next = await send(session, "physical.stream.display", { holderId: holder, ...(fit ? { fit } : {}) });
         requireLive(id);
@@ -673,7 +680,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         // at stream start would hit the old physical monitor fit path.
         session.fit = !windows && session.displayMode === "virtual" ? fit : undefined;
         onChanged(id, session.geometry);
-        return session.displayMode;
+        return { displayMode: session.displayMode, unchanged: next.displayUnchanged === true };
       });
     },
 

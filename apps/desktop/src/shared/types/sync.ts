@@ -2955,6 +2955,8 @@ export type SyncMacDesktopStreamSubscribeResult = {
   liveDrag?: boolean;
   /** Actual mode of a display that accepts in-place changes from its controller. */
   displayMode?: "virtual" | "shared";
+  /** True when the requested display mode was already active and no new stream config will follow. */
+  displayUnchanged?: boolean;
   canSetCursor?: boolean;
   systemAudioEnabled?: boolean;
   ok: true;

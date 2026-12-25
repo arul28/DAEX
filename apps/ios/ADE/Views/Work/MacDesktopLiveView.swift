@@ -247,9 +247,12 @@ final class MacDesktopLiveSession: ObservableObject {
   func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
     displayMode = reply.displayMode
     fitDeadline = ProcessInfo.processInfo.systemUptime + 6
+    if reply.displayUnchanged == true {
+      pictureCountBeforeDisplayChange = nil
+    }
     if let width = reply.width, let height = reply.height, width > 0, height > 0 {
       requestedFit = CGSize(width: width, height: height)
-      if pictureCountBeforeDisplayChange == nil {
+      if reply.displayUnchanged != true && pictureCountBeforeDisplayChange == nil {
         pictureCountBeforeDisplayChange = pictureChangeCount
       }
     } else if reply.displayMode != "virtual" {

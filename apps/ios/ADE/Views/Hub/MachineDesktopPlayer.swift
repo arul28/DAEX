@@ -807,6 +807,10 @@ struct MachineDesktopPlayer: View {
           if ((changed && !requested) || !controlAvailable) && (lease.controlling || lease.busy) { release() }
           if changed { display = size }
           if requested { current.clearPendingDisplayChange() }
+          if let mode = info.displayMode, current.displayMode != nil, current.displayMode != mode,
+             !current.displayChanges.isChanging, current.requestedFit == nil {
+            current.displayMode = mode
+          }
           current.remappingInput = false
           return
         }

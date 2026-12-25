@@ -61,7 +61,8 @@ export function effectivePhysicalConsent(
 
 // Both native Stop buttons delete the grant. Keep a separate, durable decision
 // so that a later sign-in or launch cannot silently undo Stop, Off, an expiry or view-only.
-const CONSENT_LOCK_WAIT_MS = 2_000;
+// Must outlast lockFile.ts's 2 s BRIEF_LOCK_WATCH_MS stale-lock watch window on macOS.
+const CONSENT_LOCK_WAIT_MS = 5_000;
 const CONSENT_LOCK_RETRY_MS = 15;
 const CONSENT_LOCK_BEING_DELETED_MS = 1_000;
 const syncSleepCell = new Int32Array(new SharedArrayBuffer(4));

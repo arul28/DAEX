@@ -465,14 +465,36 @@ describe("a shared screen", () => {
     expect(requests()).toHaveLength(0);
     await expect(resize()).resolves.toMatchObject({ displayMode: "virtual", ...change.fit });
     const laptop = { width: 960, height: 684 };
+    const resized = await h.call<{ displayMode?: string; displayUnchanged?: boolean }>(
+      "machineDesktop.streamSubscribe",
+      { ...change, fit: laptop },
+      { sink },
+    );
+    expect(resized).toMatchObject({ displayMode: "virtual", ...laptop });
+    expect(resized.displayUnchanged).toBeUndefined();
+    // Repeating the active virtual fit is a host no-op and signals displayUnchanged without re-invoking the driver.
     await expect(h.call("machineDesktop.streamSubscribe", { ...change, fit: laptop }, { sink }))
-      .resolves.toMatchObject({ displayMode: "virtual", ...laptop });
-    await expect(h.call("machineDesktop.streamSubscribe", watch, { sink }))
-      .resolves.toMatchObject({ displayMode: "virtual", ...laptop });
+      .resolves.toMatchObject({ displayMode: "virtual", displayUnchanged: true, ...laptop });
+    const plain = await h.call<{ displayMode?: string; displayUnchanged?: boolean }>(
+      "machineDesktop.streamSubscribe",
+      watch,
+      { sink },
+    );
+    expect(plain).toMatchObject({ displayMode: "virtual", ...laptop });
+    expect(plain.displayUnchanged).toBeUndefined();
     await expect(h.call("machineDesktop.status", { sessionId }))
-      .resolves.toMatchObject({ display: laptop, controller: { held: true } });
+      .resolves.toMatchObject({ display: laptop, displayMode: "virtual", controller: { held: true } });
+    const shared = await h.call<{ displayMode?: string; displayUnchanged?: boolean }>(
+      "machineDesktop.streamSubscribe",
+      { ...watch, displayMode: "shared" },
+      { sink },
+    );
+    expect(shared).toMatchObject({ displayMode: "shared", width: 1512, height: 982 });
+    expect(shared.displayUnchanged).toBeUndefined();
     await expect(h.call("machineDesktop.streamSubscribe", { ...watch, displayMode: "shared" }, { sink }))
-      .resolves.toMatchObject({ displayMode: "shared", width: 1512, height: 982 });
+      .resolves.toMatchObject({ displayMode: "shared", displayUnchanged: true, width: 1512, height: 982 });
+    await expect(h.call("machineDesktop.status", { sessionId }))
+      .resolves.toMatchObject({ displayMode: "shared" });
     if (platform === "win32") {
       // The helper can restore the monitor while another viewer stays connected.
       await resize();

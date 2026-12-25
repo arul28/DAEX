@@ -88,6 +88,16 @@ final class MachineDesktopLifecycleTests: XCTestCase {
     XCTAssertFalse(session.hasPictureForDisplay(bounds))
     try await picture(1512, 982)
     XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    // Host no-op reply (e.g., stale client displayMode) emits no new config; unblock immediately.
+    session.clearPendingDisplayChange()
+    session.beginDisplayChange(virtualFit: bounds)
+    session.confirmDisplayChange(.init(displayMode: "virtual", displayUnchanged: true, ok: true, width: 1512, height: 982))
+    XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    session.clearPendingDisplayChange()
+    try await picture(2560, 1662)
+    session.beginDisplayChange(virtualFit: nil)
+    session.confirmDisplayChange(.init(displayMode: "shared", displayUnchanged: true, ok: true, width: 1512, height: 982))
+    XCTAssertTrue(session.hasPictureForDisplay(bounds))
   }
 
   func testBriefInactivePreservesSingleConnectionWithoutReload() {
