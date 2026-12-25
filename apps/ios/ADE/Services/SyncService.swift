@@ -40478,6 +40478,7 @@ extension SyncService {
     wakingCloudMachineKeys = []
     cloudWakeWaiters = [:]
     endScoutTextWake()
+    scoutTextsDone = [:]
   }
 
   /// One open that waited on a waking ADE Cloud computer is done.
