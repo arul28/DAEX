@@ -109,7 +109,7 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
   // `buildChatPlan` reads, so both agree on the subcommand and the id.
   const args = parsed.command.slice(1);
   const sub = firstPositional(args)?.toLowerCase() ?? "";
-  // Words after `--` are the message: a `--session` in it names no chat.
+  // For a verb that sends text, words after `--` are the message: a `--session` there names no chat.
   takeArgsAfterTerminator(args);
   let id: string | null;
   if (sub === "fallback" || sub === "fallback-chain") {
@@ -205,7 +205,7 @@ function chatTargetArgument(parsed: ParsedCli): { index: number; value: string; 
   const subAt = rest.findIndex(({ token }) => token !== "--" && !token.startsWith("-"));
   if (subAt < 0 || !CHAT_ID_SUBCOMMANDS.has(rest[subAt]!.token.toLowerCase())) return null;
   rest.splice(subAt, 1);
-  // Words after `--` are the message: a `--session` in it names no chat.
+  // For a verb that sends text, words after `--` are the message: a `--session` there names no chat.
   const end = terminatorIndex(rest.map(({ token }) => token), VALUE_CARRIER_FLAGS);
   if (end >= 0) rest.splice(end);
   // `readValue(["--session", "--session-id"])`.
