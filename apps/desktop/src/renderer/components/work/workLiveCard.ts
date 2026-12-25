@@ -538,25 +538,6 @@ export const WORK_LIVE_SOURCES: Record<
   }),
 };
 
-/** One Apple device the card can picture. */
-export type WorkLiveIosDevice = {
-  udid: string;
-  laneId: string;
-  name: string;
-  appName: string | null;
-  chatSessionId: string | null;
-  /** Truthy while this device is recording; sourced from `status` / record list. */
-  recording: unknown;
-  lastActivityAt: number;
-};
-
-/** Caption for one Apple device card: foreground app, else the device name. */
-export function workLiveIosCaption(device: Pick<WorkLiveIosDevice, "appName" | "name">): string | null {
-  const appName = device.appName?.trim() || null;
-  const deviceName = device.name.trim() || null;
-  return appName ?? deviceName;
-}
-
 export function workLiveSource(
   tool: WorkLiveScreenTool,
   state: WorkLiveSourceState,
@@ -614,24 +595,6 @@ export function commitWorkLiveScrubFrame(
   return next.length > WORK_LIVE_SCRUB_BUFFER_SIZE
     ? next.slice(next.length - WORK_LIVE_SCRUB_BUFFER_SIZE)
     : next;
-}
-
-/** Fills in the caption of an already-committed frame, by trace id. */
-export function updateWorkLiveScrubCaption(
-  buffer: readonly WorkLiveScrubFrame[],
-  id: string,
-  caption: string | null,
-): readonly WorkLiveScrubFrame[] {
-  let changed = false;
-  const next = buffer.map((frame) => {
-    if (frame.id !== id || frame.caption === caption) return frame;
-    changed = true;
-    return { ...frame, caption };
-  });
-  // Identity-preserving on no change: returning a fresh array unconditionally
-  // meant the `changed` bookkeeping bought nothing and React could never bail
-  // out of the re-render.
-  return changed ? next : buffer;
 }
 
 /**

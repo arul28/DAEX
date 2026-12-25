@@ -45,7 +45,7 @@ struct WorkSessionSettingsSheet: View {
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
     _knownLead = State(initialValue: SyncService.shared?.currentLead(sessionId: sessionId))
-    let resolvedToolType = SyncService.shared?.localSession(id: sessionId)?.toolType
+    let resolvedToolType = SyncService.shared?.ownLocalSession(id: sessionId)?.toolType
       ?? SyncService.shared?.remoteMachineRosterChat(sessionId: sessionId)?.toolType
     self.initialToolType = resolvedToolType
     self.canBeLead = workCanBeLead(toolType: summary.provider) && workCanBeLead(toolType: resolvedToolType)

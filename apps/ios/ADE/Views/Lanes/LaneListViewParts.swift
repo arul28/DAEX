@@ -1172,10 +1172,20 @@ extension LanesTabView {
 
   /// The id this tab lists a requested lane under. Nil also when two copies on
   /// a computer have it and the request names neither: the page's actions
-  /// would change the wrong one.
-  private func knownLaneId(for requestedId: String) -> String? {
+  /// would change the wrong one. Until the open project's lanes were read
+  /// (`readsOwnLanes`), a lane that can be one of them has no answer yet.
+  private func knownLaneId(for requestedId: String, readsOwnLanes: Bool = false) -> String? {
+    if !readsOwnLanes, requestCanMeanUnreadLane(requestedId) { return nil }
     let ids = laneIds(forRequest: requestedId)
     return ids.count == 1 ? ids[0] : nil
+  }
+
+  /// The request names the focused computer but no copy, and that computer has
+  /// not sent the open project's lanes yet.
+  private func requestCanMeanUnreadLane(_ requestedId: String) -> Bool {
+    guard let request = workParseRemoteLaneId(requestedId), request.checkoutProjectId == nil,
+          request.machineKey == syncService.focusedMachineKey else { return false }
+    return !model.lanesAreSent && !laneSnapshots.contains { $0.lane.id == request.laneId }
   }
 
   /// The ids this tab lists that a request can mean.
@@ -1190,10 +1200,13 @@ extension LanesTabView {
     if request.checkoutProjectId != nil, let listed = remoteLanes.listedId(requestedId) { return [listed] }
     // Where a short id was listed before does not count: a request is new.
     let others = remoteLanes.rows(ofLane: requestedId).map(\.lane.id)
-    // The open project's row, when the id means this computer.
+    // The open project's row, when the id means this computer. Beside another
+    // copy's, its lane counts before this tab lists it.
+    let isListed = laneSnapshots.contains { $0.lane.id == request.laneId }
     let isOwn = request.machineKey == syncService.focusedMachineKey
-      && laneSnapshots.contains { $0.lane.id == request.laneId }
-      && (!others.isEmpty || !syncService.isLaneOfOtherCheckout(requestedId))
+      && (others.isEmpty
+        ? isListed && !syncService.isLaneOfOtherCheckout(requestedId)
+        : isListed || syncService.openProjectLaneIds().contains(request.laneId))
     return others + (isOwn ? [request.laneId] : [])
   }
 
@@ -1212,6 +1225,13 @@ extension LanesTabView {
       // machine once when missing, and wait briefly if its fleet link is still
       // coming up.
       let remoteMachineKey = workParseRemoteLaneId(request.laneId)?.machineKey
+      if laneId == nil, remoteMachineKey == syncService.focusedMachineKey {
+        // It can be the open project's own lane, which only this read lists.
+        await reload(refreshRemote: syncService.presentedConnectionState == .connected)
+        guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        lastRefreshError = errorMessage
+        laneId = knownLaneId(for: request.laneId, readsOwnLanes: true)
+      }
       let captureRemoteError: () -> Void = {
         if let remoteMachineKey,
            let machineError = remoteLanes.machines.first(where: { $0.machineKey == remoteMachineKey })?.error {
@@ -1223,7 +1243,7 @@ extension LanesTabView {
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
         captureRemoteError()
-        laneId = knownLaneId(for: request.laneId)
+        laneId = knownLaneId(for: request.laneId, readsOwnLanes: true)
       }
       if laneId == nil,
          let remoteMachineKey,
@@ -1233,7 +1253,7 @@ extension LanesTabView {
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
         captureRemoteError()
-        laneId = knownLaneId(for: request.laneId)
+        laneId = knownLaneId(for: request.laneId, readsOwnLanes: true)
       }
     } else {
       if laneId == nil {

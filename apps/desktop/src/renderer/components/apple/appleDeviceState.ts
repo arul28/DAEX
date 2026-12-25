@@ -1,7 +1,6 @@
 import type { AppleStreamState } from "./useAppleDeviceStream";
 import type {
   AppleDeviceListResult,
-  AppleDeviceOrientation,
   AppleDeviceStatePhase,
   AppleInstalledSimulator,
   IosElementContextItem,
@@ -106,18 +105,6 @@ export function appleRailVisible(state: AppleDeviceState): boolean {
   return state === "live" || state === "video-lost";
 }
 
-/* ── Picker ordering ──────────────────────────────────────────────────────── */
-
-/** Booted first, then alphabetical. No row is ever pre-selected. */
-export function sortAppleSimulators(
-  simulators: readonly AppleInstalledSimulator[],
-): AppleInstalledSimulator[] {
-  return [...simulators].sort((a, b) => {
-    const booted = Number(isAppleSimulatorBooted(b)) - Number(isAppleSimulatorBooted(a));
-    return booted !== 0 ? booted : a.name.localeCompare(b.name);
-  });
-}
-
 export function isAppleSimulatorBooted(simulator: Pick<AppleInstalledSimulator, "state">): boolean {
   return simulator.state === "Booted";
 }
@@ -189,11 +176,6 @@ export function appleEventAddresses(
   return surface.acceptUnscoped;
 }
 
-/** `iOS 26.2 · Running` — the row's one description line. */
-export function appleSimulatorDescription(simulator: AppleInstalledSimulator): string {
-  return `${simulator.runtime} · ${isAppleSimulatorBooted(simulator) ? "Running" : "Stopped"}`;
-}
-
 /* ── The tools grid card ──────────────────────────────────────────────────── */
 
 /**
@@ -219,28 +201,6 @@ export function appleToolCardSubtitle(device: {
       ? "Running"
       : "Shut down";
   return `${name} · ${suffix}`;
-}
-
-/* ── Rotation ─────────────────────────────────────────────────────────────── */
-
-/**
- * Rotate's 90° cycle: portrait → landscape-left → upside-down →
- * landscape-right → portrait. From an unknown orientation the first click goes
- * to landscape-left, the step after the default portrait.
- */
-export const APPLE_DEVICE_ORIENTATION_CYCLE = [
-  "portrait",
-  "landscape-left",
-  "portrait-upside-down",
-  "landscape-right",
-] as const satisfies readonly AppleDeviceOrientation[];
-
-export function nextAppleDeviceOrientation(
-  current: AppleDeviceOrientation,
-): AppleDeviceOrientation {
-  const index = APPLE_DEVICE_ORIENTATION_CYCLE.indexOf(current);
-  const nextIndex = index < 0 ? 1 : (index + 1) % APPLE_DEVICE_ORIENTATION_CYCLE.length;
-  return APPLE_DEVICE_ORIENTATION_CYCLE[nextIndex] ?? "landscape-left";
 }
 
 function shellQuote(value: string): string {

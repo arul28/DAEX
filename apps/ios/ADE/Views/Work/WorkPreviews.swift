@@ -2429,6 +2429,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case devicePickClosed = "device-pick-closed"
   /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
   case turnErrorReconnecting = "turn-error-reconnecting"
+  /// The offer to make a chat a Lead. Make Lead stays busy, to see the ring.
+  case leadPromotion = "lead-promotion"
   /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
   case turnErrorFreeModels = "turn-error-free-models"
   /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
@@ -3112,6 +3114,7 @@ struct ADEPreviewScreenHost: View {
     case .devicePickChange: WorkDevicePickPreview(change: true)
     case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
+    case .leadPromotion: WorkLeadPromotionPreview()
     case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
     case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
     }
@@ -6267,6 +6270,31 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
 /// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
 /// CLI error, expanded `Details`, and GitHub auth action).
+private struct WorkLeadPromotionPreview: View {
+  private let titles = ["Fix checkout and write tests", "Speed up product search", "Plan the 1.4 release"]
+  /// New on each launch, so a saved "Not now" never hides a card here.
+  @State private var launchId = UUID().uuidString
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 20) {
+        ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+          WorkLeadPromotionCard(
+            sessionId: "preview-lead-promotion-\(launchId)-\(index)",
+            offer: WorkLeadPromotionOffer(title: title, threadCount: index + 3),
+            enabled: true,
+            onMakeLead: { try? await Task.sleep(for: .seconds(600)) }
+          )
+        }
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 20)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(ADEColor.pageBackground)
+  }
+}
+
 struct WorkChatErrorAndReconnectingPreviewHarness: View {
   @State private var liveConnectionState: WorkChatHeaderConnectionState = .reconnecting
   @State private var hasDraft = true

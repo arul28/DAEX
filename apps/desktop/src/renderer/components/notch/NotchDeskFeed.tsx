@@ -9,7 +9,7 @@ import { adeCloudLaneComputersNow } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, selectActiveProjectStateKey, useAppStore, workViewStoreForProject } from "../../state/appStore";
 import { buildCrossMachineLaneRows, setCrossMachineReadWhileHidden, useCrossMachineLaneSync } from "../../state/crossMachineLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { resolveEffectiveLead } from "../leads/leadApi";
+import { isEffectiveLeadSession } from "../leads/leadApi";
 import { collectWorkGroupFocus, mergeNestedChildToRootParentMaps } from "../terminals/workLaneFocus";
 import { createDeskMemory, focusDesk } from "./notchFocusDesk";
 import { notchEventFor } from "./notchEvents";
@@ -112,10 +112,10 @@ export function NotchDeskFeed(): null {
         }
       }
       const unionBusySubagentParentIds = parentsWithAnyBusySubagents(unionSessions, nowMs);
-      const isLead = (session: TerminalSessionSummary): boolean => Boolean(resolveEffectiveLead(session.id, session.lead));
+      const isLead = isEffectiveLeadSession;
       const unionActiveLeadIds = new Set<string>();
       const preparedRosters = currentRosters.map((roster) => {
-        const filingBuckets = effectiveSessionFilingBuckets(roster.sessions, nowMs);
+        const filingBuckets = effectiveSessionFilingBuckets(roster.sessions, nowMs, isLead);
         const nesting = buildWorkNesting(roster.sessions, {
           nowMs,
           parentSessions: parentSessionsById,

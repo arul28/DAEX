@@ -11,7 +11,7 @@
  */
 
 import type { AutomationAction, AutomationExecution, AutomationCloudTarget, AutomationTrigger } from "./types/config";
-import { cloudSizeFieldsOf } from "./cloudTiers";
+import { cloudSizeFields, cloudSizeFieldsOf, type CloudSizeId } from "./cloudTiers";
 import { CLOUD_AUTOMATION_PROMPT_VARIABLE } from "../../../account-directory/src/cloud/contract";
 import { AGENT_CLOUD_HOME_FORBIDDEN } from "./automationHome";
 import { BRAND } from "./brand";
@@ -131,6 +131,12 @@ export function parseAutomationCloudTarget(value: unknown): AutomationCloudTarge
     ...(perHour ? { maxRunsPerHour: perHour } : {}),
     ...(keepComputer === true ? { keepComputer: true } : {}),
   };
+}
+
+/** The target with another size, or with none (`null`: the account's saved one). Its run cap and its kept computer stay. */
+export function automationCloudWithSize(target: AutomationCloudTarget | null, size: CloudSizeId | null): AutomationCloudTarget {
+  const { sizeId: _sizeId, shapeId: _shapeId, ...rest } = target ?? {};
+  return { ...rest, ...(size ? cloudSizeFields(size) : {}) };
 }
 
 /** The rule's ADE Cloud target, or null when its runs stay on its machine. */

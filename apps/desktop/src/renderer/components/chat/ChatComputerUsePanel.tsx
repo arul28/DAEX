@@ -1,7 +1,6 @@
 import {
   ArrowClockwise,
   ArrowSquareOut,
-  Cube,
   FileText,
   Funnel,
   ImageSquare,
@@ -12,7 +11,6 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { SlowLinkHeldPicture } from "./SlowLinkHeldPicture";
 import React, {
   useCallback,
   useMemo,
@@ -58,10 +56,6 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { requireChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
-
-function kindLabel(kind: string): string {
-  return kind.replace(/_/g, " ");
-}
 
 function relativeTime(iso: string): string {
   const timestamp = Date.parse(iso);
@@ -185,206 +179,9 @@ export function ArtifactLightbox({
   );
 }
 
-export function ChatProofArtifactCard({
-  artifact,
-  variant = "timeline",
-  allowLocalArtifactProtocol = false,
-}: {
-  artifact: ComputerUseArtifactView;
-  variant?: "timeline" | "drawer";
-  allowLocalArtifactProtocol?: boolean;
-}) {
-  const {
-    containerRef,
-    preview,
-    fullPreview,
-    loading,
-    failed,
-    explanation,
-    onMediaError,
-    retry,
-    retryLabel,
-    held,
-    showHeld,
-  } = useArtifactPreview(artifact, allowLocalArtifactProtocol, { holdOnSlowLink: variant === "timeline" });
-  const [lightboxOpen, setLightboxOpen] = useState(false);
-  const externalUrl = externalArtifactUrl(artifact.uri);
-  const image = isImageArtifact(artifact);
-  const video = isVideoArtifact(artifact);
-  const failureText = externalUrl ? "This proof lives at its source. Open it to view." : explanation;
-
-  const openExternal = useCallback(() => {
-    if (!externalUrl) return;
-    void window.ade.app.openExternal(externalUrl);
-  }, [externalUrl]);
-
-  return (
-    <article
-      ref={containerRef}
-      data-chat-proof-artifact={artifact.id}
-      className={cn(
-        "group min-w-0 overflow-hidden rounded-2xl border border-fg/[0.075] bg-fg/[0.028] shadow-[0_16px_44px_-34px_rgba(0,0,0,0.9)]",
-        "transition-[border-color,background-color,transform] duration-200 hover:border-fg/[0.12] hover:bg-fg/[0.04]",
-        "w-full",
-      )}
-    >
-      <div className="flex items-start gap-3 px-3.5 pb-2.5 pt-3">
-        <div className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-violet-300/[0.1] bg-violet-400/[0.075] text-violet-200/70">
-          <ArtifactKindIcon artifact={artifact} />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] font-semibold text-fg/82">
-            {artifact.title}
-          </div>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-muted-fg/38">
-            <span className="truncate">{kindLabel(artifact.kind)}</span>
-            <span aria-hidden>·</span>
-            <span className="shrink-0">{relativeTime(artifact.createdAt)}</span>
-          </div>
-          <ProofProvenanceLines
-            artifact={artifact}
-            warningClassName="mt-0.5 font-sans text-[length:calc(var(--chat-font-size)*9.5/14)] text-amber-200/60"
-          />
-        </div>
-        {externalUrl ? (
-          <button
-            type="button"
-            onClick={openExternal}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 font-sans text-[10px] font-medium text-muted-fg/42 transition-colors hover:bg-fg/[0.055] hover:text-fg/75"
-          >
-            Open
-            <ArrowSquareOut size={11} />
-          </button>
-        ) : null}
-      </div>
-
-      <div className={cn("px-2.5", variant === "timeline" ? "pb-2.5" : "pb-3")}>
-        {held ? (
-          <SlowLinkHeldPicture title={artifact.title} bytes={held.bytes} onShow={showHeld} />
-        ) : loading ? (
-          <div className="flex min-h-36 items-center justify-center rounded-xl border border-fg/[0.055] bg-black/18 text-muted-fg/35">
-            <SpinnerGap size={18} className="animate-spin" aria-label="Loading proof preview" />
-          </div>
-        ) : failed ? (
-          // Broken proof shrinks. A full-height empty box wastes the most
-          // valuable space in a 322px rail to say nothing.
-          <ProofPreviewFailureNotice failureText={failureText} onRetry={retry} retryLabel={retryLabel} />
-        ) : preview && image ? (
-          <button
-            type="button"
-            className="block w-full overflow-hidden rounded-xl border border-fg/[0.06] bg-black/22 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/45"
-            aria-label={`Enlarge ${artifact.title}`}
-            onClick={() => setLightboxOpen(true)}
-          >
-            <img
-              src={preview}
-              alt={artifact.title}
-              onError={onMediaError}
-              className={cn(
-                "block w-full object-contain transition-transform duration-300 group-hover:scale-[1.006]",
-                variant === "timeline" ? "max-h-[320px]" : "max-h-[240px]",
-              )}
-            />
-          </button>
-        ) : preview && video ? (
-          <div className="overflow-hidden rounded-xl border border-fg/[0.06] bg-black">
-            <ProofVideoPoster
-              artifact={artifact}
-              preview={preview}
-              badgeSize="md"
-              className={variant === "timeline" ? "h-[320px]" : "h-[240px]"}
-              onOpen={() => setLightboxOpen(true)}
-              onError={onMediaError}
-            />
-          </div>
-        ) : !image && !video ? (
-          <div className="flex min-h-20 items-center gap-3 rounded-xl border border-fg/[0.05] bg-black/14 px-3.5 py-3">
-            <FileText size={18} weight="duotone" className="shrink-0 text-muted-fg/30" />
-            <div className="min-w-0 font-sans text-[10.5px] leading-4 text-muted-fg/44">
-              {artifact.description?.trim() || "Supporting artifact collected with this chat."}
-            </div>
-          </div>
-        ) : null}
-
-        {artifact.description?.trim() && (image || video) ? (
-          <p className="mt-2 px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] leading-4 text-muted-fg/46">
-            {artifact.description.trim()}
-          </p>
-        ) : null}
-      </div>
-
-      {lightboxOpen && preview && (image || video) ? (
-        <ArtifactLightbox
-          artifact={artifact}
-          preview={fullPreview ?? preview}
-          placeholder={preview}
-          failed={failed}
-          failureText={failureText}
-          onMediaError={onMediaError}
-          onClose={() => setLightboxOpen(false)}
-        />
-      ) : null}
-    </article>
-  );
-}
-
-export function ChatProofTimeline({
-  artifacts,
-  onOpenDrawer,
-  allowLocalArtifactProtocol = false,
-}: {
-  artifacts: ComputerUseArtifactView[];
-  onOpenDrawer?: () => void;
-  allowLocalArtifactProtocol?: boolean;
-}) {
-  const visibleArtifacts = useMemo(
-    () => [...artifacts]
-      .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
-      .slice(-6),
-    [artifacts],
-  );
-  if (!visibleArtifacts.length) return null;
-  const hiddenCount = Math.max(0, artifacts.length - visibleArtifacts.length);
-
-  return (
-    <section data-chat-proof-timeline="" className="mt-5 min-w-0 pb-1">
-      <div className="mb-2.5 flex items-center gap-2">
-        <span className="h-px flex-1 bg-fg/[0.055]" />
-        <div className="inline-flex items-center gap-1.5 px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] font-medium text-muted-fg/44">
-          <Cube size={11} weight="duotone" />
-          Proof collected in this chat
-          <span className="rounded-full bg-fg/[0.055] px-1.5 font-mono text-[8.5px] tabular-nums text-fg/52">
-            {artifacts.length}
-          </span>
-        </div>
-        <span className="h-px flex-1 bg-fg/[0.055]" />
-      </div>
-      <div className="grid min-w-0 grid-cols-1 gap-2.5">
-        {visibleArtifacts.map((artifact) => (
-          <ChatProofArtifactCard
-            key={artifact.id}
-            artifact={artifact}
-            variant="timeline"
-            allowLocalArtifactProtocol={allowLocalArtifactProtocol}
-          />
-        ))}
-      </div>
-      {hiddenCount > 0 && onOpenDrawer ? (
-        <button
-          type="button"
-          className="mt-2.5 w-full rounded-xl border border-fg/[0.055] bg-fg/[0.018] py-2 font-sans text-[10.5px] text-muted-fg/46 transition-colors hover:border-fg/[0.1] hover:bg-fg/[0.04] hover:text-fg/68"
-          onClick={onOpenDrawer}
-        >
-          View {hiddenCount} earlier proof item{hiddenCount === 1 ? "" : "s"}
-        </button>
-      ) : null}
-    </section>
-  );
-}
-
 /**
  * A drawer tile. The rail is ~322px wide, so this is a two-up thumbnail with
- * the label underneath rather than the full timeline card at reduced height —
+ * the label underneath rather than one full-width card at reduced height —
  * that layout truncated every title to "ADE Activity…" and collapsed the
  * metadata line to "screens… · 7h ago".
  */

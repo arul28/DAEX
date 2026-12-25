@@ -153,6 +153,13 @@ export type CloudMoveOptions = {
   /** The move stopped and the server undoes it: it can't be cancelled, and only its end says where the lane is. */
   onUndoing?: () => void;
   /**
+   * A Retry's known move ended with the lane where it was (`lost`: the server
+   * has no record of it any more), so a new one starts once this resolves. The
+   * old computer worked on since the last save, so the new move saves again
+   * whatever `save` says; the caller waits here for its agent when it must.
+   */
+  onStartAgain?: (lost: boolean) => Promise<void>;
+  /**
    * The server's save of the old computer's chats, which runs while the new
    * computer is made (`saveState`): each change. An older server says nothing;
    * its save is done once the copy starts.
@@ -219,6 +226,8 @@ async function moveOnServer(
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const shape = args.shape ? cloudShape(args.shape) : null;
   const label = cloudKindLabel(args.to);
+  /** Whether the caller's save still counts: not for a move that starts in the place of another. */
+  let saved = options.save === false;
   const start = async (moveId: string): Promise<CloudMoveRecord | null> => {
     try {
       return await client.startMove!(args.instanceId, {
@@ -229,7 +238,7 @@ async function moveOnServer(
         // An agent's ask reaches here only after the person said yes on its card.
         origin: "person",
         timing: "now",
-        ...(options.save === false ? { save: false } : {}),
+        ...(saved ? { save: false } : {}),
       });
     } catch (error) {
       if (error instanceof CloudProviderError && (error.status === 404 || error.code === "server_move_unavailable")) {
@@ -254,6 +263,11 @@ async function moveOnServer(
   const known = options.serverMove ? await readKnown(options.serverMove.moveId) : null;
   const again = options.serverMove?.again !== false;
   if (!known && !again) return null;
+  const startAgain = async (lost: boolean): Promise<void> => {
+    saved = false;
+    await options.onStartAgain?.(lost);
+  };
+  if (options.serverMove && !known) await startAgain(true);
   // The move's id is the request's, so the same request again follows the same move.
   const first = known ?? await start(UUID.test(args.requestId) ? args.requestId : randomUUID());
   if (!first) return null;
@@ -261,6 +275,7 @@ async function moveOnServer(
   // A Retry of a move that ended without moving: a new one. One still being undone, or that kept its new computer, is followed to its end below.
   const moved = record.sourceDeleted === true && record.targetInstanceId != null;
   if (again && (record.state === "cancelled" || (record.state === "failed" && !moved && !cloudMoveStillUndoing(record)))) {
+    await startAgain(false);
     const next = await start(randomUUID());
     if (!next) return null;
     record = next;

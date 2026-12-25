@@ -57,10 +57,21 @@ let settlingSince: number | null = null;
 let settlingTimer: number | null = null;
 let stopWatching: (() => void) | null = null;
 
+const snapshotListeners = new Set<() => void>();
+
+/** Passive subscription to `watchedCloudMachines()` updates without starting network reads or focus listeners. */
+export function subscribeCloudMachinesSnapshot(listener: () => void): () => void {
+  snapshotListeners.add(listener);
+  return () => {
+    snapshotListeners.delete(listener);
+  };
+}
+
 function publish(next: Partial<Snapshot>): void {
   if (listeners.size === 0) return;
   snapshot = { ...snapshot, ...next };
   for (const listener of listeners) listener();
+  for (const listener of snapshotListeners) listener();
 }
 
 function clearSettlingTimer(): void {

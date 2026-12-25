@@ -74,20 +74,6 @@
 .ade-ls-state[data-tone="ok"] { color: var(--kit-text-2); }
 .ade-ls-state[data-tone="warn"] { color: var(--kit-warn); }
 .ade-ls-state[data-tone="crit"] { color: var(--kit-crit); }
-/* One quiet line of facts under the guest's composer: it truncates, never wraps. */
-.ade-ls-meta {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--kit-text-3);
-}
-.ade-ls-meta > span { overflow: hidden; text-overflow: ellipsis; }
-.ade-ls-meta > svg { flex: none; }
-.ade-ls-meta-sep { flex: none; color: var(--kit-text-3); opacity: 0.6; }
 
 /* Rows inside a dialog or the guest view: the settings row, one step tighter. */
 .ade-ls-rights .ade-ap-rowcard { padding: 9px 12px; gap: 10px; }
@@ -99,7 +85,6 @@
 .ade-ls-end-seg { flex: none; }
 .ade-ls-end-seg > button { padding: 0 7px; font-size: 11.5px; white-space: nowrap; }
 .ade-ls-end-exact { margin-top: 0; }
-.ade-ls-meta [data-tone="warn"] { color: var(--kit-warn); }
 
 /* The one Accept of an invite, on the lane it opens. */
 .ade-ls-invite-strip {

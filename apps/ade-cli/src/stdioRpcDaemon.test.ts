@@ -449,6 +449,9 @@ describe("ade rpc --stdio daemon bridge", () => {
 
   // Its output is gone and its input is still open, as when the two ends of a
   // closing channel arrive apart: no brain is stopped for it.
+  // Retried: on Linux, a program that another test file of this process starts at
+  // that moment holds a copy of the closed pipe until it runs, so the caller
+  // still looks present. A relay that never looks fails every try.
   it.concurrent("leaves an outdated brain running for a caller that is gone", () => withDaemonSlot(async () => {
     const brain = await startHeldBrain(true);
     const relay = brain.relay();
@@ -465,7 +468,7 @@ describe("ade rpc --stdio daemon bridge", () => {
       relay.kill();
       brain.close();
     }
-  }), DAEMON_TEST_TIMEOUT_MS);
+  }), { timeout: DAEMON_TEST_TIMEOUT_MS, retry: 2 });
 
   it.concurrent("answers requests piped in with the input already ended while the brain is still being reached", () => withDaemonSlot(async () => {
     const brain = await startHeldBrain();

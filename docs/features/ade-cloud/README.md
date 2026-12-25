@@ -440,7 +440,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - **The composer**: one DAEX Cloud row in "Run on"; a size button (default
   `cloudDefaultTier`, Small). A size pick there, or in the new lane dialog,
   saves `cloudDefaultTier` (a tier, or the size's own id when it has none; an
-  app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`; a
+  app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`.
+  A step through the sizes only shows them (`useCloudSizePreview`): closing the
+  popover, or a press outside it (Send), saves the size shown, Escape goes back, and Settings saves with its own button. A
   Linear batch and a deleted computer's banner keep their own pick. Send turns
   off when the account is out of credits,
   at its computer limit, or the disk is full.
@@ -693,10 +695,10 @@ Medium-hour; the person sees credits.
 - **Sizes** (`catalog.sizes`, `plans.ts`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
   GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 48 GB), X-Large (4/16
   full, 4x, 60 GB). Those four rows are frozen: every app in use reads them by
-  `tier`. Four more are read but not listed yet (`offered: false`): `c-4x16`
+  `tier`. Four more shapes are offered (`offered: true`) beside them: `c-4x16`
   (1.65x, 40 GB), `c-4x32` (2.9x, 60 GB), `vm-2x8` (2x, 40 GB) and `vm-8x32`
   (8x, 80 GB). A request names a size by `shapeId` (the row's `id`), by `type`,
-  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`) stay only
+  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`, `offered: false`) stay only
   for the computers that run at them (their disks grow to 48 and 60 GB):
   nothing new starts at one or resizes into one, but a lane kept without its
   computer may come back at the one it had. A message that restores a kept
@@ -708,8 +710,8 @@ Medium-hour; the person sees credits.
   (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
   Windows VM), each a row of steps from least to most memory
   (`cloudSizeKinds`). `CloudSizeStepper.tsx` draws them everywhere a size is
-  picked: the kind, then ◀ ▶ (or the arrow keys) through its steps, with each
-  step's CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
+  picked: the kind, with the rate it starts from, then ◀ ▶ (or the arrow keys)
+  through its steps, with each step's kind, CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
   size appears when the server lists it and nothing in an app names one. A
   server from before `id` and `offered` lists its four rows, which give the same
   two kinds with two steps each.
@@ -721,8 +723,9 @@ Medium-hour; the person sees credits.
     still shows its real CPU, memory and rate, and is never offered again.
   - A borrowed computer (runner), `@DAEX Cloud` in a message and a device source
     stay on the four tiers.
-  - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
-    `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
+  - All eight active shapes (`c-2x4`, `c-4x8`, `c-4x16`, `c-4x32`, `vm-2x8`,
+    `vm-4x8`, `vm-4x16`, `vm-8x32`) are offered in `plans.ts`; `cloudTiers.test.ts`
+    and the website's `pricingView.test.ts` test all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. **On Free**, all of the account's
   computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
@@ -2588,7 +2591,10 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   (`cloudOlderShapeId`). They go to the machine as `shape`, a size's name as `size`,
   so an older command never lowers an X-Large to 8 GB. When a size change does lower
   the memory, the approval card, the agent's request, the change card and the
-  command's answer say so (`cloudMemoryDownText`).
+  command's answer say so (`cloudMemoryDownText`). `--request` reads the same older
+  words, `--free` and `--disk` refuse a size beside them, and a computer that has no
+  Linux size (a Mac, or a kind this app doesn't know) is refused before any card or
+  save (`cloudResizeRefusal`).
 - `daex chat launch --machine cloud` (from the pushed branch; `--on
   uncommitted|local`, `--lane`, `--project`, `--clone` refused; a Linear issue
   must be whole JSON).
@@ -2919,24 +2925,40 @@ no answer starts no move.
   A project that doesn't open there doesn't hold back the wakes of the others. A
   part of a scout's memory that its account copy has and the new computer lacks
   comes from that copy. A scout the person deleted or
-  moved elsewhere meanwhile stays as they put it. Held messages are handed over
+  moved elsewhere meanwhile stays as they put it, and one they moved onto the old
+  computer during the check makes it run again. A run that stopped after it wrote
+  the homes left a note of those scouts (`cloud-moved-from.json`), so the next one
+  hosts them. Held messages are handed over
   after it, and `delete_source` runs only when the account names no live scout on
   the old computer. When the account can't be read for 15 minutes, both computers
   stay and the move says so.
+- **A scout moved onto the old computer once its copy began** never ran there.
+  `delete_source` looks before each try to delete, and the new computer takes it
+  over from its account copy, with its conversation from where it lived before.
+  If the new one can't, the old one stays and the move says so. That scout's
+  messages then go to the old computer, the lane's to the new one
+  (`queueComputerOf`).
 - **Undo.** Files that aren't whole, or a handoff that doesn't end, undo the
   move: homes never change before the check, and ones that did are taken back by
   the old computer, which still has every file, before the new one is deleted.
-  The new one's DAEX is stopped first, with any handoff still running there, so
-  no home is written after the account was read. An undo that can't take them
-  back keeps both computers and says so.
+  The new one's DAEX is stopped first, with any handoff still running or asked
+  for there, so no home is written after the account was read. An undo that can't
+  take them back keeps both computers and says so, also when the account doesn't
+  say which one has the scouts, or the new one couldn't be stopped: both then stay
+  the scout's computers. Until the undo knows which computer has the scouts (`scoutsOn`), or while the old computer
+  is gone and the new one isn't ready, their messages wait (`undoHolds`); an undo
+  of a plain lane move holds none, as the old computer works on.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
   what arrived whole, and the rest from each scout's account copy
   (`--source-gone`), its projects first. The ask also stays on its disk
   (`$ADE_HOME/cloud/scouts-to-take.json`): when the server stops asking after an
   hour, its DAEX goes on by itself, also after a restart, until the scouts live
-  there, after 1, 5 and then every 15 minutes. **It can't be deleted:** it is no
-  longer the scout's computer, so nothing starts it as one, and its DAEX refuses to host a scout
-  whose home is elsewhere.
+  there, after 1, 5 and then every 15 minutes. It first asks the account whether
+  the old computer is gone: one that is there keeps its scouts, and the ask is
+  dropped after a day. **It can't be deleted:** it is no longer the scout's
+  computer (`cloud_bot_computers.unlinked_at`; the row stays, or the provider's
+  metadata would link it again), so nothing starts it as one, and its DAEX refuses
+  to host a scout whose home is elsewhere.
 - **After a server rollback** an older server doesn't know the steps of such a
   move (their names start with `scouts_`) and undoes it.
 
@@ -3045,28 +3067,36 @@ never a pin.
     holds, answers 409. One that ended with no answer from the provider
     (`resize_unanswered` in `cloud_power_log`) can be tried again at once; its
     claim ends once the provider's list shows it done, or after 10 minutes
-    (`cron.ts`). The one that went over it keeps its own claim until its own
-    answer, also when the first one lands late. A move in turn doesn't start on
-    a computer in a job, being updated or rolled back, resized or held by a
-    delete (`moveCollision`, and
-    again in the write that starts it, `jobMayStartSql`); nor does Free computer,
-    and a copy only waits out an update. A failed update rolls back only once no
-    job works on the computer.
+    (`cron.ts`), also when the list shows no disk. The one that went over it keeps its own claim until its own
+    answer, also when the first one lands late. A move, a copy and Free computer
+    in turn don't start on a computer in a job, being updated or rolled back
+    (409 `update_in_progress`), resized or held by a delete (`moveCollision`, and
+    again in the write that starts it, `jobMayStartSql`).
+  - An update and a resize never run on one computer at once: a resize waits for
+    the update's boot report or its rollback's (409 `update_in_progress`), and an
+    update waits for the resize and for a delete that began (`startCloudUpdate`,
+    `jobStartRefusal`). A failed update rolls back only once no job, resize or
+    delete works on the computer.
   - A move that waits for the agents (`wait_idle`, up to a day) still lets the
     computer grow its disk, and makes nothing until that grow is over. A wake
     during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
     (`serverJobHolds`), also while a failed move's undo still runs: the files may
-    be half on each. The computer's own idle sleep, the idle cleanup and a
-    cheaper plan's pick wait for the job too, and the idle cleanup for a resize;
-    a person's Delete doesn't wait for one. Every delete claims the
+    be half on each. The computer's own idle sleep, the idle cleanup, a
+    cheaper plan's pick and the end of an automation's run wait for the job too,
+    and for a resize, an update and an app's own move (`cleanupBusy`,
+    `claimComputerDelete`'s `waits`); a project's delete keeps such a computer and
+    says why. A person's own Delete goes over those three. Every delete claims the
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409
     `computer_deleting`). A delete runs to its end when its caller goes away; a
     claim left by one that died counts for nothing after 20 minutes
-    (`deleteClaimCutoff`), and the computer reads as its own status again. The
+    (`deleteClaimCutoff`), and the computer reads as its own status again. When the
+    provider deleted the computer but its row couldn't be closed
+    (`ComputerCloseError`), the claim and the lane's keep mark stay: the next tick
+    finds the computer gone, closes the row and keeps the lane. The
     move is over once it ends, also when its old computer stays: the new one can be resized, updated
     or moved again at once (`notMovingSql`).
   - A move to a size whose disk is smaller than the computer's goes by what it
@@ -3074,8 +3104,7 @@ never a pin.
     counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
     maximum. No report from its last time awake, or no room, refuses with the
     numbers, the sizes that fit and Clear caches. The desktop and web size picker says
-    the same before the click (`shared/cloudMoveFit.ts`), except for a report that
-    is too old, which only the server knows. The report can be old, so after
+    the same before the click (`shared/cloudMoveFit.ts`). The report can be old, so after
     the wake, before any chat stops, the `fit` step measures the files that would
     be copied and the free disk of the new computer; no room there undoes the
     move: the new computer goes and the old one stays as it was, awake. The size
@@ -3084,7 +3113,9 @@ never a pin.
     ([A move takes its scouts along](#a-move-takes-its-scouts-along)).
   - Docker images, containers and volumes, and files outside the home folder,
     aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
-    computer to a standard one says so when it is refused and when it is done.
+    computer to a standard one says so when it is refused and when it is done; the
+    change card says it before every move (`tierChangeMoveLoses`), and an agent's
+    request asks a second time before a move starts.
   - The old computer goes only after the copy is checked (`moveCopyProblem`): both
     ends count what they packed and unpacked, and a file that couldn't be read,
     or a count that differs, fails the move and keeps the old computer. If the old
@@ -3107,15 +3138,19 @@ never a pin.
 - **A failed move that kept its new computer** (`keepTarget`: the old one is
   gone) offers **Open the new computer** in place of Retry
   (`openKeptMoveTarget`): it connects that computer and opens the lane there, or
-  opens Settings › DAEX Cloud when this app doesn't know it. The server says
+  opens Settings › DAEX Cloud when this app doesn't know it. An agent's answered
+  request card keeps that in its `tier_request_kept_target` row, so no app offers
+  Retry on it later. The server says
   `failed` before its undo ends, and only that end says which computer the lane is
   on, so until then the change still runs for the card and the asking chat
   (`cloudMoveStillUndoing`).
 - **The app only follows a server's move.** The server deletes the old computer, or
-  the new one when it undoes the move; the app never deletes either. After a
+  the new one when it undoes the move; the app never deletes either. Quitting the
+  app cancels nothing: only the person's Cancel does (`CLOUD_STOP_FOLLOWING`). After a
   relaunch it reads the move by its id and goes on from what the server says. A move
   the server undid leaves the job on the old computer, and Retry starts a new move
-  from it (`cloudLaneLife.ts`, `CloudMoveUndone`). One the server no longer knows
+  from it, with a new save and the same wait for the agent (`cloudLaneLife.ts`,
+  `CloudMoveUndone`, `onStartAgain`). One the server no longer knows
   ends as failed. DAEX on the web tells the asking chat of a move that ended with no tab
   open once, when the next one lists it (`createWebToldEnds`).
 - **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`

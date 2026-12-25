@@ -66,6 +66,7 @@ import {
   type SessionFilingBucket,
 } from "../../lib/terminalAttention";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
+import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import {
   ENTITY_SECTION_PREVIEW,
   SearchResultRow,
@@ -1364,10 +1365,11 @@ function CommandPaletteBody({
     const timer = window.setTimeout(() => setFilingEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
   }, [filingEpoch, mode, open, threadSessionsForFiling]);
-  const effectiveFilingBuckets = useMemo<ReadonlyMap<string, SessionFilingBucket>>(
-    () => effectiveSessionFilingBuckets(threadSessionsForFiling, filingNowMs),
-    [filingNowMs, threadSessionsForFiling],
-  );
+  const optimisticLeadMembershipVersion = useOptimisticLeadMembershipVersion();
+  const effectiveFilingBuckets = useMemo<ReadonlyMap<string, SessionFilingBucket>>(() => {
+    void optimisticLeadMembershipVersion;
+    return effectiveSessionFilingBuckets(threadSessionsForFiling, filingNowMs, isEffectiveLeadSession);
+  }, [filingNowMs, optimisticLeadMembershipVersion, threadSessionsForFiling]);
   const threadMatches = useMemo(
     () =>
       open && mode === "default" && searchWork && !indexFilters && !scope.projectFilter

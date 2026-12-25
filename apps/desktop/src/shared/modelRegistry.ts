@@ -224,7 +224,6 @@ export type DynamicLocalModelDescriptorOptions = {
   discoverySource?: ModelDescriptor["discoverySource"];
 };
 
-export type WorkerExecutionPath = "cli" | "api" | "local";
 export type ModelProviderGroup =
   | "claude"
   | "codex"
@@ -2911,22 +2910,6 @@ export function getLiveAcpModelDescriptors(provider: AcpModelProviderGroup): Mod
 }
 
 /**
- * What the curated (non-ACP) registry says about whether a model reasons,
- * matched by model name across families: an ACP agent reports
- * `claude-sonnet-4.6` for the model curated as Anthropic's
- * `claude-sonnet-4-6`. Undefined when no curated row names the model.
- */
-export function curatedReasoningHintForModelName(name: string): boolean | undefined {
-  const normalize = (value: string) => value.trim().toLowerCase().replace(/[._\s]+/g, "-");
-  const wanted = normalize(name);
-  if (!wanted) return undefined;
-  const row = MODEL_REGISTRY.find((candidate) =>
-    !candidate.providerRoute.endsWith("-acp")
-    && (normalize(candidate.providerModelId) === wanted || normalize(candidate.shortId) === wanted));
-  return row?.capabilities.reasoning;
-}
-
-/**
  * The registry ids a provider's live list named for this account: curated rows
  * it reported (by either id) and its own rows. Empty before any live list.
  */
@@ -2974,13 +2957,6 @@ export function mergeDynamicAcpModelDescriptors(
   replaceDynamicAcpModelDescriptors(provider, [...descriptors, ...rest]);
 }
 
-export function clearDynamicAcpModelDescriptors(): void {
-  dynamicAcpByProvider.clear();
-  liveAcpReportsByProvider.clear();
-  rebuildCuratedAcpLiveRows();
-  dynamicAcpByAlias = new Map<string, ModelDescriptor>();
-}
-
 // ---------------------------------------------------------------------------
 // Meta Muse Code: curated rows plus the live MSP `model/list`
 // ---------------------------------------------------------------------------
@@ -2996,11 +2972,6 @@ export const MUSE_DEFAULT_MODEL_ID = "muse/muse-spark-1.3";
  */
 export function isMuseContributorModelId(providerModelId: string): boolean {
   return /contributor/i.test(providerModelId);
-}
-
-/** Stable ADE id for a Muse model: `muse/<model id>`, the same shape as the curated rows. */
-export function museRegistryIdFor(providerModelId: string): string {
-  return acpRegistryIdFor("muse", providerModelId);
 }
 
 /**
@@ -3106,11 +3077,6 @@ export function museModelDescriptorFromCatalogRow(row: MuseModelCatalogRow): Mod
 /** The curated (registry) rows for one model family, deprecated rows left out. */
 export function listCuratedModelDescriptors(family: ProviderFamily): ModelDescriptor[] {
   return MODEL_REGISTRY.filter((model) => model.family === family && !model.deprecated);
-}
-
-/** Live Muse models the registry does not curate. */
-export function getDynamicMuseModelDescriptors(): ModelDescriptor[] {
-  return getDynamicAcpModelDescriptors("muse");
 }
 
 /** The registry row for a model Muse names by its own id (curated first, then live). */
@@ -3792,24 +3758,6 @@ export function resolveModelDescriptor(modelRef: string): ModelDescriptor | unde
   return getModelById(normalized) ?? resolveModelAlias(normalized);
 }
 
-/**
- * Normalize a free-form model reference to a canonical registry id when possible.
- * Accepts aliases and mixed casing; returns undefined when unknown or blank.
- * When `providerHint` is set, ambiguous refs (e.g. bare Codex runtime names) resolve like the chat runtime.
- */
-export function resolveModelSlug(modelRef: string, providerHint?: ModelProviderGroup): string | undefined {
-  const normalized = modelRef.trim();
-  if (!normalized.length) return undefined;
-  if (providerHint) {
-    const direct = getModelById(normalized);
-    if (direct && !direct.deprecated && matchesProviderGroup(direct, providerHint)) {
-      return direct.id;
-    }
-    return resolveModelDescriptorForProvider(normalized, providerHint)?.id;
-  }
-  return resolveModelDescriptor(normalized)?.id;
-}
-
 function matchesProviderGroup(
   descriptor: ModelDescriptor,
   providerHint?: ModelProviderGroup,
@@ -3876,13 +3824,6 @@ export function resolveModelDescriptorForProvider(
   if (exactSdkMatch) return exactSdkMatch;
 
   return candidates[0];
-}
-
-export function resolveModelIdForProvider(
-  modelRef: string | null | undefined,
-  providerHint?: ModelProviderGroup,
-): string | undefined {
-  return resolveModelDescriptorForProvider(modelRef, providerHint)?.id;
 }
 
 /**
@@ -3960,18 +3901,6 @@ export function getRuntimeModelRefForDescriptor(
     return descriptor.providerModelId;
   }
   return descriptor.id;
-}
-
-export function classifyWorkerExecutionPath(
-  descriptor: ModelDescriptor,
-): WorkerExecutionPath {
-  // Pi has both a tracked native CLI and an isolated SDK chat runtime. This
-  // helper describes the chat execution path, so keep Pi on the SDK side
-  // even though resolveCliProviderForModel() must route its CLI launches.
-  if (descriptor.providerRoute === "pi-sdk") return "api";
-  if (resolveCliProviderForModel(descriptor)) return "cli";
-  if (descriptor.authTypes.includes("local")) return "local";
-  return "api";
 }
 
 /** The family each CLI-wrapped provider's curated rows carry. A row must be CLI-wrapped to belong to it. */

@@ -101,7 +101,10 @@ extension WorkChatSessionView {
   }
 
   @MainActor
-  func requestEarlierTimelineEntries(automatically: Bool = false) {
+  func requestEarlierTimelineEntries(
+    automatically: Bool = false,
+    allowImmediateHostSnapshotRetry: Bool = true
+  ) {
     guard !olderHistoryLoadInFlight else { return }
     olderHistoryAutomaticContinuationPending = false
     olderHistoryLoadError = nil
@@ -113,8 +116,9 @@ extension WorkChatSessionView {
       // revealed rows, and they land above the viewport where the collection
       // view's anchor keeps the reader's row still.
       let nextVisibleCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + workTimelinePageSize
+      let currentEntries = ctoLive != nil ? visibleTimelineRenderEntries : timelinePresentation.renderEntries
       // Re-armed in `handleFrameApplied` once the revealed rows are on screen.
-      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, before: timelinePresentation)
+      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, renderEntries: currentEntries)
       thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
     }
     // Once the locally-buffered timeline is nearly exhausted, pull the next
@@ -125,16 +129,20 @@ extension WorkChatSessionView {
        let onLoadOlderTranscript {
       olderHistoryLoadInFlight = true
       let requestedSessionId = session.id
+      let visibleRowsBefore = visibleTranscriptRowCount
       olderHistoryLoadTask = Task {
         let result = await onLoadOlderTranscript()
         guard !Task.isCancelled, session.id == requestedSessionId else { return }
         olderHistoryLoadTask = nil
         olderHistoryLoadInFlight = false
         let geometry = transcriptScroller.currentGeometry
+        let addedVisibleEntries = ctoLive != nil
+          ? (visibleTranscriptRowCount > visibleRowsBefore)
+          : result.addedTimelineEntries
         ScrollDiagnostics.shared.event("thread.olderTrigger", [
           "succeeded": result.succeeded,
           "hasMore": result.hasMoreHistory,
-          "added": result.addedTimelineEntries,
+          "added": addedVisibleEntries,
           "automatic": automatically,
           "hidden": hiddenTimelineCount,
           "fromTop": Int(geometry?.distanceFromTop ?? -1),
@@ -147,13 +155,33 @@ extension WorkChatSessionView {
         // The request that disarmed the trigger is done: arm it again, so the
         // reader still at the top can keep scrolling back.
         olderHistoryTriggerArmed = true
-        if result.requestDeferred {
+        if let deferralReason = result.deferralReason {
           olderHistoryTriggerArmed = false
-          if frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+          switch deferralReason {
+          case .awaitingHostSnapshot:
+            if frame?.hostSnapshotReceived == true {
+              olderHistoryAwaitingHostSnapshot = false
+              if allowImmediateHostSnapshotRetry {
+                requestEarlierTimelineEntries(
+                  automatically: automatically,
+                  allowImmediateHostSnapshotRetry: false
+                )
+              } else {
+                olderHistoryEmptyPageChain = 0
+                olderHistoryEmptyPageChainLimitReached = true
+              }
+            } else {
+              olderHistoryAwaitingHostSnapshot = true
+            }
+          case .alreadyLoading:
+            olderHistoryTriggerArmed = true
+            if visibleTranscriptRowCount == 0 {
+              olderHistoryEmptyPageChain = 0
+              olderHistoryEmptyPageChainLimitReached = true
+            }
+          case .noCursor:
             olderHistoryEmptyPageChain = 0
             olderHistoryEmptyPageChainLimitReached = true
-          } else {
-            olderHistoryAwaitingHostSnapshot = true
           }
           return
         }
@@ -163,7 +191,7 @@ extension WorkChatSessionView {
         // but only then. After a page that DID add rows the geometry is read
         // before layout (it says 0 from the top), so chaining there loaded
         // every page in a burst and threw the reader to the very top.
-        if !result.addedTimelineEntries, !revealedBufferedEntries, result.hasMoreHistory {
+        if !addedVisibleEntries, !revealedBufferedEntries, result.hasMoreHistory {
           if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
             olderHistoryEmptyPageChain += 1
             olderHistoryTriggerArmed = false
@@ -182,7 +210,7 @@ extension WorkChatSessionView {
         else { return }
         olderHistoryAutomaticContinuationPending = true
         if !revealedBufferedEntries,
-           !result.addedTimelineEntries,
+           !addedVisibleEntries,
            let geometry = transcriptScroller.currentGeometry {
           continueAutomaticOlderHistoryIfNeeded(
             distanceFromBottom: geometry.distanceFromBottom,

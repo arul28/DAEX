@@ -329,6 +329,11 @@ struct ChatThreadFrame: @unchecked Sendable {
   /// The chat's saved copy was read (or there is none to read). Until then an
   /// empty thread is one that is still opening, with a link or without.
   var diskLoadFinished = false
+  /// True once the engine has applied at least one live host snapshot (distinct
+  /// from `cacheOrigin == .mixed`, which can flip early on a live event).
+  var hostSnapshotReceived = false
+  /// True when the local SQLite log still holds rows older than the in-memory window.
+  var diskHoldsOlderRows = false
   /// The saved place this chat was to open at, when its rows are not on this
   /// phone any more. On every frame after, so a frame replaced before it was
   /// applied loses nothing.

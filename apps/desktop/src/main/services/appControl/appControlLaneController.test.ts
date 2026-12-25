@@ -1,4 +1,7 @@
+import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { scrollProbeAnswer, scrollProbeSource, type ScrollProbePhase } from "../builtInBrowser/webInput";
+import { createAppControlAgentActions, type AppControlAgentActionDeps } from "./appControlAgentActions";
 import { createAppControlLaneController, type AppControlLaneControllerContext } from "./appControlLaneController";
 
 /** Terminals that only exit when the test says so. */
@@ -36,6 +39,117 @@ function fakePtyService() {
     },
   };
 }
+
+describe("an agent's scroll", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** A page with one scroller; `takesWheel: false` is a covered window, which drops wheel input. */
+  const page = ({ takesWheel = true, viewport = { clientWidth: 1000, clientHeight: 700 } as object | null, reachable = true } = {}) => {
+    const log: string[] = [];
+    let moved = 0;
+    const client = {
+      send: async (method: string, params: Record<string, unknown> = {}): Promise<any> => {
+        if (method === "Page.getLayoutMetrics") return viewport ? { cssVisualViewport: viewport } : {};
+        if (method === "Input.dispatchMouseEvent") {
+          log.push(`${params.type} ${params.x},${params.y} by ${params.deltaX},${params.deltaY}`);
+          if (takesWheel) moved += Number(params.deltaY);
+          return {};
+        }
+        if (method !== "Runtime.evaluate") return {};
+        const phase = /"phase":"(\w+)"/.exec(String(params.expression))?.[1];
+        if (!phase) {
+          return { result: { value: {
+            target: { index: 0, tagName: "div", selector: "#feed", frame: { x: 100, y: 200, width: 300, height: 400 }, center: { x: 250, y: 400 } },
+            targetReachable: reachable, targetBlocker: reachable ? null : "div.modal",
+          } } };
+        }
+        if (phase !== "check") log.push(phase);
+        if (phase === "script") moved += 600;
+        return { result: { value: { found: true, label: "div#feed", movedX: 0, movedY: moved } } };
+      },
+    };
+    const session = { id: "app-1", laneId: null, projectRoot: null, status: "connected" };
+    const actions = createAppControlAgentActions({
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      getActiveSession: () => session,
+      updateSession: () => session,
+      withCdp: async (fn: (client: unknown, session: unknown) => Promise<unknown>) => fn(client, session),
+      enablePageDomain: async () => {},
+      normalizeViewportPoint: async (_client: unknown, { x, y }: { x: number; y: number }) => ({ x, y }),
+      getLastScreencastFrame: () => null,
+    } as unknown as AppControlAgentActionDeps);
+    const scroll = async (args: Parameters<typeof actions.agentScroll>[0]) => {
+      const done = actions.agentScroll({ observe: false, ...args });
+      done.catch(() => {});
+      await vi.advanceTimersByTimeAsync(2_000);
+      return done;
+    };
+    return { log, scroll };
+  };
+
+  it("with no target turns the wheel in the middle of the view, never at its corner", async () => {
+    const known = page();
+    await known.scroll({ deltaY: 600 });
+    expect(known.log).toEqual(["begin", "mouseWheel 500,350 by 0,600", "end"]);
+    const unknown = page({ viewport: null });
+    await unknown.scroll({ deltaY: 600 });
+    expect(unknown.log).toContain("mouseWheel 480,300 by 0,600");
+  });
+
+  it("scrolls the page itself, once, when the wheel moved nothing", async () => {
+    const { log, scroll } = page({ takesWheel: false });
+    expect((await scroll({ deltaY: 600 })).effect).toEqual({ status: "observed", reason: "div#feed scrolled 600 px down" });
+    expect(log).toEqual(["begin", "mouseWheel 500,350 by 0,600", "script", "end"]);
+  });
+
+  it("scrolls the container itself unless the page canceled this scroll's own wheel, not one turned elsewhere meanwhile", () => {
+    const listeners = new Set<(event: object) => void>();
+    const panel = (id: string) => ({
+      tagName: "DIV", id, className: "", isConnected: true, parentElement: null,
+      scrollTop: 0, scrollLeft: 0, clientHeight: 100, clientWidth: 100, scrollHeight: 900, scrollWidth: 100,
+      scrollBy({ top }: { top: number }) { this.scrollTop += top; },
+      contains(other: unknown) { return other === this; },
+    });
+    const left = panel("left");
+    const right = panel("right");
+    const context = vm.createContext({
+      document: { scrollingElement: {}, elementFromPoint: (x: number) => (x < 100 ? left : right) },
+      getComputedStyle: () => ({ overflowY: "auto", overflowX: "hidden" }),
+      addEventListener: (_type: string, listener: (event: object) => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: object) => void) => listeners.delete(listener),
+    });
+    const probe = (phase: ScrollProbePhase, x: number) =>
+      scrollProbeAnswer(vm.runInContext(scrollProbeSource(phase, { id: `at-${x}`, x, y: 5, dx: 0, dy: 600 }), context));
+    const turnWheel = (x: number, canceled: boolean, deltaY = 600) => {
+      const wheel = { clientX: x, clientY: 5, deltaX: 0, deltaY, defaultPrevented: false, composedPath: () => [x < 100 ? left : right] };
+      // The capture listeners see the wheel before the page's own handler cancels it.
+      for (const listener of listeners) listener(wheel);
+      wheel.defaultPrevented = canceled;
+    };
+    // Two scrolls at once, a pixel apart where the panels meet: the page takes the wheel over the right one, and drops the left one's.
+    for (const x of [99, 100]) expect(probe("begin", x)).toMatchObject({ found: true });
+    turnWheel(99, true, -600);
+    turnWheel(99, false);
+    turnWheel(100, true);
+    expect(probe("script", 99)).toMatchObject({ label: "div#left", movedY: 600 });
+    expect(probe("script", 100)).toMatchObject({ label: "div#right", movedY: 0 });
+    for (const x of [99, 100]) probe("end", x);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("turns the wheel over a named element, and refuses a covered or unclear target or an endless scroll before any input", async () => {
+    const open = page();
+    await open.scroll({ deltaY: 600, selector: "#feed" });
+    expect(open.log).toContain("mouseWheel 250,400 by 0,600");
+    const covered = page({ reachable: false });
+    await expect(covered.scroll({ deltaY: 600, selector: "#feed" })).rejects.toThrow(/covered by div\.modal/);
+    await expect(covered.scroll({ deltaY: 600, x: 5 })).rejects.toThrow(/both x and y/);
+    await expect(covered.scroll({ deltaY: 600, x: 5, y: 5, selector: "#feed" })).rejects.toThrow(/not both/);
+    await expect(covered.scroll({ deltaY: -100_001 })).rejects.toThrow(/at most 100000 px/);
+    expect(covered.log).toEqual([]);
+  });
+});
 
 describe("an App Control app that is being stopped", () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); });

@@ -54,7 +54,7 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
     var named = Set([focusedMachineKey].compactMap { $0 })
     var folders: [String: String] = [:]
     for repo in repos where !named.insert(repo.machineKey).inserted {
-      folders[repo.id] = repo.rootPath.map { $0.split(separator: "/").suffix(2).joined(separator: "/") }
+      folders[repo.id] = repo.rootPath.map { $0.split(whereSeparator: { $0 == "/" || $0 == "\\" }).suffix(2).joined(separator: "/") }
     }
     return folders
   }
@@ -75,11 +75,14 @@ struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
     )
   }
 
-  /// A lane id the phone can navigate to and route by: another machine's
-  /// lanes carry their machine (`workRemoteLaneId`).
+  /// A lane id the phone can navigate to and route by: another copy's lanes
+  /// carry their machine and their copy (`workRemoteLaneId`), because another
+  /// copy there can have a lane with the same id.
   func navigationLaneId(_ laneId: String) -> String {
-    guard let machineKey, !isWorkRemoteLaneId(laneId) else { return laneId }
-    return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
+    let named = workParseRemoteLaneId(laneId)
+    guard let machineKey = named?.machineKey ?? machineKey, named?.checkoutProjectId == nil else { return laneId }
+    let copy = machineKey == self.machineKey ? projectId.map { syncFleetParseMarkedProjectId($0)?.projectId ?? $0 } : nil
+    return workRemoteLaneId(machineKey: machineKey, laneId: named?.laneId ?? laneId, checkoutProjectId: copy)
   }
 }
 

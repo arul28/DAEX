@@ -4726,7 +4726,7 @@ function savedChatsContext(): SavedChatsContext {
   const projectIdOf = () => runtime.scope.boundProjectId;
   const projectKey = projectKeyOf();
   const machineKey = projectKey ? null : machineKeyOf();
-  const projectId = projectKey ? null : projectIdOf();
+  const projectId = projectIdOf();
   const account = accountReadStamp();
   return {
     get connections() {
@@ -4741,7 +4741,8 @@ function savedChatsContext(): SavedChatsContext {
       && isDocumentVisible()
       && isAccountReadCurrent(account)
       && projectKeyOf() === projectKey
-      && (projectKey != null || (machineKeyOf() === machineKey && projectIdOf() === projectId)),
+      && projectIdOf() === projectId
+      && (projectKey != null || machineKeyOf() === machineKey),
   };
 }
 

@@ -82,6 +82,7 @@ extension SyncService {
               laneId: chat.laneId,
               checkoutProjectId: project.projectId
             )
+            row.checkoutProjectId = project.projectId
           }
           result.append(row)
         }
@@ -95,6 +96,13 @@ extension SyncService {
         ? rosterProjectsIncludingOlderChats
         : others.first { $0.machineKey == home.machineKey && !$0.usesSavedProjects }?.projects ?? []
       append(projects: projects.filter { $0.projectId == home.projectId }, machineKey: home.machineKey)
+    } else if !isWorkRemoteLaneId(lead.laneId) {
+      // `additional` can list another copy's thread under an id of the Lead's own.
+      for row in additional where !isWorkRemoteLaneId(row.laneId) && seen.insert(row.id).inserted { result.append(row) }
+      append(
+        projects: rosterProjectsIncludingOlderChats.filter { isActiveProject(id: $0.projectId, rootPath: $0.rootPath) },
+        machineKey: focusedMachineKey
+      )
     }
     for row in additional where seen.insert(row.id).inserted { result.append(row) }
     append(projects: rosterProjectsIncludingOlderChats, machineKey: focusedMachineKey)
@@ -106,11 +114,53 @@ extension SyncService {
   private func leadHomeOutsideOpenProject(_ lead: TerminalSessionSummary) -> (machineKey: String?, projectId: String)? {
     let owner = leadOwner(of: lead.id)
     if !owner.keepsPhoneRow { return (owner.machineKey, owner.projectId) }
-    guard localSession(id: lead.id) == nil, let location = leadThreadLocation(lead),
+    // The phone's own row with the same id is not this Lead's when its lane is
+    // in another copy.
+    guard isWorkRemoteLaneId(lead.laneId) || localSession(id: lead.id) == nil,
+          let location = leadThreadLocation(lead),
           location.machineKey != focusedMachineKey
             || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
     else { return nil }
     return (location.machineKey, location.projectId)
+  }
+
+  /// The copy a row is in. A DAEX Cloud computer has one copy, which its saved
+  /// rows can name by the repository, so its project never tells two apart.
+  private func sessionCopy(of session: TerminalSessionSummary) -> WorkSessionCopy {
+    if let saved = cloudSessionCopyRef(rowId: session.id) {
+      let machineKey = cloudFleetKey(accountMachineKey: saved.machineKey)
+      return WorkSessionCopy(machineKey: machineKey, isOpenProject: machineKey == focusedMachineKey)
+    }
+    var copy = workSessionCopy(session, focusedMachineKey: focusedMachineKey)
+    guard !copy.isOpenProject else { return copy }
+    if isCloudFleetKey(copy.machineKey) {
+      copy.projectId = nil
+    } else if copy.projectId == nil, let route = remoteMachineChat(sessionId: session.id), route.machineKey == copy.machineKey {
+      copy.projectId = route.projectId
+    }
+    return copy
+  }
+
+  /// The copy a Lead's own delete goes to.
+  private func leadCopy(_ lead: TerminalSessionSummary) -> WorkSessionCopy {
+    guard let home = leadHomeOutsideOpenProject(lead) else { return sessionCopy(of: lead) }
+    return WorkSessionCopy(
+      machineKey: home.machineKey,
+      isOpenProject: false,
+      projectId: isCloudFleetKey(home.machineKey) ? nil : home.projectId
+    )
+  }
+
+  /// Whether `remote:<deviceId>:<lead id>` is this Lead: its machine, and no
+  /// other project there has a chat with its id. An id two of them share cannot
+  /// say which one it means.
+  private func remoteParentIsLead(_ deviceId: String, leadId: String, copy: WorkSessionCopy) -> Bool {
+    let named = HiddenMachineStore.fleetKey(deviceId: deviceId)
+    if named != copy.machineKey, named == focusedMachineKey || machineFleet?.machine(for: named) != nil { return false }
+    let projects = copy.machineKey == focusedMachineKey
+      ? rosterProjectsIncludingOlderChats
+      : copy.machineKey.flatMap { machineFleet?.machine(for: $0) }?.projects ?? []
+    return projects.filter { project in project.chats.contains { $0.id == leadId } }.count < 2
   }
 
   private func leadThreadLocation(_ thread: TerminalSessionSummary) -> SyncFleetChatLocation? {
@@ -118,8 +168,23 @@ extension SyncService {
     return fleetChatLocation(
       sessionId: thread.id,
       preferredMachineKey: lane?.machineKey,
-      preferredProjectId: lane?.checkoutProjectId
+      preferredProjectId: isCloudFleetKey(lane?.machineKey) ? nil : sessionCopy(of: thread).projectId
     )
+  }
+
+  /// Throws unless a call that names only `session`'s id goes to `copy`: a
+  /// chat with this id can be open in another copy of the project, and a row of
+  /// a copy with no route would go to the open project.
+  private func requireLeadThreadRoute(_ session: TerminalSessionSummary, to copy: WorkSessionCopy) throws {
+    guard cloudSessionCopyRef(rowId: session.id) == nil else { return }
+    let owner = leadOwner(of: session.id)
+    guard owner.keepsPhoneRow == copy.isOpenProject,
+          owner.machineKey != copy.machineKey || copy.projectId == nil || owner.projectId == copy.projectId
+    else {
+      throw NSError(domain: "ADE", code: 51, userInfo: [
+        NSLocalizedDescriptionKey: "It is in another copy of this project. Open that copy, then try again.",
+      ])
+    }
   }
 
   /// The threads a Lead's delete is about, or nil when it manages none.
@@ -132,7 +197,15 @@ extension SyncService {
     listedCount: Int
   ) -> WorkLeadDeletePlan? {
     guard lead.isLead else { return nil }
-    let threads = workLeadThreads(leadId: lead.id, sessions: sessions, chatSummaries: chatSummaries)
+    let copy = leadCopy(lead)
+    let threads = workLeadThreads(
+      leadId: lead.id,
+      leadCopy: copy,
+      sessions: sessions,
+      chatSummaries: chatSummaries,
+      copyOf: sessionCopy(of:),
+      remoteParentIsLead: { remoteParentIsLead($0, leadId: lead.id, copy: copy) }
+    )
     let count = max(threads.count, listedCount)
     guard count > 0 else { return nil }
     let cloudKeys = threads.compactMap { thread -> String? in
@@ -167,12 +240,14 @@ extension SyncService {
         NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
       ])
     }
+    let copy = leadCopy(plan.lead)
     let addedTemporaryLeadRoute = registerTemporaryLeadThreadRouteIfNeeded(plan.lead)
     defer {
       if addedTemporaryLeadRoute {
         clearCrossProjectChatScope(sessionId: plan.lead.id)
       }
     }
+    try requireLeadThreadRoute(plan.lead, to: copy)
     if keepsThreads && cloudSessionRest(for: plan.lead) == .asleep {
       try await wakeCloudComputerForChat(sessionId: plan.lead.id)
     }
@@ -192,12 +267,14 @@ extension SyncService {
           // are without waking them and burning credits (matches desktop
           // `DeleteLeadDialog.tsx`).
           guard isChat, cloudSessionRest(for: thread) == nil else { continue }
+          try requireLeadThreadRoute(thread, to: sessionCopy(of: thread))
           _ = try await updateChatSession(sessionId: thread.id, spawnKind: AgentChatSpawnKind.peer.wireValue)
         } else {
           // Only pass `permanent: true` for saved copies whose own deleted Cloud
           // computer was called out in the warning dialog — never for live or
           // sleeping computers, even when the Lead's own computer is gone.
           let isPermanent = plan.permanentlyDeletesThread(thread.id)
+          try requireLeadThreadRoute(thread, to: sessionCopy(of: thread))
           if isChat {
             try await deleteChatSession(sessionId: thread.id, permanent: isPermanent)
           } else {
@@ -403,8 +480,23 @@ struct WorkLeadPromotionOffer: Equatable {
   let threadCount: Int
 }
 
+/// The round fluffy blob on the card, in the color this chat's Lead would get.
+/// Desktop: `promotionPreviewAvatar` in `LeadPromotionCard.tsx`.
+private func workLeadPromotionPreview(seed: String) -> SessionLeadConfig {
+  let color = defaultLeadColorPreset(seed: seed)
+  // Violet, indigo and cocoa sink into the night sky; coral stands out on it.
+  let lostOnSky = ["violet", "indigo", "cocoa"].contains(color.id)
+  return createDefaultLeadConfig(
+    seed: seed,
+    promotedAt: "", // Never saved; a fixed value keeps the avatar equal between renders.
+    color: lostOnSky ? "#ff5470" : nil,
+    material: .fluffy,
+    definition: lookupLeadCatalogItem("pebble")?.spec
+  )
+}
+
 /// Offers a chat that already runs several threads to become a Lead. Mirrors
-/// desktop `LeadPromotionCard`; Dismiss is kept per chat on this phone.
+/// desktop `LeadPromotionCard`; "Not now" is kept per chat on this phone.
 struct WorkLeadPromotionCard: View {
   /// Desktop's `LEAD_PROMOTION_MANAGED_THRESHOLD`.
   static let threadThreshold = 3
@@ -425,56 +517,94 @@ struct WorkLeadPromotionCard: View {
     _dismissed = SavedSetting(wrappedValue: false, "ade.lead.promotionDismissed.v1:\(sessionId)")
   }
 
+  private var threads: String {
+    "\(offer.threadCount) \(offer.threadCount == 1 ? "thread" : "threads")"
+  }
+
   var body: some View {
     if !dismissed {
-      HStack(alignment: .top, spacing: 10) {
-        LeadAvatarView(lead: nil, seed: leadAvatarSeed(title: offer.title, sessionId: sessionId), size: 32, animated: false)
+      HStack(alignment: .top, spacing: 12) {
+        LeadAvatarView(
+          lead: workLeadPromotionPreview(seed: leadAvatarSeed(title: offer.title, sessionId: sessionId)),
+          appearance: promoting ? .working : LeadAvatarAppearance(state: .idle, mood: .happy),
+          size: 48
+        )
         VStack(alignment: .leading, spacing: 8) {
           VStack(alignment: .leading, spacing: 2) {
-            Text("Turn into a Lead?")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            Text("Let this chat run your \(offer.threadCount) threads. They move under it, and you get one answer.")
+            Text("Manage these \(threads) as a Lead")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.white)
+            Text("Built for longer tasks spanning multiple agents and threads.")
               .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize(horizontal: false, vertical: true)
+              .foregroundStyle(.white.opacity(0.84))
           }
-          HStack(spacing: 8) {
-            Button {
-              ADEHaptics.light()
-              promoting = true
-              Task {
-                await onMakeLead()
-                promoting = false
-              }
-            } label: {
-              buttonLabel(promoting ? "Making Lead…" : "Make Lead")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!enabled || promoting)
-            Button {
-              withAnimation(.snappy) { dismissed = true }
-            } label: {
-              buttonLabel("Dismiss")
-            }
-            .buttonStyle(.bordered)
-            .disabled(promoting)
+          .fixedSize(horizontal: false, vertical: true)
+          // Clear of the close button.
+          .padding(.trailing, 24)
+          LaneChipFlowLayout(spacing: 12, lineSpacing: 4) {
+            perk("Groups \(threads)", symbol: "square.stack.3d.up")
+            perk("Tracks progress in one place", symbol: "location.north.circle")
+            perk("Pings only when needed", symbol: "bell")
           }
+          makeLeadButton
         }
         Spacer(minLength: 0)
       }
-      .padding(10)
+      .padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .workChatGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      // The sky darkens only at its top; the perks sit lower, over bright clouds.
+      .background(
+        LinearGradient(
+          colors: [settingsProviderHexColor(0x130E36).opacity(0.62), settingsProviderHexColor(0x130E36).opacity(0.3)],
+          startPoint: .leading,
+          endPoint: .trailing
+        ),
+        in: RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous)
+      )
+      .workSkyCard(padding: 0, glow: nil)
+      .overlay(alignment: .topTrailing) {
+        TextingCloseButton(label: "Not now") {
+          withAnimation(.snappy) { dismissed = true }
+        }
+        .disabled(promoting)
+      }
       .accessibilityElement(children: .contain)
       .accessibilityIdentifier("Work.Chat.LeadPromotionCard")
     }
   }
 
-  private func buttonLabel(_ text: String) -> some View {
-    Text(text)
-      .font(.caption.weight(.semibold))
-      .padding(.horizontal, 10)
-      .padding(.vertical, 6)
+  private var makeLeadButton: some View {
+    Button {
+      ADEHaptics.light()
+      promoting = true
+      Task {
+        await onMakeLead()
+        promoting = false
+      }
+    } label: {
+      Text(promoting ? "Making Lead…" : "Make Lead")
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(WorkSkyCard.ink)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.white.opacity(enabled && !promoting ? 1 : 0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        // A full-height target around the slimmer button.
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(!enabled || promoting)
+    .padding(.vertical, -5)
+  }
+
+  private func perk(_ text: String, symbol: String) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: symbol)
+        .foregroundStyle(settingsProviderHexColor(0xFFD0A1))
+        .accessibilityHidden(true)
+      Text(text)
+        .foregroundStyle(.white.opacity(0.92))
+    }
+    .font(.caption2.weight(.medium))
   }
 }

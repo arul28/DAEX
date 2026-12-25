@@ -137,7 +137,7 @@ describe("a computer's bots scope", () => {
     const files = await bots.openMoved(MOVED);
 
     expect(files).toMatchObject({ runtime, accountCopy: null });
-    expect(fs.existsSync(files.memoryDir)).toBe(false);
+    expect(fs.existsSync(files.memoryDir!)).toBe(false);
     await files.close();
     expect(bots.hostsScoutNow(MOVED)).toBe(false);
     await bots.dispose();

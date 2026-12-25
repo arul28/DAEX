@@ -179,8 +179,8 @@ export async function purgeBotVaultCopy(
 export type MovedScoutFiles = {
   runtime: Pick<AdeRuntime, "sessionService">;
   chat: Pick<NonNullable<AdeRuntime["agentChatService"]>, "getChatEventHistory">;
-  /** Its `cto/` folder: notes, archive, story, skills, open work. */
-  memoryDir: string;
+  /** Its `cto/` folder: notes, archive, story, skills, open work. Null when it wasn't here before something made an empty one. */
+  memoryDir: string | null;
   accountCopy: Pick<NonNullable<BotServiceSet["accountCopy"]>, "noteFilesMoved"> | null;
   /** Lets go of what was opened only to look. */
   close: () => Promise<void>;

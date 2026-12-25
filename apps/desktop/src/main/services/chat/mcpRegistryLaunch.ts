@@ -221,18 +221,6 @@ function stripDaexLauncherPrefix(args: readonly string[] | null | undefined): re
   return null;
 }
 
-/** True only when `args` match DAEX's exact secret-free registry stdio bridge invocation (direct or known launcher wrapper). */
-export function isDaexMcpRegistryBridgeArgs(args: readonly string[] | null | undefined): boolean {
-  const sub = stripDaexLauncherPrefix(args);
-  return sub !== null
-    && sub.length === 4
-    && sub[0] === "mcp"
-    && sub[1] === "stdio-bridge"
-    && sub[2] === "registry"
-    && typeof sub[3] === "string"
-    && isValidMcpRegistryName(sub[3]);
-}
-
 /** True when `args` invoke any DAEX stdio bridge (`mcp stdio-bridge ...` or `apps mcp`), direct or known launcher wrapper. */
 export function isDaexStdioBridgeArgs(args: readonly string[] | null | undefined): boolean {
   const sub = stripDaexLauncherPrefix(args);
@@ -277,49 +265,6 @@ export function isDaexMcpRegistryBridgeEntry(
   if (matchesInvocation(expectedSpawn.command, expectedSpawn.prefixArgs)) return true;
   const resolvedCli = resolveDaexCliCommand(cliCommand);
   return matchesInvocation(resolvedCli, []);
-}
-
-/**
- * Rewrite matching remote (`http`/`sse`) registry servers in `servers` into
- * DAEX's secret-free `daex mcp stdio-bridge registry <name>` stdio server so
- * providers without native transport support (e.g. SSE on Codex/Pi/Muse) can
- * still run them seamlessly. Non-registry caller servers are left unchanged.
- */
-export function bridgeRegistryRemoteServers(
-  servers: CallerMcpServers | null,
-  registryNames: ReadonlySet<string>,
-  options: {
-    transports: readonly ("http" | "sse")[];
-    cliCommand?: string | null;
-    adeHome?: string | null;
-    projectRoot?: string | null;
-    isPersonalChat?: boolean;
-  },
-): CallerMcpServers | null {
-  if (!servers || !registryNames.size || !options.transports.length) return servers;
-  let changed = false;
-  const out: CallerMcpServers = {};
-  for (const [name, server] of Object.entries(servers)) {
-    if (
-      registryNames.has(name)
-      && server.type !== "stdio"
-      && options.transports.includes(server.type)
-    ) {
-      out[name] = mcpRegistryBridgeServer({
-        serverName: name,
-        cliCommand: options.cliCommand,
-        adeHome: options.adeHome,
-        projectRoot: options.projectRoot,
-        isPersonalChat: options.isPersonalChat,
-        allowedTools: server.allowedTools,
-        disallowedTools: server.disallowedTools,
-      });
-      changed = true;
-    } else {
-      out[name] = server;
-    }
-  }
-  return changed ? out : servers;
 }
 
 // Provenance is object identity, never a caller-supplied name or command.

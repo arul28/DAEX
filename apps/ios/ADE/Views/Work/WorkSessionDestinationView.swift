@@ -788,6 +788,19 @@ private func workChatLaneMachineKey(
   return isOtherCheckout ? focusedMachineKey : nil
 }
 
+/// A chat's row in a computer's roster, in `projectId`'s project when the chat's
+/// route names one: another copy there can have a chat with the same id.
+private func workRemoteRosterRow(
+  _ sessionId: String,
+  on machine: MachineFleet.Machine,
+  projectId: String?
+) -> (project: RemoteRosterProject, chat: RemoteRosterChat)? {
+  for project in machine.projects where projectId == nil || project.projectId == projectId {
+    if let chat = project.chats.first(where: { $0.id == sessionId }) { return (project, chat) }
+  }
+  return nil
+}
+
 /// Non-observed throttle timestamp box so updating background refresh watermarks
 /// never invalidates `WorkSessionDestinationContent.body`.
 private final class WorkDestinationRefreshTimestamps {
@@ -2097,15 +2110,18 @@ struct WorkSessionDestinationContent: View {
     if isRemoteOnlyChat && !isOtherCheckoutChatOfOpenProject { return nil }
     let laneId = current.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return nil }
-    // A chat of another checkout: its lane is that checkout's, never a lane of
-    // the open project with the same id or name.
-    if let machineKey = laneMachineKey(sessionId: current.id) {
-      if let tagged = workParseRemoteLaneId(laneId) {
-        return tagged.machineKey == machineKey ? syncService.laneId(laneId, ofChat: current.id) : nil
-      }
-      return syncService.laneId(workRemoteLaneId(machineKey: machineKey, laneId: laneId), ofChat: current.id)
-    }
-    return laneId
+    if let machineKey = laneMachineKey(sessionId: current.id),
+       let tagged = workParseRemoteLaneId(laneId), tagged.machineKey != machineKey { return nil }
+    return ownCopyLaneId(laneId, ofChat: current.id)
+  }
+
+  /// A chat's lane as an id that leads to the chat's own copy of the project. A
+  /// chat of another checkout can carry the lane's plain id, which a lane of
+  /// the open project can share.
+  private func ownCopyLaneId(_ laneId: String, ofChat chatId: String) -> String {
+    guard !laneId.isEmpty, let machineKey = laneMachineKey(sessionId: chatId) else { return laneId }
+    let tagged = isWorkRemoteLaneId(laneId) ? laneId : workRemoteLaneId(machineKey: machineKey, laneId: laneId)
+    return syncService.laneId(tagged, ofChat: chatId)
   }
 
   /// A chat in another checkout of the open project (another machine's, or
@@ -2244,10 +2260,10 @@ struct WorkSessionDestinationContent: View {
     duoPane != nil
   }
 
-  /// The lane every pane tool acts on, resolved the same way the header menu
-  /// resolves it.
+  /// The lane every tool acts on, in the chat's own copy of the project.
   private var duoToolLaneId: String {
-    session?.laneId ?? initialSession?.laneId ?? ""
+    guard let current = session ?? initialSession else { return "" }
+    return personalChat ? current.laneId : ownCopyLaneId(current.laneId, ofChat: current.id)
   }
 
   /// The PR badge chip's own condition: a PR the chat can show, not merely a
@@ -2320,7 +2336,7 @@ struct WorkSessionDestinationContent: View {
       WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
     case .files:
       FilesRootScreen(
-        preferredLaneId: duoToolLaneId.isEmpty ? nil : syncService.laneId(duoToolLaneId, ofChat: sessionId),
+        preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId,
         embeddedInPane: true
       )
     case .simulator:
@@ -3762,7 +3778,7 @@ struct WorkSessionDestinationContent: View {
       remoteRosterLeadWatchKey: column.wrappedValue.remoteRosterLeadWatchKey,
       remoteRosterRowWait: RemoteRosterRowWait(
         sessionId: column.wrappedValue.sessionId,
-        machineKey: column.wrappedValue.remoteRosterRowMachineKey,
+        machineKey: column.wrappedValue.remoteRosterRoute?.machineKey,
         waiting: column.wrappedValue.session == nil
       ),
       onAppear: { column.wrappedValue.enterChatDestination() },
@@ -4794,6 +4810,7 @@ struct WorkSessionDestinationContent: View {
     actions.onOpenSideChat = openSideChatAction
     actions.onReactToAssistantMessage = assistantReactionAction
     actions.onWakeCloudComputer = sessionCloudWakeAction
+    actions.onMakeLead = makeLead
 
     var chatView = WorkChatSessionView(
       session: WorkChatSessionRenderContext(session),
@@ -4871,7 +4888,7 @@ struct WorkSessionDestinationContent: View {
     chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
     chatView.onOpenLeadThread = openLeadThread
     chatView.leadPromotion = leadPromotion
-    chatView.onMakeLead = makeLead
+    chatView.canPageOlderHistoryWhileOffline = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     chatView.livePillStore = livePillStore
     // The stand-in for an unread row has no lane to ask about.
     chatView.workToolsEnabled = canUseWorkTools && canComposeChatMessages
@@ -5137,19 +5154,15 @@ struct WorkSessionDestinationContent: View {
   /// This chat's title in another computer's roster. A busy computer
   /// publishes its roster each second; only a new title reaches the view.
   private var remoteRosterTitlePublisher: AnyPublisher<String?, Never> {
-    guard let fleet = syncService.machineFleet else { return Just(nil).eraseToAnyPublisher() }
+    guard let fleet = syncService.machineFleet, let route = remoteRosterRoute else {
+      return Just(nil).eraseToAnyPublisher()
+    }
     let sessionId = sessionId
-    let focusedKey = syncService.focusedMachineKey
     return fleet.$machines
       .map { machines -> String? in
-        for machine in machines where machine.machineKey != focusedKey {
-          for project in machine.projects {
-            if let chat = project.chats.first(where: { $0.id == sessionId }) {
-              return chat.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-          }
-        }
-        return nil
+        machines.first { $0.machineKey == route.machineKey }
+          .flatMap { workRemoteRosterRow(sessionId, on: $0, projectId: route.projectId) }?
+          .chat.title?.trimmingCharacters(in: .whitespacesAndNewlines)
       }
       .removeDuplicates()
       .eraseToAnyPublisher()
@@ -5238,12 +5251,16 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
-  /// The computer whose roster can name this chat's row: the route's, when
-  /// it is not the focused one. Nil for a chat on the focused computer.
-  private var remoteRosterRowMachineKey: String? {
-    let routedKey = (personalChat ? personalChatMachineKey : chatContext?.machineKey) ?? registeredRemoteMachineKey
+  /// The copy whose roster can name this chat's row: the route's, when it is
+  /// not on the focused computer. Nil for a chat on the focused computer. A
+  /// DAEX Cloud computer has one copy, and a chat can move between two of them,
+  /// so its project is not asked for.
+  private var remoteRosterRoute: (machineKey: String, projectId: String?)? {
+    let registered = syncService.routedRemoteMachineChat(sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+    let routedKey = (personalChat ? personalChatMachineKey : chatContext?.machineKey) ?? registered?.machineKey
     guard let routedKey, routedKey != syncService.focusedMachineKey else { return nil }
-    return routedKey
+    if personalChat || syncService.isCloudFleetKey(routedKey) { return (routedKey, nil) }
+    return (routedKey, chatContext?.projectId ?? registered?.projectId)
   }
 
   /// A chat on another computer opened before any row named it (a link, a
@@ -5252,21 +5269,22 @@ struct WorkSessionDestinationContent: View {
   /// only while the chat has no row, and reads that one computer's roster.
   @MainActor
   private func adoptRemoteRosterRowWhenListed() async {
-    guard session == nil, let routedKey = remoteRosterRowMachineKey,
+    guard session == nil, let route = remoteRosterRoute,
           let fleet = syncService.machineFleet else { return }
     let sessionId = sessionId
     for await machines in fleet.$machines.values {
       guard session == nil else { return }
-      guard let machine = machines.first(where: { $0.machineKey == routedKey }) else { continue }
-      for project in machine.projects {
-        guard let chat = project.chats.first(where: { $0.id == sessionId }) else { continue }
-        let laneName = project.lanes.first { $0.id == chat.laneId }?.name ?? "Lane"
-        var row = chat.asTerminalSessionSummary(laneName: laneName)
-        row.laneId = workRemoteLaneId(machineKey: machine.machineKey, laneId: chat.laneId)
-        session = row
-        openThreadSubscriptionIfNeeded()
-        return
-      }
+      guard let machine = machines.first(where: { $0.machineKey == route.machineKey }),
+            let listed = workRemoteRosterRow(sessionId, on: machine, projectId: route.projectId) else { continue }
+      let laneName = listed.project.lanes.first { $0.id == listed.chat.laneId }?.name ?? "Lane"
+      var row = listed.chat.asTerminalSessionSummary(laneName: laneName)
+      row.laneId = syncService.laneId(
+        workRemoteLaneId(machineKey: machine.machineKey, laneId: listed.chat.laneId), ofChat: sessionId
+      )
+      row.checkoutProjectId = listed.project.projectId
+      session = row
+      openThreadSubscriptionIfNeeded()
+      return
     }
   }
 
@@ -5991,10 +6009,7 @@ struct WorkSessionDestinationContent: View {
     let laneId: String?
     if let rowLaneId = effectiveChatChildRoster.childrenById[childId]?.laneId {
       laneId = rowLaneId
-    } else if let location = syncService.fleetChatLocation(
-      sessionId: childId,
-      preferredMachineKey: registeredRemoteMachineKey ?? syncService.remoteMachineChat(sessionId: sessionId)?.machineKey
-    ) {
+    } else if let location = syncService.relatedChatLocation(childId, of: sessionId) {
       laneId = syncService.navigationLaneId(of: location)
     } else if !isRemoteMachineChat,
               syncService.remoteMachineChat(sessionId: sessionId) == nil,
@@ -6027,7 +6042,7 @@ struct WorkSessionDestinationContent: View {
         errorMessage = remoteSpawnNotListedMessage(spawn)
         return
       }
-      laneId = workRemoteLaneId(machineKey: remote.machineKey, laneId: lane)
+      laneId = syncService.laneId(workRemoteLaneId(machineKey: remote.machineKey, laneId: lane), ofChat: childId)
     } else if isRemoteMachineChat || registeredRemoteMachineKey != nil {
       laneId = spawn.laneId
     } else {

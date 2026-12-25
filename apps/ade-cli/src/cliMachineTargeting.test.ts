@@ -328,7 +328,8 @@ it("never reads the shell's folder with --all-machines while its disk does not a
   const unlisted = path.join(dir, "unlisted");
   cwd.mockReturnValue(unlisted);
   expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
-  await run("projects", "list", "--project-root", "example/repo");
+  vi.stubEnv("ADE_PROJECT_ROOT", "");
+  for (const command of [["projects", "list"], ["usage", "limits"]]) await run(...command, "--project-root", "example/repo");
   const reads = spies.flatMap((spy) => (spy.mock.calls as unknown[][]).map(([target]) => String(target)));
   expect(reads.filter((target) => [second, unlisted].some((dead) => target.startsWith(dead)))).toEqual([]);
 });
@@ -1424,7 +1425,10 @@ describe("daex new chat --machine cloud", () => {
     [["resize", "box", "--shape", "X-Large"], { machine: "box", shape: "xlarge" }],
     [["resize", "box", "x-large"], { machine: "box", shape: "xlarge" }],
     [["resize", "box", "4x8"], { machine: "box", shape: "4x8" }],
-    [["resize", "--request", "--shape", "x-large", "--reason", "tsc"], { size: "xlarge", reason: "tsc" }],
+    [["resize", "--request", "--shape", "x-large", "--reason", "tsc"], { shape: "xlarge", reason: "tsc" }],
+    [["resize", "--request", "--shape", "large", "--reason", "tsc"], { shape: "large", reason: "tsc" }],
+    [["resize", "--request", "--shape", "4x16", "--reason", "tsc"], { shape: "4x16", reason: "tsc" }],
+    [["resize", "--request", "--size", "large", "--reason", "tsc"], { size: "large", reason: "tsc" }],
     [["resize", "--request", "--memory", "16", "--reason", "tsc"], { size: "16gb", reason: "tsc" }],
     [["resize", "--request", "--shape", "c-4x16", "--reason", "tsc"], { size: "c-4x16", reason: "tsc" }],
     [["lanes", "start", "lane-1", "--type", "standard", "--memory", "16"], { lane: "lane-1", size: "standard-16gb" }],
@@ -1437,6 +1441,8 @@ describe("daex new chat --machine cloud", () => {
   it.each<[string[], RegExp]>([
     [["cloud", "resize", "box", "--size", "large", "--type", "vm"], /Name the size once/],
     [["cloud", "resize", "--request", "--size", "large", "--memory", "16", "--reason", "x"], /Name the size once/],
+    [["cloud", "resize", "--free", "10", "--memory", "16", "--reason", "x"], /only grows the disk/],
+    [["cloud", "resize", "--disk", "40", "--shape", "large", "--reason", "x"], /only grows the disk/],
     [["new", "chat", "--machine", "cloud", "--size", "large", "--type", "container"], /Name the size once/],
     [["new", "chat", "--machine", "cloud", "--shape", "c-4x16", "--memory", "16"], /Name the size once/],
     [["new", "chat", "--machine", "cloud", "--size", "huge"], /--size must be one of/],

@@ -332,84 +332,6 @@ final class WorkQuestionAnswerBuilderTests: XCTestCase {
 }
 
 final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
-  func testEmptyThreadBackfillKeyFiresOnlyWhenIdleEmptyAndPageable() {
-    XCTAssertEqual(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      ),
-      "sess-1"
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 1,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .loading,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .failed("timeout"),
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: false,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: true
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false,
-        emptyPageChainLimitReached: true
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false,
-        awaitingHostSnapshot: true
-      )
-    )
-  }
-
   func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
     let context = WorkChatCrossProjectContext(
       projectId: "proj-a",
@@ -494,22 +416,119 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     )
   }
 
-  func testModelPickerShouldStopRefreshMatchesScopeLinkAndCancellationErrorsOnly() {
-    for code in [14, 15, 26] {
-      XCTAssertTrue(
-        workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: code, userInfo: nil)),
-        "ADE code \(code)"
-      )
-    }
-    XCTAssertTrue(workModelPickerShouldStopRefresh(CancellationError()))
+  @MainActor
+  func testModelPickerRemotePersonalConnectionCursorSourceAndCloudRefusalSanitizer() async throws {
+    // Remote `.personal` chats read connectivity from their target fleet machine, not the focused host.
     XCTAssertTrue(
-      workModelPickerShouldStopRefresh(
-        NSError(domain: "ProviderProbe", code: 500, userInfo: nil),
-        taskCancelled: true
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-remote",
+        focusedMachineKey: "mac-local",
+        focusedConnected: false,
+        fleetConnectionConnected: { $0 == "mac-remote" }
       )
     )
-    XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: 500, userInfo: nil)))
-    XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "OtherDomain", code: 26, userInfo: nil)))
+    XCTAssertFalse(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-remote",
+        focusedMachineKey: "mac-local",
+        focusedConnected: true,
+        fleetConnectionConnected: { _ in false }
+      )
+    )
+    XCTAssertTrue(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-local",
+        focusedMachineKey: "mac-local",
+        focusedConnected: true,
+        fleetConnectionConnected: { _ in false }
+      )
+    )
+
+    // Off-primary `workReadModelCatalog` forwards `cursorSource` to `personalChats.modelCatalog`.
+    let host = StubProviderAccountsCatalogHost()
+    _ = try await workReadModelCatalog(
+      on: host,
+      mode: "force",
+      refreshProvider: "cursor",
+      cursorSource: "auto"
+    )
+    XCTAssertEqual(host.lastAction, "personalChats.modelCatalog")
+    XCTAssertEqual(host.lastArgs?["mode"] as? String, "force")
+    XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "cursor")
+    XCTAssertEqual(host.lastArgs?["cursorSource"] as? String, "auto")
+
+    // App Store Guideline 3.1.1: strip paid-plan/billing upsell sentences while keeping factual refusal text and GitHub remedies.
+    XCTAssertEqual(
+      cloudPhoneWords("Your computer limit is reached. Move to Plus for more computers."),
+      "Your computer limit is reached."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Delete one to get back under the plan."),
+      "Delete one to get back under the plan."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Connect GitHub or add a card to start a new computer."),
+      "Connect GitHub to start a new computer."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings."),
+      "Connect GitHub in Settings."
+    )
+    XCTAssertNil(cloudPhoneWords("Move to Plus to run bigger computers."))
+    XCTAssertNil(cloudPhoneWords("Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry."))
+    XCTAssertNil(cloudPhoneWords("Your credits renew automatically next period, or choose a plan in Settings › DAEX Cloud."))
+    XCTAssertNil(cloudPhoneWords("Add a card (no charge) to start now."))
+    XCTAssertNil(cloudPhoneWords("Get Max to run more computers at once."))
+    XCTAssertNil(cloudPhoneWords("Update your card in Manage to continue."))
+    XCTAssertEqual(
+      cloudServerFailureMessage(
+        CloudServerClient.Failure.refused(
+          code: "credits_exhausted",
+          message: "Out of cloud credits. Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry.",
+          github: nil
+        )
+      ),
+      "Out of cloud credits."
+    )
+    XCTAssertEqual(
+      cloudServerFailureMessage(
+        CloudServerClient.Failure.refused(
+          code: "plan_required",
+          message: "Add a card (no charge) to start now.",
+          github: nil
+        )
+      ),
+      "\(Brand.cloudName) couldn't do that right now."
+    )
+  }
+}
+
+@MainActor
+private final class StubProviderAccountsCatalogHost: ProviderAccountsHost {
+  var supportsProviderAccounts = true
+  var canChangeProviderAccounts = true
+  var providerAccountsConnected = true
+  var lastAction: String?
+  var lastArgs: [String: Any]?
+
+  func supportsProviderAccountsAction(_ action: String) -> Bool { true }
+
+  func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+    lastAction = action
+    lastArgs = args
+    return [
+      "groups": [],
+      "fetchedAt": "2026-12-25T10:00:00Z",
+    ] as [String: Any]
   }
 }
 

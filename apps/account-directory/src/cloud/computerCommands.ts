@@ -164,6 +164,8 @@ export const SCOUTS_ARRIVING_COMMAND = `mkdir -p "$ADE_HOME/cloud" && touch "$AD
  * is done, and removes the file (`cloudScoutHandoff.ts`).
  */
 export const CLOUD_SCOUTS_TO_TAKE_FILE = "scouts-to-take.json";
+/** The computer's copy of the account's settings, in `$ADE_HOME`, with what it still has to send (the CLI's `accountSettingsStore.ts`). */
+const ACCOUNT_SETTINGS_CACHE_FILE = "account-settings.json";
 
 /**
  * Shell: marks the old computer as moving, from the making of the new one:
@@ -655,19 +657,24 @@ export function moveArchiveUrl(signedUrl: string): string {
 
 /* ---- A move: the new computer's side ---- */
 
+/** How long the pull waits for the next byte. The old computer sends while it reads, so a gap is a connection that died without a word. */
+const PULL_STALL_S = 300;
+
 /**
  * Pulls the old machine's home folder into this one, in the background (a big
  * home outlasts one exec call); the exit code lands in a file. The signed URL
  * goes through a file so no shell ever re-quotes it. `--ignore-zeros` reads
  * on past the end of the first archive into the settings and the agent
  * history after it (`serveHomeCommand`). It counts what it unpacked, written
- * before the exit code, so whoever reads the code finds the count.
+ * before the exit code, so whoever reads the code finds the count. It ends by
+ * itself when nothing comes any more. It tries again only at its start, when
+ * the old computer's server may not listen yet: later, tar has half of it.
  */
 export function receiveHomeCommand(url: string): string {
   return [
     `rm -f /tmp/ade-move.exit /tmp/ade-move.log ${MOVE_RECEIVED_FILE}`,
     `printf %s '${base64Of(url)}' | base64 -d > /tmp/ade-move.url`,
-    `nohup sh -c 'curl -fsS --retry 3 "$(cat /tmp/ade-move.url)" | { tar --ignore-zeros -xzvf - -C /home/node; echo $? > /tmp/ade-move.code; } | wc -l > ${MOVE_RECEIVED_FILE}; mv -f /tmp/ade-move.code /tmp/ade-move.exit; rm -f /tmp/ade-move.url' > /tmp/ade-move.log 2>&1 < /dev/null &`,
+    `nohup sh -c 'curl -fsS --retry 3 --retry-connrefused --retry-max-time 60 --connect-timeout 30 --speed-limit 1 --speed-time ${PULL_STALL_S} "$(cat /tmp/ade-move.url)" | { tar --ignore-zeros -xzvf - -C /home/node; echo $? > /tmp/ade-move.code; } | wc -l > ${MOVE_RECEIVED_FILE}; mv -f /tmp/ade-move.code /tmp/ade-move.exit; rm -f /tmp/ade-move.url' > /tmp/ade-move.log 2>&1 < /dev/null &`,
     "echo started",
   ].join("\n");
 }
@@ -762,16 +769,26 @@ export function registerProjectsCommand(raws: readonly string[]): string {
   })].join("; ");
 }
 
+/** How long a pull that was ended gets to unpack what it has. With the wait for DAEX it stays under one exec call's time. */
+const END_PULL_WAIT_S = 15;
+
 /**
  * On the new computer once the files are in, before the Scouts are taken
  * over: marks their database as moved, as `registerProjectsCommand` does for a
  * project's, and lets the brain start again (`receiveHomeOnceCommand` held it
  * down). Prints `ready` once DAEX answers, `copying` while a pull still
  * writes (nothing is started then), else `waiting`: safe to run again.
+ *
+ * `endPull`: nobody asks again after this, so a pull that still hangs is ended
+ * (by its address: the command of the pull's own shell doesn't have it) and
+ * tar unpacks what it got. The brackets keep pkill from this command's shell.
  */
-export function landScoutsCommand(waitS = 40): string {
+export function landScoutsCommand({ waitS = 40, endPull = false }: { waitS?: number; endPull?: boolean } = {}): string {
   return [
     'export PATH="$ADE_HOME/bin:$PATH"',
+    ...(endPull ? [
+      `if [ -e /tmp/ade-move.started ] && [ ! -e /tmp/ade-move.exit ]; then pkill -f "curl .*/home[.]tar[.]gz" || true; i=0; while [ ! -e /tmp/ade-move.exit ] && [ "$i" -lt ${END_PULL_WAIT_S} ]; do sleep 1; i=$((i+1)); done; fi`,
+    ] : []),
     "if [ -e /tmp/ade-move.started ] && [ ! -e /tmp/ade-move.exit ]; then echo copying; else",
     'for d in .ade .daex; do if [ -d "$ADE_HOME/bots/state/$d" ] && [ -e "$ADE_HOME/brain.paused" ]; then mkdir -p "$ADE_HOME/bots/state/$d/secrets" && printf moved > "$ADE_HOME/bots/state/$d/secrets/sync-host-copied"; fi; done',
     SCOUTS_ARRIVING_COMMAND,
@@ -853,10 +870,19 @@ export function leaveScoutsToTakeCommand(ask: ScoutAdoption): string {
  * Before a move is undone, on its new computer: ends a run of
  * `adoptScoutsCommand` that is still going and holds the brain down, so no
  * Scout's home is written after the account was read. A later ask starts a
- * run of its own. Prints `brain_running` when the brain didn't stop.
+ * run of its own. An ask left on its disk (`leaveScoutsToTakeCommand`) goes
+ * too, with the mark without which DAEX there takes none, and so does a home
+ * it wrote that hasn't reached the account (DAEX reads the settings again when
+ * it starts): when it runs again, the old computer is there after all. Prints
+ * `brain_running` when the brain didn't stop, and keeps the settings then.
  */
 export function stopTakingScoutsCommand(jobId: string): string {
-  return [`pkill -f "cloud adopt[-]scouts --from" || true`, PAUSE_BRAIN_COMMAND, `rm -f ${adoptRunFile(jobId)}.*`].join("\n");
+  return [
+    `pkill -f "cloud adopt[-]scouts --from" || true`,
+    PAUSE_BRAIN_COMMAND,
+    `rm -f ${adoptRunFile(jobId)}.* "$ADE_HOME/cloud/${CLOUD_SCOUTS_TO_TAKE_FILE}" "$ADE_HOME/cloud/${CLOUD_SCOUTS_ARRIVING_FILE}"`,
+    `pgrep -f "$b" >/dev/null 2>&1 || rm -f "$ADE_HOME/${ACCOUNT_SETTINGS_CACHE_FILE}"`,
+  ].join("\n");
 }
 
 /** `adoptScoutsCommand`'s output read. Anything unreadable is still running (the step's time limit ends it). */

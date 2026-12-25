@@ -185,6 +185,7 @@ import {
 import { createPrPollingService } from "../../desktop/src/main/services/prs/prPollingService";
 import { createPrWatchService, type PrWatchService } from "../../desktop/src/main/services/prs/prWatchService";
 import { createTerminalWatchService, type TerminalWatchService } from "../../desktop/src/main/services/pty/terminalWatchService";
+import { getExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
 import { createPrShellLinkWatcher, shellPrBodyRepairVia } from "../../desktop/src/main/services/prs/prShellLinkWatcher";
 import { createSettledLaneReleaseActions, createSettledLaneReleaseService } from "../../desktop/src/main/services/sessions/settledLaneReleaseService";
 import { chatLivenessReader, createPrMergeAutoSettlementService } from "../../desktop/src/main/services/prs/prMergeAutoSettlementService";
@@ -498,6 +499,7 @@ import { createHeadlessLinearServices } from "./headlessProjectServices";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { watchCredentialsForRelayRepair } from "./services/credentials/credentialChangeRelayRepair";
 import {
+  absentAccountUserId,
   getSignedInAccountAccessToken,
   type AccountAuthService,
 } from "./services/account/accountAuthService";
@@ -3785,6 +3787,7 @@ export async function createAdeRuntime(args: {
       getAccountAccessToken,
       getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       getAccountSetting: (scope, key) => effectiveSettingsStore?.get(scope, key),
       productAnalyticsService,
@@ -5703,6 +5706,19 @@ export async function createAdeRuntime(args: {
         onPresence: (active) => noteProjectWatch(projectRoot, "terminal", active),
         // The headless chat stand-in (no agent chat runtime) has no move locks.
         isChatMovedAway: (sessionId) => Boolean(chatForTerminalWatch.getCrossMachineMoveLock?.(sessionId, "terminal_watch")),
+        deliverRemoteWake: async (target) => {
+          const router = getExternalParentRouter();
+          if (!router?.deliverRemoteTerminalWatchWake) return "failed";
+          return await router.deliverRemoteTerminalWatchWake(target);
+        },
+        enqueueRemoteFinalWake: (target) => {
+          getExternalParentRouter()?.enqueueRemoteTerminalWatchFinalWake?.(target);
+        },
+        remoteWatches: {
+          list: (args) => getExternalParentRouter()?.listRemoteTerminalWatches?.(args) ?? [],
+          count: (chatSessionId) => getExternalParentRouter()?.countActiveRemoteTerminalWatches?.(chatSessionId) ?? 0,
+          unwatch: (args) => getExternalParentRouter()?.unwatchRemoteTerminalWatches?.(args) ?? [],
+        },
       })
       : null;
     if (terminalWatchService) teardown.push(() => terminalWatchService.dispose());

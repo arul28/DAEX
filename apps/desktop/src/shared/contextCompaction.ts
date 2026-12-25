@@ -108,22 +108,6 @@ export type NormalizedContextCompact = {
   fallback?: boolean;
 };
 
-const PROVIDER_TINTS: Record<AgentChatCompactProvider, { ring: string; border: string }> = {
-  claude: { ring: "ring-amber-400/25", border: "border-amber-400/30" },
-  codex: { ring: "ring-white/20", border: "border-white/25" },
-  opencode: { ring: "ring-sky-400/25", border: "border-sky-400/30" },
-  cursor: { ring: "ring-violet-400/25", border: "border-violet-400/30" },
-  droid: { ring: "ring-orange-400/25", border: "border-orange-400/30" },
-  pi: { ring: "ring-orange-500/25", border: "border-orange-500/30" },
-  muse: { ring: "ring-blue-400/25", border: "border-blue-400/30" },
-  qwen: { ring: "ring-indigo-400/25", border: "border-indigo-400/30" },
-  kimi: { ring: "ring-teal-400/25", border: "border-teal-400/30" },
-  grok: { ring: "ring-zinc-300/25", border: "border-zinc-300/30" },
-  copilot: { ring: "ring-violet-400/25", border: "border-violet-400/30" },
-  devin: { ring: "ring-purple-400/25", border: "border-purple-400/30" },
-  antigravity: { ring: "ring-blue-400/25", border: "border-blue-400/30" },
-};
-
 export function isContextCompactionChatEvent(
   event: AgentChatEvent,
 ): event is ContextCompactEvent | Extract<AgentChatEvent, { type: "codex_context_compaction" }> {
@@ -199,47 +183,6 @@ export function formatCompactDuration(durationMs: number | null | undefined): st
   const minutes = Math.floor(seconds / 60);
   const rem = Math.round(seconds - minutes * 60);
   return rem ? `${minutes}m ${rem}s` : `${minutes}m`;
-}
-
-export function resolveProviderTint(provider?: AgentChatCompactProvider | string | null): {
-  ring: string;
-  border: string;
-} {
-  if (provider && Object.hasOwn(PROVIDER_TINTS, provider)) {
-    return PROVIDER_TINTS[provider as AgentChatCompactProvider];
-  }
-  return PROVIDER_TINTS.claude;
-}
-
-export type ContextCompactMetadataChip = {
-  key: string;
-  label: string;
-};
-
-export function buildContextCompactMetadataChips(
-  compact: NormalizedContextCompact,
-): ContextCompactMetadataChip[] {
-  const chips: ContextCompactMetadataChip[] = [];
-  chips.push({
-    key: "trigger",
-    label: compact.trigger === "manual" ? "MANUAL" : "AUTO",
-  });
-
-  const pre = formatCompactTokenCount(compact.preTokens);
-  const post = formatCompactTokenCount(compact.postTokens);
-  if (pre && post) {
-    chips.push({ key: "tokens", label: `${pre} → ${post}` });
-  } else if (pre) {
-    chips.push({ key: "tokens", label: `before ${pre}` });
-  } else if (typeof compact.tokensRemoved === "number" && compact.tokensRemoved > 0) {
-    const removed = formatCompactTokenCount(compact.tokensRemoved);
-    if (removed) chips.push({ key: "removed", label: `${removed} freed` });
-  }
-
-  const duration = formatCompactDuration(compact.durationMs);
-  if (duration) chips.push({ key: "duration", label: duration });
-
-  return chips;
 }
 
 export function mergeNormalizedContextCompact(

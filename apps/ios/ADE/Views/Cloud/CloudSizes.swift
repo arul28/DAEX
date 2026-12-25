@@ -19,15 +19,21 @@ struct CloudComputerShape: Equatable {
   let cpu: Int
   let memoryGb: Double
 
-  /// The kind of a computer's `type` (`cloudTierKindOf`); nil for a Mac or a kind no size has.
-  var kind: CloudSizeKind? {
-    switch type {
-    case "vm": return .full
-    case "default", "box": return .standard
-    default: return nil
-    }
+  var kind: CloudSizeKind? { cloudSizeKind(computerType: type) }
+}
+
+/// The kind of a computer's `type` (`cloudTierKindOf`); nil for a Mac, a kind no size has, or no type.
+/// Only a computer of a known kind is ever restarted or moved to a size.
+func cloudSizeKind(computerType: String?) -> CloudSizeKind? {
+  switch computerType {
+  case "vm": return .full
+  case "default", "box": return .standard
+  default: return nil
   }
 }
+
+/// Why nothing changed on a computer whose kind the server didn't say.
+let cloudUnknownKindSentence = "\(Brand.cloudName) didn't say what kind of computer this is, so nothing changed."
 
 private let cloudTierOrder: [(id: String, label: String, kind: CloudSizeKind, cpu: Int, memoryGb: Double)] = [
   ("small", "Small", .standard, 2, 4),
@@ -103,11 +109,10 @@ func cloudAllSizes(_ catalog: CloudPhoneAccount.Catalog?) -> [CloudPhoneTier] {
 }
 
 extension CloudPhoneTier {
-  /// What a computer of this size runs. A Windows VM needs 4 CPU (the daex-cloud
-  /// skill's `windows-vm.md`: Large or X-Large), so a smaller Full size doesn't promise one.
+  /// What a computer of this size's kind runs (`CLOUD_KIND_RUNS`). A Windows VM needs 4 CPU (the
+  /// daex-cloud skill's `windows-vm.md`), so a Full size below Large doesn't promise one.
   var runsSentence: String {
-    guard full else { return "For agents, builds and tests." }
-    return cpu >= 4 && memoryGb >= 8 ? "Runs Docker, Android and Windows VMs too." : "Runs Docker and Android too."
+    full ? "Adds Docker and Android. Windows VMs from Large." : "For agents, builds and tests. No Docker, Android or Windows VMs."
   }
 }
 
@@ -174,11 +179,16 @@ enum CloudSizeChange: Equatable {
 
 /// Which of the two a change to a size of kind `to` is: by the computer's own
 /// `type`, else by the size a request says it has now (`fromKey`, which it leaves
-/// out for a size with no tier). Nil when neither says: never call that a restart.
+/// out for a size with no tier). Nil when neither says, and for a Mac: never call that a restart.
 func cloudSizeChange(to: CloudSizeKind?, computerType: String?, fromKey: String?) -> CloudSizeChange? {
-  let live = computerType.flatMap { nonEmptyTrimmed($0) }.map { $0 == "vm" ? CloudSizeKind.full : .standard }
-  guard let to, let from = live ?? fromKey.flatMap(cloudSizeKind(key:)) else { return nil }
+  guard let to, let from = cloudSizeKindNow(computerType: computerType, fromKey: fromKey) else { return nil }
   return from == to ? .restart : .move
+}
+
+/// The kind a computer is now: what its own `type` says, else (no type) the size a request names it by.
+func cloudSizeKindNow(computerType: String?, fromKey: String?) -> CloudSizeKind? {
+  if let type = computerType.flatMap({ nonEmptyTrimmed($0) }) { return cloudSizeKind(computerType: type) }
+  return fromKey.flatMap(cloudSizeKind(key:))
 }
 
 // MARK: - Asking the server for one
@@ -224,30 +234,57 @@ func cloudSizeHoldsDisk(_ size: CloudPhoneTier, diskGb: Double?, from: CloudComp
   return size.memoryGb >= from.memoryGb || (size.id == "xlarge" && from.cpu == 4 && from.memoryGb == 32)
 }
 
-/// Why this computer can't be resized to a size because of its disk, or nil when
-/// it can. Never for a size of the other kind: that is a move, which copies the
-/// files to a new disk, and the server checks that they fit before it makes
-/// anything (`moveFitRefusal`).
-func cloudSizeDiskRefusal(_ size: CloudPhoneTier, diskGb: Double?, from: CloudComputerShape?) -> String? {
-  guard let diskGb, let max = size.diskMaxGb, from?.kind == nil || from?.kind == size.kind,
-        !cloudSizeHoldsDisk(size, diskGb: diskGb, from: from) else { return nil }
+/// Why this computer can't restart at a size because of its disk, or nil when
+/// it can. Never for a move: that copies the files to a new disk, and the
+/// server checks that they fit before it makes anything (`moveFitRefusal`).
+func cloudSizeDiskRefusal(_ size: CloudPhoneTier, change: CloudSizeChange?, diskGb: Double?, from: CloudComputerShape?) -> String? {
+  guard change == .restart, let diskGb, let max = size.diskMaxGb else { return nil }
+  // A restart stays in its kind, also when the computer's own row didn't say which.
+  let same = from.map { CloudComputerShape(type: size.type, cpu: $0.cpu, memoryGb: $0.memoryGb) }
+  guard !cloudSizeHoldsDisk(size, diskGb: diskGb, from: same) else { return nil }
   return "\(size.label) holds a disk of up to \(cloudGbText(max)) GB, and this computer's disk is \(cloudGbText(diskGb)) GB. A disk can't shrink, so pick a size that holds it."
 }
 
-/// What a move to a Standard computer leaves behind (`MOVE_LEAVES_SENTENCE`).
-let cloudMoveLeavesSentence = "Docker images, containers and volumes, and files outside its home folder, aren't copied."
+/// What a move leaves behind on a computer of this kind (`MOVE_LEAVES_SENTENCE`): a move copies the home folder.
+func cloudMoveLeavesSentence(from kind: CloudSizeKind?) -> String {
+  kind == .standard
+    ? "Files outside its home folder aren't copied."
+    : "Docker images, containers and volumes, and files outside its home folder, aren't copied."
+}
+
+/// What a move's question says, wherever a move can start: what comes along
+/// (`carries`, the start of a sentence), what stops and what is lost, then the
+/// lines after it (less memory, the rates).
+func cloudMoveQuestion(carries: String, from kind: CloudSizeKind?, then lines: [String?]) -> String {
+  ([
+    "\(carries) to a new computer, and this one is deleted. The copy takes a few minutes.",
+    "Running chats and terminals stop right away. \(cloudMoveLeavesSentence(from: kind))",
+  ] + lines.compactMap { $0 }).joined(separator: "\n\n")
+}
+
+/// What a move brings along, as the start of a sentence.
+func cloudMoveCarries(scout: Bool, noLane: Bool) -> String {
+  if scout { return "Its chat, memory, notes, skills, workspaces, routines and browser sign-ins move" }
+  return noLane ? "Its files and chats move" : "Its files, lane and chats move"
+}
+
+/// "Its memory goes down from 16 GB to 8 GB." (`cloudMemoryDownText`); nil when it doesn't, or the memory now is unknown.
+func cloudMemoryDownSentence(fromGb: Double?, toGb: Double?) -> String? {
+  guard let from = fromGb?.rounded(), let toGb, toGb < from else { return nil }
+  return "Its memory goes down from \(cloudGbText(from)) GB to \(cloudGbText(toGb)) GB."
+}
 
 /// One line on the disk after a change to `size`: a resize keeps it, a move makes
-/// a new one and leaves a Full computer's Docker data behind.
+/// a new one and leaves files behind.
 func cloudSizeDiskLine(_ size: CloudPhoneTier, diskGb: Double?, from: CloudComputerShape?) -> String? {
   let max = size.diskMaxGb
   if let kind = from?.kind, kind != size.kind {
-    let leaves = kind == .full ? " \(cloudMoveLeavesSentence)" : ""
-    guard let max else { return nonEmptyTrimmed(leaves) }
+    let leaves = cloudMoveLeavesSentence(from: kind)
+    guard let max else { return leaves }
     if let diskGb, diskGb > max {
-      return "\(size.label) holds up to \(cloudGbText(max)) GB and this computer's disk is \(cloudGbText(diskGb)) GB, so its files must fit. \(Brand.name) checks that first.\(leaves)"
+      return "\(size.label) holds up to \(cloudGbText(max)) GB and this computer's disk is \(cloudGbText(diskGb)) GB, so its files must fit. \(Brand.name) checks that first. \(leaves)"
     }
-    return "The new computer's disk can grow to \(cloudGbText(max)) GB.\(leaves)"
+    return "The new computer's disk can grow to \(cloudGbText(max)) GB. \(leaves)"
   }
   guard let diskGb else { return nil }
   if let max, max > diskGb { return "Its disk stays \(cloudGbText(diskGb)) GB and can grow to \(cloudGbText(max)) GB." }

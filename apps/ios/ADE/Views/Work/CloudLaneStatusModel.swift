@@ -212,9 +212,13 @@ private func cloudMinutesWords(_ minutes: Int) -> String {
 }
 
 /// The lane's running move as the desktop menu titles it, with the server's
-/// sentence after it. Nil with no running move.
+/// sentence after it, or a failed one until the server settled which computer
+/// stays. Nil with neither.
 func cloudLaneMoveLine(_ move: CloudServerMove?, laneName: String, tiers: [CloudPhoneTier]) -> CloudLaneStatusLine? {
-  guard let move, !move.isFinished else { return nil }
+  guard let move, !move.isSettled else { return nil }
+  if move.isUndoing {
+    return CloudLaneStatusLine(key: "job", text: "The move of \(laneName) stopped. \(Brand.name) is cleaning up", detail: cloudPhoneWords(move.message))
+  }
   let to = cloudSizeLabel(key: move.sizeKey, in: tiers)
   let title = to.map { "Moving \(laneName) to \(cloudSizeArticle($0)) \($0) computer" } ?? "Moving \(laneName) to \(move.kindWords)"
   return CloudLaneStatusLine(key: "job", text: title, detail: cloudPhoneWords(move.message))

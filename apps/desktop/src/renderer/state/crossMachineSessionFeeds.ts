@@ -147,7 +147,16 @@ function patchSessions(
       continue;
     }
     const next = replaced.get(session.id);
-    if (next) sessions.push(next);
+    if (next) {
+      sessions.push(next);
+    } else if (
+      (session.settledSubagentCount ?? 0) > 0
+      || (session.spawnKind === "subagent" && Boolean(session.settledAt))
+    ) {
+      // Removing a parent with rolled-up settled children (or a settled subagent)
+      // requires a full list read so newly orphaned rows or ancestor counts refresh.
+      needsListRead = true;
+    }
   }
   return { sessions, needsListRead, unlistedChats, droppedIds };
 }
@@ -323,6 +332,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     const current = deps.slice(machineId) ?? slice;
     const patched = patchSessions(current.sessions, current.lanes, read);
     if (patched.droppedIds.length > 0) deps.onSessionsDropped?.(binding, patched.droppedIds);
+    if (patched.needsListRead) return null;
     return patched.sessions;
   }
 

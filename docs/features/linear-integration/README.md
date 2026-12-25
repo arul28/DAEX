@@ -17,7 +17,7 @@ the CTO does not own):
   `LinearOAuthClientSource`.
 - `linearCredentialService.ts` — the project's encrypted connection,
   `ensureFreshToken()`.
-- `linearAccountSync.ts`, `../account/rotatingCredentialOwner.ts`
+- `linearAccountSync.ts`, `linearOwedRemoval.ts`, `../account/rotatingCredentialOwner.ts`
   (`decideRotatingRenewal`) — the vault item and "one owner renews".
 - `linearOAuthService.ts` (loopback on port 19836, and worker bounce),
   `linearOAuthRefreshLock.ts`, `linearTokenRefresh.ts`.
@@ -104,7 +104,30 @@ machine that renews: the owner renews early and publishes; others only read; a
 token expired over 10 minutes with nothing new lets another computer claim the
 item, wait 30 s, then renew. On one machine the app and the brain share a device
 id and a file lock. `invalid_grant` clears the connection; other failures keep
-it.
+it. Only the computer that made the connection then also removes it from the
+account: a refused copy can be an old turn, so it goes from this computer alone,
+and the same turn is not adopted again.
+
+A connection that the account shares never renews while nobody can say who owns
+it: the DAEX session expired, or the vault does not answer. It waits for the next
+sign-in to DAEX. That is a copy from the account (credential provenance
+`account`), and also a connection made here from the moment the account took it
+(provenance entry `linear.sharedWith.v1`, an account id only). A connection that no
+account has renews on its own; so does one made here after a DAEX sign-out, or
+after the account gave it up.
+
+### A disconnect stays done
+
+`linearAccountSync.disconnect` ends the connection here and removes it from the
+account at every proved address of the repository. Until the account took all of
+it, `linearOwedRemoval.ts` keeps one `linear-owed-removal.<hash>.json` for each
+account (account id, addresses, time; never a token) in the project's folder in
+DAEX's own home, so it survives a restart while the project's drive is away. Each
+later try names the revision that it saw, and gives up when an item is newer than
+the disconnect. Nobody renews the connection meanwhile, because a new turn would
+look like a new sign-in. A sign-in to Linear made here before the account took the
+removal replaces the old connection. While the account can't be read, the removal waits for that same
+account; after a DAEX sign-out, a disconnect stays on this computer.
 
 ### Connecting and managing from mobile
 

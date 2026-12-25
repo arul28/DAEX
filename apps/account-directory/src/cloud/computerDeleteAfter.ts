@@ -111,8 +111,10 @@ export async function purgeDeletedComputerSavedData(
 /**
  * Purges saved chats, backups and `@` menus kept on earlier deleted launched
  * computers of the same scout when that scout is deleted (`bot_deleted`).
- * Never touches legacy `ade_cto_home` computers (`launched = 0`) or any
- * `machine_key` still shared by a live computer. Never throws.
+ * Never touches legacy `ade_cto_home` computers (`launched = 0`), one a move
+ * left behind (`unlinked_at`: the cron's own look, `runBotComputerReleases`,
+ * decides on that one) or any `machine_key` still shared by a live computer.
+ * Never throws.
  */
 async function deleteEarlierScoutComputersData(
   env: CloudEnv,
@@ -121,14 +123,14 @@ async function deleteEarlierScoutComputersData(
 ): Promise<boolean> {
   try {
     const link = await env.DB.prepare(
-      "select bot_id from cloud_bot_computers where instance_id = ? and user_id = ? and launched = 1",
+      "select bot_id from cloud_bot_computers where instance_id = ? and user_id = ? and launched = 1 and unlinked_at is null",
     ).bind(computer.instance_id, computer.user_id).first<{ bot_id: string }>();
     if (!link) return true;
     const earlier = (await env.DB.prepare(`
       select c.instance_id, c.machine_key, c.lane_id
       from cloud_bot_computers b
       join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
-      where b.user_id = ? and b.bot_id = ? and b.launched = 1
+      where b.user_id = ? and b.bot_id = ? and b.launched = 1 and b.unlinked_at is null
         and c.instance_id <> ? and c.deleted_at is not null and c.machine_key is not null
     `).bind(computer.user_id, link.bot_id, computer.instance_id).all<Pick<ComputerRow, "instance_id" | "machine_key" | "lane_id">>()).results ?? [];
     // `computer.machine_key` was already cleaned up by `afterComputerDeleted` above.

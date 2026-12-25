@@ -369,21 +369,31 @@ export function cloudSizeNoun(tier: Pick<CloudTier, "id" | "label" | "type" | "c
 export type CloudTierShape = { type: string | null; cpu?: number | null; memoryGb?: number | null };
 
 /**
+ * A computer's kind by its type, as the server (`default`, `vm`) or a machine
+ * list (`box`, `vm`) writes it. Null for any other (a Mac, a performance
+ * computer, a newer server's, none): it is no Linux size of ours.
+ */
+export function cloudTierKindOf(type: string | null | undefined): CloudTier["type"] | null {
+  if (type === "vm") return "vm";
+  if (type === "default" || type === "box") return "default";
+  return null;
+}
+
+/**
  * The size a computer of this shape runs at, among `tiers`, or null when none
- * matches (or there is no shape). A `vm` is a full computer; any other kind a
- * standard one. Callers that rule a kind out (a performance computer) pass
- * null. Pass `cloudAllSizes` to name what a computer runs at: it may run at a
+ * matches, there is no shape, or its kind has no sizes (`cloudTierKindOf`).
+ * Pass `cloudAllSizes` to name what a computer runs at: it may run at a
  * size no longer (or not yet) offered.
  */
 export function cloudTierOfShape(shape: CloudTierShape | null, tiers: readonly CloudTier[]): CloudTier | null {
   if (!shape) return null;
-  const type = shape.type === "vm" ? "vm" : "default";
+  const type = cloudTierKindOf(shape.type);
   return tiers.find((tier) => tier.type === type && tier.cpu === shape.cpu && tier.memoryGb === shape.memoryGb) ?? null;
 }
 
 /** The size a DAEX Cloud Linux computer runs at, among `tiers` (`cloudAllSizes` for one no longer offered), or null (no shape, a performance computer). */
 export function cloudTierOfMachine(machine: Pick<CloudMachine, "type" | "resources">, tiers: readonly CloudTier[]): CloudTier | null {
-  if (!machine.resources || machine.type === "performance") return null;
+  if (!machine.resources) return null;
   return cloudTierOfShape({ type: machine.type, cpu: machine.resources.cpu, memoryGb: machine.resources.memoryGb }, tiers);
 }
 
@@ -451,7 +461,7 @@ export function cloudTierUsesHours(tier: Pick<CloudTier, "multiplierMilli">): bo
 }
 
 /** "a Medium", "an X-Large". */
-function withArticle(label: string): string {
+export function cloudSizeWithArticle(label: string): string {
   return `${/^[aeiouxAEIOUX]/.test(label) ? "an" : "a"} ${label}`;
 }
 
@@ -467,7 +477,7 @@ export function cloudHoursOnSizesLine(includedMilli: number, tiers: readonly Clo
   // Pricing v3: one size reads at a glance ("up to 62 hours on a Medium with ads · 50 with no ads"); the price table lists the rest.
   return tiers
     .filter((tier) => isCloudTierId(tier.id) && tier.id !== "small" && cloudTierUsesHours(tier) && (!view || tier.id === "medium"))
-    .map((tier, index) => cloudHoursBothText(includedMilli, cloudTierRatePair(tier), view, withArticle(tier.label), index === 0))
+    .map((tier, index) => cloudHoursBothText(includedMilli, cloudTierRatePair(tier), view, cloudSizeWithArticle(tier.label), index === 0))
     .join(" · ");
 }
 
@@ -499,6 +509,7 @@ export type CloudTierFacts = {
 
 /** The disk a Windows VM needs (the `daex-cloud` skill's `windows-vm.md`). */
 const WINDOWS_VM_DISK_GB = 48;
+const holdsWindowsVm = (tier: Pick<CloudTier, "diskMaxGb">): boolean => tier.diskMaxGb == null || tier.diskMaxGb >= WINDOWS_VM_DISK_GB;
 
 /** What a size runs, by its kind and memory, so a size the server adds has its line too. */
 function cloudSizeRuns(tier: Pick<CloudTier, "type" | "memoryGb" | "diskMaxGb">): string {
@@ -507,21 +518,20 @@ function cloudSizeRuns(tier: Pick<CloudTier, "type" | "memoryGb" | "diskMaxGb">)
     if (tier.memoryGb <= 8) return "Bigger builds and test suites";
     return tier.memoryGb <= 16 ? "Big repositories and long test suites" : "The heaviest builds and test suites";
   }
-  if (tier.diskMaxGb != null && tier.diskMaxGb < WINDOWS_VM_DISK_GB) return "Docker and the Android emulator";
+  if (!holdsWindowsVm(tier)) return "Docker and the Android emulator";
   if (tier.memoryGb <= 8) return "Docker, the Android emulator or a Windows VM";
   return tier.memoryGb <= 16 ? "Docker, Android, a Windows VM and heavy builds" : "The heaviest Docker, Android and Windows VM work";
 }
 
-/** What each kind is for, under its name in the pickers. */
-export const CLOUD_KIND_RUNS: Readonly<Record<CloudTier["type"], string>> = {
-  default: "Agents, builds and tests",
-  vm: "Adds Docker and Android; Windows VMs from Large",
-};
-
-function cloudTierKindOf(type: string | null | undefined): "default" | "vm" | null {
-  if (type === "vm") return "vm";
-  if (type === "default" || type === "box") return "default";
-  return null;
+/**
+ * What a kind is for, under its name in the pickers. Which Full size a Windows
+ * VM needs is said only where one that can't hold it is listed too.
+ */
+export function cloudKindRuns(kind: CloudSizeKind): string {
+  if (kind.type === "default") return "Agents, builds and tests";
+  return kind.sizes.some((size) => !holdsWindowsVm(size))
+    ? "Adds Docker and Android; Windows VMs from Large"
+    : "Adds Docker, Android and Windows VMs";
 }
 
 /**

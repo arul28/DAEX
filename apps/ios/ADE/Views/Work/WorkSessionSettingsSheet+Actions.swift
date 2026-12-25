@@ -225,7 +225,7 @@ extension WorkSessionSettingsSheet {
           }
           Button {
             ADEHaptics.light()
-            customizeLeadTarget = syncService.localSession(id: sessionId)
+            customizeLeadTarget = syncService.ownLocalSession(id: sessionId)
               ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: laneName)
           } label: {
             leadButtonLabel("Customize Lead", systemImage: "paintpalette")

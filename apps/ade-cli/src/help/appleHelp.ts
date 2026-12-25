@@ -458,14 +458,18 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   tap: `${ADE_BANNER}
   iOS Simulator: tap
 
-  Sends a coordinate tap when simulator controls are available.
-  To tap by label, use daex apple tap-element --label "Continue".
+  Taps an element or a point. Prefer the element: that tap fails loudly when
+  it is gone, where a point hits whatever moved into that spot.
 
-    $ daex apple tap --x 120 --y 420 --text
+    $ daex apple tap --label "Continue" --text
+    $ daex apple tap --identifier signup-submit --text
     $ daex apple tap 120 420 --text
 
   Flags:
-    --x <n> --y <n>        Required point coordinates.
+    --label <text>         Element label. Works as "tap-element" does, with the
+                           same query: --identifier (or --id), --text <value>,
+                           --role, --ref, --index, --hold-ms.
+    --x <n> --y <n>        Point coordinates, instead of an element.
     --count <1..3>         Tap count in one round-trip (e.g. 2 for double-tap).
     --device, --udid <id>  Simulator device.
 `,

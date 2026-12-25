@@ -56,6 +56,11 @@ export type Machine = {
   kind: "linux" | "mac" | "iphone";
 };
 
+/** Shown credits for one hour of `machine`: what a price by the minute comes to beside the sizes' prices by the hour. */
+export function hourPriceOf(machine: Pick<Machine, "per" | "price">): number {
+  return machine.per === "minute" ? machine.price.now * 60 : machine.price.now;
+}
+
 /** The Linux sizes as the rate table lists them. */
 export type LinuxGroup = {
   id: "linux" | "standard" | "full";

@@ -37,7 +37,6 @@ import {
   type SuspendGapDetector,
 } from "./suspendGapDetector";
 import { createBrainKeepAwakeService } from "./brainKeepAwakeService";
-import { prWatchRestWakeAfterMs } from "./cloudRestWake";
 import {
   CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS,
   CLOUD_OVERDUE_TIMER_IGNORE_MS,
@@ -2783,23 +2782,6 @@ describe("cloud Mac drive care", () => {
 
     expect(started != null).toBe(runs);
     await started;
-  });
-});
-
-describe("prWatchRestWakeAfterMs", () => {
-  const running = [{ checksPending: true }];
-  const quiet = [{ checksPending: false }];
-  // Blind self-wake PR polling is disabled; resting PR watches rely on server-side ETag checks.
-  it.each([
-    ["no watches", { watches: [], serverWatched: false, onMac: false }, null],
-    ["the server watches them", { watches: running, serverWatched: true, onMac: false }, null],
-    ["CI running", { watches: running, serverWatched: false, onMac: false }, null],
-    ["no CI running", { watches: quiet, serverWatched: false, onMac: false }, null],
-    ["on a Mac", { watches: running, serverWatched: false, onMac: true }, null],
-    ["a failed read with nothing read", { watches: [], readFailed: true, serverWatched: false, onMac: false }, null],
-    ["a failed read on a Mac", { watches: [], readFailed: true, serverWatched: false, onMac: true }, null],
-  ])("%s", (_label, args, expected) => {
-    expect(prWatchRestWakeAfterMs(args)).toBe(expected);
   });
 });
 

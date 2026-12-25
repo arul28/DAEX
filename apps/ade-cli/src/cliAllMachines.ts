@@ -240,19 +240,25 @@ function warnOtherProjectHere(options: GlobalOptions, registeredHere: readonly J
 
 /**
  * The project the usage limits of this machine are asked through. They are the
- * same from every one, so another stands in for one whose disk is not answering.
+ * same from every one, so the one opened last stands in for a folder whose disk
+ * is not answering, or may not be: a shell's folder that no project here holds.
  */
 function usageSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalSide {
   const side = { repository: { identities: new Set<string>(), accountProjectIds: new Set<string>() }, oneFolder: true };
   const root = namedRoot(options);
   const unread = unreadProjectAt(registeredHere, root ?? process.cwd());
-  if (!unread) return { ...side, folder: { rootPath: root ?? resolveRoots(options).projectRoot, projectId: null } };
+  if (!unread && (root || projectHolding(registeredHere, process.cwd()))) {
+    return { ...side, folder: { rootPath: root ?? resolveRoots(options).projectRoot, projectId: null } };
+  }
   const isThere = folderIsThere(registeredHere);
-  const standIn = registeredHere.find((project) =>
-    isThere(project) && unreadFolder(project).length === 0 && asString(project.rootPath) && asString(project.projectId));
-  return standIn
-    ? { ...side, folder: { rootPath: standIn.rootPath as string, projectId: standIn.projectId as string } }
-    : { ...side, folder: null, unread: unreadFolder(unread) };
+  const openedAt = (project: JsonObject): number => (typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0);
+  const [standIn] = registeredHere
+    .filter((project) => isThere(project) && unreadFolder(project).length === 0 && asString(project.rootPath) && asString(project.projectId))
+    .sort((a, b) => openedAt(b) - openedAt(a));
+  if (standIn) return { ...side, folder: { rootPath: standIn.rootPath as string, projectId: standIn.projectId as string } };
+  return unread
+    ? { ...side, folder: null, unread: unreadFolder(unread) }
+    : { ...side, folder: { rootPath: resolveRoots(options).projectRoot, projectId: null } };
 }
 
 /**
