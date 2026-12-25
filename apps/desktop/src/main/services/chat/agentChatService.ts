@@ -29090,7 +29090,7 @@ export function createAgentChatService(args: {
       const fallbackChain = parseFallbackChain(record.fallbackChain);
       const fallbackChainState = parseFallbackChainState(record.fallbackChainState);
       // Older builds paused a chat at a DAEX Free Model's limit, which pauses
-      // nothing now (`publishUsageLimitResumeArm`): that pause is not read back.
+      // nothing now (`releaseFreeModelLimitHold`): that pause is not read back.
       const readsUsageLimit = !isAdeFreeModelId(modelId);
       const usageLimitParkedUntil = readsUsageLimit
         && typeof record.usageLimitParkedUntil === "string"
@@ -33057,19 +33057,25 @@ export function createAgentChatService(args: {
     }
   };
 
+  /**
+   * A DAEX Free Model's limit pauses nothing: no wake runs there at the reset,
+   * and its error card offers the way on. A pause here showed no pill, and the
+   * next model pick sent a continue nobody asked for. Messages held for a
+   * fallback chain's move that found no step end with the failed turn.
+   */
+  const releaseFreeModelLimitHold = (managed: ManagedChatSession): void => {
+    managed.usageLimitQueueHold = false;
+    cancelUsageLimitHeldSteers(managed, "failed");
+  };
+
   const publishUsageLimitResumeArm = (
     managed: ManagedChatSession,
     turnId: string | null | undefined,
     alternateAccount: AgentChatUsageLimitAlternateAccount | null,
     options?: { stop?: boolean; retryAtMs?: number },
   ): void => {
-    // A DAEX Free Model's limit pauses nothing: no wake runs there at the
-    // reset, and its error card offers the way on. A pause here showed no pill,
-    // and the next model pick sent a continue nobody asked for. Messages held
-    // for a chain's move that found no step end with the failed turn.
     if (isAdeFreeModelId(managed.session.modelId)) {
-      managed.usageLimitQueueHold = false;
-      cancelUsageLimitHeldSteers(managed, "failed");
+      releaseFreeModelLimitHold(managed);
       return;
     }
     // The limit is live from here: the failed turn's cancel and the turn
@@ -63472,7 +63478,7 @@ export function createAgentChatService(args: {
    * the error after, so the arm the error event triggers would come too late.
    * Claude, Codex, Copilot, Pi, ACP and Muse report it first: the arm sets the
    * hold before their cancel. A DAEX Free Model holds only for a fallback
-   * chain's move: its limit pauses nothing (`publishUsageLimitResumeArm`).
+   * chain's move: its limit pauses nothing (`releaseFreeModelLimitHold`).
    */
   const holdQueueIfUsageLimitFailure = (
     managed: ManagedChatSession,
@@ -94867,9 +94873,10 @@ export function createAgentChatService(args: {
     // was not resident in memory, a persisted state lost to an older heal).
     // The countdown a client renders comes from the row, so derive the minimum
     // `armed` state from it rather than reporting nothing while a resume is
-    // still on disk waiting to fire.
+    // still on disk waiting to fire. Not on a DAEX Free Model, where only an
+    // older build armed one and it never runs (`releaseFreeModelLimitHold`).
     const rowOnlyUsageLimitResume: AgentChatUsageLimitResume | null =
-      !storedUsageLimitResume && deliverableAutoResume?.nextRunAt
+      !storedUsageLimitResume && deliverableAutoResume?.nextRunAt && !isAdeFreeModelId(hydratedModelId)
         ? {
             state: "armed",
             provider,
@@ -100441,6 +100448,10 @@ export function createAgentChatService(args: {
         return;
       }
       releaseFallbackChainHeldReport(managed);
+      // A compaction-only turn's move ends without `publishUsageLimitResumeArm`.
+      if (managed.usageLimitQueueHold && isAdeFreeModelId(managed.session.modelId) && !pendingUsageLimitMoves.has(managed.session.id)) {
+        releaseFreeModelLimitHold(managed);
+      }
     },
   });
 
@@ -105578,6 +105589,7 @@ export function createAgentChatService(args: {
     let modelSwitched = false;
     /** The model changed while a usage limit held the chat (ADE-289). */
     let releasesUsageLimit = false;
+    let leavesFreeModel = false;
     /** The fallback chain this update's model change removed. */
     let removedFallbackChain: AgentChatFallbackChain | null = null;
 
@@ -105778,6 +105790,7 @@ export function createAgentChatService(args: {
       const credentialChanged = leavesCredential || joinsCredential;
       const modelChanged = providerChanged || leavesPreset || joinsPreset || credentialChanged || !sameModel;
       modelSwitched = modelChanged;
+      leavesFreeModel = modelChanged && isAdeFreeModelId(previousModelId);
       // A model picked by a person or an agent ends the chat's fallback chain:
       // the chain was built for the model it moved away from. Its own moves
       // (and its return) keep it. A pending chain move goes with it; this
@@ -105862,8 +105875,8 @@ export function createAgentChatService(args: {
       // A switch away from a usage limit takes the queue the limit held to the
       // new model; the teardown below would otherwise cancel it.
       releasesUsageLimit = modelChanged && usageLimitHoldsQueue(managed);
-      if (releasesUsageLimit) {
-        liftUsageLimitHeldSteers(managed);
+      if (releasesUsageLimit) liftUsageLimitHeldSteers(managed);
+      if (releasesUsageLimit || leavesFreeModel) {
         // A level picked for the model the chat left does not override the
         // one that came with the switch.
         for (const steer of managed.usageLimitHeldSteers ?? []) delete steer.reasoningEffort;
@@ -106795,6 +106808,8 @@ export function createAgentChatService(args: {
           : null,
       });
     }
+    // An older build could arm a resume there, which would start a turn on this model.
+    if (leavesFreeModel) await autoResume.cancelForSession(managed.session.id, "model_switch");
     // After the release above: its continue goes before a wake that is overdue (`shouldDefer`).
     if (modelSwitched) await syncScheduledWorkWithModel(managed);
     return removedFallbackChain

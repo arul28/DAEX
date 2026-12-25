@@ -1,10 +1,12 @@
 import {
   type AgentChatEventEnvelope,
   createDynamicOpenCodeModelDescriptor,
+  createScheduledWorkDb,
   createService,
   mockState,
   readPersistedChatState,
   replaceDynamicOpenCodeModelDescriptors,
+  storedWakeup,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +18,7 @@ const OTHER_FREE_MODEL_ID = "opencode/ade-free/glm-5.3-flash";
 const PAID_MODEL_ID = "opencode/openai/gpt-5.4";
 const ZEN_MODEL_ID = "opencode/opencode/first-free";
 const OTHER_ZEN_MODEL_ID = "opencode/opencode/second-free";
+const THIRD_ZEN_MODEL_ID = "opencode/opencode/third-free";
 
 const LIMIT_SENTENCE = "You've used today's DAEX Free Models. They're back at midnight UTC.";
 /** The account server's daily limit, as OpenCode passes it on. */
@@ -61,17 +64,19 @@ const openChat = async (modelId: string) => {
     notices: () => events.flatMap(({ event }) => event.type === "system_notice" ? [event.message] : []),
     summary: async () => (await service.getSessionSummary(sessionId))!,
     /** A turn that ends at `error`, with a follow-up queued behind it. */
-    async hitLimit(error: unknown) {
+    async hitLimit(error: unknown, text = "Fix the bug.") {
       await service.runSessionTurn({ sessionId, text: "Start OpenCode." });
       const { client, publish } = mockState.openCodeServer!;
       client.session.inbox = { cancel: vi.fn(async () => ({})) };
       let running: string | null = null;
-      client.session.prompt.mockImplementationOnce(async ({ sessionID }: { sessionID: string }) => {
+      const run = async ({ sessionID }: { sessionID: string }) => {
         publish({ type: "session.execution.started", data: { sessionID } });
         running = sessionID;
         return {};
-      });
-      const turn = service.runSessionTurn({ sessionId, text: "Fix the bug." }).catch(() => undefined);
+      };
+      if (text === "/compact") client.session.compact = vi.fn(run);
+      else client.session.prompt.mockImplementationOnce(run);
+      const turn = service.runSessionTurn({ sessionId, text }).catch(() => undefined);
       await vi.waitFor(() => expect(running).not.toBeNull());
       client.session.prompt.mockImplementationOnce(async () => ({ id: "inbox-1" }));
       await service.steer({ sessionId, text: "Also fix the tests." });
@@ -125,7 +130,21 @@ describe("a DAEX Free Model's daily limit", () => {
       usageLimitHeldSteers: [{ steerId: "held-1", text: "Also fix the tests." }],
     });
     const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ freeModelsRelay, onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { service } = createService({
+      // The retry that build armed there too, due after the switch.
+      db: createScheduledWorkDb({
+        version: 1,
+        pausedSessionIds: [],
+        schedules: [storedWakeup(chat.sessionId, {
+          id: `auto-resume:${chat.sessionId}`,
+          source: "auto_resume_limit",
+          prompt: "Continue where you stopped.",
+          fireAt: Date.now() + 30_000,
+        })],
+      }).db,
+      freeModelsRelay,
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
     expect((await service.getSessionSummary(chat.sessionId))?.usageLimitResume ?? null).toBeNull();
 
     await service.updateSession({ sessionId: chat.sessionId, modelId: PAID_MODEL_ID });
@@ -135,6 +154,24 @@ describe("a DAEX Free Model's daily limit", () => {
     await service.runSessionTurn({ sessionId: chat.sessionId, text: "Go on." });
     await vi.waitFor(() => expect(JSON.stringify(mockState.openCodeServer!.client.session.prompt.mock.calls)).toContain("Also fix the tests."));
     service.forceDisposeAll();
+  });
+
+  it("pauses nothing when it stops a compaction on the last step of a fallback chain", async () => {
+    const chat = await openChat(PAID_MODEL_ID);
+    chat.service.setFallbackChain({ sessionId: chat.sessionId, chain: { steps: [{ modelId: FREE_MODEL_ID }], end: "stop" } });
+    await chat.hitLimit(planLimit);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await chat.summary()).modelId).toBe(FREE_MODEL_ID);
+
+    await chat.hitLimit(freeModelsLimit, "/compact");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(readPersistedChatState(chat.sessionId).usageLimitHeldSteers).toBeUndefined();
+
+    const before = chat.texts().length;
+    await chat.service.updateSession({ sessionId: chat.sessionId, modelId: "opencode/anthropic/claude-sonnet-5" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chat.texts().slice(before)).toEqual([]);
+    chat.service.forceDisposeAll();
   });
 
   it("still moves the chat and its queue down its fallback chain", async () => {
@@ -185,15 +222,17 @@ describe("the first turn of a chat on an OpenCode Zen model that is known not to
     chat.service.forceDisposeAll();
   });
 
-  it("tries the next one once when the first answers that it is busy", async () => {
-    listZenModels(ZEN_MODEL_ID, OTHER_ZEN_MODEL_ID);
+  it("tries each other one once, in the same turn, when every one answers that it is busy", async () => {
+    listZenModels(ZEN_MODEL_ID, OTHER_ZEN_MODEL_ID, THIRD_ZEN_MODEL_ID);
+    // Busy too, so the retry's pick is one the start of a turn would move off again.
+    for (const id of [OTHER_ZEN_MODEL_ID, THIRD_ZEN_MODEL_ID]) markOpenCodeZenModelUnhealthy(id, "rate_limit");
     const chat = await openChat(ZEN_MODEL_ID);
     mockState.openCodePromptError = Object.assign(new Error(zenLimit.message), zenLimit);
     await chat.service.runSessionTurn({ sessionId: chat.sessionId, text: "Fix the bug." }).catch(() => undefined);
 
     const { client } = mockState.openCodeServer!;
-    expect(client.session.prompt).toHaveBeenCalledTimes(2);
-    expect(chat.notices().filter((message) => message.includes("trying"))).toHaveLength(1);
+    expect(client.session.prompt).toHaveBeenCalledTimes(3);
+    expect(chat.notices().filter((message) => message.includes("trying"))).toHaveLength(2);
     expect(chat.notices().filter((message) => message.includes("isn't available right now"))).toEqual([]);
     chat.service.forceDisposeAll();
   });

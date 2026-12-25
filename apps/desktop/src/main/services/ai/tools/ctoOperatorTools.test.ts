@@ -342,8 +342,12 @@ describe("createCtoOperatorTools", () => {
 
     it("knows the account of a chat stopped at its limit by any name the new chat would run on it with", async () => {
       const accounts = getMachineProviderInstanceStore();
-      const [limited, other] = ["Limited", "Other"].map((label) => accounts.create({ provider: "claude", label }).instance);
-      for (const [account, email] of [[limited, "limited@example.com"], [other, "other@example.com"]] as const) {
+      const [limited, other, copy] = ["Limited", "Other", "Copy"].map((label) => accounts.create({ provider: "claude", label }).instance);
+      for (const [account, email] of [
+        [limited, "limited@example.com"],
+        [other, "other@example.com"],
+        [copy, "limited@example.com"],
+      ] as const) {
         fs.mkdirSync(account!.configHome, { recursive: true });
         fs.writeFileSync(path.join(account!.configHome, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: email } }));
       }
@@ -352,36 +356,48 @@ describe("createCtoOperatorTools", () => {
       accounts.setDefault(limited!.id);
       try {
         const nowIso = new Date().toISOString();
+        const child = {
+          sessionId: "child-limited",
+          laneId: "lane-limited",
+          provider: "claude",
+          instanceId: limited!.id,
+          title: "Fix the bug",
+          status: "idle",
+          startedAt: nowIso,
+          endedAt: null,
+          lastActivityAt: nowIso,
+          orchestrationParentSessionId: "cto-current",
+          usageLimitParkedUntil: nowIso,
+        };
         const deps = buildDeps({
           spawnGuard: createCtoSpawnGuard({ db: null }),
-          listChats: vi.fn().mockResolvedValue([{
-            sessionId: "child-limited",
-            laneId: "lane-limited",
-            provider: "claude",
-            instanceId: limited!.id,
-            title: "Fix the bug",
-            status: "idle",
-            startedAt: nowIso,
-            endedAt: null,
-            lastActivityAt: nowIso,
-            orchestrationParentSessionId: "cto-current",
-            usageLimitParkedUntil: nowIso,
-          }]),
+          crossMachine: {
+            homeMachine: () => ({ machineId: "home-id", name: "Home", isThisMachine: true }),
+            resolveMachine: vi.fn(async () => ({ machineId: "studio-id", name: "Studio", isThisMachine: false })),
+          } as any,
+          listChats: vi.fn().mockResolvedValue([child]),
         });
-        const spawn = (instanceId: string) => (createCtoOperatorTools(deps).spawnChat as any)
-          .execute({ title: "Fix the bug", modelId: "anthropic/claude-sonnet-5", instanceId });
+        const spawn = (instanceId: string, machine?: string) => (createCtoOperatorTools(deps).spawnChat as any)
+          .execute({ title: "Fix the bug", modelId: "anthropic/claude-sonnet-5", instanceId, machine });
 
-        // The account itself, its email, and an account that is gone (the default takes its place).
-        for (const instanceId of [limited!.id, "limited@example.com", "removed-account"]) {
+        // The account itself, its email, a copy of its login, and an account that is gone (the default takes its place).
+        for (const instanceId of [limited!.id, "limited@example.com", copy!.id, "removed-account"]) {
           expect(await spawn(instanceId), instanceId).toMatchObject({ success: false, guardReason: "duplicate" });
         }
+        // The email is the same login on another machine.
+        expect(await spawn("limited@example.com", "Studio")).toMatchObject({ success: false, guardReason: "duplicate" });
         expect(deps.resolveExecutionLane).not.toHaveBeenCalled();
         expect(deps.createChat).not.toHaveBeenCalled();
 
         // Another account takes the work over, also by its email.
         expect(await spawn("other@example.com")).toMatchObject({ success: true });
+
+        // A chat whose own account is gone runs on the default one next, so the same name is a copy of it.
+        child.instanceId = "removed-account";
+        expect(await spawn("removed-account")).toMatchObject({ success: false, guardReason: "duplicate" });
       } finally {
         accounts.setDefault(previousDefault);
+        for (const account of [copy, other, limited]) accounts.remove(account!.id);
       }
     });
 

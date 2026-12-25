@@ -572,25 +572,6 @@ function deriveChatProvider(args: { modelId?: string | null }): { provider: Agen
 }
 
 /**
- * The account a chat started here for `requested` runs on, as its row names
- * it: an email names its account, and an account that is gone means the
- * default one (`newChatAccountId` in the chat service). The spawn guard
- * compares it with the account of a chat stopped at its limit.
- */
-function accountIdForSpawn(provider: string, requested: string | undefined): string | null {
-  const id = requested?.trim();
-  if (!id) return null;
-  if (!isProviderInstanceProvider(provider)) return id;
-  try {
-    const store = getMachineProviderInstanceStore();
-    const found = store.resolve(provider, id);
-    return (found.fellBack ? store.resolve(provider, undefined) : found).instance.id;
-  } catch {
-    return id;
-  }
-}
-
-/**
  * How many issues the searches matched in all: the sum of their totals, the
  * count fetched when every search fit in one page, else null (unknown).
  */
@@ -1256,6 +1237,28 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   };
 
   /**
+   * The login whose limit a chat on `account` spends, as the spawn guard
+   * compares it: an email names its account, a copy of a login counts as that
+   * login, and an account that is gone means the default one
+   * (`newChatAccountId` in the chat service). Null for a provider with one login.
+   */
+  const limitAccountId = (provider: string, account: string | null | undefined): string | null => {
+    const named = account?.trim();
+    if (!named || !isProviderInstanceProvider(provider)) return null;
+    try {
+      const store = getMachineProviderInstanceStore();
+      const { instance, fellBack } = store.resolve(provider, named);
+      // An email this computer does not hold is no account here: starting the chat refuses it.
+      if (fellBack && named.includes("@")) return named;
+      const used = fellBack ? store.getDefault(provider) : instance;
+      return used.sameLoginAs ?? used.id;
+    } catch (error) {
+      deps.logger.warn("cto.spawn_guard.read_failed", { what: "account", error: getErrorMessage(error) });
+      return named;
+    }
+  };
+
+  /**
    * The spawn guard's read of now: the CTO's live children and lanes here,
    * and the usage snapshot. A read that fails counts as nothing found, so a
    * broken read never blocks work; the kv counts still hold.
@@ -1278,7 +1281,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     return {
       liveChildren: ctoLiveChildren({
         ctoSessionId: deps.currentSessionId,
-        chats,
+        chats: chats
+          .filter((chat) => chat.orchestrationParentSessionId?.trim() === deps.currentSessionId)
+          .map((chat) => ({ ...chat, instanceId: limitAccountId(chat.provider, chat.instanceId) ?? undefined })),
         settled: (sessionId) => Boolean(readSessionLifecycle(deps, sessionId)?.settledAt),
         primaryLaneIds,
         nowMs: Date.now(),
@@ -1719,8 +1724,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
-        // Another machine's account ids are its own: only one used here is looked up here.
-        instanceId: isRemote ? instanceId?.trim() || null : accountIdForSpawn(resolved.provider, instanceId),
+        // Another machine's account ids are its own, but an email names the same login everywhere.
+        instanceId: !isRemote || instanceId?.includes("@")
+          ? limitAccountId(resolved.provider, instanceId)
+          : instanceId?.trim() || null,
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,
