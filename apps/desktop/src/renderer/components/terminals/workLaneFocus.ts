@@ -131,7 +131,7 @@ export function workRowFocus(args: {
   nowMs?: number;
 }): WorkRowFocus | null {
   if (args.filingBucket === "snoozed" || args.filingBucket === "settled") return null;
-  const state = sessionCanonicalUiState(canonicalInputFromSummary(args.session));
+  const state = sessionCanonicalUiState(canonicalInputFromSummary(args.session, args.nowMs));
   const phase = state.phase;
   switch (phase) {
     case "needs_you":

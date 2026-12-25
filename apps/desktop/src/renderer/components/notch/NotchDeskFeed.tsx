@@ -167,7 +167,7 @@ export function NotchDeskFeed(): null {
           nesting,
           activeLeadIds: unionActiveLeadIds,
         });
-        const change = memory.observe(roster.machineKey, roster.sessions, area, baseline);
+        const change = memory.observe(roster.machineKey, roster.sessions, area, baseline, nowMs);
         left.push(...change.left);
         for (const id of change.left) onDesk.delete(id);
         for (const entry of change.entered) {

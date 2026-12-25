@@ -461,7 +461,7 @@ export function summarizeLeadCrew(
   nowMs: number,
   live: { isTurnRunning?: boolean; needsInput?: boolean; nativeSubagentCount?: number } = {},
 ): LeadCrewSummary {
-  const leadInput = lead ? canonicalInputFromSummary(lead) : null;
+  const leadInput = lead ? canonicalInputFromSummary(lead, nowMs) : null;
   const leadState = leadInput ? sessionCanonicalUiState(leadInput) : null;
   const phase = leadState?.phase ?? null;
   // The canonical phase calls a watch on a pull request or a monitor `running` too.
@@ -473,7 +473,7 @@ export function summarizeLeadCrew(
   let waitingThread: TerminalSessionSummary | null = null;
   let anyFailed = phase === "failed";
   for (const child of children) {
-    const input = canonicalInputFromSummary(child);
+    const input = canonicalInputFromSummary(child, nowMs);
     const childPhase = sessionCanonicalUiState(input).phase;
     if (childPhase === "needs_you" || sessionNeedsYou(input)) {
       waitingThread ??= child;
