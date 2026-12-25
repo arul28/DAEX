@@ -80,10 +80,20 @@ export const MAX_UNATTENDED_SCHEDULED_FIRES = 120;
 export const MAX_RAPID_UNATTENDED_SCHEDULED_FIRES = 30;
 export const RAPID_UNATTENDED_FIRE_GAP_MS = 5 * 60_000;
 export const UNATTENDED_STREAK_RESET_GAP_MS = 6 * 60 * 60_000;
+/**
+ * A cron whose chat refused this many runs in a row pauses. Nothing reached
+ * the agent in any of them, so no turn can stop the cron, and a steady cron
+ * is outside the caps above: it would try for good, and keep a cloud computer
+ * awake for it. An hour of a 5-minute cron, twelve days of a daily one.
+ */
+export const MAX_REFUSED_CRON_RUNS = 12;
 export const UNATTENDED_CAP_OUTCOME_SUMMARY =
   "Paused after consecutive unattended runs; resume or reply to continue";
 export const WAKE_CHAIN_HOLD_OUTCOME_SUMMARY =
   `Waiting: this ${BRAND.BOT_NOUN} paused its automatic wakes; reply in the chat to continue`;
+
+const refusedRunsOutcomeSummary = (runs: number, last: string | undefined): string =>
+  `Paused: the last ${runs} runs could not start. Resume it, or reply here, to continue.${last ? ` ${last}` : ""}`;
 
 const EMPTY_UNATTENDED_LEDGER: ChatScheduledWorkUnattendedLedger = {
   fires: 0,
@@ -226,6 +236,8 @@ export type ChatScheduledWorkRecord = {
   lastCheckedAt?: number;
   /** Checks that saw nothing new, so no turn ran (0 tokens), since the row was made. */
   quietChecks?: number;
+  /** Runs of a cron in a row that its chat refused before a turn (`MAX_REFUSED_CRON_RUNS`). */
+  refusedRuns?: number;
   /** Made on another computer: it waits here for Resume (`startedHere`). Only on the copies handed out, never stored. */
   madeElsewhere?: true;
 };
@@ -364,6 +376,7 @@ export type ChatScheduledWorkSchedulerOptions = {
   /**
    * `complete` settles the occurrence now; `outcomeSummary` says how (a wake
    * the chat refused before any turn started has no turn to settle it later).
+   * `refused`: that wake reached nobody, and a retry would meet the same answer.
    */
   fire(
     schedule: ChatScheduledWorkRecord,
@@ -378,7 +391,7 @@ export type ChatScheduledWorkSchedulerOptions = {
       /** The check that let this fire through, and what it saw. */
       check?: ChatScheduledWorkCheckWake;
     },
-  ): Promise<void | { complete: true; outcomeSummary?: string } | { retry: true; holdUntilPerson?: true }>;
+  ): Promise<void | { complete: true; refused?: true; outcomeSummary?: string } | { retry: true; holdUntilPerson?: true }>;
   /**
    * Runs a cron's `check`. Absent: rows fire as if they had none. A throw
    * counts as a failed check.
@@ -572,6 +585,9 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(readTimestamp(record.lastCheckedAt) != null ? { lastCheckedAt: readTimestamp(record.lastCheckedAt) } : {}),
     ...(typeof record.quietChecks === "number" && Number.isInteger(record.quietChecks) && record.quietChecks > 0
       ? { quietChecks: record.quietChecks }
+      : {}),
+    ...(typeof record.refusedRuns === "number" && Number.isInteger(record.refusedRuns) && record.refusedRuns > 0
+      ? { refusedRuns: record.refusedRuns }
       : {}),
   };
 }
@@ -1182,11 +1198,13 @@ export function createChatScheduledWorkScheduler(
       }
 
       let complete = false;
+      let refused = false;
       let retry = false;
       let holdUntilPerson = false;
       let outcomeSummary: string | undefined;
       try {
         const result = await options.fire(cloneSchedule(schedule), { late, ...(checkWake ? { check: checkWake } : {}) });
+        refused = result != null && "refused" in result && result.refused === true;
         complete = result != null && "complete" in result && result.complete === true;
         retry = result != null && "retry" in result && result.retry === true;
         holdUntilPerson = retry && result != null && "holdUntilPerson" in result && result.holdUntilPerson === true;
@@ -1251,6 +1269,15 @@ export function createChatScheduledWorkScheduler(
       }
 
       current.fireAt = nextCronOccurrence(current, now());
+      const refusedRuns = refused ? (current.refusedRuns ?? 0) + 1 : 0;
+      if (refusedRuns >= MAX_REFUSED_CRON_RUNS) {
+        // Counted anew once a person resumes it or writes in the chat.
+        delete current.refusedRuns;
+        await holdUnattendedFire(current, "unattended_cap", refusedRunsOutcomeSummary(refusedRuns, outcomeSummary));
+        return;
+      }
+      if (refusedRuns > 0) current.refusedRuns = refusedRuns;
+      else delete current.refusedRuns;
       current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
       await persist();
       await emitTransition(current, current.status);
@@ -1842,6 +1869,7 @@ export function createChatScheduledWorkScheduler(
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = currentTime - (schedule.fireAt ?? currentTime) > TIMER_LATE_TOLERANCE_MS;
       schedule.activeTurnId = turnId;
+      delete schedule.refusedRuns;
       // The provider already started this turn, so it counts; a cron past the
       // unattended runaway cap stops here and asks the provider to cancel its
       // native schedule so it cannot keep firing behind a paused row.
