@@ -3976,8 +3976,10 @@ export async function createAdeRuntime(args: {
               lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
               // A chat another chat spawned (`ade chat spawn`, a CTO child):
               // the saved Work tree nests it under its parent.
-              parentChatId: summary?.orchestrationParentSessionId ?? row.orchestrationParentSessionId ?? null,
-              spawnKind: summary?.spawnKind ?? row.spawnKind ?? null,
+              // Null says that it reports to nobody now. With no summary that
+              // isn't known: left out, so the copy keeps what it has.
+              parentChatId: summary ? summary.orchestrationParentSessionId ?? null : row.orchestrationParentSessionId || undefined,
+              spawnKind: summary ? summary.spawnKind ?? null : row.spawnKind || undefined,
               // The composer's settings (thinking level, Fast, access mode):
               // a client shows them while this computer rests.
               settings: cloudChatRowSettingsOf(summary),

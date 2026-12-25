@@ -197,6 +197,8 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
   // Ids only: a parent id that isn't one is left out, never a refused part (an older server ignored it).
   const parentChatId = pick("parentChatId");
   const spawnKind = pick("spawnKind");
+  // Null says "none" only from a computer that also names the Lead role: an older one sends it when it doesn't know.
+  const saysNone = Object.hasOwn(record, "lead");
   return {
     title: pick("title"),
     laneId,
@@ -209,8 +211,9 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     projectId: pick("projectId"),
     projectRoot: pick("projectRoot"),
     lastActivityAt: lastActivity,
-    parentChatId: parentChatId && ROW_ID.test(parentChatId) ? parentChatId : null,
-    spawnKind: spawnKind && /^[a-z][a-z0-9_-]{0,39}$/.test(spawnKind) ? spawnKind : null,
+    // Null: the chat reports to nobody now. Not said, or not an id: the copy keeps what it has.
+    ...((saysNone && record.parentChatId === null) || (parentChatId && ROW_ID.test(parentChatId)) ? { parentChatId } : {}),
+    ...((saysNone && record.spawnKind === null) || (spawnKind && /^[a-z][a-z0-9_-]{0,39}$/.test(spawnKind)) ? { spawnKind } : {}),
     // Settings that don't check out are left out, never a refused part.
     settings: cloudChatRowSettingsOf(record.settings),
     // Not a `#rrggbb` hex: null, never a refused part.
@@ -232,7 +235,8 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
  * `PUT /cloud/chats/:machine/:chat/parts/:seq`, from the computer. Parts append
  * by sequence, and every path through here can be replayed:
  *
- * - the same part again answers 200 and writes nothing;
+ * - the same part again answers 200; the newest one still brings its row,
+ *   which can be newer than the row of the upload whose answer was lost;
  * - the newest part may be sent again with more text (the computer retries an
  *   upload whose answer it never saw, and by then the chat has grown);
  * - an older part sent with different text, or a gap, answers 409 with the
@@ -283,10 +287,12 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   const key = partKey(prefix, seq);
   const digest = await digestFor(keys, plain);
   let replacedSize = 0;
+  let sameText = false;
   if (seq <= lastSeq) {
     const stored = await bucket.head(key);
-    if (stored?.customMetadata?.digest === digest) {
-      // The same part again: nothing to write. Its answer is what the computer missed. A first-chat
+    sameText = stored?.customMetadata?.digest === digest;
+    if (sameText && seq < lastSeq) {
+      // An older part again: nothing to write. Its answer is what the computer missed. A first-chat
       // note that failed on the first try is tried again here (it is a conditional write).
       await noteFirstCloudChat(env, userId, now, waitUntil);
       return json({ ok: true, lastSeq } satisfies CloudChatPartResponse);
@@ -301,8 +307,9 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     return fail("sequence_conflict", "That part doesn't follow what is saved.", 409);
   }
 
-  const sealed = await sealBytes(keys.aes, partAad(userId, sealKey, chatId, seq), plain);
-  const delta = sealed.byteLength - replacedSize;
+  // The newest part again with the same text: only its row is written.
+  const sealed = sameText ? null : await sealBytes(keys.aes, partAad(userId, sealKey, chatId, seq), plain);
+  const delta = sealed ? sealed.byteLength - replacedSize : 0;
   if (delta > 0 && await accountBytes(env, userId) + delta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
     logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
@@ -312,7 +319,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // clears the record: a save that dies in between leaves parts the tick finds.
   const newPrefix = existing ? null : { key: prefix, exact: false };
   if (newPrefix) await sweepStatement(env, userId, newPrefix, now).run();
-  await bucket.put(key, sealed, { customMetadata: { digest } });
+  if (sealed) await bucket.put(key, sealed, { customMetadata: { digest } });
 
   const row: CloudChatRow = {
     machineKey,
@@ -370,11 +377,12 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
       update cloud_chat_copies set
         instance_id = ?, project_key = coalesce(?, project_key), lane_id = coalesce(?, lane_id), summary_sealed = ?,
         last_activity_at = coalesce(?, last_activity_at), last_seq = max(last_seq, ?), bytes = max(0, bytes + ?), updated_at = ?,
-        parent_chat_id = coalesce(?, parent_chat_id), spawn_kind = coalesce(?, spawn_kind),
+        parent_chat_id = case when ? = 1 then ? else parent_chat_id end, spawn_kind = case when ? = 1 then ? else spawn_kind end,
         settled_at = case when ? = 1 then ? else settled_at end
       where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
     `).bind(
-      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, delta, now, rowInput.parentChatId ?? null, rowInput.spawnKind ?? null,
+      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, delta, now,
+      rowInput.parentChatId !== undefined ? 1 : 0, rowInput.parentChatId ?? null, rowInput.spawnKind !== undefined ? 1 : 0, rowInput.spawnKind ?? null,
       hasSettledAt ? 1 : 0, settledAtMs,
       userId, machineKey, chatId, prefix,
     ).run()
@@ -385,7 +393,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
         select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimedUpload(prefix).sql}
         on conflict (user_id, machine_key, chat_id) do nothing
       `).bind(
-        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, sealed.byteLength, now,
+        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, delta, now,
         rowInput.parentChatId ?? null, rowInput.spawnKind ?? null, hasSettledAt ? settledAtMs : null, ...unclaimedUpload(prefix).binds,
       ),
       publishedStatement(env, prefix, {

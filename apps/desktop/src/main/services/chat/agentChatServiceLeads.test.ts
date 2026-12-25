@@ -1470,15 +1470,12 @@ describe("DAEX Leads runtime contracts", () => {
     const scoutSessionId = "scout-graduated-1";
     const singleScoutId = "scout-single-delete-1";
     for (const id of [scoutSessionId, singleScoutId]) {
-      await service.restoreSavedCloudChat({
-        sessionId: id,
-        laneId: "lane-1",
-        modelId: "claude-opus-5-5",
-        title: "Graduated Scout",
-        envelopes: [],
-        capsule: null,
-        identity: { identityKey: "cto", botId },
-      });
+      await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Graduated Scout", envelopes: [], capsule: null, identity: { identityKey: "cto", botId } });
+    }
+    // A chat restored with its parent beside it goes on reporting there; one whose parent is elsewhere only stays under it.
+    for (const [id, parentChatId, spawnKind] of [["parent-here", null, null], ["child-here", "parent-here", "subagent"], ["child-alone", "chat-elsewhere", "peer"]] as const) {
+      await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Child", envelopes: [], capsule: null, parentChatId, spawnKind: parentChatId ? "subagent" : null });
+      if (parentChatId) expect(await service.getSessionSummary(id)).toMatchObject({ orchestrationParentSessionId: parentChatId, spawnKind });
     }
     const cancelProvisioning = vi.fn();
     const deleteElsewhere = vi.fn();

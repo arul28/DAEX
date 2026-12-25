@@ -74369,6 +74369,9 @@ export function createAgentChatService(args: {
     workGroup?: SessionWorkGroup | null;
     /** The Lead role its saved copy has. */
     lead?: SessionLeadConfig | null;
+    /** The chat its saved copy names as its parent, and the kind of that link. */
+    parentChatId?: string | null;
+    spawnKind?: string | null;
     /** The saved transcript, oldest first, each with its saved `sequence`. */
     envelopes: AgentChatEventEnvelope[];
     /** The fork capsule saved at rest; null replays the transcript. */
@@ -74427,6 +74430,16 @@ export function createAgentChatService(args: {
       // Still the Lead it was: not a new one, so nothing is drawn or counted. A row that was here keeps its own role.
       const lead = reused || restoreArgs.identity ? null : normalizeSessionLeadConfig(restoreArgs.lead);
       if (lead) sessionService.setLead(sessionId, lead);
+      if (lead?.avatar.definition) leadAvatars.keepStarter(sessionId);
+      const parentId = reused || restoreArgs.identity ? "" : restoreArgs.parentChatId?.trim() ?? "";
+      if (parentId && parentId !== sessionId) {
+        // Still under the chat that started it. It reports there only when that chat is within reach: a
+        // report with nobody to take it would go to the CTO, which knows nothing of this chat.
+        const own = ensureManagedSession(sessionId).session;
+        own.orchestrationParentSessionId = parentId;
+        own.spawnKind = restoreArgs.spawnKind === "subagent" && !isAdeFreeModelId(descriptor.id)
+          && (parentSessionReachableHere(parentId) || externalParentReachable(parentId)) ? "subagent" : "peer";
+      }
       return await finishSavedCloudChatRestore(session, restoreArgs, { sessionId, provider, descriptor, capsule, handoffId, reused });
     } catch (error) {
       if (!reused) {

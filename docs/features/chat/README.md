@@ -156,7 +156,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   (`savedChatSession`), and stays a Lead when its chat is restored on a new computer. The
   computer saves a promotion, a new look or a demotion at once (`noteFiling`) and checks again
   before it rests. A row from an older computer names no role, and the server then keeps the
-  one it has. The menu entries that change a Lead wait for a wake.
+  one it has. The menu entries, the header's look picker and the promotion card wait for a wake.
+  The row says in the same way which chat it reports to (null: to none now), so a restored lane
+  brings its parents back before their threads (`parentsFirst`).
 - **Person-only creation:** Only person-initiated starts may create a Lead; local paths
   reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
   in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,

@@ -12,13 +12,14 @@ const DAY_MS = 24 * 60 * 60_000;
 
 function memoryBucket() {
   const store = new Map<string, Uint8Array>();
+  const notes = new Map<string, unknown>();
   const bucket = {
-    async put(key: string, value: Uint8Array) { store.set(key, new Uint8Array(value)); },
+    async put(key: string, value: Uint8Array, options?: { customMetadata?: unknown }) { store.set(key, new Uint8Array(value)); notes.set(key, options?.customMetadata); },
     async get(key: string) {
       const bytes = store.get(key);
       return bytes ? { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) } : null;
     },
-    async head(key: string) { return store.has(key) ? { size: store.get(key)!.byteLength } : null; },
+    async head(key: string) { return store.has(key) ? { size: store.get(key)!.byteLength, customMetadata: notes.get(key) } : null; },
     async delete(keys: string | string[]) { for (const key of [keys].flat()) store.delete(key); },
     async list({ prefix = "" }: { prefix?: string } = {}) {
       return { objects: [...store.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
@@ -326,8 +327,15 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.save("peer", {}, 6);
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead });
     expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
-    await box.save("peer", { lead: null }, 7);
+    // The newest part again with the same text (its answer was lost) still brings a newer row; an older part brings nothing.
+    // Null: the chat reports to nobody now; from an older computer, which names no Lead role, it says nothing.
+    await box.save("peer", { lead }, 7);
+    await box.save("peer", { parentChatId: null, spawnKind: null }, 7);
+    expect(await peer()).toMatchObject({ lead, parentChatId: "main", spawnKind: "peer" });
+    await box.save("peer", { lead: null, parentChatId: null, spawnKind: null }, 7);
+    await box.save("peer", { lead, parentChatId: "main" }, 6);
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead: null });
+    expect((await peer()).parentChatId ?? null).toBeNull();
 
     // Ungrouped at rest: a save from before the computer did it never brings the group back.
     await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: null } });
