@@ -6513,7 +6513,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Chats that own a borrowed computer and are in no list here, such as a finished subagent, with their parents
   /// (`readUnlistedBorrowers`).
   var unlistedBorrowers: [String: AgentChatSessionSummary] = [:]
-  /// `computer|chat` asked for already: each is read once.
+  /// `computer|project|chat` answered or out now: each is read once.
   var unlistedBorrowersAsked: Set<String> = []
   /// Fresh instances seeded by `GET /cloud/bootstrap` so `readCloudServer()`
   /// in the same cold-launch/foreground burst skips a duplicate `/cloud/instances`.

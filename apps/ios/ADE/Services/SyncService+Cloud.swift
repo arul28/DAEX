@@ -2959,28 +2959,37 @@ extension SyncService {
     return ids
   }
 
-  /// Reads, on the connected computer, the chats that own a borrowed computer
-  /// and that no list holds (the lists leave out finished subagents), with
-  /// their parents: a delete question then names that computer too.
+  /// Reads, in the open project on the connected computer, the chats that own a
+  /// borrowed computer and that no list holds (the lists leave out finished
+  /// subagents), with their parents: a delete question then names that computer.
   private func readUnlistedBorrowers() {
     let owners = Set(liveBorrowedInstances.compactMap { nonEmptyTrimmed($0.runnerChatId) })
-    guard !owners.isEmpty, canSendLiveRequests(), supportsRemoteAction("chat.getSummary") else { return }
-    let machine = focusedMachineKey ?? ""
-    for owner in owners.subtracting(listedChatIds) where !unlistedBorrowersAsked.contains("\(machine)|\(owner)") {
+    guard !owners.isEmpty, let machine = focusedMachineKey, let project = activeProjectId,
+          canSendLiveRequests(), supportsRemoteAction("chat.getSummary") else { return }
+    for owner in owners.subtracting(listedChatIds) {
+      let asked = "\(machine)|\(project)|\(owner)"
+      guard unlistedBorrowersAsked.insert(asked).inserted else { continue }
       Task { @MainActor [weak self] in
-        var next: String? = owner
-        while let self, let id = next, self.unlistedBorrowersAsked.insert("\(machine)|\(id)").inserted {
-          do {
-            let summary = try await self.fetchChatSummary(sessionId: id)
-            guard self.focusedMachineKey ?? "" == machine else { return }
+        do {
+          var next: String? = owner
+          for _ in 0..<4 {
+            guard let self, let id = next else { return }
+            let summary = try await self.sendDecodableCommand(
+              action: "chat.getSummary",
+              args: ["sessionId": id],
+              disconnectOnTimeout: false,
+              queueWhenOffline: false,
+              as: AgentChatSessionSummary.self
+            )
+            guard self.focusedMachineKey == machine, self.activeProjectId == project else { throw CancellationError() }
             self.unlistedBorrowers[id] = summary
             next = workParentChatRowId(summary.orchestrationParentSessionId).flatMap { self.listedChatIds.contains($0) ? nil : $0 }
-          } catch {
-            // Not on this computer, or the connection dropped: then the next list read asks again.
-            if !self.canSendLiveRequests() { self.unlistedBorrowersAsked.remove("\(machine)|\(id)") }
-            cloudServerLog.info("borrowed computer's chat not read error=\(String(describing: error), privacy: .public)")
-            return
           }
+        } catch is DecodingError {
+          // The empty answer: this project has no such chat, so it is not asked again.
+        } catch {
+          self?.unlistedBorrowersAsked.remove(asked)
+          cloudServerLog.info("borrowed computer's chat not read, asks again error=\(String(describing: error), privacy: .public)")
         }
       }
     }
