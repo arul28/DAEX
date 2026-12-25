@@ -1294,9 +1294,8 @@ describe("brain layer bytecode cache", () => {
   const CLI = `
     const helper = require("./helper.cjs");
     const outcome = (promise) => promise.then((m) => m.default, (error) => error.code);
-    Promise.all([outcome(import("shell-pkg")), outcome(import("planted-pkg"))]).then(([shell, planted]) => {
-      process.stdout.write(JSON.stringify({ helper: helper.name(), shell, planted }));
-    });
+    Promise.all([outcome(import("shell-pkg")), outcome(import("planted-pkg"))])
+      .then(([shell, planted]) => process.stdout.write(JSON.stringify({ helper: helper.name(), shell, planted })));
   `;
   // Same length: V8 itself cannot tell their bytecode apart.
   const HELPER = "exports.name = () => 'helper-A';";
@@ -1319,13 +1318,12 @@ describe("brain layer bytecode cache", () => {
       files: { "cli.cjs": CLI, "helper.cjs": HELPER, "other.cjs": OTHER, "drift.cjs": DRIFT },
       privateKey: kp.privateKey, keySet, runtimeEnv: RUNTIME,
     });
-    for (const [dir, name, value] of [
-      [shellNodeModules, "shell-pkg", "from-shell"],
-      [path.join(layer.dir, "node_modules"), "planted-pkg", "EVIL"],
-    ] as const) {
-      fs.mkdirSync(path.join(dir, name), { recursive: true });
-      fs.writeFileSync(path.join(dir, name, "index.js"), `module.exports = ${JSON.stringify(value)};\n`);
-    }
+    const addPackage = (dir: string, value: string): void => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "index.js"), `module.exports = ${JSON.stringify(value)};\n`);
+    };
+    addPackage(path.join(shellNodeModules, "shell-pkg"), "from-shell");
+    addPackage(path.join(layer.dir, "node_modules", "planted-pkg"), "EVIL");
     const runner = path.join(root, "runner.cjs");
     const loadsFile = path.join(root, "loads.json");
     buildSync({
@@ -1344,14 +1342,11 @@ describe("brain layer bytecode cache", () => {
           };
           process.on("exit", () => fs.writeFileSync(${JSON.stringify(loadsFile)}, JSON.stringify(loads)));
           runEntry("brain", process.argv[2], ${JSON.stringify({
-            layersRootDir, keySet, runtimeEnv: RUNTIME,
-            allowedNodeModulesPaths: [shellNodeModules],
-            builtinPath: path.join(root, "builtin.cjs"),
-            recordStartupStrike: false,
+            layersRootDir, keySet, runtimeEnv: RUNTIME, allowedNodeModulesPaths: [shellNodeModules],
+            builtinPath: path.join(root, "builtin.cjs"), recordStartupStrike: false,
           })});
         `,
-        resolveDir: __dirname,
-        loader: "ts",
+        resolveDir: __dirname, loader: "ts",
       },
       outfile: runner, bundle: true, platform: "node", format: "cjs", logLevel: "silent",
     });
@@ -1361,11 +1356,10 @@ describe("brain layer bytecode cache", () => {
     fs.mkdirSync(cacheDir);
     // What Node leaves there under a default Ubuntu desktop's umask.
     fs.chmodSync(cacheDir, 0o775);
-    const childEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
-      const env: NodeJS.ProcessEnv = { ...process.env, NODE_COMPILE_CACHE: path.join(cacheDir, "node-compile") };
-      for (const name of ["NODE_OPTIONS", "NODE_V8_COVERAGE", "NODE_DISABLE_COMPILE_CACHE"]) delete env[name];
-      return { ...env, ...extra };
-    };
+    const childEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+      ...process.env, NODE_OPTIONS: undefined, NODE_V8_COVERAGE: undefined, NODE_DISABLE_COMPILE_CACHE: undefined,
+      NODE_COMPILE_CACHE: path.join(cacheDir, "node-compile"), ...extra,
+    });
     const run = (entry = "cli.cjs", extraEnv?: NodeJS.ProcessEnv) => {
       const options = { env: childEnv(extraEnv), encoding: "utf8", windowsHide: true } as const;
       const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-warnings", runner, entry], options);
@@ -1399,24 +1393,30 @@ describe("brain layer bytecode cache", () => {
     expect(stamps()).toEqual(written);
   });
 
-  it("neither reads nor writes through a linked cache folder, or when Node's own cache is outside this home", () => {
+  it("uses no cache when Node's own is outside this home, even if a planted link leads there", () => {
     const { root, run, loads, cacheDir, cacheRoot } = setup();
     const outside = { NODE_COMPILE_CACHE: path.join(root, "outside") };
     expect(run("cli.cjs", outside)).toEqual(OK);
+    fs.symlinkSync(outside.NODE_COMPILE_CACHE, path.join(cacheDir, "node-compile"), "junction");
+    expect(run("cli.cjs", outside)).toEqual(OK);
     expect(fs.existsSync(cacheRoot)).toBe(false);
+    fs.unlinkSync(path.join(cacheDir, "node-compile"));
     expect(run()).toEqual(OK);
     expect(run("cli.cjs", outside)).toEqual(OK);
     expect(loads()).toEqual(["compiled", "compiled"]);
+  });
 
-    const target = path.join(root, "target");
-    fs.cpSync(cacheDir, target, { recursive: true });
-    fs.rmSync(cacheDir, { recursive: true, maxRetries: 5 });
-    fs.symlinkSync(target, cacheDir, "junction");
+  it.each(["cache", "cache/layer-v8"])("neither reads nor writes through a linked %s", (name) => {
+    const { root, layer, run, loads, cacheRoot } = setup();
+    expect(run()).toEqual(OK);
+    fs.cpSync(path.join(root, name), path.join(root, "target"), { recursive: true });
+    fs.rmSync(path.join(root, name), { recursive: true, maxRetries: 5 });
+    fs.symlinkSync(path.join(root, "target"), path.join(root, name), "junction");
     expect(run()).toEqual(OK);
     expect(loads()).toEqual(["compiled", "compiled"]);
-    fs.rmSync(path.join(target, "layer-v8"), { recursive: true, maxRetries: 5 });
+    fs.rmSync(path.join(cacheRoot, layer.layerId), { recursive: true, maxRetries: 5 });
     expect(run()).toEqual(OK);
-    expect(fs.readdirSync(target)).toEqual(["node-compile"]);
+    expect(fs.readdirSync(cacheRoot)).toEqual([]);
   });
 
   it("stops using the cache once this process changes V8 flags, so the brain and the CLI never undo each other's entries", () => {
@@ -1482,7 +1482,7 @@ describe("brain layer bytecode cache", () => {
     fs.unlinkSync(cacheRoot);
 
     for (const age of [1, 2, 3, 4]) {
-      fs.mkdirSync(path.join(cacheRoot, `${age}-old`, "runtime"), { recursive: true });
+      fs.mkdirSync(path.join(cacheRoot, `${age}-old`, "runtime"), { recursive: true, mode: 0o700 });
       fs.symlinkSync(layer.dir, path.join(cacheRoot, `${age}-old`, "runtime", "link"), "junction");
       fs.utimesSync(path.join(cacheRoot, `${age}-old`), age, age);
     }

@@ -594,9 +594,11 @@ function nodeCompileCacheIsInHome(adeHome: string): boolean {
   if (!dir) return false;
   try {
     // Real paths: `~/.ade` is a link to `~/.daex` on a machine that moved home.
+    // On this side only the home is resolved. Else a link planted at
+    // `cache/node-compile` beside a relocated `layers` would pass for the real one.
     return samePathOnPlatform(
       fs.realpathSync.native(path.dirname(dir)),
-      fs.realpathSync.native(path.join(adeHome, "cache", "node-compile")),
+      path.join(fs.realpathSync.native(adeHome), "cache", "node-compile"),
       process.platform === "win32" ? "win32" : "posix",
     );
   } catch {
@@ -604,10 +606,7 @@ function nodeCompileCacheIsInHome(adeHome: string): boolean {
   }
 }
 
-/**
- * On POSIX: this user's, and nobody else can write it. So `sudo daex` neither
- * runs another user's bytecode nor leaves root's files in their home.
- */
+/** On POSIX: this user's, and nobody else can write it. So `sudo daex` never runs another user's bytecode. */
 function isPrivateToThisUser(stat: fs.Stats): boolean {
   return !process.getuid || (stat.uid === process.getuid() && (stat.mode & 0o022) === 0);
 }
@@ -635,10 +634,12 @@ function ensureCacheDirectory(dir: string): boolean {
 }
 
 /**
- * Removes links without entering them. Never `fs.rmSync` with `recursive`: on
- * Windows, Electron 44's follows a junction and empties the folder behind it.
+ * Removes links without entering them, and leaves a folder that is not ours
+ * alone. Never `fs.rmSync` with `recursive`: on Windows, Electron 44's follows
+ * a junction and empties the folder behind it.
  */
 function removeCacheTree(dir: string): void {
+  if (inspectCacheDirectory(dir) !== "own") return;
   for (const name of fs.readdirSync(dir)) {
     const entry = path.join(dir, name);
     try {
@@ -651,7 +652,7 @@ function removeCacheTree(dir: string): void {
   fs.rmdirSync(dir);
 }
 
-/** Best-effort: keeps `current` and the most recently written `keep - 1` sibling directories. */
+/** Best-effort: keeps `current` and the most recently written `keep - 1` sibling directories of ours. */
 function pruneSiblingDirectories(parentDir: string, current: string, keep: number): void {
   let names: string[];
   try {
@@ -665,7 +666,7 @@ function pruneSiblingDirectories(parentDir: string, current: string, keep: numbe
     const dir = path.join(parentDir, name);
     try {
       const stat = fs.lstatSync(dir);
-      if (stat.isDirectory()) siblings.push({ dir, mtimeMs: stat.mtimeMs });
+      if (inspectCacheDirectory(dir) === "own") siblings.push({ dir, mtimeMs: stat.mtimeMs });
     } catch {
       // A racing process pruned this one; the others still count.
     }
@@ -769,6 +770,9 @@ function openLayerCodeCache(reader: VerifiedLayerReader): LayerCodeCache | null 
   let writable: boolean | null = null;
   const prepareForWrite = (): boolean => {
     if (process.getuid) {
+      // `sudo daex` in another user's home: Node may just have made `cache` there
+      // as root, so the folders below cannot tell. Leave no more of root's files.
+      if (fs.statSync(adeHome).uid !== process.getuid()) return false;
       // Node makes `cache` with the umask's bits: 0775 on a default Ubuntu
       // desktop. Take the write bits away from others, as for the folders below.
       const stat = fs.lstatSync(cacheDir);
