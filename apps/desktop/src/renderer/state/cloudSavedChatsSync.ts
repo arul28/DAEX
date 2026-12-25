@@ -129,10 +129,14 @@ registerAccountOwnedCache("cloud: saved chats sync state", () => {
   wakeHolds.clear();
   lastReadAtMs = 0;
   lastReadProjectKey = null;
+  readSucceeded();
 });
 
 const REFRESH_DEBOUNCE_MS = 500;
 const MIN_REFRESH_INTERVAL_MS = 30_000;
+/** After a failed read the next request waits only this long. */
+const FAILED_READ_PAUSE_MS = 5_000;
+const MAX_FAILED_READ_RETRIES = 3;
 
 export type SavedChatsContext = {
   connections: readonly RemoteRuntimeConnectionStatus[];
@@ -158,6 +162,8 @@ let lastReadAtMs = 0;
 /** The project that read was for: another project's tab reads at once. */
 let lastReadProjectKey: string | null = null;
 let inFlight = false;
+let failedReads = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 /** A forced read is waiting in the debounce. */
 let forcePending = false;
 /** A read asked for while one was running (a project switch); it runs next. */
@@ -274,6 +280,7 @@ export function scheduleCloudSavedChatsRefresh(context: () => SavedChatsContext,
   if (timer) clearTimeout(timer);
   // A plain request that replaces a forced one inside the debounce keeps it forced.
   forcePending ||= options?.force === true;
+  if (options?.force) failedReads = 0;
   timer = setTimeout(() => {
     timer = null;
     const force = forcePending;
@@ -506,6 +513,32 @@ function stillWanted(context: SavedChatsContext): boolean {
   return false;
 }
 
+function readSucceeded(): void {
+  failedReads = 0;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+/**
+ * A failed read showed nothing new, so it does not use up the 30 s wait. A
+ * computer that went away asks only once, and the person may only look at the
+ * window: a few tries follow by themselves, and after them the next focus or
+ * connection change reads again.
+ */
+function readFailed(context: SavedChatsContext): void {
+  if (!stillWanted(context)) return;
+  lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
+  failedReads += 1;
+  if (failedReads > MAX_FAILED_READ_RETRIES) return;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    // A newer request is on its way already.
+    if (timer || inFlight || !context.isActive() || !adeCloudEnabled()) return;
+    void refreshCloudSavedChats(context);
+  }, FAILED_READ_PAUSE_MS * failedReads);
+}
+
 export async function refreshCloudSavedChats(context: SavedChatsContext): Promise<void> {
   const bridge = window.ade?.cloud?.savedChats;
   if (inFlight) {
@@ -539,7 +572,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const first = await bridge.list(firstQuery);
       list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor, SAVED_CHATS_MAX_PAGES - 1) : null;
     }
-    if (!stillWanted(context) || !list) return;
+    if (!list) return readFailed(context);
+    if (!stillWanted(context)) return;
     // A CTO or scout whose home is a DAEX Cloud computer has its chat saved with
     // the others, and a saved row does not say whose it is; its scout does. It
     // is read on the scout's own page, so it lists nowhere here.
@@ -1059,9 +1093,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     }
     if (emptied.length) store.dropCrossMachineLanes(emptied);
     forgetChangesBefore(startTick);
+    readSucceeded();
   } catch (error) {
-    // Keep what the list last showed; the next focus or connection change reads again.
+    // Keep what the list last showed.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
+    readFailed(context);
   } finally {
     inFlight = false;
     const next = queuedContext;

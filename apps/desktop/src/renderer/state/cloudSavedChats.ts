@@ -222,6 +222,7 @@ const answeredSavedCopies = new Map<string, SavedChatLocation>();
 const MAX_ANSWERED_SAVED_COPIES = 200;
 
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
+  replaceCloudConnectionTargets([]);
   locations.clear();
   answeredSavedCopies.clear();
   queuedChatPicks.clear();
