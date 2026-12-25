@@ -223,6 +223,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       signal?: AbortSignal;
       conditional?: boolean;
       coalesce?: boolean;
+      /** Aborts when the caller stops counting on a shared read: nobody joins it after that. */
+      overdue?: AbortSignal;
       validate?: (body: unknown) => boolean;
     } = {},
   ): Promise<unknown> {
@@ -349,7 +351,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       coalesceKey,
       { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: combinedWriteEpoch() },
       execute,
-      assertSameAccount,
+      { afterReuse: assertSameAccount, overdue: init.overdue },
     );
   }
 
@@ -379,7 +381,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return account as CloudAccountState;
     },
 
-    async listInstances(options?: { maxAgeMs?: number }): Promise<CloudInstance[]> {
+    async listInstances(options?: { maxAgeMs?: number; overdue?: AbortSignal }): Promise<CloudInstance[]> {
       assertSameAccount();
       const maxAgeMs = typeof options?.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs)
         ? Math.max(0, options.maxAgeMs)
@@ -393,27 +395,31 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       ) {
         return cloneConditionalCacheValue(instancesCache.instances);
       }
+      const askedAt = Date.now();
       const data = record(await request("GET", INSTANCES, {
         conditional: true,
         coalesce: true,
+        overdue: options?.overdue,
         validate: (candidate) => Array.isArray(record(candidate)?.data),
       }))?.data;
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
       const instances = data.map(readInstance);
-      if (combinedWriteEpoch() === readWriteEpoch) {
+      // A slow read can answer after a later one: its older list never replaces the newer.
+      const newerKept = instancesCache?.writeEpoch === readWriteEpoch && instancesCache.fetchedAt > askedAt;
+      if (combinedWriteEpoch() === readWriteEpoch && !newerKept) {
         instancesCache = {
           instances: cloneConditionalCacheValue(instances),
-          fetchedAt: Date.now(),
+          fetchedAt: askedAt,
           writeEpoch: readWriteEpoch,
         };
       }
       return instances;
     },
 
-    async listCloudMachineKeys(): Promise<Set<string>> {
-      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true }));
+    async listCloudMachineKeys(options?: { overdue?: AbortSignal }): Promise<Set<string>> {
+      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true, overdue: options?.overdue }));
       const machines = record(body?.machines)?.machines;
       if (!Array.isArray(machines)) {
         throw new Error(`${BRAND.CLOUD_NAME} sent a machine list ${BRAND.NAME} couldn't read.`);

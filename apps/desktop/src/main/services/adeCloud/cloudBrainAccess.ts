@@ -19,22 +19,23 @@ const REMOTE_WORK_VERIFY_RETRY_DELAY_MS = 250;
 /** Opt-in in-memory TTL for remote-work `listInstances` bursts; misses for directory-marked cloud boxes always force a fresh uncached read. */
 const REMOTE_WORK_LIST_CACHE_MAX_AGE_MS = 15_000;
 
+/** One read with a time limit. `overdue` aborts at the limit: nothing that starts later may join that read. */
 async function readBoundedOnce<T>(
-  read: () => Promise<T>,
+  read: (overdue: AbortSignal) => Promise<T>,
   timeoutMs: number,
   onError?: (error: unknown) => void,
 ): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let timedOut = false;
+  const limit = new AbortController();
   try {
     return await Promise.race([
-      read().catch((error: unknown) => {
-        if (!timedOut) onError?.(error);
+      read(limit.signal).catch((error: unknown) => {
+        if (!limit.signal.aborted) onError?.(error);
         return null;
       }),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => {
-          timedOut = true;
+          limit.abort();
           onError?.(new Error(`Timed out after ${timeoutMs}ms`));
           resolve(null);
         }, timeoutMs);
@@ -46,8 +47,9 @@ async function readBoundedOnce<T>(
   }
 }
 
+/** Each attempt sends one more read and takes the first answer of any of them, so a slow read still counts. */
 async function readWithBoundedRetry<T>(
-  read: () => Promise<T>,
+  read: (overdue: AbortSignal) => Promise<T>,
   options: {
     timeoutMs: number;
     maxAttempts: number;
@@ -55,18 +57,28 @@ async function readWithBoundedRetry<T>(
     onError: (error: unknown, attempt: number) => void;
   },
 ): Promise<T | null> {
+  const reads: Promise<T>[] = [];
   for (let attempt = 1; attempt <= options.maxAttempts; attempt += 1) {
     const value = await readBoundedOnce(
-      read,
+      (overdue) => {
+        reads.push(read(overdue).catch((error: unknown) => {
+          if (!overdue.aborted) options.onError(error, attempt);
+          throw error;
+        }));
+        return Promise.any(reads);
+      },
       options.timeoutMs,
-      (error) => options.onError(error, attempt),
+      // Each read reports its own failure above; only the time limit is left.
+      (error) => { if (!(error instanceof AggregateError)) options.onError(error, attempt); },
     );
     if (value !== null) return value;
     if (attempt < options.maxAttempts && options.retryDelayMs > 0) {
-      await new Promise<void>((resolve) => {
-        const delayTimer = setTimeout(resolve, options.retryDelayMs);
+      const delay = new Promise<null>((resolve) => {
+        const delayTimer = setTimeout(() => resolve(null), options.retryDelayMs);
         delayTimer.unref?.();
       });
+      const late = await Promise.race([Promise.any(reads).catch(() => delay), delay]);
+      if (late !== null) return late;
     }
   }
   return null;
@@ -103,7 +115,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
     async asleep(machine: Pick<AdeAccountMachine, "machineKey" | "name">): Promise<boolean | null> {
       const cloud = await client().catch(() => null);
       if (!cloud) return null;
-      const instances = await readBoundedOnce(() => cloud.listInstances(), ASLEEP_READ_TIMEOUT_MS);
+      const instances = await readBoundedOnce((overdue) => cloud.listInstances({ overdue }), ASLEEP_READ_TIMEOUT_MS);
       const instance = instances ? cloudInstanceForMachine(instances, machine.machineKey, machine.name) : null;
       return instance ? instance.status !== "running" : null;
     },
@@ -143,7 +155,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         const listCloudMachineKeys = direct?.listCloudMachineKeys;
         if (!listCloudMachineKeys) throw unverifiableError();
         const cloudKeys = await readWithBoundedRetry(
-          () => listCloudMachineKeys(),
+          (overdue) => listCloudMachineKeys({ overdue }),
           {
             timeoutMs: ASLEEP_READ_TIMEOUT_MS,
             maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
@@ -165,7 +177,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       }
       const cloud = access.provider;
       const readInstances = (maxAgeMs: number) => readWithBoundedRetry(
-        () => cloud.listInstances(maxAgeMs > 0 ? { maxAgeMs } : { maxAgeMs: 0 }),
+        (overdue) => cloud.listInstances({ maxAgeMs, overdue }),
         {
           timeoutMs: ASLEEP_READ_TIMEOUT_MS,
           maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
