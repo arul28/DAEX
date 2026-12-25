@@ -847,7 +847,8 @@ export type BrowserTabState = {
   /**
    * A command that names no tab goes to the owner's tab with the highest
    * number: the last one opened, loaded, switched to or handed over, in front
-   * or not. 0 for a `--background` open, which never takes over from another.
+   * or not. 0 for a `--background` open and for a popup from a tab its agent
+   * is not working in: those never take over from another.
    */
   currentOrder: number;
 };
@@ -3763,7 +3764,6 @@ function createBuiltInBrowserWindowService(args: {
     to.openedByLaneId = from.openedByLaneId;
     to.keptByPerson = from.keptByPerson;
     if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
-    if (outsideAppCurrentTabId === from.id) outsideAppCurrentTabId = to.id;
   };
 
   /**
@@ -5686,9 +5686,17 @@ function createBuiltInBrowserWindowService(args: {
     options: { activate: boolean },
   ): BrowserTabState => {
     configureBrowserSession();
+    // The agent follows a popup (a sign-in window) from the page it works in,
+    // not a late one from another of its tabs.
+    const worker: BrowserCaller = opener?.ownerChatSessionId || opener?.ownerLaneId
+      ? { laneId: opener.ownerLaneId, chatSessionId: opener.ownerChatSessionId }
+      : { agentCaller: true };
+    const agentFollows = options.activate && opener !== null && reusableOwnedTabForInput(worker) === opener;
     const tab = createTabStateForView(nextView, opener?.isolation ?? null);
     copyTabOwner(opener, tab);
     copyOpenedBy(opener, tab);
+    if (agentFollows) makeCurrentTab(tab, worker);
+    else tab.currentOrder = 0;
     tab.agentNavigationGuard = opener?.agentNavigationGuard ? { ...opener.agentNavigationGuard } : null;
     const openerOnScreen = Boolean(opener && tabIsAttendedOnScreen(opener.id));
     // A page nobody is looking at must not swap the page someone is. With the

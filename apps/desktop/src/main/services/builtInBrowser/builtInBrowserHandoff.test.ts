@@ -366,6 +366,14 @@ describe("built-in browser — agents beside the person", () => {
         .toEqual(["https://draft.test/", "https://mine.test/", "https://app.test/3", "https://app.test/4"]);
       // With its tab gone, its next command is refused, not sent to the person's page.
       expect((await service.reload(app)).targetTabId).toBe(third.targetTabId);
+      const thirdPage = fakes.webContentsInstances.at(-1);
+      for (const popup of ["https://sign-in.test/1", "https://sign-in.test/2"]) {
+        thirdPage?.openWindow(popup, "foreground-tab");
+        const opened = service.getStatus().tabs.at(-1)!.id;
+        expect((await service.reload(app)).targetTabId).toBe(opened);
+        await service.closeTab({ tabId: opened });
+        expect((await service.reload(app)).targetTabId).toBe(third.targetTabId);
+      }
       await service.closeTab({ tabId: third.targetTabId! });
       await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
     } finally {
@@ -381,6 +389,7 @@ describe("built-in browser — agents beside the person", () => {
       const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
       const works = async () => (await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true, activate: false })).targetTabId;
       const a = await service.navigate({ ...agent, url: "https://a.test", newTab: true, activate: false });
+      const pageOfA = fakes.webContentsInstances.at(-1);
       const b = await service.navigate({ ...agent, url: "https://b.test", newTab: true, activate: false });
       // The person reads the agent's second page: it stays in front when the agent goes back to the first.
       await service.switchTab({ tabId: b.targetTabId! });
@@ -391,6 +400,15 @@ describe("built-in browser — agents beside the person", () => {
       await service.switchTab({ tabId: a.targetTabId! });
       await service.switchTab({ tabId: b.targetTabId! });
       expect(await works()).toBe(b.targetTabId);
+      // It follows a popup from the page it works in, not a late one from its other tab.
+      pageOfA?.openWindow("https://late.test", "foreground-tab");
+      expect(await works()).toBe(b.targetTabId);
+      await service.switchTab({ ...agent, tabId: a.targetTabId! });
+      pageOfA?.openWindow("https://sign-in.test", "foreground-tab");
+      const signIn = service.getStatus().tabs.at(-1)!.id;
+      expect(await works()).toBe(signIn);
+      await service.closeTab({ tabId: signIn });
+      expect(await works()).toBe(a.targetTabId);
     } finally {
       service.dispose();
     }
