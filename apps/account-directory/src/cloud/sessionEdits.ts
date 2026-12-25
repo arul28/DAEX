@@ -193,20 +193,23 @@ async function savedRows(env: CloudEnv, userId: string, machineKey: string | nul
 /**
  * The live computers that hold any of these sessions now, for ones whose named computer is gone: one that saved them
  * too, as a lane moves with its chats, or the one that took a saved copy's computer's place in a size change
- * (`cloud_computer_moves`) and has not saved them yet. One with later work on the old one never went along, which its
- * newest copy says: an older copy knows nothing of that work.
+ * (`cloud_computer_moves`) and has not saved them yet. One with later work on the old one never went along: each change
+ * of size asks that of the computer it left, as work on another one says nothing of it.
  * On more than one, the one it worked on or moved to last. `notOn`: only of sessions that are not on this computer.
+ * `materialized`: the person's saved copies are read once, not again for each change of size.
  */
 async function movedTo(env: CloudEnv, userId: string, sessionIds: string[], notOn = ""): Promise<Map<string, string>> {
   const rows = (await env.DB.prepare(`
-    with recursive held(id, instance_id, machine_key, worked_at, came_at) as (
-      select chat_id, instance_id, machine_key, max(coalesce(last_activity_at, 0)) over (partition by chat_id), coalesce(last_activity_at, 0) from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+    with recursive copies(id, instance_id, machine_key, last_activity_at) as materialized (
+      select chat_id, instance_id, machine_key, last_activity_at from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+      union all
+      select session_id, instance_id, machine_key, last_activity_at from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
+    ), held(id, instance_id, machine_key, came_at) as (
+      select id, instance_id, machine_key, coalesce(last_activity_at, 0) from copies
       union
-      select session_id, instance_id, machine_key, max(coalesce(last_activity_at, 0)) over (partition by session_id), coalesce(last_activity_at, 0) from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
-      union
-      select held.id, m.target_instance_id, null, held.worked_at, m.created_at from held
+      select held.id, m.target_instance_id, null, m.created_at from held
       join cloud_computer_moves m on m.source_instance_id = held.instance_id and m.user_id = ?1
-      where held.worked_at <= m.created_at
+      where not exists (select 1 from copies k where k.id = held.id and k.instance_id = m.source_instance_id and k.last_activity_at > m.created_at)
     )
     select held.id, c.machine_key from held
     join cloud_computers c on c.user_id = ?1 and c.machine_key is not null and c.deleted_at is null and c.mac_delete_after_save_at is null

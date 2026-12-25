@@ -158,13 +158,18 @@ export const LeadHeaderAccessory = React.memo(function LeadHeaderAccessory({
   title,
   status,
   binding = null,
+  computerAway = null,
 }: {
   sessionId: string;
   title: string;
   status: LeadHeaderStatus;
   binding?: OpenProjectBinding | null;
+  /** The chat's DAEX Cloud computer sleeps or is deleted: the role can't be changed there now. */
+  computerAway?: "asleep" | "gone" | null;
 }) {
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
+  // The picker goes with its computer, and doesn't come back by itself with it.
+  if (anchor && computerAway) setAnchor(null);
   const freshlyDone = useFreshlyDone(status.isDone, status.sessionSummary?.lastActivityAt);
   if (!status.lead) return null;
 
@@ -177,13 +182,13 @@ export const LeadHeaderAccessory = React.memo(function LeadHeaderAccessory({
       <button
         type="button"
         // Without its row there is nothing to edit yet.
-        disabled={!session}
+        disabled={!session || computerAway !== null}
         onClick={(event) => {
           event.stopPropagation();
           const rect = event.currentTarget.getBoundingClientRect();
           setAnchor({ x: rect.left, y: rect.bottom + 6 });
         }}
-        title={session ? "Customize avatar" : undefined}
+        title={computerAway === "asleep" ? "Wake to change" : session && !computerAway ? "Customize avatar" : undefined}
         aria-label="Customize Lead avatar"
         data-testid="lead-header-avatar-button"
         className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors enabled:hover:bg-fg/[0.07]"
@@ -197,7 +202,7 @@ export const LeadHeaderAccessory = React.memo(function LeadHeaderAccessory({
           still
         />
       </button>
-      {anchor && session ? (
+      {anchor && session && !computerAway ? (
         // A portal's clicks still bubble here in React, and the header acts on clicks.
         <span
           className="contents"
