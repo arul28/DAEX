@@ -730,7 +730,8 @@ describe("Antigravity chats", () => {
       await switchWaits();
       await service.updateSession({ sessionId: agent.id, ...plan });
       listArrives();
-      await expect(early).rejects.toThrow("more access");
+      // An expected answer to the agent, so it is no error report.
+      await expect(early).rejects.toMatchObject({ message: expect.stringContaining("more access"), adeExpected: "user" });
       expect(readPersistedChatState(other.id)).toMatchObject({ modelId: "antigravity/gemini-4-neon" });
     });
 

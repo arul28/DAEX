@@ -41008,7 +41008,8 @@ export function createAgentChatService(args: {
       stderrTail?: string | null;
     },
   ): void => {
-    if (managed.closed) return;
+    // A released warm-up has no row to reopen, and after a stop the database is closed.
+    if (managed.closed || managed.deleted || serviceDisposed) return;
 
     const resolvedTurnId = typeof args.turnId === "string" && args.turnId.trim().length
       ? args.turnId.trim()
@@ -106086,9 +106087,9 @@ export function createAgentChatService(args: {
     applyCodexCloudFullAccess(after);
     const clamp = ceiling ? permissionCeilingClamp(after, ceiling) : null;
     if (clamp) {
-      throw new Error(
+      throw markExpected(new Error(
         `An agent can't give a chat more access than "${permissionLevelLabel(clamp.level)}" (its own level or the chat's parent).`,
-      );
+      ), "user");
     }
   };
 

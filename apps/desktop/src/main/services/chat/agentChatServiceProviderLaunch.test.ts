@@ -4,6 +4,7 @@ import {
   claudeSdkCreateSessionCompat,
   claudeSdkSession,
   clearCursorCliModelsCache,
+  codexAppServerSpawns,
   createAcpRuntime,
   createAcpSessionPool,
   createDynamicPiModelDescriptor,
@@ -1041,5 +1042,28 @@ describe("Pi follows the chat's effort and names another provider's route", () =
       servedModel: "openrouter/claude-sonnet-5",
     }));
     service.forceDisposeAll();
+  });
+});
+
+describe("a new chat's warm start", () => {
+  it("writes nothing when the Codex app-server exits after the service stopped", async () => {
+    mockState.delayedCodexMethods.add("initialize");
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, sessionService } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    expect(await service.prewarmDraft({
+      sessionId: "11111111-2222-4333-8444-555555555556", laneId: "lane-1", provider: "codex", model: "gpt-5.4",
+    })).toMatchObject({ warming: true });
+    await vi.waitFor(() => expect(codexAppServerSpawns()).toHaveLength(1));
+    const appServer = vi.mocked(spawn).mock.results[codexAppServerSpawns()[0]!.callIndex]!.value as { on: ReturnType<typeof vi.fn> };
+    const exits = appServer.on.mock.calls.filter(([event]) => event === "exit");
+    expect(exits.length).toBeGreaterThan(0);
+
+    service.forceDisposeAll();
+    for (const [, listener] of exits) (listener as (code: number, signal: null) => void)(1, null);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // The database is closed by now, so a write would end the brain.
+    expect(sessionService.reopen).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
   });
 });
