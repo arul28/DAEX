@@ -28,7 +28,7 @@ const SESSION_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
 const REVOKE_DB_RETRY_DELAYS_MS = [50, 150] as const;
 
 // Initial admission hold for a session row (legacy rows minted before migration
-// 0156 have initial_hold_micros = 0 and fall back to reserved/provisional).
+// 0157 have initial_hold_micros = 0 and fall back to reserved/provisional).
 const SQL_INITIAL_HOLD =
   "case when initial_hold_micros > 0 then initial_hold_micros else max(reserved_cost_micros, provisional_cost_micros) end";
 
@@ -189,7 +189,7 @@ export async function persistSessionRevocation(
   db: D1Database,
   args: { interactionId: string; userId: string; day: string; revokedAtMs: number },
 ): Promise<boolean> {
-  // Legacy rows already settled before migration 0156 have `initial_hold_micros = 0`
+  // Legacy rows already settled before migration 0157 have `initial_hold_micros = 0`
   // and no recorded `settled_cost_micros`; release their residual hold without double-charging.
   const extraCharge = (revokedExpr: string): string => `case
     when initial_hold_micros > 0 then ${sqlRevokedShortfall(revokedExpr)}

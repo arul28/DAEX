@@ -615,7 +615,7 @@ describe("DAEX Voice account-directory routes", () => {
       expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
     }
 
-    // 6. Legacy pre-0156 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging,
+    // 6. Legacy pre-0157 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging,
     //    and a deploy-gap row (`settled_at = null, initial_hold_micros = 0`) repairs `initial_hold_micros` on /voice/usage.
     {
       const legacyEnv = await freshPaidEnv("user_legacy");
