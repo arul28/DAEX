@@ -322,6 +322,8 @@ struct BotScreen: View {
 
   private func textWakeKey(_ view: BotHomeView) -> TextWakeKey? {
     guard fixture == nil, view.kind == .cloud, let fleetKey = syncService.botChatFleetKey(view) else { return nil }
+    // A signed-out cloud computer cannot wake for a text; stop polling `/cloud/scout-texts`.
+    if syncService.cloudServerInstance(fleetKey: fleetKey)?.signedOut == true { return nil }
     return TextWakeKey(botId: botId, fleetKey: fleetKey, live: view.live, opened: state.openedHome == view.fleetKey)
   }
 

@@ -671,6 +671,12 @@ extension WorkSessionDestinationContent {
     // Resting DAEX Cloud chats read at rest and must never probe live provider
     // auth on a sleeping cloud computer (or on another focused machine).
     if savedCloudCopyAccountKey != nil { return nil }
+    // A chat opened on a machine that is no longer focused must resolve through
+    // the fleet connection for its own machine, never falling back to `syncService`.
+    if let contextMachineKey = personalChat ? personalChatMachineKey : chatContext?.machineKey,
+       contextMachineKey != syncService.focusedMachineKey {
+      return syncService.machineFleet?.connection(for: contextMachineKey)
+    }
     let remote = syncService.remoteChatConnection(for: sessionId)
     if remote == nil && syncService.isRemoteMachineChat(sessionId: sessionId) { return nil }
     return remote ?? syncService

@@ -6,7 +6,7 @@ import UIKit
 /// Which screen recorder, if any, this launch runs. Both draw the masked window
 /// on the main thread again and again while the person scrolls and types
 /// (Sentry's about once a second, waiting for an error; PostHog's after layout,
-/// through a hook on every view's `layoutSublayers`). So most launches run
+/// via its main run-loop observer). So most launches run
 /// neither. It is one draw, made before either SDK installs its recorder, and
 /// no launch runs both. Crash, hang and error reports do not depend on it.
 enum LaunchRecorder: String {
@@ -50,9 +50,9 @@ enum LaunchRecorder: String {
 /// Recording follows analytics: no configuration or `DO_NOT_TRACK=1` means
 /// no replay. Developer builds stay silent unless `ADE_POSTHOG_REPLAY_DEV=1`.
 /// Only launches `LaunchRecorder` picked get this far; in the others the SDK is
-/// never set up, so its layout hook is never installed and no flags are asked.
+/// never set up, so its run-loop observer is never installed and no flags are asked.
 /// Who is recorded is the project's call: recording is linked to the
-/// `session-replay-real-users` flag, false for ADE team accounts. The SDK is
+/// `session-replay-real-users` flag, false for DAEX team accounts. The SDK is
 /// set up with replay off and recording starts only after a `/flags` answer
 /// for the distinct id the product events use says true: the SDK's own start
 /// reads its disk cache, which can belong to an earlier identity, and would
@@ -139,7 +139,7 @@ enum SessionReplay {
     }
     sdk.reloadFeatureFlags { result in
       let errorsLoading = result.errorsLoading
-      DispatchQueue.main.async {
+      Task { @MainActor in
         let sdk = PostHogSDK.shared
         // An answer for an identity that has since changed decides nothing.
         guard sdk.getDistinctId() == requestedFor,
@@ -237,6 +237,8 @@ enum SessionReplay {
     // Nothing but replay.
     config.captureApplicationLifecycleEvents = false
     config.captureScreenViews = false
+    config.captureElementInteractions = false
+    config.captureSwiftUIElementInteractions = false
     config.capturePushNotificationSubscriptions = false
     config.capturePushNotificationOpened = false
     config.sendFeatureFlagEvent = false
@@ -249,15 +251,17 @@ enum SessionReplay {
     // profile while signed-out snapshots stay personless (`$process_person_profile: false`).
     // Its own `$identify` is dropped below (`ProductAnalytics` owns `$identify`).
     config.personProfiles = .identifiedOnly
-    // Flags are fetched for the linked recording condition only.
-    config.preloadFeatureFlags = true
+    // `startIfFlagAllows` explicitly loads flags via `reloadFeatureFlags`, so
+    // skip the automatic preload during `setup()` to avoid doubling `/flags` calls.
+    config.preloadFeatureFlags = false
 
     // Off at setup: `startIfFlagAllows` starts it once PostHog has answered.
     config.sessionReplay = false
     let replay = config.sessionReplayConfig
-    // posthog-ios 4.x always records session replay as masked screenshots;
-    // every text, input, image and system view is painted over before a frame
-    // leaves the device. Scale is relative to native pixels.
+    // posthog-ios 4.x always records session replay as screenshots; the three
+    // `maskAll*` flags below keep every text, input, image and sandboxed system
+    // view painted over before a frame leaves the device. Scale is relative to
+    // native pixels.
     replay.screenshotScale = 0.2
     replay.throttleDelay = 3
     replay.maskAllTextInputs = true
@@ -274,14 +278,18 @@ enum SessionReplay {
     let budget = ReplayWriteBudget()
     config.setBeforeSend { event in
       guard event.event == "$snapshot" else { return nil }
-      let isIdentified = ProductAnalytics.shared.currentDistinctId()?.hasPrefix("ade_user_") == true
+      // Check the snapshot's own distinctId rather than current live identity
+      // so a late touch batch flushed during sign-in/sign-out keeps its own
+      // person-profile marker.
+      let isIdentified = event.distinctId.hasPrefix("ade_user_")
       if isIdentified {
         event.properties.removeValue(forKey: "$process_person_profile")
       } else {
         event.properties["$process_person_profile"] = false
       }
       event.properties["$geoip_disable"] = true
-      guard let data = try? JSONSerialization.data(withJSONObject: event.properties),
+      guard JSONSerialization.isValidJSONObject(event.properties),
+            let data = try? JSONSerialization.data(withJSONObject: event.properties),
             budget.admit(bytes: data.count + event.distinctId.utf8.count + projectToken.utf8.count + 512)
       else { return nil }
       return event

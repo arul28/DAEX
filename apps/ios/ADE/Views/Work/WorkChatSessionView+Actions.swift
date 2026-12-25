@@ -203,8 +203,24 @@ extension WorkChatSessionView {
           olderHistoryEmptyPageChainLimitReached = true
           return
         }
-        olderHistoryEmptyPageChain = 0
-        olderHistoryEmptyPageChainLimitReached = false
+        if addedVisibleEntries {
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = false
+        } else if hiddenTimelineCount > 0 || result.hasMoreHistory {
+          // A buffered reveal that added no visible rows still counts toward
+          // the empty-page cap so hidden-only pages cannot loop indefinitely.
+          if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
+            olderHistoryEmptyPageChain += 1
+          } else {
+            olderHistoryTriggerArmed = false
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = true
+            return
+          }
+        } else {
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = false
+        }
         guard automatically,
               hiddenTimelineCount > 0 || result.hasMoreHistory
         else { return }

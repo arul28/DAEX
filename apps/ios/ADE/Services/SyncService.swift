@@ -6385,7 +6385,21 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private let keychain: KeychainService
   private let database: DatabaseService
   private let socketSessionDelegate: SyncSocketSessionDelegate
-  private let socketSession: URLSession
+  private var _socketSession: URLSession?
+  /// Lazily initialized so `SyncService.init` stays off the main-thread
+  /// `URLSession` cold-start path (`ADE-IOS-3D`) until the first WebSocket dial.
+  private var socketSession: URLSession {
+    if let existing = _socketSession { return existing }
+    let configuration = URLSessionConfiguration.default
+    configuration.waitsForConnectivity = false
+    let session = URLSession(
+      configuration: configuration,
+      delegate: socketSessionDelegate,
+      delegateQueue: nil
+    )
+    _socketSession = session
+    return session
+  }
   private let pathMonitor = NWPathMonitor()
   private let pathMonitorQueue = DispatchQueue(label: "com.ade.sync.network-path")
   private let tailnetDiscovery = SyncTailnetProbe()
@@ -9977,15 +9991,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   init(database: DatabaseService = DatabaseService(), keychain: KeychainService = KeychainService()) {
     self.keychain = keychain
     let socketSessionDelegate = SyncSocketSessionDelegate()
-    let socketSessionConfiguration = URLSessionConfiguration.default
-    socketSessionConfiguration.waitsForConnectivity = false
-    let socketSession = URLSession(
-      configuration: socketSessionConfiguration,
-      delegate: socketSessionDelegate,
-      delegateQueue: nil
-    )
     self.socketSessionDelegate = socketSessionDelegate
-    self.socketSession = socketSession
     self.database = database
     // This flag survives app updates and blocks auto-reconnect forever, so a
     // build that ever set it as FAILURE fallout leaves users opening the app on
@@ -10487,7 +10493,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     discoveryBrowser.stop()
     tailnetDiscovery.stop()
     pathMonitor.cancel()
-    socketSession.invalidateAndCancel()
+    _socketSession?.invalidateAndCancel()
     if let databaseObserver {
       NotificationCenter.default.removeObserver(databaseObserver)
     }
@@ -20796,11 +20802,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     guard !trimmedSessionId.isEmpty else { return }
     chatCommandScopeBySession[trimmedSessionId] = .bot(botId: botId)
     viewOwnedRemoteChatIds.insert(trimmedSessionId)
+    let previousKey = remoteMachineChatsBySession[trimmedSessionId]?.machineKey
     remoteMachineChatsBySession[trimmedSessionId] = SyncRemoteMachineChat(
       machineKey: homeFleetKey,
       projectId: "",
       rootPath: ""
     )
+    if previousKey != homeFleetKey {
+      objectWillChange.send()
+    }
   }
 
   /// The focused machine's link as a scout chat stream needs it; nil while
@@ -22575,11 +22585,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return catalog
     } catch {
       chatModelCatalogInFlight[cacheKey] = nil
-      if let cached = chatModelCatalogCache[cacheKey] {
-        return cached.catalog
-      }
-      if let cached = cachedChatModelCatalog(project: project) {
-        return cached
+      if !workModelPickerShouldStopRefresh(error) {
+        if let cached = chatModelCatalogCache[cacheKey] {
+          return cached.catalog
+        }
+        if let cached = cachedChatModelCatalog(project: project) {
+          return cached
+        }
       }
       throw error
     }

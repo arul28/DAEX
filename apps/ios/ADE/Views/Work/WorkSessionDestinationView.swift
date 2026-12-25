@@ -302,6 +302,9 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   /// is currently focused (`ADE-IOS-45`). Captured here so `SteadyView`
   /// invalidates whenever the open project or account-project scope changes.
   var modelPickerCatalogProject: SyncCatalogProject? = nil
+  /// True for a focused-machine bot/scout chat while an account project tab is
+  /// active so `SteadyView` invalidates whenever `isAccountProjectScope` flips.
+  var modelPickerUsesPersonalScope: Bool = false
 
   var isCloudFleetKey: Bool
   var cloudAccountMachineKey: String?
@@ -508,6 +511,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     if syncService.supportsPrChatWatch { caps |= 1 << 43 }
 
     let isFocusedModelPickerHost = savedCloudCopyAccountKey == nil
+      && !isRemoteMachineChat
       && remoteConnection == nil
       && !syncService.isRemoteMachineChat(sessionId: sessionId)
     let modelPickerCatalogProject = workModelPickerCatalogProject(
@@ -520,6 +524,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       isActiveProject: { syncService.isActiveProject(id: $0, rootPath: $1) }
     )
 
+    let botChatActive = syncService.botChatId(for: sessionId) != nil
     return WorkSessionDestinationSyncInputs(
       focusedMachineKey: focusedMachineKey,
       isActiveProjectForContext: isActiveProjectForContext,
@@ -529,7 +534,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       isOtherCheckoutChatOfOpenProject: isOtherCheckoutChatOfOpenProject,
       chatMachineName: syncService.chatMachineName(sessionId: sessionId),
       threadKey: threadKey,
-      botChatActive: syncService.botChatId(for: sessionId) != nil,
+      botChatActive: botChatActive,
       connectionIsConnected: syncService.connectionState == .connected,
       hostReachable: syncService.chatHostHasLink(sessionId: sessionId),
       showsHostLive: showsHostLive,
@@ -544,6 +549,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       remoteChatConnectionId: remoteConnection.map(ObjectIdentifier.init),
       hostDisplayName: remoteConnection?.hostName ?? syncService.hostName,
       modelPickerCatalogProject: modelPickerCatalogProject,
+      modelPickerUsesPersonalScope: botChatActive && syncService.isAccountProjectScope,
       isCloudFleetKey: isCloudFleetKey,
       cloudAccountMachineKey: isCloudFleetKey
         ? sessionCloudMachineKey.flatMap { syncService.cloudAccountMachineKey(fleetKey: $0) }
@@ -4908,6 +4914,7 @@ struct WorkSessionDestinationContent: View {
     chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
     chatView.modelPickerCatalogProject = syncInputs.modelPickerCatalogProject
+    chatView.modelPickerUsesPersonalScope = syncInputs.modelPickerUsesPersonalScope
     chatView.sendBlockedReason = cloudNewComputerBlockedReason ?? importedCopyBlockedReason ?? unreadCloudChatNotice
     chatView.cloudLaneState = sessionCloudLaneState
     chatView.scoutTextedAt = syncInputs.scoutTextedAt

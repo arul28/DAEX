@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import ADE
 
@@ -509,6 +510,114 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
       ),
       "\(Brand.cloudName) couldn't do that right now."
     )
+
+    // App Store Guideline 3.1.1: in-chat `cloud_disk_limit` cards must strip paid-plan upsell copy on iPhone.
+    let diskLimitSentence = "Your cloud computers are at the Free plan's disk limit. Free up space on this one, or delete a lane you don't use. Paid plans have no such limit."
+    let expectedSanitized = "Your cloud computers are at the Free plan's disk limit. Free up space on this one, or delete a lane you don't use."
+    let limitJson = """
+    {
+      "cardId": "cloud-disk-limit:1",
+      "variant": "cloud_disk_limit",
+      "state": "terminal",
+      "title": "\(Brand.name) couldn't grow this computer's disk",
+      "subtitle": "\(diskLimitSentence)",
+      "rows": [{"key": "ask", "icon": "fail", "text": "Asked \(Brand.cloudName) for a 80 GB disk"}],
+      "fallbackText": "\(Brand.name) couldn't grow this computer's disk: \(diskLimitSentence)"
+    }
+    """
+    let decodedPayload = try JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(limitJson.utf8))
+    let mappedCard = makeWorkAdeCardModel(from: decodedPayload)
+    XCTAssertEqual(mappedCard.subtitle, expectedSanitized)
+    XCTAssertFalse(mappedCard.fallbackText.localizedCaseInsensitiveContains("paid plan"))
+    XCTAssertTrue(mappedCard.fallbackText.contains(expectedSanitized))
+    XCTAssertFalse(workAdeCardCollapsedSummary(mappedCard).localizedCaseInsensitiveContains("paid plan"))
+
+    let dictPayload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(limitJson.utf8)) as? [String: Any])
+    let parsedCard = workAdeCardModel(
+      from: dictPayload,
+      sessionId: "sess-1",
+      timestamp: "2026-12-25T10:00:00Z",
+      sequence: 1,
+      turnId: "turn-1"
+    )
+    XCTAssertEqual(parsedCard.subtitle, expectedSanitized)
+    XCTAssertFalse(parsedCard.fallbackText.localizedCaseInsensitiveContains("paid plan"))
+
+    // Fully stripped failed-grow subtitle uses a neutral fallback (never revives the old "growing" subtitle on merge),
+    // and the agent's own `ask` row detail (e.g. "Xcode upgrade") is preserved.
+    let growingCard = workAdeCardModel(
+      from: [
+        "cardId": "cloud-disk-grow:1",
+        "variant": "cloud_disk_grow",
+        "state": "live",
+        "title": "Growing this computer's disk",
+        "subtitle": "64 GB → 80 GB · your work and agents are safe",
+        "rows": [["key": "ask", "icon": "pass", "text": "Asked \(Brand.cloudName) for a 80 GB disk", "detail": "Need room for the Xcode upgrade"]],
+        "fallbackText": "Growing disk",
+      ],
+      sessionId: "sess-1",
+      timestamp: "2026-12-25T10:00:00Z",
+      sequence: 2,
+      turnId: "turn-1"
+    )
+    XCTAssertEqual(growingCard.rows.first?.detail, "Need room for the Xcode upgrade")
+    let failedCard = workAdeCardModel(
+      from: [
+        "cardId": "cloud-disk-grow:1",
+        "variant": "cloud_disk_grow",
+        "state": "terminal",
+        "title": "The disk didn't grow",
+        "subtitle": "Move to Plus for more disk.",
+        "rows": [["key": "ask", "icon": "fail", "text": "Asked \(Brand.cloudName) for a 80 GB disk"]],
+        "fallbackText": "Move to Plus for more disk.",
+      ],
+      sessionId: "sess-1",
+      timestamp: "2026-12-25T10:00:05Z",
+      sequence: 3,
+      turnId: "turn-1"
+    )
+    let mergedCard = growingCard.merging(failedCard)
+    XCTAssertEqual(mergedCard.subtitle, "\(Brand.cloudName) couldn't do that right now.")
+    XCTAssertFalse(mergedCard.fallbackText.localizedCaseInsensitiveContains("move to plus"))
+
+    // `disk_full` chat failures also strip paid-plan upsell copy on iPhone.
+    let diskFailure = workPresentedChatFailure(
+      message: diskLimitSentence,
+      detail: nil,
+      errorInfo: .object([
+        "code": .string("disk_full"),
+        "presentation": .object([
+          "title": .string("Not enough storage"),
+          "body": .string(diskLimitSentence),
+          "nextAction": .string("Free up space, then retry."),
+        ]),
+      ])
+    )
+    XCTAssertEqual(diskFailure.body, expectedSanitized)
+    XCTAssertFalse(diskFailure.body.localizedCaseInsensitiveContains("paid plan"))
+  }
+
+  @MainActor
+  func testSetBotChatScopePublishesOnlyOnFleetKeyChangeAndTextWakeMatchesSavedAndLiveKeys() {
+    let sync = SyncService(database: DatabaseService(), keychain: KeychainService())
+    var publishCount = 0
+    let cancellable = sync.objectWillChange.sink { _ in publishCount += 1 }
+    defer { cancellable.cancel() }
+
+    let savedKey = sync.cloudSavedFleetKey(accountMachineKey: "acct-scout-1")
+    sync.setBotChatScope(sessionId: "bot-chat-1", botId: "bot-1", homeFleetKey: savedKey)
+    XCTAssertEqual(publishCount, 1)
+    // Repeat write with the same fleet key must not spam `objectWillChange`.
+    sync.setBotChatScope(sessionId: "bot-chat-1", botId: "bot-1", homeFleetKey: savedKey)
+    XCTAssertEqual(publishCount, 1)
+    // Resolving from `cloud-saved:<key>` to a live `device:<id>` must publish once.
+    sync.setBotChatScope(sessionId: "bot-chat-1", botId: "bot-1", homeFleetKey: "device:scout-live-1")
+    XCTAssertEqual(publishCount, 2)
+
+    let now = Date()
+    sync.scoutTextWake = ScoutTextWake(botId: "bot-1", fleetKey: savedKey, textedAt: now, since: now)
+    XCTAssertTrue(sync.scoutTextWakeMatches(fleetKey: savedKey))
+    XCTAssertFalse(sync.scoutTextWakeMatches(fleetKey: sync.cloudSavedFleetKey(accountMachineKey: "acct-other")))
   }
 }
 
