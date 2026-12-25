@@ -606,17 +606,48 @@ describe("one-shot chat event delivery", () => {
     expect(truncatedShaWait.status).toBe("waiting");
     expect(truncatedShaWait.warning).toMatch(/1,000 workflow runs/i);
 
-    // Reconcile avoids false truncation warning when 1,000 fetched runs already reach back past wait.createdAt.
+    // Reconcile avoids false truncation warning when 1,000 fetched runs already reach back past wait.createdAt,
+    // and filename fallback does not inherit truncation warnings from a repo-wide listing when the file listing was complete.
     registry.dispose();
     const olderCreatedAt = new Date(Date.now() - 3_600_000).toISOString();
     registry = createChatEventWaitRegistry({
       db, projectId: "project", logger, changed() {}, deliver,
-      recoverWorkflowRuns: async () => ({ runs: [], truncated: true, oldestCreatedAt: olderCreatedAt }),
+      recoverWorkflowRuns: async (_repo, q) => q.skipWorkflowFileQuery
+        ? { runs: [], truncated: true, oldestCreatedAt: new Date(Date.now() + 60_000).toISOString() }
+        : { runs: [], truncated: q.workflow ? false : true, oldestCreatedAt: olderCreatedAt, narrowedByWorkflowFile: Boolean(q.workflow) },
     });
     registry.start(null);
     const nonTruncatedWait = await registry.arm({ sessionId: "chat12", event: "github.workflow_run_completed", branch: "main" }, { repo });
+    const filenameWait = await registry.arm({ sessionId: "chat12", event: "github.workflow_run_completed", workflow: "deploy.yml", branch: "main" }, { repo });
     await registry.reconcile(repo, "cursor-2");
-    expect(registry.list({ sessionId: "chat12" })[0]?.id).toBe(nonTruncatedWait.id);
-    expect(registry.list({ sessionId: "chat12" })[0]?.warning).toBeUndefined();
+    expect(registry.list({ sessionId: "chat12" }).find(w => w.id === nonTruncatedWait.id)?.warning).toBeUndefined();
+    expect(registry.list({ sessionId: "chat12" }).find(w => w.id === filenameWait.id)?.warning).toBeUndefined();
+
+    // Unmatched overdue SHA lookup returns expired synchronously; overlapping in-flight SHA grace never busy-spins.
+    let resolveOverdue!: (v: { runs: never[] }) => void;
+    const overduePromise = registry.arm(
+      { sessionId: "chat13", event: "github.workflow_run_completed", sha: fullSha, timeoutSeconds: 1 },
+      { repo, readWorkflowRuns: () => new Promise(r => { resolveOverdue = r; }) },
+    );
+    await vi.advanceTimersByTimeAsync(1_200);
+    resolveOverdue({ runs: [] });
+    expect((await overduePromise).status).toBe("expired");
+
+    let resolveHung1!: (v: { runs: never[] }) => void;
+    let resolveHung2!: (v: { runs: never[] }) => void;
+    const hung1 = registry.arm(
+      { sessionId: "chat14", event: "github.workflow_run_completed", sha: fullSha, prompt: "h1", timeoutSeconds: 1 },
+      { repo, readWorkflowRuns: () => new Promise(r => { resolveHung1 = r; }) },
+    );
+    const hung2 = registry.arm(
+      { sessionId: "chat14", event: "github.workflow_run_completed", sha: fullSha, prompt: "h2", timeoutSeconds: 30 },
+      { repo, readWorkflowRuns: () => new Promise(r => { resolveHung2 = r; }) },
+    );
+    await vi.advanceTimersByTimeAsync(122_000);
+    expect(registry.list({ sessionId: "chat14", includeHistory: true }).find(w => w.prompt === "h1")?.status).toBe("expired");
+    expect(registry.list({ sessionId: "chat14", includeHistory: true }).find(w => w.prompt === "h2")?.status).toBe("waiting");
+    resolveHung1({ runs: [] });
+    resolveHung2({ runs: [] });
+    await Promise.all([hung1, hung2]);
   });
 });

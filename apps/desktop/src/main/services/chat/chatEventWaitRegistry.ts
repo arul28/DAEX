@@ -254,19 +254,27 @@ export function createChatEventWaitRegistry(deps: {
     urgent = false;
     checkForResume();
     // A new short wait can expire before the catch-up window ends.
+    const nowMs = Date.now();
+    const activeGraces = [...initialReadInFlight.entries()].filter(([, until]) => until > nowMs);
+    const catchUpSinceIso = new Date(catchUpSince).toISOString();
+    const catchUpUntilIso = new Date(catchUpUntil).toISOString();
     let wake: Wake | undefined | null;
     try {
-      if (initialReadInFlight.size > 0) {
-        const inFlightIds = [...initialReadInFlight.keys()];
-        const placeholders = inFlightIds.map(() => "?").join(",");
-        const nowIso = new Date(Date.now()).toISOString();
-        const graceIso = new Date(Math.min(...initialReadInFlight.values())).toISOString();
+      if (activeGraces.length > 0) {
+        const nowIso = new Date(nowMs).toISOString();
+        const graceClauses: string[] = [];
+        const graceParams: string[] = [];
+        for (const [id, until] of activeGraces) {
+          const untilIso = new Date(until).toISOString();
+          graceClauses.push("when status='waiting' and id=? and expires_at<=? then max(?, case when expires_at<=? then ? else ? end)");
+          graceParams.push(id, nowIso, untilIso, catchUpSinceIso, catchUpUntilIso, untilIso);
+        }
         wake = db.get<Wake>(
-          `select min(case when status='waiting' and id in (${placeholders}) and expires_at<=? then ? when status='waiting' and expires_at<=? then ? else expires_at end) expiry,
+          `select min(case ${graceClauses.join(" ")} when status='waiting' and expires_at<=? then ? else expires_at end) expiry,
             max(status='ready') ready,
             min(case when status='delivering' then updated_at end) recovery
             from chat_event_waits where project_id=? and status in ${active}`,
-          [...inFlightIds, nowIso, graceIso, new Date(catchUpSince).toISOString(), new Date(catchUpUntil).toISOString(), projectId],
+          [...graceParams, catchUpSinceIso, catchUpUntilIso, projectId],
         );
       } else {
         wake = db.get<Wake>(
@@ -274,7 +282,7 @@ export function createChatEventWaitRegistry(deps: {
             max(status='ready') ready,
             min(case when status='delivering' then updated_at end) recovery
             from chat_event_waits where project_id=? and status in ${active}`,
-          [new Date(catchUpSince).toISOString(), new Date(catchUpUntil).toISOString(), projectId],
+          [catchUpSinceIso, catchUpUntilIso, projectId],
         );
       }
     } catch (error) {
@@ -318,7 +326,10 @@ export function createChatEventWaitRegistry(deps: {
         if (wait.status === "waiting") {
           const expiry = Date.parse(wait.expiresAt);
           const inFlightGraceUntil = initialReadInFlight.get(wait.id);
-          if (inFlightGraceUntil && now < inFlightGraceUntil) continue;
+          if (inFlightGraceUntil) {
+            if (now < inFlightGraceUntil) continue;
+            initialReadInFlight.delete(wait.id);
+          }
           if (now < catchUpUntil && expiry <= catchUpSince) continue;
           if (githubDrains && wait.event.startsWith("github.") && expiry <= now) {
             beginCatchUp();
@@ -903,13 +914,13 @@ export function createChatEventWaitRegistry(deps: {
           return false;
         };
         try {
-          let readResult = unpackWorkflowRunResult(await owner.readWorkflowRuns!({ sha, branch, workflow }));
-          let matched = tryMatchShaSnapshots(readResult.runs);
-          if (!matched && readResult.narrowedByWorkflowFile) {
-            readResult = unpackWorkflowRunResult(await owner.readWorkflowRuns!({ sha, branch, workflow, skipWorkflowFileQuery: true }));
-            matched = tryMatchShaSnapshots(readResult.runs);
+          const firstResult = unpackWorkflowRunResult(await owner.readWorkflowRuns!({ sha, branch, workflow }));
+          let matched = tryMatchShaSnapshots(firstResult.runs);
+          if (!matched && firstResult.narrowedByWorkflowFile) {
+            const fallbackResult = unpackWorkflowRunResult(await owner.readWorkflowRuns!({ sha, branch, workflow, skipWorkflowFileQuery: true }));
+            matched = tryMatchShaSnapshots(fallbackResult.runs);
           }
-          if (!matched && mayHaveMissedTruncatedRun(wait, readResult.truncated, readResult.oldestCreatedAt)) {
+          if (!matched && mayHaveMissedTruncatedRun(wait, firstResult.truncated, firstResult.oldestCreatedAt)) {
             const current = read(wait.id);
             if (current?.status === "waiting") {
               change(current, {
@@ -932,6 +943,15 @@ export function createChatEventWaitRegistry(deps: {
           });
         } finally {
           initialReadInFlight.delete(wait.id);
+          const current = read(wait.id);
+          if (current?.status === "waiting") {
+            const finishedMs = Date.now();
+            const expiry = Date.parse(current.expiresAt);
+            const protectedByCatchUp = (finishedMs < catchUpUntil && expiry <= catchUpSince) || (githubDrains > 0 && expiry <= finishedMs);
+            if (expiry <= finishedMs && !protectedByCatchUp) {
+              change(current, { ...current, status: "expired" });
+            }
+          }
           schedule(true);
         }
       }
@@ -948,6 +968,7 @@ export function createChatEventWaitRegistry(deps: {
     if (wait.status !== "waiting" && wait.status !== "ready") throw new Error("This wait has already started or ended.");
     const cancelled = { ...wait, status: "cancelled" as const };
     if (!change(wait, cancelled)) throw new Error("This wait changed. Refresh and try again.");
+    initialReadInFlight.delete(id);
     schedule();
     return cancelled;
   };
@@ -1103,11 +1124,12 @@ export function createChatEventWaitRegistry(deps: {
               }
               return unmatched;
             };
-            let unmatched = applyReconcileSnapshots(group.waits, readResult.runs);
-            if (unmatched.length > 0 && readResult.narrowedByWorkflowFile) {
+            const firstResult = readResult;
+            let unmatched = applyReconcileSnapshots(group.waits, firstResult.runs);
+            if (unmatched.length > 0 && firstResult.narrowedByWorkflowFile) {
               try {
-                readResult = unpackWorkflowRunResult(await deps.recoverWorkflowRuns(repo, { ...query, skipWorkflowFileQuery: true }));
-                unmatched = applyReconcileSnapshots(unmatched, readResult.runs);
+                const fallbackResult = unpackWorkflowRunResult(await deps.recoverWorkflowRuns(repo, { ...query, skipWorkflowFileQuery: true }));
+                unmatched = applyReconcileSnapshots(unmatched, fallbackResult.runs);
               } catch (error) {
                 failedKeys.add(groupKey);
                 workflowCause = error;
@@ -1115,7 +1137,7 @@ export function createChatEventWaitRegistry(deps: {
               }
             }
             for (const wait of unmatched) {
-              if (mayHaveMissedTruncatedRun(wait, readResult.truncated, readResult.oldestCreatedAt)) {
+              if (mayHaveMissedTruncatedRun(wait, firstResult.truncated, firstResult.oldestCreatedAt)) {
                 const latest = read(wait.id);
                 if (latest?.status === "waiting") {
                   change(latest, {
