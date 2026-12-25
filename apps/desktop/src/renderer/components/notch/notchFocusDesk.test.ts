@@ -176,7 +176,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
     expect(baselineArea.desk.size).toBe(0);
     expect(baselineArea.atRest.size).toBe(0);
-    expect(memory.observe("local", bothRunning, baselineArea, true).entered).toEqual([]);
+    expect(memory.observe("local", bothRunning, baselineArea, true, NOW_MS).entered).toEqual([]);
 
     // First member finishes while sibling is still working -> group folds into Working:
     // no premature Done alert on `desk`, yet `atRest` already records `grp-done` as resting.
@@ -191,7 +191,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     expect(foldedArea.desk.has("grp-done")).toBe(false);
     expect(foldedArea.atRest.has("grp-done")).toBe(true);
     expect(foldedArea.atRest.has("grp-running")).toBe(false);
-    expect(memory.observe("local", foldedSessions, foldedArea, false).entered).toEqual([]);
+    expect(memory.observe("local", foldedSessions, foldedArea, false, NOW_MS + 1_000).entered).toEqual([]);
 
     // Sibling finishes -> group unfolds and both emit Done once.
     const bothDone = [memberDone, makeSession({ ...memberRunning, runtimeState: "idle" })];
@@ -204,7 +204,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
     expect(unfoldedArea.desk.has("grp-done")).toBe(true);
     expect(unfoldedArea.desk.has("grp-running")).toBe(true);
-    const change = memory.observe("local", bothDone, unfoldedArea, false);
+    const change = memory.observe("local", bothDone, unfoldedArea, false, NOW_MS + 2_000);
     expect(change.entered.map((entry) => entry.session.id).sort()).toEqual(["grp-done", "grp-running"]);
 
     // If a pinned lane holds a live member of the same busy group, the group stays unfolded on the desk.
@@ -248,7 +248,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       nowMs: NOW_MS,
     });
     expect(initialArea.desk.has("gamma-a")).toBe(true);
-    expect(memory.observe("local", [memberA, memberBIdle], initialArea, true).entered).toEqual([]);
+    expect(memory.observe("local", [memberA, memberBIdle], initialArea, true, NOW_MS).entered).toEqual([]);
 
     // Sibling B starts a new turn -> group folds; A stays in `atRest` so its mark is preserved.
     const workingArea = focusDesk({
@@ -261,7 +261,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     expect(workingArea.desk.has("gamma-a")).toBe(false);
     expect(workingArea.atRest.has("gamma-a")).toBe(true);
     expect(workingArea.atRest.has("gamma-b")).toBe(false);
-    const duringFold = memory.observe("local", [memberA, memberBRunning], workingArea, false);
+    const duringFold = memory.observe("local", [memberA, memberBRunning], workingArea, false, NOW_MS + 1_000);
     expect(duringFold.entered).toEqual([]);
     expect(duringFold.left).toEqual(["gamma-b"]);
 
@@ -273,7 +273,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       launching: new Map(),
       nowMs: NOW_MS + 2_000,
     });
-    const afterUnfold = memory.observe("local", [memberA, memberBIdle], doneAgainArea, false);
+    const afterUnfold = memory.observe("local", [memberA, memberBIdle], doneAgainArea, false, NOW_MS + 2_000);
     expect(afterUnfold.entered.map((entry) => entry.session.id)).toEqual(["gamma-b"]);
   });
 
