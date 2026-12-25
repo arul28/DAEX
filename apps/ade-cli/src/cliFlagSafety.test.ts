@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCliPlan, CliUsageError, parseCliArgs } from "./cli";
+import { chatIdForLookup } from "./cliChatLocate";
 import { runBrainUpdateCommand } from "./commands/brainUpdate";
 
 /**
@@ -96,9 +97,13 @@ describe("chat text from a file", () => {
   it.each([
     [["--", "Fix", "the", "--prompt", "flag"], "Fix the --prompt flag"],
     [["run", "git", "checkout", "--", "a.txt"], "run git checkout -- a.txt"],
+    [["--", "Use", "--personal", "--session", "session-2"], "Use --personal --session session-2"],
   ])("sends words after -- as typed: %j", (words, text) => {
     for (const personal of [[], ["--personal"]]) {
-      expect(firstCall("chat", "send", "session-1", ...personal, ...words)).toMatchObject({ sessionId: "session-1", text });
+      const argv = ["chat", "send", "session-1", ...personal, ...words];
+      expect(firstCall(...argv)).toMatchObject({ sessionId: "session-1", text });
+      // The search on other machines looks for the same chat.
+      expect(chatIdForLookup(parseCliArgs(argv))).toBe("session-1");
     }
   });
 });

@@ -14382,9 +14382,10 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   const provider = requireChatProvider(selected.provider) ?? "codex";
   const launchId = launchIdFlag == null ? randomUUID() : requireCliUuid(launchIdFlag, "--launch-id");
   const laneId = laneIdFlag == null ? randomUUID() : requireCliUuid(laneIdFlag, "--lane-id");
-  if (findChatTextFlag(args, promptTail) === null && promptTail && standalonePositionals([...args]).length) {
-    throw new CliUsageError("Put the whole prompt after --, or in quotes before it, not in both places.");
-  }
+  const strayWord = findChatTextFlag(args, promptTail) === null && promptTail
+    ? standalonePositionals([...args]).find((word) => word.trim())
+    : undefined;
+  if (strayWord) throw new CliUsageError(`Put the whole prompt after --, not only a part of it (got "${strayWord}" before it).`);
   const explicitPrompt = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt", "--text", "--message"])
     ?? readValue(args, ["--prompt", "--text", "--message"]);
   // Read before the prompt falls back to the leftover words. The launch keeps
@@ -14987,8 +14988,11 @@ export function limitChatRows(rows: JsonObject[], limit?: number): JsonObject[] 
 
 function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   const sub = firstPositional(args) ?? "list";
+  // Words after `--` are text, never flags, so they come off before any flag is read:
+  // `chat group -- --clear` names a group "--clear"; `chat side s1 -- Why --end?` asks.
+  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) ? takeArgsAfterTerminator(args) : null;
   if (readFlag(args, ["--personal"])) {
-    return buildPersonalChatPlan(sub, args);
+    return buildPersonalChatPlan(sub, args, literalWords);
   }
   if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
   if (sub === "wait-event" || sub === "event-waits") {
@@ -15006,7 +15010,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // brain; without this they would register the scratch folder as a project
   // and report to a chat that does not exist there.
   if (CHAT_SELF_REPORT_SUBCOMMANDS.has(sub) && process.env.ADE_CHAT_SCOPE?.trim() === "personal") {
-    return buildPersonalChatPlan(sub, args);
+    return buildPersonalChatPlan(sub, args, literalWords);
   }
   if (sub === "actions")
     return {
@@ -15105,9 +15109,6 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // `fallback show|set|clear [session]`: the verb comes first, then the session.
   const fallbackSub = sub === "fallback" || sub === "fallback-chain";
   const dryRun = (sub === "delete" || sub === "rm") && readDeletePreview(args);
-  // Words after `--` are text, never flags, so they come off before any flag is read:
-  // `chat group -- --clear` names a group "--clear"; `chat side s1 -- Why --end?` asks.
-  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) ? takeArgsAfterTerminator(args) : null;
   const explicitSessionId = readValue(args, ["--session", "--session-id"]);
   const sessionId =
     explicitSessionId ??
@@ -17721,8 +17722,7 @@ function buildPersonalSelfReportPlan(
   };
 }
 
-function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
-  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) ? takeArgsAfterTerminator(args) : null;
+function buildPersonalChatPlan(sub: string, args: string[], literalWords: readonly string[] | null = null): CliPlan {
   const laneId = readLaneId(args);
   if (laneId) {
     throw new CliUsageError("--personal cannot be combined with --lane.");
