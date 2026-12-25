@@ -86,9 +86,12 @@ export function reasonToKeepAll({
   const releaseVariable = RELEASE_ENV.find((name) => env[name] && env[name] !== "false" && env[name] !== "0");
   if (releaseVariable) return `${releaseVariable} is set (CI and release jobs keep every package)`;
   if (env.DAEX_KEEP_ALL_AGENT_BINARIES === "1") return "DAEX_KEEP_ALL_AGENT_BINARIES=1";
-  // npm reads these names in any case.
-  const npmVariable = Object.keys(env).find((name) => /^npm_config_(?:os|cpu|libc)$/i.test(name) && env[name]);
-  if (npmVariable) return `${npmVariable} is set (npm installs for another platform)`;
+  // npm reads these names in any case, and sets them for the scripts it runs:
+  // `npm run setup -- --dry-run` arrives here as one, not as an argument.
+  const npmVariable = Object.keys(env).find((name) => (
+    /^npm_config_(?:os|cpu|libc|dry_run|package_lock_only)$/i.test(name) && env[name] && env[name] !== "false"
+  ));
+  if (npmVariable) return `${npmVariable} is set (npm installs nothing here, or for another platform)`;
   return null;
 }
 
@@ -130,7 +133,7 @@ function sameBytes(left, right) {
   const buffers = [Buffer.allocUnsafe(size), Buffer.allocUnsafe(size)];
   const files = [];
   try {
-    files.push(fs.openSync(left, "r"), fs.openSync(right, "r"));
+    for (const file of [left, right]) files.push(fs.openSync(file, "r"));
     for (;;) {
       const [a, b] = files.map((file, index) => buffers[index].subarray(0, readFully(file, buffers[index])));
       if (!a.equals(b)) return false;
@@ -191,6 +194,12 @@ function linkShared(fromModules, toModules) {
       const [a, b] = [source, target].map((file) => fs.lstatSync(file, { throwIfNoEntry: false }));
       if (!b?.isFile() || a.size < LINK_MIN_BYTES || a.size !== b.size || a.mode !== b.mode || a.uid !== b.uid) continue;
       if (a.dev !== b.dev || a.ino === b.ino || !sameBytes(source, target)) continue;
+      // An npm install running at the same time may have replaced either file.
+      const unchanged = [[source, a], [target, b]].every(([file, before]) => {
+        const now = fs.lstatSync(file, { throwIfNoEntry: false });
+        return now?.ino === before.ino && now.mtimeMs === before.mtimeMs && now.size === before.size;
+      });
+      if (!unchanged) continue;
       if (!hardLinkOver(source, target)) return linked;
       linked += 1;
     }

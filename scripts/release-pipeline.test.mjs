@@ -1178,6 +1178,8 @@ test("only a dev install on glibc Linux x64 drops agent CLI builds, and never th
     { env: { ADE_RELEASE_TAG: "v1.2.3" } },
     { env: { ADE_PACKAGE_CHANNEL: "beta" } },
     { env: { NPM_CONFIG_LIBC: "musl" } },
+    { env: { npm_config_dry_run: "true" } },
+    { env: { npm_config_package_lock_only: "true" } },
   ]) assert.notEqual(reasonToKeepAll({ ...dev, ...change }), null, JSON.stringify(change));
 
   const repoRoot = tempDir("ade-slim-");
@@ -1203,4 +1205,17 @@ test("only a dev install on glibc Linux x64 drops agent CLI builds, and never th
   install("@opencode/cli-linux-x64", "glibc");
   assert.deepEqual(run(), [`apps/desktop: ${unused}`]);
   assert.equal(fs.existsSync(path.join(desktop, "@opencode", "cli-linux-x64", "bin", "opencode")), true);
+
+  // With its own modules, the CLI shares a large binary only when it is the same.
+  const cli = path.join(repoRoot, "apps", "ade-cli", "node_modules");
+  fs.unlinkSync(cli);
+  install("@opencode/cli-linux-x64", Buffer.alloc(5 * 1024 * 1024, 1));
+  fs.cpSync(desktop, cli, { recursive: true });
+  const [ours, theirs] = [desktop, cli].map((root) => path.join(root, "@opencode", "cli-linux-x64", "bin", "opencode"));
+  const link = () => slimDevNodeModules({ repoRoot, host: dev, log: () => {} }).linked;
+  fs.writeFileSync(theirs, Buffer.alloc(5 * 1024 * 1024, 2));
+  assert.equal(link(), 0);
+  fs.copyFileSync(ours, theirs);
+  assert.equal(link(), 1);
+  assert.equal(fs.statSync(ours).ino, fs.statSync(theirs).ino);
 });
