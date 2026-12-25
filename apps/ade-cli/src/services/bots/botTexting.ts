@@ -251,7 +251,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
   const runId = deps.runId ?? PROCESS_RUN;
-  let releasing = false;
+  let releasing: Promise<void> | null = null;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
   let sendFailed: string | null = null;
@@ -551,13 +551,24 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
+  /** The open question that keeps the chat from taking a message, else null. */
+  const blockingRequest = (host: BotTextingHost): PendingInputRequest | null => {
+    const request = openRequest(host);
+    return request && request.blocking !== false ? request : null;
+  };
+
+  /** The chat takes no message until `request` is answered: ask it (if it wasn't), and send this one after. */
+  const holdBehind = async (botId: BotId, event: TextEvent, request: PendingInputRequest): Promise<void> => {
+    state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
+    save();
+    if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
+  };
+
   /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
-  const releaseHeld = async (botId: BotId): Promise<void> => {
-    if (releasing || !state.held.length) return;
-    releasing = true;
+  const sendHeld = async (botId: BotId): Promise<void> => {
     try {
       const host = await deps.host(botId);
-      while (state.held.length && !openRequest(host)) {
+      while (state.botId === botId && state.held.length && !blockingRequest(host)) {
         const next = state.held[0]!;
         try {
           await deliver(host, next);
@@ -572,9 +583,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
     } catch (error) {
       logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
-    } finally {
-      releasing = false;
     }
+  };
+
+  /** One at a time. A caller waits for the one under way, then sends what that one had to leave. */
+  const releaseHeld = async (botId: BotId): Promise<void> => {
+    while (releasing) await releasing;
+    if (!state.held.length) return;
+    releasing = sendHeld(botId).finally(() => { releasing = null; });
+    await releasing;
   };
 
   const handle = async (botId: BotId, event: CloudScoutTextEvent): Promise<void> => {
@@ -606,14 +623,18 @@ export function createBotTexting(deps: BotTextingDeps) {
         }
         state.asked = null;
       } else if (request.blocking !== false) {
-        // The chat takes no message until this is answered: ask it (if it wasn't), and send this after.
-        state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
-        save();
-        if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
+        await holdBehind(botId, event, request);
         return;
       }
     }
     await releaseHeld(botId);
+    // An older text made the scout ask meanwhile: this one waits behind that question too.
+    // (A card a restart left open is still there, and this message closes it.)
+    const asked = blockingRequest(host);
+    if (asked && (!request || pendingInputItemId(asked) !== pendingInputItemId(request))) {
+      await holdBehind(botId, event, asked);
+      return;
+    }
     await deliver(host, event);
   };
 

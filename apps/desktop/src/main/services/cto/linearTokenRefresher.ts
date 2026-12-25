@@ -1,4 +1,5 @@
 import type { Logger } from "../logging/logger";
+import { getErrorMessage } from "../shared/utils";
 import type { LinearAccountCredential, LinearAccountSync } from "./linearAccountSync";
 import {
   LinearOAuthRefreshLockTimeoutError,
@@ -73,10 +74,18 @@ export function createLinearTokenRefresher(args: {
         clientId: client.clientId,
       };
       await store.waitUntilWritable();
-      store.saveRenewed(renewed);
-      // The owner publishes each turn before the lock opens, so a sibling
-      // process here (or another machine) reads it instead of exchanging.
-      if (options.publish) await accountSync.publishNow(renewed);
+      try {
+        store.saveRenewed(renewed);
+      } catch (error: unknown) {
+        args.logger?.warn("linear_sync.oauth_refresh_save_failed", { error: getErrorMessage(error) });
+        throw error;
+      } finally {
+        // The owner publishes each turn before the lock opens, so a sibling
+        // process here (or another machine) reads it instead of exchanging.
+        // Also when the store refused it: the spent refresh token must not stay
+        // the shared one, or the next process to send it ends the connection everywhere.
+        if (options.publish) await accountSync.publishNow(renewed);
+      }
       args.logger?.info("linear_sync.oauth_token_refreshed", { expiresAt: result.expiresAt });
       return;
     }

@@ -3080,6 +3080,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   save chats and backups, freeze new work), then sleeps. A chat that waits on an
   open card keeps it (`keepWaitingOnPerson`); the backups of that sleep then
   never count as complete, so a move wakes the computer first.
+  Under the freeze the message queue claims nothing, so a message stays the
+  server's (`deliverInOrder`). A message sent after the person pressed Sleep
+  wakes the computer again once the sleep is done, once a message, as after an
+  idle sleep; an older one waits for the next wake. After the prepare the brain
+  watches its clocks as it does for its idle sleep (`watchPersonSleep`), so it
+  notices every wake within seconds, however short the sleep: the freeze ends
+  and its queue, timers and pings go on.
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
-import { CLOUD_COMPUTER_SLEEPING_SENTENCE } from "../power/cloudDeleteFreeze";
+import { CLOUD_COMPUTER_SLEEPING_SENTENCE, freezeCloudComputerForSleep, liftCloudDeleteFreeze } from "../power/cloudDeleteFreeze";
 import {
   CHAT_QUEUE_JOURNAL_KEY,
   deliverInOrder,
@@ -104,6 +104,19 @@ describe("deliverInOrder", () => {
     expect(await run([queued("a", 1)], { claim })).toBe(true);
     expect(sent).toEqual([]);
     expect(reports).toEqual([]);
+  });
+
+  it("claims nothing while the computer goes to rest, so the server still has the message to wake it for", async () => {
+    freezeCloudComputerForSleep();
+    try {
+      expect(await run([queued("a", 1), queued("b", 2)])).toBe(false);
+      expect([claims, sent, reports]).toEqual([[], [], []]);
+    } finally {
+      liftCloudDeleteFreeze();
+    }
+    // It woke, or stayed: the next round sends both.
+    expect(await run([queued("a", 1), queued("b", 2)])).toBe(true);
+    expect(sent).toEqual(["a", "b"]);
   });
 
   it.each([

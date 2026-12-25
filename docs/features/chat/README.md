@@ -168,7 +168,10 @@ failure remains inspectable in the work log.
   renderer derivation. A `done` or mooting tool result only marks a card
   `sweptWithoutReceipt`; `resolvePendingInputs(derived, summary)` keeps it if
   the summary's `pendingInputItemId` names it. Only `pending_input_resolved`
-  deletes. Main biases toward over-claiming (`latestPendingInputItemIdFromEvents`),
+  deletes. A stopped or failed turn marks every card except the two that stay
+  open on the host (`pendingInputRequestOutlivesStoppedTurn`): a device pick, and
+  a question answered by an ordinary message (`responseMode: "message"`), which
+  the summary never names. Main biases toward over-claiming (`latestPendingInputItemIdFromEvents`),
   because the opposite bias wedges a chat with no card while sends are refused.
   iOS mirrors this split (`workPendingInputSweepState`); change both together.
 - **Answering a card whose asker is gone still writes a receipt**

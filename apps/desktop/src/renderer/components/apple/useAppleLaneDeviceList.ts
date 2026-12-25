@@ -11,6 +11,7 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { laneDeviceBooted } from "./appleDeviceState";
 
 const STATUS_POLL_MS = 6_000;
@@ -132,9 +133,17 @@ export function useAppleLaneDeviceList({
     ));
   }, []);
 
+  const runtimePinKey = runtimePinRef.current?.key ?? null;
+  const isBotsPin = isBotsScopePin(runtimePinRef.current);
+
   useEffect(() => {
+    if (isBotsPin) {
+      setStatus(null);
+      return undefined;
+    }
     let cancelled = false;
     const read = async () => {
+      if (isBotsScopePin(runtimePinRef.current)) return;
       try {
         const next = await window.ade.iosSimulator.getStatus(runtimePinRef.current);
         if (!cancelled) setStatus(next);
@@ -150,9 +159,19 @@ export function useAppleLaneDeviceList({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hidden, listNonce, runtimePinRef]);
+  }, [hidden, isBotsPin, listNonce, runtimePinKey, runtimePinRef]);
 
   useEffect(() => {
+    if (isBotsPin) {
+      setRefreshing(false);
+      setInstalled([]);
+      setRuntimes([]);
+      setDefaultNewDevice(null);
+      setLaneRead(null);
+      setOwners([]);
+      setListRead(null);
+      return undefined;
+    }
     let cancelled = false;
     const switchEdges = switchEdgesRef.current;
     setRefreshing(true);

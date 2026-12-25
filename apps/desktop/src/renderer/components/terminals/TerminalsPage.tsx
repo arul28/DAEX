@@ -15,7 +15,7 @@ import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { SessionListPane } from "./SessionListPane";
-import { WorkGroupEditDialog, assignSessionWorkGroup } from "./WorkGroupUi";
+import { WorkGroupEditDialog } from "./WorkGroupUi";
 import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
 import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
@@ -2112,6 +2112,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             firstLoadRetrying={work.firstLoadRetrying}
             firstLoadFailure={work.firstLoadFailure}
             onRetryFirstLoad={work.retryFirstLoad}
+            onAssignWorkGroupSessions={work.assignWorkGroupSessions}
+            onDissolveWorkGroupSessions={work.dissolveWorkGroupSessions}
+            onUpdateWorkGroupSessions={work.updateWorkGroupSessions}
           />
       </div>
     ),
@@ -2233,12 +2236,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onSubmit={(group) => {
           const target = creatingWorkGroupTarget;
           if (!target) return;
-          void assignSessionWorkGroup(target.session.id, group, target.binding ?? null).then((ok) => {
-            if (!ok) return;
-            if (target.binding && target.binding.key !== projectBinding?.key) {
-              requestCrossMachineLanesForMachine(unionSlotIdOf(target.binding));
-            }
-          });
+          void work.assignWorkGroupSessions(
+            [{
+              sessionId: target.session.id,
+              binding: target.binding ?? null,
+              currentGroup: target.session.workGroup ?? null,
+            }],
+            group,
+          );
         }}
       />
 
@@ -2334,12 +2339,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onTogglePinned={(session) => work.togglePinnedSession(session.id)}
         workGroups={allContextMenuWorkGroups}
         onAssignWorkGroup={(session, group, runtimePin) => {
-          void assignSessionWorkGroup(session.id, group, runtimePin ?? null).then((ok) => {
-            if (!ok) return;
-            if (runtimePin && runtimePin.key !== projectBinding?.key) {
-              requestCrossMachineLanesForMachine(unionSlotIdOf(runtimePin));
-            }
-          });
+          void work.assignWorkGroupSessions(
+            [{
+              sessionId: session.id,
+              binding: runtimePin ?? null,
+              currentGroup: session.workGroup ?? null,
+            }],
+            group,
+          );
         }}
         onCreateWorkGroupForSession={(session, runtimePin) => {
           setCreatingWorkGroupTarget({ session, binding: runtimePin ?? null });

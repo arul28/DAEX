@@ -412,6 +412,11 @@ jobs:
         if: ${{ matrix.arch == 'x64' }}
         run: cd apps/desktop && node scripts/install-cross-arch-packages.mjs --cpu=x64
 
+      # electron-builder only fails on a missing required package. This also
+      # fails on a missing native build of an optional one (koffi, Cursor SDK).
+      - name: Check that every package the app needs is installed
+        run: node scripts/release-tools/check-desktop-packages.mjs --target darwin-${{ matrix.arch }}
+
       # The transcribe.cpp binary and the five Swift helpers are universal and
       # depend only on their own sources, yet compiling them took 16 minutes of
       # every release. warm-release-caches.yml builds them on main; a release
@@ -703,6 +708,11 @@ jobs:
           wait "$p1" || fail=1
           wait "$p2" || fail=1
           exit "$fail"
+
+      # electron-builder only fails on a missing required package. This also
+      # fails on a missing native build of an optional one (koffi, Cursor SDK).
+      - name: Check that every package the app needs is installed
+        run: node scripts/release-tools/check-desktop-packages.mjs
       - uses: actions/download-artifact@v8
         with:
           name: ade-runtime-linux-${{ matrix.arch }}
@@ -825,6 +835,11 @@ jobs:
           wait "$p1" || fail=1
           wait "$p2" || fail=1
           exit "$fail"
+
+      # electron-builder only fails on a missing required package. This also
+      # fails on a missing native build of an optional one (koffi, Cursor SDK).
+      - name: Check that every package the app needs is installed
+        run: node scripts/release-tools/check-desktop-packages.mjs
 
       - name: Require Windows Authenticode signing secrets
         shell: pwsh
