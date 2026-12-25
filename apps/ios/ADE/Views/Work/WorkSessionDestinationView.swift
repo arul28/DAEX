@@ -3558,7 +3558,7 @@ struct WorkSessionDestinationContent: View {
           Task { await deleteCurrentChatSession(confirmed: true) }
         }
       } message: {
-        let borrowed = syncService.cloudBorrowedInstances(forChatId: sessionId)
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: [sessionId])
         let base = syncService.cloudSessionRest(sessionId) == .deleted
           ? "Its computer was deleted, so this can't be undone."
           : ""

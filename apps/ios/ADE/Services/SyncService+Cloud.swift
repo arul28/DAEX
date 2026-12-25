@@ -2854,13 +2854,15 @@ func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<S
   return family
 }
 
-extension SyncService {
-  /// Live (non-deleted, non-deleting) borrowed DAEX Cloud computers owned by `chatId`,
-  /// awake first, then coming up, then resting.
+  private var liveBorrowedInstances: [CloudServerInstance] {
+    cloudServerInstances.filter { $0.isBorrowed && !$0.isGone && $0.status != "deleting" }
+  }
+
+  /// The live DAEX Cloud computers this chat borrowed itself, awake ones first.
   func cloudBorrowedInstances(forChatId chatId: String?) -> [CloudServerInstance] {
     guard let id = nonEmptyTrimmed(chatId) else { return [] }
-    return cloudServerInstances
-      .filter { $0.runnerChatId == id && !$0.isGone && $0.status != "deleting" }
+    return liveBorrowedInstances
+      .filter { $0.runnerChatId == id }
       .sorted { lhs, rhs in
         let lp = lhs.isAwake ? 0 : (lhs.isComingUp ? 1 : 2)
         let rp = rhs.isAwake ? 0 : (rhs.isComingUp ? 1 : 2)
@@ -2870,18 +2872,56 @@ extension SyncService {
       }
   }
 
-  /// Live borrowed DAEX Cloud computers owned by any of `chatIds`.
-  func cloudBorrowedInstances(forChatIds chatIds: Set<String>) -> [CloudServerInstance] {
-    guard !chatIds.isEmpty else { return [] }
-    return cloudServerInstances
-      .filter { instance in
-        guard let runnerChatId = instance.runnerChatId else { return false }
-        return chatIds.contains(runnerChatId) && !instance.isGone && instance.status != "deleting"
-      }
-      .sorted { lhs, rhs in
-        if lhs.isMac != rhs.isMac { return lhs.isMac }
-        return lhs.id < rhs.id
-      }
+  /// The live DAEX Cloud computers that go when `chatIds` are deleted: a delete
+  /// takes their side chats and subagents too, and what those borrowed.
+  func cloudBorrowedInstances(deletingChats chatIds: Set<String>) -> [CloudServerInstance] {
+    let borrowed = liveBorrowedInstances
+    guard !borrowed.isEmpty, !chatIds.isEmpty else { return [] }
+    let family = chatIdsDeletedWith(chatIds)
+    return borrowed.filter { $0.runnerChatId.map(family.contains) == true }
+  }
+
+  /// `chatIds` with every side chat and subagent under them that this phone knows.
+  private func chatIdsDeletedWith(_ chatIds: Set<String>) -> Set<String> {
+    var children: [String: Set<String>] = [:]
+    func link(_ parent: String?, _ child: String?) {
+      guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
+      children[parent, default: []].insert(child)
+    }
+    func linkRow(_ chat: RemoteRosterChat) {
+      link(chat.orchestrationParentSessionId, chat.id)
+      link(chat.id, chat.sideChatSessionId)
+    }
+    func linkSummary(_ chat: AgentChatSessionSummary) {
+      link(chat.orchestrationParentSessionId, chat.sessionId)
+      link(chat.sideChatParentSessionId, chat.sessionId)
+      link(chat.sessionId, chat.sideChatSessionId)
+    }
+    for project in rosterProjectsIncludingOlderChats { project.chats.forEach(linkRow) }
+    for machine in machineFleet?.machines ?? [] {
+      for project in machine.projects { project.chats.forEach(linkRow) }
+    }
+    chatSummaryCache.values.forEach(linkSummary)
+    personalChatSessions.forEach(linkSummary)
+    for row in cloudSavedChats { link(row.parentChatId, row.chatId) }
+
+    var family = chatIds
+    var next = Array(chatIds)
+    while let id = next.popLast() {
+      for child in children[id] ?? [] where family.insert(child).inserted { next.append(child) }
+    }
+    return family
+  }
+
+  /// After a chat or lane delete: the computer that ran it deletes what its
+  /// chats borrowed right after it answers, so the list is read a moment later.
+  func refreshBorrowedAfterDelete() {
+    guard !liveBorrowedInstances.isEmpty else { return }
+    borrowedDeleteRefreshTask?.cancel()
+    borrowedDeleteRefreshTask = Task { @MainActor [weak self] in
+      guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+      await self?.refreshCloudServerInstances()
+    }
   }
 
   /// Live borrowed DAEX Cloud computers owned by any chat in `laneId`
@@ -2916,7 +2956,7 @@ extension SyncService {
         }
       }
     }
-    return cloudBorrowedInstances(forChatIds: chatIds)
+    return cloudBorrowedInstances(deletingChats: chatIds)
   }
 
   /// Best-known display title for a chat id on this phone, for labelling borrowed computers.

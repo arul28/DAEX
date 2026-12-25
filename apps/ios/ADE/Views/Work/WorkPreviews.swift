@@ -4439,6 +4439,7 @@ private struct WorkSideChatPreviewHost: View {
         crossProjectContext: nil,
         lanes: [WorkPreviewData.lane],
         isLive: true,
+        borrowedComputers: { SyncMenuSafePublisher.shared.service.cloudBorrowedInstances(deletingChats: ["preview-side-chat"]) },
         onEnd: {},
         onChoose: { _ in },
         onCancelChoice: {},

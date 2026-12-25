@@ -766,14 +766,13 @@ func cloudBorrowedDeleteSentence(
   case .lanes: owner = "these lanes' chats borrowed"
   }
   let macCount = borrowed.filter(\.isMac).count
-  let linuxCount = borrowed.count - macCount
   let what: String
   if borrowed.count == 1 {
     what = macCount == 1 ? "the \(CloudMacWords.name)" : "the \(Brand.cloudName) computer"
   } else if macCount == borrowed.count {
     what = "the \(macCount) \(CloudMacWords.name)s"
-  } else if linuxCount == borrowed.count {
-    what = "the \(linuxCount) \(Brand.cloudName) computers"
+  } else if macCount == 1, borrowed.count == 2 {
+    what = "the \(Brand.cloudName) computer and \(CloudMacWords.name)"
   } else {
     what = "the \(borrowed.count) \(Brand.cloudName) computers"
   }

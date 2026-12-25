@@ -6478,6 +6478,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   var cloudServerReadAt: Date?
   var cloudServerReadCompletedAt: Date?
   var cloudServerReadTask: Task<Void, Never>?
+  /// The read a delete asked for (`refreshBorrowedAfterDelete`): several deletes share one.
+  var borrowedDeleteRefreshTask: Task<Void, Never>?
   /// Fresh instances seeded by `GET /cloud/bootstrap` so `readCloudServer()`
   /// in the same cold-launch/foreground burst skips a duplicate `/cloud/instances`.
   var bootstrappedCloudInstances: [CloudServerInstance]?
@@ -21096,6 +21098,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func deleteWorkSession(sessionId: String, permanent: Bool = false) async throws {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    defer { refreshBorrowedAfterDelete() }
     if try await deleteSavedCloudSession(trimmed, permanent: permanent) {
       evictWorkExtraRetainedSession(id: trimmed)
       return
@@ -21321,6 +21324,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws {
+    defer { refreshBorrowedAfterDelete() }
     // Deletes run in the background; the project may change before this answers.
     let shownInProjectId = activeProjectId
     var keptProjectId = targetProjectId ?? activeProjectId
@@ -21504,6 +21508,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> ArchiveActionResult {
+    defer { refreshBorrowedAfterDelete() }
     var args: [String: Any] = ["items": items.map { ["kind": $0.kind, "id": $0.id] }]
     if force { args["force"] = true }
     // A lane's folder removal can take minutes; a timeout must not drop the link.
@@ -24530,6 +24535,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// `permanent`: as for `deleteWorkSession`.
   func deleteChatSession(sessionId: String, permanent: Bool = false) async throws {
+    defer { refreshBorrowedAfterDelete() }
     if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
       evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
       return
@@ -37548,6 +37554,7 @@ extension SyncService {
     sessionId: String,
     machineKey: String? = nil
   ) async throws {
+    defer { if action == .delete { refreshBorrowedAfterDelete() } }
     if let machineKey, machineKey != focusedMachineKey {
       guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive,
             connection.supportsAction("personalChats.\(action.rawValue)") else {

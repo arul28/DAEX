@@ -641,7 +641,6 @@ struct LaneManageSheet: View {
       return
     }
     errorMessage = nil
-    let hadBorrowed = !borrowedComputers.isEmpty
     guard syncService.beginLaneDeletion(
       snapshot.lane.id,
       deleteBranch: deleteSelection.localBranch,
@@ -649,9 +648,6 @@ struct LaneManageSheet: View {
       force: deleteForce
     ) else {
       return
-    }
-    if hadBorrowed {
-      syncService.refreshCloudServerIfStale(force: true)
     }
 
     // Host cleanup stops sessions and removes the worktree, so it can be much

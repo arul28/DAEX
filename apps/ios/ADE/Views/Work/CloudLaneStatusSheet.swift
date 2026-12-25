@@ -129,6 +129,14 @@ final class CloudLaneSleepRequests: ObservableObject {
   }
 }
 
+/// The computer a cloud button's sheet is about.
+enum CloudLaneStatusSubject: Equatable {
+  /// A lane's (or a scout's) own computer.
+  case lane(fleetKey: String)
+  /// A computer a chat borrowed. `chatOnCloud`: the chat itself runs on another cloud computer.
+  case borrowed(instanceId: String, chatOnCloud: Bool)
+}
+
 /// The cloud button's sheet: desktop's cloud lane menu on the phone. On top,
 /// what the computer is and its state; while on, the price now and why, this
 /// run, credits left and what happens when work stops; asleep or stopped, a
@@ -141,7 +149,7 @@ final class CloudLaneSleepRequests: ObservableObject {
 /// when it opens). Only Wake (the chat's own wake path), Sleep, Keep and
 /// Delete act on it. A host for the computer page and the delete it opens.
 struct CloudLaneStatusSheet: View {
-  let fleetKey: String
+  let subject: CloudLaneStatusSubject
   var inTerminal = false
   var turnRunning: Bool? = nil
   /// A failed wake or a refusal the terminal's button shows.
@@ -149,11 +157,6 @@ struct CloudLaneStatusSheet: View {
   var problemRetry = false
   /// Name of the scout or subject owning this computer (when it has no lane).
   var displayName: String? = nil
-  /// When set, this sheet inspects and controls a borrowed DAEX Cloud computer
-  /// by its instance id instead of the lane's own computer.
-  var borrowedInstanceId: String? = nil
-  /// True when the borrowing chat itself runs on a DAEX Cloud computer.
-  var chatRunsOnCloudComputer = false
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
@@ -188,7 +191,19 @@ struct CloudLaneStatusSheet: View {
   /// A Clear caches this sheet started runs now (its link reads "Clearing…").
   @State private var clearing = false
 
-  private var isBorrowed: Bool { borrowedInstanceId != nil }
+  private var isBorrowed: Bool { fleetKey == nil }
+
+  /// The lane's computer key; nil for a borrowed computer.
+  private var fleetKey: String? {
+    if case .lane(let fleetKey) = subject { return fleetKey }
+    return nil
+  }
+
+  /// True when the borrowing chat itself runs on a cloud computer: no ad pays for the borrowed one.
+  private var chatRunsOnCloudComputer: Bool {
+    if case .borrowed(_, let chatOnCloud) = subject { return chatOnCloud }
+    return false
+  }
 
   /// A Sleep waiting on its question, with the computer it was asked for.
   private struct PendingSleep: Identifiable {
@@ -201,14 +216,16 @@ struct CloudLaneStatusSheet: View {
 
   /// A deleted computer's saved key whose replacement is still starting reads the replacement (as the chat's lines do).
   private var instance: CloudServerInstance? {
-    if let borrowedInstanceId {
-      return syncService.cloudServerInstances.first { $0.id == borrowedInstanceId && !$0.isGone }
+    switch subject {
+    case .borrowed(let instanceId, _):
+      return syncService.cloudServerInstances.first { $0.id == instanceId && !$0.isGone }
+    case .lane(let fleetKey):
+      return syncService.cloudServerInstance(fleetKey: fleetKey) ?? syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
     }
-    return syncService.cloudServerInstance(fleetKey: fleetKey) ?? syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
   }
 
   private var scout: BotSummary? {
-    guard !isBorrowed else { return nil }
+    guard let fleetKey else { return nil }
     return botsStore.cloudScout(
       instanceId: instance?.id,
       machineKey: instance?.machineKey ?? syncService.cloudAccountMachineKey(fleetKey: fleetKey)
@@ -422,24 +439,26 @@ struct CloudLaneStatusSheet: View {
 
   // MARK: Content
 
+  private func shownPower(_ instance: CloudServerInstance?, state: CloudLaneState?, computer: CloudLaneComputerWords) -> CloudLanePower? {
+    guard isBorrowed else {
+      return cloudLanePower(state: state, computer: computer, stopAsked: sleeps.isAsked(instance?.id))
+    }
+    return instance.map {
+      cloudBorrowedPower(
+        instance: $0,
+        stopAsked: sleeps.isAsked($0.id),
+        wakingAsked: wakingBorrowed,
+        signingIn: computerActions.isSigningIn($0.id)
+      )
+    }
+  }
+
   @ViewBuilder
   private func content(now: Date) -> some View {
     let instance = instance
-    let state = isBorrowed ? nil : cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store)
+    let state = fleetKey.flatMap { cloudLaneState(fleetKey: $0, sync: syncService, store: store) }
     let computer = CloudLaneComputerWords(instance)
-    let power: CloudLanePower?
-    if isBorrowed {
-      power = instance.map {
-        cloudBorrowedPower(
-          instance: $0,
-          stopAsked: sleeps.isAsked($0.id),
-          wakingAsked: wakingBorrowed,
-          signingIn: computerActions.isSigningIn($0.id)
-        )
-      }
-    } else {
-      power = cloudLanePower(state: state, computer: computer, stopAsked: sleeps.isAsked(instance?.id))
-    }
+    let power = shownPower(instance, state: state, computer: computer)
     VStack(alignment: .leading, spacing: 14) {
       if let problem {
         VStack(alignment: .leading, spacing: 0) {
@@ -785,7 +804,7 @@ struct CloudLaneStatusSheet: View {
           busy: computerActions.isRunning(instance.id)
         ) { wake() }
       }
-    } else if case .signedOut(let signingIn)? = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store) {
+    } else if let fleetKey, case .signedOut(let signingIn)? = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store) {
       return PowerAction(
         title: signingIn ? "Signing in…" : CloudMacWords.signInLabel,
         symbol: "person.crop.circle.badge.checkmark",
@@ -874,9 +893,9 @@ struct CloudLaneStatusSheet: View {
   /// account server. A failure shows as the wake-failed line or a toast.
   private func wake() {
     ADEHaptics.light()
-    if isBorrowed {
+    let sync = syncService
+    guard let fleetKey else {
       guard let current = instance, !wakingBorrowed else { return }
-      let sync = syncService
       if current.signedOut {
         Task { @MainActor in
           _ = await signInCloudComputerAgain(current, sync: sync)
@@ -910,10 +929,8 @@ struct CloudLaneStatusSheet: View {
       }
       return
     }
-    let sync = syncService
-    let key = fleetKey
     dismiss()
-    wakeCloudLaneComputer(fleetKey: key, sync: sync)
+    wakeCloudLaneComputer(fleetKey: fleetKey, sync: sync)
   }
 
   /// Stops and deletes a borrowed computer on the account server after the person confirms.
@@ -921,19 +938,12 @@ struct CloudLaneStatusSheet: View {
     guard !deletingBorrowed else { return }
     deletingBorrowed = true
     let instanceId = current.id
-    let machineKey = current.machineKey
     let mac = current.isMac
     let sync = syncService
     Task { @MainActor in
       defer { deletingBorrowed = false }
       guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { client in
-        guard try await client.deleteInstanceConfirmed(instanceId) else {
-          return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if it is still there, delete it again.")
-        }
-        if let machineKey {
-          AccountService.shared.dropMachineLocally(machineKey: machineKey)
-        }
-        return CloudComputerOutcome(ok: true, message: "Your chat and code stay untouched.")
+        try await cloudDeleteComputer(instanceId: instanceId, machineKey: current.machineKey, isBorrowed: true, client: client)
       }) else { return }
       if outcome.ok {
         ADEHaptics.success()

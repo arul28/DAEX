@@ -353,7 +353,7 @@ struct PersonalChatsList: View, Equatable {
         Task { await perform(.delete, on: row) }
       }
     } message: { row in
-      let borrowed = sync.cloudBorrowedInstances(forChatId: row.entry.summary.sessionId)
+      let borrowed = borrowedComputers(row.entry)
       Text(cloudBorrowedDeleteSentence(borrowed, subject: .chat) ?? "")
     }
   }
@@ -577,7 +577,7 @@ struct PersonalChatsList: View, Equatable {
         .disabled(!actions.contains(.unarchive))
       }
       Button(role: .destructive) {
-        if !sync.cloudBorrowedInstances(forChatId: entry.summary.sessionId).isEmpty {
+        if !borrowedComputers(entry).isEmpty {
           deleteBorrowedConfirmRow = row
         } else {
           Task { await perform(.delete, on: row) }
@@ -630,6 +630,12 @@ struct PersonalChatsList: View, Equatable {
     .padding(.vertical, 8)
   }
 
+  /// The cloud computers that go when this chat is deleted. The row names its
+  /// side chat itself: another machine's quick chats aren't in the phone's lists.
+  private func borrowedComputers(_ entry: PersonalChatRowEntry) -> [CloudServerInstance] {
+    sync.cloudBorrowedInstances(deletingChats: Set([entry.summary.sessionId, entry.summary.sideChatSessionId].compactMap { $0 }))
+  }
+
   @MainActor
   private func perform(_ action: PersonalChatLifecycleAction, on row: PersonalChatsModel.Row) async {
     let entry = row.entry
@@ -637,16 +643,12 @@ struct PersonalChatsList: View, Equatable {
       actionError = "This chat action requires a live connection to a compatible \(Brand.name) machine."
       return
     }
-    let hadBorrowed = action == .delete && !sync.cloudBorrowedInstances(forChatId: entry.summary.sessionId).isEmpty
     do {
       try await sync.performPersonalChatAction(
         action,
         sessionId: entry.summary.sessionId,
         machineKey: entry.machineKey
       )
-      if hadBorrowed {
-        sync.refreshCloudServerIfStale(force: true)
-      }
       PersonalChatsModel.shared.noteWrite(action, on: entry)
       // Beside the list, a deleted chat must not stay open.
       if action == .delete, place.selection == .chat(entry) { place.selection = nil }

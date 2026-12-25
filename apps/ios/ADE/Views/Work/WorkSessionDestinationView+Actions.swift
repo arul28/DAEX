@@ -1974,7 +1974,7 @@ extension WorkSessionDestinationContent {
   @MainActor
   func deleteCurrentChatSession(confirmed: Bool = false) async {
     let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
-    let hasBorrowed = !syncService.cloudBorrowedInstances(forChatId: sessionId).isEmpty
+    let hasBorrowed = !syncService.cloudBorrowedInstances(deletingChats: [sessionId]).isEmpty
     // Ask first when its computer was deleted (no Recently deleted) or when deleting
     // this chat also deletes a borrowed DAEX Cloud computer.
     if !confirmed, isDeletedCopy || hasBorrowed {
@@ -1983,9 +1983,6 @@ extension WorkSessionDestinationContent {
     }
     do {
       try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed && isDeletedCopy)
-      if hasBorrowed {
-        syncService.refreshCloudServerIfStale(force: true)
-      }
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }

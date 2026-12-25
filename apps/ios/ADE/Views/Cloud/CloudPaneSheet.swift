@@ -653,20 +653,7 @@ final class CloudPaneStore: ObservableObject {
       return
     }
     await act(on: machine, title: "Deleted \(displayName(for: machine))", gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId) else {
-        return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.")
-      }
-      // The account server takes a deleted computer off the account's
-      // machines itself; drop this phone's copy of the row to match.
-      if let key = machine.machineKey {
-        AccountService.shared.dropMachineLocally(machineKey: key)
-      }
-      return CloudComputerOutcome(
-        ok: true,
-        message: machine.isBorrowed
-          ? "Your chat and code stay untouched."
-          : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
-      )
+      try await cloudDeleteComputer(instanceId: machine.instanceId, machineKey: machine.machineKey, isBorrowed: machine.isBorrowed, client: client)
     }
   }
 

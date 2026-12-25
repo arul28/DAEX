@@ -1502,10 +1502,10 @@ extension WorkRootListScreen {
 
   /// Asks first when the session's computer was deleted (no Recently deleted)
   /// or when this chat borrowed a DAEX Cloud computer that deleting it also deletes.
-  private func asksBeforeDeletingSavedCopy(_ session: TerminalSessionSummary, confirmed: Bool) -> Bool {
+  private func asksBeforeDeleting(_ session: TerminalSessionSummary, confirmed: Bool) -> Bool {
     guard !confirmed else { return false }
     let deletedCopy = syncService.cloudSessionRest(session.id) == .deleted
-    let hasBorrowed = !syncService.cloudBorrowedInstances(forChatId: session.id).isEmpty
+    let hasBorrowed = !syncService.cloudBorrowedInstances(deletingChats: [session.id]).isEmpty
     guard deletedCopy || hasBorrowed else { return false }
     savedCopyDeleteTarget = session
     return true
@@ -1539,16 +1539,14 @@ extension WorkRootListScreen {
       }
       return
     }
-    if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
+    if asksBeforeDeleting(session, confirmed: confirmed) { return }
     let isDeletedCopy = syncService.cloudSessionRest(session.id) == .deleted
-    let hadBorrowed = !syncService.cloudBorrowedInstances(forChatId: session.id).isEmpty
     Task {
       do {
         try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed && isDeletedCopy)
         let localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
         let prunedLocal = localIds.subtracting([session.id])
         archivedSessionIdsStorage = prunedLocal.sorted().joined(separator: "\n")
-        if hadBorrowed { syncService.refreshCloudServerIfStale(force: true) }
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()
@@ -1580,13 +1578,11 @@ extension WorkRootListScreen {
 
   private func deleteWorkSession(_ session: TerminalSessionSummary, confirmed: Bool) {
     if discardPhoneRunLaunch(session) { return }
-    if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
+    if asksBeforeDeleting(session, confirmed: confirmed) { return }
     let isDeletedCopy = syncService.cloudSessionRest(session.id) == .deleted
-    let hadBorrowed = !syncService.cloudBorrowedInstances(forChatId: session.id).isEmpty
     Task {
       do {
         try await syncService.deleteWorkSession(sessionId: session.id, permanent: confirmed && isDeletedCopy)
-        if hadBorrowed { syncService.refreshCloudServerIfStale(force: true) }
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()

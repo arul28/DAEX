@@ -358,8 +358,10 @@ enum CloudPreviews {
       })
     }
     let named = name.dropFirst("duo-cloud-v3-".count).split(separator: "-").map(String.init)
-    let withMac = named.dropFirst(2).contains("mac")
-    let parts = named.filter { $0 != "mac" }
+    // `borrowed`: the Mac that is on was borrowed by a chat instead of having its own lane.
+    let borrowed = named.contains("borrowed")
+    let withMac = borrowed || named.dropFirst(2).contains("mac")
+    let parts = named.filter { $0 != "mac" && $0 != "borrowed" }
     guard parts.count >= 2 else { return nil }
     let plan = parts[0], state = parts[1], surface = parts.count > 2 ? parts[2] : "page"
     let free = plan == "free"
@@ -377,6 +379,13 @@ enum CloudPreviews {
       json = withMacJSON(json)
         .replacingOccurrences(of: #""creditMilliPerMinute":500,"#, with: #""creditMilliPerMinute":500,"adCreditMilliPerMinute":\#(state == "zero" ? 500 : 400),"#)
     }
+    if borrowed {
+      json = json.replacingOccurrences(
+        of: #""lane":{"laneId":"l-mac0running","laneName":"ios-snapshot-tests","projectOrigin":"github.com/arul/ade"}"#,
+        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade""#
+      )
+      CloudBorrowedPreviews.seed(chatId: "preview-borrowing-chat", laneId: "l-borrowing")
+    }
     let included = ["free": 50_000, "plus": 100_000, "pro": 600_000, "max": 2_000_000][plan] ?? 600_000
     json = json
       .replacingOccurrences(of: #""plan":"paid","planId":"pro","rules":"paid""#, with: free ? #""plan":"free","planId":"free","rules":"free""# : #""plan":"paid","planId":"\#(plan)","rules":"paid""#)
@@ -392,11 +401,14 @@ enum CloudPreviews {
     let reason: String? = !available ? "no_ads_here" : state == "adtime" ? nil : !on ? "ads_off" : reasons[state]
     let ad = reason == nil
     let medium = CloudPricingState.Price(now: ad ? "ad" : "full", reason: reason, rateMilli: ad ? (pct == 0 ? 1000 : 800) : 1000, otherRateMilli: !available ? 1000 : (pct == 0 ? 1000 : (ad ? 1000 : 800)), instanceId: "zodqsue74s")
+    // The On Mac's row, an hour (its minute rate times 60), as the server sends it. No ad pays for a borrowed one.
+    let macPrice = borrowed
+      ? CloudPricingState.Price(now: "full", reason: "not_in_use", rateMilli: 30_000, otherRateMilli: 24_000, instanceId: "mac0running")
+      : CloudPricingState.Price(now: medium.now, reason: medium.reason, rateMilli: medium.rateMilli * 30, otherRateMilli: medium.otherRateMilli * 30, instanceId: "mac0running")
     account.pricing = CloudPricingState(
       creditScale: 10,
       ads: .init(available: available, on: on, startsOn: state != "asked" && !adsOffAnswer, noticeSeen: noticeSeen, discountPct: pct, windowMinutes: 60),
-      // The On Mac's row, an hour (its minute rate times 60), as the server sends it.
-      computers: [medium] + (withMac ? [CloudPricingState.Price(now: medium.now, reason: medium.reason, rateMilli: medium.rateMilli * 30, otherRateMilli: medium.otherRateMilli * 30, instanceId: "mac0running")] : []),
+      computers: [medium] + (withMac ? [macPrice] : []),
       phone: nil
     )
     if !available { account.sponsored = nil }

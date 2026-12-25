@@ -68,6 +68,23 @@ final class CloudComputerActions: ObservableObject {
   }
 }
 
+/// Deletes one computer on the account and waits until the server says it is gone.
+@MainActor
+func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, client: CloudServerClient) async throws -> CloudComputerOutcome {
+  guard try await client.deleteInstanceConfirmed(instanceId) else {
+    return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.")
+  }
+  // The account server takes a deleted computer off the account's
+  // machines itself; drop this phone's copy of the row to match.
+  if let machineKey { AccountService.shared.dropMachineLocally(machineKey: machineKey) }
+  return CloudComputerOutcome(
+    ok: true,
+    message: isBorrowed
+      ? "Your chat and code stay untouched."
+      : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
+  )
+}
+
 /// "Sign in again" on a computer that lost its DAEX sign-in, from any screen:
 /// it wakes if it rests, takes a new sign-in, and its DAEX restarts. Takes up
 /// to a few minutes; a toast says how it went. `name` is the computer in a

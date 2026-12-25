@@ -288,7 +288,6 @@ struct LaneBatchManageSheet: View {
     let remoteName = deleteRemoteName
     let force = deleteForce
 
-    let hadBorrowed = !borrowedComputers.isEmpty
     let results = await runLaneDeleteBatchWithConcurrency(laneIds: deletableLaneIds) { laneId in
       try await syncService.deleteLane(
         laneId,
@@ -309,7 +308,6 @@ struct LaneBatchManageSheet: View {
     }
 
     if !deletedLaneIds.isEmpty {
-      if hadBorrowed { syncService.refreshCloudServerIfStale(force: true) }
       await onComplete()
     }
 

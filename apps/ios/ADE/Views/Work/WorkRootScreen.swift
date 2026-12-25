@@ -3548,7 +3548,7 @@ struct WorkRootListScreen: View, Equatable {
         }
       } message: {
         let chatIds = Set(bulkSelectedSessions.filter { isChatSession($0) }.map(\.id))
-        let borrowed = syncService.cloudBorrowedInstances(forChatIds: chatIds)
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: chatIds)
         Text(cloudPrependingBorrowedDelete(
           borrowed,
           subject: chatIds.count == 1 ? .chat : .chats,
@@ -3774,7 +3774,7 @@ struct WorkRootListScreen: View, Equatable {
           deleteSavedCopy(session)
         }
       } message: { session in
-        let borrowed = syncService.cloudBorrowedInstances(forChatId: session.id)
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: [session.id])
         let base = syncService.cloudSessionRest(session.id) == .deleted
           ? "Its computer was deleted, so this can't be undone."
           : ""

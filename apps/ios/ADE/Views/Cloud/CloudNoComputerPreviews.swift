@@ -864,9 +864,9 @@ private struct CloudLaneStatusFixture: View {
     }
     .sheet(isPresented: $open) {
       if kind == .borrowed {
-        CloudLaneStatusSheet(fleetKey: fleetKey, turnRunning: true, borrowedInstanceId: Self.borrowedMacId, chatRunsOnCloudComputer: true)
+        CloudLaneStatusSheet(subject: .borrowed(instanceId: Self.borrowedMacId, chatOnCloud: true), turnRunning: true)
       } else {
-        CloudLaneStatusSheet(fleetKey: fleetKey, turnRunning: true)
+        CloudLaneStatusSheet(subject: .lane(fleetKey: fleetKey), turnRunning: true)
       }
     }
     // The seeded status read: no account server answers here.

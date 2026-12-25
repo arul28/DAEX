@@ -50,6 +50,7 @@
 		C1AE00000000000000B00010 /* CloudAtRestPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00010 /* CloudAtRestPreviews.swift */; };
 		C1AE00000000000000B00011 /* CtoAccountCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00011 /* CtoAccountCopy.swift */; };
 		C1AE00000000000000B00004 /* CloudNoComputerPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00004 /* CloudNoComputerPreviews.swift */; };
+		C1AE00000000000000B0B0E1 /* CloudBorrowedPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A0B0E1 /* CloudBorrowedPreviews.swift */; };
 		C1AE00000000000000B00003 /* WorkCloudMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00003 /* WorkCloudMachine.swift */; };
 		CB3C00000000000000000008 /* CloudQueuedMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000007 /* CloudQueuedMessages.swift */; };
 		AB4E00000000000000000002 /* MachineMemoryStressViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB4E00000000000000000001 /* MachineMemoryStressViews.swift */; };
@@ -872,6 +873,7 @@
 		C1AE00000000000000A00010 /* CloudAtRestPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAtRestPreviews.swift; path = ADE/Views/Cloud/CloudAtRestPreviews.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00011 /* CtoAccountCopy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CtoAccountCopy.swift; path = ADE/Views/Cto/CtoAccountCopy.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00004 /* CloudNoComputerPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudNoComputerPreviews.swift; path = ADE/Views/Cloud/CloudNoComputerPreviews.swift; sourceTree = "<group>"; };
+		C1AE00000000000000A0B0E1 /* CloudBorrowedPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudBorrowedPreviews.swift; path = ADE/Views/Cloud/CloudBorrowedPreviews.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00003 /* WorkCloudMachine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudMachine.swift; path = ADE/Views/Work/WorkCloudMachine.swift; sourceTree = "<group>"; };
 		CB3C00000000000000000007 /* CloudQueuedMessages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudQueuedMessages.swift; path = ADE/Views/Work/CloudQueuedMessages.swift; sourceTree = "<group>"; };
 		AB4E00000000000000000001 /* MachineMemoryStressViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineMemoryStressViews.swift; path = ADE/Views/Work/MachineMemoryStressViews.swift; sourceTree = "<group>"; };
@@ -1693,6 +1695,7 @@
 				C1AE00000000000000A00009 /* CloudLaneAtRest.swift */,
 				C1AE00000000000000A0F0E1 /* CloudKeptLanes.swift */,
 				C1AE00000000000000A00004 /* CloudNoComputerPreviews.swift */,
+				C1AE00000000000000A0B0E1 /* CloudBorrowedPreviews.swift */,
 				C10D000000000000000A0001 /* CloudDashboardCards.swift */,
 				C10D000000000000000A0002 /* CloudMachineScreen.swift */,
 				C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */,
@@ -3213,6 +3216,7 @@
 				C1AE00000000000000B00009 /* CloudLaneAtRest.swift in Sources */,
 				C1AE00000000000000B0F0E1 /* CloudKeptLanes.swift in Sources */,
 				C1AE00000000000000B00004 /* CloudNoComputerPreviews.swift in Sources */,
+				C1AE00000000000000B0B0E1 /* CloudBorrowedPreviews.swift in Sources */,
 				C10D000000000000000B0001 /* CloudDashboardCards.swift in Sources */,
 				C10D000000000000000B0002 /* CloudMachineScreen.swift in Sources */,
 				C10D000000000000000B0003 /* CloudAlwaysAllowedList.swift in Sources */,

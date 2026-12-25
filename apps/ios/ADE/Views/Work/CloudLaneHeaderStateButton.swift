@@ -80,11 +80,31 @@ struct CloudLaneHeaderStateButton: View {
       }
     }
     guard let power = cloudLanePower(state: state, computer: computer, stopAsked: sleeps.isAsked(instance?.id)) else { return nil }
+    let signingIn: Bool?
+    if case .signedOut(let value)? = state { signingIn = value } else { signingIn = nil }
+    return makeShown(power: power, computer: computer, mac: mac, signingIn: signingIn, link: connectionState)
+  }
+
+  private func shown(forBorrowed instance: CloudServerInstance) -> Shown {
+    let signingIn = computerActions.isSigningIn(instance.id)
+    let signedOut = instance.signedOut && instance.unavailable == nil
+    return makeShown(
+      power: cloudBorrowedPower(instance: instance, stopAsked: sleeps.isAsked(instance.id), signingIn: signingIn),
+      computer: CloudLaneComputerWords(instance),
+      mac: instance.isMac,
+      signingIn: signedOut ? signingIn : nil,
+      // The chat's own link says nothing about a borrowed computer.
+      link: .connected
+    )
+  }
+
+  /// `signingIn`: nil while the computer is signed in to DAEX.
+  private func makeShown(power: CloudLanePower, computer: CloudLaneComputerWords, mac: Bool, signingIn: Bool?, link: WorkChatHeaderConnectionState) -> Shown {
     // Keep recognizable cloud / Mac symbols in the toolbar & header (never a
     // bare Snooze moon that hides what the button controls).
     let symbol = power == .trouble ? "exclamationmark.icloud" : (mac ? "apple.logo" : "icloud")
-    let isAwakeReconnecting = power == .awake && connectionState == .reconnecting
-    let isAwakeOffline = power == .awake && connectionState == .offline
+    let isAwakeReconnecting = power == .awake && link == .reconnecting
+    let isAwakeOffline = power == .awake && link == .offline
     let dotColor: Color?
     switch power {
     case .awake:
@@ -97,7 +117,7 @@ struct CloudLaneHeaderStateButton: View {
       word = "Reconnecting…"
     } else if isAwakeOffline {
       word = "Offline"
-    } else if case .signedOut(let signingIn)? = state {
+    } else if let signingIn {
       word = signingIn ? "Signing in" : CloudMacWords.signedOutLabel
     } else if computer.unavailable != nil && power == .trouble {
       word = CloudMacWords.unavailableLabel
@@ -111,42 +131,6 @@ struct CloudLaneHeaderStateButton: View {
       mac: mac,
       dotColor: dotColor,
       dotPulsing: isAwakeReconnecting,
-      waking: power == .waking,
-      trouble: power == .trouble
-    )
-  }
-
-  private func shown(forBorrowed instance: CloudServerInstance) -> Shown {
-    let computer = CloudLaneComputerWords(instance)
-    let mac = instance.isMac
-    let signingIn = computerActions.isSigningIn(instance.id)
-    let power = cloudBorrowedPower(
-      instance: instance,
-      stopAsked: sleeps.isAsked(instance.id),
-      signingIn: signingIn
-    )
-    let symbol = power == .trouble ? "exclamationmark.icloud" : (mac ? "apple.logo" : "icloud")
-    let dotColor: Color?
-    switch power {
-    case .awake: dotColor = ADEColor.success
-    case .asleep, .stopping: dotColor = ADEColor.textMuted
-    case .waking, .trouble: dotColor = ADEColor.warning
-    }
-    let word: String
-    if instance.signedOut && instance.unavailable == nil {
-      word = signingIn ? "Signing in" : CloudMacWords.signedOutLabel
-    } else if computer.unavailable != nil && power == .trouble {
-      word = CloudMacWords.unavailableLabel
-    } else {
-      word = power.text(macPhase: computer.macPhase, updating: computer.updating)
-    }
-    return Shown(
-      word: word,
-      symbol: symbol,
-      dim: power == .asleep || power == .stopping,
-      mac: mac,
-      dotColor: dotColor,
-      dotPulsing: false,
       waking: power == .waking,
       trouble: power == .trouble
     )
@@ -175,13 +159,7 @@ struct CloudLaneHeaderStateButton: View {
           }
         }
         .sheet(item: $openBorrowed) { target in
-          CloudLaneStatusSheet(
-            fleetKey: fleetKey ?? "",
-            inTerminal: inTerminal,
-            turnRunning: turnRunning,
-            borrowedInstanceId: target.id,
-            chatRunsOnCloudComputer: chatOnCloud
-          )
+          borrowedSheet(target, chatOnCloud: chatOnCloud)
         }
       }
     }
@@ -226,7 +204,7 @@ struct CloudLaneHeaderStateButton: View {
     }
     .sheet(isPresented: $open) {
       CloudLaneStatusSheet(
-        fleetKey: fleetKey,
+        subject: .lane(fleetKey: fleetKey),
         inTerminal: inTerminal,
         turnRunning: turnRunning,
         problem: shown.problem,
@@ -268,17 +246,19 @@ struct CloudLaneHeaderStateButton: View {
     }
     if hostsSheet {
       button.sheet(item: $openBorrowed) { target in
-        CloudLaneStatusSheet(
-          fleetKey: fleetKey ?? "",
-          inTerminal: inTerminal,
-          turnRunning: turnRunning,
-          borrowedInstanceId: target.id,
-          chatRunsOnCloudComputer: chatOnCloud
-        )
+        borrowedSheet(target, chatOnCloud: chatOnCloud)
       }
     } else {
       button
     }
+  }
+
+  private func borrowedSheet(_ target: CloudBorrowedSheetTarget, chatOnCloud: Bool) -> some View {
+    CloudLaneStatusSheet(
+      subject: .borrowed(instanceId: target.id, chatOnCloud: chatOnCloud),
+      inTerminal: inTerminal,
+      turnRunning: turnRunning
+    )
   }
 
   /// The glass pill: the kind's mark, "Linux · Awake" (or "Mac · borrowed · On"), the state dot.
