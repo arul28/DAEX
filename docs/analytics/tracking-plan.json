@@ -43,9 +43,6 @@
       "utm_medium",
       "utm_campaign",
       "$session_id"
-    ],
-    "cloud_analytics": [
-      "is_internal"
     ]
   },
   "events": [
@@ -1045,6 +1042,7 @@
       "purpose": "A DAEX Cloud computer action the account server decided: create, move, copy, tier_change, grow, delete, plan_change, survey_reward, or a refusal (refusal and refused_action name which). One per account, action, computer and minute; a refusal one per account, refusal and hour.",
       "properties": [
         "client",
+        "is_internal",
         "action",
         "plan",
         "origin",
@@ -1064,6 +1062,7 @@
       "purpose": "Daily rollup per account from the server's daily run: how often its DAEX Cloud computers woke, slept, stopped and started (counts capped at 1000).",
       "properties": [
         "client",
+        "is_internal",
         "plan",
         "wakes",
         "sleeps",
@@ -1082,6 +1081,7 @@
       "purpose": "One step of a DAEX Cloud referral: code_entered, reward_paid, reward_refused or cap_reached. Never a code, email or the other account's id.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "result",
         "reason",
@@ -1099,6 +1099,7 @@
       "purpose": "One step of a DAEX Cloud promo code: redeemed (accepted), refused, paid (its credits landed on the first DAEX Cloud use) or payout_refused. promo_code is only ever a code DAEX made; text a person typed that isn't one is never sent, nor an email.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "promo_code",
         "credits_milli",
@@ -1116,6 +1117,7 @@
       "purpose": "A step of the free plan per computer and its GitHub and sponsored-Small rules (claimed, refused, github_too_new, small_lapsed, ...). The free plan's card page: card_unlock_started, card_unlocked, card_refused (the card already unlocked another account, or is blocked), card_unlock_incomplete (left, or its bank check failed, with no card saved) and card_unlock_not_succeeded (finished, but Stripe didn't save the card). One per account, step and day; the computer's id is never sent, nor any card detail.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "platform"
       ]
@@ -1130,6 +1132,7 @@
       "purpose": "A DAEX Cloud launch's provider sign-in step (shown, code_sent, code_refused, signed_in, timed_out, cancelled, free_model). client is the screen that acted (desktop, web, ios) or computer. Never a link, code or text.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "provider"
       ]
@@ -1144,6 +1147,7 @@
       "purpose": "A step of the account's GitHub App connect, decided by the account server (githubApp/routes.ts): started (a connect opened GitHub), returned (GitHub sent the person back; status ok | denied | error | expired | requested, where requested means an organization's owners must approve the install), connected (the grant was saved after the confirm page). connect_mode is install_and_auth (GitHub's one-screen Install & Authorize, the default for a first connect) or oauth_reauth (the sign-in alone, when the App is already installed); setup_action is GitHub's install | update | request after its install page. One per account, step and sign-in; the sign-in id is never sent, nor a GitHub login, installation id, repository or token.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "connect_mode",
         "status",
@@ -1160,6 +1164,7 @@
       "purpose": "A step of the idle-computer cleanup: warned, emailed, saved, push_refused, deleted, kept (how) or failed (reason). One per account, step, computer and hour.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "plan",
         "reason",
@@ -1176,6 +1181,7 @@
       "purpose": "A DAEX Cloud safety signal: first chat, free-cap thresholds and refusals, owner blocks, reused cards, rate limits, paused creates, sign-up bursts, ad and Small network checks, free_github_gate_admitted, unverified_ip_rate_limited (with operation: hosted_create | cloud_create | free_model_turn), and unverified_backstop_warn ($25) / unverified_backstop_tripped ($50) with spend_micros and active_account_count. Owner-wide thresholds use the server's own distinct id.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "spend_micros",
         "active_account_count",
@@ -1192,6 +1198,7 @@
       "purpose": "Hosted DAEX Artifacts repository, Git proxy, storage threshold, and Publish-to-GitHub move telemetry (apps/account-directory/src/artifacts/{gitProxy,hostedRepos,publishMove,usage}.ts): repo_created, repo_quota_exceeded, repo_daily_limit, proxy_push_limit, proxy_upstream_error, storage_approaching_limit (80%), storage_cap_hit (100%), publish_started, publish_frozen, publish_switched, publish_aborted, publish_conflict. Closed enums and numeric status/percent only; never tokens, repo names, owners, slugs, or file paths.",
       "properties": [
         "client",
+        "is_internal",
         "action",
         "http_status",
         "percent_used",
@@ -1209,6 +1216,7 @@
       "purpose": "A DAEX Cloud iPhone step: started, ended, refused or built, with the plan and closed reason, minutes and the provider and route (internal only).",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "plan",
         "device",
@@ -1230,6 +1238,7 @@
       "purpose": "Texting a scout: a phone set up, turned on or off, a day with texts, a text nobody's computer picked up, quiet warnings, seats running out, and a day someone wasn't offered it because every seat was taken. Never a number, a name or a word of a text.",
       "properties": [
         "client",
+        "is_internal",
         "step",
         "reason"
       ]
@@ -1244,6 +1253,7 @@
       "purpose": "A task of DAEX Upstream (a person's own AI on an open source issue): started, its pull request is open, merged or closed, one per task and step. github_connected: the person connected GitHub for the pull requests, one per finished sign-in. Never the project, the issue, the pull request or a name.",
       "properties": [
         "client",
+        "is_internal",
         "step"
       ]
     },
@@ -1257,6 +1267,7 @@
       "purpose": "A DAEX Free Models call the account server refused with a 403, 424 or 429 (apps/account-directory/src/cloud/freeModels.ts), on the account's distinct id, so the desktop's coarse ade_error rate_limit can be split by cause. code: free_models_off, free_models_consent, free_models_country, free_models_not_watched, free_models_limit, free_models_unavailable, free_models_locked, free_models_no_cards or provider_rate_limited. scope: gate, paused, slowed, account_minute, global_minute, daily (the account's bar), gravity_daily or upstream (with upstream: gravity or fallback). plan when the account row was read. Closed values only, never a prompt, chat, address or IP. At most 6 per account, code and scope a UTC day.",
       "properties": [
         "client",
+        "is_internal",
         "code",
         "http_status",
         "scope",
@@ -1274,6 +1285,7 @@
       "purpose": "An account's daily bar of DAEX Free Models passed 50, 80 or 100 percent used (apps/account-directory/src/cloud/freeModelsBar.ts), on the account's distinct id, once per step a UTC day: how many people run out, on which plan and with which model. top_model is a DAEX Free Model's alias. Closed values only, never money, a prompt, chat, address or IP.",
       "properties": [
         "client",
+        "is_internal",
         "percent_used",
         "plan",
         "top_model"
@@ -1289,6 +1301,7 @@
       "purpose": "A Jev call on DAEX's key (POST /jev/systemone), on the account's distinct id. result: answered (one call in 100, sample_weight 100) or refused (once per account, reason, mode and hour) with the closed reason: account_cap, global_cap, global_token_cap, or a Worker or TypeSafe refusal. mode: text or vision. Never the question, an image or the answer.",
       "properties": [
         "client",
+        "is_internal",
         "result",
         "status",
         "reason",
@@ -1309,6 +1322,7 @@
       "purpose": "A DAEX Voice (Gemini Live 1) server request on POST /voice/session or POST /voice/usage, or a failed web connect on POST /voice/webrtc (route webrtc, refusals only; status is 200 when Google refused the offer), on the account's distinct id. result: ok or refused with closed reason (requires_paid_plan, user_call_cap, fleet_call_cap, user_spend_cap, fleet_spend_cap, budget_unavailable, not_configured, upstream_unreachable, upstream_key_refused, upstream_rate_limited, upstream_rejected, upstream_failed, bad_request, not_found, machine_signed_out, method_not_allowed). Refusals are deduplicated to one event per account, route, reason, and hour. Never audio, transcript, tokens, interaction IDs, or prompts.",
       "properties": [
         "client",
+        "is_internal",
         "route",
         "result",
         "status",
@@ -1329,6 +1343,7 @@
       "purpose": "A server-side update rollout, kill-switch, account-wide track switch, or DAEX Cloud safe-return / rollback lifecycle event (track_changed, ring_assigned, ring_removed, release_pinned, release_unpinned, ring_promoted, release_revoked, release_unrevoked, rollout_halted, rollout_resumed, layer_offer_set, layer_offer_cleared, layer_rollout_percent_set, auto_brake_triggered, auto_promoted, cloud_returned_to_stable, cloud_return_held, cloud_boot_unhealthy, cloud_rollback_blocked, cloud_rolled_back, cloud_rollback_failed). Closed values only; never emails, notes, or free-form messages.",
       "properties": [
         "client",
+        "is_internal",
         "action",
         "track",
         "ring",

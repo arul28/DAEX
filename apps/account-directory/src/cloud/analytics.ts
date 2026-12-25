@@ -83,16 +83,25 @@ const SERVER_DISTINCT_ID = "ade-cloud-server";
 
 const INTERNAL_KEPT_MS = 10 * MINUTE_MS;
 const INTERNAL_KEYS_MAX = 1_000;
-/** Answers this isolate keeps (no answer: a minute), so a client that retries in a loop costs Clerk one read. */
+/**
+ * Answers this isolate keeps (no answer: a minute), so a client that retries in a loop costs Clerk one read.
+ * Settled answers only: a request never waits on I/O another request started, so overlapping events each read.
+ */
 const internalAccounts = new Map<string, { internal: boolean | null; until: number }>();
+
+function keptInternal(userId: string): { internal: boolean | null } | undefined {
+  const kept = internalAccounts.get(userId);
+  return kept && kept.until > Date.now() ? kept : undefined;
+}
 
 /** Whether the account is DAEX's own (`hasInternalFlag`), or null when Clerk gave no answer. */
 async function isInternalAccount(env: AnalyticsEnv, userId: string): Promise<boolean | null> {
-  const kept = internalAccounts.get(userId);
-  if (kept && kept.until > Date.now()) return kept.internal;
+  const kept = keptInternal(userId);
+  if (kept) return kept.internal;
   const user = await readClerkUser(env, userId).catch(() => null);
-  const internal = user ? user.internal : null;
-  if (internal === null) logCloud("cloud.analytics_internal_unread", {});
+  // A read with no answer never takes back what an overlapping one learned.
+  const internal = user ? user.internal : keptInternal(userId)?.internal ?? null;
+  if (internal === null) logCloud("cloud.analytics_internal_unread");
   if (internalAccounts.size >= INTERNAL_KEYS_MAX) internalAccounts.clear();
   internalAccounts.set(userId, { internal, until: Date.now() + (internal === null ? MINUTE_MS : INTERNAL_KEPT_MS) });
   return internal;
