@@ -64,11 +64,17 @@ extension DriverRuntime {
             .map { CGDisplayBounds($0) }
     }
 
-    /// Every on-screen window-server entry, front to back.
+    /// Every on-screen window-server entry that can be seen, front to back.
     static func onScreenRows() -> [WindowHitTest.WindowServerRow] {
-        let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return raw.compactMap { entry in
-            guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+        rows(of: CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+    }
+
+    /// An entry with no opacity covers nothing: the window server gives it no
+    /// click, and an app can keep such a window over its whole screen.
+    static func rows(of entries: [[String: Any]]) -> [WindowHitTest.WindowServerRow] {
+        entries.compactMap { entry in
+            guard (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let pid = entry[kCGWindowOwnerPID as String] as? Int32,
                   let number = entry[kCGWindowNumber as String] as? UInt32,
                   let layer = entry[kCGWindowLayer as String] as? Int,
                   let bounds = entry[kCGWindowBounds as String] as? [String: Any],

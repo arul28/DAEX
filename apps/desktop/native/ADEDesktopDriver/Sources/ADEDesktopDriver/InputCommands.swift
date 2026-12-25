@@ -147,7 +147,8 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: isAppActive(record.pid) ? nil : { [self] in makeKeyWindow(of: record) }
+                    makeKeyWindow: isAppActive(record.pid) ? nil : { [self] in makeKeyWindow(of: record) },
+                    pointerWindow: { [self] in pointerWindow(laneId: laneId, at: $0) }
                 )
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
                 // No press action at all, as on a custom-drawn view or a web
@@ -841,6 +842,16 @@ extension DriverRuntime {
             display: placement.frame
         )
         return WindowHitTest.window(at: point, in: candidates)
+    }
+
+    /// The window that a background click at a point goes to now, or nil when
+    /// that click would find none. What decides if an element is covered must
+    /// ask this, and never build its own list of windows: such a list let a
+    /// click through to the panel of another app, and saw a cover in the window
+    /// of another lane that shares the display.
+    private func pointerWindow(laneId: String, at point: CGPoint) -> CGWindowID? {
+        guard let placement = windows.placement(forLane: laneId), placement.frame.contains(point) else { return nil }
+        return backgroundHit(laneId: laneId, at: point, placement: placement, rows: Self.onScreenRows())?.windowId
     }
 
     /// The window a background command acts on.
