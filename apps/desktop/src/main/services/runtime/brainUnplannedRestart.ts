@@ -8,8 +8,14 @@ import { sanitizeUpdateRequestedBy, type UpdateRequestedBy } from "../../../shar
 import { computerBootedAtMs } from "../processes/processStartTime";
 import { canonicalizeSocketEndpoint } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
-import { deriveBrainRestartCause, type BrainRestartCauseFacts, type BrainStartFacts } from "./brainRestartCause";
+import {
+  BRAIN_HEARTBEAT_INTERVAL_MS,
+  deriveBrainRestartCause,
+  type BrainRestartCauseFacts,
+  type BrainStartFacts,
+} from "./brainRestartCause";
 import type { BrainStopIntent } from "./liveTurnProjects";
+import type { ProcessRegistryService } from "./processRegistryService";
 
 /**
  * Whether this brain started because the one before it on the same endpoint
@@ -40,6 +46,8 @@ import type { BrainStopIntent } from "./liveTurnProjects";
 const RECORD_DIR = "brain-run";
 /** Continuations counted after this are lazy recoveries, not this restart's. */
 const COUNT_WINDOW_MS = 10 * 60_000;
+/** How late a sign of life can be on a busy computer. */
+const LATE_BEAT_MARGIN_MS = 5_000;
 
 export type BrainUnplannedRestart = {
   /** This brain's start: when the service came back. */
@@ -66,7 +74,12 @@ type BrainRunRecord = {
 type OwnRun = { filePath: string; pid: number; startedAt: string };
 
 /** The previous brain's run, as epoch ms: its start, and the start of the brain after it. */
-export type BrainRestartCauseRun = { startedAtMs: number; nextStartedAtMs: number };
+export type BrainRestartCauseRun = {
+  startedAtMs: number;
+  nextStartedAtMs: number;
+  /** Its last heartbeat, or its own watchdog's kill; null when neither is surely its own (`crashedBrain`). */
+  lastSignMs: number | null;
+};
 
 type Holder = {
   stoppingForUpdate?: boolean;
@@ -199,7 +212,8 @@ export function recordBrainRunStart(args: {
     const previousIsOtherRun = previous != null
       && (previous.pid !== process.pid || Date.parse(previous.startedAt) < bootMs);
     if (previous && previousIsOtherRun && args.causeFacts) {
-      const heartbeat = args.causeFacts.lastHeartbeat;
+      const { lastHeartbeat, wedge } = args.causeFacts;
+      const previousStartedAtMs = Date.parse(previous.startedAt);
       cause = deriveBrainRestartCause({
         nowMs,
         bootMs,
@@ -207,7 +221,7 @@ export function recordBrainRunStart(args: {
         currentVersion: args.causeFacts.currentVersion,
         previous: {
           pid: previous.pid,
-          startedAtMs: Date.parse(previous.startedAt),
+          startedAtMs: previousStartedAtMs,
           build: previous.build,
           stoppedAtMs: previous.stoppedAt ? Date.parse(previous.stoppedAt) : null,
           stoppedBy: previous.stoppedBy ?? null,
@@ -218,15 +232,25 @@ export function recordBrainRunStart(args: {
             ? Date.parse(previous.bootedAt)
             : null,
         },
-        lastHeartbeatMs: heartbeat && heartbeat.pid === previous.pid ? heartbeat.ts : null,
-        wedge: args.causeFacts.wedge,
+        lastHeartbeatMs: lastHeartbeat?.pid === previous.pid ? lastHeartbeat.ts : null,
+        wedge,
         memoryPressure: args.causeFacts.memoryPressure,
         updateRequest: args.causeFacts.updateRequest,
         diskGrow: args.causeFacts.diskGrow ?? null,
       });
-      const previousStartedAtMs = Date.parse(previous.startedAt);
+      // All brains of this home share the two files, and another brain can have
+      // the same pid. An earlier one left its sign before this run began; a
+      // later one began its beats after that.
+      const ownSigns = [
+        lastHeartbeat?.pid === previous.pid && lastHeartbeat.startedAt <= previousStartedAtMs ? lastHeartbeat.ts : null,
+        wedge?.pid === previous.pid ? wedge.atMs : null,
+      ].filter((ms): ms is number => ms != null && ms >= previousStartedAtMs);
       causeRun = cause && Number.isFinite(previousStartedAtMs)
-        ? { startedAtMs: previousStartedAtMs, nextStartedAtMs: nowMs }
+        ? {
+            startedAtMs: previousStartedAtMs,
+            nextStartedAtMs: nowMs,
+            lastSignMs: ownSigns.length > 0 ? Math.max(...ownSigns) : null,
+          }
         : null;
     }
     if (
@@ -372,6 +396,39 @@ export function brainRestartCause(): RestartCause | null {
 export function brainRestartCauseRun(): BrainRestartCauseRun | null {
   const run = holder().cause ? holder().causeRun : null;
   return run ? { ...run } : null;
+}
+
+/**
+ * The brain whose crash this one started after, and the longest time it can
+ * have lived. Nothing records the moment of a crash. So that time ends when its
+ * next sign of life was due and did not come, and never after this brain's own
+ * start.
+ *
+ * The sign is the heartbeat, or the watchdog's kill. Only the machine brain
+ * writes a heartbeat; for any other brain its row in the project's process
+ * registry counts. With no sign at all `lived` is absent: a restart in seconds
+ * and one after hours look the same, and in hours the pids of what that brain
+ * ran belong to other programs.
+ */
+export function crashedBrain(
+  registry: Pick<ProcessRegistryService, "heartbeatIntervalMs" | "listAllProcesses"> | null | undefined,
+): { pid: number; lived?: { fromMs: number; untilMs: number } } | null {
+  const { restart, causeRun } = holder();
+  if (!restart) return null;
+  const pid = restart.previousPid;
+  if (!causeRun) return { pid };
+  const { startedAtMs, nextStartedAtMs, lastSignMs } = causeRun;
+  let nextSignMs = lastSignMs == null ? null : lastSignMs + BRAIN_HEARTBEAT_INTERVAL_MS;
+  if (nextSignMs == null && registry) {
+    const seenMs = registry.listAllProcesses()
+      .filter((row) => row.pid === pid)
+      .map((row) => Date.parse(row.lastSeen))
+      .filter((ms) => ms >= startedAtMs && ms <= nextStartedAtMs);
+    // An earlier and a later brain can have had the same pid: the first row after its start is its own.
+    if (seenMs.length > 0) nextSignMs = Math.min(...seenMs) + registry.heartbeatIntervalMs;
+  }
+  if (nextSignMs == null) return { pid };
+  return { pid, lived: { fromMs: startedAtMs, untilMs: Math.min(nextStartedAtMs, nextSignMs + LATE_BEAT_MARGIN_MS) } };
 }
 
 /**
