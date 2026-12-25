@@ -856,11 +856,21 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       $0.settledAt = "2026-12-09T11:00:00.000Z"
     }
 
-    // 4. Unfiltered dominant quiet shelf (2 settled > 1 snoozed) stays Settled even when search matches only the snoozed row.
-    let st1 = groupChat("st-1", group: quietGroup) { $0.settledAt = "2026-12-09T11:00:00.000Z" }
+    // 4. Unfiltered dominant quiet shelf (2 settled > 1 snoozed) stays Settled when both quiet kinds match,
+    // while a snoozed-only match routes to Snoozed (matching desktop PR #3898).
+    let st1 = groupChat("st-1", title: "needle-mix", group: quietGroup) { $0.settledAt = "2026-12-09T11:00:00.000Z" }
     let st2 = groupChat("st-2", group: quietGroup) { $0.settledAt = "2026-12-09T11:05:00.000Z" }
-    let sn1 = groupChat("sn-1", title: "needle-snooze", group: quietGroup) {
+    let sn1 = groupChat("sn-1", title: "needle-snooze needle-mix", group: quietGroup) {
       $0.snoozedUntil = "2026-12-09T15:00:00.000Z"
+      $0.snoozedAt = "2026-12-09T11:00:00.000Z"
+    }
+    // 4a. Group with a running chat + settled + snoozed members must route quiet-only status hits
+    // into Settled / Snoozed instead of collapsed Working.
+    let mixedBusyGroup = SessionWorkGroup(id: createSessionWorkGroupId("Mixed Busy"), name: "Mixed Busy")
+    let mbRun = groupChat("mb-run", group: mixedBusyGroup, runtimeState: "running")
+    let mbSettled = groupChat("mb-settled", group: mixedBusyGroup) { $0.settledAt = "2026-12-09T11:10:00.000Z" }
+    let mbSnoozed = groupChat("mb-snoozed", group: mixedBusyGroup) {
+      $0.snoozedUntil = "2026-12-09T16:00:00.000Z"
       $0.snoozedAt = "2026-12-09T11:00:00.000Z"
     }
 
@@ -881,7 +891,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       $0.settledAt = "2026-12-09T11:00:00.000Z"
     }
 
-    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, quietLead, orderNewest, orderOldest, orderMiddle, archRow]
+    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, mbRun, mbSettled, mbSnoozed, quietLead, orderNewest, orderOldest, orderMiddle, archRow]
     let mainPres = buildWorkRootSessionPresentation(
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
       archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
@@ -905,9 +915,42 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       pullRequests: [pendingPr], foldBusyLanes: true, now: now
     )
     let searchedQuiet = searchPres.workStreamGroups.first { $0.group.name == "Quiet Majority" }
-    XCTAssertEqual(searchedQuiet?.shelf, .settled)
+    XCTAssertEqual(searchedQuiet?.shelf, .snoozed)
     XCTAssertEqual(searchedQuiet?.snoozedMembers.map(\.id), ["sn-1"])
     XCTAssertEqual(searchedQuiet?.displayCount, 1)
+
+    let mixSearchPres = buildWorkRootSessionPresentation(
+      sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
+      searchText: "needle-mix", organization: .byLane, orderedLanes: [laneA, lanePr],
+      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+    )
+    let mixQuiet = mixSearchPres.workStreamGroups.first { $0.group.name == "Quiet Majority" }
+    XCTAssertEqual(mixQuiet?.shelf, .settled, "Mixed settled+snoozed matches follow unfiltered majority")
+
+    let doneFilterPres = buildWorkRootSessionPresentation(
+      sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archRow.id], selectedStatus: .done, selectedLaneId: "all",
+      searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
+      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+    )
+    XCTAssertEqual(
+      doneFilterPres.workStreamGroups.first { $0.group.name == "Mixed Busy" }?.shelf,
+      .settled,
+      "Settled-only match under Done filter must route to Settled, not collapsed Working"
+    )
+
+    let waitingFilterPres = buildWorkRootSessionPresentation(
+      sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archRow.id], selectedStatus: .waiting, selectedLaneId: "all",
+      searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
+      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+    )
+    XCTAssertEqual(
+      waitingFilterPres.workStreamGroups.first { $0.group.name == "Mixed Busy" }?.shelf,
+      .snoozed,
+      "Snoozed-only match under Waiting filter must route to Snoozed, not collapsed Working"
+    )
     XCTAssertEqual(bucketsByName["Lane Order"]?.laneClusters.map(\.laneId), [laneA.id, lanePr.id])
     let searchedOrder = searchPres.workStreamGroups.first { $0.group.name == "Lane Order" }
     XCTAssertEqual(searchedOrder?.laneClusters.map(\.laneId), [laneA.id, lanePr.id])
@@ -923,6 +966,317 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(archivedBucket?.shelf, .active)
     XCTAssertEqual(archivedBucket?.laneClusters.flatMap(\.sessions).map(\.id), ["arch-1"])
     XCTAssertFalse(archivedPres.sessionGroups.contains { $0.id == workSettledSectionId })
+  }
+
+  func testWorkSidebarAuditFocusStallCrossMachineAndReturnFloatContracts() throws {
+    let now = workParsedDate("2026-12-09T12:00:00.000Z")!
+    let laneFold = makeLane(id: "lane-fold", name: "Folded")
+    let laneQuiet = makeLane(id: "lane-quiet", name: "QuietLane")
+    let lanePeer = makeLane(id: "lane-peer", name: "PeerLane")
+
+    func chat(
+      _ id: String,
+      laneId: String = laneFold.id,
+      title: String? = nil,
+      status: String = "running",
+      runtimeState: String = "idle",
+      configure: (inout TerminalSessionSummary) -> Void = { _ in }
+    ) -> TerminalSessionSummary {
+      var row = makeSession(
+        id: id,
+        laneId: laneId,
+        title: title ?? id,
+        status: status,
+        runtimeState: runtimeState
+      )
+      row.toolType = "claude-chat"
+      row.chatSessionId = nil
+      row.startedAt = "2026-12-09T11:50:00.000Z"
+      row.lastActivityAt = "2026-12-09T11:59:00.000Z"
+      configure(&row)
+      return row
+    }
+
+    // 1. P2 #6: workSubagentKeepsParentBusy excludes .stale and silent turn-stalled subagents
+    // (turnOpenWorkCount == 0 past 5m), while keeping open work or pending scheduled wakes busy.
+    let parentStale = chat("p-stale")
+    let childStale = chat("c-stale", runtimeState: "running") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = parentStale.id
+      $0.startedAt = "2026-12-09T09:50:00.000Z"
+      $0.lastActivityAt = "2026-12-09T10:00:00.000Z" // > 45m stale
+    }
+    let parentStalled = chat("p-stalled")
+    let childStalled = chat("c-stalled", runtimeState: "running") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = parentStalled.id
+      $0.currentTurnStartedAt = "2026-12-09T11:50:00.000Z"
+      $0.lastActivityAt = "2026-12-09T11:53:00.000Z" // silent 7m > 5m
+      $0.turnOpenWorkCount = 0
+    }
+    let parentOpenWork = chat("p-open")
+    let childOpenWork = chat("c-open", laneId: lanePeer.id, runtimeState: "running") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = parentOpenWork.id
+      $0.currentTurnStartedAt = "2026-12-09T11:50:00.000Z"
+      $0.lastActivityAt = "2026-12-09T11:53:00.000Z"
+      $0.turnOpenWorkCount = 1
+    }
+    let parentWake = chat("p-wake")
+    let childWake = chat("c-wake", runtimeState: "running") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = parentWake.id
+      $0.currentTurnStartedAt = "2026-12-09T11:50:00.000Z"
+      $0.lastActivityAt = "2026-12-09T11:53:00.000Z"
+      $0.turnOpenWorkCount = 0
+      $0.nextWakeAt = "2026-12-09T12:15:00.000Z"
+    }
+    let busyParents = workParentsWithAnyBusySubagents(
+      sessions: [parentStale, childStale, parentStalled, childStalled, parentOpenWork, childOpenWork, parentWake, childWake],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      now: now
+    )
+    XCTAssertFalse(busyParents.contains(parentStale.id))
+    XCTAssertFalse(busyParents.contains(parentStalled.id))
+    XCTAssertTrue(busyParents.contains(parentOpenWork.id))
+    XCTAssertTrue(busyParents.contains(parentWake.id))
+
+    // 2. P2 #11d + M2: running stays .working; unseen clean finish does not hold out; unseen failure does.
+    let runningRow = chat("r-live", runtimeState: "running")
+    let runningFocus = workRowFocus(
+      session: runningRow, summary: nil, archived: false, seen: false, now: now
+    )
+    XCTAssertEqual(runningFocus?.status, .working)
+    XCTAssertEqual(runningFocus?.holdsOut, false)
+
+    let cleanDoneRow = chat("r-done", runtimeState: "idle")
+    XCTAssertEqual(
+      workRowFocus(session: cleanDoneRow, summary: nil, archived: false, seen: false, now: now)?.holdsOut,
+      false
+    )
+    let failedRow = chat("r-fail", status: "failed", runtimeState: "failed")
+    XCTAssertEqual(
+      workRowFocus(session: failedRow, summary: nil, archived: false, seen: false, now: now)?.holdsOut,
+      true
+    )
+
+    // 3. P1 #7 + P2 #11b/c + M3: searching a nested subagent inside a folded lane must not teleport the lane
+    // out of Working; Working count excludes nested children/shells; shelfDetail counts done chats; cross-lane busy parents surface.
+    let foldParent = chat("fold-parent", laneId: laneFold.id, title: "Coordinator", runtimeState: "running")
+    let foldChild = chat("fold-child", laneId: laneFold.id, title: "needle-subagent", status: "failed", runtimeState: "failed") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = foldParent.id
+    }
+    let foldShell = makeSession(
+      id: "fold-shell", laneId: laneFold.id, title: "dev server", status: "running", runtimeState: "running"
+    )
+    var attachedShell = foldShell
+    attachedShell.toolType = "shell"
+    attachedShell.chatSessionId = foldParent.id
+    let foldDone = chat("fold-done", laneId: laneFold.id, title: "Finished helper", runtimeState: "idle")
+    let crossCoord = chat("cross-coord", laneId: lanePeer.id, runtimeState: "idle")
+    let crossSub = chat("cross-sub", laneId: laneFold.id, runtimeState: "running") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = crossCoord.id
+    }
+    let fullPres = buildWorkRootSessionPresentation(
+      sessions: [foldParent, foldChild, attachedShell, foldDone, crossCoord, crossSub],
+      optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "",
+      organization: .byLane, orderedLanes: [laneFold, lanePeer],
+      foldBusyLanes: true, now: now
+    )
+    let workingShelf = fullPres.sessionGroups.first { $0.id == workWorkingSectionId }
+    XCTAssertEqual(workingShelf?.displayCount, 4, "Working count must exclude nested subagents & filed shells")
+    XCTAssertEqual(workingShelf?.shelfDetail, "1 done")
+    XCTAssertTrue(fullPres.busySubagentParentIds.contains(crossCoord.id))
+    XCTAssertTrue(fullPres.sessionGroups.first { $0.laneId == laneFold.id }?.inWorkingShelf == true)
+
+    let searchChildPres = buildWorkRootSessionPresentation(
+      sessions: [foldParent, foldChild, attachedShell, foldDone],
+      optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "needle-subagent",
+      organization: .byLane, orderedLanes: [laneFold],
+      foldBusyLanes: true, now: now
+    )
+    XCTAssertTrue(
+      searchChildPres.sessionGroups.first { $0.laneId == laneFold.id }?.inWorkingShelf == true,
+      "Searching a nested subagent inside a folded lane must not teleport the lane out of Working"
+    )
+
+    // 4. P2 #9 + P2 #11a: laneQuietReferenceSessions excludes grouped chats & active Leads;
+    // pruneStaleQuietOpenMarkers keeps lane-open when only grouped/Lead chats run and preserves work-group-open under Archived.
+    let grp = SessionWorkGroup(id: createSessionWorkGroupId("Quiet Guard"), name: "Quiet Guard")
+    let groupedRunning = chat("grp-run", laneId: laneQuiet.id, runtimeState: "running") { $0.workGroup = grp }
+    let ungroupedSettled = chat("ung-settled", laneId: laneQuiet.id, runtimeState: "idle") {
+      $0.settledAt = "2026-12-09T11:00:00.000Z"
+    }
+    let quietPres = buildWorkRootSessionPresentation(
+      sessions: [groupedRunning, ungroupedSettled],
+      optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "",
+      organization: .byLane, orderedLanes: [laneQuiet],
+      foldBusyLanes: true, now: now
+    )
+    XCTAssertEqual(quietPres.laneQuietReferenceSessions.map(\.id), [ungroupedSettled.id])
+    let pruneMarkers: Set<String> = ["lane-open:\(laneQuiet.id)", "work-group-open:\(workCollapseMarkerKey(workGroupKey(grp)))"]
+    let prunedWhileArchived = workPruneStaleQuietOpenMarkers(
+      collapsedSectionIds: pruneMarkers,
+      laneQuietReferenceSessions: quietPres.laneQuietReferenceSessions,
+      workStreamGroups: quietPres.workStreamGroups,
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      showingArchived: true,
+      now: now
+    )
+    XCTAssertTrue(prunedWhileArchived.updatedIds.contains("lane-open:\(laneQuiet.id)"))
+    XCTAssertTrue(prunedWhileArchived.updatedIds.contains("work-group-open:\(workCollapseMarkerKey(workGroupKey(grp)))"))
+
+    // 5. P2 #10: workSnoozeRegroupDelay schedules turn-stall deadline (silentSince + 5m).
+    let soonStall = chat("soon-stall", runtimeState: "running") {
+      $0.currentTurnStartedAt = "2026-12-09T11:57:00.000Z"
+      $0.lastActivityAt = "2026-12-09T11:58:00.000Z" // stalls at 12:03:00 (180s from now)
+      $0.turnOpenWorkCount = 0
+    }
+    let delay = workSnoozeRegroupDelay(sessions: [soonStall], chatSummaries: [:], now: now)
+    XCTAssertNotNil(delay)
+    XCTAssertEqual(delay ?? 0, 180, accuracy: 0.5)
+    var nonStalling = soonStall
+    nonStalling.turnOpenWorkCount = 2
+    XCTAssertNil(workSnoozeRegroupDelay(sessions: [nonStalling], chatSummaries: [:], now: now))
+
+    // 6. P1 #8: Cross-machine roster projection preserves startedAt, launchedBySessionId, nextWakeAt,
+    // awaitingOwnWorkAt, turnOpenWorkCount and latches stable startedAt across messages when host omits startedAt.
+    let remoteChat = RemoteRosterChat(
+      id: "rm-coord", laneId: "rm-lane", title: "Remote Coord", provider: "claude", model: "claude-opus",
+      toolType: "claude-chat", status: .idle, lastActivityAt: "2026-12-09T11:59:00.000Z",
+      nextWakeAt: "2026-12-09T12:30:00.000Z",
+      currentTurnStartedAt: "2026-12-09T11:55:00.000Z",
+      startedAt: "2026-12-09T09:00:00.000Z",
+      launchedBySessionId: "rm-launcher",
+      awaitingOwnWorkAt: "2026-12-09T11:58:00.000Z",
+      turnOpenWorkCount: 0
+    )
+    let legacyRemoteChat = RemoteRosterChat(
+      id: "rm-legacy", laneId: "rm-lane", title: "Legacy Host", provider: "claude", model: "claude-opus",
+      toolType: "claude-chat", status: .running, lastActivityAt: "2026-12-09T11:59:00.000Z"
+    )
+    let remoteRepo = WorkRemoteMachineRepo(
+      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
+      lanes: [RemoteRosterLane(id: "rm-lane", name: "Remote", color: nil, icon: nil, laneType: "worktree", branchRef: "feat")],
+      chats: [remoteChat, legacyRemoteChat]
+    )
+    let input1 = WorkRootPresentationBuildInput(
+      localSessions: [], localLanes: [], localArchivedLanes: [],
+      localChatSummaries: [:], syncChatSummaryCache: [:],
+      activeRoster: nil, focusedListed: false, remoteMachineRepos: [remoteRepo],
+      activeLaunches: [], sideChatPointerOverrides: [:], knownSideChatSessionIds: [],
+      deletingLaneIds: [], focusedRosterLive: false, pullRequests: [], githubPrs: [],
+      optimisticSessions: [:], includeFocusedOptimistic: false, pendingCreationOptimisticSessions: [:],
+      archivedSessionIdsStorage: "", selectedStatus: .all, selectedLaneId: "all",
+      machineFilterStorage: "", machineFilterOptions: [], searchText: "", terminalBuffers: [:],
+      organization: .byLane, pinnedLaneIds: [], foldBusyLanes: true, laneReturnState: .empty,
+      seenAtBySessionIdOverride: [:]
+    )
+    let built1 = workPrepareAndBuildRootSessionPresentation(input: input1)
+    let projected = built1.presentation.rowById["rm-coord"]
+    XCTAssertEqual(projected?.startedAt, "2026-12-09T09:00:00.000Z")
+    XCTAssertEqual(projected?.launchedBySessionId, "rm-launcher")
+    XCTAssertEqual(projected?.nextWakeAt, "2026-12-09T12:30:00.000Z")
+    XCTAssertEqual(projected?.awaitingOwnWorkAt, "2026-12-09T11:58:00.000Z")
+    XCTAssertEqual(projected?.turnOpenWorkCount, 0)
+    XCTAssertEqual(built1.rosterStartedAtBySessionId["rm-legacy"], "2026-12-09T11:59:00.000Z")
+
+    var updatedLegacy = legacyRemoteChat
+    updatedLegacy.lastActivityAt = "2026-12-09T12:04:00.000Z"
+    var input2 = input1
+    input2.remoteMachineRepos = [WorkRemoteMachineRepo(
+      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
+      lanes: remoteRepo.lanes, chats: [remoteChat, updatedLegacy]
+    )]
+    input2.rosterStartedAtBySessionId = built1.rosterStartedAtBySessionId
+    let built2 = workPrepareAndBuildRootSessionPresentation(input: input2)
+    XCTAssertEqual(
+      built2.presentation.rowById["rm-legacy"]?.startedAt,
+      "2026-12-09T11:59:00.000Z",
+      "Latched startedAt must stay stable across new messages when an older host omits startedAt"
+    )
+
+    // 7. M5: Workstream Group returning from Working floats above unpinned active groups.
+    let grpA = SessionWorkGroup(id: createSessionWorkGroupId("Alpha Active"), name: "Alpha Active")
+    let grpB = SessionWorkGroup(id: createSessionWorkGroupId("Beta Returning"), name: "Beta Returning")
+    let gARow = chat("ga-1", laneId: laneFold.id, runtimeState: "idle") {
+      $0.workGroup = grpA
+      $0.startedAt = "2026-12-09T11:30:00.000Z"
+    }
+    let gBRunning = chat("gb-1", laneId: lanePeer.id, runtimeState: "running") {
+      $0.workGroup = grpB
+      $0.startedAt = "2026-12-09T09:00:00.000Z"
+    }
+    let baselineGroups = buildWorkRootSessionPresentation(
+      sessions: [gARow, gBRunning], optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "", organization: .byLane,
+      orderedLanes: [laneFold, lanePeer], foldBusyLanes: true, now: now
+    )
+    var gBNeedsYou = gBRunning
+    gBNeedsYou.pendingInputItemId = "ask-gb"
+    let returnedGroups = buildWorkRootSessionPresentation(
+      sessions: [gARow, gBNeedsYou], optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "", organization: .byLane,
+      orderedLanes: [laneFold, lanePeer], foldBusyLanes: true,
+      workGroupReturnState: baselineGroups.workGroupReturnState,
+      now: now.addingTimeInterval(30)
+    )
+    XCTAssertEqual(
+      returnedGroups.workStreamGroups.filter { $0.shelf == .active }.map(\.group.name),
+      ["Beta Returning", "Alpha Active"]
+    )
+
+    // 8. Stale syncChatSummaryCache entries must never leak pendingInputItemId,
+    // nextWakeAt, or awaitingOwnWorkAt into presentation when a live roster row omits them.
+    let staleSummaryJson = Data(#"""
+    {
+      "sessionId": "rm-stale",
+      "laneId": "rm-lane",
+      "provider": "claude",
+      "model": "claude-opus",
+      "status": "idle",
+      "startedAt": "2026-12-09T08:00:00.000Z",
+      "lastActivityAt": "2026-12-09T11:50:00.000Z",
+      "awaitingInput": true,
+      "pendingInputItemId": "ask-stale",
+      "nextWakeAt": "2026-12-09T12:45:00.000Z",
+      "awaitingOwnWorkAt": "2026-12-09T11:45:00.000Z",
+      "launchedBySessionId": "rm-parent",
+      "turnOpenWorkCount": 0,
+      "currentTurnStartedAt": "2026-12-09T11:40:00.000Z"
+    }
+    """#.utf8)
+    let staleCachedSummary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: staleSummaryJson)
+    let liveOmittedRosterChat = RemoteRosterChat(
+      id: "rm-stale", laneId: "rm-lane", title: "Live Idle Remote", provider: "claude", model: "claude-opus",
+      toolType: "claude-chat", status: .idle, lastActivityAt: "2026-12-09T11:59:00.000Z"
+    )
+    var inputStale = input1
+    inputStale.remoteMachineRepos = [WorkRemoteMachineRepo(
+      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
+      lanes: remoteRepo.lanes, chats: [liveOmittedRosterChat]
+    )]
+    inputStale.syncChatSummaryCache = ["rm-stale": staleCachedSummary]
+    let builtStale = workPrepareAndBuildRootSessionPresentation(input: inputStale)
+    let staleProjected = builtStale.presentation.rowById["rm-stale"]
+    XCTAssertNil(
+      builtStale.effectiveChatSummaries["rm-stale"],
+      "Stale syncChatSummaryCache must not be injected into effectiveChatSummaries"
+    )
+    XCTAssertNil(staleProjected?.pendingInputItemId)
+    XCTAssertNil(staleProjected?.nextWakeAt)
+    XCTAssertNil(staleProjected?.awaitingOwnWorkAt)
+    XCTAssertNil(staleProjected?.turnOpenWorkCount)
+    XCTAssertNil(staleProjected?.currentTurnStartedAt)
+    XCTAssertEqual(staleProjected?.startedAt, "2026-12-09T08:00:00.000Z")
+    XCTAssertEqual(staleProjected?.launchedBySessionId, "rm-parent")
   }
 }
 

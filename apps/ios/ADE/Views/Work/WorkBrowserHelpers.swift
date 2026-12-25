@@ -257,7 +257,7 @@ func workFilteredSessions(
         session: session,
         phase: phase,
         laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
-        nextWakeAt: chatSummaries[session.id]?.nextWakeAt,
+        nextWakeAt: workEffectiveNextWakeAt(session: session, summary: chatSummaries[session.id]),
         busySubagentParentIds: busySubagentParentIds,
         now: now
       )

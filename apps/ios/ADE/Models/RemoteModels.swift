@@ -9171,6 +9171,16 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   var toolUse: [SessionToolUse]? = nil
   /// When the running turn began, for the marks' liveness rule. Older hosts omit it.
   var currentTurnStartedAt: String? = nil
+  /// Earliest armed, unpaused scheduled wake for this session, mirrored from
+  /// `AgentChatSessionSummary` / `RemoteRosterChat` so cross-machine rows keep
+  /// pending/overdue wake state even when `chatSummaries[id]` is nil.
+  var nextWakeAt: String? = nil
+  /// When the turn-end check (Jev) read the last reply as waiting on the chat's
+  /// own work. Mirrored from `AgentChatSessionSummary` / `RemoteRosterChat`.
+  var awaitingOwnWorkAt: String? = nil
+  /// Work the live turn still has open (`0` enables 5-minute turn-stall detection).
+  /// Mirrored from `AgentChatSessionSummary` / `RemoteRosterChat`.
+  var turnOpenWorkCount: Int? = nil
   /// Client-only: the segmented setup rail of a chat launch that still owns
   /// this row (`workOverlayChatLaunches`). Never on the wire — not in
   /// `CodingKeys` — and nil for every ordinary session.
@@ -9265,6 +9275,9 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.modelHandoffHistory == rhs.modelHandoffHistory,
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
+      lhs.nextWakeAt == rhs.nextWakeAt,
+      lhs.awaitingOwnWorkAt == rhs.awaitingOwnWorkAt,
+      lhs.turnOpenWorkCount == rhs.turnOpenWorkCount,
       lhs.launchRail == rhs.launchRail,
       lhs.isRosterProjected == rhs.isRosterProjected
     else { return false }
@@ -9340,6 +9353,9 @@ extension TerminalSessionSummary {
     case modelHandoffHistory
     case toolUse
     case currentTurnStartedAt
+    case nextWakeAt
+    case awaitingOwnWorkAt
+    case turnOpenWorkCount
   }
 
   init(from decoder: Decoder) throws {
@@ -9415,6 +9431,9 @@ extension TerminalSessionSummary {
     // Tolerant like the decorations above: a mark this build cannot read drops the marks, never the row.
     toolUse = try? container.decodeIfPresent([SessionToolUse].self, forKey: .toolUse)
     currentTurnStartedAt = try? container.decodeIfPresent(String.self, forKey: .currentTurnStartedAt)
+    nextWakeAt = try? container.decodeIfPresent(String.self, forKey: .nextWakeAt)
+    awaitingOwnWorkAt = try? container.decodeIfPresent(String.self, forKey: .awaitingOwnWorkAt)
+    turnOpenWorkCount = try? container.decodeIfPresent(Int.self, forKey: .turnOpenWorkCount)
   }
 }
 
