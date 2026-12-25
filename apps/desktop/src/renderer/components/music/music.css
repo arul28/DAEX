@@ -23,7 +23,6 @@
   .ade-music-nav-item[data-active="true"]::before { display: none; }
   .ade-music-nav-item > span,
   .ade-music-nav-label,
-  .ade-music-mark-label,
   .ade-music-account-text,
   .ade-music-account-caret { display: none; }
   .ade-music-account { justify-content: center; padding: 6px 0; }
@@ -36,6 +35,7 @@
   .ade-music-hero-text h1 { font-size: 26px; }
   .ade-music-welcome-points { grid-template-columns: 1fr; }
   .ade-music-results-top { grid-template-columns: 1fr; }
+  .ade-music-top-open { min-height: 0; }
   .ade-music-mosaic-grid { grid-template-columns: repeat(6, 1fr); }
 }
 @container music (max-width: 720px) {

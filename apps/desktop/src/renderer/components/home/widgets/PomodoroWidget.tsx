@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowCounterClockwise, Pause, Play, Timer } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, MusicNotes, Pause, Play, Timer } from "@phosphor-icons/react";
 import { create } from "zustand";
 import { WelcomeCardHead } from "../../projects/ProjectWelcomeSidePanels";
 import { showToast } from "../../app/toast/toastStore";
@@ -8,6 +8,7 @@ import { useWidgetSpan, useWidgetVisible } from "../HomeWidgetGrid";
 import type { HomeWidgetProps } from "../homeWidgetRegistry";
 import "../homeWidgets.css";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
+import { musicActions, readMusicState, useMusicState } from "../../music/musicStore";
 
 /**
  * Focus timer. One timer for the whole app, kept by end time rather than by
@@ -31,6 +32,8 @@ type FocusState = {
   endsAt: number | null;
   /** Time left when paused; null when not paused. */
   pausedMs: number | null;
+  /** The loaded song plays while the person focuses, and pauses when they stop. */
+  music: boolean;
   /** Completed focus sessions and minutes per local day. */
   log: Record<string, { sessions: number; minutes: number }>;
 };
@@ -40,7 +43,7 @@ function phaseMs(state: Pick<FocusState, "phase" | "focusMinutes">): number {
 }
 
 function readState(): FocusState {
-  const fallback: FocusState = { phase: "focus", focusMinutes: 25, endsAt: null, pausedMs: null, log: {} };
+  const fallback: FocusState = { phase: "focus", focusMinutes: 25, endsAt: null, pausedMs: null, music: false, log: {} };
   try {
     const raw = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null") as Partial<FocusState> | null;
     if (!raw) return fallback;
@@ -49,6 +52,7 @@ function readState(): FocusState {
       focusMinutes: typeof raw.focusMinutes === "number" && raw.focusMinutes >= 1 && raw.focusMinutes <= 180 ? raw.focusMinutes : 25,
       endsAt: typeof raw.endsAt === "number" ? raw.endsAt : null,
       pausedMs: typeof raw.pausedMs === "number" ? raw.pausedMs : null,
+      music: raw.music === true,
       log: raw.log && typeof raw.log === "object" ? raw.log : {},
     };
   } catch {
@@ -61,33 +65,47 @@ type FocusStore = FocusState & {
   pause: () => void;
   reset: () => void;
   setFocusMinutes: (minutes: number) => void;
+  setMusic: (on: boolean) => void;
   complete: () => Promise<void>;
 };
 
 const useFocusStore = create<FocusStore>((set, get) => {
   const save = (patch: Partial<FocusState>) => {
     set(patch);
-    const { phase, focusMinutes, endsAt, pausedMs, log } = get();
+    const { phase, focusMinutes, endsAt, pausedMs, music, log } = get();
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ phase, focusMinutes, endsAt, pausedMs, log }));
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ phase, focusMinutes, endsAt, pausedMs, music, log }));
     } catch {
       // Unavailable storage: the timer still runs this session.
     }
     schedule();
+  };
+  /** Only for a focus phase: a break, and the end of one, say nothing about music. */
+  const withMusic = (play: boolean) => {
+    const { music, phase } = get();
+    if (!music || phase !== "focus") return;
+    if (play) void musicActions.play();
+    else if (readMusicState()?.playback.isPlaying) void musicActions.pause();
   };
   return {
     ...readState(),
     start: () => {
       const state = get();
       const left = state.pausedMs ?? phaseMs(state);
+      withMusic(true);
       save({ endsAt: Date.now() + left, pausedMs: null });
     },
     pause: () => {
       const { endsAt } = get();
       if (endsAt == null) return;
+      withMusic(false);
       save({ endsAt: null, pausedMs: Math.max(0, endsAt - Date.now()) });
     },
-    reset: () => save({ phase: "focus", endsAt: null, pausedMs: null }),
+    reset: () => {
+      if (get().endsAt != null) withMusic(false);
+      save({ phase: "focus", endsAt: null, pausedMs: null });
+    },
+    setMusic: (music) => save({ music }),
     setFocusMinutes: (minutes) => save({ focusMinutes: minutes, ...(get().phase === "focus" ? { endsAt: null, pausedMs: null } : {}) }),
     complete: async () => {
       const ending = get();
@@ -120,6 +138,8 @@ const useFocusStore = create<FocusStore>((set, get) => {
       }
       const state = get();
       if (state.phase !== ending.phase || state.endsAt !== ending.endsAt) return;
+      // Not for a block that ended while ADE was closed.
+      if (Date.now() - (state.endsAt ?? 0) < 10_000) withMusic(false);
       if (state.phase === "focus") {
         // Credit the day the session ended on.
         const day = localDayKey(new Date(state.endsAt ?? Date.now()));
@@ -197,6 +217,7 @@ export default function PomodoroWidget({ item }: HomeWidgetProps) {
   const today = localDayKey();
   const todayLog = state.log[today] ?? { sessions: 0, minutes: 0 };
   const streak = useMemo(() => focusStreak(state.log, today), [state.log, today]);
+  const hasSong = useMusicState((s) => Boolean(s?.playback.nowPlaying));
   const span = useWidgetSpan(item);
   const big = span.w >= 2 || span.h >= 2;
   // The last seven days, oldest first, for the week strip.
@@ -263,6 +284,18 @@ export default function PomodoroWidget({ item }: HomeWidgetProps) {
             {running || state.pausedMs != null || state.phase === "break" ? (
               <button type="button" className="kit-icon-btn" aria-label="Reset timer" title="Reset" onClick={state.reset}>
                 <ArrowCounterClockwise size={14} />
+              </button>
+            ) : null}
+            {hasSong || state.music ? (
+              <button
+                type="button"
+                className="kit-icon-btn"
+                aria-label="Play music while you focus"
+                aria-pressed={state.music}
+                title={state.music ? "Music plays while you focus" : "Play music while you focus"}
+                onClick={() => state.setMusic(!state.music)}
+              >
+                <MusicNotes size={14} weight={state.music ? "fill" : "regular"} />
               </button>
             ) : null}
           </div>

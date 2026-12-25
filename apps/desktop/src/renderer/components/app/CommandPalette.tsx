@@ -147,6 +147,7 @@ import { readStoredPrsRoute } from "../prs/prsRouteState";
 import { lanePrTagRoutePath, type LaneTabPrTag } from "../lanes/lanePageModel";
 import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
+import { musicPaletteCommands } from "../music/musicPaletteCommands";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
 import { type CopyPlace } from "../projects/accountProjectCopies";
@@ -925,6 +926,7 @@ function CommandPaletteBody({
         group: "Navigation",
         run: () => navigate("/history"),
       },
+      ...musicPaletteCommands(),
       // Automations is the one tab the web client hides outright: the host
       // registers no `automations.*` action, so its page is a coming-soon
       // screen there. Offering a command that leads to it would be the palette

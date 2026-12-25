@@ -504,8 +504,18 @@ export async function callInOtherWindow(sessionId: string): Promise<{ sessionId:
     : null;
 }
 
+let musicHeld = false;
+/** The music on this computer is quiet from the moment the mic opens until the call ends. */
+function holdMusic(): void {
+  const inCall = pendingAttempts.size > 0 || activeConnections.size > 0;
+  if (inCall === musicHeld) return;
+  musicHeld = inCall;
+  void window.ade?.music?.hold(inCall).catch(() => {});
+}
+
 /** Main holds an update's restart while a call runs or connects. The web coordinates across tabs via BroadcastChannel. */
 function reportCallActive(): void {
+  holdMusic();
   if (isWebClientMode()) {
     if (currentWindowCall()) getWebCallSyncChannel();
     return;

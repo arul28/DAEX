@@ -6750,7 +6750,7 @@ declare global {
       databaseCopies?: DatabaseCopiesBridge;
       /** Home page widgets backed by the desktop main process. Absent on the web client. */
       home?: HomeWidgetsBridge;
-      /** Desktop-local Music: Apple Music playback and Spotify Connect, with catalog and library browsing. */
+      /** Desktop-local Music: Apple Music, and control of the Spotify app on this computer. */
       music?: MusicBridge;
       perf: {
         getConfig: () => Promise<{

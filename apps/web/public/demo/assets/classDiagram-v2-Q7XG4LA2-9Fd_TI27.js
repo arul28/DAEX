@@ -1,0 +1,1 @@
+import{GKt as e}from"./demo-shared-Db4-E2T8.js";import{i as t,n,r,t as i}from"./chunk-727SXJPM-Cvs8JpPr.js";var a={parser:n,get db(){return new i},renderer:r,styles:t,init:e(e=>{e.class||={},e.class.arrowMarkerAbsolute=e.arrowMarkerAbsolute},`init`)};export{a as diagram};
