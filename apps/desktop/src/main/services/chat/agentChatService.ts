@@ -104719,8 +104719,12 @@ export function createAgentChatService(args: {
     loadDetail: (detailArgs, options) => loadExternalSessionDetail(detailArgs, options),
     reopenCli: (reopenArgs) => cliLifecycle.reopenCli(reopenArgs),
     onReopened: (deletedId, chatSessionId) => {
-      if (chatSessionId === deletedId) notifyCloudRunnerChatReopened(deletedId);
-      else tellCloudRunners(deletedId, (runners) => runners.moved(deletedId, chatSessionId));
+      if (chatSessionId === deletedId) {
+        getExternalParentRouter()?.clearDeletedParent?.(deletedId);
+        notifyCloudRunnerChatReopened(deletedId);
+      } else {
+        tellCloudRunners(deletedId, (runners) => runners.moved(deletedId, chatSessionId));
+      }
     },
     readCliTerminalTail: (transcriptPath) => cliLifecycle.readTerminalTail(transcriptPath),
     keptFiles: {

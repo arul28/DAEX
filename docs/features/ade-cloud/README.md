@@ -2815,11 +2815,13 @@ and cloud automations send it with no computer. Routes:
   parents) instead prunes only the parent's host-level mirrored cards
   (`pruneMirroredCardsForDeletedParents`) and tombstones the deleted parent in
   `deletedParents` (persisted to `<stateDir>/deleted-parents.json`, bounded to 1,024
-  entries / 30 days via `lockedSave` so tombstones survive brain restarts) so stale
+  entries / 30 days via `lockedSave` with last-writer-wins `clearedAt` markers so
+  tombstones and heals converge across sibling brains and survive restarts) so stale
   remote heartbeats or local card re-opens cannot revive `activeMirroredCards`
-  (clearing both in memory and on disk via `clearDeletedParent` once the parent is
-  confirmed live in a booted scope or accepts a completion delivery without a newer
-  delete), leaving
+  (clearing both in memory and on disk via `clearDeletedParent` when the chat is
+  reopened under its own id, confirmed live in a booted scope, or accepts a completion
+  delivery without a newer delete, while returning `"pending"` if an unbooted scope
+  still holds its transcript on disk), leaving
   remote child records and Cloud provisioning alone.
 - **A Mac counts as used from its first report** (it is signed in then), in that
   report's own write: its screen and apps go past its brain, so nothing could

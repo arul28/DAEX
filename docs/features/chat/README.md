@@ -2623,10 +2623,13 @@ written after, since the notice is the dedupe anchor.
   (excluding moved-away copies) still prune the deleted parent's host-level mirrored
   cards (`pruneMirroredCardsForDeletedParents`) and tombstone the deleted parent
   in `deletedParents` (persisted to `<stateDir>/deleted-parents.json`, bounded to
-  1,024 entries / 30 days via `lockedSave` so tombstones survive brain restarts)
-  against stale remote heartbeats or local card re-opens (clearing in memory and
-  on disk via `clearDeletedParent` once the parent is confirmed live in a booted
-  scope or accepts a completion delivery without a newer delete), without touching its
+  1,024 entries / 30 days via `lockedSave` with last-writer-wins `clearedAt`
+  markers so tombstones and heals converge across sibling brains and survive
+  restarts) against stale remote heartbeats or local card re-opens (clearing in
+  memory and on disk via `clearDeletedParent` when reopened under its own id,
+  confirmed live in a booted scope, or accepting a completion delivery without a
+  newer delete, while returning `"pending"` if an unbooted scope still holds its
+  transcript on disk), without touching its
   subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
@@ -2656,7 +2659,9 @@ written after, since the notice is the dedupe anchor.
   lock it can't take, or a file it can't read, leaves the file as it is and the
   save reports failure). One that reads but does not parse is kept as
   `<file>.corrupt-<ms>` and this brain's records are written fresh. A wake no record here accepts reads the first two
-  again; an `external-chats.json` lookup that misses reads it again at most
+  again; `deleted-parents.json` loads at startup (retrying on read failure), reloads
+  when its file stamp changes, and retries dirty saves on the pump interval and at
+  shutdown; an `external-chats.json` lookup that misses reads it again at most
   every 5 s, and a deleted copy's route whenever the file changed.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and
