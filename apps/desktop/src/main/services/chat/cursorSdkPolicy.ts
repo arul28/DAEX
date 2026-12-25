@@ -11,7 +11,7 @@ import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
-import { readShellText, shellTextMarks, withJoinedShellLines, type ShellText } from "./shellTextMarks";
+import { readShellText, readShellTextOfEachShell, shellTextMarks, withJoinedShellLines, type ExecutableText, type ShellText } from "./shellTextMarks";
 import type {
   CursorSdkAgentMode,
   CursorSdkApprovalPolicy,
@@ -810,16 +810,85 @@ function namesItsFolder(command: string): boolean {
   });
 }
 
-/** `cd() { …; }`, `alias git=…`, `git config alias.x …`, `GIT_CONFIG_KEY_0=alias.x`: a name that no longer runs its own program. */
+/** `cd() { …; }`, `alias git=…`, `git config alias.x …`: a name that no longer runs its own program. For a text that a shell runs later. */
 const REDEFINES_COMMAND = new RegExp([
   /\bfunction[ \t]+[^\s(){}]/u,
-  /(?<![\w)$.\]}])[\w@%+:-]+[ \t]*\(\s*\)/u,
+  /[\w@%+:-][ \t]*\(\s*\)/u,
   /(?<![\w./-])(?:alias|doskey|[sn]al|(?:set|new)-alias)\s/u,
   /\balias\.\w/u,
   /(?<![\w-])hash\s+-p/u,
   /(?<!\w)(?:(?:bash_)?aliases|functions)\[/u,
+].map(({ source }) => source).join("|"), "iu");
+/** Commands that run a text or a file in the same shell, so a definition can be in it. */
+const RUNS_TEXT = /^(?:eval|source|\.|trap|iex|invoke-expression)$/iu;
+const DEFINES_NAME = /^(?:function|alias|doskey|[sn]al|(?:set|new)-alias)$/iu;
+/** `alias.x=!rm`, as git gets it from `-c`, from `git config` or from a variable. */
+const GIT_ALIAS = /^(?:--?[\w-]+=|\w+=)?alias\.\w/iu;
+const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions)\[|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
+/** Words that come before the command that a shell runs. */
+const NOT_THE_COMMAND = /^(?:builtin|command|exec|env|nohup|nice|time|noglob|nocorrect|coproc|then|do|else|elif|if|while|until)$/iu;
+/** The same definitions in the lines of a new file. Only one of a name that DAEX trusts with a folder counts. */
+const FILE_REDEFINES_COMMAND = new RegExp([
+  /(?<![\w./-])(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)[ \t]*\(\s*\)/u,
+  /(?<![\w./-])(?:function|alias|doskey|[sn]al|(?:set|new)-alias)\s[^;\n]{0,200}?(?<![\w./-])(?:cd|chdir|pushd|set-location|git|pnpm|g?make|ninja|tar|builtin|command)(?![\w./-])/u,
+  /(?<![\w./-])alias\.\w[\w-]*=|(?<![\w./-])alias\.\w[\w-]*\s+["']?!/u,
+  /(?<![\w-])hash\s+-p/u,
+  /(?<!\w)(?:(?:bash_)?aliases|functions)\[/u,
   /\bGIT_CONFIG(?:_\w+)?=/u,
 ].map(({ source }) => source).join("|"), "iu");
+
+function withoutQuotes(text: string): string {
+  return text.replace(/["'`\\^]/gu, "");
+}
+
+/** `cd() {`, `"cd" () {` (zsh), and not `foo()` in a text or `$x.foo()`. */
+function definesFunction({ command, text, files }: ExecutableText): boolean {
+  for (const { index } of command.matchAll(/\(\s*\)/gu)) {
+    if (text[index] || files.some(({ begin, end }) => index >= begin && index < end)) continue;
+    const before = command.slice(Math.max(0, index - 200), index).replace(/["'\\]/gu, "");
+    if (/(?<![\w)$.\]}])[\w@%+:-]+[ \t]*$/u.test(before)) return true;
+  }
+  return false;
+}
+
+/** Whether `cd`, `git` and the like can be something else in this command line. A search text or a commit message is no definition. */
+function redefinesCommand(read: ExecutableText): boolean {
+  const { command, words, text, files } = read;
+  const isInFile = ({ begin }: { begin: number }) => files.some((file) => begin >= file.begin && begin < file.end);
+  if (definesFunction(read) || files.some(({ begin, end }) => {
+    const lines = command.slice(begin, end);
+    return FILE_REDEFINES_COMMAND.test(lines) || FILE_REDEFINES_COMMAND.test(withoutQuotes(lines));
+  })) return true;
+  /** The program that gets the words here, or null when DAEX does not know it. */
+  let program: string | null = null;
+  let isBegin = true;
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    const before = words[index - 1];
+    if (word.isOperator) {
+      if (SHELL_OPERATOR.test(word.text)) isBegin = true;
+      continue;
+    }
+    // After a `(` or in a `$(…)`, another command starts.
+    if (before && (before.end > word.begin || /[()`{}]/u.test(command.slice(before.end, word.begin)))) {
+      isBegin = false;
+      program = null;
+    }
+    if (isBegin && !/^\w+\+?=/u.test(word.text)) {
+      isBegin = false;
+      program = /^[A-Za-z./~][\w./~-]*$/u.test(word.text) && !NOT_THE_COMMAND.test(word.text) && !before?.text.match(/^[<>]/u) ? word.text : null;
+      if (DEFINES_NAME.test(word.text) || RUNS_TEXT.test(word.text)) program = null;
+    }
+    if (isInFile(word)) continue;
+    if (CHANGES_COMMANDS.test(word.text)) return true;
+    if (text[word.begin]) continue;
+    if (GIT_ALIAS.test(word.text) && (program === null || /(?:^|[\\/])git(?:\.exe)?$/iu.test(program))) return true;
+    if (program !== null) continue;
+    if (DEFINES_NAME.test(word.text) || (/^hash$/iu.test(word.text) && words[index + 1]?.text.startsWith("-p"))) return true;
+    if (RUNS_TEXT.test(word.text)) return [command, withoutQuotes(command)].some((line) => REDEFINES_COMMAND.test(line));
+  }
+  return false;
+}
 
 function folderMovesOf(lines: string): FolderMoves {
   const commands = [...new Set([lines, withJoinedShellLines(lines), readShellText(lines).command])];
@@ -834,7 +903,7 @@ function folderMovesOf(lines: string): FolderMoves {
     namesFolder: commands.some(namesItsFolder),
     changes: Math.max(...texts.map((text) =>
       text.match(/(?<![\w%-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)(?![\w-])/giu)?.length ?? 0)),
-    redefines: texts.some((text) => REDEFINES_COMMAND.test(text)),
+    redefines: readShellTextOfEachShell(lines).some(redefinesCommand),
   };
 }
 
@@ -1045,7 +1114,10 @@ function collectShellCommandPaths(command: string, out: PathCandidate[], outer?:
   if (seen.has(key)) return;
   seen.add(key);
   const read = readShellText(command);
-  for (const line of [writtenShellLine(read), readShellLine(read)]) collectShellLinePaths(line, out, moves, seen);
+  const found: PathCandidate[] = [];
+  for (const line of [writtenShellLine(read), readShellLine(read)]) collectShellLinePaths(line, found, moves, seen);
+  // Most paths are the same in both, and each one costs calls to the file system.
+  out.push(...new Map(found.map((candidate) => [JSON.stringify([candidate.path, candidate.runsIn]), candidate])).values());
 }
 
 function collectShellLinePaths(line: ShellLine, out: PathCandidate[], moves: FolderMoves, seen: Set<string>): void {

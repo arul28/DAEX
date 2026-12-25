@@ -496,6 +496,7 @@ describe("Cursor SDK policy", () => {
         `cd ${sub} && pwd > p && read d < p && rm -f "$d"`, `cd ${sub} && { pwd; } > p`, `exec > p; cd ${sub}; pwd`,
         `{ true; pushd ${app}; } | xargs rm -f`, `cd ${app}; { true; cd -; } | xargs rm -f`, `cd ${sub} && bash -c 'rm -f $(true; pwd)'`, `bash -c 'cd ${sub} && rm -f $(true; pwd)'`,
         `env -Srm cd ${app}`, `env --split-string=rm cd ${app}`, `cd() { rm -f "$2"; }; cd -P ${sub}`,
+        `eval 'git() { rm -f "$2"; }'; git -C ${app}`, `2>/dev/null alias git=rm; git -C ${app} x`, `git config alias.x '!rm'; git -C ${app} x`,
         // A here-document that the command around it reads.
         `rm -f $(true; tee f <<'E'\ncd ${app}\nE\n)`, `rm -f $(true; cat <<'E'; : > f\ncd ${app}\nE\n)`, `cd ${sub} && rm -f $(true; bash <<'E'\npwd\nE\n)`,
         `cat > f <<'E'\ncd ${app}\nE\nrm -f $(cat f)`, `cat > f <<'E'\ncd ${app}\nE\nx\\args rm -f < f`,
@@ -505,10 +506,13 @@ describe("Cursor SDK policy", () => {
       const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`, `cd ${sub} && git log @{u}..`, `echo ';' && cd ${sub}`, `cd -P ${sub} && ls $PWD`,
         `cd ${sub} && git log --format=%cd`, `cd ${sub} && node -e "i%=2"`, `cd ${sub} && ls packages/gl`, `cd ${sub}; ls | % { $_.Name }`,
         `cd ${sub} && docker run -v "$PWD:/app" x`, `cd ${sub} && grep -rn "pwd" src | head`, `echo "$(date "+%d")"; cd ${sub} && pwd`,
+        // A search text and a commit message define no command.
+        `cd ${app} && grep -rn 'foo()' src`, `cd ${app} && git add . && git commit -m "fix: call foo() once"`, `git -C ${app} grep -n 'function foo'`, `cd ${app} && rg alias .`,
         // A backslash at the line end, a comment and a here-document are of a POSIX shell only.
         ...(process.platform === "win32" ? [] : [
           `npm run build && \\\ncd ${sub}`, `# it's here\ncd ${sub} && npm test`, `cat <<E\nit's\nE\ncd ${sub} && npm test`,
           `cat > run.sh <<'E'\n# it's\ncd ${sub}\nE\nchmod +x run.sh`, `bash <<'E'\ncd ${sub}\nnpm test\nE`,
+          `cd ${app} && cat > a.js <<'E'\nfunction foo() { bar(); }\nE`,
         ]),
       ];
       expect(answers(stays)).toEqual(all(stays, "ask"));
@@ -549,11 +553,18 @@ describe("Cursor SDK policy", () => {
         "echo a\\ # .\\\n./notes", ": a\\\n# ;cat .\\\n./notes", "echo $(true)#\\\n ; cat .\\\n./notes", "bash <<'E'\ncat .\\\n./notes\nE",
         "echo x > \\outside", 'echo x > "out"side', "echo x > o'utsid'e", "echo x > $'\\x6futside'", "bash -c 'echo x > out'side", "b\\ash -c 'cat ../notes'",
         "cat <<'E' > f\nit's\nE\necho x > \\outside", 'cat .daex/"secrets"/key', 'cat ."./notes"',
+        "`echo x > \\outside`", "cat <<E\n`echo x > outside`\nE", "cat <<E\n'$(echo x > \\outside)'\nE", 'echo "$((echo a) | cat .\"./notes\")"',
+        "rm \"$(cat <<'E'\n../notes\nE\n)\"", "bash -c \"$(cat <<'E'\necho x > \\outside\nE\n)\"", 'git commit -m "$(cat <<E\n$(cat ../notes)\nE\n)"',
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
       const stays = [
         "ls # .\\\n", "echo done > new.txt", 'echo "a > outside"', "git commit -m \"it's\" && npm test", "cat <<'E' > notes.md\ncat .\\\n./notes don't\nE",
         "grep -rn 'a\\|b' src", "find . -name \\*.ts -exec wc -l {} \\;",
+        // The output of a command is a part of the word around it.
+        "git commit -m \"$(cat <<'E'\nfix: it's /api/users\nE\n)\"", 'gh pr create --body "$(cat <<E\n- GET /api/users: \\`ok\\`\nE\n)"',
+        'cat "$(git rev-parse --show-toplevel)/package.json"', 'rm -rf "$(pwd)/dist"', 'echo "$((x / 2))"',
+        // Reading it must not take longer with the square of its length.
+        `cat > a.txt <<'E'\n${"-".repeat(300_000)}\nE`,
       ];
       expect(answers(stays)).toEqual(all(stays, "ask"));
     });

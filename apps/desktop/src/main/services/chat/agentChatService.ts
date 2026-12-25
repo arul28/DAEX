@@ -61077,8 +61077,13 @@ export function createAgentChatService(args: {
     options: { shared: boolean; accountReadTimeoutMs?: number },
   ): Promise<CodexRuntime> => {
     const overBefore = managed.deleted || serviceDisposed;
+    /** The chat ended while Codex started: nobody would stop this seat later. A one-off caller stops its own. */
+    const assertChatGoesOn = (): void => {
+      if (options.shared && !overBefore && (managed.deleted || serviceDisposed)) throw new Error("The chat ended while Codex started.");
+    };
     const codexDownload = chatPinnedToolDownload(managed, "codex", "Codex");
     if (codexDownload) await codexDownload;
+    assertChatGoesOn();
     logger.info("agent_chat.codex_runtime_start", {
       sessionId: managed.session.id,
       cwd: managed.laneWorktreePath,
@@ -61606,16 +61611,14 @@ export function createAgentChatService(args: {
           extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [MCP_APP_RESOURCE_MIME_TYPE] } },
         }
       }, CODEX_REQUEST_TIMEOUT_MS);
-      // The chat ended while Codex started: nobody would stop this seat later. A one-off caller stops its own.
-      if (options.shared && !overBefore && (managed.deleted || serviceDisposed)) throw new Error("The chat ended while Codex started.");
+      assertChatGoesOn();
     } catch (error) {
       // A process that died before it answered: what it printed is the only
       // account of why, so the turn's Details shows it.
       const tail = host.isGone() ? codexStderrTailFor(host, hostClient) : "";
       leaveHost();
-      throw error instanceof Error ? attachAgentStderrTail(error, tail) : error;
-    } finally {
       if (leaveCodexHostInStart.get(managed) === leaveHost) leaveCodexHostInStart.delete(managed);
+      throw error instanceof Error ? attachAgentStderrTail(error, tail) : error;
     }
     runtime.serverVersion = parseCodexServerVersion(initializeResponse?.userAgent);
 
@@ -61660,6 +61663,14 @@ export function createAgentChatService(args: {
         });
     } else {
       logSkillDelivery(managed, { mechanism: "codex-extra-roots", rootCount: 0, delivered: false, reason: "no_existing_roots" });
+    }
+    // From here the chat's runtime holds the seat.
+    if (leaveCodexHostInStart.get(managed) === leaveHost) leaveCodexHostInStart.delete(managed);
+    try {
+      assertChatGoesOn();
+    } catch (error) {
+      leaveHost();
+      throw error;
     }
     runtime.acceptedSteersHydrationReady = hydrateAcceptedCodexSteers(
       managed,

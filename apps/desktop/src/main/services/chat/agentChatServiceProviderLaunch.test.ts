@@ -34,6 +34,7 @@ import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } fr
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
+import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
 
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
@@ -1145,18 +1146,35 @@ describe("a new chat's warm start", () => {
     service.forceDisposeAll();
   });
 
-  it("stops the Codex app-server of a draft that another model replaces before Codex answers", async () => {
-    mockState.delayedCodexMethods.add("initialize");
-    const { service } = createService();
+  it.each(["initialize", "skills/extraRoots/set"])("stops the Codex app-server of a draft that another model replaces before Codex answers %s", async (method) => {
+    mockState.delayedCodexMethods.add(method);
+    const { service } = createService({ getAdeCliAgentEnv: () => ({ ...process.env, ADE_AGENT_SKILLS_DIRS: os.tmpdir() }) });
     const processKill = vi.spyOn(process, "kill").mockReturnValue(true);
     try {
       await service.prewarmDraft(draft);
-      await vi.waitFor(() => expect(appServers()).toHaveLength(1));
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === method)).toBe(true));
       await service.prewarmDraft({ ...draft, model: "gpt-5.5" });
       await expectProcessTreeSignalled({ callIndex: codexAppServerSpawns()[0]!.callIndex, signal: "SIGTERM", processKill });
     } finally {
       service.forceDisposeAll();
       processKill.mockRestore();
+    }
+  });
+
+  it("starts no Codex app-server for a draft that ended while DAEX downloaded Codex", async () => {
+    let finish!: () => void;
+    const download = vi.spyOn(onDemandTools, "pinnedToolDownload").mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve(undefined as never); }));
+    const { service } = createService();
+    try {
+      await service.prewarmDraft(draft);
+      await vi.waitFor(() => expect(download).toHaveBeenCalled());
+      service.forceDisposeAll();
+      finish();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(appServers()).toHaveLength(0);
+    } finally {
+      service.forceDisposeAll();
+      download.mockRestore();
     }
   });
 });
