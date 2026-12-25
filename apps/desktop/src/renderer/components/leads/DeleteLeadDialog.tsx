@@ -1,7 +1,6 @@
 import React, { useMemo, useRef, useState } from "react";
 import { CaretDown, CaretRight, Cloud, GitBranch, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { plainErrorText } from "../../lib/plainError";
@@ -13,7 +12,8 @@ import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSaved
 import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
 import { cloudLanePendingPower, holdCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
-import { borrowedRunnersWarningForLead, useReadBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedLead } from "../cloudLane/borrowedLead";
+import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
 import { callCloudMachineAction } from "../remoteTargets/useCloudBoxActions";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -204,14 +204,12 @@ export function DeleteLeadDialog({
   const awakeKept = rows.filter((row) => row.cloud?.awake && ["release", "delete_chats"].includes(actionFor(row))).length;
 
   const rowsGoing = (...actions: LeadCleanupAction[]) => rows.filter((row) => actions.includes(actionFor(row)));
-  useReadBorrowers([binding ?? projectBinding, ...rows.map((row) => row.binding)]);
-  const cloudGoing = new Set(rowsGoing("delete_cloud").map((row) => row.cloud?.instanceId));
-  const borrowedWarning = borrowedRunnersWarningForLead(session.id, {
+  const borrowedWarning = useBorrowedWarning([binding, ...rows.map((row) => row.binding)], () => borrowedRunnersWarningForLead(session.id, {
     chatIds: rowsGoing("delete_chats").flatMap((row) => row.threads.map((thread) => thread.id)),
     laneIds: rowsGoing("delete_lane", "delete_cloud").map((row) => row.laneId),
-    machineKeys: cloudComputers.filter((computer) => cloudGoing.has(computer.instanceId)).flatMap((computer) => computer.machineKey ?? []),
-    keepsThreads: !cloudComputerGone(binding ?? projectBinding ?? null),
-  }, localSessions);
+    instanceIds: rowsGoing("delete_cloud").flatMap((row) => row.cloud?.instanceId ?? []),
+    leadComputerGone: cloudComputerGone(binding ?? projectBinding ?? null),
+  }, localSessions));
 
   const pickPreset = (next: DeleteLeadPreset) => {
     setPreset(next);
@@ -381,7 +379,7 @@ export function DeleteLeadDialog({
         if (!nextOpen && !executing) handleClose();
       }}
       title={`Delete Lead "${title}"?`}
-      description={withBorrowedLead(
+      description={borrowedLead(
         borrowedWarning,
         threadCount > 0
           ? `This Lead manages ${plural(threadCount, "thread")}. Choose what happens to them.`

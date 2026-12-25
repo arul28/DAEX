@@ -53,6 +53,7 @@ import {
   SYSTEM_SETTINGS_PANE_URLS,
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
+import { folderMayBeThere } from "../../../shared/projectFolderState";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
 import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
 import type {
@@ -5033,6 +5034,7 @@ export function registerIpc({
           displayName: record.displayName,
           lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : "",
           exists: true,
+          ...(record.folderState ? { folderState: record.folderState } : {}),
           kind: "local",
           gitOriginUrl: record.gitOriginUrl ?? null,
           ...(record.isMain ? { isMain: true } : {}),
@@ -5218,7 +5220,7 @@ export function registerIpc({
             rootPath: project.rootPath,
             displayName: project.displayName || path.basename(project.rootPath),
             gitOriginUrl: project.gitOriginUrl,
-            ...(project.isMain ? { isMain: true } : {}),
+            ...(project.isMain && folderMayBeThere(project) ? { isMain: true } : {}),
           });
         }
       }

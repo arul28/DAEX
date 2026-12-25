@@ -33,7 +33,8 @@ import { isMac } from "../../../lib/platform";
 
 export type ConfirmDialogOptions = {
   title: string;
-  message?: ReactNode;
+  /** A function reads the checkboxes, for words that change with a tick. */
+  message?: ReactNode | ((checked: Readonly<Record<string, boolean>>) => ReactNode);
   /**
    * Content under the message (e.g. the list a decision affects). A function
    * places the checkboxes itself, inside its own rows: each still resolves by
@@ -413,7 +414,7 @@ function ConfirmDialogView({
       // A toned confirm wears the notice card's faint tone edge too.
       {...(icon ? { panelStyle: { border: `1px solid ${noticeTone(tone).edge}` } } : {})}
       title={options.title}
-      description={options.message}
+      description={typeof options.message === "function" ? options.message(checked) : options.message}
       hideClose
       {...(options.returnKeyHint && !awaitingRequired ? { footerStart: <ReturnKeyHint label={options.confirmLabel ?? "OK"} /> } : {})}
       actions={[

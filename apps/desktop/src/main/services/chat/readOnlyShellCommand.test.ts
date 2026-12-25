@@ -6,6 +6,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
   shellCommandIsReadOnly,
+  shellCommandIsReadOnlyInShell,
   shellCommandIsReadOnlyOnPlatform,
   shellInvocationIsReadOnly,
 } from "./readOnlyShellCommand";
@@ -42,13 +43,21 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["\"$ADE_CLI_PATH\" linear issue ADE-296", true],
     ["\"$DAEX_CLI_PATH\" status", true],
     ["\"${DAEX_CLI_BIN_DIR}/daex\" status", true],
-    ["$DAEX_CLI_PATH lanes list", true],
     ["\"$DAEX_CLI_PATH\" lanes create --help", true],
-    // No such variable, so the next word is the program. Without quotes that holds for ours too, when it is not set.
+    // No such variable, so the next word is the program.
     ["$daex_cli_path sh evil.sh --help", false],
+    ["\"$daex_cli_path\" lanes list", false],
+    // Without quotes that holds for ours too, when it is not set.
     ["$DAEX_CLI_PATH sh evil.sh --help", false],
     ["$DAEX_CLI_PATH\\\n sh evil.sh --help", false],
-    ["$DAEX_CLI_PATH git diff", false],
+    // zsh runs the word after a `-`.
+    ["$DAEX_CLI_PATH - sh evil.sh --help", false],
+    ["$DAEX_CLI_PATH -x/run a --help", false],
+    // Without quotes a value with a space, `/tools bin`, starts `/tools`.
+    ["$DAEX_CLI_BIN_DIR/daex linear issue ADE-296", false],
+    ["$DAEX_CLI_BIN_DIR/daex git diff", false],
+    ["$DAEX_CLI_BIN_DIR\"/daex\" lanes list", false],
+    ["$DAEX_CLI_PATH\"\" lanes list", false],
     // Folders of the project.
     ["$env:DAEX_CLI_BIN_DIR/daex lanes list", false],
     ["'$DAEX_CLI_BIN_DIR/daex' lanes list", false],
@@ -207,6 +216,14 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["jq -n '. | env.GH_TOKEN'", false],
     ["jq -n 'import \".ade/secrets/key\" as $d; $d'", false],
     ["jq -nf filter.jq", false],
+    // Its error shows the first line of the "module", which can be a link to a secret.
+    ["jq modulemeta name.json", false],
+    ["jq -L lib . a.json", false],
+    ["jq -Llib . a.json", false],
+    ["jq -nL lib .", false],
+    ["jq --library-path=lib . a.json", false],
+    ["jq .modulemeta a.json", true],
+    ["gh pr view 1 --json title --jq modulemeta", false],
     ["git grep --op=./deploy.sh token", false],
     ["git grep -e -- --op=./deploy.sh token", false],
     ["git diff --ext", false],
@@ -665,11 +682,15 @@ describe("folders on disk", () => {
     const [hooks, setting] = places[owner]!;
     if (setting) execFileSync("git", ["-C", checkout, "config", "core.hooksPath", setting]);
     fs.mkdirSync(hooks, { recursive: true });
-    fs.writeFileSync(path.join(hooks, "pre-commit"), "");
-    const status = (): boolean => shellCommandIsReadOnly("git status", "bash", { cwd: checkout, root: checkout });
-    expect(status()).toBe(true);
-    fs.writeFileSync(path.join(hooks, "post-index-change"), "");
-    expect(status()).toBe(false);
+    // Git runs only the exact name. A new repository can have the sample, and every read of git must stay one there.
+    for (const name of ["pre-commit", "post-index-change.sample", "post-index-changed"]) fs.writeFileSync(path.join(hooks, name), "");
+    const reads = ["git status", "git log -1", "git diff", "git branch", "git show HEAD:a.ts"];
+    const passed = (): string[] => reads.filter((command) => shellCommandIsReadOnly(command, "bash", { cwd: checkout, root: checkout }));
+    expect(passed()).toEqual(reads);
+    // Git for Windows runs the `.exe` too and does not look at `PATHEXT`.
+    vi.stubEnv("PATHEXT", ".CMD");
+    fs.writeFileSync(path.join(hooks, process.platform === "win32" && owner === "git" ? "post-index-change.exe" : "post-index-change"), "");
+    expect(passed()).toEqual([]);
   });
 
   // With the setting `blame.ignoreRevsFile`, `git blame` opens this file from the top of the checkout and prints its first line.
@@ -775,6 +796,19 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["& \"$env:DAEX_CLI_PATH\" status", true],
     ["Get-Content README.md | Select-Object -First 5", true],
     ["git log -3 2>$null", true],
+    ["git log -3 *> $null", true],
+    // In quotes it is the name of a file.
+    ["git log -3 > '$null'", false],
+    ["git log -3 >> '$null'", false],
+    ["git log -3 2>'$null'", false],
+    ["git log -3 > \"$null\"", false],
+    // PowerShell puts the variable's value in only when no quote cuts its name; else the word names a file of the project.
+    ["& $env:DAEX_CLI_BIN_DIR\"/daex\" status", true],
+    ["& '$env:DAEX_CLI_BIN_DIR/daex' status", false],
+    ["& '$env:DAEX_CLI_PATH' status", false],
+    ["& $env:DAEX_CLI_BIN'_DIR/daex' status", false],
+    ["& $env:DAEX_CLI_BIN\"_DIR/daex\" status", false],
+    ["& \"$env:DAEX_CLI_BIN_DIR}/daex\" status", false],
     ["Remove-Item x", false],
     ["Get-ChildItem | ForEach-Object { Remove-Item $_ }", false],
     ["Get-Content (Remove-Item x)", false],
@@ -870,6 +904,37 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["git diff a\u180e--output=x", false],
   ])("%j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "powershell", EMPTY)).toBe(readOnly);
+  });
+});
+
+// When the variable is not set, the shell runs the word after it. When its value has a space, the shell runs the part before the space.
+describe("$DAEX_CLI_PATH without quotes", () => {
+  it.each([
+    "git diff", "diff file a.ts", "skill list", "sync status", "mcp status", "chat list", "history list", "files tree", "tests list", "status",
+    "prs list", "linear issue ADE-296", "jira list", "github issue list", "search x", "help x", "settings find x", "usage limits", "auth status",
+    "lanes list", "machines list", "--text lanes list", "--help",
+  ])("does not read %j", (args) => {
+    expect(shellCommandIsReadOnly(`$DAEX_CLI_PATH ${args}`, "bash", EMPTY)).toBe(false);
+    expect(shellCommandIsReadOnly(`"$DAEX_CLI_PATH" ${args}`, "bash", EMPTY)).toBe(true);
+  });
+});
+
+// Pi runs `bash` through the shell that the person's settings name, or picks one itself.
+describe("shellCommandIsReadOnlyInShell", () => {
+  const GIT_BASH = "C:\\Program Files\\Git\\bin\\bash.exe";
+  const CMD = "C:\\Windows\\System32\\cmd.exe";
+  it.each<[string, string | null, NodeJS.Platform, boolean]>([
+    ["echo %GITHUB_TOKEN%", null, "win32", false],
+    ["echo %GITHUB_TOKEN%", CMD, "win32", false],
+    ["echo %GITHUB_TOKEN%", "C:\\tools\\fish.exe", "win32", false],
+    ["echo %GITHUB_TOKEN%", GIT_BASH, "win32", true],
+    ["git status", null, "win32", true],
+    ["git status", CMD, "win32", true],
+    ["echo a\\;rm x", null, "linux", true],
+    ["echo a\\;rm x", "/bin/zsh", "darwin", true],
+    ["echo a\\;rm x", "/usr/local/bin/pwsh", "darwin", false],
+  ])("%j in %s on %s is read-only: %s", (command, shellPath, platform, readOnly) => {
+    expect(shellCommandIsReadOnlyInShell(command, shellPath, platform, EMPTY)).toBe(readOnly);
   });
 });
 

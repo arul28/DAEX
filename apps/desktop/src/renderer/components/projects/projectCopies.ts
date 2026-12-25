@@ -1,6 +1,7 @@
 import { CopyDestinationChangedError } from "./copyDestination";
 import { pickLiveCheckout } from "../../../shared/crossMachineHandoff";
 import { isLinkedWorktree } from "../../../shared/linkedWorktree";
+import { preferFoldersThatMayBeThere } from "../../../shared/projectFolderState";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
@@ -243,9 +244,9 @@ export function existingCopiesForRepo(
 ): Map<string, ExistingCopy> {
   const copies = new Map<string, ExistingCopy>();
   if (!repoKey) return copies;
-  const here = sources.recents.filter((recent) =>
+  const here = preferFoldersThatMayBeThere(sources.recents.filter((recent) =>
     recent.kind !== "remote" && recent.exists !== false && !isLinkedWorktree(recent)
-    && sameRepositoryNow(repoKeyForUrl(recent.gitOriginUrl), repoKey));
+    && sameRepositoryNow(repoKeyForUrl(recent.gitOriginUrl), repoKey)));
   const recent = here.find((entry) => entry.isMain) ?? here[0];
   if (recent) {
     copies.set(THIS_MACHINE_ID, {

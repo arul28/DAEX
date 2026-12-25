@@ -43,21 +43,22 @@ export type CloudRunnerFacts = {
 export const RUNNER_HAS_COMPUTER_MESSAGE = `This chat already has a ${BRAND.CLOUD_NAME} runner for that OS.`;
 
 /**
- * A runner whose own launch failed before it ever joined: the sweep deletes it (`leftByCancel` in `launches.ts`), so
- * the chat's next start never gets it and isn't refused for it. `c`: the `cloud_computers` name or alias.
+ * A runner whose own launch failed or was cancelled before it ever joined: the sweep deletes it (`leftByCancel` in
+ * `launches.ts`), so the chat's next start never gets it and isn't refused for it. One a cancel kept has no
+ * `request_id`. `c`: the `cloud_computers` name or alias.
  */
-const leftByFailedLaunchSql = (c: string): string => `(${c}.machine_key is null and exists (select 1 from cloud_launches fl
-  where fl.launch_id = ${c}.request_id and fl.user_id = ${c}.user_id and fl.kind = 'runner' and fl.state = 'failed' and fl.join_used_at is null))`;
+const leftByEndedLaunchSql = (c: string): string => `(${c}.machine_key is null and exists (select 1 from cloud_launches fl
+  where fl.launch_id = ${c}.request_id and fl.user_id = ${c}.user_id and fl.kind = 'runner' and fl.state in ('failed', 'cancelled') and fl.join_used_at is null))`;
 
 /**
  * `exists (a live runner computer owned by this chat for this OS)`: not deleted,
  * not failed/deleting, not a launch's Mac waiting only for its delete nor what a
- * failed launch left, and made or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
+ * failed or cancelled launch left, and made or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
  */
 const liveRunnerSql = (chatIdSql: string): string => `exists (select 1 from cloud_chat_runners rr join cloud_computers cr on cr.instance_id = rr.instance_id
   where rr.user_id = ? and rr.chat_id = ${chatIdSql} and cr.instance_id <> ? and cr.user_id = rr.user_id
   and cr.deleted_at is null and cr.mac_delete_after_save_at is null
-  and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted') and not ${leftByFailedLaunchSql("cr")}
+  and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted') and not ${leftByEndedLaunchSql("cr")}
   and ((? = 'mac' and cr.type = 'mac') or (? = 'linux' and cr.type <> 'mac'))
   and (cr.instance_id not like 'pending:%' or cr.created_at > ?))`;
 export const LIVE_RUNNER_COMPUTER_SQL = liveRunnerSql("?");
@@ -114,7 +115,7 @@ export async function liveRunnerComputerForChat(
       where instance_id in (select instance_id from cloud_chat_runners where user_id = ? and chat_id = ?)
         and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
         and coalesce(status, '') not in ('failed', 'error', 'deleting', 'deleted')
-        and instance_id not like 'pending:%' and not ${leftByFailedLaunchSql("cloud_computers")}
+        and instance_id not like 'pending:%' and not ${leftByEndedLaunchSql("cloud_computers")}
       order by
         case
           when status = 'running' then 0
@@ -206,11 +207,12 @@ export const LAUNCHED_CHATS_SQL = `(
 
 /**
  * Subset of `chatIds` that live on one of the account's live cloud computers
- * other than `exceptInstanceId`: a copy it saved, a copy a size change left
- * behind (the lane moved there, and it saves a chat again only after new work),
- * or a launch still standing for a chat not saved yet. A lane that came back
- * after its computer was freed brings only its chats, so an old copy there ends
- * with that computer. A borrowed computer never saves its chat and has no lane.
+ * other than `exceptInstanceId`: a copy it saved, or a launch still standing for
+ * a chat not saved yet. Either can name a computer that a size change replaced,
+ * for a chat is saved again only after new work, so each is followed to the
+ * computer that took its place (`cloud_computer_moves`). A lane that came back
+ * after its computer was freed is no such move: it brings only its chats, and an
+ * old copy there ends with that computer. A borrowed computer never saves its chat.
  */
 async function chatsOnLiveComputers(
   env: CloudDb,
@@ -219,31 +221,27 @@ async function chatsOnLiveComputers(
   exceptInstanceId: string,
 ): Promise<Set<string>> {
   const rows = (await env.DB.prepare(`
-    select k.chat_id from ${SAVED_RUNNER_OWNERS_SQL} k
+    with recursive lived(chat_id, instance_id, machine_key) as (
+      select k.chat_id, k.instance_id, k.machine_key from ${SAVED_RUNNER_OWNERS_SQL} k
+      where k.user_id = ?2 and k.chat_id in (select value from json_each(?3))
+      union
+      select l.chat_id, l.instance_id, null from ${LAUNCHED_CHATS_SQL} l
+      where l.user_id = ?2 and l.state not in ('cancelled', 'failed', 'retrying')
+        and l.chat_id in (select value from json_each(?3))
+      union
+      select lived.chat_id, m.target_instance_id, null from lived
+      join cloud_computer_moves m on m.source_instance_id = lived.instance_id and m.user_id = ?2
+    )
+    select distinct lived.chat_id from lived
     join cloud_computers o
-      on o.user_id = k.user_id
+      on o.user_id = ?2
      and o.deleted_at is null
      and o.mac_delete_after_save_at is null
      and o.instance_id <> ?1
      and (
-       o.instance_id = k.instance_id
-       or (o.machine_key is not null and lower(o.machine_key) = lower(k.machine_key))
-       or (o.lane_id = k.lane_id and (
-         exists (select 1 from cloud_delete_log d where d.instance_id = k.instance_id and d.reason = 'moved')
-         or exists (select 1 from cloud_computers old where old.instance_id = k.instance_id and old.deleted_at is null)
-       ))
+       o.instance_id = lived.instance_id
+       or (o.machine_key is not null and lower(o.machine_key) = lower(lived.machine_key))
      )
-    where k.user_id = ?2 and k.chat_id in (select value from json_each(?3))
-    union
-    select l.chat_id from ${LAUNCHED_CHATS_SQL} l
-    join cloud_computers o
-      on o.instance_id = l.instance_id
-     and o.user_id = l.user_id
-     and o.deleted_at is null
-     and o.mac_delete_after_save_at is null
-     and o.instance_id <> ?1
-    where l.user_id = ?2 and l.state not in ('cancelled', 'failed', 'retrying')
-      and l.chat_id in (select value from json_each(?3))
   `).bind(exceptInstanceId, userId, JSON.stringify(chatIds)).all<{ chat_id: string }>()).results ?? [];
   return new Set(rows.map((row) => row.chat_id));
 }
@@ -298,7 +296,8 @@ type RunnerReleaseOptions = RunnerReleaseRuntime & {
  * deleted): saved copies on this computer or its machine key (unless another
  * live computer shares the key), its lane's saved copies when the person
  * deleted the lane (unless another live computer or kept lane holds it), and
- * launches on this computer for a chat not saved yet.
+ * launches on this computer for a chat not saved yet. After a size change a
+ * chat's copy can still name the computer before this one, so those count too.
  */
 async function chatIdsForDeletedComputer(
   env: CloudEnv,
@@ -306,12 +305,13 @@ async function chatIdsForDeletedComputer(
   personDeletedLane: boolean,
 ): Promise<string[]> {
   const parts: string[] = [
-    `select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and instance_id = ?`,
-    `select chat_id from ${LAUNCHED_CHATS_SQL} where user_id = ? and instance_id = ?`,
+    `select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and instance_id in (select instance_id from was)`,
+    `select chat_id from ${LAUNCHED_CHATS_SQL} where user_id = ? and instance_id in (select instance_id from was)`,
   ];
   const binds: unknown[] = [
-    computer.user_id, computer.instance_id,
-    computer.user_id, computer.instance_id,
+    computer.instance_id, computer.user_id,
+    computer.user_id,
+    computer.user_id,
   ];
   if (computer.machine_key) {
     const liveOtherMachine = await env.DB.prepare(
@@ -336,7 +336,15 @@ async function chatIdsForDeletedComputer(
       binds.push(computer.user_id, computer.lane_id);
     }
   }
-  const rows = (await env.DB.prepare(parts.join(" union ")).bind(...binds).all<{ chat_id: string }>()).results ?? [];
+  const rows = (await env.DB.prepare(`
+    with recursive was(instance_id) as (
+      select ?
+      union
+      select m.source_instance_id from was
+      join cloud_computer_moves m on m.target_instance_id = was.instance_id and m.user_id = ?
+    )
+    ${parts.join(" union ")}
+  `).bind(...binds).all<{ chat_id: string }>()).results ?? [];
   return rows.map((row) => row.chat_id);
 }
 
@@ -527,6 +535,10 @@ export function releaseBorrowedComputersForDeletedComputer(
   });
 }
 
+/** The answer to a delete that stops because what its chats borrowed could not be given back: nothing was deleted. */
+export const borrowedNotReleased = (): Response =>
+  fail("unavailable", "The computers these chats borrowed couldn't be deleted just now. Try again soon.", 503);
+
 /**
  * Before saved copies are deleted for good (`CLOUD_CHATS_ENDED_QUERY`, not a move's leftovers): gives back what their
  * chats borrowed, for the copies are how a next try finds it. One chat or CLI, under whichever computer's key its copy
@@ -547,7 +559,7 @@ export async function releaseComputersOfEndedCopies(
       .bind(userId, copies.machineKey, copies.laneId);
   const readChatIds = async () => ((await read.all<{ chat_id: string }>()).results ?? []).map((row) => row.chat_id);
   const released = await releaseBorrowedComputersForChats(env, userId, readChatIds, { ...runtime, ...("laneId" in copies ? { laneId: copies.laneId } : {}) });
-  return released ? null : fail("unavailable", "The computers these chats borrowed couldn't be deleted just now. Try again soon.", 503);
+  return released ? null : borrowedNotReleased();
 }
 
 /**

@@ -46,6 +46,7 @@ import {
 } from "../../state/adeCloudLaneIndex";
 import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { isLinkedWorktree } from "../../../shared/linkedWorktree";
+import { preferFoldersThatMayBeThere } from "../../../shared/projectFolderState";
 import { localPathKey } from "../../lib/pathUtils";
 export { THIS_MACHINE_ID, THIS_MACHINE_NAME };
 
@@ -488,12 +489,12 @@ function thisMachineOption(input: LaneMachineDerivationInput): LaneMachineOption
   const localRoots = input.localProjectRoots ?? [];
   let project: LaneMachineProjectRef | null = isBound ? (input.boundProject ?? null) : null;
   if (!project && repoIdentity) {
-    const matches = (input.localProjects ?? []).filter((candidate) =>
+    const matches = preferFoldersThatMayBeThere((input.localProjects ?? []).filter((candidate) =>
       candidate.kind !== "remote"
       && candidate.exists !== false
       // A Git worktree opened as a project is no copy of the repository.
       && !isLinkedWorktree(candidate)
-      && sameRepositoryNow(cachedGitRemoteIdentity(candidate.gitOriginUrl), repoIdentity));
+      && sameRepositoryNow(cachedGitRemoteIdentity(candidate.gitOriginUrl), repoIdentity)));
     const matched = matches.find((candidate) => candidate.isMain) ?? matches[0];
     if (matched) {
       project = {

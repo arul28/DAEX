@@ -19,6 +19,7 @@ import os from "node:os";
 import { isSecretBearingAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { pickLiveCheckout } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
+import { folderPresenceOf, type FolderPresence } from "../../../../desktop/src/shared/projectFolderState";
 import { peerGitRemoteIdentity } from "../../../../desktop/src/main/services/github/githubSshAlias";
 import type { AccountProjectView } from "../../../../desktop/src/shared/accountProject";
 import { sameRepository } from "../../../../desktop/src/shared/repositoryAliases";
@@ -190,6 +191,7 @@ export type AgentMachineRosterEntry = {
     lastOpenedAt: number;
     catalogVisibility?: "recent" | "system";
     exists?: boolean;
+    folderState?: FolderPresence["folderState"];
     isMain?: boolean;
     /** A Git worktree of another checkout there, not a checkout of its own. False: that machine looked. */
     isWorktree?: boolean;
@@ -1087,7 +1089,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
             origin: peerGitRemoteIdentity(record.gitOriginUrl),
             lastOpenedAt: record.lastOpenedAt,
             ...(record.catalogVisibility ? { catalogVisibility: record.catalogVisibility } : {}),
-            ...(record.exists !== undefined ? { exists: record.exists } : {}),
+            ...folderPresenceOf(record),
             ...(record.isMain ? { isMain: true } : {}),
             ...(record.isWorktree !== undefined ? { isWorktree: record.isWorktree } : {}),
             ...(record.accountProjectId ? { accountProjectId: record.accountProjectId } : {}),

@@ -7,10 +7,14 @@ import path from "node:path";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { THIS_MACHINE_NAME } from "../../desktop/src/shared/machineIdentity";
 import { worktreeParentOf } from "../../desktop/src/shared/linkedWorktree";
+import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "../../desktop/src/shared/projectFolderState";
 import { commandFlag } from "../../desktop/src/shared/shell";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
-import { findSameFolder, sameFolder } from "../../desktop/src/main/services/shared/sameFolder";
+import { pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
+import { findSameFolder } from "../../desktop/src/main/services/shared/sameFolder";
 import { sameRepositoryHere } from "./services/projects/accountProjectAliases";
+import { projectCloneUrl } from "./services/projects/accountProjectSelector";
+import { realpathIfExists } from "./services/projects/projectRoots";
 import {
   CliUsageError,
   asString,
@@ -41,16 +45,37 @@ function rowsOfListValue(kind: MachineListKind, value: unknown): JsonObject[] {
 }
 
 /** One folder of the repository on a machine, as a list reads it. */
-type RepositoryCheckout = { projectId: string; rootPath: string; name: string | null };
+type RepositoryCheckout = {
+  projectId: string;
+  rootPath: string;
+  name: string | null;
+  /** The folder may be there: it is not deleted, nor on a drive that is not plugged in. */
+  mayBeThere: boolean;
+  folderState?: FolderPresence["folderState"];
+};
 
 /** A repository by its addresses (`gitRemoteIdentity`) and the account projects that hold it. */
 type ListedRepository = { identities: ReadonlySet<string>; accountProjectIds: ReadonlySet<string> };
 
 /**
+ * Whether a folder in one machine's project list may be there, by its brain's
+ * word (`FolderPresence`). The folder itself is never looked at here: a mount
+ * that never answers would hold this command open. An older brain says nothing
+ * of a folder on a drive that is not plugged in, so in a list that says it of
+ * others, that folder is not there. A list that says it of none is an even
+ * older brain's, whose folders all count as there.
+ */
+function folderIsThere(projects: readonly JsonObject[]): (project: JsonObject) => boolean {
+  const said = (project: JsonObject): boolean => Object.keys(folderPresenceOf(project)).length > 0;
+  const says = projects.some(said);
+  return (project) => (said(project) ? folderMayBeThere(folderPresenceOf(project)) : !says);
+}
+
+/**
  * The folders of this repository among one machine's registered projects, the
  * one a call there is routed to first (`pickLiveCheckout`). A machine can hold
  * two clones, and each has its own lanes and chats. The others are only clones
- * that exist and that a person opened. A Git worktree of a clone is never one:
+ * that may be there and that a person opened. A Git worktree of a clone is never one:
  * a machine with nothing else has none, and a call there says so. A clone made
  * before a rename on GitHub has the old address: the account project joins it.
  */
@@ -58,6 +83,7 @@ function repositoryCheckouts(
   projects: JsonObject[],
   repository: ListedRepository,
 ): RepositoryCheckout[] {
+  const isThere = folderIsThere(projects);
   const matches = projects.flatMap((project) => {
     const projectId = asString(project.projectId);
     const rootPath = asString(project.rootPath);
@@ -81,13 +107,14 @@ function repositoryCheckouts(
       lastOpenedAt: typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0,
       catalogVisibility: project.catalogVisibility === "system" ? "system" as const : null,
       isMain: project.isMain === true,
-      ...(typeof project.exists === "boolean" ? { exists: project.exists } : {}),
+      ...folderPresenceOf(project),
+      mayBeThere: isThere(project),
     }];
   });
   const routed = pickLiveCheckout(matches);
   if (!routed) return [];
   return [routed, ...matches.filter((match) =>
-    match !== routed && match.exists !== false && match.catalogVisibility !== "system")];
+    match !== routed && match.mayBeThere && match.catalogVisibility !== "system")];
 }
 
 /** This machine's side of an `--all-machines` read: the folder read first, and the repository it is of. */
@@ -99,7 +126,35 @@ type LocalSide = {
   oneFolder: boolean;
   /** The command named a folder this machine no longer has, by an id no other machine can read. */
   goneId?: boolean;
+  /** Folders the command names that can't be read now: their chats are not in the list, and a row says why. */
+  unread?: UnreadFolder[];
 };
+
+type UnreadFolder = { projectId: string | null; rootPath: string; name: string | null; folderState: NonNullable<FolderPresence["folderState"]> };
+
+/** `project` as a folder that can't be read now, or nothing for one that can. */
+function unreadFolder(project: JsonObject | null | undefined): UnreadFolder[] {
+  const rootPath = asString(project?.rootPath);
+  const { folderState } = folderPresenceOf(project ?? {});
+  if (!project || !rootPath || !folderState) return [];
+  return [{ projectId: asString(project.projectId), rootPath, name: asString(project.displayName) ?? asString(project.name), folderState }];
+}
+
+function unreadReason({ rootPath, folderState }: UnreadFolder): string {
+  return folderState === "driveMissing"
+    ? `${rootPath} is on a drive that is not plugged in`
+    : `the disk of ${rootPath} is not answering; try again`;
+}
+
+/**
+ * The registered project at `folder`. One on a disk that is not answering is
+ * matched by its path as written: its real path would hold this command open.
+ */
+function registeredFolder(projects: readonly JsonObject[], folder: string): JsonObject | null {
+  const at = (wanted: string): JsonObject | undefined => projects.find((project) => pathsEqual(asString(project.rootPath), wanted));
+  // The registry holds real paths, and the shell can stand in a link to one.
+  return at(path.resolve(folder)) ?? at(realpathIfExists(folder)) ?? findSameFolder(projects.filter((project) => project.folderState !== "unknown"), (project) => asString(project.rootPath), folder);
+}
 
 /**
  * What `--all-machines` reads here. The current folder, unless the command
@@ -119,15 +174,17 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
     };
   };
   const ofFolder = (rootPath: string, projectId: string | null): LocalSide => {
-    const registered = findSameFolder(registeredHere, (project) => asString(project.rootPath), rootPath);
+    const registered = registeredFolder(registeredHere, rootPath);
     const origin = getGitRemote(rootPath) ?? asString(registered?.gitOriginUrl);
     return { folder: { rootPath, projectId }, repository: repositoryOf(origin, registered), oneFolder: false };
   };
   /** The repository through the clone a call here is routed to, when `folders` has one. */
   const ofRepository = (repository: ListedRepository, folders = registeredHere): LocalSide => {
-    const [routed] = repositoryCheckouts(folders, repository);
-    if (!routed) return { folder: null, repository, oneFolder: false };
-    const side = ofFolder(routed.rootPath, routed.projectId);
+    const checkouts = repositoryCheckouts(folders, repository);
+    // A read starts with the folder's own files: one on a disk that is not answering would hold this command open.
+    const readable = checkouts.find((checkout) => !checkout.folderState);
+    if (!readable) return { folder: null, repository, oneFolder: false, unread: checkouts.flatMap(unreadFolder) };
+    const side = ofFolder(readable.rootPath, readable.projectId);
     return {
       ...side,
       repository: {
@@ -142,25 +199,34 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
     const { ids, repoKeys } = options.accountProject;
     return ofRepository({ identities: new Set([...repoKeys].map((key) => key.replace(/^repo:/, ""))), accountProjectIds: ids });
   }
-  const registered = registeredHere.filter((project) => project.exists !== false && asString(project.rootPath) && asString(project.projectId));
-  const byId = registered.find((project) => project.projectId === named);
+  const isThere = folderIsThere(registeredHere);
+  const registered = registeredHere.filter((project) => isThere(project) && asString(project.rootPath) && asString(project.projectId));
+  const byId = registered.find((project) => project.projectId === named && unreadFolder(project).length === 0);
   if (byId) return ofFolder(byId.rootPath as string, byId.projectId as string);
-  // Its folder was deleted, or is on a drive that is not here: the record still
-  // says which repository. Only a folder that is there can stand for it.
+  // Its folder was deleted, or can't be read now: the record still says which
+  // repository. Only a folder that is there can stand for it.
   const gone = registeredHere.find((project) => project.projectId === named);
-  if (gone) return { ...ofRepository(repositoryOf(asString(gone.gitOriginUrl), gone), registered), goneId: true };
+  if (gone) {
+    const side = ofRepository(repositoryOf(asString(gone.gitOriginUrl), gone), registered);
+    const others = (side.unread ?? []).filter((folder) => folder.projectId !== named);
+    return { ...side, goneId: true, unread: [...unreadFolder(gone), ...others] };
+  }
   // A bare name is a name: it never means the folder of that name in the current one.
   const isPath = path.isAbsolute(named) || /[\\/]/.test(named) || named === "." || named === "..";
-  const byPath = isPath ? findSameFolder(registered, (project) => asString(project.rootPath), named) : null;
-  const byName = registered.filter((project) => asString(project.displayName)?.toLowerCase() === named.toLowerCase());
+  const byPath = isPath ? registeredFolder(registered, named) : null;
+  const isNamed = (project: JsonObject): boolean => asString(project.displayName)?.toLowerCase() === named.toLowerCase();
+  const byName = registered.filter(isNamed);
   if (!byPath && byName.length > 1) {
     throw new CliUsageError(`"${named}" names ${byName.length} projects on this machine. Pass a project id: ${byName.map((project) => `${String(project.projectId)} (${String(project.rootPath)})`).join(", ")}.`);
   }
-  const match = byPath ?? byName[0];
+  const match = byPath ?? byName[0] ?? (isPath ? registeredFolder(registeredHere, named) : null)
+    ?? registeredHere.find((project) => isNamed(project) && project.folderState === "driveMissing");
+  const readable = match && isThere(match) && unreadFolder(match).length === 0 ? match : null;
   return {
-    folder: match ? { rootPath: match.rootPath as string, projectId: match.projectId as string } : null,
+    folder: readable ? { rootPath: readable.rootPath as string, projectId: readable.projectId as string } : null,
     repository: { identities: new Set(), accountProjectIds: new Set() },
     oneFolder: true,
+    unread: unreadFolder(match),
   };
 }
 
@@ -235,8 +301,7 @@ export async function executePlanOnAllMachines(
     ? localSide(options, registeredHere)
     : { folder: { rootPath: resolveRoots(options).projectRoot, projectId: null }, repository: { identities: new Set(), accountProjectIds: new Set() }, oneFolder: true };
   const named = perProject ? options.machineProject?.trim() || null : null;
-  const isThisFolder = (rootPath: unknown): boolean => here.folder !== null && sameFolder(asString(rootPath), here.folder.rootPath);
-  const projectHere = here.folder ? findSameFolder(registeredHere, (project) => asString(project.rootPath), here.folder.rootPath) : null;
+  const projectHere = here.folder ? registeredFolder(registeredHere, here.folder.rootPath) : null;
   // The name as another machine can read it. This machine's own project id
   // means nothing there: a folder here stands for it, by its repository.
   const namedThere = named && here.folder && !here.oneFolder && !options.accountProject ? null : named;
@@ -289,7 +354,7 @@ export async function executePlanOnAllMachines(
   // registry's display name.
   const nameHere = !perProject || !here.folder ? null
     : asString(projectHere?.displayName) ?? path.basename(here.folder.rootPath);
-  const clonesHere = here.folder ? checkoutsOn(registeredHere).filter((checkout) => !isThisFolder(checkout.rootPath)) : [];
+  const clonesHere = here.folder ? checkoutsOn(registeredHere).filter((checkout) => checkout.mayBeThere && checkout.projectId !== projectHere?.projectId) : [];
   // An answer runs in the shell's folder. When the command named a folder
   // (`--project-root <path>`), that can be another repository's, so the answer
   // names it too.
@@ -299,9 +364,20 @@ export async function executePlanOnAllMachines(
     const project = commandFlag("--project-root", selector);
     return project && command.replace(/^daex /, () => `daex ${project} `);
   };
+  // The repository's address, as another machine reads it.
+  const addressOfRepository = (): string | null =>
+    [...here.repository.identities].flatMap((identity) => projectCloneUrl(`https://${identity}`) ?? [])[0] ?? null;
   const answersHere = here.folder?.projectId
     ?? (folderNamed ? asString(projectHere?.projectId) ?? here.folder?.rootPath ?? null : null);
-  if (!here.folder && !projectsUnread) {
+  // A folder the command names has chats of its own. One among the clones above has its row there.
+  const unreadRows = (here.unread ?? [])
+    .filter((folder) => !clonesHere.some((checkout) => checkout.projectId === folder.projectId))
+    .map((folder): JsonObject => ({
+      [MACHINE_ROW_KEY]: localName,
+      [MACHINE_PROJECT_ROW_KEY]: folder.name ?? named,
+      unavailable: unreadReason(folder),
+    }));
+  if (!here.folder && !projectsUnread && unreadRows.length === 0) {
     process.stderr.write(`daex: this machine has no folder of ${named}. Showing the other machines.\n`);
   }
   const results = await Promise.all([
@@ -323,6 +399,10 @@ export async function executePlanOnAllMachines(
       // Another clone of this repository here has its own lanes and chats.
       ...clonesHere.map((checkout) => {
         const label = projectLabel(checkout, nameHere);
+        const [unread] = unreadFolder(checkout);
+        if (unread) {
+          return Promise.resolve<JsonObject[]>([{ [MACHINE_ROW_KEY]: localName, [MACHINE_PROJECT_ROW_KEY]: label, unavailable: unreadReason(unread) }]);
+        }
         return executePlan(plan, {
           ...single,
           projectRoot: checkout.rootPath,
@@ -334,6 +414,7 @@ export async function executePlanOnAllMachines(
         );
       }),
     ]).then((lists) => mergeCheckoutRows(kind, lists)),
+    Promise.resolve(unreadRows),
     ...machines
       .filter((machine) => machine.isThisMachine !== true)
       .map(async (machine): Promise<JsonObject[]> => {
@@ -349,8 +430,12 @@ export async function executePlanOnAllMachines(
         const selector = key ?? name;
         const checkouts = checkoutsOn(machine.projects);
         const [routed, ...others] = checkouts;
-        // Nothing here can say which repository it means: the id is this machine's, and the current folder can be another one.
-        if (!routed && here.goneId && !here.folder) {
+        // With no folder here, the id is this machine's and means nothing there. A machine that sent no
+        // project list is asked by the repository's address; one whose list lacks the repository has none.
+        const askedBy = !routed && here.goneId && !here.folder
+          ? (Array.isArray(machine.projects) ? null : addressOfRepository())
+          : namedThere;
+        if (!routed && here.goneId && !here.folder && !askedBy) {
           return [{ [MACHINE_ROW_KEY]: name, unavailable: `no folder of ${named} there` }];
         }
         const nameThere = !perProject ? null : routed?.name ?? named;
@@ -359,7 +444,7 @@ export async function executePlanOnAllMachines(
         // drive that is not plugged in. A machine that lists none gets the
         // name, or with no name the origin of the folder here.
         const reads: Array<{ label: string | null; projectId: string | null }> = [
-          { label: nameThere, projectId: routed?.projectId ?? namedThere },
+          { label: nameThere, projectId: routed?.projectId ?? askedBy },
           ...others.map((checkout) => ({ label: projectLabel(checkout, nameThere), projectId: checkout.projectId })),
         ];
         return mergeCheckoutRows(kind, await Promise.all(reads.map(async ({ label, projectId }): Promise<JsonObject[]> => {
@@ -369,10 +454,17 @@ export async function executePlanOnAllMachines(
             // `--machine` gets the key: two computers can share a display name.
             // A named project stays named: the answer runs in this folder, which can be another repository's.
             const projectThere = named || folderNamed || others.length > 0 ? projectId : null;
-            const target = [commandFlag("--machine", selector), ...(projectThere ? [commandFlag("--machine-project", projectThere)] : [])];
-            // It answered, but its roster row names no folder: this machine's folder routes the answer too.
-            const throughHere = !projectThere && (named || folderNamed) && here.folder ? throughProject(here.folder.rootPath) : null;
+            // It answered, but its roster row names no folder: this machine's folder routes the answer too,
+            // by its path. Its id is this machine's, and `--machine` would look for it there. A path no
+            // command can hold (a quote or a bracket on Windows) gives way to the repository's address.
+            const routesHere = !projectThere && (named || folderNamed) ? here.folder?.rootPath ?? null : null;
+            const throughHere = routesHere && commandFlag("--project-root", routesHere) ? throughProject(routesHere) : null;
+            const needsAddress = routesHere !== null && !throughHere;
+            const projectNamed = needsAddress ? addressOfRepository() : projectThere;
+            const target = [commandFlag("--machine", selector), ...(projectNamed ? [commandFlag("--machine-project", projectNamed)] : [])];
             return tag(rowsOfListValue(kind, value), name, label, (command) => {
+              // Nothing names the repository there: no command is better than one for another project.
+              if (needsAddress && !projectNamed) return null;
               const routedCommand = throughHere ? throughHere(command) : command;
               return routedCommand === null || target.includes(null) ? null : [routedCommand, ...target].join(" ");
             });

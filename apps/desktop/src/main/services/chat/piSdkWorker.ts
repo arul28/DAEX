@@ -52,13 +52,13 @@ import {
   createPiExtensionUiContext,
   createPiUiBridge,
   withPiApproval,
+  withPiReadOnlyShell,
   type PiApprovalGate,
   type PiToolDefinitionLike,
   type PiUiBridge,
 } from "./piSdkUiBridge";
 import { errorMessage, nonEmpty, record, type Callable, type PiModule } from "./piSdkWorkerValues";
 import { BRAND } from "../../../shared/brand";
-import { shellCommandIsReadOnly } from "./readOnlyShellCommand";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
 import { findWindowsGitBash } from "../ai/windowsGitBash";
 
@@ -405,30 +405,6 @@ function makeResourceLoader(
 
 /** Never consulted: a read-only session's shells use `withPiReadOnlyShell`. */
 const readOnlyShellGate: PiApprovalGate = { check: async () => false };
-
-/**
- * A shell for a read-only (plan or side chat) session: a command that only
- * reads runs (`shellCommandIsReadOnly`), any other is refused without a card.
- */
-function withPiReadOnlyShell(definition: PiToolDefinitionLike, shellPath: string | null, cwd: string): PiToolDefinitionLike {
-  // `bash` runs through the user's configured shell, which may be PowerShell;
-  // a command must then read under both dialects (`a\;b` splits differently).
-  const shellName = (shellPath?.split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "").toLowerCase();
-  const dialects: Array<"bash" | "powershell"> = definition.name === "powershell"
-    ? ["powershell"]
-    : shellPath && !["bash", "sh", "zsh", "dash"].includes(shellName) ? ["bash", "powershell"] : ["bash"];
-  return {
-    ...definition,
-    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-      const command = (params && typeof params === "object" ? (params as Record<string, unknown>).command : undefined);
-      if (!dialects.every((dialect) => shellCommandIsReadOnly(command, dialect, { cwd }))) {
-        // Pi marks a tool call failed only when execute throws.
-        throw new Error("This chat is read-only (plan mode): only commands that read can run. Present the plan before making changes.");
-      }
-      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
-    },
-  };
-}
 
 /**
  * Assemble ADE's custom tools: `ask_user`, plus approval-gated rebuilds of the

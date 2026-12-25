@@ -1043,6 +1043,17 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, second.generation);
   });
 
+  it("tells a worker when the host decides the chat's MCP calls", async () => {
+    const children = [new FakeSdkChild(), new FakeSdkChild()];
+    forkMock.mockReturnValueOnce(children[0]).mockReturnValueOnce(children[1]);
+    for (const hasHostPermissionPolicy of [true, false]) {
+      const args = { ...poolArgs(`host-policy-${hasHostPermissionPolicy}`), hasHostPermissionPolicy };
+      const { generation } = await acquireCursorSdkConnection(args);
+      releaseCursorSdkConnection(args.poolKey, generation);
+    }
+    expect(children.map((child) => sentMessagesOfType(child, "init")[0]?.payload?.hasHostPermissionPolicy)).toEqual([true, undefined]);
+  });
+
   it("reuses a oneshot worker during idle instead of colliding on cleanup", async () => {
     const firstChild = new FakeSdkChild();
     const secondChild = new FakeSdkChild();

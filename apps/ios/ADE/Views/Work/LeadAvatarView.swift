@@ -87,7 +87,7 @@ func workLeadStatus(
     hasFailed: hasFailed,
     isWaiting: canonical.restingOnPrWatch
       || session.isSnoozed(now: now)
-      || workScheduledWakeIsPending(summary?.nextWakeAt, now: now),
+      || workScheduledWakeIsPending(workEffectiveNextWakeAt(session: session, summary: summary), now: now),
     isDone: !atWork && !needsYou && !hasFailed
       && (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
   )

@@ -135,6 +135,13 @@ export function chatLaunchAlreadyStartedMessage(kind: ChatLaunchKind): string {
   return "This chat already started. Delete its lane from the lane menu instead.";
 }
 
+const CHAT_LAUNCH_ALREADY_STARTED_PATTERN = /This (chat|CLI session) already started\. Delete its lane|This lane is already set up\. Delete it/;
+
+/** True when `message` carries one of the canonical {@link chatLaunchAlreadyStartedMessage} refusals. */
+export function isChatLaunchAlreadyStartedMessage(message: string): boolean {
+  return CHAT_LAUNCH_ALREADY_STARTED_PATTERN.test(message);
+}
+
 /** The `chatLaunchKinds` capability as a brain sent it: the strings only; absent is an empty list. */
 export function readChatLaunchKindsCapability(capabilities: unknown): string[] {
   if (!capabilities || typeof capabilities !== "object") return [];

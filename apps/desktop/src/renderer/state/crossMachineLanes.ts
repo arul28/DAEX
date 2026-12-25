@@ -70,8 +70,10 @@ import {
   THIS_MACHINE_ID,
   THIS_MACHINE_NAME,
 } from "../../shared/machineIdentity";
-import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
+import { normalizeGitRemoteIdentity, pickCtoCheckoutOf } from "../../shared/crossMachineHandoff";
 import { isLinkedWorktree } from "../../shared/linkedWorktree";
+import { preferFoldersThatMayBeThere } from "../../shared/projectFolderState";
+import { lastOpenedMs } from "../../shared/repositoryTab";
 import {
   EMPTY_MACHINE_BRANCH_STATES,
   toMachineBranchState,
@@ -146,7 +148,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -443,6 +445,16 @@ function isCheckoutOfRepository(
   return linkedRoots.has(localPathKey(candidate.rootPath));
 }
 
+function localBindingOf(project: Pick<RecentProjectSummary, "rootPath" | "displayName" | "gitOriginUrl">): Extract<OpenProjectBinding, { kind: "local" }> {
+  return {
+    kind: "local",
+    key: `local:${project.rootPath}`,
+    rootPath: project.rootPath,
+    displayName: project.displayName,
+    gitOriginUrl: project.gitOriginUrl ?? null,
+  };
+}
+
 export function resolveThisMachineBindingForOrigin(
   projects: readonly RecentProjectSummary[],
   originUrl: string | null | undefined,
@@ -453,21 +465,31 @@ export function resolveThisMachineBindingForOrigin(
   // The repository's main folder first, under any of its addresses. Else a
   // checkout with the tab's own origin, which main accepts on the origin
   // alone; a linked checkout on the other origin only when there is none.
-  const checkouts = projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
+  // A folder whose drive is not plugged in comes after all of them.
+  const checkouts = preferFoldersThatMayBeThere(
+    projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots)),
+  );
   const ownOrigin = originIdentity
     ? checkouts.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
     : [];
   const localProject = checkouts.find((candidate) => candidate.isMain)
     ?? ownOrigin[0]
     ?? checkouts[0];
-  if (!localProject) return null;
-  return {
-    kind: "local",
-    key: `local:${localProject.rootPath}`,
-    rootPath: localProject.rootPath,
-    displayName: localProject.displayName,
-    gitOriginUrl: localProject.gitOriginUrl ?? null,
-  };
+  return localProject ? localBindingOf(localProject) : null;
+}
+
+/** This computer's folder of a repository's CTO, whose addresses are `origins` (`pickCtoCheckoutOf`). */
+export function resolveThisMachineCtoBinding(
+  projects: readonly RecentProjectSummary[],
+  origins: readonly string[],
+): Extract<OpenProjectBinding, { kind: "local" }> | null {
+  const folder = pickCtoCheckoutOf(
+    projects
+      .filter((project) => project.kind !== "remote")
+      .map((project) => ({ ...project, lastOpenedAt: lastOpenedMs(project.lastOpenedAt) })),
+    origins,
+  );
+  return folder ? localBindingOf(folder) : null;
 }
 
 /**
@@ -504,13 +526,7 @@ function resolveThisMachineCheckoutsForOrigin(
     .filter((candidate) =>
       !sameLocalPath(candidate.rootPath, exceptRootPath)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
-    .map((candidate) => ({
-      kind: "local" as const,
-      key: `local:${candidate.rootPath}`,
-      rootPath: candidate.rootPath,
-      displayName: candidate.displayName,
-      gitOriginUrl: candidate.gitOriginUrl ?? null,
-    }))
+    .map(localBindingOf)
     .sort((a, b) => a.rootPath.localeCompare(b.rootPath));
 }
 
@@ -2161,6 +2177,10 @@ type MachineDrop = {
   sawAttempt: boolean;
   /** That dial has since finished without reaching `connected`. */
   attemptFailed: boolean;
+  /** The open tab's own computer: its saved chats were read for this drop. */
+  savedChatsRead?: boolean;
+  /** The open tab's own computer: a snapshot since the drop did not list it. */
+  unlisted?: boolean;
 };
 
 const runtime: SyncRuntime = {
@@ -3828,8 +3848,15 @@ function applyReachability(): void {
   const localSlotIds = new Set(thisMachineOtherCheckouts().map(({ slotId }) => slotId));
   for (const slotId of localSlotIds) reachable.push(slotId);
   const boundTargetId = runtime.scope.boundTargetId;
+  let readSavedChats = false;
   if (boundTargetId) {
     const bound = connectivity.get(boundTargetId);
+    // Paired here again: that record is about the connection before.
+    if (bound && runtime.dropsByMachineId.get(boundTargetId)?.unlisted) runtime.dropsByMachineId.delete(boundTargetId);
+    // Not connected, or a snapshot does not list it any more.
+    const boundLost = bound ? bound.state !== "connected" : connectionSnapshotSeen;
+    // Its relay can outlast it, and a read made meanwhile leaves its chats to that connection.
+    const deleted = isDeletedCloudTarget(boundTargetId);
     if (bound?.state === "connected" && bound.reconnectingSinceMs != null && !restingCloud.machineIds.has(boundTargetId)) {
       const known = runtime.dropsByMachineId.get(boundTargetId);
       const drop = known && known.droppedAtMs >= bound.reconnectingSinceMs
@@ -3840,13 +3867,31 @@ function applyReachability(): void {
       runtime.dropsByMachineId.delete(boundTargetId);
       restingCloud.machineIds.delete(boundTargetId);
     } else if (
-      bound && bound.state !== "connected"
+      boundLost
       && !store.crossMachineLanesByMachineId[boundTargetId]
       && !runtime.dropsByMachineId.has(boundTargetId)
     ) {
       // With no rows here, the pass below records no drop for it: without this
       // one the account is never asked whether it went to sleep.
       runtime.dropsByMachineId.set(boundTargetId, { droppedAtMs: nowMs, sawAttempt: false, attemptFailed: false });
+    }
+    // Its saved chats take over when the floor ends, as another machine's rows
+    // dim: the account may never call it asleep (deleted, failed, or no answer).
+    const drop = runtime.dropsByMachineId.get(boundTargetId);
+    if (drop && !bound && boundLost) drop.unlisted = true;
+    if (
+      drop && !drop.savedChatsRead
+      && boundLost
+      && !store.crossMachineLanesByMachineId[boundTargetId]
+      && (deleted || isCloudConnectionTarget(boundTargetId))
+    ) {
+      // No blip to wait out: the person disconnected it, it is not paired here any more, or it was deleted.
+      const readAtMs = !bound || bound.userDisconnected || deleted ? nowMs : drop.droppedAtMs + UNREACHABLE_FLOOR_MS;
+      if (nowMs < readAtMs) noteDeadline(readAtMs);
+      else {
+        drop.savedChatsRead = true;
+        readSavedChats = true;
+      }
     }
   }
   const scopedMachineIds = new Set([
@@ -3885,6 +3930,8 @@ function applyReachability(): void {
     }
 
     if (!machine) {
+      // Its saved chats list with no connection from here on, once they are read again.
+      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) readSavedChats = true;
       forgotten.push(machineId);
       continue;
     }
@@ -3998,7 +4045,7 @@ function applyReachability(): void {
   // A machine whose rows just dimmed may be an ADE Cloud computer that fell
   // asleep: its saved chats take over its rows now, not at the next snapshot
   // (ADE Web's relay can keep the connection up, so none may come).
-  if (dimmed && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
+  if ((dimmed || readSavedChats) && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
 
   publishCloudConnectionStates();
   if (runtime.graceTimer) {
@@ -4579,7 +4626,7 @@ function publishCloudConnectionStates(): void {
       asleepCloudIds.add(id);
     }
   }
-  noteCloudConnectionStates(runtime.connections, asleepCloudIds);
+  noteCloudConnectionStates(runtime.connections, asleepCloudIds, connectionSnapshotSeen);
 }
 
 /** Forgets every per-machine record. Used by teardown and by scope changes. */
@@ -4690,6 +4737,7 @@ function savedChatsContext(): SavedChatsContext {
 let connectionSnapshotSeen = false;
 
 function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
+  const listedBefore = new Set(runtime.connections.map((connection) => connection.target.id));
   runtime.connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
   connectionSnapshotSeen = true;
   // A computer named asleep on a live connection that then dropped rests as a
@@ -4708,8 +4756,13 @@ function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
   // there, and its rows should not wait out the floor.
   probeRestingCloudComputers();
   syncCloudTurnWatch();
-  // A machine going to sleep is when its saved chats start to matter.
-  scheduleCloudSavedChatsRefresh(savedChatsContext);
+  // A machine going to sleep is when its saved chats start to matter. One that
+  // is paired here again still lists them with no connection until a read moves them.
+  const listedMachineIds = Object.keys(rootAppStoreApi.getState().crossMachineLanesByMachineId);
+  const pairedAgain = runtime.connections.some((connection) =>
+    !listedBefore.has(connection.target.id)
+    && listedMachineIds.some((machineId) => sameMachineKey(savedChatsMachineKey(machineId), cloudKeyOfConnection(connection))));
+  scheduleCloudSavedChatsRefresh(savedChatsContext, { force: pairedAgain });
   connectUnpairedRunningCloudLanes();
   // A machine that just appeared has no rows at all, so its first read has to be
   // the full one or it renders statusless until the cadence comes round. A
@@ -5219,7 +5272,7 @@ function useCheckoutCatalog(active: boolean): readonly RecentProjectSummary[] {
   const held = useRef<{ key: string; folders: readonly RecentProjectSummary[] }>({ key: "[]", folders: [] });
   return useMemo(() => {
     const key = JSON.stringify(catalog.map((folder) => [
-      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.isMain === true, folder.worktreeOf != null,
+      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.folderState ?? null, folder.isMain === true, folder.worktreeOf != null,
     ]));
     if (held.current.key !== key) held.current = { key, folders: catalog };
     return held.current.folders;

@@ -1393,6 +1393,8 @@ export type SyncMobileProjectSummary = {
   iconDataUrl?: string | null;
   laneCount: number;
   isAvailable: boolean;
+  /** False only for a folder that was deleted: one on a drive that is not plugged in may come back. Additive. */
+  exists?: boolean;
   isCached: boolean;
   isOpen: boolean;
   /**

@@ -46,9 +46,20 @@ export function shouldListChatLaunchRow(snapshot: ChatLaunchSnapshot): boolean {
 }
 
 /**
- * The launches the Work roster lists: the active binding's, plus those pinned
- * to the same project on another machine (`sameProjectBindingKeys`). Another
- * project's launch never shows here.
+ * A project tab's own launches: the active binding's, plus those pinned to the
+ * same project on another machine (`sameProjectBindingKeys`). The store holds
+ * every open project's launches, so a tab that shows or writes one asks this.
+ */
+export function selectProjectChatLaunches(
+  sources: readonly ChatLaunchRowSource[],
+  activeBindingKey: string,
+  sameProjectBindingKeys: ReadonlySet<string>,
+): ChatLaunchRowSource[] {
+  return sources.filter((source) => source.bindingKey === activeBindingKey || sameProjectBindingKeys.has(source.bindingKey));
+}
+
+/**
+ * The project's launches (`selectProjectChatLaunches`) that the Work roster lists.
  *
  * A started chat stays listed while its bridge is open (`chatLaunchAwaitsHostRow`).
  * The agent is up, but the chat's machine has not listed the chat yet: the active
@@ -64,8 +75,7 @@ export function selectRosterChatLaunches(
   activeBindingKey: string,
   sameProjectBindingKeys: ReadonlySet<string>,
 ): ChatLaunchRowSource[] {
-  return sources
-    .filter((source) => source.bindingKey === activeBindingKey || sameProjectBindingKeys.has(source.bindingKey))
+  return selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)
     .filter((source) => shouldListChatLaunchRow(source.snapshot) || chatLaunchAwaitsHostRow(source));
 }
 
@@ -83,9 +93,7 @@ export function selectKnownLaunchSessionIds(
   sameProjectBindingKeys: ReadonlySet<string>,
 ): Set<string> {
   const ids = new Set<string>();
-  for (const source of sources) {
-    if (source.bindingKey !== activeBindingKey && !sameProjectBindingKeys.has(source.bindingKey)) continue;
-    const { snapshot } = source;
+  for (const { snapshot } of selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)) {
     if (snapshot.kind !== "chat" || snapshot.phase === "cancelled") continue;
     ids.add(snapshot.sessionId ?? snapshot.launchId);
   }

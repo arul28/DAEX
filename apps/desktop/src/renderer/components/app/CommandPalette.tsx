@@ -3376,7 +3376,7 @@ function BrowsePreview({
           <div className="truncate font-mono text-[11px] text-[var(--color-muted-fg)]">
             {highlightedPath}
           </div>
-          {showingDetailForPath?.worktreeOf ? (
+          {showingDetailForPath?.worktreeOf && !showingDetailForPath.worktreeOf.missing ? (
             <div className="text-[11px] leading-relaxed text-[var(--color-muted-fg)]">
               Opening will offer to add it as a lane in{" "}
               {showingDetailForPath.worktreeOf.displayName}.

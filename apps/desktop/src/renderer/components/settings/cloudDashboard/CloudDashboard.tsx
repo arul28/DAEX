@@ -82,7 +82,7 @@ import {
 } from "./cloudDashboardModel";
 import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm, useCloudLaneDeletes, type CloudLaneDeletePhase } from "../../cloudLane/deleteCloudLane";
-import { isKnownCloudChatId } from "../../../state/knownCloudChat";
+import { useKnownCloudChatIds } from "../../../state/knownCloudChat";
 import { cloudLaneJobFor, cloudLaneJobVisible, refreshCloudLanesWithoutComputer, useCloudLaneJobs, useCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { CloudLaneJobCard } from "../../cloudLane/CloudLaneJobCard";
 import { cloudLaneJobPresentation } from "../../cloudLane/cloudLaneJobPresentation";
@@ -94,6 +94,7 @@ import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
+import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
 import { BRAND } from "../../../../shared/brand";
 import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
@@ -189,16 +190,12 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const jobs = useCloudLaneJobs(cloudLaneLifeAvailable());
   const deletes = useCloudLaneDeletes();
 
+  const cloudChatIds = useKnownCloudChatIds(list.flatMap((machine) => machine.runnerChatId ?? []));
   // A lane whose delete went through leaves at once, before the next read of the list.
   const lanes = useMemo(() => {
-    const cloudChatRunnerIds = new Set<string>();
-    for (const machine of list) {
-      if (machine.runnerChatId && isKnownCloudChatId(machine.runnerChatId)) {
-        cloudChatRunnerIds.add(machine.instanceId);
-      }
-    }
+    const cloudChatRunnerIds = new Set(list.flatMap((machine) => (machine.runnerChatId && cloudChatIds.has(machine.runnerChatId) ? [machine.instanceId] : [])));
     return dashLanes({ machines: list, account, without, now, cloudChatRunnerIds }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted");
-  }, [list, account, without, now, deletes]);
+  }, [list, account, without, now, deletes, cloudChatIds]);
   // A Stop now or Start asked for here or in a lane's header reads from the click.
   const pendingVersion = useCloudLanePendingVersion();
   /** A lane's row says where its size change, its delete, or a stop or start just asked for is, in place. */
@@ -788,6 +785,7 @@ function LaneTable({
                 <span className="adecd-name-text">{laneDisplayName(lane)}</span>
                 {/* One mark at most, so the name keeps its room: the idle cleanup's warning, no lane, then unused, then safe to delete. */}
                 {lane.idle ? <IdleTag lane={lane} now={now} />
+                  : lane.machine?.runnerChatId ? (laneDisplayName(lane) === borrowedComputerName(null, lane.machine.os) ? null : <span className="kit-tag">Borrowed</span>)
                   : lane.noLane ? <span className="kit-tag">No lane</span>
                   : lane.old ? <span className="kit-tag" data-tone="warn" title={lane.safe ? "Not used for a long time. Its pull request is merged and nothing is unpushed." : "Not used for a long time"}>Unused</span>
                   : lane.safe ? <span className="kit-tag" data-tone="ok" title="Its pull request is merged and nothing is unpushed">Safe to delete</span>
@@ -869,7 +867,11 @@ function LaneActions({
     <>
       {job ? <CloudLaneJobCard job={job} account={account} variant="panel" /> : null}
       {lane.without ? <CloudLaneWithoutComputerNotice lane={lane.without} account={account} /> : null}
-      {lane.noLane ? <span className="adecd-actions-note">Made before each lane had its own computer. It still counts as one of your plan's computers.</span> : null}
+      {lane.noLane ? (
+        <span className="adecd-actions-note">
+          {lane.machine?.runnerChatId ? "A chat borrowed it. Deleting that chat deletes it too." : "Made before each lane had its own computer."} It still counts as one of your plan&apos;s computers.
+        </span>
+      ) : null}
     </>
   );
 }
@@ -937,7 +939,7 @@ type RowStatus = { state: "starting" | "failed" | "awake"; label: string; title:
 
 function deleteRowStatus(phase: CloudLaneDeletePhase): RowStatus {
   return phase === "checking"
-    ? { state: "starting", label: "Checking work", title: `${BRAND.NAME} checks that its work is on GitHub before it deletes the lane.` }
+    ? { state: "starting", label: "Checking work", title: `${BRAND.NAME} checks first that its work is on GitHub.` }
     : { state: "starting", label: "Deleting", title: null };
 }
 

@@ -1,5 +1,5 @@
 import type { ChatLaunchArgs, ChatLaunchSnapshot } from "../../../shared/types";
-import type { LeadChildReportMode } from "../../../shared/lead";
+import { withoutLeadConfig, type LeadChildReportMode } from "../../../shared/lead";
 import { isPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { readLeadChildReportMode } from "../chat/externalChats";
@@ -38,6 +38,17 @@ export type CloudLaunchParentLink = {
   discard?(): void;
 };
 
+/** Returned when a subagent's parent chat is already deleted/gone before launch start, so the host aborts instead of provisioning an orphan computer. */
+export type CloudLaunchParentOrphaned = {
+  readonly orphaned: true;
+};
+
+export type CloudLaunchParentLinkResult = CloudLaunchParentLink | CloudLaunchParentOrphaned | null;
+
+export function isCloudLaunchParentOrphaned(result: CloudLaunchParentLinkResult): result is CloudLaunchParentOrphaned {
+  return Boolean(result && "orphaned" in result && result.orphaned === true);
+}
+
 /** This brain's record of which chat started which launch. Set by `ade serve` beside the transport. */
 export type CloudLaneLaunchParents = {
   link(input: {
@@ -45,7 +56,9 @@ export type CloudLaneLaunchParents = {
     parentChatSessionId: string;
     permissionLevel: string | null;
     args: ChatLaunchArgs;
-  }): Promise<CloudLaunchParentLink | null>;
+    /** Timestamp captured before pre-start async awaits so a graduating Lead rebinds cleanly instead of orphaning. */
+    requestedAt?: number;
+  }): Promise<CloudLaunchParentLinkResult>;
   /** Learns the computer the child runs on, and tells the parent when a launch ends before its chat could. */
   launchChanged(launch: ChatLaunchSnapshot, stoppedByParent: boolean): void;
 };
@@ -55,7 +68,9 @@ export function withCloudParentGrant(args: ChatLaunchArgs, link: CloudLaunchPare
   // Never the caller's own word for a grant.
   const { [FIELD]: _claimed, ...launch } = args as ChatLaunchArgs & { [FIELD]?: unknown };
   if (!launch.chat) return launch;
-  const { orchestrationParentSessionId: _parent, spawnKind: _kind, ...create } = launch.chat.create;
+  const { orchestrationParentSessionId: _parent, spawnKind: _kind, ...restCreate } = launch.chat.create;
+  // A chat spawned under a parent grant is agent-started, never a person-created DAEX Lead.
+  const create = link ? withoutLeadConfig(restCreate) : restCreate;
   return {
     ...launch,
     chat: { ...launch.chat, create },

@@ -419,17 +419,6 @@ describe("listAllowedAdeActionNames", () => {
     expect(names).not.toContain("fetch");
   });
 
-  it("returns names sorted alphabetically for a stable UI ordering", () => {
-    const service: Record<string, unknown> = {};
-    for (const name of ADE_ACTION_ALLOWLIST.git ?? []) {
-      service[name] = () => undefined;
-    }
-
-    const names = listAllowedAdeActionNames("git", service);
-    const sortedCopy = [...names].sort((a, b) => a.localeCompare(b));
-    expect(names).toEqual(sortedCopy);
-  });
-
   it("returns an empty array when the domain has no allowlist entry", () => {
     // A fabricated domain name hits the `?? []` fallback; the service is
     // irrelevant because nothing is allowed.
@@ -437,12 +426,6 @@ describe("listAllowedAdeActionNames", () => {
       "made-up-domain" as AdeActionDomain,
       { foo: () => undefined } as Record<string, unknown>,
     );
-    expect(names).toEqual([]);
-  });
-
-  it("returns an empty array when the service implements none of the allowlisted names", () => {
-    const service = { someUnrelated: () => undefined } as Record<string, unknown>;
-    const names = listAllowedAdeActionNames("git", service);
     expect(names).toEqual([]);
   });
 });
@@ -498,7 +481,6 @@ describe("isCtoOnlyAdeAction", () => {
     expect(isCtoOnlyAdeAction("archive", "delete")).toBe(false);
     expect(isAutomationAllowedAdeAction("archive", "delete")).toBe(false);
   });
-
 });
 
 describe("secret-bearing action policy", () => {

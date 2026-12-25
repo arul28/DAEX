@@ -19,6 +19,7 @@ import {
 } from "../codedError";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/errorCodes";
 import { PRODUCT_NAME_PATTERN } from "../brandNames";
+import { isChatLaunchAlreadyStartedMessage } from "../chatLaunch";
 import { expectedErrorKind } from "../expectedError";
 import { REMOTE_SERVICE_PATTERN } from "../runtimeErrors";
 import { GITHUB_AUTOLINKS_NOT_ADMIN, GITHUB_AUTOLINKS_REFUSED, GITHUB_AUTOLINKS_SIGN_IN_LACKS_ADMIN } from "../githubAutolinks";
@@ -77,7 +78,6 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /\bfatal: not a git repository\b/,
   /\bgit_untrusted_folder:/,
   /Refusing to register the user home directory or filesystem root/,
-  /This (chat|CLI session) already started\. Delete its lane|This lane is already set up\. Delete it/,
   // A screenshot or image attachment cleaned up while a chat still shows it.
   /\bPath does not exist: .+\.(png|jpe?g|gif|webp)$/i,
   // Answers to an agent driving a browser or a desktop: it fixes its call and retries.
@@ -352,7 +352,10 @@ function failureText(error: unknown): string {
 }
 
 export function isExpectedOutcomeText(text: string): boolean {
-  return Boolean(text) && EXPECTED_OUTCOME_PATTERNS.some((pattern) => pattern.test(text));
+  return Boolean(text) && (
+    isChatLaunchAlreadyStartedMessage(text)
+    || EXPECTED_OUTCOME_PATTERNS.some((pattern) => pattern.test(text))
+  );
 }
 
 /**
