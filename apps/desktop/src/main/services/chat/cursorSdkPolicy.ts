@@ -9,7 +9,7 @@ import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
 import { evaluateMcpToolApprovalPolicy, parseMcpToolName } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
-import { folderOfCall, shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
+import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import type {
   CursorSdkAgentMode,
@@ -1130,10 +1130,14 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   if (request.risk !== "shell") return false;
   const input = asRecord(request.toolInput);
   const command = readString(input?.command) ?? readString(input?.cmd);
-  // A call that names no folder runs where Cursor's shell is now, which no hook says.
-  const named = input?.cwd;
-  const folder = named ? typeof named === "string" && folderOfCall(request.cwd, named) : { startsIn: request.cwd };
-  return Boolean(folder) && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder || {});
+  const folder = cursorShellFolder(request);
+  return folder !== null && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder);
+}
+
+/** The folder a read-only chat's command is judged in and runs in (`allowCursorCall`): the one it names, or the chat's. */
+function cursorShellFolder(request: CursorSdkHookRequest): ReadOnlyShellOptions | null {
+  const named = asRecord(request.toolInput)?.cwd ?? "";
+  return typeof named === "string" ? folderOfCall(request.cwd, named) : null;
 }
 
 export function denyCursorHook(reason: string): CursorSdkHookDecision {
@@ -1146,6 +1150,17 @@ export function denyCursorHook(reason: string): CursorSdkHookDecision {
 
 export function allowCursorHook(): CursorSdkHookDecision {
   return { permission: "allow" };
+}
+
+/**
+ * The answer for a call that `evaluateCursorSdkHook` allows. Cursor keeps one
+ * shell open, and a call that names no folder runs where an earlier `cd` left
+ * it, which no hook says. So in a read-only chat the answer names the folder
+ * that the command was judged in.
+ */
+export function allowCursorCall(request: CursorSdkHookRequest, policy: Pick<CursorSdkPermissionPolicy, "approvalPolicy">): CursorSdkHookDecision {
+  const folder = policy.approvalPolicy === "read-only" && request.risk === "shell" ? cursorShellFolder(request) : null;
+  return folder ? { permission: "allow", updated_input: { ...asRecord(request.toolInput), cwd: folder.cwd } } : allowCursorHook();
 }
 
 export function approvalPolicyLabel(policy: CursorSdkApprovalPolicy): string {

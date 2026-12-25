@@ -29,23 +29,22 @@ import {
 import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
-import { foldersAfterCd, foldersFrom, insideEmbeddedRepository, realPlaces } from "./shellFolders";
+import { ShellFolders, TooManyPlacesError } from "./shellFolders";
 import { FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
- * Narrows a check to commands whose every program is in `programs` (and still
- * reads). Codex uses it to leave its sandbox only for the programs that need
- * to (`ade`, `gh`), never for a read the sandbox itself refused.
+ * `cwd` is the folder the command runs in. A link, a repository inside the
+ * project, or `cat ../../secrets/x` from a lane's checkout (which is inside
+ * DAEX's data folder) make a command do more than its text says, so a caller
+ * that does not know the folder must refuse: an earlier `cd` can have moved a
+ * shell that stays open. `root` is the chat's own folder (`cwd` when it is left
+ * out): a `git diff` of two folders stays below it.
  *
- * `cwd` is the folder the command runs in, when the caller knows it. A lane's
- * checkout is inside DAEX's data folder, so `cat ../../secrets/x` reads that
- * data and names no part of it. `root` is the chat's own folder (`cwd` when it
- * is left out): a `git diff` of two folders stays below it. A caller that
- * cannot say where its shell is now gives the chat's folder as `startsIn`: the
- * same checks use it, but a `git diff` of two operands must also name a
- * revision, because a folder it cannot see may hold both.
+ * `programs` narrows a check to commands whose every program is in it (and
+ * still reads). Codex uses it to leave its sandbox only for the programs that
+ * need to (`ade`, `gh`), never for a read the sandbox itself refused.
  */
-export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string; root?: string; startsIn?: string };
+export type ReadOnlyShellOptions = { cwd: string; root?: string; programs?: ReadonlySet<string> };
 
 /**
  * The folder of a call that names its own, for a tool that starts a new shell
@@ -288,12 +287,13 @@ function grepCommandIsReadOnly(args: string[]): boolean {
 
 /**
  * Whether an rg glob can match the data folder: rg then walks into it, hidden
- * or not. Only the last part of a glob decides that. A glob with `[`, `\`, a
- * control character, or a `/` or a `{` inside braces is not judged.
+ * or not. Only the last part of a glob decides that. A long glob, or one with
+ * `[`, `\`, a control character, many braces, or a `/` or a `{` inside braces is
+ * not judged.
  */
 function rgGlobAdmitsDataFolder(glob: string): boolean {
   if (glob.startsWith("!")) return false;
-  if (/[[\\\p{Cc}]|\{[^}]*[{/]/u.test(glob)) return true;
+  if (glob.length > 200 || glob.split("{").length > 4 || /[[\\\p{Cc}]|\{[^}]*[{/]/u.test(glob)) return true;
   const last = glob.trim().replace(/\/+$/, "").split("/").at(-1) ?? "";
   const source = last
     .replace(/[.+^$()|]/g, "\\$&")
@@ -655,22 +655,33 @@ function gitSubcommand(args: string[]): { rest: string[]; folders: string[] } {
 
 /**
  * Whether a place may be outside the chat's folder. A `..` always may: after a
- * link, or after a `cd` that failed, it does not end where its text says. With
- * no known folder, only a lane's own checkout is a safe absolute path.
+ * link, or after a `cd` that failed, it does not end where its text says.
  */
 function leavesFolder(place: string, options: ReadOnlyShellOptions): boolean {
   const name = place.replace(/\\/g, "/");
   if (/^~|(^|\/)\.{2,}(\/|$)/.test(name)) return true;
   if (!/^(\/|[A-Za-z]:)/.test(name)) return false;
-  if (options.cwd !== undefined) return !isPathInside(path.resolve(options.cwd, name), options.root ?? options.cwd);
-  return name.replace(ADE_LANE_WORKTREE, "") === name;
+  return !isPathInside(path.resolve(options.cwd, name), options.root ?? options.cwd);
 }
 
 /**
  * A folder of another computer, on Windows. Even a look at one sends the
  * person's sign-in to that computer, so it is refused before any look.
  */
-const WINDOWS_SHARE = /(^(-[^=:]*[=:]|-[A-Za-z])?|,)[\\/]{2}[^\\/\s]/;
+const WINDOWS_SHARE = /(^(-[^=:]*[=:]|-[A-Za-z0-9]+)?|,)[\\/]{2}[^\\/\s]/;
+/** Other names of a file or folder on Windows: a stream of it (`secrets::$DATA`), and a name of dots and spaces (`.. /x`). */
+const WINDOWS_OTHER_NAME = /:\$[a-z]|(^|[\\/])(?!\.{1,2}([\\/]|$))[ ]*\.[. ]*([\\/]|$)/i;
+
+/** Every word that can hold a path: the word, an option's value after its letter, a `=` or a `:`, and the items of a list. */
+function placesIn(words: string[]): string[] {
+  return words.flatMap((word) => {
+    // `rg -nfsecrets/key` reads `secrets/key`; which letter takes the value is the program's to say.
+    const cluster = /^-[A-Za-z0-9]+/.exec(word)?.[0].length ?? 0;
+    const values = Array.from({ length: Math.max(0, cluster - 1) }, (_none, index) => word.slice(index + 2));
+    const value = word.replace(/^-[^=:]*[=:]/, "");
+    return [word, value, ...values, ...value.split(",")];
+  });
+}
 
 /**
  * Whether the disk makes a command do more than its text says. It can run in a
@@ -679,36 +690,40 @@ const WINDOWS_SHARE = /(^(-[^=:]*[=:]|-[A-Za-z])?|,)[\\/]{2}[^\\/\s]/;
  * command shows that `cat ../../secrets/x` is a path into that data. Or a link
  * of the project leads to that data (`docs -> ../../secrets`) or a process's.
  */
-function reachesPastItsText(start: string, root: string, segments: Segment[]): boolean {
-  const [realRoot = root] = realPlaces(root, "");
+function reachesPastItsText(start: string, root: string, segments: Segment[], disk: ShellFolders): boolean {
+  const [realRoot = root] = disk.realPlaces(root, "");
   const leadsIntoData = (folder: string, place: string): boolean =>
-    realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
-  const namesData = (folder: string): boolean => [folder, ...realPlaces(folder, "")].some((place) => ADE_DIR_ARGUMENT.test(place));
+    disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
+  const namesData = (folder: string): boolean => [folder, ...disk.realPlaces(folder, "")].some((place) => ADE_DIR_ARGUMENT.test(place));
+  const embedded = (folder: string): boolean => disk.insideEmbeddedRepository(folder);
   const outsideData = !namesData(start);
-  if (insideEmbeddedRepository(start)) return true;
+  if (embedded(start)) return true;
   let folders = [start];
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
-    if (args.length * folders.length > 2_000) return true;
-    // PowerShell takes a path after a colon, and a list of them.
-    const places = args.map((word) => word.replace(/^-[^=:]*[=:]/, "")).flatMap((word) => [word, ...word.split(",")]);
+    // Only a shell knows `~+`, `~-` and `~name`.
+    if (args.some((word) => /^~[^\\/]/.test(word))) return true;
+    const places = placesIn(args);
     if (folders.some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
     let entered: string[] | null = [];
     if (FOLDER_PROGRAMS.has(program)) {
-      entered = foldersAfterCd(folders, args[0]);
+      entered = disk.afterCd(folders, args[0]);
       if (outsideData && entered?.some(namesData)) return true;
       folders = entered ?? folders;
     } else if (program === "git") {
-      entered = gitSubcommand(args).folders.reduce<string[] | null>((from, place) => from && foldersFrom(from, place), folders);
+      entered = foldersOfGit(folders, args, disk);
     }
-    if (!entered || entered.some(insideEmbeddedRepository)) return true;
+    if (!entered || entered.some(embedded)) return true;
   }
   return false;
 }
 
-/** Revisions that no folder in a workspace is named like: `HEAD~2`, `HEAD:src`, `@{u}`, `main...HEAD`. */
-const GIT_REVISION = /^(HEAD|@)([~^]\d*)*(:|$)|@\{[^}]+\}|[^\\/.]\.{2,3}([^\\/.]|$)/;
+/** The folders a git command can run in after its `-C` options, or null when that is not known. */
+function foldersOfGit(folders: string[], args: string[], disk: ShellFolders): string[] | null {
+  return gitSubcommand(args).folders.reduce<string[] | null>((from, place) => from && disk.from(from, place), folders);
+}
+
 /** `git diff` options that never take the next word as their value (`-S main..x a b` compares `a` with `b`). */
 const GIT_DIFF_FLAG = /^(--(stat|shortstat|numstat|summary|name-only|name-status|cached|staged|merge-base|raw|patch|check|quiet|exit-code|color|no-color|word-diff|no-ext-diff|no-renames|minimal|ignore-all-space|ignore-space-change|ignore-blank-lines)|--[a-z-]+=.*|-[pwbuRWaz]|-[UMCB]\d*)$/s;
 
@@ -717,18 +732,17 @@ const GIT_DIFF_FLAG = /^(--(stat|shortstat|numstat|summary|name-only|name-status
  * then prints every file below them, the data folder's too, like `grep -r`.
  * Git does that for `--no-index`, and for any two paths, with or without a
  * `--`, when one is outside the repository or git sees no repository. That
- * needs both paths to exist, so in a known folder two operands pass when one
- * of them does not. Elsewhere one must look like a revision, and `.` may not
- * be the other. No operand may leave the chat's folder.
+ * needs both paths to exist, so two operands pass when one of them does not.
+ * No operand may leave the chat's folder.
  */
-function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions): boolean {
-  let moved = options.cwd !== undefined && !isPathInside(options.cwd, options.root ?? options.cwd);
-  let folders = [options.cwd ?? options.startsIn].filter((folder) => folder !== undefined);
+function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions, disk: ShellFolders): boolean {
+  let moved = !isPathInside(options.cwd, options.root ?? options.cwd);
+  let folders = [options.cwd];
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
     if (FOLDER_PROGRAMS.has(program)) {
-      const next = args[0] === undefined || leavesFolder(args[0], options) ? null : foldersAfterCd(folders, args[0]);
+      const next = args[0] === undefined || leavesFolder(args[0], options) ? null : disk.afterCd(folders, args[0]);
       moved ||= next === null;
       folders = next ?? folders;
     }
@@ -746,11 +760,8 @@ function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions)
     const takesWords = (word: string): boolean => word.startsWith("-") && word !== "-" && !GIT_DIFF_FLAG.test(word);
     const first = rest.slice(1, end).some(takesWords) ? places : places.slice(0, 2);
     const canCompare = (folder: string): boolean => first
-      .filter((place) => place === "-" || fs.existsSync(path.resolve(folder, ...gitFolders, place))).length >= 2;
-    if (folders.some(canCompare)) return true;
-    if (options.cwd !== undefined) continue;
-    const namesRevision = rest.slice(1, end).some((word, index) => GIT_REVISION.test(word) && !takesWords(rest[index]!));
-    if (!namesRevision || places.some((place) => /^[.\\/]*$/.test(place))) return true;
+      .filter((place) => place === "-" || disk.realPlaces(folder, place).length > 0).length >= 2;
+    if (foldersOfGit(folders, args, disk)?.some(canCompare) ?? true) return true;
   }
   return false;
 }
@@ -829,11 +840,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   return dialect === "powershell" && POWERSHELL_READ_ONLY_PROGRAMS.has(program);
 }
 
-export function shellCommandIsReadOnly(
-  command: unknown,
-  dialect: ReadOnlyShellDialect = "bash",
-  options: ReadOnlyShellOptions = {},
-): boolean {
+export function shellCommandIsReadOnly(command: unknown, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
   return typeof command === "string" && Boolean(command.trim())
     && segmentsAreReadOnly(splitCommand(command, dialect), dialect, options);
 }
@@ -841,17 +848,25 @@ export function shellCommandIsReadOnly(
 function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
-  const start = options.cwd ?? options.startsIn ?? "";
-  const root = options.root ?? start;
+  const { cwd, root = cwd } = options;
+  // Without a folder, every look at the disk below would start in DAEX's own.
+  if (!path.isAbsolute(cwd)) return false;
+  const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
   if (dialect === "powershell" || process.platform === "win32") {
-    const places = [start, ...segments.flatMap((words) => words.slice(1).map((word) => word.text))];
-    if (places.some((place) => WINDOWS_SHARE.test(place) && !(root && isPathInside(place, root)))) return false;
+    if ([cwd, ...args].some((place) => WINDOWS_SHARE.test(place) && !isPathInside(place, root))) return false;
+    if (process.platform === "win32" && args.some((word) => WINDOWS_OTHER_NAME.test(word))) return false;
   }
-  if (startsInsideAdeData(start, root) || climbsInsideAdeData(start, segments)) return false;
+  if (startsInsideAdeData(cwd, root) || climbsInsideAdeData(cwd, segments)) return false;
   // The folder is judged like the start of a walk: `/`, `/proc` and a process's folder are refused.
-  if (namesProcessData("rg", start) || climbsInsideProcessData(start, segments)) return false;
-  if ((start && reachesPastItsText(start, root, segments)) || gitDiffWalksFolders(segments, options)) return false;
-  return segments.every((words) => segmentIsReadOnly(words, dialect, options));
+  if (namesProcessData("rg", cwd) || climbsInsideProcessData(cwd, segments)) return false;
+  if (!segments.every((words) => segmentIsReadOnly(words, dialect, options))) return false;
+  const disk = new ShellFolders();
+  try {
+    return !reachesPastItsText(cwd, root, segments, disk) && !gitDiffWalksFolders(segments, options, disk);
+  } catch (error) {
+    if (error instanceof TooManyPlacesError) return false;
+    throw error;
+  }
 }
 
 /**
@@ -882,8 +897,8 @@ function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): bool
  */
 export function shellCommandIsReadOnlyOnPlatform(
   command: unknown,
-  platform: NodeJS.Platform = process.platform,
-  options: ReadOnlyShellOptions = {},
+  platform: NodeJS.Platform,
+  options: ReadOnlyShellOptions,
 ): boolean {
   if (!shellCommandIsReadOnly(command, "bash", options)) return false;
   return platform !== "win32"
@@ -934,8 +949,8 @@ function shellInvocation(command: string, dialect: ReadOnlyShellDialect, platfor
  */
 export function shellInvocationIsReadOnly(
   command: unknown,
-  platform: NodeJS.Platform = process.platform,
-  options: ReadOnlyShellOptions = {},
+  platform: NodeJS.Platform,
+  options: ReadOnlyShellOptions,
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
   const run = shellInvocation(command, "bash", platform);

@@ -122,6 +122,7 @@ import type {
   SDKSessionInfo,
   SessionMessage as ClaudeSdkSessionMessage,
   HookInput,
+  PreToolUseHookInput,
   Options as ClaudeSDKOptions,
   PermissionResult as ClaudePermissionResult,
   Query as ClaudeQuery,
@@ -2164,7 +2165,7 @@ import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskContr
 import { copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, nextCopilotTurnMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
-import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
+import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellFolder, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
   copilotModelCatalogGeneration,
@@ -2403,6 +2404,7 @@ import {
   type CompactionEmitterState,
 } from "./contextCompactionEmitter";
 import {
+  allowCursorCall,
   allowCursorHook,
   approvalPolicyLabel,
   cursorSdkSessionApprovalKey,
@@ -4559,6 +4561,8 @@ type ClaudeRuntime = {
   /** Null when the latest query's system prompt carries no directives (not a lane chat). */
   systemPromptDirectives?: ClaudeSystemPromptDirectives | null;
   compactionSummary?: string;
+  /** Where Claude's shell was at each shell call, by tool use id. Its `PreToolUse` hook says so; `canUseTool` does not. */
+  shellFolders?: Map<string, string>;
   sdkSessionId: string | null;
   /**
    * `system/init.apiKeySource` from the current query: which credential the CLI
@@ -19571,6 +19575,9 @@ export function createAgentChatService(args: {
     if (policyDecision === "deny") {
       return { behavior: "deny", message: "Denied by the host permission policy." };
     }
+    // An earlier `cd` can have moved Claude's shell.
+    const shellCwd = runtime.shellFolders?.get(sdkOptions?.toolUseID ?? "");
+    const shellFolder = shellCwd ? { cwd: shellCwd, root: managed.laneWorktreePath } : null;
     // The SDK names the subagent whose tool call this is; its card says so.
     const claudeSubagent = subagentForCard(managed, sdkOptions?.agentID);
 
@@ -19578,7 +19585,7 @@ export function createAgentChatService(args: {
     // A side chat is read-only. A call reaches this callback only when Claude
     // would ask, which a read-only command never does, so anything here that
     // is not on the side-chat list would change something.
-    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input, { startsIn: managed.laneWorktreePath })) {
+    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input, shellFolder)) {
       return { behavior: "deny", message: SIDE_CHAT_READ_ONLY_MESSAGE };
     }
 
@@ -19596,7 +19603,7 @@ export function createAgentChatService(args: {
     // recognize. Anything not on the plan allowlist is refused; read-only
     // built-ins, subagent exploration, the plan-flow tools, and shell commands
     // that only read (`git log`, `ade linear issue ADE-296`) stay usable.
-    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, { startsIn: managed.laneWorktreePath })) {
+    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, shellFolder)) {
       logger.warn("agent_chat.plan_mode_tool_denied", {
         sessionId: managed.session.id,
         turnId: runtime.activeTurnId ?? undefined,
@@ -48333,7 +48340,7 @@ export function createAgentChatService(args: {
       !hostPolicyRequiresAsk
       && (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
       && !permissionPolicyDeniesByFallback(managed.session)
-      && acpToolCallOnlyReads(pending.toolCall, runtime.sessionCwd)
+      && acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd)
     ) {
       const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
       if (allowOnce) {
@@ -61686,6 +61693,14 @@ export function createAgentChatService(args: {
     return buildCloudMemoryKillToolContext(os.totalmem() / 2 ** 30, killedHere);
   };
 
+  const noteClaudeShellFolder = (runtime: ClaudeRuntime, input: PreToolUseHookInput): void => {
+    if (!claudeShellDialect(input.tool_name)) return;
+    const folders = (runtime.shellFolders ??= new Map());
+    folders.set(input.tool_use_id, input.cwd);
+    // `canUseTool` follows its hook at once, and most calls never reach it.
+    if (folders.size > 64) folders.delete(folders.keys().next().value!);
+  };
+
   const buildAdeClaudeHooks = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
@@ -61700,6 +61715,7 @@ export function createAgentChatService(args: {
       ? {
           // `block`: a guard that crashes must refuse the call, not wave it through.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
+            if (input.hook_event_name === "PreToolUse") noteClaudeShellFolder(runtime, input);
             const refused = input.hook_event_name === "PreToolUse"
               && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
             if (refused) {
@@ -61741,6 +61757,7 @@ export function createAgentChatService(args: {
           // fails, so a crash never runs a tool without a card.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             if (input.hook_event_name !== "PreToolUse") return { continue: true };
+            noteClaudeShellFolder(runtime, input);
             const ask = {
               hookSpecificOutput: {
                 hookEventName: "PreToolUse" as const,
@@ -79419,7 +79436,7 @@ export function createAgentChatService(args: {
         daexOwnedMcpServers,
         hostPermissionPolicy,
       });
-      if (preflight === "allow") return allowCursorHook();
+      if (preflight === "allow") return allowCursorCall(req, policy);
       if (preflight === "deny") {
         return denyCursorHook(req.reason ?? "DAEX denied this Cursor tool call.");
       }
@@ -83791,7 +83808,7 @@ export function createAgentChatService(args: {
         const policyDecision = hostPermissionPolicy
           ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
               planMode: mode === "plan",
-              startsIn: target.laneWorktreePath,
+              chatFolder: target.laneWorktreePath,
               resolvePath: (root, candidate) => {
                 // Relative targets run from Copilot's lane worktree cwd, never from
                 // an arbitrary subfolder sandboxRoot.
@@ -83853,7 +83870,7 @@ export function createAgentChatService(args: {
           && mode === "plan"
           && kind === "shell"
           && request.hasWriteFileRedirection !== true
-          && shellCommandIsReadOnlyOnPlatform(request.fullCommandText, process.platform, { startsIn: target.laneWorktreePath })
+          && shellCommandIsReadOnlyOnPlatform(request.fullCommandText, process.platform, copilotShellFolder(request, target.laneWorktreePath))
           && !permissionPolicyDeniesByFallback(target.session)
         ) {
           return { kind: "approve-once", approvedInteractively: false };

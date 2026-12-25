@@ -706,21 +706,34 @@ links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folde
 (`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` that can compare
 two folders, and a PowerShell listing piped into `Select-String`. Where git sees
 no repository, `git diff a b` compares the folders and prints their files, also
-with `--` and without `--no-index`. Git needs both to exist, so in a known folder
-two operands pass when one of them is not on the disk. A caller that knows only
-where the chat's shell started (`startsIn`) also needs one operand that looks like
-a revision (`HEAD~1`, `main..dev`) and no `.`. No operand, `-C` or earlier `cd` may
-leave the folder.
+with `--` and without `--no-index`. Git needs both to exist, so two operands pass
+when one of them is not on the disk. No operand, `-C` or earlier `cd` may leave the
+folder.
 
-A lane's checkout is inside the data folder, so the folder a command runs in
-counts too. The Claude hooks, Pi, OpenCode, the ACP agents, and a Cursor call that
-names a folder know it (`cwd`). Copilot, Claude's `canUseTool` and other Cursor calls
-do not (`startsIn`). From inside the data folder a `..` path is refused, and so is a
-`cd` from the main checkout into a lane. `reachesPastItsText` then looks at the disk:
-it refuses a link that leads into the data folder, and a `cd`, `git -C` or start
-folder that git takes for a repository although it is an ordinary folder of the
-project (its `config` can name a program that `git status` runs). On Windows a
-path to another computer (`\\host\share`) is refused.
+The folder a command runs in counts too: a lane's checkout is inside the data
+folder, and a link or a repository in the project changes what a command does. So
+the check needs that folder (`cwd`), and an earlier `cd` can move a shell that stays
+open:
+
+- Claude's shell stays open. Its `PreToolUse` hook says where the shell is, and
+  `canUseTool` finds the folder by the call's tool use id. Without it, a command is
+  refused.
+- Cursor's shell stays open, and its hook does not say where the shell is. In plan
+  and ask, the answer sets the call's `cwd` to the folder that DAEX judged
+  (`allowCursorCall`).
+- Copilot, Kimi, Qwen, Antigravity, OpenCode, Pi and Grok's `Bash` tool start a new
+  shell in the chat's folder for each command, or in the folder that the call names.
+- A Devin call, or a call of another Grok tool, that names no absolute folder gets a
+  card.
+
+From inside the data folder a `..` path is refused, and so is a `cd` from the main
+checkout into a lane. `reachesPastItsText` then looks at the disk: it refuses a link
+that leads into the data folder (also as `~/x`, or straight after an option's letter),
+`~+` and `~name`, and a `cd`, `git -C` or start folder that git takes for a repository
+although it is an ordinary folder of the project (its `config` can name a program that
+`git status` runs). It looks at 2,000 places at most and refuses a command with more. On
+Windows a path to another computer (`\\host\share`) and another name of a file
+(`x::$DATA`) are refused.
 
 A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are

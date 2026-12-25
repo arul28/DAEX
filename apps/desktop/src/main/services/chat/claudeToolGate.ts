@@ -142,10 +142,12 @@ export function claudeToolAllowedInSideChat(toolName: string): boolean {
  * (`shellCommandIsReadOnly`: known readers, git and gh reads, and ADE's own
  * reads such as `ade linear issue`). Every other command is refused, because
  * the user's own Claude allow rules could otherwise run one without asking.
+ * `folder` is where Claude's shell is now, which an earlier `cd` can have
+ * moved; null, when that is not known, refuses every command.
  */
-export function claudeToolCallAllowedInSideChat(toolName: string, input: Record<string, unknown> | undefined, folder: ReadOnlyShellOptions = {}): boolean {
+export function claudeToolCallAllowedInSideChat(toolName: string, input: Record<string, unknown> | undefined, folder: ReadOnlyShellOptions | null): boolean {
   const shell = claudeShellDialect(toolName);
-  if (shell) return shellCommandIsReadOnly(input?.command, shell, folder);
+  if (shell) return folder !== null && shellCommandIsReadOnly(input?.command, shell, folder);
   return claudeToolAllowedInSideChat(toolName);
 }
 
@@ -155,10 +157,10 @@ export function claudeToolCallAllowedInSideChat(toolName: string, input: Record<
  * shell case a plan-mode chat could not even read the Linear issue it was
  * started on (`ade linear issue ADE-296 --text`), or run `git log`.
  */
-export function claudeToolCallAllowedInPlanMode(toolName: string, input: Record<string, unknown> | undefined, folder: ReadOnlyShellOptions = {}): boolean {
+export function claudeToolCallAllowedInPlanMode(toolName: string, input: Record<string, unknown> | undefined, folder: ReadOnlyShellOptions | null): boolean {
   if (claudeToolAllowedInPlanMode(toolName)) return true;
   const shell = claudeShellDialect(toolName);
-  return shell !== null && shellCommandIsReadOnly(input?.command, shell, folder);
+  return shell !== null && folder !== null && shellCommandIsReadOnly(input?.command, shell, folder);
 }
 
 /** The shell a Claude shell tool runs, or null for any other tool. */

@@ -32,8 +32,8 @@ export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location
 export type Word = { text: string; unsafe: boolean };
 /** One command; `piped` when a `|` feeds it, `called` when PowerShell's `&` runs it. */
 export type Segment = Word[] & { piped?: boolean; called?: boolean };
-/** Longer than any read a person or an agent writes, and short enough for every pattern in this file. */
-const MAX_COMMAND_LENGTH = 20_000;
+/** Longer than any read a person or an agent writes, and short enough for every pattern in this file and in `readOnlyShellCommand.ts`. */
+const MAX_COMMAND_LENGTH = 8_000;
 
 /**
  * A word that PowerShell does not hand to a program as it reads: Windows
@@ -44,12 +44,22 @@ const MAX_COMMAND_LENGTH = 20_000;
  */
 const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^-[^:]*:-[^:]*:|^-.*:$/s;
 
+/** Whether zsh can expand an unquoted `^` or `#` of the word to a name that starts with a dot (`.^git`, `x#.ade`). */
+function zshMayNameDotFile(word: string): boolean {
+  return (word.includes("#") && word.includes(".")) || word.split(/[\\/]/).some((part) => {
+    const dot = part.search(/(^|[=:])\./);
+    return dot >= 0 && part.lastIndexOf("^") > dot;
+  });
+}
+
 /**
  * Splits a command into its commands' words, honoring quotes. Returns null
  * for any construct this check refuses outright.
  */
 export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[] | null {
   if (command.length > MAX_COMMAND_LENGTH) return null;
+  // The system ends a program's argument at a NUL, and a log or a card does not show the other control characters.
+  if (/[^\P{Cc}\t\r\n]/u.test(command)) return null;
   // Substitution and backticks are refused anywhere, quoted or not: the
   // check never tries to judge what a nested command would do.
   if (/`|\$\(|\$\{[^}]*[=:]/.test(command)) return null;
@@ -69,7 +79,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   let wordStarted = false;
   let wordUnsafe = false;
   let wordQuoted = false;
-  let wordHash = false;
+  let wordGlobs = false;
   let wordList = false;
   let quote: "'" | '"' | null = null;
   // A redirection's target is the next word; it must name the null device.
@@ -84,13 +94,13 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
       // After a `--`, PowerShell cuts `-M:x` too.
       if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
-      words.push({ text: word, unsafe: wordUnsafe || (wordHash && word.includes(".")) });
+      words.push({ text: word, unsafe: wordUnsafe || (wordGlobs && zshMayNameDotFile(word)) });
     }
     word = "";
     wordStarted = false;
     wordUnsafe = false;
     wordQuoted = false;
-    wordHash = false;
+    wordGlobs = false;
     wordList = false;
     return true;
   };
@@ -216,8 +226,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
     if (char === "#" && (!wordStarted || (dialect === "powershell" && word.endsWith(",")))) return null;
     if (char === "$") wordUnsafe = true;
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
-    if ((char === "^" || char === "#") && /(^|[\\/=:])\.[^\\/]*$/.test(word)) wordUnsafe = true;
-    if (char === "#") wordHash = true;
+    if (char === "^" || char === "#") wordGlobs = true;
     if (char === ",") {
       if (listIsCut() && (!wordStarted || !/^[^\s;|&]/.test(command[i + 1] ?? ""))) return null;
       wordList = true;
@@ -235,14 +244,14 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
 
 /**
  * How `cmd.exe` may split a line: `'` quotes nothing, `^` goes away, and `;`
- * separates nothing. An agent that escapes the line's quotes (`\"`) ends them
+ * separates no commands: it is one more word (`uniq a ;` writes the file `;`). An agent that escapes the line's quotes (`\"`) ends them
  * early there, so no quote counts, and each word is judged on its own. Null
  * when the line writes a file, or may name a variable that `cmd.exe` replaces
  * (`%GITHUB_TOKEN%`, and also git's `%h%x09`).
  */
 export function splitForCmd(command: string): Segment[] | null {
   if (/%[^%\s:]+(:([~*][^%]*|[^%]*=[^%]*)?)?%|\^[\r\n]/.test(command)) return null;
-  const line = command.replace(/["'^]/g, "").replace(/;|[12]?>&[12](?=[\s&|;]|$)/g, " ");
+  const line = command.replace(/["'^]/g, "").replace(/[12]?>&[12](?=[\s&|;]|$)/g, " ").replace(/;/g, " ; ");
   if (/[<>]/.test(line)) return null;
   return line.split(/[&|\r\n]+/).filter((part) => part.trim()).map((part) => {
     const words: Segment = part.trim().split(/\s+/).map((text) => ({ text, unsafe: false }));

@@ -1,11 +1,14 @@
 import {
   AgentChatEventEnvelope,
   MockAcpAgent,
+  claudeSdkCreateSessionCompat,
+  claudeSdkSession,
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
   loadExternalSessionEvents,
   mockState,
+  path,
   readPersistedChatState,
   tmpRoot,
 } from "./agentChatService.testHarness";
@@ -16,7 +19,7 @@ import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
 // What DAEX answers, sends or refuses for the person on an ACP chat, and on an
-// OpenCode chat in plan mode.
+// OpenCode or Claude chat in plan mode.
 // Antigravity is the provider under test: it names a shell command
 // `CommandLine`, offers only a one-time allow, drops the end of a long prompt,
 // and runs an unknown model on its own default.
@@ -36,7 +39,7 @@ describe("acpToolCallOnlyReads", () => {
     ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main..HEAD -- ${LANE}/src/a.ts` }],
     ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
-    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
+    expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(true);
   });
 
   it.each<[string, unknown, Record<string, unknown>?]>([
@@ -71,12 +74,25 @@ describe("acpToolCallOnlyReads", () => {
     ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
     ["another kind of call", { command: "git log" }, { kind: "delete" }],
   ])("shows the card for %s", (_name, rawInput, extra) => {
-    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(false);
+    expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(false);
+  });
+
+  // A shell that stays open can be in the folder of an earlier `cd`.
+  it.each([
+    ["kimi", { command: "git status" }, true],
+    ["qwen", { command: "git status" }, true],
+    ["grok", { variant: "Bash", command: "git status" }, true],
+    ["grok", { command: "git status" }, false],
+    ["devin", { command: "git status" }, false],
+    ["devin", { command: "git status", cwd: "src" }, false],
+    ["devin", { command: "git status", cwd: LANE }, true],
+  ])("answers for %s and %j only when it knows the folder: %s", (provider, rawInput, reads) => {
+    expect(acpToolCallOnlyReads(provider, execute(rawInput), LANE)).toBe(reads);
   });
 
   it("lets a personal chat read in the folder DAEX made for it, and nowhere else in DAEX's data", () => {
     const folder = "/home/a/.daex/personal-chats/workspaces/chat-1";
-    const reads = (rawInput: unknown) => acpToolCallOnlyReads(execute(rawInput), folder);
+    const reads = (rawInput: unknown) => acpToolCallOnlyReads("antigravity", execute(rawInput), folder);
     expect(reads({ CommandLine: "cat notes.md" })).toBe(true);
     expect(reads({ CommandLine: "cat notes.md", Cwd: `${folder}/docs` })).toBe(true);
     expect(reads({ CommandLine: "cat ../../../secrets/key" })).toBe(false);
@@ -390,5 +406,30 @@ describe("OpenCode chats in plan mode", () => {
       expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual(["left-out-cd", "workdir", "unseen"]);
     });
     expect(client.permission.reply.mock.calls).toEqual([[expect.objectContaining({ requestID: "ask-read", decision: "once" })]]);
+  });
+});
+
+describe("Claude chats in plan mode", () => {
+  // `canUseTool` is not told where the shell is; the `PreToolUse` hook before it is.
+  it("lets a command read only in the folder where Claude's shell is", async () => {
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-plan-folder") as never);
+    const { service } = createService({});
+    await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "full-auto", sessionProfile: "light", surface: "personal" });
+    await vi.waitFor(() => expect(claudeSdkCreateSessionCompat).toHaveBeenCalled());
+    const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+      cwd: string;
+      canUseTool: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
+      hooks: { PreToolUse: Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }> };
+    };
+    const tool_input = { command: "cat notes.md" };
+    const ask = async (tool_use_id: string, tool = "Bash") => (await opts.canUseTool(tool, tool_input, { signal: new AbortController().signal, toolUseID: tool_use_id })).behavior;
+    const startIn = (tool_use_id: string, cwd: string) => Promise.all(opts.hooks.PreToolUse.flatMap(({ hooks }) => hooks)
+      .map((hook) => hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id, tool_input, cwd })));
+    expect(await ask("plan", "EnterPlanMode")).toBe("allow");
+    await startIn("in-chat", opts.cwd);
+    await startIn("in-data", path.join(opts.cwd, ".ade", "secrets"));
+    expect(await ask("in-chat")).toBe("allow");
+    expect(await ask("in-data")).toBe("deny");
+    expect(await ask("not-seen")).toBe("deny");
   });
 });

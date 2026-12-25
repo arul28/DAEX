@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  allowCursorCall,
   allowCursorHook,
   buildCursorSdkLocalRunOptions,
   cursorProjectSlugForPath,
@@ -109,6 +110,15 @@ describe("Cursor SDK policy", () => {
     expect(decide("agent", "shell", { command: "rm -rf build" }, allowedNpmTest).decision).toBe("ask");
     const allowedWrite = { sessionAllowedTools: grant("write", { path: "src/a.ts" }) };
     expect(decide("agent", "write", { path: "src/b.ts" }, allowedWrite).decision).toBe("allow");
+  });
+
+  // Cursor keeps one shell open and no hook says where an earlier `cd` left it, so the answer sets the folder.
+  it("runs a read-only chat's command in the folder that it was judged in", () => {
+    const answer = (cursorModeId: string, toolInput: Record<string, unknown>) =>
+      allowCursorCall(summarizeCursorHook({ toolName: "shell", toolInput }, LANE), resolveCursorSdkPolicy({ cursorModeId }));
+    expect(answer("plan", { command: "git status", cwd: "" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE) } });
+    expect(answer("ask", { command: "git status", cwd: "src" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE, "src") } });
+    expect(answer("agent", { command: "git status" })).toEqual({ permission: "allow" });
   });
 
   it("formats hook decisions for Cursor hooks", () => {

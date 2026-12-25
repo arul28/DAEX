@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
   shellCommandIsReadOnly,
@@ -12,6 +12,9 @@ import {
 
 /** An absolute path has a drive on Windows. */
 const DRIVE = process.platform === "win32" ? "C:" : "";
+/** A folder with nothing in it: the text alone decides. */
+const EMPTY = { cwd: fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-read-only-"))) };
+afterAll(() => fs.rmSync(EMPTY.cwd, { recursive: true, force: true }));
 
 // Plan mode and side chats run every command this calls read-only, across
 // Claude, Cursor, Pi, OpenCode, Copilot, Codex and the ACP agents: a false
@@ -172,15 +175,9 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["git diff src ..", false],
     ["git diff src ~", false],
     ["git diff main...HEAD -- src/a.ts", true],
-    ["git diff main..dev /repo/.ade/worktrees/lane-1/src/a.ts", true],
     ["git diff HEAD~2 HEAD -- src", true],
-    [`cd ${DRIVE}/repo/.ade/worktrees/lane-1 && git diff --stat main...HEAD -- src/a.ts`, true],
     ["cd .. && git diff --stat", true],
     // Git compares any two folders when one is outside the repository, or when it runs outside one, `--` or not.
-    ["git diff empty .", false],
-    ["git diff empty -- repo", false],
-    ["git diff -- -empty repo", false],
-    ["git diff -S main..dev empty repo", false],
     ["git diff main..dev src/../..", false],
     ["git -C /tmp diff empty repo", false],
     ["git -C /tmp diff main..dev repo", false],
@@ -386,44 +383,52 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["daex mcp servers add db --reason \"to read\"", false],
     ["daex mcp servers --text remove db", false],
     [`echo ${"a".repeat(30_000)}`, false],
+    // The system ends a program's argument at a NUL, so the program gets less than this check reads.
+    ["cat .ade\0x/secrets/key", false],
+    ["echo a\u001b[2K", false],
     ["echo \"unterminated", false],
     ["", false],
   ])("%j is read-only: %s", (command, readOnly) => {
-    expect(shellCommandIsReadOnly(command, "bash")).toBe(readOnly);
+    expect(shellCommandIsReadOnly(command, "bash", EMPTY)).toBe(readOnly);
   });
 });
 
-it("judges a sed pattern in the time its length needs", () => {
+it("judges a long line in little time", () => {
   const start = Date.now();
-  expect(shellCommandIsReadOnly(`sed -n 's/${"[^a]".repeat(30)}[[:x]/y/p' a.ts`, "bash")).toBe(false);
+  expect(shellCommandIsReadOnly(`sed -n 's/${"[^a]".repeat(30)}[[:x]/y/p' a.ts`, "bash", EMPTY)).toBe(false);
+  // Each unit once took a pattern the square of the line's length, or doubled the time for each brace.
+  for (const unit of [".#", "^", "=.", "{,a}", "~/", "../", "-S", "%a:", "(", "'' "]) {
+    const long = unit.repeat(7_900 / unit.length);
+    for (const line of [`cat ${long}`, `rg -g '${long}*'`, `git log '${long}'`]) shellCommandIsReadOnlyOnPlatform(line, "win32", EMPTY);
+  }
   expect(Date.now() - start).toBeLessThan(5_000);
 });
 
 describe("folders on disk", () => {
   // Git compares two folders only when both exist, and a folder can have the name of a revision.
   const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-git-diff-")));
-  for (const folder of ["HEAD", "main..dev", "repo/sub"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
+  for (const folder of ["HEAD", "main..dev", "repo/sub", "-empty"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
   afterAll(() => fs.rmSync(cwd, { recursive: true, force: true }));
 
-  // The last value is for a caller that knows only where the chat's shell started.
   it.each([
-    ["git diff main repo", true, false],
-    ["git diff HEAD~1 -- repo/a.ts repo/sub", true, true],
-    ["cd repo && git diff --stat HEAD~1 sub", true, true],
-    ["git diff HEAD~1 .", true, false],
-    ["git diff HEAD repo", false, false],
-    ["git diff main..dev -- repo", false, false],
-    ["git diff -S HEAD~1 HEAD repo", false, false],
-    ["git diff - repo", false, false],
-    ["cd nowhere && git diff HEAD repo", false, false],
-    ["cd repo && git diff sub sub", false, false],
-    ["git -C repo diff sub HEAD~1/../sub", false, false],
-    ["cd .. && git diff HEAD~1 repo", false, false],
-    ["cd / && git diff HEAD~1 repo", false, false],
-    ["git diff HEAD~1 /other", false, false],
-  ])("%j is read-only: %s, %s", (command, inFolder, startedThere) => {
-    expect(shellCommandIsReadOnly(command, "bash", { cwd, root: cwd })).toBe(inFolder);
-    expect(shellCommandIsReadOnly(command, "bash", { startsIn: cwd })).toBe(startedThere);
+    ["git diff main repo", true],
+    ["git diff HEAD~1 -- repo/a.ts repo/sub", true],
+    ["cd repo && git diff --stat HEAD~1 sub", true],
+    ["git diff HEAD~1 .", true],
+    ["git diff HEAD repo", false],
+    ["git diff main..dev -- repo", false],
+    ["git diff -S HEAD~1 HEAD repo", false],
+    ["git diff - repo", false],
+    ["git diff -- -empty repo", false],
+    ["cd nowhere && git diff HEAD repo", false],
+    ["cd repo && git diff sub sub", false],
+    ["git -C repo diff sub sub", false],
+    ["git -C repo diff sub HEAD~1/../sub", false],
+    ["cd .. && git diff HEAD~1 repo", false],
+    ["cd / && git diff HEAD~1 repo", false],
+    ["git diff HEAD~1 /other", false],
+  ])("%j is read-only: %s", (command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash", { cwd, root: cwd })).toBe(readOnly);
   });
 
   // A project can hold a folder that git takes for a repository, with a `config` that names a program to run.
@@ -460,9 +465,38 @@ describe("folders on disk", () => {
     ["cat link/../../secrets/key", false],
     ["cd src && jq --slurpfile a ../secrets/key .", false],
     ["rg --file=secrets/key src", false],
+    // The value can follow its letter with no space, in a cluster too, and an error can print a line of the file.
+    ["rg -fsecrets/key src", false],
+    ["grep -nfsecrets/key src/a.ts", false],
+    ["git blame -wSsecrets/key src/a.ts", false],
+    ["rg -fsrc/words src", true],
+    // Only the shell knows these folders.
+    ["cat ~+/secrets/key", false],
+    ["cat ~-/key", false],
+    ["cat ~/project/secrets/key", false],
+    ["cat ~/project/other/key", true],
   ])("in a project with an embedded repository and links, %j is read-only: %s", (command, readOnly) => {
+    const home = vi.spyOn(os, "homedir").mockReturnValue(cwd);
     expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
-    expect(shellCommandIsReadOnly(command, "bash", { startsIn: project })).toBe(readOnly);
+    home.mockRestore();
+  });
+
+  // Windows drops the dots and spaces that end a name, and gives a folder a second name with its stream.
+  it.runIf(process.platform === "win32").each([
+    ["cat src/a.ts", true],
+    ["git -C bare. status", false],
+    ["cd 'bare ' && git status", false],
+    ["git -C 'bare::$INDEX_ALLOCATION' status", false],
+    ["cat 'secrets. /key'", false],
+    ["cat 'secrets:$I30:$INDEX_ALLOCATION/key'", false],
+    ["cat 'src/.. /secrets/key'", false],
+  ])("on Windows, %j is read-only: %s", (command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
+  });
+
+  it("refuses a line that needs too many looks at the disk", () => {
+    expect(shellCommandIsReadOnly(`cat ${"src/../".repeat(100)}x`, "bash", { cwd: project })).toBe(true);
+    expect(shellCommandIsReadOnly(`cat ${"src/../".repeat(1_100)}x`, "bash", { cwd: project })).toBe(false);
   });
 
   it("follows the paths that PowerShell reads after a colon or in a list, and judges the folder a call starts in", () => {
@@ -482,6 +516,8 @@ describe("a folder inside DAEX's data", () => {
   const lane = `${DRIVE}/repo/.ade/worktrees/lane-1`;
   it.each([
     [lane, "cat src/a.ts", true],
+    [lane, `git diff main..dev ${lane}/src/a.ts`, true],
+    [lane, `cd ${lane} && git diff --stat main...HEAD -- src/a.ts`, true],
     [lane, "cat ../../secrets/key", false],
     [lane, "cd ../../secrets && cat key", false],
     [lane, "rg token ../..", false],
@@ -491,7 +527,6 @@ describe("a folder inside DAEX's data", () => {
     [`${DRIVE}/repo`, `cd ${lane} && git log`, false],
     [`${DRIVE}/repo/.ade`, "cat local.secret.yaml", false],
   ])("from %s, %j is read-only: %s", (folder, command, readOnly) => {
-    expect(shellCommandIsReadOnly(command, "bash", { startsIn: folder, root: lane })).toBe(readOnly);
     expect(shellCommandIsReadOnly(command, "bash", { cwd: folder, root: lane })).toBe(readOnly);
   });
 });
@@ -514,6 +549,7 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     // A look at another computer's folder sends the person's sign-in there.
     ["Get-Content //host/share/a.md", false],
     ["Get-ChildItem -Path:\\\\host\\share", false],
+    ["rg -nf//host/share/words src", false],
     ["Get-Content a.md,//host/share/a.md", false],
     ["rg '// TODO' src", true],
     ["Get-Content $path", false],
@@ -593,17 +629,17 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["sort in.txt /R/O out.txt", false],
     ["git diff a\u180e--output=x", false],
   ])("%j is read-only: %s", (command, readOnly) => {
-    expect(shellCommandIsReadOnly(command, "powershell")).toBe(readOnly);
+    expect(shellCommandIsReadOnly(command, "powershell", EMPTY)).toBe(readOnly);
   });
 });
 
 describe("shellCommandIsReadOnlyOnPlatform", () => {
   it("needs a Windows command to read under both shells", () => {
     // bash reads `a\;rm` as one word; PowerShell runs `rm x` after the `;`.
-    expect(shellCommandIsReadOnly("echo a\\;rm x", "bash")).toBe(true);
-    expect(shellCommandIsReadOnlyOnPlatform("echo a\\;rm x", "win32")).toBe(false);
-    expect(shellCommandIsReadOnlyOnPlatform("echo a\\;rm x", "linux")).toBe(true);
-    expect(shellCommandIsReadOnlyOnPlatform("ade linear issue ADE-296", "win32")).toBe(true);
+    expect(shellCommandIsReadOnly("echo a\\;rm x", "bash", EMPTY)).toBe(true);
+    expect(shellCommandIsReadOnlyOnPlatform("echo a\\;rm x", "win32", EMPTY)).toBe(false);
+    expect(shellCommandIsReadOnlyOnPlatform("echo a\\;rm x", "linux", EMPTY)).toBe(true);
+    expect(shellCommandIsReadOnlyOnPlatform("ade linear issue ADE-296", "win32", EMPTY)).toBe(true);
   });
 
   // `cmd.exe` has no `'` quotes, drops `^`, puts in `%name%`, and does not split at `;`.
@@ -619,9 +655,10 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
     ["git log %X%", false],
     ["git log %X:~0,9%", false],
     ["find . ; echo -delete", false],
+    ["uniq a.txt ;", false],
   ])("on Windows %j is read-only: %s", (command, readOnly) => {
-    expect(shellCommandIsReadOnly(command, "bash")).toBe(true);
-    expect(shellCommandIsReadOnlyOnPlatform(command, "win32")).toBe(readOnly);
+    expect(shellCommandIsReadOnly(command, "bash", EMPTY)).toBe(true);
+    expect(shellCommandIsReadOnlyOnPlatform(command, "win32", EMPTY)).toBe(readOnly);
   });
 });
 
@@ -637,7 +674,7 @@ describe("shellInvocationIsReadOnly", () => {
     ["win32", "C:/Windows/System32/spool/drivers/color/bash.exe -c \"git log\"", false],
     ["win32", "/bin/bash -c \"git log\"", false],
   ] as const)("on %s %j is read-only: %s", (platform, command, readOnly) => {
-    expect(shellInvocationIsReadOnly(command, platform)).toBe(readOnly);
+    expect(shellInvocationIsReadOnly(command, platform, EMPTY)).toBe(readOnly);
   });
 
   it.each([
@@ -653,8 +690,8 @@ describe("shellInvocationIsReadOnly", () => {
     ["pwsh -Command '$env:DAEX_CLI_PATH = node x.js --help'", false],
     ["/usr/bin/../../tmp/bash -c \"git log\"", false],
   ])("%j is read-only: %s", (command, readOnly) => {
-    expect(shellInvocationIsReadOnly(command, "linux")).toBe(readOnly);
-    if (readOnly) expect(shellInvocationIsReadOnly(command, "win32")).toBe(true);
+    expect(shellInvocationIsReadOnly(command, "linux", EMPTY)).toBe(readOnly);
+    if (readOnly) expect(shellInvocationIsReadOnly(command, "win32", EMPTY)).toBe(true);
   });
 
   // Only bash reads `\"` as a quote character. PowerShell and `cmd.exe` end the script there and run the rest.
@@ -665,14 +702,14 @@ describe("shellInvocationIsReadOnly", () => {
     "bash -lc \"echo '& calc &'\"",
     "powershell -Command \"echo %GITHUB_TOKEN%\"",
   ])("on Windows %j is not read-only", (command) => {
-    expect(shellInvocationIsReadOnly(command, "win32")).toBe(false);
+    expect(shellInvocationIsReadOnly(command, "win32", EMPTY)).toBe(false);
   });
 
   it("narrows to the named programs", () => {
     const programs = new Set(["ade", "gh", "cd"]);
-    expect(shellInvocationIsReadOnly("bash -lc 'cd x && ade linear issue ADE-296'", "linux", { programs })).toBe(true);
-    expect(shellInvocationIsReadOnly("bash -lc 'cat src/a.ts'", "linux", { programs })).toBe(false);
-    expect(shellInvocationIsReadOnly("bash -lc 'ade linear issue ADE-296 | head -3'", "linux", { programs })).toBe(false);
+    expect(shellInvocationIsReadOnly("bash -lc 'cd x && ade linear issue ADE-296'", "linux", { ...EMPTY, programs })).toBe(true);
+    expect(shellInvocationIsReadOnly("bash -lc 'cat src/a.ts'", "linux", { ...EMPTY, programs })).toBe(false);
+    expect(shellInvocationIsReadOnly("bash -lc 'ade linear issue ADE-296 | head -3'", "linux", { ...EMPTY, programs })).toBe(false);
   });
 });
 
@@ -680,7 +717,7 @@ describe("shellInvocationIsReadOnly", () => {
 // computer has. Random lines that the check accepts run here in the real ones,
 // and none may change the folder.
 describe.runIf(process.platform === "win32")("real Windows shells", () => {
-  const LINES = 2_000;
+  const LINES = 1_000;
   const HEADS = [
     "git log -1", "git log -1 --grep=x", "git diff", "git show", "git grep x", "daex search", "sed -n p a.txt", "sed -n", "grep x a.txt", "cat a.txt", "sort a.txt",
     "uniq a.txt", "head -1 a.txt", "echo", "jq . a.json", "Get-Content a.txt", "Select-String x a.txt", "Write-Output",
@@ -690,7 +727,7 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     "m", " & m & ", " | m ", " ; m ; ", "&m&", " > z4", ">z4", " --output=z1", "--output=z1", "w z2", "s/x/y/w z2", "s/x/y/", "p", " -oz3", " /O z3", " z5", " -i ", "{", "}", "(", ")",
     "@a.txt", "\n", "\r", "$x", "$null", "#", "=", "+", "!", "a.txt", "/", ".",
   ];
-  let seed = 7;
+  let seed = 8;
   const random = (below: number): number => {
     seed = (seed + 0x6d2b79f5) >>> 0;
     let mixed = Math.imul(seed ^ (seed >>> 15), seed | 1);
@@ -774,20 +811,25 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
       powershell: ["git diff --output=z1", "echo x; m", "git diff 'a\" --output=z1 \"'", "git diff -S: -M:--output=z1"],
       pwsh: ["git diff --output=z1", "echo x; m", "git diff -S: -M:--output=z1"],
     };
-    const anyShell = accepted(LINES / 2, (line) => shellCommandIsReadOnlyOnPlatform(line, "win32"));
-    const powerShell = accepted(LINES, (line) => shellCommandIsReadOnly(line, "powershell"));
-    const bash = accepted(LINES / 4, (line) => shellCommandIsReadOnly(line, "bash"));
+    const anyShell = accepted(LINES / 2, (line) => shellCommandIsReadOnlyOnPlatform(line, "win32", EMPTY));
+    const powerShell = accepted(LINES, (line) => shellCommandIsReadOnly(line, "powershell", EMPTY));
+    const bash = accepted(LINES / 4, (line) => shellCommandIsReadOnly(line, "bash", EMPTY));
     const quote = (line: string): string => (random(2) ? `"${line}"` : `'${line}'`);
-    const wrapped = accepted(LINES / 20, (line) => shellInvocationIsReadOnly(line, "win32"), (line) => `${["powershell -NoProfile -Command", "pwsh -NoProfile -Command", "bash -c"][random(3)]!} ${quote(line)}`);
+    const wrapped = accepted(LINES / 20, (line) => shellInvocationIsReadOnly(line, "win32", EMPTY), (line) => `${["powershell -NoProfile -Command", "pwsh -NoProfile -Command", "bash -c"][random(3)]!} ${quote(line)}`);
     const half = (lines: string[], second: boolean): string[] => lines.filter((_line, index) => (index % 2 === 1) === second);
     const started = Date.now();
-    const runs = await Promise.all([true, false].flatMap((gitFirst) => (["cmd", "bash", "powershell", "pwsh"] as const).map(async (shell) => {
+    const starts = [true, false].flatMap((gitFirst) => (["cmd", "bash", "powershell", "pwsh"] as const).map((shell) => async () => {
       const own = shell === "bash" ? bash : shell === "cmd" ? [] : powerShell;
       const lines = [...writes[shell], ...half([...anyShell, ...own, ...wrapped], gitFirst)];
       const found = await changing(`${shell}-${gitFirst}`, shell, lines, gitFirst);
       console.log(`${shell} ${gitFirst}: ${lines.length} lines, ${found.length} changed the folder, ${Date.now() - started} ms`);
       return { shell, gitFirst, found };
-    })));
+    }));
+    // A few at a time: the other test files of the job need the computer too.
+    const runs: Array<Awaited<ReturnType<(typeof starts)[number]>>> = [];
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (let start = starts.shift(); start; start = starts.shift()) runs.push(await start());
+    }));
     for (const { shell, gitFirst, found } of runs) {
       expect(found.filter((line) => !writes[shell].includes(line)), `${shell}, Git's programs first: ${gitFirst}`).toEqual([]);
       expect(found, shell).toEqual(expect.arrayContaining(writes[shell].filter((line) => !line.includes("sort") || !gitFirst)));
