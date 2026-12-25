@@ -692,7 +692,7 @@ function cloudIphoneNeeds(cloud: MobilePlanFacts["cloudIphone"], eligibility?: C
   const perMin = cloudRate(cloud);
   return [
     ...(perMin != null
-      ? [`${perMin} credits a minute, only while it runs.`, `10 minutes is about ${Math.round(perMin * 10)} credits.`]
+      ? [`Up to ${perMin} credits a minute, only while it runs.`, `10 minutes is at most ${Math.round(perMin * 10)} credits.`]
       : ["Charged by the minute, only while it runs."]),
     idleMinutes ? `Stops after ${idleMinutes} idle minutes.` : "Stops by itself when idle.",
     "Your agent stops it when it’s done.",
@@ -1431,12 +1431,20 @@ export function resolveMobilePlan(input: {
     if (cloudMac && !facts.host.isCloudHost) {
       const name = `${BRAND.CLOUD_NAME} Mac`;
       const off = borrowedCloudOff(cloudMac);
+      const phoneUsable = options.some((option) => option.id === "cloud-iphone" && !option.unavailable);
       options.push({
         id: DEVICE_PLACE_CLOUD_MAC,
         label: name,
-        subtitle: intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
+        subtitle: phoneUsable
+          ? "Only if you can’t use Cloud iPhone."
+          : intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
         eta: cloudMac.ownRunning ? "About 1 min" : "5–10 min",
-        needs: [`${BRAND.NAME} starts one just for this chat.`, "It uses credits while it runs.", "It stops by itself when it’s idle."],
+        needs: [
+          ...(phoneUsable ? ["Cloud iPhone starts faster and uses fewer credits."] : []),
+          `${BRAND.NAME} starts one just for this chat.`,
+          "It uses credits while it runs.",
+          "It stops by itself when it’s idle.",
+        ],
         recommended: !off && lead(),
         cost: {
           kind: "credits",

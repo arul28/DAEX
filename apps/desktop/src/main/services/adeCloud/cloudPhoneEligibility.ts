@@ -212,9 +212,14 @@ export function computeCloudPhoneEligibility(
   const creditsLeft = cloudStatus?.hours ? cloudStatus.hours.left : (phoneStatus?.minutes?.left ?? null);
   const extraCreditsEnabled = cloudStatus?.hours?.extraHours?.enabled === true;
   const planRulesId = cloudStatus?.plan?.rulesId ?? null;
-  const ratePerMin = cloudStatus?.credits?.iphonePerMinute ?? null;
-  const rateLabel = cloudStatus?.pricing?.iphone?.price
-    ?? (typeof ratePerMin === "number" && Number.isFinite(ratePerMin)
+  const creditScale = cloudStatus?.pricing?.creditScale ?? 1;
+  const rawRatePerMin = cloudStatus?.credits?.iphonePerMinute ?? null;
+  const ratePerMin = typeof rawRatePerMin === "number" && Number.isFinite(rawRatePerMin)
+    ? Math.round(rawRatePerMin * creditScale * 1000) / 1000
+    : null;
+  const rateLabel = cloudStatus?.iphone?.rate
+    ?? cloudStatus?.pricing?.iphone?.price
+    ?? (ratePerMin != null
       ? `${ratePerMin} credit${ratePerMin === 1 ? "" : "s"}/min`
       : null);
 

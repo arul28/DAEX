@@ -148,7 +148,10 @@ function dollarsText(cents: unknown): string {
 /** The iPhone row: its rate from the credits and what it used this period. */
 function cloudIphoneText(iphone: Record<string, unknown>, words: CloudUnitWords, scale = 1): string {
   const used = typeof iphone.creditsUsed === "number" ? ` · ${cloudHoursText(iphone.creditsUsed * scale, scale !== 1)} credits used this period` : "";
-  return `uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute from your credits${used}`;
+  const rate = typeof iphone.rate === "string" && iphone.rate.trim()
+    ? iphone.rate.trim()
+    : `uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute from your credits`;
+  return `${rate}${used}`;
 }
 
 /**
