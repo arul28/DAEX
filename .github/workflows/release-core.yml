@@ -1274,6 +1274,7 @@ jobs:
 
       # Same flags as build-mac-release's installs; see there.
       - name: Install ADE CLI dependencies
+        shell: bash
         run: cd apps/ade-cli && { $NPM_CI || $NPM_CI; }
 
       - name: Stamp runtime release version
