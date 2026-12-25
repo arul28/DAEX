@@ -277,7 +277,7 @@ export function CloudTierChangeCard({
   const changed = to != null && to.id !== facts.fromSizeId;
   const available = cloudLaneChangesAvailable();
   const leftMilli = hoursLeftOf(account);
-  const hours = hoursText(leftMilli, to, words, cloudPricingOf(account) ? cloudAdsViewOf(account) : null);
+  const hours = hoursText(leftMilli, to, words, cloudPricingOf(account) && !computer?.cloudChatRunner ? cloudAdsViewOf(account) : null);
   const currentDiskGb = computer?.diskGb ?? null;
   // A disk never shrinks: a size whose cap is below it is refused, so it can't be started.
   const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb, fromShape);

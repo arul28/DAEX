@@ -279,7 +279,7 @@ export function borrowedRunnersWarningForChats(
 /**
  * First-line warning for deleting one or more lanes, naming any live borrowed
  * DAEX Cloud computers owned by chats in those lanes. `cloudLaneIds`: the lanes
- * that go with their own cloud computer, and so with every chat on it.
+ * that go with their own cloud computer, or lost it before: every chat on it goes.
  */
 export function borrowedRunnersWarningForLanes(
   laneIds: Iterable<string | null | undefined>,
@@ -289,9 +289,11 @@ export function borrowedRunnersWarningForLanes(
 ): string | null {
   const runners = adeCloudRunnersNow();
   if (!runners.length) return null;
+  const sessions = allKnownSessions(extraSessions);
   const cloudLanes = normalizedLaneIdSet(cloudLaneIds);
   const computers = new Set(adeCloudLaneComputersNow().filter((computer) => cloudLanes.has(computer.laneId)).map((computer) => computer.instanceId));
-  const chats = chatIdsOfLanes(new Set([...normalizedLaneIdSet(laneIds), ...cloudLanes]), computers, allKnownSessions(extraSessions));
+  const lanes = [...normalizedLaneIdSet(laneIds)].filter((laneId) => !cloudLanes.has(laneId));
+  const chats = [...chatIdsOfLanes(new Set(lanes), sessions), ...chatIdsOfComputers(computers, cloudLanes, sessions)];
   return cloudRunnerDeleteSentence(cloudRunnersForChats(chats, runners), subject);
 }
 
@@ -306,7 +308,7 @@ export function borrowedRunnersWarningForLanesAndChats(
   const sessions = allKnownSessions(extraSessions);
   const all = new Set([
     ...expandWithDescendants(chatIds, sessions),
-    ...chatIdsOfLanes(normalizedLaneIdSet(laneIds), NO_COMPUTERS, sessions),
+    ...chatIdsOfLanes(normalizedLaneIdSet(laneIds), sessions),
   ]);
   let subject: CloudRunnerDeleteSubject = "items";
   if (!laneIds.length) subject = chatIds.length === 1 ? "chat" : "chats";
@@ -314,19 +316,22 @@ export function borrowedRunnersWarningForLanesAndChats(
   return cloudRunnerDeleteSentence(cloudRunnersForChats(all, runners), subject);
 }
 
-const NO_COMPUTERS: ReadonlySet<string> = new Set();
-
-/**
- * The chats that go with these lanes, and all those on these cloud computers. One that lives on a cloud computer that
- * stays keeps what it borrowed, so it is left out, whatever this window's lists say of it or of its parent.
- */
-function chatIdsOfLanes(lanes: ReadonlySet<string>, instanceIds: ReadonlySet<string>, sessions: readonly SessionLike[]): Set<string> {
-  const rootIds = [...savedChatIdsForLanes(lanes), ...chatIdsOnComputers(instanceIds)];
+/** The chats that go with these lanes, `alsoGoing` among them. Their computer can stay: a lane can be one of several on it. */
+function chatIdsOfLanes(lanes: ReadonlySet<string>, sessions: readonly SessionLike[], alsoGoing: readonly string[] = []): Set<string> {
+  const rootIds = [...savedChatIdsForLanes(lanes), ...alsoGoing];
   for (const session of sessions) {
     if (session.laneId && lanes.has(session.laneId)) rootIds.push(session.id);
   }
-  const chats = expandWithDescendants(rootIds, sessions, lanes);
-  if (!instanceIds.size) return chats;
+  return expandWithDescendants(rootIds, sessions, lanes);
+}
+
+/**
+ * The chats that go with these cloud computers and their lanes (`lanes`; one whose computer went before too). One that
+ * lives on a cloud computer that stays keeps what it borrowed, so it is left out, whatever this window's lists say of
+ * it or of its parent.
+ */
+function chatIdsOfComputers(instanceIds: ReadonlySet<string>, lanes: ReadonlySet<string>, sessions: readonly SessionLike[]): Set<string> {
+  const chats = chatIdsOfLanes(lanes, sessions, chatIdsOnComputers(instanceIds));
   for (const { chatId, chatInstanceIds } of adeCloudRunnersNow()) {
     if (chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
   }
@@ -349,6 +354,11 @@ function chatIdsOnComputers(instanceIds: ReadonlySet<string>): string[] {
     if (goes(cloudInstanceIdOf(machine))) for (const session of machine.sessions) ids.push(session.id);
   }
   return ids;
+}
+
+/** The lanes that these cloud computers were made for. */
+function lanesOfComputers(instanceIds: ReadonlySet<string>): Set<string> {
+  return new Set(adeCloudLaneComputersNow().filter((computer) => instanceIds.has(computer.instanceId)).map((computer) => computer.laneId));
 }
 
 /**
@@ -375,10 +385,14 @@ export function borrowedRunnersWarningForLead(
     [leadId],
     sessions.filter((session) => unwrapParentSessionId(session.orchestrationParentSessionId) !== leadId || goesWithLead(session.id)),
   );
+  const instanceIds = new Set(going.instanceIds);
+  const cloudLanes = lanesOfComputers(instanceIds);
+  const lanes = [...normalizedLaneIdSet(going.laneIds)].filter((laneId) => !cloudLanes.has(laneId));
   const all = new Set([
     ...ofLead,
     ...expandWithDescendants(going.chatIds, sessions),
-    ...chatIdsOfLanes(normalizedLaneIdSet(going.laneIds), new Set(going.instanceIds), sessions),
+    ...chatIdsOfLanes(new Set(lanes), sessions),
+    ...chatIdsOfComputers(instanceIds, cloudLanes, sessions),
   ]);
   const borrowed = cloudRunnersForChats(all, runners);
   const own = [leadId, sessions.find((session) => session.id === leadId)?.sideChatSessionId];
@@ -390,8 +404,8 @@ export function borrowedRunnersWarningForCloudInstances(instanceIds: Iterable<st
   const ids = new Set([...instanceIds].flatMap((id) => id?.trim() || []));
   const runners = adeCloudRunnersNow().filter((runner) => !ids.has(runner.instanceId));
   if (!runners.length || ids.size === 0) return null;
-  const lanes = new Set(adeCloudLaneComputersNow().filter((computer) => ids.has(computer.instanceId)).map((computer) => computer.laneId));
-  const chats = chatIdsOfLanes(lanes, ids, allKnownSessions());
+  const lanes = lanesOfComputers(ids);
+  const chats = chatIdsOfComputers(ids, lanes, allKnownSessions());
   let subject: CloudRunnerDeleteSubject = ids.size === 1 ? "computer" : "computers";
   if (lanes.size >= ids.size) subject = ids.size === 1 ? "lane" : "lanes";
   return cloudRunnerDeleteSentence(cloudRunnersForChats(chats, runners), subject);

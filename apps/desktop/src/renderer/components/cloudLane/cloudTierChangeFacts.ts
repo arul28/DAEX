@@ -26,10 +26,12 @@ export type TierChangeComputer = {
   memoryGb?: number | null;
   /** Asleep or stopped: no turn runs on it, so there is no turn to stop. */
   resting?: boolean;
+  /** A chat on DAEX Cloud borrowed it: that chat's ads lower the price of its own computer only. */
+  cloudChatRunner?: boolean;
 };
 
 /** A cloud computer's disk and shape facts for the change card. */
-export function tierChangeComputerOf(machine: Pick<CloudMachine, "type" | "resources" | "diskUsage" | "state">): TierChangeComputer {
+export function tierChangeComputerOf(machine: Pick<CloudMachine, "type" | "resources" | "diskUsage" | "state" | "runnerChatInstanceIds">): TierChangeComputer {
   return {
     diskGb: machine.resources?.diskGb ?? null,
     usedGb: machine.diskUsage?.totalGb ?? null,
@@ -37,6 +39,7 @@ export function tierChangeComputerOf(machine: Pick<CloudMachine, "type" | "resou
     cpu: machine.resources?.cpu ?? null,
     memoryGb: machine.resources?.memoryGb ?? null,
     resting: machine.state === "asleep" || machine.state === "stopped",
+    ...(machine.runnerChatInstanceIds?.length ? { cloudChatRunner: true } : {}),
   };
 }
 
