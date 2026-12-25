@@ -3,9 +3,12 @@ import { useInRouterContext, useNavigate } from "react-router-dom";
 import { WarningCircle } from "@phosphor-icons/react";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { noticeTone } from "../ui/notice";
-import { CHAT_QUIET_LINK_CLASS as LINK_CLASS, ChatDetailsText } from "./chatCardPrimitives";
-import { plainErrorText } from "../../lib/plainError";
-import { BRAND } from "../../../shared/brand";
+import {
+  CHAT_QUIET_LINK_CLASS as LINK_CLASS,
+  ChatDetailsText,
+  formatChatErrorDetails,
+  useChatTurnRetry,
+} from "./chatCardPrimitives";
 
 /**
  * A failed turn in the transcript: one line, no box. The tone glyph and title
@@ -38,27 +41,10 @@ export function TurnFailureLine({
    */
   action?: { label: string; onClick: () => void } | { label: string; to: string };
 }) {
-  const [retryPending, setRetryPending] = useState(false);
-  const [retryError, setRetryError] = useState<string | null>(null);
+  const { retryPending, retryError, retry } = useChatTurnRetry(onRetry);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const details = [presentation.body, presentation.nextAction, presentation.technicalDetail]
-    .map((part) => part?.trim() ?? "")
-    .filter((part, index, parts) => part && parts.indexOf(part) === index)
-    .join("\n\n");
+  const details = formatChatErrorDetails(presentation);
   const tone = noticeTone("warning");
-
-  const retry = async () => {
-    if (!onRetry || retryPending) return;
-    setRetryPending(true);
-    setRetryError(null);
-    try {
-      setRetryError(await onRetry());
-    } catch (error) {
-      setRetryError(plainErrorText(error, `${BRAND.NAME} couldn't retry.`));
-    } finally {
-      setRetryPending(false);
-    }
-  };
 
   return (
     <div className="flex flex-col gap-1 px-1 font-sans text-[length:calc(var(--chat-font-size)*11/14)]">

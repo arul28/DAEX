@@ -18,6 +18,7 @@ import {
   type WebRelayAccess,
 } from "../sync";
 import { BRAND } from "../../../shared/brand";
+import { markExpected } from "../../../shared/expectedError";
 
 /**
  * Live machine connections one browser tab holds at once (decision 10 of the
@@ -220,9 +221,12 @@ function remoteTarget(
 }
 
 function remoteProject(project: SyncMobileProjectSummary): RemoteRuntimeProjectRecord {
+  const scope = project.repoScopeKey?.trim();
   const gitOriginUrl = project.repoOwner && project.repoName
     ? `https://github.com/${project.repoOwner}/${project.repoName}`
-    : null;
+    : scope?.startsWith("repo:") && scope.length > "repo:".length
+      ? `https://${scope.slice("repo:".length)}`
+      : null;
   return {
     projectId: project.id,
     rootPath: project.rootPath ?? `remote:${project.id}`,
@@ -558,7 +562,7 @@ export class WebMachineSessionManager {
     background = false,
   ): Promise<WebMachineSessionSnapshot> {
     const environment = this.environments.get(targetId);
-    if (!environment) throw new Error("That machine is no longer saved in this browser.");
+    if (!environment) throw markExpected(new Error("That machine is no longer saved in this browser."), "environment");
     const session = await this.withAdmission(async () => {
       const existing = this.sessions.get(targetId);
       if (existing && connectionState(existing) === "live") {

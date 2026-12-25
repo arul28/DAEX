@@ -387,3 +387,33 @@ export type ProductAnalyticsReplayConfig = {
   appVersion: string;
   releaseChannel: string;
 };
+
+/** Closed set of surfaces visible on the Web "no machine" Home screen (`web_no_machine_home_seen`). */
+export const WEB_NO_MACHINE_HOME_SURFACES = [
+  "focus_install_pill",
+  "focus_composer_only",
+  "dashboard_install_card",
+  "dashboard_install_chip",
+  "dashboard_get_started",
+  "notice_loading",
+  "notice_signed_out",
+  "notice_unconfigured",
+  "notice_unavailable",
+] as const;
+export type WebNoMachineHomeSurface = (typeof WEB_NO_MACHINE_HOME_SURFACES)[number];
+
+/** Closed set of CTA clicks/dismissals on the Web "no machine" Home screen (`web_no_machine_cta_clicked`). */
+export const WEB_NO_MACHINE_HOME_CTAS = [
+  "download_desktop_focus_pill",
+  "download_desktop_card",
+  "download_desktop_chip",
+  "dismiss_install_chip",
+  "add_project_hero",
+  "add_project_get_started",
+  "quick_add_github_repo",
+  "open_first_project",
+  "open_scouts",
+  "switch_home_mode",
+  "notice_action",
+] as const;
+export type WebNoMachineHomeCta = (typeof WEB_NO_MACHINE_HOME_CTAS)[number];

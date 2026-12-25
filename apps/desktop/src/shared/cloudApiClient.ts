@@ -646,6 +646,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       )),
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
     launchFreeModel: (launchId: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: {} }),
+    /** A chat waiting in its sign-in step switches to ANY chosen provider/model on the same cloud computer. */
+    launchSwitchModel: (launchId: string, args: { provider: string; modelId: string }) =>
+      request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/model`), { body: args }),
 
     /* ---- One computer ---- */
     computer: (instanceId: string) => request<CloudInstance>("GET", instancePath(instanceId)),

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   CaretRight,
   CheckCircle,
@@ -9,7 +9,10 @@ import {
   XCircle,
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
+import { BRAND } from "../../../shared/brand";
+import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { plainErrorText } from "../../lib/plainError";
 import { cn } from "../ui/cn";
 
 /**
@@ -160,6 +163,48 @@ export function ChatCardSub({ children, className }: { children: React.ReactNode
 
 /** A small link on a row's own line: Retry, Details, Copy. */
 export const CHAT_QUIET_LINK_CLASS = "rounded px-1 text-fg/55 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40";
+
+/** Deduplicated plain-text error details shown behind the "Details" disclosure. */
+export function formatChatErrorDetails(
+  presentation: ChatErrorPresentation,
+  options?: { includeTitle?: boolean },
+): string {
+  const parts = [
+    ...(options?.includeTitle ? [presentation.title] : []),
+    presentation.body,
+    presentation.nextAction,
+    presentation.technicalDetail,
+  ];
+  return parts
+    .map((part) => part?.trim() ?? "")
+    .filter((part, index, list) => part && list.indexOf(part) === index)
+    .join("\n\n");
+}
+
+/** Shared retry pending/error state for turn failure lines and recovery cards. */
+export function useChatTurnRetry(onRetry?: () => Promise<string | null>): {
+  retryPending: boolean;
+  retryError: string | null;
+  retry: () => Promise<void>;
+} {
+  const [retryPending, setRetryPending] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
+
+  const retry = async () => {
+    if (!onRetry || retryPending) return;
+    setRetryPending(true);
+    setRetryError(null);
+    try {
+      setRetryError(await onRetry());
+    } catch (error) {
+      setRetryError(plainErrorText(error, `${BRAND.NAME} couldn't retry.`));
+    } finally {
+      setRetryPending(false);
+    }
+  };
+
+  return { retryPending, retryError, retry };
+}
 
 /** What "Details" opens under a failed row: the exact words, with Copy. */
 export function ChatDetailsText({ text, className }: { text: string; className?: string }) {

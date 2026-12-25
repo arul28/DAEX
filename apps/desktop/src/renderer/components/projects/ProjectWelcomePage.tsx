@@ -115,7 +115,12 @@ import { useUpstreamReaches } from "../../state/cloudAccountStore";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { captureHomeLandingSeen } from "../home/homeAnalytics";
+import {
+  captureHomeLandingSeen,
+  captureWebNoMachineCtaClicked,
+  captureWebNoMachineHomeSeen,
+  type WebNoMachineHomeSurface,
+} from "../home/homeAnalytics";
 import { UpstreamMark } from "../upstream/UpstreamMark";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
@@ -1079,6 +1084,36 @@ export function ProjectWelcomePage() {
     localProjectCount: homeRows.length,
   });
 
+  // Web "no machine" Home surface impression tracking: distinguish Focus vs
+  // Dashboard surfaces so silent bounces on zero-machine accounts are measurable.
+  useEffect(() => {
+    if (!webMode || hasOwnComputer || !homeHydrated) return;
+    let surface: WebNoMachineHomeSurface | null = null;
+    if (homeMode === "chat") {
+      surface = homeRows.length === 0 ? "focus_install_pill" : "focus_composer_only";
+    } else if (homeMode === "dashboard" && !editingHome && webMachines.length === 0) {
+      surface = getStarted.show ? "dashboard_get_started" : "dashboard_install_card";
+    }
+    if (!surface) return;
+    captureWebNoMachineHomeSeen({
+      surface,
+      hasProjects: homeProjectCount > 0,
+      projectCount: homeProjectCount,
+      freeGithubGateMode,
+    });
+  }, [
+    editingHome,
+    freeGithubGateMode,
+    getStarted.show,
+    hasOwnComputer,
+    homeHydrated,
+    homeMode,
+    homeProjectCount,
+    homeRows.length,
+    webMachines.length,
+    webMode,
+  ]);
+
   const backgroundPageEntries = useMemo((): ContextMenuEntry[] => {
     const entries: ContextMenuEntry[] = [
       {
@@ -1220,7 +1255,12 @@ export function ProjectWelcomePage() {
                 data-testid="home-mode-toggle"
                 aria-label={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
                 title={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
-                onClick={() => switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard")}
+                onClick={() => {
+                  if (webMode && !hasOwnComputer && webMachines.length === 0) {
+                    captureWebNoMachineCtaClicked("switch_home_mode");
+                  }
+                  switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard");
+                }}
               >
                 <span key={homeMode} className="ade-home-toggle-icon">
                   {homeMode === "dashboard" ? <ChatCenteredText size={16} aria-hidden /> : <SquaresFour size={16} aria-hidden />}
@@ -1311,7 +1351,13 @@ export function ProjectWelcomePage() {
                   }}
                 />
               ) : null}
-              {!firstPrompt && webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+              {webZeroMachines ? (
+                <WebZeroMachines
+                  notice={webZeroMachines}
+                  projectCount={homeProjectCount}
+                  freeGithubGateMode={freeGithubGateMode}
+                />
+              ) : null}
 
               <Suspense fallback={firstPrompt ? (
                 <textarea
@@ -1376,7 +1422,10 @@ export function ProjectWelcomePage() {
                   type="button"
                   className="ade-home-install-link"
                   data-testid="home-install-desktop-pill"
-                  onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+                  onClick={() => {
+                    captureWebNoMachineCtaClicked("download_desktop_focus_pill");
+                    openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
+                  }}
                 >
                   <Laptop size={13} aria-hidden />
                   <span>Download {BRAND.NAME} Desktop</span>
@@ -1409,7 +1458,12 @@ export function ProjectWelcomePage() {
                       label="Add project"
                       tour="project.welcomeAddButton"
                       onboardingAnchor="add-project"
-                      onClick={openAddProject}
+                      onClick={() => {
+                        if (webMode && !hasOwnComputer && webMachines.length === 0) {
+                          captureWebNoMachineCtaClicked("add_project_hero");
+                        }
+                        openAddProject();
+                      }}
                     />
                     {showChatWithoutProject ? (
                       <HomeAction
@@ -1424,7 +1478,13 @@ export function ProjectWelcomePage() {
                       className="ade-home-action"
                       title={BRAND.BOTS_NAME}
                       data-testid="home-scouts-button"
-                      onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
+                      onClick={() => {
+                        if (webMode && !hasOwnComputer && webMachines.length === 0) {
+                          captureWebNoMachineCtaClicked("open_scouts");
+                        }
+                        if (webMode && activeWebMachine) openWebChats();
+                        else navigate("/bots");
+                      }}
                     >
                       <BotsCluster size={16} />
                       <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
@@ -1462,10 +1522,16 @@ export function ProjectWelcomePage() {
             )}
 
             {homeMode === "dashboard" && getStarted.show && !editingHome ? (
-              <GetStartedCard state={getStarted} onAddProject={openAddProject} />
+              <GetStartedCard
+                state={getStarted}
+                onAddProject={openAddProject}
+                trackNoMachine={webMode && !hasOwnComputer && webMachines.length === 0}
+              />
             ) : null}
             {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
-            {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
+            {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? (
+              <InstallAdeChip projectCount={homeProjectCount} freeGithubGateMode={freeGithubGateMode} />
+            ) : null}
             {/* Above the recents list, not inside it: "Chat without a project"
                 reports its failures here too, and that button works with zero
                 recents — where a banner scoped to the list rendered nothing. */}
@@ -1510,7 +1576,13 @@ export function ProjectWelcomePage() {
                 }}
               />
             ) : null}
-            {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+            {webZeroMachines ? (
+              <WebZeroMachines
+                notice={webZeroMachines}
+                projectCount={homeProjectCount}
+                freeGithubGateMode={freeGithubGateMode}
+              />
+            ) : null}
 
             {homeMode === "hybrid" ? (
               <div className="ade-home-hybrid-prompt" onBlurCapture={clearTypingQuiet}>

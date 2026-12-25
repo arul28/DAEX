@@ -133,6 +133,8 @@ export type OpenCodeTurnMapper = {
   map(event: OpenCodeEvent): OpenCodeMappedEvent[];
   /** Every assistant character this turn produced. */
   readonly finalText: () => string;
+  /** True once any tool call or file change ran in this turn attempt. */
+  readonly hasToolWork: () => boolean;
   readonly usage: OpenCodeTurnUsage;
   /** Model that answered the last step, when OpenCode reported it. */
   readonly servedModel: () => { providerID: string; modelID: string } | null;
@@ -192,6 +194,7 @@ export function createOpenCodeTurnMapper(args: {
   const callByChild = new Map<string, string>();
   let stepNumber = 0;
   let finalText = "";
+  let toolWorkStarted = false;
   let servedModel: { providerID: string; modelID: string } | null = null;
   let lastStepError: OpenCodeStructuredError | null = null;
   // `question` calls waiting for their card, oldest first, and the calls whose
@@ -391,6 +394,7 @@ export function createOpenCodeTurnMapper(args: {
         const live = buildOpenCodeLiveContextUsage(step, args.contextWindow, args.model, turnId);
         if (live) out.push({ event: { ...live, capturedAt: now() } });
         for (const file of data.files ?? []) {
+          toolWorkStarted = true;
           out.push({
             event: {
               type: "file_change",
@@ -473,6 +477,7 @@ export function createOpenCodeTurnMapper(args: {
   return {
     map,
     finalText: () => finalText,
+    hasToolWork: () => toolWorkStarted || toolNames.size > 0 || toolInputs.size > 0 || toolFinished.size > 0,
     usage,
     servedModel: () => servedModel,
     lastStepError: () => lastStepError,

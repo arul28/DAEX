@@ -3177,7 +3177,7 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
     ...stored!,
     // The first message, its attachments and its id stay as they are.
     // What it asked for first: a Retry that sends it again keeps the free model (`keepFreeModelMove`).
-    chat: { ...chat, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: { provider: chat.provider, modelId: chat.modelId } },
+    chat: { ...chat, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
   };
   const written = await env.DB.prepare(`
     update cloud_launches set request_json = ?, updated_at = ? where launch_id = ? and state = 'waiting_for_sign_in' and request_json = ?
@@ -3198,6 +3198,77 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
     });
   }
   logCloud("cloud.launch_free_model", { userId: row.user_id, launchId: row.launch_id, model: toDaex ? "daex" : "zen" });
+  const record = recordOf(latest, deps.now);
+  await withSignInFacts(env, [{ row: latest, answer: record }], deps);
+  return json(record);
+}
+
+/**
+ * `POST /cloud/launches/:launch/model`: switch a chat launch waiting in its
+ * sign-in step to ANY available provider/model on the same already-booted cloud
+ * computer (keeping the prompt, attachments, and VM intact). The cloud computer
+ * reads the updated `request.chat` on its next poll and either starts immediately
+ * (if ready / free) or begins sign-in for the new provider.
+ */
+async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps): Promise<Response> {
+  const body = (await readJson(request)) ?? {};
+  if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
+  const nextProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+  const nextModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
+  const validProvider = nextProvider === "opencode" || cloudRemoteSignInOf(nextProvider) != null;
+  if (!validProvider || !MODEL_ID.test(nextModelId)) {
+    return fail("invalid_model", "Choose a valid provider and model.", 400);
+  }
+  if (isFreeModelId(nextModelId) && nextProvider !== "opencode") {
+    return fail("invalid_model", "Free models must use the OpenCode provider.", 400);
+  }
+  const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  if (row.kind !== "chat" || row.state !== "waiting_for_sign_in" || !stored?.chat || stored.continueChat != null) {
+    return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
+  }
+  const chat = stored!.chat!;
+  if (chat.provider === nextProvider && chat.modelId === nextModelId) {
+    const record = recordOf(row, deps.now);
+    await withSignInFacts(env, [{ row, answer: record }], deps);
+    return json(record);
+  }
+  const toDaexFree = isAdeFreeModelId(nextModelId);
+  if (toDaexFree) {
+    const gate: FreeModelGate = deps.freeModelGate ? await deps.freeModelGate() : { kind: "unavailable", message: "DAEX Free Models aren't available right now." };
+    if (gate.kind === "consent" || gate.kind === "declined") return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
+    if (gate.kind === "unavailable") return fail("free_models_unavailable", gate.message, 409);
+  }
+  const next: CloudServerLaunchRequest = {
+    ...stored!,
+    chat: {
+      ...chat,
+      provider: nextProvider,
+      modelId: nextModelId,
+      effort: null,
+      fast: false,
+      switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId },
+    },
+  };
+  const written = await env.DB.prepare(`
+    update cloud_launches set request_json = ?, updated_at = ? where launch_id = ? and state = 'waiting_for_sign_in' and request_json = ?
+  `).bind(JSON.stringify(next), deps.now, row.launch_id, row.request_json).run();
+  const latest = (await readLaunch(env, row.launch_id))!;
+  if ((written.meta?.changes ?? 0) !== 1) {
+    const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
+    if (latestRequest?.chat?.provider === nextProvider && latestRequest?.chat?.modelId === nextModelId) {
+      return json(recordOf(latest, deps.now));
+    }
+    return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
+  }
+  if (isFreeModelId(nextModelId)) {
+    noteSignInStep(env, deps, row, "free_model", signInClientOf(request), deps.now);
+  }
+  if (toDaexFree) {
+    await noteFreeModelLaunch(env as Parameters<typeof noteFreeModelLaunch>[0], row.user_id, request, row.launch_id, deps.now).catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.launch_note_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
+  logCloud("cloud.launch_switch_model", { userId: row.user_id, launchId: row.launch_id, provider: nextProvider, modelId: nextModelId });
   const record = recordOf(latest, deps.now);
   await withSignInFacts(env, [{ row: latest, answer: record }], deps);
   return json(record);
@@ -3264,6 +3335,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   }
   if (action === "stages" && request.method === "PUT") return await followedBy(await handleStages(request, env, row, deps.now, deps), env, launchId, deps);
   if (action === "free-model" && request.method === "POST") return await followedBy(await handleFreeModel(request, env, row, deps), env, launchId, deps);
+  if (action === "model" && request.method === "POST") return await followedBy(await handleSwitchModel(request, env, row, deps), env, launchId, deps);
   return notFound();
 }
 

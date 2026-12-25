@@ -35,6 +35,7 @@ export function CloudSignInCodeField({
   instanceId,
   className,
   onSent,
+  onCodeActivity,
 }: {
   jobId: string;
   /** The ADE Cloud computer the launch made. */
@@ -42,6 +43,8 @@ export function CloudSignInCodeField({
   className?: string;
   /** The computer took the code (the caller reads the launch again). */
   onSent?: () => void;
+  /** Reports whether the person has pasted/typed or sent a code for this sign-in step. */
+  onCodeActivity?: (active: boolean) => void;
 }) {
   const streamerMode = useStreamerMode();
   const [value, setValue] = useState("");
@@ -61,13 +64,16 @@ export function CloudSignInCodeField({
       const answer = await sendCode({ instanceId, jobId, code });
       if (answer.state === "failed" || answer.verdict === "refused") {
         setError(answer.reason ?? refused);
+        onCodeActivity?.(false);
         return;
       }
       setValue("");
       setSent(answer.state === "done" || answer.verdict === "accepted" ? "accepted" : "pending");
+      onCodeActivity?.(true);
       onSent?.();
     } catch (cause) {
       setError(extractError(cause));
+      onCodeActivity?.(false);
     } finally {
       setBusy(false);
     }
@@ -89,9 +95,11 @@ export function CloudSignInCodeField({
           value={value}
           disabled={busy}
           onChange={(event) => {
-            setValue(event.target.value);
+            const nextValue = event.target.value;
+            setValue(nextValue);
             setSent(null);
             setError(null);
+            onCodeActivity?.(nextValue.trim().length > 0);
           }}
           onKeyDown={(event) => {
             if (event.key === "Enter") void send();
