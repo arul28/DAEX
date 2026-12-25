@@ -222,13 +222,21 @@ describe("unattended scheduled-work runaway cap", () => {
     // Nothing is due any more: this is what lets a cloud computer sleep.
     expect(second.nextWakeAt("session-1")).toBeNull();
     expect(other.list()[0]).toMatchObject({ status: "paused", pausedFlag: true, autoPauseReason: "unattended_cap" });
-    other.dispose();
 
     refuses = false;
     await second.noteHumanActivity("session-1");
+    // A save of the other brain about something else keeps this resume, and later a person's own pause.
+    await other.upsert(wakeup({ id: "wake-other", fireAt: START + 90 * 24 * 60 * 60_000 }));
+    expect(requireState(state).schedules.find(({ id }) => id === "cron-five")).toMatchObject({ status: "scheduled", pausedFlag: false });
     await minutes(5);
     expect(second.list()[0]).toMatchObject({ status: "scheduled", pausedFlag: false });
     expect(fire).toHaveBeenCalledTimes(MAX_REFUSED_CRON_RUNS - 1);
+
+    await second.setSchedulePaused("cron-five", true);
+    await other.cancel("wake-other");
+    expect(requireState(state).schedules.find(({ id }) => id === "cron-five")).toMatchObject({ status: "paused", pausedFlag: true });
+    expect(other.list().find(({ id }) => id === "cron-five")).toMatchObject({ status: "paused", pausedFlag: true });
+    other.dispose();
     second.dispose();
   });
 

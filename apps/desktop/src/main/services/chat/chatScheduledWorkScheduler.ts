@@ -223,6 +223,8 @@ export type ChatScheduledWorkRecord = {
    * (`noteHumanActivity`) lifts these pauses; a person's own pause never is.
    */
   autoPauseReason?: ChatScheduledWorkAutoPauseReason;
+  /** When it was last paused or resumed. Of two brains on one project, the newer one's choice stays. */
+  pauseChangedAt?: number;
   /**
    * A shell command run in the project folder before each fire of a cron.
    * The fire goes ahead only when its output differs from the last run's, or
@@ -579,6 +581,9 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(record.autoPauseReason === "quota" || record.autoPauseReason === "unattended_cap" || record.autoPauseReason === "wake_chain"
       ? { autoPauseReason: record.autoPauseReason }
       : {}),
+    ...(readTimestamp(record.pauseChangedAt) != null
+      ? { pauseChangedAt: readTimestamp(record.pauseChangedAt) }
+      : {}),
     ...(typeof record.check === "string" && record.check.trim() ? { check: record.check } : {}),
     ...(typeof record.checkHash === "string" && record.checkHash ? { checkHash: record.checkHash } : {}),
     ...(record.checkFailing === true ? { checkFailing: true } : {}),
@@ -665,6 +670,10 @@ export function createChatScheduledWorkScheduler(
   let disposed = false;
   let startPromise: Promise<void> | null = null;
   let persistenceTail = Promise.resolve();
+  /** Each row's pause when it was last loaded or saved, so a save knows which ones changed here. */
+  const savedPauses = new Map<string, string>();
+  const pauseOf = (schedule: ChatScheduledWorkRecord): string =>
+    `${schedule.pausedFlag}:${schedule.autoPauseReason ?? ""}`;
 
   const cloneSchedule = (schedule: ChatScheduledWorkRecord): ChatScheduledWorkRecord => (
     waitingIds.has(schedule.id) && !isTerminal(schedule)
@@ -694,9 +703,77 @@ export function createChatScheduledWorkScheduler(
       : {}),
   });
 
+  const stampPauseChanges = (): void => {
+    for (const schedule of schedules.values()) {
+      const pause = pauseOf(schedule);
+      if (pause !== (savedPauses.get(schedule.id) ?? "false:")) {
+        // Later than the change it replaces, also when the clock went back.
+        schedule.pauseChangedAt = Math.max(now(), (schedule.pauseChangedAt ?? 0) + 1);
+      }
+      savedPauses.set(schedule.id, pause);
+    }
+  };
+
+  /** Takes the pause or the resume another brain saved, when it is newer than this row's. */
+  const takeNewerPause = (
+    schedule: ChatScheduledWorkRecord,
+    shared: ChatScheduledWorkRecord,
+  ): boolean => {
+    if ((shared.pauseChangedAt ?? 0) <= (schedule.pauseChangedAt ?? 0)) return false;
+    schedule.pauseChangedAt = shared.pauseChangedAt;
+    schedule.pausedFlag = shared.pausedFlag;
+    if (shared.autoPauseReason) schedule.autoPauseReason = shared.autoPauseReason;
+    else delete schedule.autoPauseReason;
+    if (shared.refusedRuns) schedule.refusedRuns = shared.refusedRuns;
+    else delete schedule.refusedRuns;
+    if (shared.outcomeSummary) schedule.outcomeSummary = shared.outcomeSummary;
+    else delete schedule.outcomeSummary;
+    return true;
+  };
+
+  const adoptSharedPauses = (shared: ChatScheduledWorkState): void => {
+    for (const row of shared.schedules) {
+      const schedule = schedules.get(row.id);
+      if (!schedule || isTerminal(schedule) || !takeNewerPause(schedule, row)) continue;
+      savedPauses.set(schedule.id, pauseOf(schedule));
+      if (schedule.status !== "scheduled" && schedule.status !== "paused") continue;
+      const status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
+      if (status === schedule.status) continue;
+      schedule.status = status;
+      arm(schedule);
+      void emitTransition(schedule, status);
+    }
+  };
+
+  /**
+   * Every save writes all rows. With several brains on one project, a pause or
+   * a resume another one saved in the meantime is taken over first, so that
+   * this brain's older copy does not undo it.
+   */
+  const save = async (snapshot: ChatScheduledWorkState): Promise<void> => {
+    if (options.claimFire) {
+      try {
+        const shared = normalizeState(await options.loadState());
+        adoptSharedPauses(shared);
+        const sharedRows = new Map(shared.schedules.map((row) => [row.id, row]));
+        for (const row of snapshot.schedules) {
+          const sharedRow = sharedRows.get(row.id);
+          if (!sharedRow || isTerminal(row) || !takeNewerPause(row, sharedRow)) continue;
+          if (row.status === "scheduled" || row.status === "paused") {
+            row.status = isPausedForEveryone(row) ? "paused" : "scheduled";
+          }
+        }
+      } catch {
+        // Unreadable shared state: this brain's own copy is the best there is.
+      }
+    }
+    await options.saveState(snapshot);
+  };
+
   const persist = async (): Promise<void> => {
+    stampPauseChanges();
     const snapshot = stateSnapshot();
-    const write = persistenceTail.then(() => options.saveState(snapshot));
+    const write = persistenceTail.then(() => save(snapshot));
     persistenceTail = write.then(() => undefined, () => undefined);
     await write;
   };
@@ -782,6 +859,7 @@ export function createChatScheduledWorkScheduler(
       if ((schedule.terminalAt ?? schedule.createdAt) >= cutoff && index < MAX_TERMINAL_HISTORY_RECORDS) return;
       clearTimer(schedule.id);
       schedules.delete(schedule.id);
+      savedPauses.delete(schedule.id);
       changed = true;
     });
     return changed;
@@ -1101,7 +1179,9 @@ export function createChatScheduledWorkScheduler(
       // fires another brain already delivered.
       if (options.claimFire && countsTowardUnattendedCap(schedule)) {
         try {
-          adoptSharedUnattendedLedger(schedule.sessionId, normalizeState(await options.loadState()));
+          const shared = normalizeState(await options.loadState());
+          adoptSharedUnattendedLedger(schedule.sessionId, shared);
+          adoptSharedPauses(shared);
         } catch {
           // Best-effort refresh; fall back to local ledger if shared state cannot be read.
         }
@@ -1324,13 +1404,14 @@ export function createChatScheduledWorkScheduler(
     schedule.terminalAt = persisted.terminalAt;
     // The owner ran the check too; keep its verdict so this brain doesn't report the same news again.
     setCheckState(schedule, snapshotCheckState(persisted));
-    // Its refused runs count here too, and so does its pause: this brain's next save would undo it otherwise.
+    // Its refused runs count here too.
     if (persisted.refusedRuns) schedule.refusedRuns = persisted.refusedRuns;
     else delete schedule.refusedRuns;
-    if (persisted.pausedFlag && persisted.autoPauseReason) {
-      schedule.pausedFlag = true;
-      schedule.autoPauseReason = persisted.autoPauseReason;
-      schedule.outcomeSummary = persisted.outcomeSummary;
+    if ((persisted.pauseChangedAt ?? 0) !== (schedule.pauseChangedAt ?? 0)) {
+      if (takeNewerPause(schedule, persisted)) savedPauses.set(schedule.id, pauseOf(schedule));
+      if (schedule.status === "scheduled" || schedule.status === "paused") {
+        schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
+      }
     }
     if (isTerminal(schedule)) pruneTerminalHistory();
     else if (schedule.status === "scheduled") arm(schedule);
@@ -1475,8 +1556,10 @@ export function createChatScheduledWorkScheduler(
       const state = normalizeState(await options.loadState());
       schedules.clear();
       pausedSessionIds.clear();
+      savedPauses.clear();
       let migrated = false;
       for (const schedule of state.schedules) {
+        savedPauses.set(schedule.id, pauseOf(schedule));
         // Pre-1.2.27 builds persisted cron-tool placeholders before Claude
         // returned its canonical id. They are never provider jobs and cannot
         // be deleted through CronDelete, so they must never be restored.
