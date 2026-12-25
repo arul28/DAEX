@@ -44,18 +44,21 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
   }
   // zsh, the macOS shell, reads a leading `=` as a program to look up (`=ls`).
   if (/^(?!=)[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
-  if (/[\n\r\t\v\f]/.test(arg)) {
-    const escaped = arg
-      .replace(/\\/g, "\\\\")
-      .replace(/'/g, "\\'")
-      .replace(/\n/g, "\\n")
-      .replace(/\r/g, "\\r")
-      .replace(/\t/g, "\\t")
-      .replace(/\v/g, "\\v")
-      .replace(/\f/g, "\\f");
-    return `$'${escaped}'`;
-  }
+  if (/[\n\r\t\v\f]/.test(arg)) return quoteAnsiCArg(arg);
   return `"${arg.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/** `arg` as a POSIX shell's `$'…'`, which keeps line breaks on one line. */
+function quoteAnsiCArg(arg: string): string {
+  const escaped = arg
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t")
+    .replace(/\v/g, "\\v")
+    .replace(/\f/g, "\\f");
+  return `$'${escaped}'`;
 }
 
 /**
@@ -74,14 +77,17 @@ export function quotePrintedWord(word: string, platform: ShellPlatform = current
  * one is not known. Double quotes, spaces or not: `C:\r&d` is two commands to
  * cmd.exe, and `a,b` two arguments to PowerShell. Inside them PowerShell still
  * runs `$(…)`, and ends the text at a typographic quote, so it gets its
- * backtick there. A `"` stays doubled, which both shells read as one: a
- * backtick before it would end the quotes in cmd.exe, and run what follows.
- * No command line on Windows carries a line break or another control
- * character; each is a space. PowerShell 5.1 drops an empty `""`.
+ * backtick there.
+ *
+ * What no spelling carries through both is replaced, so the word stays one
+ * argument (measured on cmd.exe, PowerShell 5.1 and 7.7). A `"` is a `'`:
+ * cmd.exe needs `""`, which 5.1 hands on as a bare `"` that splits the word
+ * and swallows the ones after it. A line break or another control character is
+ * a space. So is an empty word: PowerShell can drop `""`, and the flag after it
+ * would become the value.
  */
 function quotePrintedWindowsWord(word: string): string {
-  if (!word) return "'\"\"'";
-  return quoteWindowsArg(word.replace(/\p{Cc}/gu, " ").replace(/[`$“”„]/gu, "`$&"), true);
+  return quoteWindowsArg((word || " ").replace(/\p{Cc}/gu, " ").replace(/"/gu, "'").replace(/[`$“”„]/gu, "`$&"), true);
 }
 
 /**
@@ -106,8 +112,13 @@ export function isCommandId(value: string): boolean {
  */
 const WINDOWS_PLAIN_VALUE = /^[\p{L}\p{N}_.\\/][\p{L}\p{M}\p{N}_.:@+~\\/ -]*$/u;
 
-/** The same marks in one bare word, which can also be a flag. Not a bare `--`, which PowerShell can take for itself. */
-const WINDOWS_PLAIN_WORD = /^(?!--$)[\p{L}\p{N}_.\\/-][\p{L}\p{M}\p{N}_.:@+~\\/-]*$/u;
+/**
+ * The same marks in one bare word, which can also be a flag. Not a bare `--`,
+ * which PowerShell can take for itself, nor a flag with a `.` or `:`:
+ * PowerShell reads `-foo.bar` as `-foo` and `.bar`, and gives a script the
+ * word after `-foo:` as its value.
+ */
+const WINDOWS_PLAIN_WORD = /^(?!--$|-[^.:]*[.:])[\p{L}\p{N}_.\\/-][\p{L}\p{M}\p{N}_.:@+~\\/-]*$/u;
 
 /** A terminal acts on these before any shell quoting counts. */
 const CONTROL_CHARACTER = /\p{Cc}/u;
@@ -353,12 +364,16 @@ function commandArrayToCmdLine(command: readonly string[]): string {
 
 /**
  * A line typed or pasted at bash or zsh is an interactive one, where `!`
- * recalls history inside double quotes, and after a `\'` inside `$'…'`.
+ * recalls history inside double quotes, and after a `\'` inside `$'…'`. The
+ * terminal acts on a control character (Ctrl+C, Escape) before any quoting
+ * counts, so each is written as its bytes.
  */
 function quoteTypedPosixArg(arg: string): string {
-  const quoted = quoteShellArg(arg, { platform: "linux" });
-  if (!arg.includes("!")) return quoted;
-  return quoted.startsWith("$'") ? quoted.replace(/!/gu, "\\x21") : `'${arg.replace(/'/gu, "'\\''")}'`;
+  if (CONTROL_CHARACTER.test(arg)) {
+    return quoteAnsiCArg(arg).replace(/[!\p{Cc}]/gu, (char) =>
+      [...new TextEncoder().encode(char)].map((byte) => `\\x${byte.toString(16).padStart(2, "0")}`).join(""));
+  }
+  return arg.includes("!") ? `'${arg.replace(/'/gu, "'\\''")}'` : quoteShellArg(arg, { platform: "linux" });
 }
 
 /**

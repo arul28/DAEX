@@ -39,9 +39,8 @@ type PresenceEntry = {
   /** When the check settled, and its answer; null while it is pending. */
   settledAt: number | null;
   state: ProjectFolderState | null;
-  /** A caller stopped waiting for it: the folder's disk is not answering. */
-  overdue?: boolean;
-  check: Promise<ProjectFolderState>;
+  /** Resolves once `state` is set. */
+  check: Promise<void>;
 };
 
 /**
@@ -150,39 +149,44 @@ function entryFresh(entry: PresenceEntry, now: number): boolean {
   return now - entry.settledAt < ttl;
 }
 
+/**
+ * What a settled check says to a caller that waits `budgetMs`. "No folder"
+ * after a longer wait is what a dead network share says once the system gives
+ * up on it, so it is no answer about the folder, whoever started the check.
+ */
+function answerWithin(entry: PresenceEntry, budgetMs: number): ProjectFolderState {
+  if (entry.settledAt === null || entry.state === null) return "unknown";
+  if (entry.state !== "present" && entry.settledAt - entry.startedAt >= budgetMs) return "unknown";
+  return entry.state;
+}
+
 function startCheck(rootPath: string): PresenceEntry {
-  const entry: PresenceEntry = {
-    startedAt: Date.now(),
-    settledAt: null,
-    state: null,
-    check: fs.promises.stat(rootPath).then(
-      (stat): ProjectFolderState | Promise<ProjectFolderState> => (stat.isDirectory() ? "present" : "gone"),
-      (error: NodeJS.ErrnoException) => (isMissing(error) ? absentFolderState(rootPath) : "unknown"),
-    ),
-  };
-  folderPresence.set(rootPath, entry);
-  void entry.check.then((state) => {
+  const entry: PresenceEntry = { startedAt: Date.now(), settledAt: null, state: null, check: Promise.resolve() };
+  entry.check = fs.promises.stat(rootPath).then(
+    (stat): ProjectFolderState | Promise<ProjectFolderState> => (stat.isDirectory() ? "present" : "gone"),
+    (error: NodeJS.ErrnoException) => (isMissing(error) ? absentFolderState(rootPath) : "unknown"),
+  ).then((state) => {
     entry.state = state;
     entry.settledAt = Date.now();
-    rememberFolderState(rootPath, state);
-    // "No folder", but only after that wait, is what a dead network share says.
-    if (state === "present" || (state !== "unknown" && !entry.overdue)) notAnswering.delete(rootPath);
-    else notAnswering.add(rootPath);
+    // By the usual wait, not `FOLDER_ANSWER_MS`: a busy brain alone takes that long to hear of a deleted folder.
+    const answer = answerWithin(entry, FOLDER_CHECK_BUDGET_MS);
+    rememberFolderState(rootPath, answer);
+    if (answer === "unknown") notAnswering.add(rootPath);
+    else notAnswering.delete(rootPath);
   });
+  folderPresence.set(rootPath, entry);
   return entry;
 }
 
-function checkFolderState(rootPath: string, budgetMs: number, fresh: boolean): Promise<ProjectFolderState> {
+async function checkFolderState(rootPath: string, budgetMs: number, fresh: boolean): Promise<ProjectFolderState> {
   const cached = folderPresence.get(rootPath);
   const now = Date.now();
-  if (cached && cached.settledAt === null) {
-    // One stat at a time per folder. One still pending past the budget is on
-    // a hung mount: answer unknown at once instead of waiting it out again.
-    if (now - cached.startedAt >= budgetMs) return Promise.resolve("unknown");
-    return cached.check;
-  }
-  if (cached && !fresh && entryFresh(cached, now)) return cached.check;
-  return startCheck(rootPath).check;
+  // One stat at a time per folder. One still pending past the budget is on
+  // a hung mount: answer unknown at once instead of waiting it out again.
+  if (cached && cached.settledAt === null && now - cached.startedAt >= budgetMs) return "unknown";
+  const entry = cached && (cached.settledAt === null || (!fresh && entryFresh(cached, now))) ? cached : startCheck(rootPath);
+  await entry.check;
+  return answerWithin(entry, budgetMs);
 }
 
 /**
@@ -206,11 +210,7 @@ export async function readProjectFolderStates(
     checkFolderState(record.rootPath, budgetMs, options.fresh === true).then((value) => { states[index] = value; })));
   await withTimeout(checks, budgetMs);
   for (const { rootPath } of records) {
-    const entry = folderPresence.get(rootPath);
-    if (entry && entry.settledAt === null) {
-      entry.overdue = true;
-      notAnswering.add(rootPath);
-    }
+    if (folderPresence.get(rootPath)?.settledAt === null) notAnswering.add(rootPath);
   }
   // A copy, so a stat that lands after the deadline can't change an answer
   // that was already sent.
