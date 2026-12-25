@@ -1529,8 +1529,9 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       if (inFlight) {
         const ended = await inFlight.run;
         // One that ended by itself waits in `uncollected`: it is collected, or discarded, below.
-        // Gone from there, another stop took it; its files are gone too if that one discarded it.
-        if (!ended || uncollected.peek(args.laneId) !== ended) return ended && fs.existsSync(ended.path) ? ended : null;
+        // Gone from there, another stop took it; its files are gone too if that one discarded it. One with an
+        // error goes back as it is: its drive may have stopped answering, and a look at the file would freeze here.
+        if (!ended || uncollected.peek(args.laneId) !== ended) return ended && (ended.lastError || fs.existsSync(ended.path)) ? ended : null;
       }
       if (!entry) {
         const ended = uncollected.peek(args.laneId);
