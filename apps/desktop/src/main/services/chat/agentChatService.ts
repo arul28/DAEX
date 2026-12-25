@@ -31214,10 +31214,9 @@ export function createAgentChatService(args: {
     // The opening turn's title is its naming call (`statusLineCoveredByTitle`).
     // Not for a Lead: that turn usually starts its crew, and the footer shows
     // this line for as long as the crew works.
-    const isLead = getSessionLead(managed.session.id) != null;
     const coveredByTitle = managed.statusLineCoveredByTitle === true;
     managed.statusLineCoveredByTitle = false;
-    if (coveredByTitle && !isLead) return;
+    if (coveredByTitle && !getSessionLead(managed.session.id)) return;
     // A chat on a self-hosted model gets no status call: the agent's own note
     // stands, and the row shows the reply's tail without one.
     if (sessionRunsOnSelfHostedModel(managed)) return;
@@ -31230,10 +31229,7 @@ export function createAgentChatService(args: {
     setTimeout(() => storageOwed.run(() => {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
-      // A Lead's old line is cleared when the person opens a turn; that is a
-      // newer write, but not one the agent made.
-      const clearedForLead = isLead && !sessionService.get(managed.session.id)?.statusNote?.trim();
-      if (noteUpdatedAt && !clearedForLead) {
+      if (noteUpdatedAt) {
         const noteMs = Date.parse(noteUpdatedAt);
         const turnMs = Date.parse(turnStartedAt);
         if (Number.isFinite(noteMs) && Number.isFinite(turnMs) && noteMs >= turnMs) {
@@ -33932,7 +33928,7 @@ export function createAgentChatService(args: {
             && getSessionLead(managed.session.id)
           ) {
             storageOwed.run(() => {
-              if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null);
+              if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null, { recordUpdatedAt: false });
             });
           }
         } else if (personTyped) {

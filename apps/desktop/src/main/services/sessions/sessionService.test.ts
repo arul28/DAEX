@@ -545,13 +545,13 @@ describe("sessionService resume metadata", () => {
       transcriptPath: "/tmp/session-delete.log",
       toolType: "opencode-chat",
     });
-
     expect(service.get("session-delete")?.id).toBe("session-delete");
     service.setStatusNote("session-delete", "working on delete");
     expect(service.getStatusNoteUpdatedAt("session-delete")).toBeTruthy();
-    expect(service.getStatusNoteUpdatedAt(" session-delete ")).toBe(
-      service.getStatusNoteUpdatedAt("session-delete"),
-    );
+    expect(service.getStatusNoteUpdatedAt(" session-delete ")).toBe(service.getStatusNoteUpdatedAt("session-delete"));
+    service.setStatusNote("session-delete", null, { recordUpdatedAt: false });
+    expect(service.getStatusNoteUpdatedAt("session-delete")).toBeNull();
+    service.setStatusNote("session-delete", "again");
     expect(service.deleteSession("session-delete")).toBe(true);
     expect(service.get("session-delete")).toBeNull();
     expect(service.getStatusNoteUpdatedAt("session-delete")).toBeNull();

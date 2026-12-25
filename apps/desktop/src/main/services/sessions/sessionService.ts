@@ -3609,13 +3609,18 @@ export function createSessionService({
       });
     },
 
-    setStatusNote(sessionId: string, note: string | null): boolean {
+    /**
+     * `recordUpdatedAt: false` is for a clear the host makes: it forgets when the
+     * note was written, so nothing reads the clear as the agent's own.
+     */
+    setStatusNote(sessionId: string, note: string | null, options?: { recordUpdatedAt?: boolean }): boolean {
       return mutateSessionMeta(sessionId, (id) => {
         db.run(
           "update terminal_sessions set status_note = ? where id = ?",
           [normalizeSessionStatusNote(note), id],
         );
-        statusNoteUpdatedAtById.set(id, new Date().toISOString());
+        if (options?.recordUpdatedAt === false) statusNoteUpdatedAtById.delete(id);
+        else statusNoteUpdatedAtById.set(id, new Date().toISOString());
       });
     },
 
