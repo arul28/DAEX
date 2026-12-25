@@ -2580,9 +2580,13 @@ extension SyncService {
       }
       let rowId = cloudSessionCopyRowId(machineKey: copy.machineKey, sessionId: copy.sessionId)
       if listedIds[entry].insert(rowId).inserted {
+        let parent = nonEmptyTrimmed(copy.parentChatId)
         projects[entry].chats.append(RemoteRosterChat(
           id: rowId,
           laneId: laneId,
+          chatSessionId: nonEmptyTrimmed(copy.chatSessionId),
+          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? ""),
+          orchestrationParentSessionId: parent,
           title: nonEmptyTrimmed(copy.title) ?? (copy.isShell ? "Shell" : "CLI session"),
           provider: nil,
           model: nil,

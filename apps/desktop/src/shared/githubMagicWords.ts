@@ -27,14 +27,24 @@ export function ensureGitHubPrReference(
   const reference = buildGitHubPrReference(issue, closeOnMerge);
   const identifier = escapeRegExp(githubIssueIdentifier(issue));
   const numberOnly = escapeRegExp(`#${issue.number}`);
-  const supportedLineRe = new RegExp(
-    `^(?:Refs|Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+(?:${identifier}|${numberOnly})\\s*$`,
+  const closingLineRe = new RegExp(
+    `^(?:Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+(?:${identifier}|${numberOnly})\\s*$`,
     "im",
   );
-  if (supportedLineRe.test(body)) {
-    return options.preserveExisting === false
-      ? body.replace(supportedLineRe, reference)
-      : body;
+  const refsLineRe = new RegExp(
+    `^Refs\\s+(?:${identifier}|${numberOnly})\\s*$`,
+    "im",
+  );
+  const matchedClosing = closingLineRe.test(body);
+  const matchedRefs = !matchedClosing && refsLineRe.test(body);
+  if (matchedClosing || matchedRefs) {
+    // Preserve an explicit closing keyword (e.g. `Fixes #123`) when the closing
+    // polarity already matches `closeOnMerge`; only rewrite when switching
+    // between closing and non-closing (`Refs`).
+    if (options.preserveExisting !== false || matchedClosing === closeOnMerge) {
+      return body;
+    }
+    return body.replace(matchedClosing ? closingLineRe : refsLineRe, reference);
   }
   const knownMagicRe = new RegExp(
     `\\b(?:Refs|Closes|Close|Closed|Fixes|Fix|Fixed|Resolves|Resolve|Resolved)\\s+(?:${identifier}|${numberOnly})\\b`,

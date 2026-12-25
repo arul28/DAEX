@@ -1441,7 +1441,7 @@ suites). Commands for each app are in `AGENTS.md` (**Validation**).
 An `install` job restores or installs each dependency group, then parallel
 jobs: secret scan, typecheck (desktop and CLI), `lint-desktop`
 (`npm run lint:ci`, the `ade-ui/*` ratchet), sharded desktop tests, CLI tests,
-`packages`, runtime binaries, `native-helpers` (compiles the macOS and Windows
+`packages`, runtime binaries (it calls `runtime-binaries.yml`; `runtime-binaries-label.yml` runs all five targets when the `runtime-binaries` label is added to an open PR, outside `ci-pass`), `native-helpers` (compiles the macOS and Windows
 helpers on every push to main, and on a pull request that changes one), `build`, and the label-gated `windows-foundation` (it calls
 `windows-foundation.yml`). The `ci-pass` gate requires every job; a skipped job
 counts as a failure except the unlabeled Windows job. `windows-label.yml` runs

@@ -141,6 +141,9 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   if (!kind) return null;
   const laneId = pickText(record, "laneId", 160);
   const parentChatId = pickText(record, "parentChatId", 160);
+  const rawChatSessionId = pickText(record, "chatSessionId", 160);
+  const chatSessionId = rawChatSessionId && ROW_ID.test(rawChatSessionId) ? rawChatSessionId : null;
+  const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const lastActivityAt = pickText(record, "lastActivityAt", 40);
   const time = (key: string): string | null => {
     const value = pickText(record, key, 40);
@@ -157,6 +160,8 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     projectKey: pickText(record, "projectKey", 300),
     projectId: pickText(record, "projectId", 160),
     parentChatId,
+    spawnKind,
+    chatSessionId,
     status: pickText(record, "status", 40),
     lastActivityAt,
     // Not a `#rrggbb` hex: null, never a refused copy.
@@ -202,6 +207,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const summary = await openJson(keys, summaryAad(row.user_id, row.machine_key, row.session_id), row.summary_sealed);
   const record = summary && typeof summary === "object" && !Array.isArray(summary) ? summary as Record<string, unknown> : {};
   const text = (key: string): string | null => (typeof record[key] === "string" && record[key] ? record[key] as string : null);
+  const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
+  const chatSessionId = text("chatSessionId");
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -214,6 +221,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     projectKey: row.project_key,
     projectId: text("projectId"),
     parentChatId: row.parent_chat_id,
+    ...(spawnKind ? { spawnKind } : {}),
+    ...(chatSessionId ? { chatSessionId } : {}),
     status: text("status"),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
     laneColor: cloudLaneColorOf(record.laneColor),
@@ -261,6 +270,8 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       status: input.status,
       format,
       ...(input.laneColor ? { laneColor: input.laneColor } : {}),
+      ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
+      ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
       ...(input.pinned ? { pinned: true } : {}),
       ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
       ...(input.settledAt ? { settledAt: input.settledAt } : {}),

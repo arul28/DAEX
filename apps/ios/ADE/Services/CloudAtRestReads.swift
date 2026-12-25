@@ -258,6 +258,10 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   let projectKey: String?
   /// The chat that started it, when an agent did.
   let parentChatId: String?
+  /// Spawn lineage (`subagent` or `peer`) for CLI subagents; nil from older computers.
+  let spawnKind: String?
+  /// Owning chat session id for an attached shell; nil from older computers.
+  let chatSessionId: String?
   /// `running` or `exited`, as the computer last saw it.
   let status: String?
   let lastActivityAt: String?
@@ -275,14 +279,14 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   var isShell: Bool { kind == "shell" }
 
   private enum CodingKeys: String, CodingKey {
-    case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, status, lastActivityAt, lineCount, updatedAt, laneColor
+    case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, spawnKind, chatSessionId, status, lastActivityAt, lineCount, updatedAt, laneColor
     case pinned, settledAt, snoozedUntil
   }
 
   init(
     machineKey: String, sessionId: String, kind: String, title: String?, laneId: String?, laneName: String?,
     toolType: String?, projectKey: String?, parentChatId: String?, status: String?, lastActivityAt: String?,
-    lineCount: Int, updatedAt: Double, laneColor: String? = nil
+    lineCount: Int, updatedAt: Double, laneColor: String? = nil, spawnKind: String? = nil, chatSessionId: String? = nil
   ) {
     self.laneColor = laneColor
     self.machineKey = machineKey
@@ -294,6 +298,8 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     self.toolType = toolType
     self.projectKey = projectKey
     self.parentChatId = parentChatId
+    self.spawnKind = spawnKind
+    self.chatSessionId = chatSessionId
     self.status = status
     self.lastActivityAt = lastActivityAt
     self.lineCount = lineCount
@@ -311,6 +317,8 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     toolType = c.lenient(String.self, forKey: .toolType)
     projectKey = c.lenient(String.self, forKey: .projectKey)?.lowercased()
     parentChatId = c.lenient(String.self, forKey: .parentChatId)
+    spawnKind = c.lenient(String.self, forKey: .spawnKind)
+    chatSessionId = c.lenient(String.self, forKey: .chatSessionId)
     status = c.lenient(String.self, forKey: .status)
     lastActivityAt = c.lenient(String.self, forKey: .lastActivityAt)
     lineCount = c.lenient(Int.self, forKey: .lineCount) ?? 0

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { routeSavedChats } from "../src/cloud/chats";
-import { CLOUD_INSTANCE_HEADER, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdits, type CloudChatRow } from "../src/cloud/contract";
+import { CLOUD_INSTANCE_HEADER, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdits, type CloudChatRow, type CloudSessionRow } from "../src/cloud/contract";
+import { routeSessionCopies } from "../src/cloud/sessionCopies";
 import { finishOrphanedSessionEdits, routeSessionEdits } from "../src/cloud/sessionEdits";
 import type { CloudEnv } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
@@ -271,5 +272,74 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const box = await sleepingComputer();
     expect((await box.list("?lane=lane-cloud")).map((chat) => chat.chatId)).toContain("stray");
     expect((await box.list()).find((chat) => chat.chatId === "stray")).toMatchObject({ laneId: "lane-cloud", laneName: "fix login", laneColor: null });
+  });
+
+  it("round-trips spawnKind and chatSessionId on saved CLI and shell copies without refusing invalid values", async () => {
+    const box = await sleepingComputer();
+    const putSession = async (sessionId: string, row: Record<string, unknown>) => {
+      const url = new URL(`https://dir.test/cloud/sessions/mk-1/${sessionId}`);
+      const response = await routeSessionCopies(new Request(url, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          instanceId: "inst1",
+          format: "text",
+          text: "output line\n",
+          lineCount: 1,
+          row: {
+            laneId: "lane-cloud",
+            laneName: "fix login",
+            projectKey: "github.com/acme/repo",
+            projectId: "proj-1",
+            status: "exited",
+            lastActivityAt: new Date(NOW).toISOString(),
+            ...row,
+          },
+        }),
+      }), url, url.pathname, box.env, "user-1", NOW);
+      expect(response.status).toBe(200);
+    };
+
+    await putSession("cli-sub-1", {
+      kind: "cli",
+      title: "impl:fix",
+      toolType: "codex",
+      parentChatId: "main",
+      spawnKind: "subagent",
+    });
+    await putSession("shell-attached-1", {
+      kind: "shell",
+      title: "Shell",
+      toolType: null,
+      parentChatId: null,
+      chatSessionId: "remote:dev-1:main",
+      spawnKind: "invalid-kind",
+    });
+    await putSession("shell-bad-chat-id", {
+      kind: "shell",
+      title: "Shell 2",
+      toolType: null,
+      parentChatId: null,
+      chatSessionId: "bad/id with spaces",
+    });
+
+    const listUrl = new URL("https://dir.test/cloud/sessions?machine=mk-1");
+    const listResponse = await routeSessionCopies(new Request(listUrl), listUrl, listUrl.pathname, box.env, "user-1", NOW);
+    expect(listResponse.status).toBe(200);
+    const { sessions } = await listResponse.json() as { sessions: CloudSessionRow[] };
+    const byId = new Map(sessions.map((entry) => [entry.sessionId, entry]));
+
+    expect(byId.get("cli-sub-1")).toMatchObject({
+      kind: "cli",
+      parentChatId: "main",
+      spawnKind: "subagent",
+    });
+    expect(byId.get("cli-sub-1")?.chatSessionId).toBeUndefined();
+    expect(byId.get("shell-attached-1")).toMatchObject({
+      kind: "shell",
+      chatSessionId: "remote:dev-1:main",
+    });
+    expect(byId.get("shell-attached-1")?.spawnKind).toBeUndefined();
+    expect(byId.get("shell-bad-chat-id")?.chatSessionId).toBeUndefined();
   });
 });
