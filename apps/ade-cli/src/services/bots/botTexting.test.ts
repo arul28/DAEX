@@ -116,6 +116,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
 const read = (id: string) => ({ type: "user_message", text: "note", metadata: { phoneText: { id } } });
 const text = (words: string, messageId: string) => ({ type: "text", text: words, messageId });
 const done = (turnId: string, status = "completed") => ({ type: "done", turnId, status });
+const question = (itemId: string) => ({
+  requestId: itemId, itemId, source: "ade", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+  questions: [{ id: "q", question: "Merge now?", options: [{ label: "Merge", value: "merge" }, { label: "Wait", value: "wait" }] }],
+} as unknown as PendingInputRequest);
 
 describe("texting a scout from its home computer", () => {
   it("answers each text once with the turn's last message, and nothing the person asked in the app", async () => {
@@ -209,6 +213,29 @@ describe("texting a scout from its home computer", () => {
     await vi.waitFor(() => expect(scout.words().slice(3)).toEqual([missed]));
     scout.emit(text("Here.", "m5"), done("turn-5"));
     await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Here."]));
+
+    // A question answered by text keeps its answer when a waiting text is taken back.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t7", text: "one more thing" });
+    scout.emit(...joins("t7", "s7"));
+    scout.open.push(question("q1"));
+    scout.emit({ type: "structured_question", itemId: "q1" });
+    await vi.waitFor(() => expect(scout.words()).toHaveLength(6));
+    await scout.arrive({ id: "t8", text: "Merge" });
+    expect(scout.chat.respondToInput).toHaveBeenCalledTimes(1);
+    scout.open.length = 0;
+    scout.emit({ type: "system_notice", noticeKind: "info", steerId: "s7", message: "Queued message cancelled." }, text("Merged.", "m6"), done("turn-6"));
+    await vi.waitFor(() => expect(scout.words().slice(6)).toEqual(["Merged."]));
+
+    // A text that joins the scout's next try after a failure gets its answer, not the failure.
+    await scout.arrive({ id: "t9", text: "try it" });
+    await scout.arrive({ id: "t10", text: "and check it" });
+    vi.useFakeTimers();
+    scout.emit(read("t9"), done("turn-7", "failed"), ...joins("t10", "s10"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    vi.useRealTimers();
+    scout.emit(text("Done.", "m7"), done("turn-8"));
+    await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Done."]));
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
@@ -281,10 +308,6 @@ describe("texting a scout from its home computer", () => {
     const scout = setup();
     await scout.arrive({ id: "t1", text: "ship it" });
     scout.emit(read("t1"));
-    const question = (itemId: string) => ({
-      requestId: itemId, itemId, source: "ade", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
-      questions: [{ id: "q", question: "Merge now?", options: [{ label: "Merge", value: "merge" }, { label: "Wait", value: "wait" }] }],
-    } as unknown as PendingInputRequest);
     scout.open.push(question("q1"));
     scout.line.hangs = true;
     scout.emit({ type: "structured_question", itemId: "q1" });

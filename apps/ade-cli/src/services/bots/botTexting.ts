@@ -110,10 +110,8 @@ type Handed = {
   /** Its message in the chat. */
   id: string;
   textId: string;
-  /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
+  /** The turn it was handed to is over, and `owed` with it: starting on it now is a turn of its own, whose last message answers it. */
   left?: true;
-  /** That turn's answers were settled, this text's too: `owed` and `more` no longer count it. */
-  settled?: true;
   /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
   waiting?: string;
 };
@@ -131,6 +129,8 @@ type State = {
   owed: boolean;
   /** How many more texts it read. Each can have an answer of its own before that last message. */
   more: number;
+  /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
+  answered: boolean;
   handed: Handed[];
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
@@ -174,7 +174,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, handed: [], asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -448,10 +448,11 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   const answerWith = async (host: BotTextingHost, request: PendingInputRequest, flags: Partial<PendingInputResponseFlags>): Promise<void> => {
     const { itemId, decision, answers, responseText } = resolvePendingInputResponse([request], true, { sessionId: host.sessionId, itemId: pendingInputItemId(request), ...flags });
-    const before = { asked: state.asked, owed: state.owed };
+    const before = { asked: state.asked, owed: state.owed, answered: state.answered };
     state.asked = null;
     // What the scout does with the answer is texted, whoever started the turn.
     state.owed = true;
+    state.answered = true;
     save();
     try {
       await host.chat.respondToInput({ sessionId: host.sessionId, itemId, decision, ...(answers ? { answers } : {}), ...(responseText ? { responseText } : {}) });
@@ -676,6 +677,9 @@ export function createBotTexting(deps: BotTextingDeps) {
   /* ── The scout's chat, as it happens ── */
 
   const noteRead = (botId: BotId): void => {
+    // The scout is at work again after a failed turn.
+    if (snagTimer) clearTimeout(snagTimer);
+    snagTimer = null;
     if (state.owed) state.more += 1;
     state.owed = true;
     save();
@@ -719,7 +723,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   const neverRead = (gone: Handed[]): void => {
     state.handed = state.handed.filter((entry) => !gone.includes(entry));
     // Counted as read when they were handed over.
-    const open = Math.max(0, (state.owed ? 1 + state.more : 0) - gone.filter((entry) => !entry.settled).length);
+    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - gone.filter(({ left }) => !left).length);
     state.owed = open > 0;
     state.more = Math.max(0, open - 1);
     save();
@@ -738,7 +742,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   const settled = (): void => {
     state.owed = false;
     state.more = 0;
-    for (const handed of state.handed) handed.settled = true;
+    state.answered = false;
     save();
   };
 
@@ -818,10 +822,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         if (event.status === "queued") handed.waiting = runId;
         else state.handed = state.handed.filter((entry) => entry !== handed);
         save();
-        if (event.status !== "started" || !handed.left) return;
-        if (snagTimer) clearTimeout(snagTimer);
-        snagTimer = null;
-        noteRead(botId);
+        if (event.status === "started" && handed.left) noteRead(botId);
         return;
       }
       case "text": {
