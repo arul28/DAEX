@@ -9,12 +9,12 @@ import {
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneWorkOfRow } from "./diskUsage";
-import { serverJobHolds } from "./jobs";
+import { claimComputerDelete, serverJobHolds, unclaimComputerDelete } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
 import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { deleteComputer, listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { ComputerCloseError, deleteComputer, listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * Delete the cloud computers of one project (C10, plan-final decision 5):
@@ -153,7 +153,16 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
     }
     // A start since the check takes it out of rest: its lanes may have changed.
     if (work.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return settle(env, row, "kept", "Someone started this computer while DAEX saved it.");
-    await deleteComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, Date.now());
+    // The save took minutes, so a move may have begun meanwhile.
+    const now = Date.now();
+    const held = await claimComputerDelete(env, computer.instance_id, now);
+    if (held) return settle(env, row, "kept", held);
+    try {
+      await deleteComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, now);
+    } catch (error) {
+      if (!(error instanceof ComputerCloseError)) await unclaimComputerDelete(env, computer.instance_id, now);
+      throw error;
+    }
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {

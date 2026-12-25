@@ -105,7 +105,7 @@ import {
   PENDING_TIMEOUT_MS,
   deleteComputer,
   deleteOwedMeterStatements,
-  endFreeWindowStatements,
+  endFreeWindow,
   hasNoFreePlan,
   isOutOfHoursFor,
   listComputers,
@@ -1507,6 +1507,8 @@ export async function startServerLaunch(
     && await repoSnapshotsEnabled(env);
   const { provider } = deps;
   const createAt = async (at: CloudSize): Promise<CreateComputerOutcome> => {
+    // Written with the computer: the same start sent twice can fall back to the asked size in one and get the remembered one in the other.
+    const madeAt = remembered && !isMac ? sizeKeyOf(at) : null;
     const resolvedSnapshot = snapshotsEligible && snapshotInstanceType
       ? await resolveLaunchSnapshot(env, {
         userId,
@@ -1572,6 +1574,8 @@ export async function startServerLaunch(
           env.DB.prepare(`
             update cloud_launches
                set instance_id = ?,
+                   size_id = coalesce(?, size_id),
+                   auto_size = case when ? then ? else auto_size end,
                    join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
                    join_expires_at = case
                      when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
@@ -1587,6 +1591,9 @@ export async function startServerLaunch(
              where launch_id = ?
           `).bind(
             instance.id,
+            madeAt,
+            madeAt == null ? 0 : 1,
+            at === size ? "remembered" : null,
             instance.id,
             joinHash,
             instance.id,
@@ -2851,11 +2858,10 @@ async function deleteStillOwed(env: CloudEnv, computer: ComputerRow, owed: Delet
 
 /** An owed delete that may not go any more: the computer is the person's again, and its meter runs from now. */
 async function dropDeleteOwed(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
-  const statements = endFreeWindowStatements(env, computer, now);
-  statements.push(env.DB.prepare(`
+  await endFreeWindow(env, computer, now);
+  await env.DB.prepare(`
     update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null where instance_id = ? and mac_delete_after_save_at = ?
-  `).bind(computer.instance_id, computer.mac_delete_after_save_at));
-  await env.DB.batch(statements);
+  `).bind(computer.instance_id, computer.mac_delete_after_save_at).run();
   reportCloudFailure("cloud.delete_owed_dropped", { instanceId: computer.instance_id, requestId: computer.request_id });
 }
 

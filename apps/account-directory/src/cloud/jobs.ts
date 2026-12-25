@@ -1,6 +1,6 @@
 import { CloudProviderError, type CloudProvider } from "./provider";
 import type { CreateComputerExtras, CreateComputerOutcome } from "./createOutcome";
-import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { SAVED_DELETE_CLAIM_STALE_MS, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * ADE Cloud jobs the server runs on its own (migration 0049, `cloud_jobs`):
@@ -396,8 +396,37 @@ const liveJobSql = (alias: string, { waitingMoveOk }: JobBusyOptions): string =>
  * and the write.
  */
 export const notInJobSql = (alias: string, options: JobBusyOptions = {}): string => `${notMovingSql(alias)}
-  and not exists (select 1 from cloud_jobs jb where ${liveJobSql("jb", options)}
+  and ${notHeldByJobSql(alias, options)}`;
+
+/** SQL: no live job of the server's works on the `cloud_computers` row `alias`. */
+const notHeldByJobSql = (alias: string, options: JobBusyOptions): string => `not exists (select 1 from cloud_jobs jb where ${liveJobSql("jb", options)}
     and (jb.source_instance_id = ${alias}.instance_id or jb.target_instance_id = ${alias}.instance_id))`;
+
+/** SQL: `serverJobHolds` says no, for the write that claims a delete. */
+export const NOT_HELD_SQL = notHeldByJobSql("cloud_computers", { waitingMoveOk: true });
+
+/** SQL: no delete holds the `cloud_computers` row `alias` (`claimComputerDelete` and every other claim of one), for the write that starts a move of it. Binds `deleteClaimCutoff`. */
+export const notDeletingSql = (alias: string): string => `(${alias}.idle_deleting_at is null or ${alias}.idle_deleting_at < ?)`;
+export const deleteClaimCutoff = (now: number): number => now - SAVED_DELETE_CLAIM_STALE_MS;
+
+/**
+ * A delete's claim, in the same write that checks for a running move or copy
+ * (`serverJobHolds`): a move that begins after it is refused, and one that
+ * began first refuses the delete, so the two never work on one computer. The
+ * refusal's words, or null when the delete may go on. Given back with
+ * `unclaimComputerDelete` when nothing was deleted.
+ */
+export async function claimComputerDelete(env: CloudEnv, instanceId: string, now: number): Promise<string | null> {
+  const claimed = await env.DB.prepare(`update cloud_computers set idle_deleting_at = ? where instance_id = ? and deleted_at is null and ${NOT_HELD_SQL}`)
+    .bind(now, instanceId).run();
+  // Neither claimed nor held: the row is closed already, and the delete finishes what is left.
+  return claimed.meta.changes === 1 ? null : await serverJobHolds(env, instanceId);
+}
+
+/** A delete that didn't happen gives its claim back, so the computer takes work again. */
+export const unclaimComputerDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
+  env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
+    .catch((error: unknown) => reportCloudFailure("cloud.saved_delete_unclaim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
 /**
  * Why nothing may restart, resize or move this computer now: a move copies

@@ -48,10 +48,12 @@ import {
   SERVER_LAUNCH_SLOW_POLL_MS,
   setChatLaunchStage,
   showCloudLaunchRecord,
-  setupMovedPastCard,
+  setupSizePastCard,
+  setupSizeReadDue,
   takeCloudLaunchSize,
   withKeptComputerSentence,
   type CloudChatLaunchSnapshot,
+  type SetupSizeRead,
 } from "./cloudLaunchCard";
 import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaneLaunchStartRefusal, type CloudLaneLaunchAttachmentSource } from "./cloudLaneLaunch";
 import { cloudTier } from "./cloudTiers";
@@ -182,7 +184,7 @@ type HeldLaunch = {
   brainSequence: number;
   brainQueued: ChatLaunchQueuedMessage[];
   brainReadAt: number;
-  sizeReadAt: number;
+  sizeRead: SetupSizeRead | null;
   goneSince: number | null;
   /** This app began this attempt, so its times are this app's. Else they are the server's. */
   ownClock: boolean;
@@ -350,7 +352,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       brainSequence: -1,
       brainQueued: [],
       brainReadAt: 0,
-      sizeReadAt: 0,
+      sizeRead: null,
       goneSince: null,
       ownClock: from.launch !== null,
       serverMessages: [],
@@ -792,15 +794,14 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     record.computerName = normalizeCloudMachineName(brain.laneName || record.computerName);
     const state = record.snapshot.cloud;
     if (state.sizeNote) showSize(record);
-    // Setup moved the computer up: its new size comes from the server, asked at most once a minute.
-    if (setupMovedPastCard(state, brain) && Date.now() - record.sizeReadAt > 60_000) {
-      record.sizeReadAt = Date.now();
-      void readSize(record);
-    }
     if (brain.phase === "completed") deps.onComputersChanged?.();
   };
 
-  const readSize = async (record: HeldLaunch): Promise<void> => {
+  /** Setup moved the computer up: its new size comes from the server, with every read of its brain until it does. */
+  const readMovedSize = async (record: HeldLaunch, brain: ChatLaunchSnapshot): Promise<void> => {
+    const to = setupSizePastCard(record.snapshot.cloud, brain);
+    if (to == null || !setupSizeReadDue(to, record.sizeRead, Date.now())) return;
+    record.sizeRead = { to, at: Date.now() };
     try {
       const server = await cloud().launchStatus(record.snapshot.launchId);
       if (held.get(record.snapshot.launchId) !== record || !takeCloudLaunchSize(record.snapshot, server)) return;
@@ -830,6 +831,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       adopt(record, brain);
       publish(record);
     }
+    void readMovedSize(record, brain);
     void deliver(record);
     return moved;
   };

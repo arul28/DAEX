@@ -482,10 +482,10 @@ import glob, os, stat
 HOME = "/home/node"
 ${MOVE_HISTORY_PY}
 SKIP = {os.path.join(HOME, name) for name in ${JSON.stringify(MOVE_LEFT_BEHIND)}}
-seen = set()
 
 def measure(root):
-    total, folders = 0, [root]
+    # Each root is its own archive, and tar links only within one.
+    total, folders, seen = 0, [root], set()
     while folders:
         try:
             entries = os.scandir(folders.pop())

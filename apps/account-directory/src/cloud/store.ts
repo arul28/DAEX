@@ -1293,7 +1293,7 @@ const MOVE_FREE_MAX_MS = 3 * 60 * 60_000;
 
 /**
  * A move charges one computer at a time: its new one runs free from its start
- * until the old one is gone (`endFreeWindowStatements`), as the old one is
+ * until the old one is gone (`endFreeWindow`), as the old one is
  * charged meanwhile. The window is as an update's: the meter waits at its end,
  * and the free time lands in `free_ms`. Null when nothing is metered yet, one
  * is open, or the move ran past `MOVE_FREE_MAX_MS`: the new one is charged
@@ -1310,15 +1310,28 @@ export function moveFreeStatement(env: CloudDb, computer: ComputerRow, now: numb
   `).bind(until, start, until, computer.instance_id, start);
 }
 
-/** Ends an open free window now: its time so far is recorded and the meter runs from here. Empty when none is open. */
-export function endFreeWindowStatements(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement[] {
-  if (computer.awake_since == null || computer.awake_since <= now || computer.free_wake_started_at == null) return [];
-  const guard = statusGuard(computer);
-  return [
-    ...freeWakeStatements(env, computer, now, guard),
-    env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
-      .bind(now, computer.instance_id, ...guard.binds),
-  ];
+/**
+ * Ends an open free window now: its time so far is recorded and the meter runs
+ * from here. Nothing when none is open. Both writes hold to the window that
+ * was read: the daily settle records the earlier days of one and moves its
+ * start (`recordPastFreeTime`), and a window cleared after that with its time
+ * unwritten would be charged by the reconcile. One that moved is read again.
+ */
+export async function endFreeWindow(env: CloudDb, computer: ComputerRow, now: number): Promise<void> {
+  let read: ComputerRow | null = computer;
+  for (let tries = 0; read && tries < 3; tries += 1) {
+    if (read.awake_since == null || read.awake_since <= now || read.free_wake_started_at == null) return;
+    const guard = statusGuard(read);
+    const window = freeWindowGuard(read);
+    const results = await env.DB.batch([
+      ...freeWakeStatements(env, read, now, guard),
+      env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql} and ${window.sql}`)
+        .bind(now, read.instance_id, ...guard.binds, ...window.binds),
+    ]);
+    if (results.at(-1)?.meta.changes === 1) return;
+    read = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(computer.instance_id).first<ComputerRow>();
+  }
+  if (read) throw new Error("DAEX Cloud couldn't end this computer's free time.");
 }
 
 /**

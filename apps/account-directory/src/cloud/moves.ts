@@ -40,6 +40,8 @@ import {
   FINAL_JOB_STATES,
   JOB_RECORD_TTL_MS,
   MOVE_WAIT_STEP,
+  deleteClaimCutoff,
+  notDeletingSql,
   notInJobSql,
   nudgeJob,
   readJob,
@@ -60,7 +62,7 @@ import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf
 import { CloudProviderError } from "./provider";
 import {
   deleteComputer,
-  endFreeWindowStatements,
+  endFreeWindow,
   handOverQueuedMessagesStatements,
   logCloud,
   moveFreeStatement,
@@ -510,8 +512,7 @@ async function keepTargetFree(env: CloudEnv, job: JobRow, target: ComputerRow | 
 /** The old computer is gone, or stays for its person to delete: the new one is charged from here. */
 async function chargeTarget(env: CloudEnv, job: JobRow, now: number): Promise<void> {
   const target = await targetOf(env, job);
-  const statements = target ? endFreeWindowStatements(env, target, now) : [];
-  if (statements.length) await env.DB.batch(statements);
+  if (target) await endFreeWindow(env, target, now);
 }
 
 /** The move is over for its new computer: a computer like any other from here, that may be resized, updated or moved on. */
@@ -925,14 +926,30 @@ function asWasSentence(job: JobRow): string {
 
 const STARTS_WITH_PRODUCT_NAME = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}\b`);
 
-/** Whether the old computer is really gone: off the account, or at the provider with its row still open. */
+/**
+ * Whether the old computer is really gone: off the account, or at the provider with its row still open.
+ * Throws when the provider doesn't say: the undo asks again, and deletes nothing until it knows.
+ */
 async function sourceGone(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
   const source = await sourceOf(env, job);
   if (!source) return true;
-  return await ctx.provider.getInstance(source.instance_id).then(
-    (instance) => instance.status === "deleted" || instance.status === "deleting",
-    (error: unknown) => error instanceof CloudProviderError && error.status === 404,
-  );
+  try {
+    const { status } = await ctx.provider.getInstance(source.instance_id);
+    return status === "deleted" || status === "deleting";
+  } catch (error) {
+    if (error instanceof CloudProviderError && error.status === 404) return true;
+    throw error;
+  }
+}
+
+/** The copy ended with no file unpacked. An unread count is not a no: the files may be there. */
+const nothingArrived = async (job: JobRow, ctx: JobContext): Promise<boolean> =>
+  (await tryExec(ctx, job.target_instance_id!, MOVE_RECEIVED_COMMAND, SHORT_EXEC_MS))?.stdout.trim() === "0";
+
+/** The failure's end when the old computer isn't as it was: it was deleted beside the move. */
+async function saySourceGone(job: JobRow, ctx: JobContext, left: string, patch: Parameters<JobContext["save"]>[0] = {}): Promise<void> {
+  const sentence = (job.error ?? "").replace(asWasSentence(job), `${sourceNameOf(job)} was deleted meanwhile${left}`);
+  if (sentence || Object.keys(patch).length) await ctx.save({ ...patch, ...(sentence ? { message: sentence, error: sentence } : {}) });
 }
 
 /**
@@ -946,9 +963,8 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
   await tryExec(ctx, target.instance_id, [...(projects.length ? [registerProjectsCommand(projects)] : []), cloudReleaseHoldCommand("move")].join("\n"), EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   await moveEndedStatement(env, target.instance_id).run();
-  const sentence = (job.error ?? "").replace(asWasSentence(job), `${sourceNameOf(job)} was deleted meanwhile, so DAEX kept the new computer with the files that arrived.`);
   // `source_deleted`: the lane's messages go to the new computer from now on (`moveMessageRouteOf`).
-  await ctx.save({ source_deleted: 1, ...(sentence ? { message: sentence, error: sentence } : {}) });
+  await saySourceGone(job, ctx, ", so DAEX kept the new computer with the files that arrived.", { source_deleted: 1 });
   reportCloudFailure("cloud.move_target_kept", { jobId: job.job_id, sourceId: job.source_instance_id, instanceId: target.instance_id });
 }
 
@@ -958,15 +974,20 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
  * new computer (its account machine row goes with it). A delete the provider
  * refuses is owed (`markDeleteOwed`): the computer is stopped and charges
  * nothing, and the launch sweep tries it every tick until it goes. The new
- * computer stays when the old one is gone and the copy had begun (`keepTarget`).
+ * computer stays when the old one is gone and files may have arrived (`keepTarget`).
  */
 async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
   if (job.source_deleted === 1) return true;
   const facts = factsOf(job);
-  if (facts.copyStartedAt != null && await sourceGone(env, job, ctx)) {
+  // Before the copy the account's row says it: nothing on the new computer could be lost.
+  const copied = facts.copyStartedAt != null;
+  if (copied ? await sourceGone(env, job, ctx) : !await sourceOf(env, job)) {
     const target = await targetOf(env, job);
-    if (target) await keepTarget(env, job, ctx, target);
-    return true;
+    if (copied && target && !await nothingArrived(job, ctx)) {
+      await keepTarget(env, job, ctx, target);
+      return true;
+    }
+    await saySourceGone(job, ctx, job.target_instance_id ? " and no files had arrived, so DAEX deleted the new computer too." : ".");
   }
   if (job.source_instance_id && (facts.pausedAt != null || facts.sourceHeld || facts.sourceMarked)) {
     // The entrypoint clears a pause two hours old by itself, so one this misses comes back on its own.
@@ -1127,16 +1148,16 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
     return winner && winner.user_id === source.user_id ? json(moveRecordOf(winner), 200) : null;
   };
   try {
-    // Held to the row as it is now, not as it was read: a resize, an update or another move (an app's too) that began since then goes first.
+    // Held to the row as it is now, not as it was read: a resize, an update, a delete or another move (an app's too) that began since then goes first.
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
       select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ?
       where exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.disk_reserved_at is null and coalesce(c.update_state, '') <> 'updating'
-        and ${notInJobSql("c")})
+        and ${notDeletingSql("c")} and ${notInJobSql("c")})
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),
-      JSON.stringify(params), firstStep, message, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id,
+      JSON.stringify(params), firstStep, message, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id, deleteClaimCutoff(now),
     ).run();
     if (started.meta.changes !== 1) {
       const winner = await winnerRecord();

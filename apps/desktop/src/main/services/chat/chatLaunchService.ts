@@ -1027,10 +1027,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   const runEnvironmentOnce = async (record: LaunchRecord): Promise<EnvironmentOutcome | SetupShort> => {
     const laneId = record.snapshot.laneId;
     const resumes = record.roomMark?.resumes ?? 0;
-    // Kept once setup is done: the person sees why the computer is bigger.
+    // Kept from here on, also through a later run after the disk grew: the person sees why the computer is bigger.
     const step = record.roomMark?.kind === "memory" ? memoryStep(record.roomMark.to) : null;
     setStage(record, "environment", "running", {
-      autoSize: step ? { why: "setup_memory", to: step.to } : undefined,
+      ...(step ? { autoSize: { why: "setup_memory" as const, to: step.to } } : {}),
       detail: step
         ? cloudAutoSizeSentence("setup_memory", step)
         : resumes > 0

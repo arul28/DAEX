@@ -17,8 +17,10 @@ import {
   SERVER_LAUNCH_BIND_WAIT_MS,
   SERVER_LAUNCH_POLL_MS,
   SERVER_LAUNCH_SLOW_POLL_MS,
+  setupSizeReadDue,
   showCloudLaunchRecord,
   takeCloudLaunchSize,
+  type SetupSizeRead,
 } from "../../../shared/cloudLaunchCard";
 import { cloudTier, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
@@ -103,9 +105,6 @@ function contentTypeOf(file: AgentChatFileRef, readPath: string): string {
   return file.type === "image" ? "image/png" : "application/octet-stream";
 }
 
-/** After the hand-off, how often the size is read from the server while the brain says setup moved the computer up. */
-const SIZE_REFRESH_MIN_MS = 60_000;
-
 export function createCloudLaneComputerStages(
   deps: CloudLaneLaunchDeps,
   handle: CloudLaneStageHandle,
@@ -181,17 +180,16 @@ export function createCloudLaneComputerStages(
 
   /**
    * After the hand-off this app no longer follows the server: when the
-   * computer's brain says setup moved the computer up, the record reads its
-   * size from the server once, so the card, a Retry and the status read say
-   * it, and why. At most one read a minute per launch (the brain sends many
-   * snapshots); a read that fails or still says the old size changes nothing.
+   * computer's brain says setup moved the computer up to `to`, the record
+   * reads its size from the server, so the card, a Retry and the status read
+   * say it, and why. A read that fails or still says the old size changes
+   * nothing, and a later snapshot asks again (`setupSizeReadDue`).
    */
-  const sizeRefreshes = new Map<string, number>();
-  const refreshServerSize = async (record: CloudLaneLaunchRecord): Promise<boolean> => {
+  const sizeReads = new Map<string, SetupSizeRead>();
+  const refreshServerSize = async (record: CloudLaneLaunchRecord, to: string): Promise<boolean> => {
     const launchId = record.snapshot.launchId;
-    const last = sizeRefreshes.get(launchId);
-    if (last !== undefined && Date.now() - last < SIZE_REFRESH_MIN_MS) return false;
-    sizeRefreshes.set(launchId, Date.now());
+    if (!setupSizeReadDue(to, sizeReads.get(launchId), Date.now())) return false;
+    sizeReads.set(launchId, { to, at: Date.now() });
     try {
       return await adoptServerSize(record, await launcher().launchStatus(launchId));
     } catch (error) {

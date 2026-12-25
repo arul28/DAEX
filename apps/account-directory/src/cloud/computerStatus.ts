@@ -402,14 +402,13 @@ export function computeRunCost(
 
   // An active free-wake window bills 0 right now, while preserving any paid slice before it opened (e.g., delete-owed).
   if (computer.free_wake_until != null && computer.free_wake_until > now) {
-    const paidBeforeFree = hasFreeWindow && computer.free_wake_started_at! > baseline
-      ? Math.max(0, freeStart - runStart - recordedFreeMs)
-      : 0;
+    const beforeFree = hasFreeWindow && computer.free_wake_started_at! > baseline ? Math.max(0, freeStart - runStart) : 0;
+    const paidBeforeFree = Math.max(0, beforeFree - recordedFreeMs);
     return {
       accruedMilli: paidBeforeFree > 0 ? hoursMilliFor(paidBeforeFree, fullRate) : 0,
       rateMilliPerHour: 0,
       computedAt: now,
-      estimated: paidBeforeFree > 0,
+      estimated: beforeFree > 0,
     };
   }
 
@@ -426,13 +425,13 @@ export function computeRunCost(
     ? Math.max(0, Math.min(openAt, freeStart) - runStart) + Math.max(0, openAt - Math.max(runStart, freeEnd))
     : Math.max(0, openAt - runStart);
   const priorPaidMs = Math.max(0, priorMs - recordedFreeMs);
-  const estimated = priorPaidMs > 0;
-  const priorMilli = estimated ? hoursMilliFor(priorPaidMs, fullRate) : 0;
+  const priorMilli = priorPaidMs > 0 ? hoursMilliFor(priorPaidMs, fullRate) : 0;
   return {
     accruedMilli: openMilli + priorMilli,
     rateMilliPerHour: fullRate,
     computedAt: now,
-    estimated,
+    // Also when all of it reads free: a day's free time can be an earlier run's (`recordedFreeMsOf`).
+    estimated: priorMs > 0,
   };
 }
 

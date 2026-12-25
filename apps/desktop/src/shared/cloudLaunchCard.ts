@@ -182,17 +182,27 @@ export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: C
 }
 
 /**
- * Whether setup moved the computer to a size this card doesn't have yet, so
- * its size is due a read from the server. The brain's stage names the size
+ * The size setup moved the computer to that this card doesn't have yet, so
+ * it is due a read from the server; null when it has it. The brain's stage names the size
  * (`autoSize`); an older brain only says it, in the exact words of the one
  * step it knew.
  */
-export function setupMovedPastCard(cloud: Pick<ChatLaunchCloudState, "sizeId" | "shapeId">, brain: Pick<ChatLaunchSnapshot, "stages">): boolean {
+export function setupSizePastCard(cloud: Pick<ChatLaunchCloudState, "sizeId" | "shapeId">, brain: Pick<ChatLaunchSnapshot, "stages">): string | null {
   const environment = brain.stages.find((stage) => stage.id === "environment");
   const to = environment?.autoSize?.to
     ?? (environment?.detail === cloudAutoSizeSentence("setup_memory") ? CLOUD_AUTO_SIZE.to : null);
-  return to != null && to !== (cloud.shapeId ?? cloud.sizeId);
+  return to !== (cloud.shapeId ?? cloud.sizeId) ? to : null;
 }
+
+/** How often one size is asked for again: the brain sends many snapshots, and the server may not have it yet. */
+const SIZE_READ_EVERY_MS = 60_000;
+
+/** A read of the size setup moved the computer to: which size it was for, and when. */
+export type SetupSizeRead = { to: string; at: number };
+
+/** Whether that size is due a read now: at once for a new one, however soon it follows the last. */
+export const setupSizeReadDue = (to: string, last: SetupSizeRead | null | undefined, now: number): boolean =>
+  last?.to !== to || now - last.at >= SIZE_READ_EVERY_MS;
 
 /** The computer's project is there once its clone is done (or the launch went on past it). */
 export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {

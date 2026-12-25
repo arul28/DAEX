@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CloudLaunchRecord } from "../../../account-directory/src/cloud/contract";
-import { cloudLaunchComputerWords, setupMovedPastCard, takeCloudLaunchSize, type CloudChatLaunchSnapshot } from "./cloudLaunchCard";
+import { cloudLaunchComputerWords, setupSizePastCard, takeCloudLaunchSize, type CloudChatLaunchSnapshot } from "./cloudLaunchCard";
 import type { ChatLaunchStage } from "./types/chatLaunch";
 
 /** A launch card at a size, as much of it as its size needs. */
@@ -20,7 +20,7 @@ describe("a cloud launch whose setup moved its computer up", () => {
     ["the 16 GB step, a card that has it", { sizeId: "medium", shapeId: "c-4x16" }, { autoSize: { why: "setup_memory", to: "c-4x16" } }, false],
     ["setup running as asked", { sizeId: "small" }, { detail: "npm packages" }, false],
   ])("%s: reads the size from the server: %s", (_label, cloud, stage, reads) => {
-    expect(setupMovedPastCard(card(cloud).cloud, environment(stage))).toBe(reads);
+    expect(setupSizePastCard(card(cloud).cloud, environment(stage)) != null).toBe(reads);
   });
 
   const at = (record: Partial<CloudLaunchRecord>) => record as CloudLaunchRecord;

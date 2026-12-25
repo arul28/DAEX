@@ -2909,16 +2909,20 @@ never a pin.
     (`disk_reserved_at`) in one write under the same rule (`notInJobSql`), and a
     move is recorded only while no such claim is there, so whichever comes first
     wins. A resize that is refused gives the computer back as it found it, still
-    held by another resize on its way. A claim whose answer was lost ends within
-    10 minutes (`cron.ts`). A move in turn doesn't start on a computer in a job,
-    being updated, resized or held by a delete (`moveCollision`); a copy or Free
-    up space doesn't start on one being resized (`NO_RESIZE_SQL`).
+    held by another resize on its way unless that one is done by then. A claim
+    whose answer was lost ends within 10 minutes (`cron.ts`). A move in turn
+    doesn't start on a computer in a job, being updated, resized or held by a
+    delete (`moveCollision`, and again in the write that starts it); a copy or
+    Free up space doesn't start on one being resized (`NO_RESIZE_SQL`).
   - A move that waits for the agents (`wait_idle`, up to a day) still lets the
     computer grow its disk, and makes nothing until that grow is over. A wake
     during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
-    (`serverJobHolds`): the files may be half on each. The move is over once it
+    (`serverJobHolds`): the files may be half on each. A delete claims the
+    computer in the write that checks this (`claimComputerDelete`,
+    `idle_deleting_at`) and gives it back when the provider refuses, so a move
+    and a delete never run on one computer at once. The move is over once it
     ends, also when its old computer stays: the new one can be resized, updated
     or moved again at once (`notMovingSql`).
   - A move to a size whose disk is smaller than the computer's goes by what it
@@ -2937,8 +2941,10 @@ never a pin.
     ends count what they packed and unpacked, and a file that couldn't be read,
     or a count that differs, fails the move and keeps the old computer. If the old
     one is gone by then (deleted at the provider, say), a failed
-    move keeps the new one with what arrived, and says so (`keepTarget`). A new
-    one gone mid-copy ends the move at once.
+    move keeps the new one with what arrived, and says so (`keepTarget`); one no
+    file reached goes too. While the provider can't say whether the old one is
+    there, nothing is deleted and the undo asks again. A new one gone mid-copy
+    ends the move at once.
   - Only the old computer uses credits while both run: the new one's time is free
     until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`). That
     holds for the first 3 computers an account's moves make in a UTC day

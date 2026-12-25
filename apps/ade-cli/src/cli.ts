@@ -2194,7 +2194,7 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     starts the chat there. --size small, medium, large, xlarge
                                                     (default: the size you saved for new lanes; when its setup
                                                     needs more memory it moves up by itself, Small to Medium to
-                                                    a standard 16 GB, and the repo starts there after that).
+                                                    a standard 16 GB, and later ones of the repo may start there).
                                                     --lane-name <name>
                                                     names the lane and its computer (default: from the prompt).
                                                     --os mac starts a ${BRAND.CLOUD_NAME} Mac instead (one size, no
@@ -2211,7 +2211,7 @@ const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medi
                    (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks you first.
                    --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux. --no-wait answers once it started.
                    No --size: the size you saved for new lanes (when its setup needs more memory it moves up
-                   by itself, Small to Medium to a standard 16 GB, and the repo starts there after that). The same --launch-id again follows it or
+                   by itself, Small to Medium to a standard 16 GB, and later ones of the repo may start there). The same --launch-id again follows it or
                    goes on from a failed step. A Linear issue needs its whole JSON. No --description
                    or --no-template yet.)
 `;

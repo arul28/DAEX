@@ -21,7 +21,7 @@ import {
   newCloudLaunchState,
   setChatLaunchStage,
   withKeptComputerSentence,
-  setupMovedPastCard,
+  setupSizePastCard,
 } from "../../../shared/cloudLaunchCard";
 import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal, daexCloudClone } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
@@ -273,9 +273,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     if (laneName) record.computerName = normalizeCloudMachineName(laneName);
     // The brain's rows are the ones it was handed: the computer's row says the size this app knows now.
     showComputerSize(record);
-    // Setup moved the computer up: the size comes from the server, once.
-    if (setupMovedPastCard(record.snapshot.cloud, brain)) {
-      void refreshServerSize(record).then((changed) => {
+    // Setup moved the computer up: the size comes from the server.
+    const movedTo = setupSizePastCard(record.snapshot.cloud, brain);
+    if (movedTo != null) {
+      void refreshServerSize(record, movedTo).then((changed) => {
         if (!changed || records.get(record.snapshot.launchId) !== record) return;
         showComputerSize(record);
         publish(record);
