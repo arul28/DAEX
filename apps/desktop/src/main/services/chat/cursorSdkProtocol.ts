@@ -174,6 +174,8 @@ export type CursorSdkWorkerInit = {
   agentId?: string | null;
   agentName?: string | null;
   policy: CursorSdkPermissionPolicy;
+  /** The chat has a host permission policy, which only the host can read, so the host decides every MCP call. */
+  hasHostPermissionPolicy?: boolean;
   /**
    * Inline MCP servers (the CTO lease, caller-injected servers). The worker
    * sends them with each local send, never on the agent: Cursor checks an

@@ -942,13 +942,47 @@ describe("host session config is scoped to the personal surface", () => {
 });
 
 
+describe("Cursor MCP calls under a host permission policy", () => {
+  // Full access lets every tool run, so the worker answers a third-party MCP call
+  // itself unless it knows that only the host can read the policy. In each mode a
+  // host that denies by fallback shows no card, so no call may wait for one.
+  it.each([["full-auto", "allow"], ["default", "deny"]])("answers a %s chat's calls as the policy says", async (permissionMode, shell) => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const { service } = createService();
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      permissionMode,
+      surface: "personal",
+      permissionPolicy: { deniedTools: ["mcp__github__create_issue"], allowedTools: ["mcp__github__*", "write"], fallback: "deny" },
+    } as any);
+    await service.sendMessage({ sessionId: session.id, text: "Do the work." });
+    await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
+
+    expect(mockState.cursorSdkAcquireCalls[0]?.hasHostPermissionPolicy).toBe(true);
+    const { onHookRequest } = mockState.cursorSdkPooled.bridge;
+    const call = (server: string, tool: string) => onHookRequest({
+      id: `${server}-${tool}`, toolName: `mcp:${tool}`, title: tool, summary: tool, cwd: tmpRoot, risk: "unknown",
+      raw: { mcp_server_name: server, tool_name: tool }, toolInput: {},
+    });
+    const answers = await Promise.all([
+      call("github", "create_issue"), call("github", "get_issue"), call("other", "get_issue"),
+      onHookRequest({ id: "shell", toolName: "shell", title: "touch a", summary: "touch a", cwd: tmpRoot, risk: "shell", raw: {}, toolInput: { command: "touch a" } }),
+      onHookRequest({ id: "write", toolName: "Write", title: "a.ts", summary: "a.ts", cwd: tmpRoot, risk: "write", raw: {}, toolInput: { path: "a.ts" } }),
+    ]);
+    expect(answers.map((answer) => answer.permission)).toEqual(["deny", "allow", "deny", shell, "allow"]);
+  });
+});
+
 describe("Codex approvals under a host permission policy", () => {
   // `tmpRoot` is assigned per test, so this is read at call time, not at
   // collection time.
   const outsideOfRoot = (): string =>
     path.join(path.parse(tmpRoot).root, "definitely-outside-the-sandbox-root");
 
-  const openCodexSession = async (permissionPolicy: Record<string, unknown>) => {
+  const openCodexSession = async (permissionPolicy: Record<string, unknown>, permissionMode?: "plan") => {
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({
       onEvent: (event: AgentChatEventEnvelope) => events.push(event),
@@ -961,6 +995,8 @@ describe("Codex approvals under a host permission policy", () => {
       surface: "personal",
       permissionPolicy,
     } as any);
+    // At creation the policy sets Codex's own dials, so the chat enters plan mode after it.
+    if (permissionMode) await service.updateSession({ sessionId: session.id, permissionMode });
     await service.sendMessage({
       sessionId: session.id,
       text: "Do the work.",
@@ -1062,6 +1098,37 @@ describe("Codex approvals under a host permission policy", () => {
         && event.event.itemId === "cmd-outside-deny-1"
         && event.event.resolution === "declined")).toBe(true);
     });
+  });
+
+  // In plan mode DAEX lets a `daex` read leave Codex's sandbox. A policy that names no root did not approve that.
+  it.each<[string, Record<string, unknown>, string, "card" | "accept" | "decline"]>([
+    ["asks for a read when the policy names no root", { fallback: "ask" }, "daex lanes list", "card"],
+    ["runs a read in the policy's root", { sandboxRoot: "ROOT", fallback: "ask" }, "daex lanes list", "accept"],
+    ["refuses a read when the policy denies by fallback", { fallback: "deny" }, "daex lanes list", "decline"],
+    ["refuses a write", { fallback: "ask" }, "daex lanes create x", "decline"],
+  ])("in plan mode %s", async (_name, policy, command, outcome) => {
+    const permissionPolicy = policy.sandboxRoot ? { ...policy, sandboxRoot: tmpRoot } : policy;
+    const { service, session, events } = await openCodexSession(permissionPolicy, "plan");
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0", id: "plan-read", method: "item/commandExecution/requestApproval",
+      params: { itemId: "plan-read", turnId: "turn-1", command, cwd: tmpRoot },
+    });
+    const answer = () => (mockState.codexRequestPayloads.find((payload) => payload.id === "plan-read")?.result as { decision: string } | undefined)?.decision;
+    const asked = () => events.some(({ event }) => event.type === "approval_request" && event.itemId === "plan-read");
+    await vi.waitFor(() => expect(asked() || answer() !== undefined).toBe(true));
+    expect([asked(), answer()]).toEqual(outcome === "card" ? [true, undefined] : [false, outcome]);
+    if (outcome !== "card") return;
+    await service.respondToInput({ sessionId: session.id, itemId: "plan-read", decision: "accept" });
+    await vi.waitFor(() => expect(answer()).toBe("accept"));
+  });
+
+  it("in plan mode refuses an MCP call that the policy allows, because it can write", async () => {
+    await openCodexSession({ allowedTools: ["mcp:github:*"], fallback: "deny" }, "plan");
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0", id: "plan-mcp", method: "mcpServer/elicitation/request",
+      params: { threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form", _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "create_issue" }, message: "Allow?", requestedSchema: { type: "object", properties: {} } },
+    });
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.find((payload) => payload.id === "plan-mcp")).toMatchObject({ result: { action: "decline" } }));
   });
 
   it("parks a rootless ask policy's command instead of auto-accepting it", async () => {
