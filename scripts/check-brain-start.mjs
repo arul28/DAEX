@@ -20,7 +20,9 @@ const SETTLE_MS = 8_000;
 const ANSWER_LIMIT_MS = 30_000;
 
 const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "apps", "ade-cli", "dist", "cli.cjs");
-const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-start-")));
+// In /tmp, because a socket path has a length limit and an agent's TMPDIR can be
+// too long for it. Not `--socket`: with that the brain skips its account work.
+const home = fs.realpathSync(fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "daex-start-")));
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ADE|DAEX)_/.test(name)));
 Object.assign(env, { HOME: home, USERPROFILE: home, ADE_HOME: path.join(home, ".ade"), ADE_DISABLE_TOOLS_FETCH: "1", DO_NOT_TRACK: "1" });
 

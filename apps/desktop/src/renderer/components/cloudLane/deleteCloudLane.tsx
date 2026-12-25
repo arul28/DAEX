@@ -12,6 +12,8 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
+import { bindingsOfCloudInstances, borrowedRunnersWarningForCloudInstances, readBorrowers } from "./cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -146,14 +148,19 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     const laneComputer = adeCloudLaneComputersNow().find((computer) => computer.instanceId === instanceId) ?? null;
     const awake = laneComputer?.state === "running";
     let checking: Promise<CloudLaneWorkState> | null = awake || !input.askFirst ? readWork() : null;
+    await readBorrowers(bindingsOfCloudInstances([instanceId]));
+    const runnerWarning = borrowedRunnersWarningForCloudInstances([instanceId], "lane");
     if (input.askFirst) {
       const confirmed = await confirmDialog({
         title: `Delete ${laneName}?`,
-        message: `${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
+        message: withBorrowedLead(
+          keepChats ? null : runnerWarning,
+          `${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
+        ),
         icon: <CloudMark size={16} brand />,
         confirmLabel: "Delete lane",
         destructive: true,
-        children: () => <KeepChatsChoice initial={keepChats} onChange={(value) => { keepChats = value; }} />,
+        children: () => <KeepChatsChoice initial={keepChats} borrowed={runnerWarning !== null} onChange={(value) => { keepChats = value; }} />,
       });
       if (!confirmed) return false;
     }
@@ -169,9 +176,12 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       let wakeToCheck = false;
       const confirmed = await confirmDialog({
         title: work.unpushed ? `${laneName} has work that isn't on GitHub` : `${BRAND.NAME} couldn't check ${laneName} for unpushed work`,
-        message: work.unpushed
-          ? `Deleting the lane deletes its computer, and this work goes with it.${work.macAtRest ? "" : " Push it first, or delete anyway."}`
-          : `${work.message ? `${work.message} ` : ""}Deleting the lane deletes its computer. Work that isn't pushed goes with it.`,
+        message: withBorrowedLead(
+          keepChats ? null : runnerWarning,
+          work.unpushed
+            ? `Deleting the lane deletes its computer, and this work goes with it.${work.macAtRest ? "" : " Push it first, or delete anyway."}`
+            : `${work.message ? `${work.message} ` : ""}Deleting the lane deletes its computer. Work that isn't pushed goes with it.`,
+        ),
         icon: <CloudMark size={16} brand />,
         tone: "warning",
         size: "md",
@@ -394,8 +404,8 @@ export function useCloudLaneDelete() {
   }, [computers]);
 }
 
-/** "Keep its chats": off by default, so a deleted lane leaves nothing behind. */
-export function KeepChatsCheckbox({ checked, disabled, onChange }: { checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
+/** "Keep its chats": off by default, so a deleted lane leaves nothing behind. `borrowed`: its chats borrowed a computer, which stays with them. */
+export function KeepChatsCheckbox({ checked, disabled, borrowed, onChange }: { checked: boolean; disabled?: boolean; borrowed?: boolean; onChange: (value: boolean) => void }) {
   return (
     <label className="adecl-keep-chats">
       <input
@@ -406,16 +416,16 @@ export function KeepChatsCheckbox({ checked, disabled, onChange }: { checked: bo
       />
       <span>
         Keep its chats to read later
-        <span className="adecl-muted">They stay in Work under the lanes without a computer.</span>
+        <span className="adecl-muted">They stay in Work under the lanes without a computer.{borrowed ? " What they borrowed isn't deleted then." : ""}</span>
       </span>
     </label>
   );
 }
 
 /** The box in a confirm dialog: it holds its own tick and reports each change. */
-function KeepChatsChoice({ initial, onChange }: { initial: boolean; onChange: (value: boolean) => void }) {
+function KeepChatsChoice({ initial, borrowed, onChange }: { initial: boolean; borrowed: boolean; onChange: (value: boolean) => void }) {
   const [checked, setChecked] = useState(initial);
-  return <KeepChatsCheckbox checked={checked} onChange={(value) => { setChecked(value); onChange(value); }} />;
+  return <KeepChatsCheckbox checked={checked} borrowed={borrowed} onChange={(value) => { setChecked(value); onChange(value); }} />;
 }
 
 /** A computer can hold many branches that no lane names, so the list says how many there are and names the first. */

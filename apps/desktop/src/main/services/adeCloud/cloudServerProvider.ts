@@ -36,6 +36,8 @@ import {
   type CloudPhoneTunnelControlResponse,
   type CloudPhoneView,
   type CloudReferralSummary,
+  type CloudRunnerChatMoveRequest,
+  type CloudRunnerChatMoveResponse,
   readCloudSponsoredPick,
   isCloudRefusalCode,
   type CloudSponsoredIndexAnswer,
@@ -61,7 +63,7 @@ import {
   type CloudUpdateCheck,
   type CloudStartOptions,
 } from "./cloudProvider";
-import { cloudSavedChatLaneUrl, cloudSavedChatUrl, cloudSavedChatsUrl, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
+import { cloudChatsEndedSuffix, cloudSavedChatLaneUrl, cloudSavedChatUrl, cloudSavedChatsUrl, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import { markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 import { cloudMacViewLinkOf } from "../../../shared/cloudMac";
@@ -463,6 +465,12 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       });
     },
 
+    async moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse> {
+      const moved = record(await request("POST", CLOUD_PATHS.runnerChat, { body: ask }))?.moved;
+      if (typeof moved !== "number") throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+      return { ok: true, moved };
+    },
+
     async listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]> {
       let body: Record<string, unknown> | null;
       try {
@@ -784,11 +792,11 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async deleteSavedChat(args): Promise<void> {
-      await request("DELETE", cloudSavedChatUrl("", args.machineKey, args.chatId));
+      await request("DELETE", `${cloudSavedChatUrl("", args.machineKey, args.chatId)}${cloudChatsEndedSuffix(args.ended)}`);
     },
 
     async deleteSavedChatsForLane(args): Promise<void> {
-      await request("DELETE", cloudSavedChatLaneUrl("", args.machineKey, args.laneId));
+      await request("DELETE", `${cloudSavedChatLaneUrl("", args.machineKey, args.laneId)}${cloudChatsEndedSuffix(args.ended)}`);
     },
 
     async settleSavedChats(args): Promise<{ ok: true; chatIds: string[]; settledAt: string | null }> {

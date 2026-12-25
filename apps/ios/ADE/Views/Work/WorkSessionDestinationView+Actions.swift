@@ -2067,10 +2067,12 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func deleteCurrentChatSession(confirmed: Bool = false) async {
+    let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
     // A Lead's delete is also about its threads: evaluate the Lead delete plan
     // BEFORE the saved-copy shortcut so deleting a Lead from Hub, notifications,
     // or deep links always surfaces the thread-cascade & permanent-loss warning
-    // across local, hub-roster, fleet, and resting Cloud threads.
+    // (and any borrowed computers) across local, hub-roster, fleet, and resting
+    // Cloud threads.
     if !confirmed, let lead = leadRow, lead.isLead {
       let listed = (try? await syncService.fetchSessions()) ?? []
       let candidates = syncService.leadDeleteCandidateSessions(
@@ -2087,13 +2089,14 @@ extension WorkSessionDestinationContent {
         return
       }
     }
-    // With its computer deleted there is no Recently deleted to come back from.
-    if !confirmed, syncService.cloudSessionRest(sessionId) == .deleted {
+    // Ask first when its computer was deleted (no Recently deleted) or when deleting
+    // this chat also deletes a borrowed DAEX Cloud computer.
+    if !confirmed, isDeletedCopy || !syncService.cloudBorrowedInstances(deletingChats: [sessionId]).isEmpty {
       savedCopyDeleteConfirmPresented = true
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed)
+      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed && isDeletedCopy)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }

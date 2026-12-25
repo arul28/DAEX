@@ -30,6 +30,7 @@ import type {
 } from "../../shared/types/chat";
 import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf, nativeSubagentCopyId, savedChatSettingsSummaryFields, savedChatsMachineKey, type CloudSavedChatPage, type CloudSavedChatRow, type CloudSessionEdit } from "../../shared/cloudSavedChats";
 import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../shared/types/remoteRuntime";
+import { sameMachineKey } from "../../shared/machineAddress";
 import { isRemoteCallNotSentError, isRemoteMachineAwayError } from "../../shared/runtimeErrors";
 import type { ChatLaunchSnapshot } from "../../shared/types/chatLaunch";
 import type { LaneSummary } from "../../shared/types/lanes";
@@ -233,6 +234,15 @@ function noteSavedCopyAnswered(location: SavedChatLocation): void {
   if (answeredSavedCopies.size > MAX_ANSWERED_SAVED_COPIES) {
     answeredSavedCopies.delete(answeredSavedCopies.keys().next().value!);
   }
+}
+
+/** The saved cloud chats known in these lanes, or saved by a computer with one of these keys (in-memory index only, never blocks). */
+export function savedChatIdsForLanes(laneIds: ReadonlySet<string>, machineKeys: readonly string[] = []): string[] {
+  const out: string[] = [];
+  for (const { chatId, machineKey, row } of locations.values()) {
+    if ((row.laneId && laneIds.has(row.laneId)) || machineKeys.some((key) => sameMachineKey(key, machineKey))) out.push(chatId);
+  }
+  return out;
 }
 
 /**

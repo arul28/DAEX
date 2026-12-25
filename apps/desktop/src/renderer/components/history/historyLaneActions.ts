@@ -3,6 +3,8 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
+import { borrowedRunnersWarningForLanes, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 
 export type HistoryLaneActionId =
   | "fetch"
@@ -519,8 +521,10 @@ export async function runHistoryLaneAction(args: {
       }
       case "delete_lane_worktree": {
         const currentName = laneName?.trim() || "this lane";
+        if (!(await readBorrowersOnce(pin))) return;
+        const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
         if (!await promptConfirmOrCancel(
-          `Delete ${currentName}'s ${BRAND.NAME} lane and worktree? Type delete to confirm. The local branch stays.`,
+          withBorrowedLead(runnerWarning, `Delete ${currentName}'s ${BRAND.NAME} lane and worktree? Type delete to confirm. The local branch stays.`),
           "delete",
           { confirmLabel: "Delete", destructive: true },
         )) {
@@ -535,9 +539,14 @@ export async function runHistoryLaneAction(args: {
         const remote = await window.ade.git.getOriginRemote({ laneId }, pin);
         const branch = remote.branch?.trim() || "";
         const expected = branch || "delete";
-        const message = branch
-          ? `Delete this ${BRAND.NAME} lane, worktree, and local branch "${branch}"? Type ${branch} to confirm.`
-          : `Delete this ${BRAND.NAME} lane, worktree, and local branch? Type delete to confirm.`;
+        if (!(await readBorrowersOnce(pin))) return;
+        const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
+        const message = withBorrowedLead(
+          runnerWarning,
+          branch
+            ? `Delete this ${BRAND.NAME} lane, worktree, and local branch "${branch}"? Type ${branch} to confirm.`
+            : `Delete this ${BRAND.NAME} lane, worktree, and local branch? Type delete to confirm.`,
+        );
         if (!await promptConfirmOrCancel(message, expected, { confirmLabel: "Delete", destructive: true })) {
           return;
         }

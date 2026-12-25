@@ -22,6 +22,8 @@ import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
+import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
@@ -387,7 +389,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
     // A chat with no known copy is found by the scan of its lane's computers below.
     if (!machineKey) continue;
     machineKeys.add(machineKey);
-    await savedChats.delete({ machineKey, chatId: session.id });
+    await savedChats.delete({ machineKey, chatId: session.id, ended: true });
     deletedOnKey.add(keyChat(machineKey, session.id));
     removed.add(session.id);
   }
@@ -396,7 +398,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
   let cut = false;
   for (const machineKey of machineKeys) {
     try {
-      await savedChats.deleteLane({ machineKey, laneId: row.laneId });
+      await savedChats.deleteLane({ machineKey, laneId: row.laneId, ended: true });
       for (const session of row.sessions) {
         const loc = savedChatLocationForSession(session.id);
         const locKey = loc?.readMachineKey ?? loc?.machineKey ?? null;
@@ -424,7 +426,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
           || !sameMachineKey(chat.machineKey, machineKey)
           || deletedOnKey.has(keyChat(chat.machineKey, chat.chatId))
         ) continue;
-        await savedChats.delete({ machineKey: chat.machineKey, chatId: chat.chatId });
+        await savedChats.delete({ machineKey: chat.machineKey, chatId: chat.chatId, ended: true });
         deletedOnKey.add(keyChat(chat.machineKey, chat.chatId));
         removed.add(chat.chatId);
       }
@@ -459,11 +461,15 @@ export function onlyChatsLeftSentence(count: number): string {
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
+  const runnerWarning = borrowedRunnersWarningForLanes([row.laneId], "lane", row.sessions);
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
-    message: row.kept
-      ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
-      : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
+    message: withBorrowedLead(
+      runnerWarning,
+      row.kept
+        ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
+        : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
+    ),
     icon: <CloudMark size={16} brand />,
     confirmLabel: CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,
     destructive: true,

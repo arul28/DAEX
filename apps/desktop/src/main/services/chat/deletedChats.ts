@@ -732,6 +732,8 @@ export type DeletedChatsServiceDeps = {
     title: string | null;
     snapshot: DeletedCliSnapshot;
   }) => Promise<{ sessionId: string; mode: "continue" | "fresh"; notice: string | null }>;
+  /** A chat or CLI is back out of Recently deleted, as `chatSessionId`. */
+  onReopened?: (deletedId: string, chatSessionId: string) => void;
   /** The last of a deleted CLI's own terminal recording, for the preview when the agent's copy is unknown. */
   readCliTerminalTail?: (transcriptPath: string) => Promise<string | null>;
   /** DAEX's kept files of deleted chats; absent where none are kept. */
@@ -946,6 +948,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         snapshot,
       });
       hideDeletedChats(requireDb(), [row.id], "reopened", result.sessionId);
+      deps.onReopened?.(row.id, result.sessionId);
       markFeatureFound("recently-deleted");
       locator.invalidate();
       const label = importProviderLabel(row.externalProvider);
@@ -1038,6 +1041,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         ...(replayKept ? { replayKept: true } : {}),
       });
       hideDeletedChats(requireDb(), [row.id], "reopened", result.chatSessionId);
+      deps.onReopened?.(row.id, result.chatSessionId);
       // The reopened chat holds the history now; the kept copy has done its job.
       deps.keptFiles?.discard(row.id);
       markFeatureFound("recently-deleted");

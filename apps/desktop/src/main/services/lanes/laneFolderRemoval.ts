@@ -29,7 +29,38 @@ function isPermissionError(error: unknown): boolean {
   return code === "EACCES" || code === "EPERM";
 }
 
-async function makeTreeWritableForRemoval(targetPath: string): Promise<void> {
+function realpathNativeAsync(target: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    nonAsarFs.realpath.native(target, (err, resolved) => {
+      if (err) reject(err);
+      else resolve(resolved);
+    });
+  });
+}
+
+async function checkExpectedRealPath(
+  targetPath: string,
+  expectedRealPath: string | undefined,
+): Promise<"ok" | "missing" | "transient"> {
+  if (!expectedRealPath) return "ok";
+  let real: string;
+  try {
+    real = await realpathNativeAsync(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+    return "transient";
+  }
+  if (!pathsEqual(real, expectedRealPath)) {
+    throw Object.assign(new Error(`Could not remove ${targetPath}: The folder moved after it was checked.`), { code: "ECHANGED" });
+  }
+  return "ok";
+}
+
+async function makeTreeWritableForRemoval(
+  targetPath: string,
+  expectedRealPath?: string,
+): Promise<void> {
   let stat: fs.Stats;
   try {
     stat = await nonAsarFs.promises.lstat(targetPath);
@@ -38,6 +69,7 @@ async function makeTreeWritableForRemoval(targetPath: string): Promise<void> {
   }
 
   if (stat.isSymbolicLink()) return;
+  if ((await checkExpectedRealPath(targetPath, expectedRealPath)) !== "ok") return;
 
   try {
     await nonAsarFs.promises.chmod(targetPath, stat.mode | 0o700);
@@ -47,20 +79,74 @@ async function makeTreeWritableForRemoval(targetPath: string): Promise<void> {
 
   if (!stat.isDirectory()) return;
 
-  let entries: string[];
+  let entries: fs.Dirent[];
   try {
-    entries = await nonAsarFs.promises.readdir(targetPath);
+    entries = await nonAsarFs.promises.readdir(targetPath, { withFileTypes: true });
   } catch (error) {
     if (!isPermissionError(error)) return;
+    if ((await checkExpectedRealPath(targetPath, expectedRealPath)) !== "ok") return;
     try {
       await nonAsarFs.promises.chmod(targetPath, stat.mode | 0o700);
-      entries = await nonAsarFs.promises.readdir(targetPath);
+    } catch {
+      return;
+    }
+    if ((await checkExpectedRealPath(targetPath, expectedRealPath)) !== "ok") return;
+    try {
+      entries = await nonAsarFs.promises.readdir(targetPath, { withFileTypes: true });
     } catch {
       return;
     }
   }
 
-  await Promise.all(entries.map((entry) => makeTreeWritableForRemoval(path.join(targetPath, entry))));
+  const dirs: fs.Dirent[] = [];
+  const files: fs.Dirent[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isFile()) files.push(entry);
+    else dirs.push(entry);
+  }
+
+  if (files.length > 0) {
+    // Batch-lstat regular files first, skip symlinks and already-writable files, then verify the
+    // directory realpath once immediately before calling `chmod` so a swap during `lstat` cannot
+    // clear read-only flags on an outside target.
+    const fileTargets = (
+      await Promise.all(
+        files.map(async (entry) => {
+          const filePath = path.join(targetPath, entry.name);
+          let fileStat: fs.Stats;
+          try {
+            fileStat = await nonAsarFs.promises.lstat(filePath);
+          } catch {
+            return null;
+          }
+          if (fileStat.isSymbolicLink() || (fileStat.mode & 0o200) !== 0) return null;
+          return { filePath, mode: fileStat.mode };
+        }),
+      )
+    ).filter((item): item is { filePath: string; mode: number } => item !== null);
+    if (fileTargets.length > 0) {
+      if ((await checkExpectedRealPath(targetPath, expectedRealPath)) !== "ok") return;
+      await Promise.all(
+        fileTargets.map(async ({ filePath, mode }) => {
+          try {
+            await nonAsarFs.promises.chmod(filePath, mode | 0o700);
+          } catch {
+            // Best effort. The following rm will surface any remaining failure.
+          }
+        }),
+      );
+    }
+  }
+
+  await Promise.all(
+    dirs.map((entry) =>
+      makeTreeWritableForRemoval(
+        path.join(targetPath, entry.name),
+        expectedRealPath ? path.join(expectedRealPath, entry.name) : undefined,
+      ),
+    ),
+  );
 }
 
 /** Each attempt's child already retries a held file for ~9 s (see removeTreeOffProcess). */
@@ -90,19 +176,11 @@ export async function removeWorktreeDirectoryWithRecovery(
     } catch (error) {
       if (!isInUseError(error) || attempt >= WORKTREE_REMOVE_ATTEMPTS) throw error;
       if (isPermissionError(error)) {
-        if (expectedRealPath) {
-          let real: string;
-          try {
-            real = nonAsarFs.realpathSync.native(targetPath);
-          } catch (realError) {
-            if ((realError as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
-            throw realError;
-          }
-          if (real !== expectedRealPath) {
-            throw Object.assign(new Error(`Could not remove ${targetPath}: The folder moved after it was checked.`), { code: "ECHANGED" });
-          }
+        const state = await checkExpectedRealPath(targetPath, expectedRealPath);
+        if (state === "missing") return;
+        if (state === "ok") {
+          await makeTreeWritableForRemoval(targetPath, expectedRealPath);
         }
-        await makeTreeWritableForRemoval(targetPath);
       }
       if (attempt > 1 || !isPermissionError(error)) {
         await new Promise((resolve) => setTimeout(resolve, WORKTREE_REMOVE_RETRY_MS));

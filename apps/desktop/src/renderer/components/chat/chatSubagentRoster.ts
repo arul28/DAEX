@@ -22,7 +22,12 @@ import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { isBackgroundShellCommand } from "../../../shared/chatSubagents";
 import { paneRowChildSessionId, resolveSubagentDisplayStatus, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
 import { useChatMachineLanes, useChatRuntimeScope } from "./ChatRuntimeScope";
-import { resolveEffectiveLead, useOptimisticLeadVersion, type LeadCrossMachineSlice } from "../leads/leadApi";
+import {
+  resolveEffectiveLead,
+  useActiveTabBoundMachineSlice,
+  useOptimisticLeadVersion,
+  type LeadCrossMachineSlice,
+} from "../leads/leadApi";
 
 /**
  * What the actions pane reads about a chat's child chats from the sessions of
@@ -93,6 +98,7 @@ function sameChildChat(left: ChildChat | undefined, right: ChildChat): boolean {
     && left.session.lastActivityAt === right.session.lastActivityAt
     && (left.session.statusNote ?? null) === (right.session.statusNote ?? null)
     && (left.machineId ?? null) === (right.machineId ?? null)
+    && (left.machineName ?? null) === (right.machineName ?? null)
     && (left.binding?.key ?? null) === (right.binding?.key ?? null);
 }
 
@@ -197,18 +203,35 @@ export function buildChatChildRoster(
   }
   // For DAEX Leads, also scan `crossMachineLanesByMachineId` (store read only,
   // zero polling) so cross-machine and DAEX Cloud managed lanes appear right
-  // inside Chat Actions -> Managing.
-  if (options?.isLead && options.crossMachineSlices) {
+  // inside Chat Actions -> Managing. Never re-scan the Lead's own machine
+  // slice or sessions already present locally, or a pulled-up same-lane child
+  // would be misclassified as cross-machine.
+  const localBindingKey = options?.localBinding?.key ?? null;
+  const isOwnSlice = (slice: LeadCrossMachineSlice): boolean => {
+    if (localBindingKey && slice.binding?.key && slice.binding.key === localBindingKey) return true;
+    return slice.sessions.some((session) => session.id === id || savedTerminalAddress(session.id)?.sessionId === id);
+  };
+  if (hasCrossMachine && options?.crossMachineSlices) {
+    const localSessionIds = new Set<string>();
+    for (const session of safeSessions) {
+      localSessionIds.add(session.id);
+      const rawId = savedTerminalAddress(session.id)?.sessionId;
+      if (rawId) localSessionIds.add(rawId);
+    }
     const crossMatches: ChildChat[] = [];
     for (const slice of Object.values(options.crossMachineSlices)) {
+      if (isOwnSlice(slice)) continue;
       const sliceLaneById = new Map<string, LaneSummary>();
       for (const lane of slice.lanes) sliceLaneById.set(lane.id, lane);
       for (const session of slice.sessions) {
-        if (session.id === id || session.archivedAt || byId.has(session.id)) continue;
+        if (session.id === id || session.archivedAt || byId.has(session.id) || localSessionIds.has(session.id)) continue;
+        const rawId = savedTerminalAddress(session.id)?.sessionId;
+        if (rawId && (byId.has(rawId) || localSessionIds.has(rawId))) continue;
         if (session.spawnKind !== "subagent") continue;
         if (unwrapParentSessionId(session.orchestrationParentSessionId) !== id) continue;
         const child = toChild(session, slice, sliceLaneById);
         byId.set(session.id, child);
+        if (rawId && !byId.has(rawId)) byId.set(rawId, child);
         crossMatches.push(child);
       }
     }
@@ -227,12 +250,39 @@ export function buildChatChildRoster(
       const rawId = savedTerminalAddress(session.id)?.sessionId;
       if (rawId && !sessionById.has(rawId)) sessionById.set(rawId, session);
     }
+    const missingNamedIds: string[] = [];
     for (const namedId of namedChildIds) {
       const session = sessionById.get(namedId);
-      if (!session) continue;
+      if (!session) {
+        if (!byId.has(namedId)) missingNamedIds.push(namedId);
+        continue;
+      }
       const child = byId.get(session.id) ?? byId.get(namedId) ?? toChild(session);
       if (!byId.has(namedId)) byId.set(namedId, child);
       if (!byId.has(session.id)) byId.set(session.id, child);
+    }
+    if (missingNamedIds.length > 0 && options?.isLead && options.crossMachineSlices) {
+      const missingSet = new Set(missingNamedIds);
+      for (const slice of Object.values(options.crossMachineSlices)) {
+        if (isOwnSlice(slice)) continue;
+        let sliceLaneById: Map<string, LaneSummary> | null = null;
+        for (const session of slice.sessions) {
+          const rawId = savedTerminalAddress(session.id)?.sessionId;
+          const matchedId = missingSet.has(session.id)
+            ? session.id
+            : rawId && missingSet.has(rawId)
+              ? rawId
+              : null;
+          if (!matchedId || byId.has(matchedId)) continue;
+          if (!sliceLaneById) {
+            sliceLaneById = new Map<string, LaneSummary>();
+            for (const lane of slice.lanes) sliceLaneById.set(lane.id, lane);
+          }
+          const child = byId.get(session.id) ?? toChild(session, slice, sliceLaneById);
+          byId.set(matchedId, child);
+          if (!byId.has(session.id)) byId.set(session.id, child);
+        }
+      }
     }
   }
   if (byId.size === 0) return EMPTY_ROSTER;
@@ -283,6 +333,7 @@ function filedSubagentRow(child: ChildChat): ChatSubagentSnapshot {
     background: false,
     taskType: "subagent",
     spawnKind: "subagent",
+    ...(child.machineName ? { childMachineName: child.machineName } : {}),
   };
 }
 
@@ -318,6 +369,23 @@ export function useChatChildRoster(
   // Subscribe to cross-machine slices ONLY when this chat is a Lead so ordinary
   // chats pay zero subscription cost.
   const crossMachineSlices = useRootAppStore((state) => (parentIsLead ? state.crossMachineLanesByMachineId : null));
+  // `crossMachineLanesByMachineId` excludes the active tab's bound machine.
+  // When viewing a remote/Cloud Lead (`!scope.isActiveBinding`), include the
+  // active tab's bound machine as a foreign slice so children running there
+  // stay visible in Managing.
+  const boundSlice = useActiveTabBoundMachineSlice(parentIsLead && !scope.isActiveBinding);
+  const effectiveCrossMachineSlices = useMemo<Readonly<Record<string, LeadCrossMachineSlice>> | null>(() => {
+    if (!parentIsLead) return null;
+    if (!boundSlice) return crossMachineSlices;
+    const boundKey = boundSlice.binding?.key ?? null;
+    if (boundKey && crossMachineSlices && Object.values(crossMachineSlices).some((slice) => slice.binding?.key === boundKey)) {
+      return crossMachineSlices;
+    }
+    return {
+      ...(crossMachineSlices ?? {}),
+      [`__bound__:${boundSlice.machineId}`]: boundSlice,
+    };
+  }, [boundSlice, crossMachineSlices, parentIsLead]);
   const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
   const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
   const targetPin: OpenProjectBinding | null = scope.binding;
@@ -394,9 +462,9 @@ export function useChatChildRoster(
         isLead: parentIsLead,
         localLanes,
         localBinding: targetPin,
-        crossMachineSlices,
+        crossMachineSlices: effectiveCrossMachineSlices,
       }),
-      [crossMachineSlices, localLanes, namedChildIds, parentId, parentIsLead, parentLaneId, sessions, targetPin],
+      [effectiveCrossMachineSlices, localLanes, namedChildIds, parentId, parentIsLead, parentLaneId, sessions, targetPin],
     ),
     sameRoster,
   );
@@ -406,14 +474,24 @@ export function useChatChildRoster(
       const namedId = paneRowChildSessionId(snapshot);
       if (!namedId) return snapshot;
       const matched = roster.byId.get(namedId);
-      if (!matched || matched.session.id === namedId) return snapshot;
+      if (!matched) return snapshot;
+      const needsIdRemap = matched.session.id !== namedId;
+      const needsMachineName = Boolean(matched.machineName && !snapshot.childMachineName);
+      if (!needsIdRemap && !needsMachineName) return snapshot;
       // Transcript names the raw CLI id while the sleeping computer only has
       // its saved copy id: point the row at the saved copy so clicking opens it.
+      // Cross-machine rows also carry `childMachineName` so a resting Cloud Lead
+      // does not mark live children on other machines as paused.
       return {
         ...snapshot,
-        taskId: `chat:${matched.session.id}`,
-        childSessionId: matched.session.id,
-        agentId: matched.session.id,
+        ...(needsIdRemap
+          ? {
+              taskId: `chat:${matched.session.id}`,
+              childSessionId: matched.session.id,
+              agentId: matched.session.id,
+            }
+          : {}),
+        ...(needsMachineName ? { childMachineName: matched.machineName! } : {}),
       };
     });
     const missing = [...roster.filed, ...roster.managed].filter((child) => {

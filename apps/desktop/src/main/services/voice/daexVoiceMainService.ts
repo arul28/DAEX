@@ -54,6 +54,9 @@ const HTTP_TIMEOUT_MS = 15_000;
 // Managed `/voice/session` makes two sequential 15s upstream calls to Google
 // plus D1 admission/ownership writes, so give it headroom above 2x15s.
 const MANAGED_MINT_TIMEOUT_MS = 35_000;
+// Managed `/voice/revoke` waits up to 15s for Google's upstream DELETE plus D1
+// persistence; match Web (20s) and iOS (20s) so tail latency does not abort early.
+const MANAGED_REVOKE_TIMEOUT_MS = 20_000;
 const USAGE_REPORT_RETRY_DELAYS_MS = [500, 1_500] as const;
 const STATUS_CACHE_TTL_MS = 30_000;
 /** How long a sign-out waits for a live call to hang up and report its usage. */
@@ -794,7 +797,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       try {
         const res = await fetchFn(
           `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
-          { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000), redirect: "manual" },
+          { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS), redirect: "manual" },
         );
         if (!res.ok && res.status !== 404) {
           deps.logger.warn("daex_voice.revoke_failed", { source: "byo", status: res.status });
@@ -812,12 +815,26 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         "revoke",
         interactionId,
         { interactionId, authToken: args.authToken },
-        { timeoutMs: 5_000, acceptNotFound: true },
+        { timeoutMs: MANAGED_REVOKE_TIMEOUT_MS, acceptNotFound: true },
       );
       if (result.ok) return;
-      if (result.kind === "skipped") deps.logger.warn("daex_voice.revoke_skipped");
-      else if (result.kind === "http") deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: result.status, attempt: result.attempt });
-      else deps.logger.warn("daex_voice.revoke_failed", { source: "daex", error: result.error, attempt: result.attempt });
+      if (result.kind === "skipped") {
+        deps.logger.warn("daex_voice.revoke_skipped");
+      } else if (result.kind === "http") {
+        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: result.status, attempt: result.attempt });
+        captureProblem("daex_voice_revoke_failed", {
+          level: "warning",
+          fingerprint: ["daex_voice", "revoke_failed", String(result.status)],
+          tags: { area: "daex_voice", source: "daex", status: String(result.status) },
+        });
+      } else {
+        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", error: result.error, attempt: result.attempt });
+        captureProblem("daex_voice_revoke_failed", {
+          level: "warning",
+          fingerprint: ["daex_voice", "revoke_failed", "network"],
+          tags: { area: "daex_voice", source: "daex", kind: "network" },
+        });
+      }
     } finally {
       finishIncludedCallStep(interactionId, "revoked");
     }

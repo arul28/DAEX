@@ -5,6 +5,7 @@ import {
   createCtoMemoryService,
   createCtoStateService,
   createLogger,
+  createScheduledWorkDb,
   createService,
   flushAllQueuedTranscriptWrites,
   fs,
@@ -228,6 +229,71 @@ describe("durable chat metadata and transcript continuity", () => {
       "agent_chat.transcript_tail_healed",
       { path: path.resolve(transcriptFile), priorSize: Buffer.byteLength(`${JSON.stringify(prefix)}\n${fragment}`) },
     );
+  });
+});
+
+describe("DAEX Cloud computers a chat borrowed", () => {
+  it("releases what an ended chat, side chat or lane borrowed, and never what a moved chat did", async () => {
+    const ended: Array<{ sessionId: string; ended: string }> = [];
+    const { db } = createScheduledWorkDb();
+    const { service, sessionService } = createService({
+      db,
+      cloudRunnerChats: {
+        ended: (event: { sessionIds: readonly string[]; ended: string }) =>
+          ended.push(...event.sessionIds.map((sessionId) => ({ sessionId, ended: event.ended }))),
+        reopened: () => {},
+        moved: () => {},
+      },
+    });
+    const create = async () => (await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" })).id;
+    const moveAway = (sessionId: string, state: string) => db.setJson(`agent-chat-cross-machine-move:v1:${sessionId}`, {
+      record: { handoffId: `handoff-${state}`, state, targetMachineKey: "mk_dest", targetMachineName: "Mac Studio", targetSessionId: "dest-chat" },
+      request: { targetMachineKey: "mk_dest" },
+    });
+
+    const normal = await create();
+    await service.deleteSession({ sessionId: normal });
+    const moved = await create();
+    moveAway(moved, "continued");
+    await service.deleteSession({ sessionId: moved });
+    // A Lead deleted without its threads still gives back its own; a chat a scout takes over hands it on.
+    const lead = await create();
+    await service.deleteSession({ sessionId: lead, keepSubagents: true });
+    const adopted = await create();
+    await service.deleteSession({ sessionId: adopted, keepSubagents: true, keepCloudRunners: true });
+    expect(ended).toEqual([normal, lead].map((sessionId) => ({ sessionId, ended: "deleted" })));
+
+    const parent = await create();
+    const side = await create();
+    await service.dispose({ sessionId: side });
+    writePersistedChatState(side, { ...(readPersistedChatState(side) ?? {}), sideChatParentSessionId: parent });
+    ended.length = 0;
+    await service.endSideChat({ sessionId: side });
+    expect(ended).toEqual([{ sessionId: side, ended: "deleted" }]);
+
+    // A lane: its open and archived chats and its CLIs, read before their rows go.
+    const archived = await create();
+    await service.archiveSession({ sessionId: archived });
+    const movedInLane = await create();
+    moveAway(movedInLane, "sending");
+    sessionService.create({
+      sessionId: "cli-in-lane",
+      laneId: "lane-1",
+      ptyId: null,
+      tracked: true,
+      title: "Claude Code",
+      startedAt: new Date().toISOString(),
+      transcriptPath: "",
+      toolType: "claude",
+    });
+    ended.length = 0;
+    const release = service.prepareCloudRunnerRelease("lane-1", "deleted");
+    expect(ended).toEqual([]);
+    release();
+    const releasedIds = ended.map((event) => event.sessionId);
+    expect(releasedIds).toEqual(expect.arrayContaining([parent, archived, "cli-in-lane"]));
+    expect(releasedIds).not.toContain(movedInLane);
+    await service.disposeAll();
   });
 });
 

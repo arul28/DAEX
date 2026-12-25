@@ -346,7 +346,7 @@ struct CloudLaneStateLines: View {
     }
     .sheet(isPresented: $statusSheetOpen) {
       if let fleetKey {
-        CloudLaneStatusSheet(fleetKey: fleetKey, displayName: scout?.name)
+        CloudLaneStatusSheet(subject: .lane(fleetKey: fleetKey), displayName: scout?.name)
       }
     }
   }

@@ -89,13 +89,18 @@ extension SyncService {
       return isCloudFleetKey(key) ? key : nil
     }
     let deletedThreadIds = Set(threads.compactMap { cloudSessionRest(for: $0) == .deleted ? $0.id : nil })
+    let borrowedByLead = cloudBorrowedInstances(deletingChats: [lead.id], keepsSubagents: true)
+    let ownIds = Set(borrowedByLead.map(\.id))
+    let borrowedByAll = cloudBorrowedInstances(deletingChats: Set(threads.map(\.id) + [lead.id]))
     return WorkLeadDeletePlan(
       lead: lead,
       threads: threads,
       threadCount: count,
       cloudCount: Set(cloudKeys).count,
       leadComputerGone: cloudSessionRest(for: lead) == .deleted,
-      deletedThreadIds: deletedThreadIds
+      deletedThreadIds: deletedThreadIds,
+      borrowedByLead: borrowedByLead,
+      borrowedByThreads: borrowedByAll.filter { !ownIds.contains($0.id) }
     )
   }
 
@@ -201,6 +206,10 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
   /// Managed threads whose own DAEX Cloud computer is already deleted (saved
   /// copies only): deleting threads permanently destroys these copies.
   var deletedThreadIds: Set<String> = []
+  /// The DAEX Cloud computers it borrowed itself: they go either way.
+  var borrowedByLead: [CloudServerInstance] = []
+  /// Those its threads borrowed: they go only with the threads.
+  var borrowedByThreads: [CloudServerInstance] = []
 
   var deletedThreadCount: Int { deletedThreadIds.count }
 
@@ -215,19 +224,28 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
 
   var message: String {
     if leadComputerGone {
-      return "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
+      let base = "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
+      return cloudPrependingBorrowedDelete(borrowedByLead + borrowedByThreads, subject: .chats, to: base)
     }
     var line = "This Lead manages \(threadCount) thread\(threadCount == 1 ? "" : "s")"
     if cloudCount > 0 {
       line += " (including \(cloudCount) Cloud computer\(cloudCount == 1 ? "" : "s"))"
     }
-    if deletedThreadCount > 0 {
-      let savedNote = deletedThreadCount == 1
+    let borrowed = cloudBorrowedLeadDeleteSentence(lead: borrowedByLead, threads: borrowedByThreads)
+    let savedNote: String? = deletedThreadCount > 0
+      ? (deletedThreadCount == 1
         ? "1 thread is a saved copy from a deleted \(Brand.cloudName) computer — deleting threads permanently deletes that saved copy and can’t be undone."
-        : "\(deletedThreadCount) threads are saved copies from deleted \(Brand.cloudName) computers — deleting threads permanently deletes those saved copies and can’t be undone."
-      return line + ". " + savedNote + " Lanes and live computers stay either way."
+        : "\(deletedThreadCount) threads are saved copies from deleted \(Brand.cloudName) computers — deleting threads permanently deletes those saved copies and can’t be undone.")
+      : nil
+    let stayComputers: String
+    switch (borrowed != nil, savedNote != nil) {
+    case (false, false): stayComputers = "computers"
+    case (false, true): stayComputers = "live computers"
+    case (true, false): stayComputers = "their own computers"
+    case (true, true): stayComputers = "their own live computers"
     }
-    return line + ". Lanes and computers stay either way."
+    let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way."].compactMap { $0 }
+    return parts.joined(separator: " ")
   }
 }
 

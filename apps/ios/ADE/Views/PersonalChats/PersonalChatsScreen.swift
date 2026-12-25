@@ -240,6 +240,7 @@ struct PersonalChatsList: View, Equatable {
   @State private var dismiss = SteadyDismiss()
   @FocusState private var scoutSearchFocused: Bool
   @State private var actionError: String?
+  @State private var deleteBorrowedConfirmRow: PersonalChatsModel.Row?
 
   static func == (lhs: PersonalChatsList, rhs: PersonalChatsList) -> Bool {
     lhs.inputs == rhs.inputs && lhs.sync === rhs.sync && lhs.fleet === rhs.fleet
@@ -337,6 +338,23 @@ struct PersonalChatsList: View, Equatable {
           .padding(16)
           .transition(.move(edge: .bottom).combined(with: .opacity))
       }
+    }
+    .alert(
+      "Delete this chat?",
+      isPresented: Binding(
+        get: { deleteBorrowedConfirmRow != nil },
+        set: { if !$0 { deleteBorrowedConfirmRow = nil } }
+      ),
+      presenting: deleteBorrowedConfirmRow
+    ) { row in
+      Button("Cancel", role: .cancel) { deleteBorrowedConfirmRow = nil }
+      Button("Delete", role: .destructive) {
+        deleteBorrowedConfirmRow = nil
+        Task { await perform(.delete, on: row) }
+      }
+    } message: { row in
+      let borrowed = borrowedComputers(row.entry)
+      Text(cloudBorrowedDeleteSentence(borrowed, subject: .chat) ?? "")
     }
   }
 
@@ -559,7 +577,11 @@ struct PersonalChatsList: View, Equatable {
         .disabled(!actions.contains(.unarchive))
       }
       Button(role: .destructive) {
-        Task { await perform(.delete, on: row) }
+        if !borrowedComputers(entry).isEmpty {
+          deleteBorrowedConfirmRow = row
+        } else {
+          Task { await perform(.delete, on: row) }
+        }
       } label: {
         Label("Delete", systemImage: "trash")
       }
@@ -606,6 +628,12 @@ struct PersonalChatsList: View, Equatable {
     }
     .padding(.horizontal, ScoutsRailStyle.inset)
     .padding(.vertical, 8)
+  }
+
+  /// The cloud computers that go when this chat is deleted. The row names its
+  /// side chat itself: another machine's quick chats aren't in the phone's lists.
+  private func borrowedComputers(_ entry: PersonalChatRowEntry) -> [CloudServerInstance] {
+    sync.cloudBorrowedInstances(deletingChats: Set([entry.summary.sessionId, entry.summary.sideChatSessionId].compactMap { $0 }))
   }
 
   @MainActor

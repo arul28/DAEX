@@ -22,8 +22,13 @@ import {
   type ChatDeviceSources,
   type DeviceKind,
 } from "../../desktop/src/shared/types/deviceSources";
-import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { CLOUD_MAC_NAME } from "../../desktop/src/shared/cloudMac";
+import {
+  adeCloudComputerOs,
+  cloudRunnerSameOsRefusal,
+  isAdeCloudComputer,
+  isAdeCloudMac,
+} from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, type CloudComputerOs } from "../../desktop/src/shared/cloudMac";
 import { DEVICE_PICK_KINDS, isDevicePickKind } from "../../desktop/src/shared/devicePicks";
 import {
   CLOUD_COMPUTER_LIST_BUDGET_MS,
@@ -824,30 +829,37 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null, prov
   const [{ rows: cloudRows, note: cloudNote }, [here, ...there]] = await Promise.all([cloud, Promise.all([hereProbe, ...machineProbes])]);
   if (cloudNote) notes.push(cloudNote);
   const runnerCloudRows: DeviceEntry[] = [];
-  if (!underRemoteMcp() && !isAdeCloudComputer() && (roster.cloudKeys !== null || roster.cloudCanRun.length > 0)) {
-    const macOffered = roster.cloudCanRun.includes("Mac");
-    const runnerKinds: Array<{ id: string; kind: DeviceKind; what: string; runnerOs?: "linux" | "mac" }> = [
-      { id: formatDeviceId({ kind: "app", source: { kind: "cloud" } }), kind: "app", what: `${BRAND.CLOUD_NAME} runner · App Control (${macOffered ? "Linux or Mac" : "Linux"}; --os/--size)` },
-      { id: formatDeviceId({ kind: "screen", source: { kind: "cloud" } }), kind: "screen", what: `${BRAND.CLOUD_NAME} runner · Screen (${macOffered ? "Linux Desktop or Mac" : "Linux Desktop"}; --os/--size)` },
-      { id: formatDeviceId({ kind: "android", source: { kind: "cloud" } }), kind: "android", what: `${BRAND.CLOUD_NAME} runner · Android emulator (Linux Large/X-Large)` },
-      ...(macOffered
-        ? [{ id: `${formatDeviceId({ kind: "ios", source: { kind: "cloud" } })} --os mac`, kind: "ios" as const, what: `${BRAND.CLOUD_NAME} Mac runner · Xcode & iOS simulator`, runnerOs: "mac" as const }]
-        : []),
-    ];
-    for (const entry of runnerKinds) {
-      if (only && only !== entry.kind) continue;
+  const hostCloudOs = adeCloudComputerOs();
+  const canBorrowLinux = canBorrowCloudRunnerOs("linux", hostCloudOs);
+  const canBorrowMac = roster.cloudCanRun.includes("Mac") && canBorrowCloudRunnerOs("mac", hostCloudOs);
+  if (!underRemoteMcp() && (canBorrowLinux || canBorrowMac) && (roster.cloudKeys !== null || roster.cloudCanRun.length > 0)) {
+    const addRunnerRow = (kind: DeviceKind, what: string, runnerOs?: CloudComputerOs): void => {
+      if (only && only !== kind) return;
+      const id = formatDeviceId({ kind, source: { kind: "cloud" } });
       runnerCloudRows.push({
-        id: entry.id,
-        kind: entry.kind,
-        what: entry.what,
+        id: runnerOs === "mac" ? `${id} --os mac` : id,
+        kind,
+        what: `${BRAND.CLOUD_NAME} ${what}`,
         source: "cloud",
-        ...(entry.runnerOs ? { runnerOs: entry.runnerOs } : {}),
+        ...(runnerOs ? { runnerOs } : {}),
         machine: BRAND.CLOUD_NAME,
         machineKey: null,
         state: "on demand",
         needs: null,
       });
+    };
+    if (canBorrowLinux && canBorrowMac) {
+      addRunnerRow("app", "runner · App Control (Linux or Mac; --os/--size)");
+      addRunnerRow("screen", "runner · Screen (Linux Desktop or Mac; --os/--size)");
+    } else if (canBorrowMac) {
+      addRunnerRow("app", "Mac runner · App Control", "mac");
+      addRunnerRow("screen", "Mac runner · Screen", "mac");
+    } else {
+      addRunnerRow("app", "runner · App Control (Linux; --size)", "linux");
+      addRunnerRow("screen", "runner · Screen (Linux Desktop; --size)", "linux");
     }
+    if (canBorrowLinux) addRunnerRow("android", "runner · Android emulator (Linux Large/X-Large)", "linux");
+    if (canBorrowMac) addRunnerRow("ios", "Mac runner · Xcode & iOS simulator", "mac");
   }
   const chosen = await choicePromise;
   const devices = [...here!.rows, ...there.flatMap((entry) => entry.rows), ...cloudRows, ...runnerCloudRows].map((row) => {
@@ -1000,10 +1012,12 @@ async function useDevice(
       const text = `This chat's iPhone is the ${BRAND.CLOUD_NAME} iPhone from now on: later simulator commands drive it with no other flag and spend your ${BRAND.CLOUD_NAME} credits while it runs.${minutes}${able ? ` ${able}` : ""} daex devices use ios@here brings it back.`;
       return { value: { ok: true, id, sources, note: text }, text };
     }
-    if (isAdeCloudComputer()) {
-      throw new CliUsageError(`This chat already runs on ${BRAND.CLOUD_NAME}. Use daex devices use ${kind}@here to use this computer.`);
-    }
     const { os, size } = spec;
+    const refusal = cloudRunnerSameOsRefusal(os);
+    if (refusal) {
+      const orBorrow = kind === "app" || kind === "screen" ? `, or pass ${refusal.borrowOther}` : "";
+      throw new CliUsageError(`${refusal.sentence} Use ${BRAND.CLI} devices use ${kind}@here for this computer${orBorrow}.`);
+    }
     const sources = await chatDeviceAction(single, "setDeviceSource", {
       kind,
       source: { kind: "cloud", os, ...(size ? { size } : {}) },
@@ -1078,8 +1092,11 @@ async function currentDevices(options: GlobalOptions): Promise<{ value: JsonObje
     }),
     "This chat's devices",
   );
-  const cloudHint = isAdeCloudMac() ? "" : `, or <kind>@cloud [--os linux|mac] [--size <size>] for ${BRAND.CLOUD_NAME}`;
-  return { value: { chat: owner.chat, sources }, text: `${table}\nChange one: daex devices use <kind>@<machine|here>${cloudHint}.\n` };
+  const hostCloudOs = adeCloudComputerOs();
+  let cloudHint = `<kind>@cloud [--os linux|mac] [--size <size>] for ${BRAND.CLOUD_NAME}`;
+  if (hostCloudOs === "mac") cloudHint = `<kind>@cloud [--size <size>] for a ${BRAND.CLOUD_NAME} Linux runner`;
+  if (hostCloudOs === "linux") cloudHint = `<kind>@cloud --os mac (or ios@cloud) for ${BRAND.CLOUD_NAME}`;
+  return { value: { chat: owner.chat, sources }, text: `${table}\nChange one: daex devices use <kind>@<machine|here>, or ${cloudHint}.\n` };
 }
 
 export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: string; exitCode: number }> {

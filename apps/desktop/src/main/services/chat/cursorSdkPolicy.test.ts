@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  allowCursorCall,
   allowCursorHook,
   buildCursorSdkLocalRunOptions,
   cursorProjectSlugForPath,
@@ -111,6 +112,15 @@ describe("Cursor SDK policy", () => {
     expect(decide("agent", "write", { path: "src/b.ts" }, allowedWrite).decision).toBe("allow");
   });
 
+  // Cursor keeps one shell open and no hook says where an earlier `cd` left it, so the answer sets the folder.
+  it("runs a read-only chat's command in the folder that it was judged in", () => {
+    const answer = (cursorModeId: string, toolInput: Record<string, unknown>) =>
+      allowCursorCall(summarizeCursorHook({ toolName: "shell", toolInput }, LANE), resolveCursorSdkPolicy({ cursorModeId }));
+    expect(answer("plan", { command: "git status", cwd: "" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE) } });
+    expect(answer("ask", { command: "git status", cwd: "src" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE, "src") } });
+    expect(answer("agent", { command: "git status" })).toEqual({ permission: "allow" });
+  });
+
   it("formats hook decisions for Cursor hooks", () => {
     expect(allowCursorHook()).toEqual({ permission: "allow" });
     expect(denyCursorHook("nope")).toEqual({
@@ -138,6 +148,10 @@ describe("Cursor SDK policy", () => {
     // A plan still reads: a command that only reads runs, any other is refused.
     ["plan", "shell", { command: "ade linear issue ADE-296 --text" }, "allow", null],
     ["ask", "shell", { command: "git log --oneline -5" }, "allow", null],
+    // The folder that the call names is part of what it reads.
+    ["plan", "shell", { command: "cat local.secret.yaml", cwd: ".ade" }, "deny", null],
+    ["plan", "shell", { command: "git log -3", cwd: "src" }, "allow", null],
+    ["plan", "shell", { command: "git log -3", cwd: "~/other" }, "deny", null],
     ["plan", "shell", { command: "ade linear comment ADE-296 done" }, "deny", "read-only"],
     ["plan", "shell", { command: "git log && rm -rf src" }, "deny", "read-only"],
     ["plan", "webFetch", { url: "https://example.com" }, "allow", null],

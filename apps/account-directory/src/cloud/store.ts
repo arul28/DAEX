@@ -1151,11 +1151,15 @@ export function statusGuard(computer: Pick<ComputerRow, "instance_id" | "status"
  * provider bills ADE: a stretch that closes (a stop, a delete) rounds up to
  * the next minute, and one that only settles part of itself (a restart at a
  * rate change or a period's turn, `partial`) charges the whole minutes so far
- * and leaves the rest open. Every other computer is charged to the ms.
+ * and leaves the rest open. Every other computer is charged to the ms. One
+ * whose delete waits is never charged past that delete's moment, whoever closes
+ * the stretch: one that finished its start after it is charged nothing.
  */
-export function stretchChargeEnd(computer: Pick<ComputerRow, "awake_since" | "provider">, upTo: number, partial: boolean): number {
+export function stretchChargeEnd(computer: Pick<ComputerRow, "awake_since" | "provider" | "mac_delete_after_save_at">, upTo: number, partial: boolean): number {
   const start = computer.awake_since;
-  if (start == null || computer.provider !== "nomac" || upTo <= start) return upTo;
+  if (start == null || upTo <= start) return upTo;
+  if (computer.mac_delete_after_save_at != null) upTo = Math.min(upTo, Math.max(start, computer.mac_delete_after_save_at));
+  if (computer.provider !== "nomac") return upTo;
   const minutes = (upTo - start) / 60_000;
   return start + (partial ? Math.floor(minutes) : Math.ceil(minutes)) * 60_000;
 }
@@ -1288,16 +1292,21 @@ export function freeWakeStatements(env: CloudDb, computer: ComputerRow, closedAt
     `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds, ...window.binds));
 }
 
+/** How long an owed delete's free time may run before the meter would start again: never in practice (it is reported long before). */
+const DELETE_OWED_FREE_MS = 365 * 86_400_000;
+
 /**
  * A computer whose delete the person asked for but the provider refused (a
  * launch's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
- * the reconcile agree. Empty when nothing is metered.
+ * the reconcile agree. Empty when nothing is metered: a stretch one still
+ * starting opens later charges nothing (`stretchChargeEnd`).
  */
-export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number, until: number): D1PreparedStatement[] {
+export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number): D1PreparedStatement[] {
   if (computer.awake_since == null) return [];
+  const until = at + DELETE_OWED_FREE_MS;
   const guard = statusGuard(computer);
   const statements = [
     ...settleStatements(env, computer, at, guard),
@@ -1313,7 +1322,7 @@ export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, a
 }
 
 /** What the computer's open stretch has used up to `now`, in milli (0 while nothing is open). */
-export function liveMilli(computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider">, now: number): number {
+export function liveMilli(computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider" | "mac_delete_after_save_at">, now: number): number {
   // A running Mac counts its minute so far as whole, as its stop will charge it.
   return computer.awake_since == null ? 0 : hoursMilliFor(stretchChargeEnd(computer, now, false) - computer.awake_since, computer.multiplier_milli);
 }
@@ -1468,6 +1477,17 @@ export const LAUNCH_COMPUTER_DELETED = "This launch's DAEX Cloud computer was de
 /** The same ending as rows saved before the rename hold it; compare stored errors with both. */
 export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer was deleted before it finished. Retry makes a new one.";
 
+/**
+ * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.
+ * Not a Retry in flight ('retrying'): that launch is getting a new computer.
+ */
+export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number): D1PreparedStatement {
+  return env.DB.prepare(`
+    update cloud_launches set state = 'failed', error = ?, updated_at = ?
+    where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
+  `).bind(LAUNCH_COMPUTER_DELETED, now, instanceId);
+}
+
 /** Settles an open stretch and marks the computer deleted, for after the provider's delete. */
 export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement[] {
   // Guarded: two deletes of one computer charge its last stretch once. A free
@@ -1490,12 +1510,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
   statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
-  // Its unfinished launch ends too, or the web and phone list it as running for good.
-  // Not a Retry in flight ('retrying'): that launch is getting a new computer.
-  statements.push(env.DB.prepare(`
-    update cloud_launches set state = 'failed', error = ?, updated_at = ?
-    where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
-  `).bind(LAUNCH_COMPUTER_DELETED, now, computer.instance_id));
+  statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now));
   return statements;
 }
 

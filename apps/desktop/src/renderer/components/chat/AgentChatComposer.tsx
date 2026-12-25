@@ -64,6 +64,7 @@ import {
   stopModeStopsChildren,
 } from "../../../shared/chatStopModes";
 import { CLOUD_LANE_LABELS, type CloudLaneProvider } from "../../../shared/cloudLanes";
+import type { CloudComputerOs } from "../../../shared/cloudMac";
 import {
   buildChatContextAttachmentPrompt,
   chatContextAttachmentKey,
@@ -2655,6 +2656,7 @@ function AgentChatComposerImpl({
   attachmentDraftIds,
   annotationHandlers,
   composerMachineBinding = null,
+  hostCloudOs = null,
   holdFilesOnDevice = false,
   holdFilesMaxBytes,
   composerMachineLabel = null,
@@ -3145,6 +3147,8 @@ function AgentChatComposerImpl({
    */
   onSearchMentions?: (query: string) => Promise<ChatMentionSuggestion[]>;
   onSearchPullRequests?: (query: string) => Promise<ComposerPrSuggestion[]>;
+  /** When this chat runs on a DAEX Cloud computer, its OS so `@DAEX Cloud` offers only the other OS. */
+  hostCloudOs?: CloudComputerOs | null;
   onExecutionModeChange?: (mode: AgentChatExecutionMode) => void;
   onInteractionModeChange?: (mode: AgentChatInteractionMode) => void;
   onClaudeModeChange?: (mode: AgentChatClaudePermissionMode) => void;
@@ -3912,7 +3916,7 @@ function AgentChatComposerImpl({
   const cloudAccountForMention = useCloudAccount(
     Boolean(cloudEnabledForMention && (cloudChipEdit || commandMenuTrigger?.type === "at" || hasCloudChipInDraft)),
   );
-  const cloudChipInfo = useMemo(() => composerCloudInfo(cloudAccountForMention), [cloudAccountForMention]);
+  const cloudChipInfo = useMemo(() => composerCloudInfo(cloudAccountForMention, hostCloudOs), [cloudAccountForMention, hostCloudOs]);
   const cloudChipInfoRef = useRef(cloudChipInfo);
   cloudChipInfoRef.current = cloudChipInfo;
   useEffect(() => {
@@ -9089,9 +9093,9 @@ function AgentChatComposerImpl({
         restoreTextareaCaret(next.caret);
       }
     } else if (item.type === "cloud" && commandMenuTrigger) {
-      const mention = initialCloudMention();
-      const token = formatCloudMentionToken(mention);
       const info = cloudChipInfoRef.current;
+      const mention = initialCloudMention(info);
+      const token = formatCloudMentionToken(mention);
       if (useRichComposer) {
         const chip = createCloudChipNode(mention, info);
         if (replaceRichTriggerWith({ node: chip, triggerLabel: BRAND.CLOUD_NAME })) {
@@ -10618,13 +10622,19 @@ function AgentChatComposerImpl({
       modelsLoading={modelMentionsLoading}
       modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
-      cloudOption={cloudEnabledForMention ? { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" } : null}
+      cloudOption={cloudEnabledForMention
+        ? cloudChipInfo.hostCloudOs === "linux"
+          ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
+          : cloudChipInfo.hostCloudOs === "mac"
+            ? { subtitle: "Linux · pick size" }
+            : { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" }
+        : null}
       anchor={commandMenuAnchor}
       onSelect={handleCommandMenuSelectLatest}
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {

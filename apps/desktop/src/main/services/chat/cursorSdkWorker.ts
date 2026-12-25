@@ -54,7 +54,7 @@ import {
   sdkErrorDetail,
 } from "./cursorSdkErrors";
 import {
-  allowCursorHook,
+  allowCursorCall,
   buildCursorSdkLocalRunOptions,
   cursorSdkLocalAgentMode,
   cursorSdkSettingSources,
@@ -732,7 +732,7 @@ async function handleHookSocketLine(init: CursorSdkWorkerInit, socket: net.Socke
       ...(init.agentSkillDirs?.length ? { agentSkillDirs: init.agentSkillDirs } : {}),
     });
     if (localDecision === "allow") {
-      socket.end(`${JSON.stringify(allowCursorHook())}\n`);
+      socket.end(`${JSON.stringify(allowCursorCall(request, init.policy))}\n`);
       return;
     }
     if (localDecision === "deny") {

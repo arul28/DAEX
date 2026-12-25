@@ -3598,7 +3598,13 @@ struct WorkRootListScreen: View, Equatable {
           Task { await performBulkDelete() }
         }
       } message: {
-        Text(bulkDeleteMessage)
+        let chatIds = Set(bulkSelectedSessions.filter { isChatSession($0) }.map(\.id))
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: chatIds)
+        Text(cloudPrependingBorrowedDelete(
+          borrowed,
+          subject: chatIds.count == 1 ? .chat : .chats,
+          to: bulkDeleteMessage
+        ))
       }
       .alert("Action failed",
              isPresented: Binding(
@@ -3805,17 +3811,25 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text("Tags the Claude session so you can find it in Claude's own session list.")
       }
-      .alert("Delete this session?", isPresented: Binding(
-        get: { savedCopyDeleteTarget != nil },
-        set: { if !$0 { savedCopyDeleteTarget = nil } }
-      ), presenting: savedCopyDeleteTarget) { session in
+      .alert(
+        savedCopyDeleteTarget.map { isChatSession($0) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this session?",
+        isPresented: Binding(
+          get: { savedCopyDeleteTarget != nil },
+          set: { if !$0 { savedCopyDeleteTarget = nil } }
+        ),
+        presenting: savedCopyDeleteTarget
+      ) { session in
         Button("Cancel", role: .cancel) { savedCopyDeleteTarget = nil }
         Button("Delete", role: .destructive) {
           savedCopyDeleteTarget = nil
           deleteSavedCopy(session)
         }
-      } message: { _ in
-        Text("Its computer was deleted, so this can't be undone.")
+      } message: { session in
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: [session.id])
+        let base = syncService.cloudSessionRest(session.id) == .deleted
+          ? "Its computer was deleted, so this can't be undone."
+          : ""
+        Text(cloudPrependingBorrowedDelete(borrowed, subject: .chat, to: base))
       }
       .alert("Stop the turn and restart?", isPresented: Binding(
         get: { restartStopTurnTarget != nil },

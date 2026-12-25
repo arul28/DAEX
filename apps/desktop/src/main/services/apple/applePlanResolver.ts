@@ -59,7 +59,8 @@ import {
   type DevicePickScope,
 } from "../../../shared/devicePicks";
 import type { DevicePickService, WherePlace } from "../devicePicks/devicePickService";
-import { borrowedCloudOff } from "../devicePicks/devicePlaces";
+import { borrowedCloudNeeds, borrowedCloudOff } from "../devicePicks/devicePlaces";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import {
   cardTimeoutMs,
   cardWasDeclined,
@@ -417,7 +418,7 @@ export async function defaultProbeHost(input: {
       : process.platform === "linux"
         ? "linux"
         : "unknown";
-  const isCloudHost = Boolean(process.env.ADE_CLOUD_INSTANCE_ID?.trim() || process.env.DAEX_CLOUD_INSTANCE_ID?.trim());
+  const isCloudHost = adeCloudComputerOs() !== null;
   const machineName = tidyHostName(os.hostname()) || null;
 
   if (platform === "win32") {
@@ -1429,7 +1430,7 @@ export function resolveMobilePlan(input: {
     // A Mac of this chat's own, made for it when picked. Another lane's cloud
     // Mac is that lane's: its files and its bill are not this chat's to use.
     const cloudMac = facts.cloudMac;
-    if (cloudMac && !facts.host.isCloudHost) {
+    if (cloudMac) {
       const name = `${BRAND.CLOUD_NAME} Mac`;
       const off = borrowedCloudOff(cloudMac);
       const preferCloudPhone = !cloudMac.ownRunning && options.some((option) => option.id === "cloud-iphone" && !option.unavailable);
@@ -1442,9 +1443,7 @@ export function resolveMobilePlan(input: {
         eta: cloudMac.ownRunning ? "About 1 min" : "5–10 min",
         needs: [
           ...(preferCloudPhone ? ["Cloud iPhone starts faster and uses fewer credits."] : []),
-          `${BRAND.NAME} starts one just for this chat.`,
-          "It uses credits while it runs.",
-          "It stops by itself when it’s idle.",
+          ...borrowedCloudNeeds(facts.host.isCloudHost),
         ],
         recommended: !off && lead(),
         cost: {

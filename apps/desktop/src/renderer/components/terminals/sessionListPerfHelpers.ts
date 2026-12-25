@@ -46,6 +46,50 @@ type CachedLaneFocusEntry = {
   result: WorkLaneFocus;
 };
 
+const stableFilteredRosterCache = new WeakMap<
+  readonly TerminalSessionSummary[],
+  readonly TerminalSessionSummary[]
+>();
+
+/**
+ * Filter a lane's session roster while keeping the previous filtered array
+ * reference whenever membership is unchanged, so downstream WeakMap caches
+ * (`laneFocusCache`) stay warm across unrelated lane or clock updates.
+ */
+export function filterRosterStable(
+  roster: readonly TerminalSessionSummary[],
+  keep: (session: TerminalSessionSummary) => boolean,
+): readonly TerminalSessionSummary[] {
+  const prev = stableFilteredRosterCache.get(roster);
+  if (prev) {
+    let matches = true;
+    let prevIndex = 0;
+    for (let i = 0; i < roster.length; i += 1) {
+      const session = roster[i]!;
+      if (!keep(session)) continue;
+      if (prevIndex >= prev.length || prev[prevIndex] !== session) {
+        matches = false;
+        break;
+      }
+      prevIndex += 1;
+    }
+    if (matches && prevIndex === prev.length) return prev;
+  }
+
+  let kept: TerminalSessionSummary[] | null = null;
+  for (let i = 0; i < roster.length; i += 1) {
+    const session = roster[i]!;
+    if (keep(session)) {
+      if (kept) kept.push(session);
+    } else if (!kept) {
+      kept = roster.slice(0, i);
+    }
+  }
+  const result: readonly TerminalSessionSummary[] = kept ?? roster;
+  stableFilteredRosterCache.set(roster, result);
+  return result;
+}
+
 const laneFocusCache = new WeakMap<readonly TerminalSessionSummary[], CachedLaneFocusEntry>();
 
 /**

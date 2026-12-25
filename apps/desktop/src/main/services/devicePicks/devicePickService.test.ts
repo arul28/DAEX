@@ -25,7 +25,9 @@ import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { createApplePlanResolver } from "../apple/applePlanResolver";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
+import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { createDevicePicks } from "./devicePickRuntime";
+import { listDevicePlaces } from "./devicePlaces";
 import { createDevicePickService, type DevicePickServiceDeps, type WherePlace } from "./devicePickService";
 import { createDevicePickStore } from "./devicePickStore";
 
@@ -462,5 +464,41 @@ describe("the person's device pick", () => {
     });
     expect(runtime.resolve({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "chat" });
     await expect(runtime.authorize({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1", target: "here" })).rejects.toThrow(new RegExp(`--machine ${STUDIO}`));
+  });
+
+  it("offers only the other OS on a cloud computer, at the price with no ads, after the person's own Mac", () => {
+    const cloud = {
+      hours: { left: 10, extraHours: { enabled: false } },
+      computers: { inUse: 1, awake: 1, limit: 3 },
+      mac: { label: "Mac", shape: "", ratePerMinute: 0.5, creditsPerMinute: 4, rate: "4 credits a minute with ads · 5 with no ads" },
+      sizes: [
+        { id: "large", label: "Large", kind: "full", cpu: 4, memoryGb: 16, hoursRate: 2.5, usesHours: true, isDefault: false },
+      ],
+      pricing: {
+        creditScale: 10,
+        ads: { available: true, on: true, discountPct: 20 },
+        sizes: [{ id: "large", price: "20 credits an hour with ads · 25 with no ads" }],
+        computers: [],
+        iphone: null,
+      },
+    } as unknown as CloudAccountStatus;
+    const places = (hostCloudOs: "linux" | "mac", kind: "mac" | "android") => listDevicePlaces({
+      kind,
+      here: { able: kind === "mac" && hostCloudOs === "mac", setUp: false, name: "Cloud", machineKey: SELF },
+      computers: [{ machineKey: STUDIO, name: "Mac Studio", platform: "darwin", online: true, isSelf: false, isCloud: false }],
+      cloud,
+      ownCloud: { linux: null, mac: null },
+      hostCloudOs,
+    });
+    const placeIds = (hostCloudOs: "linux" | "mac", kind: "mac" | "android") => places(hostCloudOs, kind).map((entry) => entry.place);
+    const priceKey = (hostCloudOs: "linux" | "mac", kind: "mac" | "android", place: string) =>
+      places(hostCloudOs, kind).find((entry) => entry.place === place)?.priceKey;
+
+    expect(placeIds("linux", "mac")).toEqual([`machine:${STUDIO}`, "cloud-mac"]);
+    expect(priceKey("linux", "mac", "cloud-mac")).toBe("credits|5|5 credits a minute");
+    expect(placeIds("linux", "android")).not.toContain("cloud-linux");
+    expect(placeIds("mac", "android")).toContain("cloud-linux");
+    expect(priceKey("mac", "android", "cloud-linux")).toContain("25 credits an hour");
+    expect(placeIds("mac", "mac")).not.toContain("cloud-mac");
   });
 });

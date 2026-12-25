@@ -454,6 +454,26 @@ describe("DAEX Voice account-directory routes", () => {
     expect((await callVoice(env, "/voice/usage", { sub: "user_zero_del", nowMs: NOW + 5_000, body: { interactionId: "int_zero_del", durationSeconds: 0 } })).status).toBe(200);
     await forgetDeletedAccountComputers(env, "user_zero_del");
     expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 250_000, estimated_cost_micros: 500_000 });
+
+    // A settled+revoked rolling-deploy split-brain row transfers only its revoked shortfall to the fleet total on deletion,
+    // and a soft-deleted paid/test-plan account cannot mint new sessions against its wiped daily cap.
+    await env.setPaidPlan("user_split_del", "pro");
+    await env.DB.batch([
+      env.DB.prepare("update voice_usage_days set reserved_cost_micros = reserved_cost_micros + 240000 where day = ? and user_id = ?").bind(DAY, VOICE_FLEET_ROW),
+      env.DB.prepare(
+        "insert into voice_usage_days (day, user_id, calls, estimated_cost_micros, reserved_cost_micros, updated_at) values (?, 'user_split_del', 1, 10000, 240000, ?)",
+      ).bind(DAY, NOW),
+      env.DB.prepare(
+        "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_split_del', 'user_split_del', ?, 240000, 250000, 0, 10000, ?, ?, ?, 'hash_split')",
+      ).bind(DAY, NOW, NOW + 60_000, NOW + 60_000),
+    ]);
+    await forgetDeletedAccountComputers(env, "user_split_del");
+    // 60s floor is $0.025 (25_000) minus $0.010 already booked = 15_000 shortfall.
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 250_000, estimated_cost_micros: 515_000 });
+    await env.DB.prepare("update cloud_accounts set deleted_at = ?, test_plan = 'pro' where user_id = 'user_split_del'").bind(NOW).run();
+    const deletedMint = await callVoice(env, "/voice/session", { sub: "user_split_del", body: {} });
+    expect(deletedMint.status).toBe(403);
+    expect(await deletedMint.json()).toMatchObject({ error: "voice_requires_paid_plan", planId: "free" });
   });
 
   it("enforces token-revocation spend floors across revoke/usage orderings and rejects forged revoke tokens", async () => {
@@ -615,8 +635,8 @@ describe("DAEX Voice account-directory routes", () => {
       expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
     }
 
-    // 6. Legacy pre-0157 already-settled row (`initial_hold_micros = 0`) releases residual hold without double-charging,
-    //    and a deploy-gap row (`settled_at = null, initial_hold_micros = 0`) repairs `initial_hold_micros` on /voice/usage.
+    // 6. Legacy pre-0157 already-settled (`initial_hold_micros = 0`) and rolling-deploy backfilled (`auth_token_hash = null`)
+    //    rows release residual holds cleanly without double-charging, while unsettled rows still book their full hold at expiry.
     {
       const legacyEnv = await freshPaidEnv("user_legacy");
       await legacyEnv.DB.batch([
@@ -635,15 +655,20 @@ describe("DAEX Voice account-directory routes", () => {
         expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 100_000 });
       }
 
+      // A pre-0157 backfilled row (`auth_token_hash = null`) settled during the migrate-before-deploy window
+      // (where the old Worker could not persist `revoked_at`) releases its residual hold without overcharging $0.25,
+      // while an unsettled pre-0157 row still charges its full $0.25 hold at expiry.
       await legacyEnv.DB.batch([
         legacyEnv.DB.prepare(
-          "update voice_usage_days set reserved_cost_micros = reserved_cost_micros + 250000 where day = ? and user_id in (?, ?)",
+          "update voice_usage_days set reserved_cost_micros = reserved_cost_micros + 450000 where day = ? and user_id in (?, ?)",
         ).bind(DAY, "user_legacy", VOICE_FLEET_ROW),
         legacyEnv.DB.prepare(
-          "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_deploy_gap', 'user_legacy', ?, 250000, 0, 0, 0, ?, null, null, null)",
+          "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_deploy_settled', 'user_legacy', ?, 200000, 250000, 0, 0, ?, ?, null, null)",
+        ).bind(DAY, NOW, NOW + 5_000),
+        legacyEnv.DB.prepare(
+          "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_deploy_unsettled', 'user_legacy', ?, 250000, 250000, 0, 0, ?, null, null, null)",
         ).bind(DAY, NOW),
       ]);
-      expect((await callVoice(legacyEnv, "/voice/usage", { sub: "user_legacy", nowMs: NOW + 5_000, body: { interactionId: "int_deploy_gap", durationSeconds: 0 } })).status).toBe(200);
       await cleanupVoiceUsageDays(legacyEnv, NOW + 17 * 60_000);
       for (const row of ["user_legacy", VOICE_FLEET_ROW]) {
         expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 350_000 });

@@ -398,6 +398,8 @@ import { DEVICE_PLACE_CLOUD_IPHONE } from "../../../shared/devicePicks";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
+import { isCloudRunnerChatEnded } from "../adeCloud/cloudRunnerRelease";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
@@ -6467,6 +6469,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
     accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
+    chatEnded: isCloudRunnerChatEnded,
     alwaysAllow,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
@@ -7165,8 +7168,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     ? async (input) => ({ ...await cloudApprovals.requestChatInput(input), responseText: null })
     : chatService ? (input) => chatService.requestChatInput(input) : null;
   const projectId = runtime.projectId ?? (runtime.projectRoot ? deriveProjectId(runtime.projectRoot) : "default");
-  // A cloud computer's own chat has nothing to borrow: its tools run where it is.
-  const onCloudComputer = Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
+  const onCloudComputer = adeCloudComputerOs() !== null;
   const picks = createDevicePicks({
     projectId,
     db: runtime.db ?? null,
@@ -7177,7 +7179,6 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     selfKey: () => localMachineKeyOrNull(runtime.logger),
     computers: () => listAccountComputers(runtime),
     cloudStatus: async () => {
-      if (onCloudComputer) return null;
       try {
         return await cloud.status();
       } catch (error) {

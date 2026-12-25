@@ -275,7 +275,7 @@ export function TimelineToolbar({
       if (options.length === 0) continue;
       const group: HistoryLanePickerGroup = {
         key: machine.machineId,
-        machineName: machineLabelFor({ machineId: machine.machineId, binding: machine.binding, name: machine.machineName }),
+        machineName: machineLabelFor({ machineId: machine.machineId, binding: machine.binding, name: machine.checkoutLabel }),
         // A resting ADE Cloud lane reads from the account, so it is never blocked.
         disabledReason: machine.isActiveBinding || isAccountAnsweredPin(machine.pin) ? null : machineBlockedReason(machine),
         options,

@@ -17,6 +17,7 @@
  * changes nothing returns the same arrays.
  */
 
+import { rendererHostPlatform } from "../lib/platform";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { AccountProjectView } from "../../shared/accountProject";
 import { captureError } from "../../shared/sentry/capture";
@@ -38,6 +39,7 @@ import { refreshCloudMachinesIfStale } from "../components/remoteTargets/useClou
 import { rememberProjectOriginSummaries } from "../components/lanes/laneMachines";
 import { subscribeCopyJobReady } from "../components/projects/projectCopyJobs";
 import { sameRepository } from "../../shared/repositoryAliases";
+import { localPathKey } from "../lib/pathUtils";
 import { isWebClientMode } from "../lib/webClientMode";
 import { adeCloudMachineLabel, adeCloudLaneComputerForMachine, useAdeCloudLaneComputers } from "./adeCloudLaneIndex";
 import { useAdeCloudEnabled } from "./cloudAccess";
@@ -223,12 +225,12 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
     // machine's copy at a path on this disk (F6).
     const foreign = foreignCopyPaths({ projects: accountProjects, thisMachineKey: base.machineKey });
     const all = withCatalogFolders(base.localProjects, catalog);
-    const localProjects = foreign.size === 0 ? all : all.filter((project) => !foreign.has(project.rootPath));
+    const localProjects = foreign.size === 0 ? all : all.filter((project) => !foreign.has(localPathKey(project.rootPath)));
     return localProjects === base.localProjects ? base : { ...base, localProjects };
   }, [accountProjects, catalog, givenKey, givenRecents, hasGiven, ownThisComputer]);
   return useMemo<RepositoryCopySources>(() => ({
     connections,
-    thisMachine: thisComputer,
+    thisMachine: thisComputer && { ...thisComputer, pathPlatform: rendererHostPlatform() },
     machineNames: list.machineNames,
     isAdeCloudMachine: (machine) => adeCloudLaneComputerForMachine(machine, computers) != null,
     adeCloudMachineLabel: (machine) => adeCloudMachineLabel(machine, cloudIndex),

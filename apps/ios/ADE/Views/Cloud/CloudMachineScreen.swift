@@ -57,7 +57,7 @@ struct CloudMachineScreen: View {
     .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
     .refreshable { await store.reload() }
-    .navigationTitle(store.machine(shownId)?.displayName ?? "Computer")
+    .navigationTitle(store.machine(shownId).map { store.displayName(for: $0) } ?? "Computer")
     .navigationBarTitleDisplayMode(.inline)
     .onChange(of: instanceId) { _, _ in movedTo = nil }
     // Which computers are a scout's: opened from a link, nothing read the scouts yet.
@@ -355,7 +355,7 @@ struct CloudMachineControls: View {
     VStack(alignment: .leading, spacing: 10) {
       ADEEyebrow("Actions")
       CloudFlowRow {
-        if showsOpenWork, let key = machine.machineKey {
+        if showsOpenWork, !machine.isBorrowed, let key = machine.machineKey {
           if machine.isAwake {
             Button {
               ADEHaptics.light()
@@ -389,7 +389,7 @@ struct CloudMachineControls: View {
         }
         if machine.isMac, machine.isAwake {
           Button { ADEHaptics.light(); macScreenOpen = true } label: { Label("View screen", systemImage: "display") }
-            .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork))
+            .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork || machine.isBorrowed))
         }
         if store.canManage {
           if idle != nil {
@@ -443,8 +443,11 @@ struct CloudMachineControls: View {
               .disabled(busy)
           }
           // A scout's computer goes with the scout, in its settings.
-          if machine.noLane, scout == nil, botsStore.loaded {
-            Button(role: .destructive) { confirmDelete = true } label: { Label("Delete computer", systemImage: "trash") }
+          if machine.isBorrowed || (machine.noLane && scout == nil && botsStore.loaded) {
+            let label = machine.isBorrowed
+              ? (machine.isMac ? "Delete borrowed Mac" : "Delete borrowed computer")
+              : "Delete computer"
+            Button(role: .destructive) { confirmDelete = true } label: { Label(label, systemImage: "trash") }
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
           }
@@ -485,6 +488,13 @@ struct CloudMachineControls: View {
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
+      } else if machine.isBorrowed {
+        if store.canManage {
+          Text("Deleting it stops and removes this borrowed \(machine.isMac ? "Mac" : "computer") on \(Brand.cloudName). Your chat and code stay untouched.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       } else if machine.noLane ? botsStore.loaded : store.canManage {
         Text(machine.noLane
           ? "Deleting it removes everything on its disk for good."
@@ -505,11 +515,23 @@ struct CloudMachineControls: View {
     } message: { ask in
       Text(ask.message)
     }
-    .alert("Delete \(machine.displayName)?", isPresented: $confirmDelete) {
-      Button("Delete it", role: .destructive) { Task { await store.deleteComputer(machine) } }
+    .alert(
+      machine.isBorrowed
+        ? (machine.isMac ? "Delete this borrowed Mac?" : "Delete this borrowed computer?")
+        : "Delete \(machine.displayName)?",
+      isPresented: $confirmDelete
+    ) {
+      Button(
+        machine.isBorrowed ? (machine.isMac ? "Delete Mac" : "Delete computer") : "Delete it",
+        role: .destructive
+      ) { Task { await store.deleteComputer(machine) } }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Everything on its disk is gone for good: repos, lanes, and any work not pushed.")
+      if machine.isBorrowed {
+        Text("Stops and deletes this borrowed \(machine.isMac ? "Mac" : "computer") on \(Brand.cloudName) so it stops using credits. Your chat and code stay untouched.")
+      } else {
+        Text("Everything on its disk is gone for good: repos, lanes, and any work not pushed.")
+      }
     }
     .alert(machine.isMac ? "Delete the Mac and its drive without saving?" : "Delete the computer without saving?", isPresented: $confirmDeleteUnsaved) {
       Button(machine.isMac ? "Delete the Mac" : "Delete computer", role: .destructive) { Task { await store.deleteWithoutSaving(machine) } }
@@ -1102,7 +1124,12 @@ struct CloudLaneDeleteSheet: View {
           if let failure {
             ADESettingsNotice(message: failure, tone: .crit, dismiss: { self.failure = nil })
           }
-          Text("\(Brand.name) deletes the lane, its computer and its chats.")
+          let borrowed = syncService.cloudBorrowedInstances(forLaneId: target.laneId, accountMachineKey: target.accountMachineKey)
+          Text(cloudPrependingBorrowedDelete(
+            borrowed,
+            subject: .lane,
+            to: "\(Brand.name) deletes the lane, its computer and its chats."
+          ))
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1247,7 +1274,7 @@ struct CloudMachineChips: View {
         } label: {
           HStack(spacing: 6) {
             ADEKitDot(tone: cloudStateTone(machine))
-            Text(machine.displayName).lineLimit(1)
+            Text(store.displayName(for: machine)).lineLimit(1)
           }
           .font(.subheadline)
           .padding(.horizontal, 12)

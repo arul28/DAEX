@@ -778,15 +778,15 @@ export function createWebCloudNamespace(
       read: async (args) => await savedChatRead<CloudSavedChatPage>("saved_chats_read", { ...args })
         ?? await webAccountCloudApi(accountClient)?.savedChat(args).catch(() => null)
         ?? null,
-      delete: async ({ machineKey, chatId }) => {
+      delete: async (args) => {
         const api = webAccountCloudApi(accountClient);
         if (!api) throw new Error(`Sign in to ${BRAND.NAME} to delete a saved chat.`);
-        await api.deleteSavedChat(machineKey, chatId);
+        await api.deleteSavedChat(args);
       },
-      deleteLane: async ({ machineKey, laneId }) => {
+      deleteLane: async (args) => {
         const api = webAccountCloudApi(accountClient);
         if (!api) throw new Error(`Sign in to ${BRAND.NAME} to delete this lane's saved data.`);
-        await api.deleteSavedChatsForLane(machineKey, laneId);
+        await api.deleteSavedChatsForLane(args);
       },
       settle: async ({ machineKey, chatIds, settled }) => {
         const api = webAccountCloudApi(accountClient);

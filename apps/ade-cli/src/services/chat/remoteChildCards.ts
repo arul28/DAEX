@@ -53,7 +53,7 @@ const MAX_CARD_BYTES = 256 * 1024;
 const FIRST_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 5 * 60_000;
 /** An open card is told again this often, so a parent machine that restarted shows it again. */
-const REPEAT_OPEN_MS = 5 * 60_000;
+export const REPEAT_OPEN_MS = 5 * 60_000;
 /** A resolution nobody took for this long is dropped: the child's own report closes the card too. */
 const RESOLVED_GIVE_UP_MS = 24 * 60 * 60_000;
 
@@ -205,7 +205,6 @@ export function createRemoteCardSender(deps: {
     push(event: ExternalChildPendingInputEvent, target: { machineKey: string; parentChatSessionId: string }): void {
       const key = `${event.childSessionId}\0${event.childItemId}`;
       const known = cards.get(key);
-      if (event.kind === "resolved" && !known) return;
       if (event.kind === "open" && JSON.stringify(event).length > MAX_CARD_BYTES) {
         deps.logger?.info("cross_scope_chats.remote_card_too_big", { childSessionId: event.childSessionId });
         return;
