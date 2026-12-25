@@ -65,10 +65,10 @@ describe("the kept lane a chat's machine pin points at", () => {
 
 describe("grandfathered and legacy disks stay allowed on matching sizes (keepsItsDisk parity)", () => {
   const tiers: Record<CloudTier["id"], CloudTier> = {
-    small: { id: "small", label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, adMultiplierMilli: null, diskMaxGb: 12 },
-    medium: { id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, adMultiplierMilli: null, diskMaxGb: 20 },
-    large: { id: "large", label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, adMultiplierMilli: null, diskMaxGb: 48 },
-    xlarge: { id: "xlarge", label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, adMultiplierMilli: null, diskMaxGb: 60 },
+    small: { id: "small", shapeId: "c-2x4", offered: true, label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, adMultiplierMilli: null, diskMaxGb: 12 },
+    medium: { id: "medium", shapeId: "c-4x8", offered: true, label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, adMultiplierMilli: null, diskMaxGb: 20 },
+    large: { id: "large", shapeId: "vm-4x8", offered: true, label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, adMultiplierMilli: null, diskMaxGb: 48 },
+    xlarge: { id: "xlarge", shapeId: "vm-4x16", offered: true, label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, adMultiplierMilli: null, diskMaxGb: 60 },
   };
   const legacy4x32: CloudTierShape = { type: "vm", cpu: 4, memoryGb: 32 };
   const legacy2x4: CloudTierShape = { type: "vm", cpu: 2, memoryGb: 4 };

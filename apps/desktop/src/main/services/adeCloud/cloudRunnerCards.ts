@@ -20,7 +20,7 @@ import {
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRateText, isCloudMacMachine, type CloudComputerOs } from "../../../shared/cloudMac";
 import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
-import type { CloudTier } from "../../../shared/cloudTiers";
+import { CLOUD_KIND_LABELS, cloudSizeNoun, isCloudTierId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { BRAND } from "../../../shared/brand";
 import type { CloudDeviceWork } from "./cloudAgentActions";
@@ -195,7 +195,7 @@ export function startLinuxRunnerCard(tier: CloudTier, context: CardContext): Clo
   const { onCloud, projectOrigin } = context;
   const { words, saysFullPrice, fullPriceMark } = pricesFor(context);
   const free = tier.multiplierMilli === 0;
-  const computer = `${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB)`;
+  const computer = cloudSizeNoun(tier);
   const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
   const hoursUse = shape
     ? describeCloudHoursUse(tier.type === "vm" ? "vm" : "box", shape.id, cloudCatalogOf(context.account), words)
@@ -206,7 +206,7 @@ export function startLinuxRunnerCard(tier: CloudTier, context: CardContext): Clo
   return {
     action: "spend",
     title: `Borrow a ${BRAND.CLOUD_NAME} computer for this chat`,
-    question: `Borrow a ${tier.label} ${BRAND.CLOUD_NAME} computer for this chat?`,
+    question: `Borrow a ${isCloudTierId(tier.id) ? tier.label : CLOUD_KIND_LABELS[tier.type]} ${BRAND.CLOUD_NAME} computer for this chat?`,
     body: sentences(
       `${BRAND.NAME} starts a private ${computer} for this chat to run tools on${whileLocal(onCloud)}.`,
       fullRate ? `It uses ${fullRate} while it runs.` : hoursUse,

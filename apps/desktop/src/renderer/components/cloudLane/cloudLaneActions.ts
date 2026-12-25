@@ -10,13 +10,15 @@ import type {
   CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
 import type { CloudTierRequestAnswerArgs } from "../../../shared/cloudTierRequest";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { rootAppStoreApi } from "../../state/appStore";
 import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { resolveAdeCloudLaneBinding } from "../chat/adeCloudLaneBinding";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { connectMachine } from "../../lib/machineConnect";
+import { navigateToAppTarget } from "../../lib/openExternal";
 import { BRAND } from "../../../shared/brand";
 import { captureError } from "../../../shared/sentry/capture";
 import { cloudMachineAllows, type CloudComputerAction } from "../../../shared/cloudMac";
@@ -125,7 +127,7 @@ export async function freeCloudLane(instanceId: string): Promise<CloudLaneFreeRe
 
 export async function changeCloudLaneTier(input: {
   instanceId: string;
-  sizeId: CloudTierId;
+  sizeId: CloudSizeId;
   timing: CloudLaneTierTiming;
   /** A resize only: grow the disk to this many GB in the same step. */
   diskGb?: number | null;
@@ -136,6 +138,21 @@ export async function changeCloudLaneTier(input: {
   requestedByChatPin?: OpenProjectBinding | null;
 }): Promise<CloudLaneJobSnapshot> {
   return await call("changeTier", input);
+}
+
+/**
+ * Opens the lane on the new computer a failed move kept (`keptTarget`): wakes
+ * and connects it first. One that never came online shows in Settings › DAEX
+ * Cloud, where it can be started. Throws the plain reason it can't connect.
+ */
+export async function openKeptMoveTarget(job: Pick<CloudLaneJobSnapshot, "laneId" | "keptTarget">): Promise<void> {
+  const machineKey = job.keptTarget?.machineKey;
+  if (!machineKey || !job.laneId) {
+    navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" });
+    return;
+  }
+  const address = await connectMachine(machineKey);
+  navigateToAppTarget({ kind: "lane", laneId: job.laneId, machineId: address.kind === "remote" ? address.targetId : null });
 }
 
 export async function listCloudLaneJobs(): Promise<CloudLaneJobSnapshot[]> {

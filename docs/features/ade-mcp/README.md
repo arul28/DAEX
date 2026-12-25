@@ -441,7 +441,7 @@ connection):
 - a first word that is not a plain command word (`--socket`, `--role`, …);
 - `--machine`, `--all-machines`, `--machine-project`, and `--to` on chat
   handoff/move (use the tools' `machine` input), with one exception: exactly
-  `--machine cloud` (and `--size`) on `chat create`, `lanes create` and
+  `--machine cloud` (with `--size`, or `--type`, `--memory` and `--shape`) on `chat create`, `lanes create` and
   `chat launch-status` (`isCloudLaneMachineUse`);
 - `daex devices use`.
 

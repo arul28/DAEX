@@ -9,6 +9,7 @@ import {
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
   cloudLaneJobIsLive,
+  cloudLaneJobSizeFields,
   cloudLaneJobStageIds,
   type CloudLaneChangeTierArgs,
   type CloudLaneJobKind,
@@ -26,14 +27,14 @@ import {
   createTierRequestTelling,
   type CloudTierRequestOutcome,
 } from "../../../shared/cloudTierRequest";
-import { cloudTier, cloudTierOfShape, cloudTiers, isCloudTierId, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeIdOf, cloudTier, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { pickMachineProject } from "../../../shared/projectIdentity";
 import type { ChatLaunchStageStatus, OpenProjectBinding, RemoteRuntimeActionRequest, RemoteRuntimeProjectRecord } from "../../../shared/types";
 import { sanitizeRendererProjectBinding } from "../../../shared/projectBinding";
 import { getErrorMessage } from "../shared/utils";
-import { moveCloudMachine, type CloudCopyDeps } from "./cloudMachineCopy";
+import { CloudMoveTargetKept, moveCloudMachine, type CloudCopyDeps } from "./cloudMachineCopy";
 import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { prepareStopCommand, shellJobId } from "../../../../../account-directory/src/cloud/computerCommands";
 import type { CloudLaneBackup } from "../../../../../account-directory/src/cloud/contract";
@@ -171,7 +172,7 @@ function nowIsoFrom(now: () => number): string {
   return new Date(now()).toISOString();
 }
 
-/** The lane size a computer runs at, or null at a size the lane sizes don't cover. */
+/** The size a computer runs at, or null at one the catalog doesn't list. */
 function tierOfInstance(instance: CloudInstance, tiers: readonly CloudTier[]): CloudTier | null {
   return cloudTierOfShape({ type: instance.type, cpu: instance.resources?.cpu, memoryGb: instance.resources?.memory }, tiers);
 }
@@ -589,6 +590,25 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     }
   };
 
+  /** The old computer of a move is deleted: nothing here reaches for it again. */
+  const sourceGone = (record: JobRecord): void => {
+    deps.machines.confirmDeleted?.(record.job.fromInstanceId);
+    forgetConnections(record.fromMachineKey ?? null, record.job.fromInstanceId);
+  };
+
+  /** The lane's chats follow it to the new computer, once that one has joined. */
+  const tellMoved = (record: JobRecord): void => {
+    const { job, fromMachineKey } = record;
+    if (!fromMachineKey || !job.machineKey || sameMachineKey(fromMachineKey, job.machineKey)) return;
+    deps.onLaneMoved?.({
+      laneId: job.laneId,
+      laneName: job.laneName,
+      from: { instanceId: job.fromInstanceId, machineKey: fromMachineKey },
+      to: { instanceId: job.instanceId, machineKey: job.machineKey },
+      at: nowIso(),
+    });
+  };
+
   /**
    * After a quit between the copy and the old computer's delete: the job
    * already names the new computer. The old one goes now (or is left with a
@@ -603,17 +623,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         ? await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null })
         : { ok: true, message: "" };
       if (result.ok) {
-        deps.machines.confirmDeleted?.(job.fromInstanceId);
-        forgetConnections(record.fromMachineKey ?? null, job.fromInstanceId);
-        if (record.fromMachineKey && job.machineKey && !sameMachineKey(record.fromMachineKey, job.machineKey)) {
-          deps.onLaneMoved?.({
-            laneId: job.laneId,
-            laneName: job.laneName,
-            from: { instanceId: job.fromInstanceId, machineKey: record.fromMachineKey },
-            to: { instanceId: job.instanceId, machineKey: job.machineKey },
-            at: nowIso(),
-          });
-        }
+        sourceGone(record);
+        tellMoved(record);
       }
       setStage(record, "remove", result.ok ? "done" : "warning", {
         detail: result.ok ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
@@ -709,19 +720,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (stageOf(record, "copy")?.status !== "done") setStage(record, "copy", "done", { detail: null });
     job.instanceId = result.instanceId;
     job.machineKey = result.machineKey ?? null;
-    if (result.sourceDeleted) {
-      deps.machines.confirmDeleted?.(job.fromInstanceId);
-      forgetConnections(record.fromMachineKey ?? null, job.fromInstanceId);
-    }
-    if (record.fromMachineKey && job.machineKey && !sameMachineKey(record.fromMachineKey, job.machineKey)) {
-      deps.onLaneMoved?.({
-        laneId: job.laneId,
-        laneName: job.laneName,
-        from: { instanceId: job.fromInstanceId, machineKey: record.fromMachineKey },
-        to: { instanceId: job.instanceId, machineKey: job.machineKey },
-        at: nowIso(),
-      });
-    }
+    if (result.sourceDeleted) sourceGone(record);
+    tellMoved(record);
     if (stageOf(record, "start")?.status !== "done") setStage(record, "start", "done");
     setStage(record, "remove", result.sourceDeleted ? "done" : "warning", {
       detail: result.sourceDeleted ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
@@ -815,6 +815,15 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       // A save cut by the move's failure runs again on Retry.
       if (job.kind === "move" && active !== "save") resetRunningSave(record);
       const message = getErrorMessage(error);
+      if (error instanceof CloudMoveTargetKept) {
+        // The old computer is gone and the new one has the lane: the job names it from here on.
+        job.keptTarget = error.target;
+        job.instanceId = error.target.instanceId;
+        job.machineKey = error.target.machineKey;
+        sourceGone(record);
+        tellMoved(record);
+        deps.changed();
+      }
       job.phase = "failed";
       job.error = message;
       const stage = stageOf(record, active);
@@ -843,7 +852,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const changeTier = async (raw: CloudLaneChangeTierArgs): Promise<CloudLaneJobSnapshot> => {
     const instanceId = typeof raw?.instanceId === "string" ? raw.instanceId.trim() : "";
     if (!instanceId) throw new Error("Name the computer.");
-    if (!isCloudTierId(raw?.sizeId)) throw new Error("Pick a size.");
+    if (!cloudSizeIdOf(raw?.sizeId)) throw new Error("Pick a size.");
     const timing = raw.timing === "now" ? "now" : "idle";
     // Reserved before the first await: two confirms at once never start two jobs.
     if (changeRunsOn(instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
@@ -862,9 +871,10 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       logger.warn?.("cloud.lane_job_account_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
     }));
-    const tier = cloudTier(catalog, raw.sizeId);
+    const from = tierOfInstance(instance, cloudAllSizes(catalog));
+    // A computer at a size no longer offered can still grow its disk there.
+    const tier = cloudTier(catalog, raw.sizeId) ?? (from?.id === cloudSizeIdOf(raw.sizeId) ? from : null);
     if (!tier) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
-    const from = tierOfInstance(instance, cloudTiers(catalog));
     const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
     if (!shape) throw new Error(`${BRAND.NAME} can't make that size.`);
     const kind: CloudLaneJobKind = (instance.type === "vm" ? "vm" : "default") === tier.type ? "resize" : "move";
@@ -884,8 +894,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       laneId: lane?.laneId ?? null,
       laneName: lane?.laneName ?? instance.metadata[CLOUD_LANE_NAME_METADATA] ?? instance.name ?? instanceId,
       projectOrigin: lane?.projectOrigin ?? null,
-      fromSizeId: from?.id ?? null,
-      toSizeId: tier.id as CloudTierId,
+      ...cloudLaneJobSizeFields(from?.id ?? null, tier.id),
       phase: timing === "idle" ? "waiting" : "running",
       stages: cloudLaneJobStageIds(kind).map((id) => ({ id, status: "pending", detail: null, error: null, startedAt: null, endedAt: null })),
       error: null,
@@ -935,7 +944,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const retryJob = async (args: { jobId: string }): Promise<CloudLaneJobSnapshot | null> => {
     const record = jobs.get(args?.jobId);
     if (!record) return null;
-    if (record.job.phase !== "failed") return structuredClone(record.job);
+    // A move that kept its new computer has no old one left to move again from.
+    if (record.job.phase !== "failed" || record.job.keptTarget) return structuredClone(record.job);
     // A card that still shows this older failure while a newer change runs: its Retry would start a second one.
     if (changeRunsOn(record.job.instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
     for (const stage of record.job.stages) {

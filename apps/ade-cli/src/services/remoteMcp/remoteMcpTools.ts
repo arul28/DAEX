@@ -116,6 +116,13 @@ export type TypedTool = {
 };
 
 const CLOUD_SIZE = { type: "string", enum: ["small", "medium", "large", "xlarge"], description: "DAEX Cloud size." };
+const CLOUD_TYPE = { type: "string", enum: ["standard", "full"], description: "Or by kind (full: Docker, Android), with memory_gb." };
+const CLOUD_MEMORY_GB = { type: "integer" };
+/** The inputs only a cloud start takes, and the flag each becomes. */
+const CLOUD_START_FLAGS = [
+  ["size", "--size"], ["cloud_type", "--type"], ["memory_gb", "--memory"], ["os", "--os"], ["launch_id", "--launch-id"],
+] as const;
+const CLOUD_ONLY_ERROR = "`size`, `cloud_type`, `memory_gb`, `os`, and `launch_id` require `machine: \"cloud\"`.";
 const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cloud OS." };
 /** 5 min approval card wait + 5 min cloud launch so a late approval still finishes. */
 export const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
@@ -127,7 +134,7 @@ function isCloudStartInput(input: TypedToolInput): boolean {
 }
 
 function hasCloudOnlyField(input: TypedToolInput): boolean {
-  return nonEmptyString(input.size) !== null || nonEmptyString(input.os) !== null || nonEmptyString(input.launch_id) !== null;
+  return CLOUD_START_FLAGS.some(([key]) => typeof input[key] === "number" || nonEmptyString(input[key]) !== null);
 }
 
 const LANE = { type: "string", description: "Lane id." };
@@ -234,6 +241,8 @@ function word(input: TypedToolInput, key: string): { value: string } | { error: 
 }
 
 function optionalWord(input: TypedToolInput, key: string): { value: string | null } | { error: string } {
+  const given = input[key];
+  if (typeof given === "number" && Number.isFinite(given)) return { value: String(given) };
   if (!text(input, key)) return { value: null };
   return word(input, key);
 }
@@ -502,6 +511,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       branch_name: { type: "string" },
       existing_branch: { type: "string", description: "Use this branch instead of making one." },
       size: CLOUD_SIZE,
+      cloud_type: CLOUD_TYPE,
+      memory_gb: CLOUD_MEMORY_GB,
       os: CLOUD_OS,
       launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
     },
@@ -511,13 +522,13 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if (!name) return { error: "Pass `name`." };
       const cloud = isCloudStartInput(input);
       if (!cloud && hasCloudOnlyField(input)) {
-        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+        return { error: CLOUD_ONLY_ERROR };
       }
       const argv = ["lanes", "create", freeText("--name", name)];
       if (cloud) argv.push("--machine", "cloud");
       for (const [key, flag] of [
         ["from", "--from"], ["on", "--on"], ["branch_name", "--branch-name"], ["existing_branch", "--existing-branch"],
-        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
+        ...(cloud ? CLOUD_START_FLAGS : []),
       ] as const) {
         const value = optionalWord(input, key);
         if ("error" in value) return value;
@@ -1408,6 +1419,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       lane_name: { type: "string", description: "Name for a new lane." },
       base: { type: "string", description: "Branch a new lane starts from." },
       size: CLOUD_SIZE,
+      cloud_type: CLOUD_TYPE,
+      memory_gb: CLOUD_MEMORY_GB,
       os: CLOUD_OS,
       launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
       title: { type: "string" },
@@ -1425,7 +1438,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in lane) return lane;
       const cloud = isCloudStartInput(input);
       if (!cloud && hasCloudOnlyField(input)) {
-        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+        return { error: CLOUD_ONLY_ERROR };
       }
       if (cloud && lane.value) {
         return { error: "`machine: \"cloud\"` makes a new cloud lane; omit `lane`, or pass the cloud computer's name as `machine`." };
@@ -1450,7 +1463,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const wordFlags = [
         ["provider", "--provider"], ["model", "--model"], ["reasoning_effort", "--reasoning-effort"], ["instance", "--instance"],
         ["base", "--from"], ["notify_url", "--notify-url"],
-        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
+        ...(cloud ? CLOUD_START_FLAGS : []),
       ] as const;
       for (const [key, flag] of wordFlags) {
         const value = optionalWord(input, key);

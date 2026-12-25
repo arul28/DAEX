@@ -38,7 +38,7 @@ import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffer
 import { cloudSizeLabel } from "./cloudLaneJobPresentation";
 import { cloudLaneJobFor, openCloudLaneJobBar, useCloudLaneJobs } from "./cloudLaneStores";
 import { cloudLanePower, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
-import { cloudLaneJobGrowsDiskOnly, cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
+import { cloudLaneJobGrowsDiskOnly, cloudLaneJobIsLive, cloudLaneJobSizes } from "../../../shared/cloudLaneLife";
 import { useLaneSetupStatusLine } from "../../state/chatLaunchStore";
 import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction, type CloudComputerOs } from "../../../shared/cloudMac";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
@@ -239,7 +239,7 @@ function CloudComputerHeaderPill({
     : null;
   const jobTransitioning = activeJob != null
     && (cloudLaneJobIsLive(activeJob) || (activeJob.phase === "online" && activeJob.requestResumePending === true));
-  const jobToLabel = activeJob ? cloudSizeLabel(account, activeJob.toSizeId) : null;
+  const jobToLabel = activeJob ? cloudSizeLabel(account, cloudLaneJobSizes(activeJob).to) : null;
   const os = computer.os === "mac" ? "mac" : "linux";
   const cardHeading = isRunner ? "Borrowed" : subject.displayName;
   const targetPhrase = isRunner

@@ -7,6 +7,8 @@ import {
   CLOUD_LANE_SAVE_WARNING_DETAIL,
   cloudLaneJobGrowsDiskOnly,
   cloudLaneJobIsLive,
+  cloudLaneJobSizeFields,
+  cloudLaneJobSizes,
   cloudLaneJobStageIds,
   CLOUD_WORK_UNREAD_MESSAGE,
   cloudRestingWorkState,
@@ -28,7 +30,7 @@ import {
   createTierRequestTelling,
   type CloudTierRequestAnswerArgs,
 } from "../../../shared/cloudTierRequest";
-import { cloudTierOfShape, cloudTiers, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeRequest, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudCatalog } from "../../../shared/adeCloud";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { sanitizeRendererProjectBinding } from "../../../shared/projectBinding";
@@ -665,7 +667,7 @@ export function createWebCloudResizes(deps: {
       try {
         status = (await api.resize(job.instanceId, growOnly
           ? { disk: diskGb ?? 0, computerIdle: true }
-          : { cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
+          : { ...cloudSizeRequest(record.tier.id), cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
       } catch (error) {
         // The save left a grow note that would read the next restart as a disk grow.
         if (growOnly && wasAwake) {
@@ -761,7 +763,7 @@ export function createWebCloudResizes(deps: {
       const { computer, tier } = args;
       const request = webTierRequestOf(args.request);
       if (changing(computer.id)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
-      const from = cloudTierOfShape({ type: computer.type, cpu: computer.resources?.cpu, memoryGb: computer.resources?.memory }, cloudTiers(args.catalog));
+      const from = cloudTierOfShape({ type: computer.type, cpu: computer.resources?.cpu, memoryGb: computer.resources?.memory }, cloudAllSizes(args.catalog));
       const diskGb = diskGrowOf(args.diskGb, computer.resources?.disk ?? null, tier);
       if (from?.id === tier.id && diskGb == null) throw new Error(`It's already ${tier.label}.`);
       const lane = cloudMachineLaneFactsOf(computer.metadata);
@@ -774,8 +776,7 @@ export function createWebCloudResizes(deps: {
         laneId: lane?.laneId ?? null,
         laneName: lane?.laneName ?? computer.metadata[CLOUD_LANE_NAME_METADATA] ?? computer.name ?? computer.id,
         projectOrigin: lane?.projectOrigin ?? null,
-        fromSizeId: from?.id ?? null,
-        toSizeId: tier.id,
+        ...cloudLaneJobSizeFields(from?.id ?? null, tier.id),
         ...cloudTierRequestIdsOf(args.request),
         diskGb,
       }, tier, request);
@@ -836,8 +837,7 @@ export function createWebCloudResizes(deps: {
         laneId: job.laneId,
         laneName: job.laneName,
         projectOrigin: job.projectOrigin,
-        fromSizeId: job.fromSizeId,
-        toSizeId: job.toSizeId,
+        ...cloudLaneJobSizeFields(cloudLaneJobSizes(job).from, record.tier.id),
         requestedByChat: job.requestedByChat,
         requestId: job.requestId ?? null,
         diskGb: job.diskGb ?? null,

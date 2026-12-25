@@ -141,8 +141,9 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, `owedDeletes.ts`, and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
-account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
-`cloudMentions.ts` (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`),
+account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts` (the
+size model every surface reads), `cloudMentions.ts` (`@cloud:linux`,
+`@cloud:linux?size=<tier>`, `@cloud:mac`),
 `cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`,
 `cloudTierRequest.ts`.
 
@@ -437,7 +438,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   [Chat > DAEX Cloud lanes](../chat/README.md#daex-cloud-lanes).
 - **The composer**: one DAEX Cloud row in "Run on"; a size button (default
   `cloudDefaultTier`, Small). A size pick there, or in the new lane dialog,
-  saves `cloudDefaultTier`, as the Linux | Mac pick saves `cloudDefaultOs`; a
+  saves `cloudDefaultTier` (a tier, or the size's own id when it has none; an
+  app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`; a
   Linear batch and a deleted computer's banner keep their own pick. Send turns
   off when the account is out of credits,
   at its computer limit, or the disk is full.
@@ -695,6 +697,25 @@ Medium-hour; the person sees credits.
   the four rows, else Small, as apps in use say. The DAEX Cloud iPhone draws one credit a minute,
   charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
+- **How apps show sizes** (`shared/cloudTiers.ts`): two kinds, **Standard**
+  (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
+  Windows VM), each a row of steps from least to most memory
+  (`cloudSizeKinds`). `CloudSizeStepper.tsx` draws them everywhere a size is
+  picked: the kind, then ◀ ▶ (or the arrow keys) through its steps, with each
+  step's CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
+  size appears when the server lists it and nothing in an app names one. A
+  server from before `id` and `offered` lists its four rows, which give the same
+  two kinds with two steps each.
+  - An app holds a size as one word (`CloudSizeId`): the tier when it has one,
+    else the size's own id (`c-4x16`). A request carries both fields the server
+    reads (`cloudSizeFields`): `sizeId`, the nearest tier for a server or app
+    that knows only tiers, and `shapeId` when the size has no tier.
+  - A computer at a size nobody can pick any more (`legacy`, or not listed)
+    still shows its real CPU, memory and rate, and is never offered again.
+  - A borrowed computer (runner), `@DAEX Cloud` in a message and a device source
+    stay on the four tiers.
+  - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
+    `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. A computer whose disk is over its
   size's maximum (from before the maximum came down) keeps it: it can't grow
@@ -2531,9 +2552,17 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
 
 ### A new lane
 
-- `daex chat create --machine cloud [--size small|medium|large|xlarge] --prompt
-  "..."` makes one computer for one new lane and starts the chat there; no `--size`
-  uses `CLOUD_DEFAULT_TIER_SETTING_KEY`, else Small.
+- `daex chat create --machine cloud [--type standard|full] [--memory <GB>]
+  --prompt "..."` makes one computer for one new lane and starts the chat there;
+  no size uses `CLOUD_DEFAULT_TIER_SETTING_KEY`, else Small. `--type` alone is that
+  kind's smallest size; `--memory` alone is the cheapest size with that much.
+  `--size small|medium|large|xlarge` works as before, `--shape <id>` names one size
+  exactly (`daex cloud status` lists them), and two ways of naming a size in one
+  command are refused. The CLI sends one word and the machine that starts the lane
+  reads it against the live list (`cloudSizeWordOf`, `cloudSizeOfWord`). On a chat,
+  `--type` also takes the chat's own type, so there it is a size only with a kind's
+  name. `daex cloud resize` takes the same flags; DAEX MCP takes them on
+  `chat_start` and `lanes_create` as `cloud_type` and `memory_gb`.
 - `daex chat launch --machine cloud` (from the pushed branch; `--on
   uncommitted|local`, `--lane`, `--project`, `--clone` refused; a Linear issue
   must be whole JSON).
@@ -3032,8 +3061,12 @@ never a pin.
   - An undone move deletes its new computer. While the provider refuses that delete
     the computer is stopped, gone from every list and free, and the minute sweep
     tries again until it goes (`markDeleteOwed`, as for a cancelled start).
-- **An agent asks**: `daex cloud resize --request --size large --reason "..."`
-  (`cloud.tier_request`) posts a card; the person answers above the prompt box;
+- **A failed move that kept its new computer** (`keepTarget`: the old one is
+  gone) offers **Open the new computer** in place of Retry
+  (`openKeptMoveTarget`): it connects that computer and opens the lane there, or
+  opens Settings › DAEX Cloud when this app doesn't know it.
+- **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`
+  (`--type`, `--shape` and `--size` work too; `cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
   user-only), and the outcome is told to the agent (`tellRequestingChat`,
   `createTierRequestTelling`). An unwatched agent cannot resize.

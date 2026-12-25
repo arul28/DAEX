@@ -6,9 +6,11 @@ import { Z_LAYERS } from "../ui/zLayers";
 import { formatBytes } from "../../lib/format";
 import type { LaneTemplate } from "../../../shared/types";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
-import { cloudTierRateLabel, cloudTierShapeLabel, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeShortLabel, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudMacRateText, cloudMacShapeText, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
+import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
+import { CloudSizeStepper } from "../cloudLane/CloudSizeStepper";
 import { ADE_CLOUD_NAME, CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
 import type { CreateLaneMode } from "./CreateLaneDialog";
@@ -375,10 +377,10 @@ function cloudTierDetail(tier: CloudTier, words?: CloudUnitWords): string {
 }
 
 /**
- * The size of a lane's new ADE Cloud computer, in the dialog's own field
+ * The size of a lane's new DAEX Cloud computer, in the dialog's own field
  * look: the cloud mark filled to the size, its name, and its shape and rate.
- * The list is the catalog's sizes. Outside batch work a pick is also the
- * saved size (`useAdeCloudDraft`).
+ * It opens the size picker (`CloudSizeStepper`). Outside batch work a pick is
+ * also the saved size (`useAdeCloudDraft`).
  */
 export function LaneCloudSizeChip({
   popover,
@@ -392,21 +394,20 @@ export function LaneCloudSizeChip({
 }: {
   popover: ComposerPopoverState;
   tiers: readonly CloudTier[];
-  tierId: CloudTierId;
-  onChoose: (tier: CloudTierId) => void;
+  tierId: CloudSizeId;
+  onChoose: (tier: CloudSizeId) => void;
   /** The account's words for each size's rate. */
   words: CloudUnitWords;
-  /** The DAEX Cloud Mac offer: listed under the Linux sizes, and the chip says Linux or Mac. */
+  /** The DAEX Cloud Mac offer: the picker's third kind, and the chip says Linux or Mac. */
   macOffer?: CloudMacOffer | null;
   os?: CloudComputerOs;
   onChooseOs?: (os: CloudComputerOs) => void;
 }) {
-  const close = () => popover.onOpenChange(false);
   const current = tiers.find((tier) => tier.id === tierId) ?? null;
   const macShown = Boolean(macOffer && onChooseOs);
   const mac = macShown && os === "mac" ? macOffer : null;
   const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words)}` : "";
-  const linuxLabel = `${macShown ? "Linux · " : ""}${current?.label ?? "Small"}`;
+  const linuxLabel = `${macShown ? "Linux · " : ""}${current ? cloudSizeShortLabel(current) : "Small"}`;
   return (
     <ComposerPopover
       {...popover}
@@ -419,36 +420,25 @@ export function LaneCloudSizeChip({
         </button>
       )}
     >
-      <div role="group" aria-label="Computer">
-        {tiers.map((tier) => (
-          <PopItem
-            key={tier.id}
-            icon={<span className="cl-tile" data-tone="cloud"><CloudSizeIcon tier={tier.id} size={15} /></span>}
-            title={tier.label}
-            sub={tier.type === "vm" ? `${cloudTierDetail(tier, words)} · Android and Docker` : cloudTierDetail(tier, words)}
-            selected={!mac && tier.id === tierId}
-            onSelect={() => {
-              onChooseOs?.("linux");
-              onChoose(tier.id);
-              close();
-            }}
-          />
-        ))}
-        {macShown && macOffer ? (
-          <>
-            <div className="cl-pop-rule" />
-            <PopItem
-              icon={<span className="cl-tile" data-tone="cloud"><AppleLogo size={14} weight="fill" /></span>}
-              title={macOffer.label || "Mac"}
-              sub={`${macDetail}. ${macOffer.keeps}`}
-              selected={Boolean(mac)}
-              onSelect={() => {
-                onChooseOs?.("mac");
-                close();
-              }}
-            />
-          </>
-        ) : null}
+      <div role="group" aria-label="Computer" className="cl-pop-size">
+        <CloudSizeStepper
+          tiers={tiers}
+          value={tierId}
+          onPick={(id) => {
+            if (mac) onChooseOs?.("linux");
+            if (id !== tierId) onChoose(id);
+          }}
+          leftMilli={null}
+          words={words}
+          extraKind={macShown && macOffer ? cloudMacKind({
+            offer: macOffer,
+            on: mac != null,
+            onPick: () => onChooseOs?.("mac"),
+            leftMilli: null,
+            words,
+            view: null,
+          }) : null}
+        />
       </div>
     </ComposerPopover>
   );

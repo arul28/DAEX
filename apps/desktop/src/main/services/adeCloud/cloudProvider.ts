@@ -56,7 +56,7 @@ import type {
   CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
 
-import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
+import type { CloudResizeResources, CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
 export type { CloudExecResult, CloudInstance, CloudLaneWithoutComputer, CloudUpdateChannel, CloudUpdateCheck };
 
@@ -200,7 +200,7 @@ export type CloudProvider = {
    * `origin: "mcp"`: an outside agent asked, refused on the free plan
    * (`outside_agent_free_plan`).
    */
-  resizeInstance(id: string, resources: { cpu?: number; memory?: number; disk?: number }, options?: { computerIdle?: boolean; origin?: "auto" | "mcp"; launchId?: string }): Promise<string>;
+  resizeInstance(id: string, resources: CloudResizeResources, options?: { computerIdle?: boolean; origin?: "auto" | "mcp"; launchId?: string }): Promise<string>;
   createBackup(id: string): Promise<{ id: string | null; created: number | null; sizeBytes: number | null }>;
   setAutoSleep(id: string, policy: { autoSleep: boolean; idleTimeoutSeconds?: number }): Promise<void>;
   addPublicPort(id: string, input: { port: number; label: string }): Promise<{ port: number; url: string }>;

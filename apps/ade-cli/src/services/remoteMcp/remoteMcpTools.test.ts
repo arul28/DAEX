@@ -14,8 +14,8 @@ import { symlinksSupported } from "../../test/symlinks";
 /** One value for every input a tool declares, so each flag it can emit is emitted. */
 /** Inputs a tool refuses together: the test fills the other side. */
 const EXCLUSIVE_INPUTS: Readonly<Record<string, readonly string[]>> = {
-  chat_start: ["lane", "dry_run", "size", "os", "launch_id"],
-  lanes_create: ["existing_branch", "size", "os", "launch_id"],
+  chat_start: ["lane", "dry_run", "size", "cloud_type", "memory_gb", "os", "launch_id"],
+  lanes_create: ["existing_branch", "size", "cloud_type", "memory_gb", "os", "launch_id"],
   chat_events: ["cursor"],
 };
 
@@ -148,6 +148,9 @@ describe("ADE MCP typed tools", () => {
       expect(() => buildCliPlan(builtLane.argv)).not.toThrow();
     }
 
+    const byKind = lanesCreate.build({ __adeCloudStart: true, name: "big", cloud_type: "standard", memory_gb: 16 });
+    expect("argv" in byKind && byKind.argv).toEqual(expect.arrayContaining(["--type=standard", "--memory=16"]));
+
     // Cloud-only fields without machine: "cloud" (even with caller-supplied `cloud: true`) must refuse.
     const refused = chatStart.build({
       cloud: true,
@@ -156,6 +159,7 @@ describe("ADE MCP typed tools", () => {
       size: "large",
     });
     expect("error" in refused).toBe(true);
+    expect("error" in lanesCreate.build({ name: "big", memory_gb: 16 })).toBe(true);
   });
 
   it("lane_share is full-access only (hidden and refused for read scope), plain text, and cannot escalate create_watch above Watch", async () => {

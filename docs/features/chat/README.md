@@ -2156,7 +2156,7 @@ the person picks one there. **Cancel** keeps the draft.
 
 <a id="ade-cloud-lanes"></a>
 
-A launch with `cloud: { sizeId }` (`shared/cloudTiers.ts`) gets one new DAEX
+A launch with `cloud: { sizeId, shapeId? }` (`shared/cloudTiers.ts`) gets one new DAEX
 Cloud computer for its one lane, made by the account server's launcher
 (`/cloud/launches`; see [DAEX Cloud](../ade-cloud/README.md)). The owner (desktop
 main `cloudLaneLaunchService.ts`, or a brain for the CLI) sends the launch

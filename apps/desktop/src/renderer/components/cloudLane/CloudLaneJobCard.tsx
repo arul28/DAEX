@@ -17,6 +17,7 @@ import {
   CLOUD_LANE_JOB_STAGE_LABELS,
   cloudLaneJobGrowsDiskOnly,
   cloudLaneJobIsLive,
+  cloudLaneJobSizes,
   type CloudLaneJobSnapshot,
   type CloudLaneJobStage,
   type CloudLaneJobStageId,
@@ -40,7 +41,7 @@ import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { LaneIcon } from "../ui/vcsIcons";
 import { Banner } from "../ui/notice";
 import { cn } from "../ui/cn";
-import { cancelCloudLaneJob, dismissCloudLaneJob, promoteCloudLaneJobNow, retryCloudLaneJob } from "./cloudLaneActions";
+import { cancelCloudLaneJob, dismissCloudLaneJob, openKeptMoveTarget, promoteCloudLaneJobNow, retryCloudLaneJob } from "./cloudLaneActions";
 import { cloudLaneJobPresentation, cloudLaneJobTitle, cloudSizeLabel } from "./cloudLaneJobPresentation";
 import { setCloudLaneJobBar, useCloudLaneJobBar } from "./cloudLaneStores";
 import "./cloudLane.css";
@@ -74,6 +75,8 @@ const STAGE_ICON: Record<CloudLaneJobStageId, Icon> = {
   connect: PlugsConnected,
   remove: Trash,
 };
+
+type CloudLaneJobAction = "retry" | "open" | "promote" | "cancel" | "dismiss";
 
 /** Cards stay until the person closes them only when the job is over. */
 function cloudLaneJobDismissable(job: CloudLaneJobSnapshot): boolean {
@@ -178,7 +181,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
   headless?: boolean;
   className?: string;
 }) {
-  const [busy, setBusy] = useState<"retry" | "promote" | "cancel" | "dismiss" | null>(null);
+  const [busy, setBusy] = useState<CloudLaneJobAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const compact = variant === "panel";
   const failed = job.phase === "failed";
@@ -199,14 +202,16 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
   const metaSize = compact ? "text-[10.5px]" : "text-[length:calc(var(--chat-font-size)*11/14)]";
   // Running wears the ADE Cloud blue; a failed step card stays amber, as the launch card does.
   const tileTone = live ? "adec-tile" : failed ? TILE_TONE.failed : job.phase === "online" ? TILE_TONE.done : TILE_TONE.skipped;
-  const fromLabel = cloudSizeLabel(account, job.fromSizeId);
-  const toLabel = cloudSizeLabel(account, job.toSizeId);
+  const sizes = cloudLaneJobSizes(job);
+  const fromLabel = cloudSizeLabel(account, sizes.from);
+  const toLabel = cloudSizeLabel(account, sizes.to);
 
-  const run = async (kind: "retry" | "promote" | "cancel" | "dismiss") => {
+  const run = async (kind: CloudLaneJobAction) => {
     setBusy(kind);
     setError(null);
     try {
       if (kind === "retry") await retryCloudLaneJob(job.jobId);
+      else if (kind === "open") await openKeptMoveTarget(job);
       else if (kind === "promote") await promoteCloudLaneJobNow(job.jobId);
       else if (kind === "dismiss") await dismissCloudLaneJob(job.jobId);
       else await cancelCloudLaneJob(job.jobId);
@@ -223,7 +228,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
       cloudLaneJobTitle(job, account),
       `Lane: ${job.laneName}`,
       `Computer: ${job.instanceId}${job.fromInstanceId !== job.instanceId ? ` (from ${job.fromInstanceId})` : ""}`,
-      `Size: ${job.fromSizeId ?? "?"} to ${job.toSizeId} (${job.kind}, ${job.timing})`,
+      `Size: ${sizes.from ?? "?"} to ${sizes.to} (${job.kind}, ${job.timing})`,
       failedStage ? `Step: ${CLOUD_LANE_JOB_STAGE_LABELS[failedStage.id]}` : null,
       job.error ?? failedStage?.error ?? null,
       `Job: ${job.jobId}`,
@@ -290,11 +295,11 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
               <span className="min-w-0 truncate">{job.laneName}</span>
             </Chip>
             {cloudLaneJobGrowsDiskOnly(job) ? null : (
-              <Chip title={`${fromLabel ?? "?"} to ${toLabel ?? job.toSizeId}`}>
-                {job.fromSizeId ? <CloudSizeIcon tier={job.fromSizeId} size={11} /> : null}
+              <Chip title={`${fromLabel ?? "?"} to ${toLabel}`}>
+                {sizes.from ? <CloudSizeIcon tier={sizes.from} size={11} /> : null}
                 {fromLabel ? <span>{fromLabel}</span> : null}
                 <span aria-hidden className="text-fg/30">to</span>
-                <CloudSizeIcon tier={job.toSizeId} size={11} />
+                <CloudSizeIcon tier={sizes.to} size={11} />
                 <span>{toLabel}</span>
               </Chip>
             )}
@@ -342,7 +347,13 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
       {failed || canCancel(job) ? (
         <div className={cn("mt-1 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 border-t border-fg/[0.05] pt-1.5", !headless && "-mx-1.5", metaSize)}>
           <span className="ml-auto" aria-hidden />
-          {failed ? (
+          {failed && job.keptTarget ? (
+            // The old computer is gone, so there is nothing to move again: the way on is the new one.
+            <TextAction tone="primary" disabled={busy != null} onClick={() => void run("open")}>
+              <HardDrives size={11} weight="bold" aria-hidden />
+              {busy === "open" ? "Opening…" : "Open the new computer"}
+            </TextAction>
+          ) : failed ? (
             <TextAction tone="primary" disabled={busy != null} onClick={() => void run("retry")}>
               <ArrowClockwise size={11} weight="bold" aria-hidden />
               {busy === "retry" ? "Retrying…" : "Retry"}

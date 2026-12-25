@@ -6,7 +6,7 @@ import { ADE_CLOUD_MACHINE_ID } from "./useAdeCloudLaneTarget";
 import type { CreateLaneAdeCloud } from "./CreateLaneDialog";
 import { useCreateLaneBranchVars } from "./useCreateLaneBranchVars";
 import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { adeCloudLaunchProblem, adeCloudStartBranchReady, startAdeCloudLaunch } from "../chat/launch/adeCloudLaunch";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
@@ -404,9 +404,9 @@ export const CreateLaneDialogHost = memo(function CreateLaneDialogHost({
    * "configure-for-chat" for a draft bound for ADE Cloud: the draft's size.
    * The place is fixed, so the size takes the machine row's place.
    */
-  adeCloudTierId?: CloudTierId | null;
+  adeCloudTierId?: CloudSizeId | null;
   /** Changes the draft's size (`adeCloudTierId`). */
-  onChooseAdeCloudTier?: (tier: CloudTierId) => void;
+  onChooseAdeCloudTier?: (tier: CloudSizeId) => void;
   /** The chat's model and provider, so "Auto-fill" tries that family first. */
   defaultModelId?: string | null;
   defaultProvider?: string | null;

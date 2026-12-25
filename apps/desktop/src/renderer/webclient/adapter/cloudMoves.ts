@@ -3,6 +3,7 @@ import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import {
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
+  cloudLaneJobSizeFields,
   cloudLaneJobStageIds,
   type CloudLaneJobPhase,
   type CloudLaneJobSnapshot,
@@ -10,7 +11,7 @@ import {
   type CloudLaneJobStageId,
 } from "../../../shared/cloudLaneLife";
 import { cloudTierRequestIdsOf } from "../../../shared/cloudTierRequest";
-import { cloudTier, isCloudTierId, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeIdOf, cloudSizeOfFields, cloudSizeRequest, cloudTier, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudInstance, CloudMoveRecord } from "../../../../../account-directory/src/cloud/contract";
 import { webTierRequestOf, type WebTierRequest, type WebTierRequestInput, type WebTierRequestTeller } from "./cloudLaneLifeWeb";
 import { BRAND } from "../../../shared/brand";
@@ -125,22 +126,31 @@ function phaseOf(record: CloudMoveRecord): CloudLaneJobPhase {
   return "running";
 }
 
+/** The new computer of a move that failed after the old one was gone: the server kept it, with the lane's files. */
+function moveKeptTarget(record: CloudMoveRecord): CloudLaneJobSnapshot["keptTarget"] {
+  if (record.state !== "failed" || record.sourceDeleted !== true || !record.targetInstanceId) return null;
+  return { instanceId: record.targetInstanceId, machineKey: record.targetMachineKey ?? null };
+}
+
 /** A move as a lane job; its record names the timing and the size request it answers (an older server, neither: "now", none). */
 export function laneJobOfMove(record: CloudMoveRecord): CloudLaneJobSnapshot {
-  const toSizeId: CloudTierId = record.sizeId ?? (record.to === "full" ? "large" : "small");
+  // An older server names no size for one outside the four tiers: its kind's smallest, so the card still says the kind.
+  const to = cloudSizeOfFields(record) ?? (record.to === "full" ? "large" : "small");
+  const kept = moveKeptTarget(record);
+  const onTarget = record.targetInstanceId && (record.state === "done" || kept) ? record.targetInstanceId : null;
   const { requestId, requestedByChat } = cloudTierRequestIdsOf(record);
   return {
     jobId: record.moveId,
     kind: "move",
     timing: record.timing === "idle" ? "idle" : "now",
-    instanceId: record.state === "done" && record.targetInstanceId ? record.targetInstanceId : record.sourceInstanceId,
+    instanceId: onTarget ?? record.sourceInstanceId,
     fromInstanceId: record.sourceInstanceId,
-    machineKey: (record.state === "done" ? record.targetMachineKey : record.sourceMachineKey) ?? null,
+    machineKey: (record.state === "done" || kept ? record.targetMachineKey : record.sourceMachineKey) ?? null,
     laneId: null,
     laneName: record.sourceName,
     projectOrigin: null,
-    fromSizeId: null,
-    toSizeId,
+    ...cloudLaneJobSizeFields(null, to),
+    ...(kept ? { keptTarget: kept } : {}),
     phase: phaseOf(record),
     stages: stagesOf(record),
     error: record.state === "failed" ? record.error ?? record.message : null,
@@ -214,12 +224,15 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
         : {};
       const instanceId = typeof args.instanceId === "string" ? args.instanceId.trim() : "";
       if (!instanceId) throw new Error("Name the computer.");
-      if (!isCloudTierId(args.sizeId)) throw new Error("Pick a size.");
+      const size = cloudSizeIdOf(args.sizeId);
+      if (!size) throw new Error("Pick a size.");
       const client = need();
       if (changing(instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
       const [computer, account] = await Promise.all([client.computer(instanceId), client.account()]);
       const catalog = cloudCatalogOf(account);
-      const tier = cloudTier(catalog, args.sizeId);
+      const now = cloudTierOfShape({ type: computer.type, cpu: computer.resources?.cpu, memoryGb: computer.resources?.memory }, cloudAllSizes(catalog));
+      // A computer at a size no longer offered can still grow its disk there.
+      const tier = cloudTier(catalog, size) ?? (now?.id === size ? now : null);
       if (!tier) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
       if ((computer.type === "vm" ? "vm" : "default") === tier.type) {
         return options.resizeInPlace({
@@ -235,7 +248,7 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
       const record = await client.startMove(instanceId, {
         moveId: crypto.randomUUID(),
         to: tier.type === "vm" ? "full" : "standard",
-        sizeId: tier.id,
+        ...cloudSizeRequest(tier.id),
         origin: "person",
         timing: args.timing === "now" ? "now" : "idle",
         // The server keeps the request on the move's record, so any tab that follows it tells the chat.
@@ -264,14 +277,16 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
     async retryJob(raw: unknown): Promise<CloudLaneJobSnapshot | null> {
       const jobId = raw && typeof raw === "object" ? (raw as { jobId?: unknown }).jobId : null;
       const old = typeof jobId === "string" ? followed.get(jobId) : null;
-      if (!old || isLive(old) || old.state === "done") return old ? laneJobOfMove(old) : null;
+      // Done, or its new computer was kept and there is no old one left to move again from.
+      if (!old || isLive(old) || old.state === "done" || moveKeptTarget(old)) return old ? laneJobOfMove(old) : null;
       // A Retry from a card that still shows an older failure: one change of a computer at a time.
       if (changing(old.sourceInstanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
       // A move that ended without moving: the same move again, with a new id (the same timing and request).
+      const oldSize = cloudSizeOfFields(old);
       const record = await need().startMove(old.sourceInstanceId, {
         moveId: crypto.randomUUID(),
         to: old.to,
-        ...(old.sizeId ? { sizeId: old.sizeId } : {}),
+        ...(oldSize ? cloudSizeRequest(oldSize) : {}),
         origin: "person",
         ...(old.timing ? { timing: old.timing } : {}),
         ...moveRequestFields(webTierRequestOf(old)),

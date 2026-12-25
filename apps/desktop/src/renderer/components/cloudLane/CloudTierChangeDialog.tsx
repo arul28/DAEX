@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
-import { cloudTierOfMachine, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
@@ -10,7 +10,7 @@ import { BRAND } from "../../../shared/brand";
 
 /**
  * A person's tier change for one cloud lane, from the dashboard or the chat's
- * ADE Cloud chip: the tier-change card with the four sizes (with
+ * ADE Cloud chip: the tier-change card with the size picker (with
  * `initialMode` "disk", a disk grow at the size it has). Once it starts,
  * the dialog closes and the change shows where it doesn't hold the app: the
  * corner panel (`CloudLaneJobsSlideOut`), the lane's row on the dashboard and
@@ -42,8 +42,8 @@ export function CloudTierChangeDialog({
   if (read && result && (kept?.machine !== read || kept.account !== result.account)) setKept({ machine: read, account: result.account });
   const machine = read ?? kept?.machine ?? null;
   const account = result?.account ?? kept?.account ?? null;
-  const fromSizeId = useMemo<CloudTierId | null>(
-    () => (machine ? cloudTierOfMachine(machine, cloudTiers(cloudCatalogOf(account)))?.id ?? null : null),
+  const fromSizeId = useMemo<CloudSizeId | null>(
+    () => (machine ? cloudTierOfMachine(machine, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null),
     [account, machine],
   );
   const computer = useMemo(() => (machine ? tierChangeComputerOf(machine) : null), [machine]);
@@ -63,7 +63,7 @@ export function CloudTierChangeDialog({
       open
       onOpenChange={(open) => { if (!open) onClose(); }}
       title={mode === "disk" ? `Grow the disk of ${laneName}` : `Change the size of ${laneName}`}
-      size={mode === "disk" ? "md" : "lg"}
+      size="md"
       actions={[]}
     >
       {!showCard && unreachable ? (

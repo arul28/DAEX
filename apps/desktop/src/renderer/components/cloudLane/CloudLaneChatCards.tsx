@@ -1,15 +1,17 @@
 import { useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 import { CaretDown, X } from "@phosphor-icons/react";
 import type { AdeCardPayload } from "../../../shared/adeCard";
-import type { CloudAccountState } from "../../../shared/adeCloud";
+import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot } from "../../../shared/cloudLaneLife";
 import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
   cloudTierRequestOfCard,
+  cloudTierRequestSize,
   type CloudTierRequest,
   type CloudTierRequestAnswer,
 } from "../../../shared/cloudTierRequest";
+import { cloudAllSizes, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { ipcErrorMessage } from "../../lib/format";
@@ -270,13 +272,22 @@ function AnswerError({ error, onHide, onClose }: { error: string; onHide: () => 
 }
 
 /** The account (sizes, rates, credits) and the computer's disk, read only while a card still asks. */
-function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): { account: CloudAccountState | null; computer: ReturnType<typeof tierChangeComputerOf> | null } {
+function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): {
+  account: CloudAccountState | null;
+  computer: ReturnType<typeof tierChangeComputerOf> | null;
+  /** The size it runs at now, for a request that names none: one with no tier. */
+  computerSize: CloudSizeId | null;
+} {
   const machines = useCloudMachines(enabled);
   const account = machines.result?.state === "ok" ? machines.result.account : null;
   const box = request && machines.result?.state === "ok"
     ? machines.result.machines.find((entry) => entry.instanceId === request.instanceId) ?? null
     : null;
-  return { account, computer: box ? tierChangeComputerOf(box) : null };
+  return {
+    account,
+    computer: box ? tierChangeComputerOf(box) : null,
+    computerSize: box ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +313,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
     )
     : null;
   const asking = Boolean(request) && !answered && !dismissed && !job;
-  const { account, computer } = useRequestFacts(request, asking && !pinned);
+  const { account, computer, computerSize } = useRequestFacts(request, asking && !pinned);
   const answer = useTierRequestAnswer({ request, binding });
 
   if (!request) {
@@ -337,8 +348,8 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
         facts={{
           laneName: request.computerName,
           instanceId: request.instanceId,
-          fromSizeId: request.fromSizeId,
-          toSizeId: request.toSizeId,
+          fromSizeId: request.fromSizeId ?? computerSize,
+          toSizeId: cloudTierRequestSize(request),
           reason: request.reason || null,
         }}
         account={account}
@@ -407,7 +418,7 @@ function PinnedTierRequest({
 }) {
   const [folded, setFolded] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
-  const { account, computer } = useRequestFacts(request, !folded);
+  const { account, computer, computerSize } = useRequestFacts(request, !folded);
   // Closed by the dismissed store: the box above reads it again and lets this go.
   const answer = useTierRequestAnswer({ request, binding });
   return (
@@ -447,8 +458,8 @@ function PinnedTierRequest({
             facts={{
               laneName: request.computerName,
               instanceId: request.instanceId,
-              fromSizeId: request.fromSizeId,
-              toSizeId: request.toSizeId,
+              fromSizeId: request.fromSizeId ?? computerSize,
+              toSizeId: cloudTierRequestSize(request),
               reason: request.reason || null,
             }}
             account={account}

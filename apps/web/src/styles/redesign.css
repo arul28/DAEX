@@ -469,11 +469,15 @@ body:has(.dx) { background-color: #0b0919; color: #14111f; }
 .machine-rates-name { display: grid; grid-template-columns: 34px 84px auto; align-items: center; justify-content: start; gap: 0 11px; font-size: 14px; font-weight: 400; color: var(--dx-ink-2); }
 .machine-rates-name b { font-size: 15.5px; font-weight: 600; letter-spacing: -0.015em; color: var(--dx-ink); }
 .machine-rates-name > span:first-child { width: 34px; height: 34px; }
-.machine-rates [data-group="apple"] .machine-rates-name { grid-template-columns: 34px auto; }
-.machine-rates [data-group="apple"] .machine-rates-name > span:first-child { grid-row: span 2; }
+.machine-rates :is([data-group="apple"], [data-split]) .machine-rates-name { grid-template-columns: 34px auto; }
+.machine-rates :is([data-group="apple"], [data-split]) .machine-rates-name > span:first-child { grid-row: span 2; }
+/* Standard and Full Linux apart (`linuxGroupsOf`): a size without a name has one line, centered on its mark. */
+.machine-rates [data-split] .machine-rates-name > b:last-child { grid-row: span 2; }
 .machine-rates > p { margin-top: 12px; font-size: 13px; color: var(--dx-ink-3); }
 @media (max-width: 1279px) {
   .machine-rates-cards { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+  .machine-rates-cards[data-split] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .machine-rates [data-split] > [data-group="apple"] { grid-column: 1 / -1; }
   .machine-rates [data-group="linux"] { grid-column: auto; }
 }
 @media (min-width: 1024px) and (max-width: 1279px) {
@@ -481,7 +485,7 @@ body:has(.dx) { background-color: #0b0919; color: #14111f; }
   .machine-rates-name > span:first-child { grid-row: span 2; }
 }
 @media (max-width: 1023px) {
-  .machine-rates-cards { grid-template-columns: minmax(0, 1fr); }
+  .machine-rates-cards, .machine-rates-cards[data-split] { grid-template-columns: minmax(0, 1fr); }
 }
 @media (min-width: 641px) and (max-width: 1023px) {
   .machine-rates :is(th, td):last-child { min-width: 114px; }

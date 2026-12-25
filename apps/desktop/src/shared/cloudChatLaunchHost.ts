@@ -17,6 +17,7 @@ import {
 } from "../../../account-directory/src/cloud/contract";
 import { CLOUD_LAUNCH_IN_PROGRESS } from "./accountCloudLaunches";
 import { normalizeCloudMachineName, type CloudCatalog } from "./adeCloud";
+import { cloudKnownSize, cloudSizeOfFields } from "./cloudTiers";
 import { isAdeCloudBinding } from "./adeCloud/binding";
 import { BRAND } from "./brand";
 import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, isChatLaunchTerminal, toQueuedMessage } from "./chatLaunch";
@@ -56,7 +57,6 @@ import {
   type SetupSizeRead,
 } from "./cloudLaunchCard";
 import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaneLaunchStartRefusal, type CloudLaneLaunchAttachmentSource } from "./cloudLaneLaunch";
-import { cloudTier } from "./cloudTiers";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import { AdeExpectedError } from "./expectedError";
 import { foundLaunchSnapshot } from "./cloudChatLaunchFound";
@@ -570,7 +570,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   /* ---- The server's record ---- */
 
   const computerWords = (record: HeldLaunch): string | null =>
-    cloudLaunchComputerWords(record.snapshot.cloud, cloudTier(deps.catalog(), record.snapshot.cloud.sizeId));
+    cloudLaunchComputerWords(record.snapshot.cloud, cloudKnownSize(deps.catalog(), cloudSizeOfFields(record.snapshot.cloud)));
 
   /** The computer's row says its size as it is now. */
   const showSize = (record: HeldLaunch): void => {

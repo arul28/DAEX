@@ -4,7 +4,7 @@ import {
   type CloudMachine,
 } from "../../../shared/adeCloud";
 import { androidFirstStartNeedMb } from "../../../shared/androidDisk";
-import { cloudTierFacts, cloudTierHoldsDisk, cloudTiers, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
+import { cloudSizeShortLabel, cloudTierFacts, cloudTierHoldsDisk, cloudTiers, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
 
 /**
  * What a size change means for the lane's disk, in plain words, from data
@@ -52,13 +52,14 @@ const roundGb = (gb: number) => Math.max(0, Math.floor(gb * 10) / 10);
 export function tierChangeDiskLine(input: { to: CloudTier; move: boolean; currentGb: number | null; from?: CloudTierShape | null }): string | null {
   const { to, move, currentGb, from = null } = input;
   const max = to.diskMaxGb;
+  const name = cloudSizeShortLabel(to);
   // A move keeps the old disk too, so the same rule holds for it.
   if (!cloudTierHoldsDisk(to, currentGb, from)) {
-    return `${to.label} holds a disk of up to ${max} GB, and this computer's disk is ${currentGb} GB. A disk can't shrink, so pick a size that holds it.`;
+    return `${name} holds a disk of up to ${max} GB, and this computer's disk is ${currentGb} GB. A disk can't shrink, so pick a size that holds it.`;
   }
-  if (move) return max != null ? `The new computer's disk can grow to ${max} GB at ${to.label}.` : null;
-  if (currentGb == null) return max != null ? `The disk keeps its size; ${to.label} lets it grow to ${max} GB.` : null;
-  if (max != null && max > currentGb) return `Disk stays ${currentGb} GB; ${to.label} lets it grow to ${max} GB.`;
+  if (move) return max != null ? `The new computer's disk can grow to ${max} GB at ${name}.` : null;
+  if (currentGb == null) return max != null ? `The disk keeps its size; ${name} lets it grow to ${max} GB.` : null;
+  if (max != null && max > currentGb) return `Disk stays ${currentGb} GB; ${name} lets it grow to ${max} GB.`;
   return `Disk stays ${currentGb} GB.`;
 }
 
@@ -118,7 +119,7 @@ export function tierChangeAndroidNote(input: {
   // A bigger size first, when this one's disk can't hold it at all.
   if (to.diskMaxGb != null && to.diskMaxGb < needDiskGb) {
     const bigger = cloudTiers(cloudCatalogOf(account)).find((tier) => cloudTierFacts(tier).full && (tier.diskMaxGb ?? 0) >= needDiskGb);
-    if (bigger) ways.push(`pick ${bigger.label}`);
+    if (bigger) ways.push(`pick ${cloudSizeShortLabel(bigger)}`);
   }
   const way = ways.length ? ` To run Android, ${ways.join(", or ")}.` : " To run Android, free up space on it first.";
   return {

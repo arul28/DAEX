@@ -1337,7 +1337,11 @@ describe("daex new chat --machine cloud", () => {
           let result: unknown = {};
           if (message.method === "ade/initialize") result = { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
           else if (message.method === "projects.add") result = { projectId: "project-1" };
-          else if (message.params?.arguments?.domain === "cloud") {
+          else if (message.method === "cloud.call") {
+            const { action, args } = message.params as { action: string; args: Record<string, any> };
+            if (action !== "access") sent.push({ action, args });
+            result = { result: { enabled: true, ok: true } };
+          } else if (message.params?.arguments?.domain === "cloud") {
             const { action, args } = message.params.arguments;
             sent.push({ action, args });
             const launch = { launchId: args.launch?.launchId, kind: "chat", phase: "running", stages: [], laneId: "lane-1", laneName: "Fix it", sessionId: args.launch?.launchId, queuedMessages: [], agentStarted: false };
@@ -1362,6 +1366,8 @@ describe("daex new chat --machine cloud", () => {
     ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
     ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
     ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
+    ["new chat, by kind and memory", ["new", "chat", "--type", "container", "--memory", "16"], { sizeId: "standard-16gb" }],
+    ["chat create, by its own id beside the chat's own --type", ["chat", "create", "--type", "subagent", "--shape", "c-4x16"], { sizeId: "c-4x16" }],
   ])("%s keeps the chat that ran it as the parent, and --no-wait returns once the launch started", async (_label, command, cloud) => {
     const { socketPath, repo, sent } = await startCloudBrain();
     process.env.ADE_CHAT_SESSION_ID = "lead-1";
@@ -1374,6 +1380,35 @@ describe("daex new chat --machine cloud", () => {
     // Started, not finished; and the file no push carried there is named.
     expect(run.exitCode).toBe(0);
     expect(JSON.parse(run.output)).toMatchObject({ ok: true, launchId: LAUNCH, sessionId: LAUNCH, phase: "running", warning: expect.stringMatching(/1 uncommitted file/) });
+  });
+
+  // The brain gets one word and reads it against the account's sizes; the older spellings of a resize stay.
+  it.each<[string[], Record<string, unknown>]>([
+    [["resize", "box", "--size", "xlarge"], { machine: "box", shape: "xlarge" }],
+    [["resize", "box", "--shape", "4x8"], { machine: "box", shape: "4x8" }],
+    [["resize", "box", "--shape", "large"], { machine: "box", shape: "large" }],
+    [["resize", "box", "--type", "vm", "--memory", "32"], { machine: "box", shape: "full-32gb" }],
+    [["resize", "--request", "--memory", "16", "--reason", "tsc"], { size: "16gb", reason: "tsc" }],
+    [["resize", "--request", "--shape", "c-4x16", "--reason", "tsc"], { size: "c-4x16", reason: "tsc" }],
+    [["lanes", "start", "lane-1", "--type", "standard", "--memory", "16"], { lane: "lane-1", size: "standard-16gb" }],
+  ])("daex cloud %j", async (command, args) => {
+    const { socketPath, repo, sent } = await startCloudBrain();
+    await runCli(["--socket", socketPath, "--project-root", repo, "--json", "cloud", ...command]);
+    expect(sent.map((call) => call.args)).toEqual([args]);
+  });
+
+  it.each<[string[], RegExp]>([
+    [["cloud", "resize", "box", "--size", "large", "--type", "vm"], /Name the size once/],
+    [["cloud", "resize", "--request", "--size", "large", "--memory", "16", "--reason", "x"], /Name the size once/],
+    [["new", "chat", "--machine", "cloud", "--size", "large", "--type", "container"], /Name the size once/],
+    [["new", "chat", "--machine", "cloud", "--shape", "c-4x16", "--memory", "16"], /Name the size once/],
+    [["new", "chat", "--machine", "cloud", "--size", "huge"], /--size must be one of/],
+    [["new", "chat", "--machine", "cloud", "--os", "mac", "--memory", "16"], /Mac has one size/],
+    [["new", "chat", "--memory", "16"], /--memory picks the size of a new DAEX Cloud computer: add --machine cloud/],
+  ])("refuses %j", async (command, message) => {
+    const { socketPath, repo, sent } = await startCloudBrain();
+    await expect(runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, ...(command[0] === "new" ? ["--mode", "chat", ...chat] : [])])).rejects.toThrow(message);
+    expect(sent).toEqual([]);
   });
 
   it("makes its own launch id, and refuses a CLI session, a lane here and another chat's child before anything starts", async () => {

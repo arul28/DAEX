@@ -10,7 +10,7 @@ import type { AdeCardPayload, AdeCardRow } from "./adeCard";
 import { isAccountAnsweredPin, isAdeCloudTargetId } from "./adeCloud/binding";
 import type { CloudLaneJobSnapshot } from "./cloudLaneLife";
 import { savedChatsMachineKey } from "./cloudSavedChats";
-import type { CloudTierId } from "./cloudTiers";
+import { cloudSizeFields, cloudSizeOfFields, isCloudTierId, type CloudOwnSizeId, type CloudSizeId, type CloudTierId } from "./cloudTiers";
 import { sameMachineKey } from "./machineAddress";
 import type { MachineProjectRef } from "./projectIdentity";
 import type { OpenProjectBinding, RemoteOpenProjectBinding } from "./types/core";
@@ -49,7 +49,10 @@ export type CloudTierRequest = {
   /** The computer's name (the lane's name). */
   computerName: string;
   fromSizeId: CloudTierId | null;
+  /** The size asked for: its tier, or the nearest one beside `toShapeId`. */
   toSizeId: CloudTierId;
+  /** Its own id when it has no tier: it wins over `toSizeId` (`cloudTierRequestSize`). */
+  toShapeId?: CloudOwnSizeId | null;
   /** The new size's name ("Large"), as the card was built with it. */
   toLabel: string;
   /** The agent's reason, in its words. */
@@ -57,10 +60,22 @@ export type CloudTierRequest = {
   chatSessionId: string;
 };
 
+/** The size a request asks for, as the app names one. */
+export function cloudTierRequestSize(request: Pick<CloudTierRequest, "toSizeId" | "toShapeId">): CloudSizeId {
+  return cloudSizeOfFields({ sizeId: request.toSizeId, shapeId: request.toShapeId }) ?? request.toSizeId;
+}
+
+/** A size as a request's `toSizeId` and `toShapeId`. */
+export function cloudTierRequestSizeFields(size: CloudSizeId): Pick<CloudTierRequest, "toSizeId" | "toShapeId"> {
+  const { sizeId, shapeId } = cloudSizeFields(size);
+  return { toSizeId: sizeId, ...(shapeId ? { toShapeId: shapeId } : {}) };
+}
+
 /** Row keys the card carries its request in, so a client reads it back without parsing text. */
 const ROW = {
   computer: "tier_request_computer",
   size: "tier_request_size",
+  shape: "tier_request_shape",
   toLabel: "tier_request_to_label",
   reason: "tier_request_reason",
   from: "tier_request_from",
@@ -83,6 +98,7 @@ export function buildCloudTierRequestCard(request: CloudTierRequest, labels: { f
     { key: ROW.computer, icon: "info", text: request.computerName, detail: request.instanceId },
     // Its text is for people; an older ADE reads the size id from its detail.
     { key: ROW.size, icon: "info", text: labels.rate ?? `To ${to}`, detail: request.toSizeId },
+    ...(request.toShapeId ? [{ key: ROW.shape, icon: "info" as const, text: to, detail: request.toShapeId }] : []),
     { key: ROW.toLabel, icon: "info", text: to, detail: null },
     ...(request.fromSizeId ? [{ key: ROW.from, icon: "info" as const, text: `Now ${labels.from ?? request.fromSizeId}`, detail: request.fromSizeId }] : []),
     { key: ROW.reason, icon: "info", text: request.reason, detail: null },
@@ -116,12 +132,14 @@ export function cloudTierRequestOfCard(card: AdeCardPayload, chatSessionId: stri
   const computer = row(ROW.computer);
   const size = row(ROW.size);
   if (!requestId || !computer?.detail || !size?.detail) return null;
+  const from = row(ROW.from)?.detail;
+  const to = cloudSizeOfFields({ sizeId: size.detail, shapeId: row(ROW.shape)?.detail });
   return {
     requestId,
     instanceId: computer.detail,
     computerName: computer.text,
-    fromSizeId: (row(ROW.from)?.detail as CloudTierId | undefined) ?? null,
-    toSizeId: size.detail as CloudTierId,
+    fromSizeId: isCloudTierId(from) ? from : null,
+    ...(to ? cloudTierRequestSizeFields(to) : { toSizeId: size.detail as CloudTierId }),
     toLabel: row(ROW.toLabel)?.text.trim() || legacyToLabel(size.text) || size.detail,
     reason: row(ROW.reason)?.text ?? "",
     chatSessionId,

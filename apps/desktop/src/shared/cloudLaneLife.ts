@@ -11,7 +11,7 @@
 
 import type { CloudMacPhase } from "./cloudMac";
 import type { AdeCardPayload } from "./adeCard";
-import type { CloudTierId } from "./cloudTiers";
+import { cloudSizeFields, cloudSizeOfFields, isCloudTierId, type CloudOwnSizeId, type CloudSizeId, type CloudTierId } from "./cloudTiers";
 import type { CloudLaneWithoutComputer } from "./cloudLaneLaunch";
 import type { ChatLaunchStageStatus } from "./types/chatLaunch";
 import type { OpenProjectBinding } from "./types/core";
@@ -279,8 +279,18 @@ export type CloudLaneJobSnapshot = {
   /** The lane's name: the computer keeps (or a moved one gets) this name. */
   laneName: string;
   projectOrigin: string | null;
+  /** The size it had: its tier, or null with its own id in `fromShapeId` when it has none. */
   fromSizeId: CloudTierId | null;
+  fromShapeId?: CloudOwnSizeId | null;
+  /** The size it gets: its tier, or the nearest one beside its own id in `toShapeId`. Read them with `cloudLaneJobSizes`. */
   toSizeId: CloudTierId;
+  toShapeId?: CloudOwnSizeId | null;
+  /**
+   * A move that failed after the old computer was gone: the new one has the
+   * lane's files and stays (`CloudMoveRecord.sourceDeleted`). `machineKey` is
+   * how the person opens it; null while it never came online.
+   */
+  keptTarget?: { instanceId: string; machineKey: string | null } | null;
   phase: CloudLaneJobPhase;
   stages: CloudLaneJobStage[];
   error: string | null;
@@ -304,6 +314,25 @@ export type CloudLaneJobSnapshot = {
    */
   dismissedAt?: string | null;
 };
+
+/** The sizes a job changes between, as the app names one; `from` is null when it isn't known. */
+export function cloudLaneJobSizes(job: Pick<CloudLaneJobSnapshot, "fromSizeId" | "fromShapeId" | "toSizeId" | "toShapeId">): { from: CloudSizeId | null; to: CloudSizeId } {
+  return {
+    from: cloudSizeOfFields({ sizeId: job.fromSizeId, shapeId: job.fromShapeId }),
+    to: cloudSizeOfFields({ sizeId: job.toSizeId, shapeId: job.toShapeId }) ?? job.toSizeId,
+  };
+}
+
+/** Those sizes as a job's record holds them, so an app that knows only tiers still reads one. */
+export function cloudLaneJobSizeFields(from: CloudSizeId | null, to: CloudSizeId): Pick<CloudLaneJobSnapshot, "fromSizeId" | "fromShapeId" | "toSizeId" | "toShapeId"> {
+  const target = cloudSizeFields(to);
+  return {
+    fromSizeId: isCloudTierId(from) ? from : null,
+    ...(from && !isCloudTierId(from) ? { fromShapeId: from } : {}),
+    toSizeId: target.sizeId,
+    ...(target.shapeId ? { toShapeId: target.shapeId } : {}),
+  };
+}
 
 /** The job still waits for the agent or runs its steps. */
 export function cloudLaneJobIsLive(job: Pick<CloudLaneJobSnapshot, "phase">): boolean {
@@ -360,7 +389,8 @@ export type CloudLaneLifeResults = {
 
 export type CloudLaneChangeTierArgs = {
   instanceId: string;
-  sizeId: CloudTierId;
+  /** The new size: a tier, or a size's own id. An older app sends tiers only. */
+  sizeId: CloudSizeId;
   timing: CloudLaneTierTiming;
   /**
    * A resize only: grow the disk to this many GB in the same step. A size
@@ -426,7 +456,8 @@ export function cloudJoinApprovalWaitText(): string {
 
 /** A resize that keeps the size and grows only the disk (the Android pane's Grow the disk). */
 export function cloudLaneJobGrowsDiskOnly(job: CloudLaneJobSnapshot): job is CloudLaneJobSnapshot & { diskGb: number } {
-  return job.kind === "resize" && job.fromSizeId === job.toSizeId && typeof job.diskGb === "number" && job.diskGb > 0;
+  const { from, to } = cloudLaneJobSizes(job);
+  return job.kind === "resize" && from === to && typeof job.diskGb === "number" && job.diskGb > 0;
 }
 
 // ---------------------------------------------------------------------------

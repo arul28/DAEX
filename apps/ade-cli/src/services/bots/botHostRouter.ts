@@ -42,6 +42,7 @@ import {
   parseSyncGeminiVoiceArgs,
 } from "../sync/voiceCommandArgs";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { cloudSizeFieldsOf } from "../../../../desktop/src/shared/cloudTiers";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { ctoIdentityPatchPersonOnlyFields } from "../../../../desktop/src/shared/adeActionAccess";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
@@ -1604,7 +1605,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           deviceId: null,
           machineKey: null,
           name: current.name ?? goneHome.name ?? BRAND.CLOUD_NAME,
-          ...(current.sizeId ? { sizeId: current.sizeId } : {}),
+          ...cloudSizeFieldsOf(current),
           chosenAt: new Date(now()).toISOString(),
         },
       }]);
@@ -1893,7 +1894,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
             launchId: id,
             kind: "bot",
             bot: { botId: bot.id, name: bot.name, projectOrigin: bot.project?.origin ?? null },
-            ...(bot.home?.kind === "cloud" && bot.home.sizeId ? { sizeId: bot.home.sizeId } : {}),
+            ...(bot.home?.kind === "cloud" ? cloudSizeFieldsOf(bot.home) : {}),
             ...(adProof ? { adProof: { ...adProof, chatId: id } } : {}),
           } as Parameters<CloudApiClient["startLaunch"]>[0]);
           let started = await startOne(launchId);

@@ -1,17 +1,13 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
 import {
-  CLOUD_SHAPES,
   capitalizeCloudPhrase,
   cloudCatalogOf,
-  cloudHoursRate,
-  cloudMachineKindOf,
-  formatCloudHoursRate,
+  cloudShapeFor,
   type CloudMachine,
   type CloudMachineActionArgs,
   type CloudMachineActionKind,
   type CloudMachineActionResult,
   type CloudShapeId,
-  cloudSizeName,
 } from "../../../shared/adeCloud";
 import {
   ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL,
@@ -35,7 +31,7 @@ import { machineErrorText } from "../../lib/machineErrorText";
 import { cloudBoxWork, type CloudBoxWork } from "./cloudMachineModel";
 import { useCloudMachines } from "./useCloudMachines";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
-import { cloudTiers } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeShortLabel, cloudTierHoldsDisk, cloudTierOfMachine, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { BRAND } from "../../../shared/brand";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
@@ -413,15 +409,18 @@ function CloudResizeDialog({
   onResize: (shape: CloudShapeId) => void;
 }) {
   const { box, name, work } = ctx;
-  const current = box.shapeId;
-  const [picked, setPicked] = useState<CloudShapeId | null>(null);
-  const choice = picked ?? CLOUD_SHAPES.find((shape) => shape.id !== current)?.id ?? null;
-  const kind = cloudMachineKindOf(box.type);
+  const [picked, setPicked] = useState<CloudSizeId | null>(null);
   const account = useCloudMachines(true).result?.account;
-  const catalog = cloudCatalogOf(account);
   const words = cloudUnitWords(account);
-  const view = cloudPricingOf(account) ? cloudAdsViewOf(account) : null;
-  const tiers = cloudTiers(catalog);
+  const priced = cloudPricingOf(account) != null;
+  const view = cloudAdsViewOf(account);
+  // A resize keeps the kind: that kind's offered sizes, and the one it runs at.
+  const all = cloudAllSizes(cloudCatalogOf(account));
+  const current = cloudTierOfMachine(box, all);
+  const sizes = all.filter((size) => size.type === (box.type === "vm" ? "vm" : "default") && (size.offered || size.id === current?.id));
+  const holds = (size: (typeof sizes)[number]) => cloudTierHoldsDisk(size, box.resources?.diskGb, { type: box.type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
+  const choice = sizes.find((size) => size.id === picked) ?? sizes.find((size) => size.id !== current?.id && holds(size)) ?? null;
+  const choiceShape = choice && cloudShapeFor(choice);
   const running = work.runningChats > 0;
   return (
     <Dialog
@@ -433,8 +432,8 @@ function CloudResizeDialog({
       actions={[
         {
           label: running ? "Resize anyway" : "Resize",
-          onClick: () => { if (choice) onResize(choice); },
-          disabled: !choice || choice === current,
+          onClick: () => { if (choiceShape) onResize(choiceShape.id); },
+          disabled: !choiceShape || choice?.id === current?.id,
           autoFocus: true,
         },
         { label: "Cancel", onClick: onCancel, variant: "secondary" },
@@ -445,24 +444,23 @@ function CloudResizeDialog({
           <Banner layout="inline" model={{ id: "cloud-resize-running", tone: "warning", title: chatsLine(work.runningChats, name), detail: "Resizing stops them. Wait for them to finish, or resize anyway." }} />
         ) : null}
         <div role="radiogroup" aria-label="Size" className="ade-cx-cloud-shapes">
-          {CLOUD_SHAPES.map((shape) => {
-            const full = cloudHoursRate(kind, shape.id, catalog);
-            // Under Pricing v3, both prices of the size (the one the person pays now first).
-            const tier = view ? tiers.find((entry) => entry.cpu === shape.cpu && entry.memoryGb === shape.memoryGb && entry.multiplierMilli === Math.round(full * 1000)) : null;
-            const rate = tier ? cloudRateText(cloudTierRatePair(tier), view, words) : capitalizeCloudPhrase(formatCloudHoursRate(full, words));
-            const isCurrent = shape.id === current;
+          {sizes.map((size) => {
+            const isCurrent = size.id === current?.id;
+            const fits = isCurrent || holds(size);
             return (
               <button
-                key={shape.id}
+                key={size.id}
                 type="button"
                 role="radio"
-                aria-checked={shape.id === choice}
+                aria-checked={size.id === choice?.id}
                 className="ade-cx-cloud-shape"
                 data-current={isCurrent ? "true" : undefined}
-                onClick={() => setPicked(shape.id)}
+                disabled={!fits}
+                title={fits ? undefined : `Its disk is ${box.resources?.diskGb} GB; this size holds ${size.diskMaxGb} GB`}
+                onClick={() => setPicked(size.id)}
               >
-                <span className="ade-cx-cloud-shape-size kit-num">{[cloudSizeName(kind, shape, catalog), `${shape.cpu} CPU · ${shape.memoryGb} GB`].filter(Boolean).join(" · ")}</span>
-                <span className="ade-cx-cloud-shape-price kit-num">{rate}</span>
+                <span className="ade-cx-cloud-shape-size kit-num">{`${cloudSizeShortLabel(size)} · ${cloudTierShapeLabel(size)}`}</span>
+                <span className="ade-cx-cloud-shape-price kit-num">{priced ? cloudRateText(cloudTierRatePair(size), view, words) : capitalizeCloudPhrase(cloudTierRateLabel(size, words))}</span>
                 {isCurrent ? <span className="kit-tag">Now</span> : null}
               </button>
             );

@@ -68,6 +68,7 @@ import {
   setSharedAccountRollupFetcher,
 } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { consumeCliViaCmdMarker } from "../../desktop/src/main/services/cli/windowsCliLauncher";
+import { isCloudTierId } from "../../desktop/src/shared/cloudTiers";
 import { liveOnlyCallLabel } from "./lib/liveRuntimeActions";
 import {
   LEDGER_HELP,
@@ -96,6 +97,7 @@ import {
   wordIndexOutsideFreeText,
   formatMachineFanOut,
   formatMachinesRoster,
+  cloudSizeWordArg,
   isCloudLaneMachineSelector,
   ensureCloudRunnerTarget,
   isCloudRunnerRemoteWorkPrimary,
@@ -1148,7 +1150,7 @@ export type GlobalOptions = {
    * so every call of it may start a sleeping cloud computer, its lookups too.
    */
   machineCommandWakes?: boolean;
-  /** `--size` with `--machine cloud`: the new ADE Cloud computer's size (the person's saved size for new lanes when unset). */
+  /** `--size`, `--shape`, or `--type` with `--memory`, with `--machine cloud`: the new ADE Cloud computer's size as one word (`cloudSizeWordOf`; the person's saved size for new lanes when unset). */
   cloudSize?: string | null;
   /** `--os mac` with `--machine cloud`: a DAEX Cloud Mac for this start only (never a saved default). */
   cloudOs?: "linux" | "mac" | null;
@@ -2192,7 +2194,8 @@ let cliCloudEnabled = false;
 
 const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane on its own new ${BRAND.CLOUD_NAME}
                            computer, from the pushed code. --size small | medium |
-                           large | xlarge, or --os mac. --lane-name names the lane.
+                           large | xlarge, or --type standard | full with
+                           --memory <GB>, or --os mac. --lane-name names the lane.
                            --no-wait answers once it started, so several can start at
                            once. From an agent's chat it reports back when it is done.
                            Chats only. Everything else: daex help chat.
@@ -2201,7 +2204,8 @@ const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane 
 const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new ${BRAND.CLOUD_NAME} computer: ${BRAND.NAME} makes the
                                                     computer, gets the repository there (the pushed branch) and
-                                                    starts the chat there. --size small, medium, large, xlarge
+                                                    starts the chat there. --size small, medium, large, xlarge,
+                                                    or --type standard|full with --memory <GB>
                                                     (default: the size you saved for new lanes; when its setup
                                                     needs more memory it moves up by itself, Small to Medium to
                                                     a standard 16 GB, and later ones of the repo may start there).
@@ -2217,7 +2221,7 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     --machine cloud checks it or stops it.
 `;
 
-const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --os mac] [--launch-id <id>] --name <name> [...]
+const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --type standard|full --memory <GB> | --os mac] [--launch-id <id>] --name <name> [...]
                    (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks you first.
                    --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux. --no-wait answers once it started.
                    No --size: the size you saved for new lanes (when its setup needs more memory it moves up
@@ -6124,9 +6128,11 @@ ${ASC_HELP}`,
   People see all of them as one machine, "${BRAND.CLOUD_NAME}". Each lane's
   computer sleeps on its own after a few idle minutes and uses no credits while
   asleep; a message wakes it in about 20 seconds. Reading a sleeping lane's
-  saved chats does not wake it. Sizes: small, medium, large, xlarge
-  (daex cloud status lists each one's CPU, memory and credits an hour). large and
-  xlarge are full computers: Android and Docker need one.
+  saved chats does not wake it. Two kinds: a standard computer runs agents, builds
+  and tests; a full computer adds Docker, Android and Windows VMs. Name a size
+  with --size small|medium (standard) or large|xlarge (full), with --type
+  standard|full and --memory <GB>, or with --shape <id>. daex cloud status lists
+  the sizes offered now, with each one's CPU, memory, disk and credits an hour.
 
     $ daex cloud status --text                    Everything in one read: can a new lane start (and why not),
                                                     plan, hours, computers (N of your plan's), each lane, sizes
@@ -6142,7 +6148,7 @@ ${ASC_HELP}`,
     $ daex cloud lanes delete <lane>              Delete the lane, its computer and its saved chats.
                                                     ${BRAND.NAME} checks its work first; the card also offers Keep for later
     $ daex cloud lanes free <lane>                Keep for later: push its work, remove its computer, keep the lane
-    $ daex cloud lanes start <lane> [--size medium]
+    $ daex cloud lanes start <lane> [--size medium | --type standard --memory 16]
                                                     A new computer for a lane whose computer was deleted, on its branch
     $ daex cloud lanes keep <lane>                Stop the idle cleanup's delete (no wake, no credits)
     $ daex cloud lanes git <lane> --text          Its Git summary as the computer saved it
@@ -6175,8 +6181,10 @@ ${ASC_HELP}`,
                                                     again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
-    $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
+    $ daex cloud resize <machine> --size xlarge   Same kind, new size; it restarts
+                                                    (or --memory 16, --type full --memory 16, --shape vm-4x16)
     $ daex cloud resize --request --size large --reason "Android needs it"
+    $ daex cloud resize --request --memory 16 --reason "tsc ran out of memory"
                                                     An agent asks the person (a card in its chat); nothing changes until they confirm
     $ daex cloud recommend --need "a hosted Postgres for the orders table"
                                                     On ${BRAND.CLOUD_NAME} Free, for a real need the person has now: a Sponsored pick from
@@ -6194,8 +6202,8 @@ ${ASC_HELP}`,
     $ daex cloud always-allowed                   Who may start a cloud computer without asking: what you saved on
                                                     approval cards. Remove one in Settings › ${BRAND.CLOUD_NAME}
     $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
-                                                    A new lane on its own new computer (sizes: small, medium,
-                                                    large, xlarge); the chat starts there
+                                                    A new lane on its own new computer (--size, or --type
+                                                    with --memory); the chat starts there
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
   daex cloud alone is daex cloud status. status, list, hours, always-allowed,
@@ -26343,12 +26351,24 @@ const CLOUD_ON_COMPUTER_PLANS = new Map<string, (args: string[]) => CliPlan>([
   ["adopt-scouts", buildCloudAdoptScoutsPlan],
 ]);
 
+/**
+ * The size a `daex cloud` command names, as one word. `--shape large` and
+ * `--shape 4x8` are how a resize named one before sizes had ids: they stay.
+ */
+function readCloudSizeWord(args: string[]): string | null {
+  const shape = readValue(args, ["--shape"]);
+  const ask = { size: readValue(args, ["--size"]), type: readValue(args, ["--type"]), memoryGb: readValue(args, ["--memory"]) };
+  const older = shape?.trim().toLowerCase() ?? "";
+  if ((isCloudTierId(older) || /^\d+x\d+$/.test(older)) && ask.size == null && ask.type == null && ask.memoryGb == null) return older;
+  return cloudSizeWordArg({ ...ask, shape });
+}
+
 function buildCloudPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) {
     return { kind: "help", text: HELP_BY_COMMAND.cloud ?? topLevelHelpText() };
   }
   // Every value flag first: positionals are what is left.
-  const shape = readValue(args, ["--shape", "--size"]);
+  const size = readCloudSizeWord(args);
   const reason = readValue(args, ["--reason"]);
   const project = readValue(args, ["--project", "--origin"]);
   const machineKey = readValue(args, ["--machine-key"]);
@@ -26432,15 +26452,14 @@ function buildCloudPlan(args: string[]): CliPlan {
       }
       // An agent asks; the person confirms on the card in its chat.
       if (args.includes("--request")) {
-        const size = shape;
-        if (!size || !reason) throw new CliUsageError("daex cloud resize [machine] --request --size large --reason \"why\"");
+        if (!size || !reason) throw new CliUsageError("daex cloud resize [machine] --request --size large --reason \"why\" (or --type standard|full --memory <GB>)");
         const machine = firstPositional(args);
         return cloudStep("resize request", "tier_request", { size, reason, ...(machine ? { machine } : {}) });
       }
       const machine = target();
-      const size = shape ?? firstPositional(args);
-      if (!size) throw new CliUsageError("daex cloud resize <machine> --shape 4x8");
-      return cloudStep("resize", "resize", { machine, shape: size }, "cloud-result", true);
+      const shape = size ?? firstPositional(args);
+      if (!shape) throw new CliUsageError("daex cloud resize <machine> --size large (or --memory <GB>)");
+      return cloudStep("resize", "resize", { machine, shape }, "cloud-result", true);
     }
     case "delete":
     case "rm":
@@ -26451,7 +26470,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("always-allowed", "limits", {});
     case "lanes":
     case "lane":
-      return buildCloudLanesPlan(args, { project, size: shape });
+      return buildCloudLanesPlan(args, { project, size });
     case "chats":
     case "chat": {
       const verb = firstPositional(args) ?? "list";

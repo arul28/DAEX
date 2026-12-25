@@ -35,6 +35,7 @@ import {
 } from "../../../shared/adeCloud";
 import { cloudMadeByMetadata, normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
 import { CLOUD_LANE_METADATA_KEYS } from "../../../shared/cloudLaneLaunch";
+import { cloudSizeRequestOfShape } from "../../../shared/cloudTiers";
 import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger } from "./cloudProvider";
 import {
@@ -102,6 +103,18 @@ export type CloudMoveResult = CloudCreateMachineResult & {
   /** False when the old box couldn't be deleted (it is asleep and kept; delete it from its card). */
   sourceDeleted: boolean;
 };
+
+/**
+ * A move that failed after its old computer was gone: ADE's server kept the
+ * new one, with the files that arrived (`keepTarget` in `moves.ts` there).
+ * The lane is on it now, and there is no move to try again.
+ */
+export class CloudMoveTargetKept extends Error {
+  constructor(message: string, readonly target: { instanceId: string; machineKey: string | null }) {
+    super(message);
+    this.name = "CloudMoveTargetKept";
+  }
+}
 
 export type CloudMoveArgs = {
   instanceId: string;
@@ -192,7 +205,8 @@ async function moveOnServer(
       return await client.startMove!(args.instanceId, {
         moveId,
         to: args.to === "vm" ? "full" : "standard",
-        ...(shape ? { resources: { cpu: shape.cpu, memoryGb: shape.memoryGb } } : {}),
+        // By its own id too: a server that reads `shapeId` takes exactly that size.
+        ...(shape ? { ...cloudSizeRequestOfShape({ type: cloudInstanceType(args.to), cpu: shape.cpu, memoryGb: shape.memoryGb }), resources: { cpu: shape.cpu, memoryGb: shape.memoryGb } } : {}),
         // An agent's ask reaches here only after the person said yes on its card.
         origin: "person",
         timing: "now",
@@ -230,6 +244,15 @@ async function moveOnServer(
     machineKey: from.targetMachineKey ?? null,
     name: from.sourceName,
   });
+  // Left behind, the old connection kept its chats pinned to a computer
+  // that no longer exists, and every send there failed.
+  const forgetSource = (from: CloudMoveRecord): void => {
+    try {
+      deps.forgetMachineConnections?.({ machineKey: args.machineKey ?? from.sourceMachineKey ?? null, instanceId: args.instanceId });
+    } catch (error) {
+      logger.warn?.("cloud.machine_move_connection_left", { error: getErrorMessage(error) });
+    }
+  };
   for (;;) {
     // Its window went away: only the following stops; the move goes on on ADE Cloud.
     if (stoppedFollowing(options.signal)) throw new Error(`${BRAND.NAME} stopped following the move here. It goes on on ${BRAND.CLOUD_NAME}; check ${record.sourceName}'s card.`);
@@ -266,7 +289,14 @@ async function moveOnServer(
     }
     lastLine = line;
     if (record.state === "done") break;
-    if (record.state === "failed") throw new Error(record.error ?? record.message);
+    if (record.state === "failed") {
+      const message = record.error ?? record.message;
+      if (record.sourceDeleted === true && record.targetInstanceId) {
+        forgetSource(record);
+        throw new CloudMoveTargetKept(message, { instanceId: record.targetInstanceId, machineKey: record.targetMachineKey ?? null });
+      }
+      throw new Error(message);
+    }
     if (record.state === "cancelled") throw new CloudCreateCancelled(record.message || "The move was cancelled.");
     await sleep(SERVER_MOVE_POLL_MS);
     try {
@@ -281,16 +311,7 @@ async function moveOnServer(
     }
   }
   const sourceDeleted = record.sourceDeleted === true;
-  const sourceKey = args.machineKey ?? record.sourceMachineKey ?? null;
-  if (sourceDeleted) {
-    // Left behind, the old connection kept its chats pinned to a computer
-    // that no longer exists, and every send there failed.
-    try {
-      deps.forgetMachineConnections?.({ machineKey: sourceKey, instanceId: args.instanceId });
-    } catch (error) {
-      logger.warn?.("cloud.machine_move_connection_left", { error: getErrorMessage(error) });
-    }
-  }
+  if (sourceDeleted) forgetSource(record);
   const targetId = record.targetInstanceId!;
   // Kept, the old computer keeps its name; the new one has the name the move gave it.
   const name = sourceDeleted
