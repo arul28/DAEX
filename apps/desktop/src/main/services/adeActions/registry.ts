@@ -5733,6 +5733,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     deviceState: guarded(service.deviceState),
     extend: async (args) => {
       planGuard(args);
+      await refuseMovedOffCloudIphone(runtime, args);
       const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
       const rawMinutes = obj?.minutes;
       const requestedMinutes = rawMinutes === undefined
