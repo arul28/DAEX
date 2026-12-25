@@ -1285,6 +1285,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         lastActivityAt: copy.lastActivityAt ?? parentRow.lastActivityAt,
         parentChatId: parentSessionId,
         spawnKind: CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
+        // The parent's role, not the subagent's.
+        lead: null,
       };
       try {
         const response = await fetcher(cloudSavedChatPartUrl(base, machineKey, copy.chatId, 1), {

@@ -2318,9 +2318,16 @@ export function cloudWorkGroupOf(value: unknown): SessionWorkGroup | null | unde
   return value === null ? null : normalizeSessionWorkGroup(value) ?? undefined;
 }
 
-/** The Lead role in a saved row, checked and capped (`normalizeSessionLeadConfig`), with null and undefined as `cloudWorkGroupOf`'s. */
+/**
+ * The Lead role in a saved row, checked and capped (`normalizeSessionLeadConfig`),
+ * with null and undefined as `cloudWorkGroupOf`'s. Without the date of the promotion
+ * it says nothing: the check would make a Lead of any object, promoted now.
+ */
 export function cloudSessionLeadOf(value: unknown): SessionLeadConfig | null | undefined {
-  return value === null ? null : normalizeSessionLeadConfig(value) ?? undefined;
+  if (value === null) return null;
+  const promotedAt = (value as { promotedAt?: unknown } | undefined)?.promotedAt;
+  if (typeof promotedAt !== "string" || !Number.isFinite(Date.parse(promotedAt))) return undefined;
+  return normalizeSessionLeadConfig(value) ?? undefined;
 }
 
 /** The agent controls a queued message can carry: each a short word, as the chat's own settings name them. */

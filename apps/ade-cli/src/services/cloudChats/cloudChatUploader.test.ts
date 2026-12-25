@@ -100,6 +100,8 @@ describe("the saved copy of a cloud chat", () => {
     uploader.noteFiling(sessionId, { workGroup, lead });
     await vi.waitFor(() => expect(puts.slice(8).map((put) => put.lead)).toEqual([lead]));
     uploader.noteFiling(sessionId, { workGroup, lead });
+    await uploader.uploadPending(5_000);
+    expect(puts).toHaveLength(9);
     const made = lead;
     lead = null;
     await uploader.uploadPending(5_000);
