@@ -683,12 +683,17 @@ once those are taken.
   the home (`texting.json`) and tried every 5 minutes for 6 hours.
   Claude can end a turn with a text unread and answer it in the next one; it says so
   when it starts on it (`command_lifecycle`), and that turn's last message goes out too.
-  A text still in Claude's queue when the home restarts is lost with it, so the scout
-  texts "I missed your last text. Can you send it again?". A text Claude never reads is
-  owed no answer: one lost that way, one taken back in DAEX, and one in the queue of a
-  turn that failed. "I ran into a problem" covers that one, unless the scout goes on
-  with something else first. Then, if Claude hasn't started on it by the end of that
-  turn, the scout adds "I also missed an earlier text. Can you send it again?".
+  Until then the text is owed nothing.
+- **A lost text or a failed turn** is told once the scout has been quiet for 25 seconds,
+  so a retry, or Claude getting to the text after all, comes first. Claude starts on a
+  waiting text as soon as a turn is over, so one that still waits by then went with
+  Claude's queue: "I missed your last text. Can you send it again?" ("an earlier text"
+  when newer ones came since). A restart ends that queue for certain, so then it is said
+  at once. A failed turn that no later turn made up for is "I ran into a problem and
+  couldn't finish that", with a link, and covers a text lost with it. A turn that says
+  nothing, such as DAEX making room in the conversation, makes up for nothing. A text
+  taken back in DAEX, or stopped there, is not mentioned, nor is a failure once the person
+  goes on in the scout's chat there: they see it, and that answer stays in DAEX.
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX. A text that waits
