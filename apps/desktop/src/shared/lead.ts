@@ -413,6 +413,12 @@ export function isLeadSession(session: { lead?: SessionLeadConfig | null } | nul
   return Boolean(session?.lead);
 }
 
+/** Returns a shallow copy of `create` with any `lead` property stripped. */
+export function withoutLeadConfig<T extends { lead?: unknown }>(create: T): Omit<T, "lead"> {
+  const { lead: _lead, ...rest } = create;
+  return rest;
+}
+
 /**
  * Resolve the effective `LeadAvatarSpec` to draw for a Lead (falls back
  * deterministically to a built-in preset when `definition` is absent).

@@ -89,6 +89,7 @@ import {
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
+import { withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
@@ -328,7 +329,7 @@ function withCallerAccess(
  */
 function readCloudLaunchCreateWorkGroup(
   rawCreate: ChatLaunchChatArgs["create"],
-  options?: { allowLead?: boolean },
+  options: { allowLead: boolean },
 ): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
@@ -338,17 +339,16 @@ function readCloudLaunchCreateWorkGroup(
   const {
     noParent: rawNoParent,
     workGroup: rawWorkGroup,
-    lead: rawLead,
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
   const explicitWorkGroup = normalizeSessionWorkGroup(rawWorkGroup);
   if (rawWorkGroup !== undefined && rawWorkGroup !== null && !explicitWorkGroup) {
     throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
   }
+  const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
   return {
     create: {
-      ...rest,
-      ...(options?.allowLead === true && rawLead !== undefined ? { lead: rawLead } : {}),
+      ...baseCreate,
       ...(explicitWorkGroup ? { workGroup: explicitWorkGroup } : {}),
     },
     noParent: rawNoParent === true,

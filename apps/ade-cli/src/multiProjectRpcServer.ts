@@ -232,6 +232,7 @@ import {
   parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
 import type { AgentMachineBridge, MachineCallRequest } from "./services/account/agentMachineBridge";
+import { errorMessage } from "./services/account/machineBridge";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
 import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
 import { mayDeleteRemoteWorkCopy, parentSessionLookup, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
@@ -463,7 +464,7 @@ export type MultiProjectRpcHandlerOptions = {
   crossScopeChats?: Pick<
     CrossScopeChats,
     "rememberLocalCaller" | "recordRemoteChild" | "acceptRemoteWake" | "locateChat"
-  > & Partial<Pick<CrossScopeChats, "findChat" | "parentReboundSince">> | null;
+  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince">> | null;
   projectRegistry?: ProjectRegistry;
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
@@ -5824,16 +5825,18 @@ export function createMultiProjectRpcRequestHandler(
           // iOS show the remote child card while it runs. If the caller Lead
           // graduated to a Scout while `bridge.call` was in flight, emit onto
           // the rebound Scout instead of the deleted Lead.
+          let notifyParentId = callerChat;
+          let notifyRuntime = located?.runtime ?? null;
           try {
             const rebound = options.crossScopeChats?.parentReboundSince?.(callerChat, requestedAt) ?? null;
-            let notifyParentId = callerChat;
-            let notifyRuntime = located?.runtime ?? null;
             if (rebound) {
               notifyParentId = rebound.to;
-              const target = await options.crossScopeChats?.locateChat(rebound.to, {
-                boot: false,
-                ...(rebound.toScope ? { hint: rebound.toScope } : {}),
-              }) ?? null;
+              const target = options.crossScopeChats?.locateChatBootingIfFound
+                ? await options.crossScopeChats.locateChatBootingIfFound(rebound.to, rebound.toScope ?? null)
+                : await options.crossScopeChats?.locateChat(rebound.to, {
+                  boot: false,
+                  ...(rebound.toScope ? { hint: rebound.toScope } : {}),
+                }) ?? null;
               notifyRuntime = target?.runtime ?? null;
             }
             notifyRuntime?.agentChatService?.notifyRemoteChildSpawned?.({
@@ -5849,7 +5852,15 @@ export function createMultiProjectRpcRequestHandler(
               machineName: answer.machine.name,
             });
           } catch (error) {
-            console.warn("[remote-child] could not emit subagent_started into parent chat", error);
+            (notifyRuntime?.logger ?? located?.runtime.logger ?? machineProjectLogger).warn(
+              "remote_child.spawn_notify_failed",
+              {
+                childSessionId,
+                notifyParentId,
+                machineKey: answer.machine.machineKey,
+                error: errorMessage(error),
+              },
+            );
           }
         }
         return answer;

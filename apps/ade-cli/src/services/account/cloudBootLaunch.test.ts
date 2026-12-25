@@ -415,21 +415,25 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "boot-lead-authz" });
     const runWith = async (
       madeBy: Record<string, unknown> | undefined,
-      withGrant = false,
-    ): Promise<Record<string, unknown>> => {
+      options: { withGrant?: boolean; createdBy?: unknown; omitRequestChat?: boolean; topLevelLead?: boolean } = {},
+    ): Promise<Record<string, any>> => {
       const subDir = fs.mkdtempSync(path.join(dir, "lead-authz-"));
       const request = {
         launchId: LAUNCH,
-        kind: "chat",
+        kind: options.omitRequestChat ? "lane" : "chat",
         sizeId: "small",
         project: { origin: "github.com/acme/app" },
         lane: { id: "lane-cloud-1", name: "Fix it", autoName: true },
-        chat: { provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", prompt: "Fix it", messageId: "msg_0123456789abcdef01234567" },
+        ...(options.omitRequestChat
+          ? {}
+          : { chat: { provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", prompt: "Fix it", messageId: "msg_0123456789abcdef01234567" } }),
         ...(madeBy ? { madeBy } : {}),
         launch: {
-          kind: "chat",
+          kind: options.omitRequestChat ? "lane" : "chat",
+          ...(options.createdBy !== undefined ? { createdBy: options.createdBy } : {}),
+          ...(options.topLevelLead ? { lead: leadConfig } : {}),
           chat: { create: { provider: "claude", lead: leadConfig }, message: { text: "" } },
-          ...(withGrant
+          ...(options.withGrant
             ? {
                 parentGrant: {
                   parentSessionId: "remote:device-a:lead-1",
@@ -445,7 +449,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       };
       const started: Array<Record<string, any>> = [];
       const api = {
-        launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        launchStatus: async () => ({ launchId: LAUNCH, kind: request.kind, state: "joined", request, stages: [] }),
         reportLaunchStages: async () => ({}),
       } as unknown as CloudApiClient;
       await runCloudBootLaunch({
@@ -472,16 +476,22 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
         }),
         sleep: async () => {},
       } satisfies CloudBootLaunchDeps);
-      return started[0]!.chat.create as Record<string, unknown>;
+      return started[0]!;
     };
 
     configureExternalChatStore(path.join(dir, "external-chats-lead.json"));
     try {
-      expect((await runWith({ kind: "person" })).lead).toMatchObject({ v: 1 });
-      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).lead).toBeUndefined();
-      expect((await runWith({ kind: "automation", ruleId: "rule-1" })).lead).toBeUndefined();
-      expect((await runWith(undefined)).lead).toBeUndefined();
-      expect((await runWith({ kind: "person" }, true)).lead).toBeUndefined();
+      expect((await runWith({ kind: "person" })).chat.create.lead).toMatchObject({ v: 1 });
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "person" } })).chat.create.lead).toMatchObject({ v: 1 });
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "agent", chatSessionId: "c1" } })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "cli" } })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
+      expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toBeUndefined();
+      const laneOnlyNonPerson = await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" }, { omitRequestChat: true, topLevelLead: true });
+      expect(laneOnlyNonPerson.lead).toBeUndefined();
+      expect(laneOnlyNonPerson.chat?.create?.lead).toBeUndefined();
     } finally {
       configureExternalChatStore(null);
     }

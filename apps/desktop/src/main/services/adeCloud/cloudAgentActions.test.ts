@@ -59,6 +59,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     signedOut?: true;
     /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
     withExternalApprovals?: boolean;
+    /** Optional hooks invoked before resolving `permissionLevel` / `requestChatInput` (e.g. to advance fake clocks). */
+    onPermissionLevel?: () => void;
+    onRequestChatInput?: () => void;
   } = {}) {
     const ran: string[] = [];
     const cards: string[] = [];
@@ -159,6 +162,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       },
       approvals: {
         requestChatInput: async (card: { title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
+          options.onRequestChatInput?.();
           cards.push(card.title);
           cardBodies.push(card.body);
           cardRequests.push(card);
@@ -168,7 +172,10 @@ describe("ADE Cloud agent actions: approvals", () => {
             ...(options.byPerson === false ? {} : { byPerson: true }),
           };
         },
-        permissionLevel: () => options.level ?? null,
+        permissionLevel: () => {
+          options.onPermissionLevel?.();
+          return options.level ?? null;
+        },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
         planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
@@ -357,22 +364,16 @@ describe("ADE Cloud agent actions: approvals", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(1_700_000_000_000);
     try {
-      const env = setup({ level: "full-auto", answer: "yes" });
-      const origPerm = env.deps.approvals!.permissionLevel;
-      const origRequest = env.deps.approvals!.requestChatInput;
-      env.deps.approvals!.permissionLevel = async (id) => {
-        vi.advanceTimersByTime(5_000);
-        return origPerm(id);
-      };
-      env.deps.approvals!.requestChatInput = async (card) => {
-        vi.advanceTimersByTime(10_000);
-        return origRequest(card);
-      };
-      const actions = buildCloudAgentActionsBundle(env.deps).actions;
-      await actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
+      const env = setup({
+        level: "full-auto",
+        answer: "yes",
+        onPermissionLevel: () => { vi.advanceTimersByTime(5_000); },
+        onRequestChatInput: () => { vi.advanceTimersByTime(10_000); },
+      });
+      await env.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
       expect(env.starts).toHaveLength(1);
-      expect(env.starts[0]!.requestedAt).toBe(1_700_000_000_000);
       expect(Date.now()).toBeGreaterThanOrEqual(1_700_000_015_000);
+      expect(env.starts[0]!.requestedAt).toBe(1_700_000_000_000);
     } finally {
       vi.useRealTimers();
     }

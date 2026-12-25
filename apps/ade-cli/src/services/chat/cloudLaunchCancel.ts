@@ -3,6 +3,7 @@
  * ask again, and a launch that goes on spends credits, so a cancel that throws
  * (DAEX Cloud can't be reached for a moment) is tried again for a while.
  */
+import { isChatLaunchAlreadyStartedMessage } from "../../../../desktop/src/shared/chatLaunch";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { errorMessage } from "../account/machineBridge";
 
@@ -16,8 +17,7 @@ export function isCloudLaunchAlreadyStartedError(error: unknown): boolean {
   const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
     ? (error as { code: string }).code
     : null;
-  if (code === "launch_started") return true;
-  return /already started|already set up/i.test(errorMessage(error));
+  return code === "launch_started" || isChatLaunchAlreadyStartedMessage(errorMessage(error));
 }
 
 /** True when retrying `lane_launch_cancel` cannot succeed (already started, declined, user refusal, or permanent 4xx). */
@@ -39,7 +39,10 @@ export function isPermanentCloudLaunchCancelError(error: unknown): boolean {
 /** Settles with the first answer, or rejects with the last error. Calls for one launch share its tries. */
 export function createCloudLaunchCancel(
   cancel: CancelCloudLaunch,
-  logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null,
+  logger?: {
+    info?(event: string, meta?: Record<string, unknown>): void;
+    warn(event: string, meta?: Record<string, unknown>): void;
+  } | null,
 ): CancelCloudLaunch {
   const running = new Map<string, Promise<unknown>>();
 
@@ -48,7 +51,15 @@ export function createCloudLaunchCancel(
       try {
         return await cancel(input);
       } catch (error) {
-        if (isPermanentCloudLaunchCancelError(error)) throw error;
+        if (isPermanentCloudLaunchCancelError(error)) {
+          const meta = { ...input, attempt: attempt + 1, error: errorMessage(error) };
+          if (isCloudLaunchAlreadyStartedError(error)) {
+            logger?.info?.("cloud_launch_cancel.permanent", meta);
+          } else {
+            logger?.warn("cloud_launch_cancel.permanent", meta);
+          }
+          throw error;
+        }
         const waitMs = CLOUD_LAUNCH_CANCEL_RETRY_MS[attempt];
         if (waitMs === undefined) throw error;
         logger?.warn("cloud_launch_cancel.retrying", { ...input, attempt: attempt + 1, waitMs, error: errorMessage(error) });

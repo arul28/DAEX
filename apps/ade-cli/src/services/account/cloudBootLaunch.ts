@@ -61,6 +61,7 @@ import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../
 import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import { withoutLeadConfig } from "../../../../desktop/src/shared/lead";
 import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
@@ -606,13 +607,12 @@ function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchA
   });
   // The chat's id is the launch's.
   rememberChildWakeToken(args.launchId, grant.wakeToken);
-  const { lead: _lead, ...createWithoutLead } = args.chat.create;
   return {
     ...args,
     chat: {
       ...args.chat,
       create: {
-        ...createWithoutLead,
+        ...withoutLeadConfig(args.chat.create),
         orchestrationParentSessionId: grant.parentSessionId,
         spawnKind: grant.spawnKind,
         ...cloudGrantReportMode(grant),
@@ -672,19 +672,41 @@ function launchPayloadOf(
       || (baseModelId !== null && baseModelId !== chat.modelId)
     ),
   );
-  // Only a person-created launch may create a DAEX Lead; strip `lead` for
-  // agent, automation, or unattributed launches even if present in `request.launch`.
-  const allowLead = request.madeBy?.kind === "person";
+  // Defense-in-depth alongside `cloudAgentActions.ts` and `withCloudParentGrant`:
+  // only a person-made launch (without a non-person `createdBy` stamp; iOS and
+  // web omit `createdBy`) may carry `lead` onto the cloud computer.
+  const rawCreatedBy = base?.createdBy;
+  const createdByAllowed = rawCreatedBy == null
+    || (typeof rawCreatedBy === "object"
+      && !Array.isArray(rawCreatedBy)
+      && (rawCreatedBy as { kind?: unknown }).kind === "person");
+  const allowLead = request.madeBy?.kind === "person" && createdByAllowed;
+  const baseCreateForKeep = baseCreate
+    ? (allowLead ? baseCreate : withoutLeadConfig(baseCreate as Record<string, unknown> & { lead?: unknown }))
+    : null;
   // When the user switched models or providers during sign-in, drop the old
   // model's effort/fast options so the replacement model starts cleanly.
-  const keptBaseCreate = baseCreate
+  const keptBaseCreate = baseCreateForKeep
     ? Object.fromEntries(
-      Object.entries(baseCreate).filter(([key]) =>
-        (allowLead || key !== "lead")
-        && (!modelOrProviderChanged || (key !== "reasoningEffort" && key !== "fastMode")),
+      Object.entries(baseCreateForKeep).filter(([key]) =>
+        !modelOrProviderChanged || (key !== "reasoningEffort" && key !== "fastMode"),
       ),
     )
     : {};
+  const baseWithoutLead = (() => {
+    if (!base || allowLead) return base;
+    const topClean = withoutLeadConfig(base as Record<string, unknown> & { lead?: unknown });
+    if (!chat && baseChat && baseCreate && "lead" in baseCreate) {
+      return {
+        ...topClean,
+        chat: {
+          ...baseChat,
+          create: withoutLeadConfig(baseCreate as Record<string, unknown> & { lead?: unknown }),
+        },
+      };
+    }
+    return topClean;
+  })();
   // An older app built the server's word from `permissionMode` alone, so a
   // pick made in the provider's own fields (Claude's full access) arrived as
   // the fallback "default" and the chat started asking. That fallback never
@@ -715,7 +737,7 @@ function launchPayloadOf(
       }
     : {};
   return {
-    ...(base ?? {}),
+    ...(baseWithoutLead ?? {}),
     // A CLI launch reaches the server as the lane, with `cli` kept in the app's own args.
     kind: request.kind === "lane" && base?.kind === "cli" ? "cli" : request.kind,
     mode: "background",

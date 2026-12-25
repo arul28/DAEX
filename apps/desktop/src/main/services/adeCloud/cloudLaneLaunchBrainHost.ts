@@ -336,7 +336,11 @@ export function createCloudLaneLaunchBrainHost(deps: {
           ...(typeof input.requestedAt === "number" ? { requestedAt: input.requestedAt } : {}),
         })
           .catch((error: unknown) => {
-            logger.warn("cloud_lane_launch.parent_link_failed", { launchId, error: getErrorMessage(error) });
+            logger.warn("cloud_lane_launch.parent_link_failed", {
+              launchId,
+              parentChatSessionId: parentChat,
+              error: getErrorMessage(error),
+            });
             return null;
           })
         : null;

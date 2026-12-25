@@ -7,8 +7,11 @@ import {
   claudeSdkResumeSessionCompat,
   createService,
   detectAllAuth,
+  installRealTranscriptParser,
   waitForEvent,
+  writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
+import { APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
 import { createDefaultLeadConfig, LEAD_AVATAR_CATALOG } from "../../../shared/lead";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { openFreshKvDb } from "../../../test/freshKvDb";
@@ -261,6 +264,25 @@ describe("DAEX Leads runtime contracts", () => {
 
   const eventsOf = (events: AgentChatEventEnvelope[], sessionId: string, type: string): any[] =>
     events.filter((e) => e.sessionId === sessionId && e.event.type === type).map((e) => e.event);
+
+  function createColdSession(
+    sessionService: ReturnType<typeof createService>["sessionService"],
+    id: string,
+    asLead = true,
+  ): void {
+    sessionService.create({
+      sessionId: id,
+      laneId: "lane-1",
+      ptyId: null,
+      tracked: true,
+      title: `Cold ${id}`,
+      startedAt: "2026-12-24T00:00:00.000Z",
+      transcriptPath: "",
+      toolType: "claude-chat",
+    });
+    sessionService.get(id)!.status = "completed";
+    if (asLead) sessionService.setLead(id, createDefaultLeadConfig({ seed: id }));
+  }
 
   it("never cuts a Lead's running reply with child reports, and delivers them as one visible wake after it", async () => {
     const events: AgentChatEventEnvelope[] = [];
@@ -747,9 +769,11 @@ describe("DAEX Leads runtime contracts", () => {
     }
   });
 
-  it("forwards child-side pending-input resolution to external parent when in-memory tracking is empty", async () => {
-    mockClaudeReplies([]);
-    const { service } = createService();
+  it("forwards child-side pending-input resolution to external parent when in-memory tracking is empty and fails closed on answers", async () => {
+    installRealTranscriptParser();
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies(["Got it."]);
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
     const mirroredEvents: ExternalChildPendingInputEvent[] = [];
     const restoreRouter = setExternalParentRouter({
       route: () => true,
@@ -771,7 +795,110 @@ describe("DAEX Leads runtime contracts", () => {
         parentSessionId: foreignParent,
         childSessionId: restartedChild.id,
         childItemId: "post-restart-card",
+        resolution: "cancelled",
       }));
+
+      // (a) Cold/reloaded resolution where `findKnownPendingInputRequest` has no
+      // in-memory request fails closed and omits answers on the mirrored close,
+      // even when the child's own `pending_input_resolved` carries answers.
+      writeTestTranscriptEnvelopes(restartedChild.id, [{
+        sequence: 1,
+        timestamp: "2026-12-24T00:00:00.000Z",
+        sessionId: restartedChild.id,
+        event: {
+          type: "approval_request",
+          itemId: "cold-reloaded-card",
+          kind: "tool_call",
+          requestKind: "question",
+          description: "Deploy target",
+          detail: {
+            request: {
+              requestId: "cold-reloaded-card",
+              itemId: "cold-reloaded-card",
+              source: "claude",
+              kind: "question",
+              title: "Deploy target",
+              description: "Deploy target",
+              questions: [
+                { id: "env", question: "Environment?" },
+              ],
+              allowsFreeform: true,
+              blocking: true,
+              canProceedWithoutAnswer: false,
+              turnId: null,
+            },
+          },
+        },
+      }]);
+      await service.respondToInput({
+        sessionId: restartedChild.id,
+        itemId: "cold-reloaded-card",
+        decision: "accept",
+        answers: { env: "prod" },
+      });
+      expect(eventsOf(events, restartedChild.id, "pending_input_resolved").find((e) => e.itemId === "cold-reloaded-card"))
+        .toMatchObject({ resolution: "accepted", answers: { env: ["prod"] } });
+      const coldResolved = mirroredEvents.find(
+        (e): e is Extract<ExternalChildPendingInputEvent, { kind: "resolved" }> =>
+          e.kind === "resolved" && e.childItemId === "cold-reloaded-card",
+      );
+      expect(coldResolved).toMatchObject({
+        kind: "resolved",
+        parentSessionId: foreignParent,
+        childSessionId: restartedChild.id,
+        childItemId: "cold-reloaded-card",
+        resolution: "accepted",
+      });
+      expect(coldResolved?.answers).toBeUndefined();
+
+      // (b) Non-accepted (`cancelled` with replaced-card answers, and `declined`) omit answers.
+      const replacedAbort = new AbortController();
+      const replacedPromise = service.requestChatInput({
+        chatSessionId: restartedChild.id,
+        title: "Replaceable ask",
+        body: "Replaceable ask",
+        signal: replacedAbort.signal,
+        questions: [{ id: "api_key", question: "API key?", isSecret: true }, { id: "env", question: "Env?" }],
+      });
+      const replacedOpen = await waitForEvent(
+        events,
+        (e): e is AgentChatEventEnvelope => e.sessionId === restartedChild.id && e.event.type === "approval_request",
+      );
+      const replacedItemId = (replacedOpen.event as { itemId: string }).itemId;
+      replacedAbort.abort(APPLE_PLAN_REPLACED);
+      await replacedPromise;
+      const replacedClosed = mirroredEvents.find(
+        (e): e is Extract<ExternalChildPendingInputEvent, { kind: "resolved" }> =>
+          e.kind === "resolved" && e.childItemId === replacedItemId,
+      );
+      expect(replacedClosed?.resolution).toBe("cancelled");
+      expect(replacedClosed?.answers).toBeUndefined();
+
+      const declinePromise = service.requestChatInput({
+        chatSessionId: restartedChild.id,
+        title: "Declinable ask",
+        body: "Declinable ask",
+        questions: [{ id: "api_key", question: "API key?", isSecret: true }, { id: "env", question: "Env?" }],
+      });
+      const declineOpen = await waitForEvent(
+        events,
+        (e): e is AgentChatEventEnvelope =>
+          e.sessionId === restartedChild.id && e.event.type === "approval_request" && e.event.itemId !== replacedItemId,
+      );
+      const declineItemId = (declineOpen.event as { itemId: string }).itemId;
+      await service.respondToInput({
+        sessionId: restartedChild.id,
+        itemId: declineItemId,
+        decision: "decline",
+        answers: { api_key: "sk-declined-secret", env: "prod" },
+      });
+      await declinePromise;
+      const declinedClosed = mirroredEvents.find(
+        (e): e is Extract<ExternalChildPendingInputEvent, { kind: "resolved" }> =>
+          e.kind === "resolved" && e.childItemId === declineItemId,
+      );
+      expect(declinedClosed?.resolution).toBe("declined");
+      expect(declinedClosed?.answers).toBeUndefined();
     } finally {
       restoreRouter();
     }
@@ -915,24 +1042,10 @@ describe("DAEX Leads runtime contracts", () => {
     const events: AgentChatEventEnvelope[] = [];
     mockClaudeReplies([]);
     const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
-    const makeColdLead = (id: string) => {
-      sessionService.create({
-        sessionId: id,
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: "Cold release lead",
-        startedAt: "2026-12-24T00:00:00.000Z",
-        transcriptPath: "",
-        toolType: "claude-chat",
-      });
-      sessionService.get(id)!.status = "completed";
-      sessionService.setLead(id, createDefaultLeadConfig({ seed: id }));
-    };
     const coldLeadId = "cold-lead-1";
     const coldLeadResolveId = "cold-lead-2";
-    makeColdLead(coldLeadId);
-    makeColdLead(coldLeadResolveId);
+    createColdSession(sessionService, coldLeadId, true);
+    createColdSession(sessionService, coldLeadResolveId, true);
 
     const extCardId = mirroredChildCardItemId("remote-child-cold", "cold-item-1");
     const extCard2Id = mirroredChildCardItemId("remote-child-cold", "cold-item-2");
@@ -1177,23 +1290,8 @@ describe("DAEX Leads runtime contracts", () => {
     sessionService.notifyChanged = (id: string) => { notifiedSessions.push(id); };
     Object.assign(sessionService, { setWorkGroup: vi.fn() });
 
-    const makeColdRow = (id: string, asLead: boolean) => {
-      sessionService.create({
-        sessionId: id,
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: `Cold ${id}`,
-        startedAt: "2026-12-24T00:00:00.000Z",
-        transcriptPath: "",
-        toolType: "claude-chat",
-      });
-      sessionService.get(id)!.status = "completed";
-      if (asLead) sessionService.setLead(id, createDefaultLeadConfig({ seed: id }));
-    };
-
     const coldLeadId = "cold-local-lead";
-    makeColdRow(coldLeadId, true);
+    createColdSession(sessionService, coldLeadId, true);
     const child = await service.createSession({
       laneId: "lane-2",
       provider: "claude",
@@ -1237,7 +1335,7 @@ describe("DAEX Leads runtime contracts", () => {
 
     // 3. Cold promotion backfills an already-open same-project child card, and cold demotion closes it.
     const coldPromoteId = "cold-promote-lead";
-    makeColdRow(coldPromoteId, false);
+    createColdSession(sessionService, coldPromoteId, false);
     const child2 = await service.createSession({
       laneId: "lane-2",
       provider: "claude",

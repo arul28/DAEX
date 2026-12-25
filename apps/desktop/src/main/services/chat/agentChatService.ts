@@ -67815,9 +67815,9 @@ export function createAgentChatService(args: {
     knownRequest?: PendingInputRequest | null,
   ): void => {
     const request = knownRequest ?? findKnownPendingInputRequest(child, event.itemId);
-    const sanitizedAnswers = event.resolution === "accepted" && event.answers
-      ? (request ? sanitizeAnswersForTranscript(request.questions ?? [], event.answers) : event.answers)
-      : event.answers;
+    const sanitizedAnswers = event.resolution === "accepted" && request
+      ? sanitizeAnswersForTranscript(request.questions ?? [], event.answers)
+      : undefined;
     const outcome = {
       resolution: event.resolution,
       ...(sanitizedAnswers ? { answers: sanitizedAnswers } : {}),
@@ -67909,7 +67909,7 @@ export function createAgentChatService(args: {
     row: TerminalSessionSummary | null | undefined,
     persisted?: PersistedChatState | null,
   ): boolean => {
-    if (!row || row.archivedAt) return false;
+    if (!row || row.archivedAt || !isChatRowToolType(row.toolType)) return false;
     if (Boolean(getSessionLead(sessionId)) || row.identityKey === "cto") return true;
     const state = persisted !== undefined ? persisted : readPersistedStateReadOnly(sessionId);
     return state?.identityKey === "cto";
@@ -99217,7 +99217,13 @@ export function createAgentChatService(args: {
       }
     } finally {
       if (deletedSessionIds.length) {
-        getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(deletedSessionIds);
+        try {
+          getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(deletedSessionIds);
+        } catch (error) {
+          logger.warn("agent_chat.cancel_provisioning_for_deleted_parents_failed", {
+            error: getErrorMessage(error),
+          });
+        }
       }
     }
     return deleted;
@@ -99250,7 +99256,13 @@ export function createAgentChatService(args: {
       }
     } finally {
       if (deletedSessionIds.length) {
-        getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(deletedSessionIds);
+        try {
+          getExternalParentRouter()?.cancelProvisioningForDeletedParents?.(deletedSessionIds);
+        } catch (error) {
+          logger.warn("agent_chat.cancel_provisioning_for_deleted_parents_failed", {
+            error: getErrorMessage(error),
+          });
+        }
       }
     }
     return deleted;
