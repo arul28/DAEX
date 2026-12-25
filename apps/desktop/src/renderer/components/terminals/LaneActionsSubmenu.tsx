@@ -3,8 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { GitBranch } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
+import { useTabCopyPin } from "../../state/repositoryScope";
 import { LaneMenuGlyph, buildLaneMenuGroups } from "../lanes/laneContextMenuItems";
-import { LaneMenuGroups, menuItemStyle } from "../lanes/LaneContextMenu";
+import { LaneMenuGroups } from "../lanes/LaneContextMenu";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { MenuSubmenu } from "../ui/MenuSubmenu";
 import { useLaneMenuActions } from "./useWorkLaneContextMenu";
@@ -16,39 +17,20 @@ import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 import { DELETED_CLOUD_COMPUTER_MACHINE_ID } from "../cloudLane/cloudLanesWithoutComputer";
 import { openLaneOnMachinePath } from "../../lib/laneNavigation";
 
-/**
- * The lane menu, hosted as a submenu of a singleton lane's session menu.
- *
- * It renders `buildLaneMenuGroups` — the same definitions the lane divider's
- * own menu renders — rather than a transcription of them, and drives them with
- * `useLaneMenuActions`, the same wiring. Both halves are shared on purpose: the
- * previous design delegated to the real lane menu portal precisely so the two
- * could not disagree, and turning the row into a hover submenu must not buy
- * discoverability at the price of a second copy that silently falls behind.
- *
- * A foreign singleton passes its `lane` + `binding` in because that lane is
- * not in this renderer's store. The fallback button remains only for a lane
- * that still cannot be resolved at all.
- */
+/** Use the lane divider's item definitions and action wiring on every session. */
 export function LaneActionsSubmenu({
-  laneId,
-  laneName,
-  lane: laneProp = null,
+  lane,
   binding = null,
   machineId = null,
   onClose,
   onManageLane,
-  onFallbackOpen,
   triggerClassName,
-  anchor,
   onToggleWorkPin,
   workPinnedLaneIds,
   workPinLaneId,
   leadingRows = null,
 }: {
-  laneId: string;
-  laneName: string;
-  lane?: LaneSummary | null;
+  lane: LaneSummary;
   binding?: OpenProjectBinding | null;
   machineId?: string | null;
   /** Closes the parent session menu. */
@@ -58,13 +40,7 @@ export function LaneActionsSubmenu({
     laneId: string,
     extras?: { lane?: LaneSummary; binding?: OpenProjectBinding | null },
   ) => void;
-  /**
-   * Escape hatch for a lane this renderer cannot resolve: reopens the real
-   * lane menu at the session menu's anchor.
-   */
-  onFallbackOpen: (position: { x: number; y: number }) => void;
   triggerClassName: string;
-  anchor: { x: number; y: number };
   onToggleWorkPin?: (laneId: string) => void;
   workPinnedLaneIds?: string[];
   workPinLaneId?: string;
@@ -73,54 +49,45 @@ export function LaneActionsSubmenu({
 }) {
   const navigate = useNavigate();
   const lanes = useAppStore((s) => s.lanes);
-  const isRemoteProject = useAppStore((s) => s.projectBinding?.kind === "remote");
   const projectBinding = useAppStore((s) => s.projectBinding);
-  const lanesById = useMemo(() => {
-    const map = new Map<string, (typeof lanes)[number]>();
-    for (const lane of lanes) map.set(lane.id, lane);
-    return map;
-  }, [lanes]);
-  const lane = laneProp ?? lanesById.get(laneId) ?? null;
+  const tabPin = useTabCopyPin();
+  const lanePin = binding ?? tabPin;
+  const { id: laneId, name: laneName } = lane;
   const menuLanesById = useMemo(() => {
-    if (!lane || lanesById.has(lane.id)) return lanesById;
-    const map = new Map(lanesById);
+    const map = new Map(lanes.map((item) => [item.id, item]));
     map.set(lane.id, lane);
     return map;
-  }, [lane, lanesById]);
+  }, [lane, lanes]);
   const boundMachineId = machineIdForBinding(projectBinding);
   const startChatMachineId = machineId
     ?? (binding?.kind === "remote" ? binding.targetId : null);
   const isForeignLane = Boolean(
     startChatMachineId && startChatMachineId !== boundMachineId,
   );
-  // The lane's machine: the session row's binding (null for the tab's own).
-  const share = useLaneShareMenu({ laneId: lane?.id ?? null, laneName: lane?.name ?? null, laneType: lane?.laneType ?? null, pin: binding ?? null });
+  const share = useLaneShareMenu({ laneId, laneName, laneType: lane.laneType, pin: lanePin });
   const actions = useLaneMenuActions({
     close: onClose,
     onManageLane: (id) => onManageLane(id, {
-      ...(lane ? { lane } : {}),
+      lane,
       ...(binding ? { binding } : {}),
     }),
   });
 
   // The session menu says the computer rests, and has its Wake, above this submenu.
-  const cloud = useCloudLaneMenu({ laneId, laneName, pin: binding ?? projectBinding, onClose });
+  const cloud = useCloudLaneMenu({ laneId, laneName, pin: lanePin, onClose });
   const openInLanes = () => void navigate(openLaneOnMachinePath(
     laneId,
     cloud?.rest === "gone" ? DELETED_CLOUD_COMPUTER_MACHINE_ID : machineId ?? boundMachineId,
   ));
 
   // Not memoized: the menu lives for one click and its cloud part follows live stores.
-  const openInTarget = resolveOpenInTarget({
-    worktreePath: lane?.worktreePath,
-    binding: binding ?? projectBinding,
-  });
+  const openInTarget = lanePin ? resolveOpenInTarget({ worktreePath: lane.worktreePath, binding: lanePin }) : null;
   const groups = buildLaneMenuGroups({
     laneId,
     lane,
     lanesById: menuLanesById,
     visibleLaneIds: [laneId],
-    isRemoteProject: isRemoteProject || binding?.kind === "remote",
+    isRemoteProject: lanePin?.kind === "remote",
     onClose,
     ...actions,
     onStartChatInLane: (id) => actions.onStartChatInLane(id, { machineId: startChatMachineId }),
@@ -128,8 +95,8 @@ export function LaneActionsSubmenu({
     onToggleWorkPin,
     workPinnedLaneIds,
     workPinLaneId,
-    ...(openInTarget ? { openIn: openInTarget } : {}),
-    runtimePin: binding,
+    ...(openInTarget ? { openIn: { ...openInTarget, pin: lanePin } } : {}),
+    runtimePin: lanePin,
     omitTabActions: isForeignLane,
     share,
     cloud: cloud ? { ...cloud, wake: null } : null,
@@ -153,18 +120,7 @@ export function LaneActionsSubmenu({
           <div style={{ height: 1, background: COLORS.border, margin: "4px 0" }} />
         </>
       ) : null}
-      {lane ? (
-        <LaneMenuGroups groups={groups} onClose={onClose} />
-      ) : (
-        <button
-          type="button"
-          role="menuitem"
-          style={menuItemStyle}
-          onClick={() => { onClose(); onFallbackOpen(anchor); }}
-        >
-          Open lane menu…
-        </button>
-      )}
+      <LaneMenuGroups groups={groups} onClose={onClose} />
     </MenuSubmenu>
   );
 }

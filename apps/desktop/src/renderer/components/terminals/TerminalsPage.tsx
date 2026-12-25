@@ -20,7 +20,8 @@ import { useAutoDismiss } from "../../lib/useAutoDismiss";
 import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
-import { SessionListPane } from "./SessionListPane";
+import { isActiveBindingPin } from "../../lib/chatMachineRouting";
+import { resolveLaneActionsForRow, SessionListPane } from "./SessionListPane";
 import { WorkGroupEditDialog } from "./WorkGroupUi";
 import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
 import type { PressUndo } from "../../lib/pressActivation";
@@ -39,7 +40,6 @@ import { FilesPanelBesideChatContext } from "../chat/chatWorkspacePaths";
 import {
   SessionContextMenu,
   type SessionContextMenuLaneActions,
-  type SessionContextMenuOpenIn,
   type SessionContextMenuState,
 } from "./SessionContextMenu";
 import { moveSessionOnBoard } from "./sessionBoardMoveUi";
@@ -102,6 +102,7 @@ import {
   selectActiveProjectStateKey,
   rootAppStoreApi,
   useAppStore,
+  useAppStoreApi,
   useRootAppStore,
   type WorkDraftKind,
 } from "../../state/appStore";
@@ -254,6 +255,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // `launchPtySession`, so it outlives the draft pane that sent the launch.
   useChatLaunchCliDriver(work.launchPtySession);
   const { machineRouter, resolveSessionRuntimePin } = work;
+  const projectStore = useAppStoreApi();
   const projectRoot = useAppStore(selectActiveProjectRoot);
   const projectStateKey = useAppStore(selectActiveProjectStateKey);
   const projectBinding = useAppStore((s) => s.projectBinding);
@@ -653,17 +655,38 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         machineName?: string | null;
         machineId?: string | null;
         laneActions?: SessionContextMenuLaneActions | null;
-        openIn?: SessionContextMenuOpenIn | null;
         laneType?: LaneSummary["laneType"] | null;
         waitingReason?: WorkBoardWaitingReason | null;
         readOnlyReason?: string | null;
       } = {},
     ) => {
-      const { machineName, machineId, laneActions, openIn, laneType, waitingReason, readOnlyReason } = extras;
+      const { waitingReason } = extras;
+      let { machineName, machineId, laneActions, laneType, readOnlyReason } = extras;
       // The row's machine, the tab's own copy included: a row of that copy
       // carries no binding, and the menu's snooze, settle and rule reads go
       // straight to the pin it is given.
       const binding = extras.binding ?? resolveSessionRuntimePin(session);
+      // Header and shell requests have no list row. Resolve only in the
+      // owning checkout: two machines can report the same lane id. Explicit
+      // null from the list means it already found no actionable lane.
+      if (laneActions === undefined && binding) {
+        const local = isActiveBindingPin(binding, projectBinding);
+        const foreign = local ? undefined : crossMachineSlices.find((slice) => isActiveBindingPin(binding, slice.binding));
+        const lane = (local ? work.lanes : foreign?.lanes)?.find((item) => item.id === session.laneId);
+        machineId = foreign?.machineId;
+        machineName = foreign?.machineName;
+        laneType = lane?.laneType;
+        laneActions = resolveLaneActionsForRow(lane, foreign, {
+          onToggleWorkPin: work.toggleWorkLanePinned,
+          workPinnedLaneIds: work.workPinnedLaneIds,
+        });
+        const key = local ? session.laneId : foreignLaneKey(unionSlotIdOf(binding), session.laneId);
+        const deleting = projectStore.getState().laneDeleteProgressByLaneId[key];
+        if (deleting) readOnlyReason = `${getLaneDeleteStatusLabel(deleting)} lane`;
+        else if (foreign && !foreign.online && !cloudMachineKeyAtRest(binding)) {
+          readOnlyReason = `${foreign.machineName} is unavailable`;
+        }
+      }
       setBulkMenu(null);
       setContextMenu({
         session,
@@ -673,7 +696,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         ...(machineName ? { machineName } : {}),
         ...(machineId ? { machineId } : {}),
         ...(laneActions ? { laneActions } : {}),
-        ...(openIn ? { openIn } : {}),
         ...(laneType ? { laneType } : {}),
         ...(waitingReason ? { waitingReason } : {}),
         ...(readOnlyReason ? { readOnlyReason } : {}),
@@ -687,10 +709,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       e: React.MouseEvent,
       binding?: OpenProjectBinding | null,
       machineName?: string | null,
-      // Supplied only for a singleton lane's card, where no lane divider exists
-      // to right-click; the session menu then also carries the lane section.
       laneActions?: SessionContextMenuLaneActions | null,
-      openIn?: SessionContextMenuOpenIn | null,
       laneType?: LaneSummary["laneType"] | null,
       waitingReason?: WorkBoardWaitingReason | null,
       readOnlyReason?: string | null,
@@ -708,8 +727,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         ...(binding ? { binding } : {}),
         ...(machineName ? { machineName } : {}),
         ...(machineId ? { machineId } : {}),
-        ...(laneActions ? { laneActions } : {}),
-        ...(openIn ? { openIn } : {}),
+        laneActions,
         ...(laneType ? { laneType } : {}),
         ...(waitingReason ? { waitingReason } : {}),
         ...(readOnlyReason ? { readOnlyReason } : {}),

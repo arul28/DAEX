@@ -96,8 +96,6 @@ import { WorkGroupGlyph } from "./WorkGroupUi";
 import { sameWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { useSessionNotificationMute } from "../activity/useSessionNotificationMute";
 import { WorkManageLaneDialogHost } from "./WorkManageLaneDialogHost";
-import { OpenInSubmenu } from "../ui/OpenInSubmenu";
-import type { OpenInTarget } from "../../../shared/editorTargets";
 import {
   automationRulesReadable,
   removeAutomationRules,
@@ -149,30 +147,9 @@ const SESSION_METADATA_GENERATION_ACTIONS: ReadonlyArray<{
   },
 ];
 
-/**
- * Carried only by a row whose lane renders WITHOUT a divider (the singleton
- * form). That row is the lane's only visible surface, so right-clicking it is
- * the only gesture left that could reach lane management — without this the
- * whole lane menu (rename, pin, colour, manage, delete) is unreachable for a
- * one-chat lane.
- *
- * The lane's actions render as a hover submenu built from the SAME item
- * definitions and the SAME action wiring the lane divider's own menu uses
- * (`buildLaneMenuGroups` + `useLaneMenuActions`), so the two surfaces cannot
- * drift. A foreign singleton passes its lane + binding in; `open` survives as
- * the escape hatch only when that lane still cannot be resolved.
- */
+/** Every resolved session lane shares the divider's menu and action wiring. */
 export type SessionContextMenuLaneActions = {
-  laneId: string;
-  laneName: string;
-  /** Opens the real lane context menu, anchored where the session menu opened. */
-  open: (position: { x: number; y: number }) => void;
-  /**
-   * The lane this row stands for. Required for a foreign singleton: that lane
-   * is not in the local store, and without it the submenu used to collapse to
-   * "Open lane menu…".
-   */
-  lane?: LaneSummary | null;
+  lane: LaneSummary;
   binding?: OpenProjectBinding | null;
   machineId?: string | null;
   onToggleWorkPin?: (laneId: string) => void;
@@ -180,15 +157,12 @@ export type SessionContextMenuLaneActions = {
   workPinLaneId?: string;
 };
 
-export type SessionContextMenuOpenIn = OpenInTarget;
-
 export type SessionContextMenuState = {
   session: TerminalSessionSummary;
   binding?: OpenProjectBinding | null;
   machineName?: string | null;
   /** Owning foreign machine slot id when opened from another machine's slice. */
   machineId?: string | null;
-  openIn?: SessionContextMenuOpenIn | null;
   laneType?: LaneType | null;
   /** Why the board files this row under Waiting, when the opening surface knows it. */
   waitingReason?: WorkBoardWaitingReason | null;
@@ -199,7 +173,7 @@ export type SessionContextMenuState = {
    * A resting DAEX Cloud computer is not one: its rows have their own full menu.
    */
   readOnlyReason?: string | null;
-  /** Present only for a singleton lane's card (see the type above). */
+  /** Absent for an archived, missing or unroutable lane. */
   laneActions?: SessionContextMenuLaneActions | null;
   x: number;
   y: number;
@@ -452,7 +426,6 @@ function SessionContextMenuPanel({
     session,
     binding = null,
     laneActions = null,
-    openIn = null,
     laneType = null,
     readOnlyReason = null,
     x,
@@ -481,7 +454,17 @@ function SessionContextMenuPanel({
     }
   }, [renaming, tagging]);
 
-  const menuPosition = clampedPosition ?? { left: x, top: y };
+  // Measure at the menu's natural width even at the right edge. The viewport
+  // portal keeps tall lane submenus above the Work title bar.
+  const surfaceProps = {
+    menuRef,
+    left: clampedPosition?.left ?? x,
+    top: clampedPosition?.top ?? y,
+    positioned: Boolean(clampedPosition),
+    onClose,
+    portal: true,
+    className: "w-max min-w-[180px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto",
+  };
   const isRunning = session.status === "running";
   const isChat = isChatToolType(session.toolType);
   // A T3 Code copy archives and deletes like a chat, but no agent runs behind it.
@@ -871,14 +854,7 @@ function SessionContextMenuPanel({
       onClose();
     };
     return (
-      <ContextMenuSurface
-        menuRef={menuRef}
-        left={menuPosition.left}
-        top={menuPosition.top}
-        positioned={Boolean(clampedPosition)}
-        onClose={onClose}
-        className="min-w-[180px]"
-      >
+      <ContextMenuSurface {...surfaceProps}>
         <MenuSectionLabel>{launchRow.failed ? "Setup failed" : "Setting up the lane"}</MenuSectionLabel>
         {launchRow.failed ? (
           <button
@@ -949,24 +925,12 @@ function SessionContextMenuPanel({
       Go to lane
     </button>
   );
-  // Only a singleton row carries these: it has no lane divider to right-click.
-  // They sit in THIS menu rather than behind a second gesture on some
-  // sub-region of the card, which nobody could discover.
+  // Resting Cloud rows already show Go to lane above the submenu.
   const renderLaneActions = (leadingRows?: ReactNode): ReactNode => laneActions ? (
-    // The panel holds its own Open in, resolved from the same lane.
     <LaneActionsSubmenu
-      laneId={laneActions.laneId}
-      laneName={laneActions.laneName}
-      lane={laneActions.lane}
-      binding={laneActions.binding}
-      machineId={laneActions.machineId}
-      onToggleWorkPin={laneActions.onToggleWorkPin}
-      workPinnedLaneIds={laneActions.workPinnedLaneIds}
-      workPinLaneId={laneActions.workPinLaneId}
+      {...laneActions}
       onClose={onClose}
       onManageLane={onManageLane}
-      onFallbackOpen={laneActions.open}
-      anchor={{ x, y }}
       triggerClassName={MENU_ITEM_CLASS}
       leadingRows={leadingRows}
     />
@@ -1123,14 +1087,7 @@ function SessionContextMenuPanel({
     const inGrid = Boolean(onRemoveFromGrid && (gridSessionIds ?? []).includes(session.id));
     const hasTopItems = inGrid || Boolean(onOpenSessionInWeb);
     return (
-      <ContextMenuSurface
-        menuRef={menuRef}
-        left={menuPosition.left}
-        top={menuPosition.top}
-        positioned={Boolean(clampedPosition)}
-        onClose={onClose}
-        className="min-w-[180px]"
-      >
+      <ContextMenuSurface {...surfaceProps}>
         <MenuSectionLabel>{readOnlyReason}</MenuSectionLabel>
         {inGrid && onRemoveFromGrid ? (
           <button
@@ -1173,14 +1130,7 @@ function SessionContextMenuPanel({
   // wake it first. What only a live agent can do is left out.
   if (cloud?.rest) {
     return (
-      <ContextMenuSurface
-        menuRef={menuRef}
-        left={menuPosition.left}
-        top={menuPosition.top}
-        positioned={Boolean(clampedPosition)}
-        onClose={onClose}
-        className="min-w-[180px]"
-      >
+      <ContextMenuSurface {...surfaceProps}>
         <MenuSectionLabel>{cloud.label}</MenuSectionLabel>
         {/* What a Lead is lives on its computer, so these wait for a wake. */}
         {isLead && cloud.rest === "asleep" ? ([
@@ -1319,14 +1269,6 @@ function SessionContextMenuPanel({
       data-testid="session-menu-lane"
     >
       {goToLaneItem}
-      {openIn ? (
-        <OpenInSubmenu
-          rootPath={openIn.rootPath}
-          remote={openIn.remote}
-          onClose={onClose}
-          className={MENU_ITEM_CLASS}
-        />
-      ) : null}
     </MenuSubmenu>
   );
   /**
@@ -1505,14 +1447,7 @@ function SessionContextMenuPanel({
   // An item that does not apply is left out, but nothing ever moves. A row must
   // always be able to reach "Change status", the way back from a snooze or settle.
   return (
-    <ContextMenuSurface
-      menuRef={menuRef}
-      left={menuPosition.left}
-      top={menuPosition.top}
-      positioned={Boolean(clampedPosition)}
-      onClose={onClose}
-      className="min-w-[180px]"
-    >
+    <ContextMenuSurface {...surfaceProps}>
       {isLead && onCustomizeLead ? (
         <button
           type="button"
