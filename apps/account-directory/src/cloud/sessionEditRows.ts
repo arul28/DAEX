@@ -1,5 +1,6 @@
-import type { CloudComputerFeature } from "./contract";
-import { openJson, type UserKeys } from "./seal";
+import type { SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
+import { cloudWorkGroupOf, type CloudComputerFeature } from "./contract";
+import { openJson, sealJson, type UserKeys } from "./seal";
 import { logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -13,6 +14,7 @@ export type EditRow = {
   user_id: string;
   machine_key: string;
   session_id: string;
+  /** The new title, or with a Workstream Group change both (`EditText`). */
   title_sealed: string | null;
   pinned: number | null;
   snoozed_until: number | null;
@@ -26,18 +28,35 @@ export type EditRow = {
 };
 
 /** What a client set on a session, as its saved row's sealed summary carries it. */
-export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null };
+export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null; workGroup?: SessionWorkGroup | null };
 
 const SESSION_EDITS_FEATURE: CloudComputerFeature = "session_edits";
 
-export const editTitleAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
+/** The words of an edit, sealed in one column. */
+export type EditText = Pick<SummaryPatch, "title" | "workGroup">;
+
+const editTextAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
+
+/** A title alone is stored as plain text, as every server version reads it. */
+export async function sealEditText(keys: UserKeys, userId: string, sessionId: string, text: EditText): Promise<string> {
+  return await sealJson(keys, editTextAad(userId, sessionId), text.workGroup === undefined ? text.title : text);
+}
+
+export async function openEditText(keys: UserKeys, row: Pick<EditRow, "user_id" | "session_id" | "title_sealed">): Promise<EditText> {
+  const opened = row.title_sealed ? await openJson(keys, editTextAad(row.user_id, row.session_id), row.title_sealed) : undefined;
+  if (typeof opened === "string") return { title: opened };
+  if (!opened || typeof opened !== "object") return {};
+  const { title, workGroup: group } = opened as Record<string, unknown>;
+  const workGroup = cloudWorkGroupOf(group);
+  return { ...(typeof title === "string" ? { title } : {}), ...(workGroup !== undefined ? { workGroup } : {}) };
+}
+
 const isoOrNull = (ms: number): string | null => (ms > 0 ? new Date(ms).toISOString() : null);
 
 /** What an edit sets; a key left out is no change. */
 export async function editValues(keys: UserKeys, row: EditRow): Promise<SummaryPatch> {
-  const title = row.title_sealed ? await openJson(keys, editTitleAad(row.user_id, row.session_id), row.title_sealed) : undefined;
   return {
-    ...(typeof title === "string" ? { title } : {}),
+    ...await openEditText(keys, row),
     ...(row.pinned != null ? { pinned: row.pinned === 1 } : {}),
     ...(row.snoozed_until != null ? { snoozedUntil: isoOrNull(row.snoozed_until) } : {}),
     ...(row.settled_at != null ? { settledAt: isoOrNull(row.settled_at) } : {}),

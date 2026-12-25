@@ -21,7 +21,8 @@ describe("the saved copy of a cloud chat", () => {
 
     let title = "";
     let settings: CloudSavedChatRowInput["settings"] = { reasoningEffort: "high" };
-    const puts: Array<{ url: string; text: string; title: string | null; settings?: unknown }> = [];
+    let workGroup: CloudSavedChatRowInput["workGroup"] = null;
+    const puts: Array<{ url: string; text: string; title: string | null; settings?: unknown; workGroup?: unknown }> = [];
     let duringPut: (() => void) | null = null;
     const uploader = createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
@@ -30,12 +31,12 @@ describe("the saved copy of a cloud chat", () => {
       directoryBaseUrl: () => "https://account.test",
       getAccessToken: async () => "token",
       getMachineKey: () => "machine1",
-      readChatRow: async () => ({ title, laneId: "lane1", laneName: "lane", status: "idle", settings } as CloudSavedChatRowInput),
+      readChatRow: async () => ({ title, laneId: "lane1", laneName: "lane", status: "idle", settings, workGroup } as CloudSavedChatRowInput),
       flushTranscript: async () => {},
       redactSecrets: (text) => text,
       fetch: (async (url: string, init?: RequestInit) => {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { text: string; row: { title: string | null; settings?: unknown } };
-        puts.push({ url, text: body.text, title: body.row.title, settings: body.row.settings });
+        const body = JSON.parse(String(init?.body ?? "{}")) as { text: string; row: { title: string | null; settings?: unknown; workGroup?: unknown } };
+        puts.push({ url, text: body.text, title: body.row.title, settings: body.row.settings, workGroup: body.row.workGroup });
         duringPut?.();
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }) as typeof fetch,
@@ -77,6 +78,14 @@ describe("the saved copy of a cloud chat", () => {
     await uploader.uploadPending(5_000);
     await uploader.uploadPending(5_000);
     expect(puts.slice(3).map((put) => put.title)).toEqual(["Newer name", "Newest name"]);
+
+    // Put in a Workstream Group, then taken out of it, with nothing sent: each reaches the copy once.
+    for (const next of [{ id: "wg-1", name: "Group" }, null]) {
+      workGroup = next;
+      await uploader.uploadPending(5_000);
+      await uploader.uploadPending(5_000);
+    }
+    expect(puts.slice(5).map((put) => put.workGroup)).toEqual([{ id: "wg-1", name: "Group" }, null]);
     uploader.dispose();
   });
 
@@ -316,6 +325,37 @@ describe("the saved copy of a cloud chat", () => {
     expect(applied).toEqual([{ sessionId, settledAt: "2026-12-03T10:00:00.000Z" }]);
     uploader.dispose();
     settledUploader.dispose();
+  });
+
+  it("says it did the Workstream Group of an edit, so the server knows this version does groups", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-uploader-"));
+    dirs.push(root);
+    const transcripts = path.join(root, "transcripts");
+    fs.mkdirSync(transcripts);
+    const answers: unknown[] = [];
+    const uploader = createCloudChatUploader({
+      env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
+      adeDir: path.join(root, ".ade"),
+      chatTranscriptsDir: transcripts,
+      directoryBaseUrl: () => "https://account.test",
+      getAccessToken: async () => "token",
+      getMachineKey: () => "machine1",
+      readChatRow: async () => null,
+      applySavedEdit: async () => true,
+      flushTranscript: async () => {},
+      redactSecrets: (text) => text,
+      fetch: (async (url: string, init?: RequestInit) => {
+        const { pathname } = new URL(String(url));
+        if (pathname.endsWith("/edits")) {
+          return new Response(JSON.stringify({ edits: [{ sessionId: "chat-1", workGroup: null, updatedAt: 5 }, { sessionId: "chat-2", title: "Name", updatedAt: 6 }], nextCursor: null }));
+        }
+        if (pathname.endsWith("/edits/applied")) answers.push(...(JSON.parse(String(init?.body)) as { applied: unknown[] }).applied);
+        return new Response("{}");
+      }) as typeof fetch,
+    });
+    expect(await uploader.applySavedChanges()).toBe(2);
+    expect(answers).toEqual([{ sessionId: "chat-1", updatedAt: 5, workGroup: true }, { sessionId: "chat-2", updatedAt: 6 }]);
+    uploader.dispose();
   });
 
   it("does a delete made while it rested once, and answers again when the server missed it", async () => {

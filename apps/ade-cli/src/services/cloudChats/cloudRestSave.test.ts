@@ -965,6 +965,7 @@ describe("createCloudRestSave PR wakes", () => {
           orchestrationParentSessionId: "chat-parent-1",
           spawnKind: "subagent" as "subagent" | "peer",
           chatSessionId: null as string | null,
+          workGroup: null as { id: string; name: string } | null,
         },
         {
           id: "shell-1",
@@ -1047,6 +1048,14 @@ describe("createCloudRestSave PR wakes", () => {
         sessionId: "cli-sub-1",
         row: { spawnKind: "peer", parentChatId: "chat-parent-1" },
       });
+
+      // So does its Workstream Group, and leaving it.
+      uploads.length = 0;
+      for (const workGroup of [{ id: "wg-1", name: "Group" }, null]) {
+        sessions[0]!.workGroup = workGroup;
+        await run();
+      }
+      expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }, null]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

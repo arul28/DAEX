@@ -2547,6 +2547,7 @@ extension SyncService {
           // that died on an error reads Failed.
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
+          workGroup: row.workGroup,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
           snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
           savedSettings: row.settings
@@ -2596,6 +2597,7 @@ extension SyncService {
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
             ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000)),
           settledAt: nonEmptyTrimmed(copy.settledAt),
+          workGroup: copy.workGroup,
           snoozedUntil: nonEmptyTrimmed(copy.snoozedUntil)
         ))
       }

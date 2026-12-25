@@ -5,7 +5,7 @@ import {
   mirroredChildCardItemId,
   parseMirroredChildCardItemId,
 } from "./scoutMirroredChildCards";
-import { createSessionWorkGroupId, normalizeSessionWorkGroup } from "../../../shared/workGroups";
+import { createSessionWorkGroupId, normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { createCodexPlanDecisions, readCodexPlanHandoffs, type CodexPlanHandoffRecord, type PlanPresence } from "./codexPlanHandoff";
 import { sliceUtf8 } from "../../../shared/utf8Text";
 import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
@@ -72624,6 +72624,8 @@ export function createAgentChatService(args: {
     laneId: string;
     modelId: string;
     title: string | null;
+    /** The group its saved copy has; null: none. Undefined: the copy doesn't say, so the capsule's. */
+    workGroup?: SessionWorkGroup | null;
     /** The saved transcript, oldest first, each with its saved `sequence`. */
     envelopes: AgentChatEventEnvelope[];
     /** The fork capsule saved at rest; null replays the transcript. */
@@ -72654,7 +72656,7 @@ export function createAgentChatService(args: {
       provider,
       model,
       modelId: descriptor.id,
-      workGroup: normalizeSessionWorkGroup(restoreArgs.capsule?.source.workGroup),
+      workGroup: normalizeSessionWorkGroup(restoreArgs.workGroup !== undefined ? restoreArgs.workGroup : restoreArgs.capsule?.source.workGroup),
       title: restoreArgs.title?.trim() || null,
       sessionProfile: "workflow",
       ...(target
@@ -72785,6 +72787,8 @@ export function createAgentChatService(args: {
     laneId: string;
     toolType: string;
     title: string | null;
+    /** As `restoreSavedCloudChat`'s. */
+    workGroup?: SessionWorkGroup | null;
     /** The CLI capsule saved at rest; null starts the CLI fresh. */
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     /** The person's message, typed into the CLI. Empty (a kept lane moved to this machine): nothing is typed. */
@@ -72890,6 +72894,8 @@ export function createAgentChatService(args: {
       goal: cli?.goal ?? null,
       parent: null,
     });
+    const workGroup = normalizeSessionWorkGroup(restoreArgs.workGroup !== undefined ? restoreArgs.workGroup : restoreArgs.capsule?.source.workGroup);
+    if (workGroup) sessionService.setWorkGroup(sessionId, workGroup);
     if (launched.mode === "resume") await typeMessage();
     markSent();
     logger.info("agent_chat.cloud_restored_cli", { sessionId, provider, restoredWith: launched.mode === "resume" ? "capsule" : "fresh" });

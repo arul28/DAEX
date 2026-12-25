@@ -1,6 +1,6 @@
 /**
  * Changes to sessions of a DAEX Cloud computer that is not awake (delete,
- * rename, pin, snooze, settle). They go to the account, which shows them on
+ * rename, pin, snooze, group, settle). They go to the account, which shows them on
  * every device and keeps them for the computer's next wake; this window's rows
  * show them at once. `cloudSavedChatsSync.ts` reads the list they change.
  */
@@ -9,6 +9,7 @@ import type { OpenProjectBinding } from "../../shared/types/core";
 import type { TerminalSessionSummary } from "../../shared/types";
 import { savedChatsMachineKey, type CloudSessionEdit } from "../../shared/cloudSavedChats";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
+import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
@@ -123,7 +124,7 @@ async function sendForSavedRows(
 }
 
 /**
- * Deletes, renames, pins, snoozes or settles sessions of a cloud computer that
+ * Deletes, renames, pins, snoozes, groups or settles sessions of a cloud computer that
  * is not awake, by their Work rows. The account shows it everywhere at once
  * and the computer does the same at its next wake; nothing wakes here. With
  * the computer deleted, the saved copies themselves are changed or deleted.
@@ -169,6 +170,7 @@ export async function editSavedCloudSessions(
         ...(edit.title !== undefined ? { title: edit.title } : {}),
         ...(edit.pinned !== undefined ? { pinned: edit.pinned } : {}),
         ...(edit.snoozedUntil !== undefined ? { snoozedUntil: edit.snoozedUntil } : {}),
+        ...(edit.workGroup !== undefined ? { workGroup: edit.workGroup } : {}),
       };
       patchSavedRows(machineKey, (sessions) => patchRows(sessions, changed, (session) => ({
         ...session,
@@ -179,6 +181,33 @@ export async function editSavedCloudSessions(
     }
   }
   return changedOrThrow([...changed], failed, error);
+}
+
+/**
+ * Renames, restyles or (with `next` null) dissolves a Workstream Group on the
+ * rows of a cloud computer that is not awake, as the computer itself would.
+ * Answers how many rows changed.
+ */
+export async function editSavedWorkGroup(
+  machineKey: string,
+  groupId: string,
+  next: ((group: SessionWorkGroup) => SessionWorkGroup) | null,
+  pin?: OpenProjectBinding | null,
+): Promise<number> {
+  const rowIdsByEdit = new Map<string, { workGroup: SessionWorkGroup | null; rowIds: Set<string> }>();
+  for (const session of slicesOfCloudMachine(machineKey).flatMap((entry) => entry.sessions)) {
+    if (session.workGroup?.id !== groupId) continue;
+    const workGroup = next ? next(session.workGroup) : null;
+    const key = JSON.stringify(workGroup);
+    const same = rowIdsByEdit.get(key) ?? { workGroup, rowIds: new Set<string>() };
+    same.rowIds.add(session.id);
+    rowIdsByEdit.set(key, same);
+  }
+  let changed = 0;
+  for (const { workGroup, rowIds } of rowIdsByEdit.values()) {
+    changed += (await editSavedCloudSessions(machineKey, [...rowIds], { workGroup }, pin)).length;
+  }
+  return changed;
 }
 
 /** Takes deleted rows out of this window with the subagents that go with each, and keeps a late list from bringing any back. */

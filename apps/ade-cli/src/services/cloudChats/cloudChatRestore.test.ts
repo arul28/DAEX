@@ -165,6 +165,7 @@ describe("restoreLaneChats", () => {
         { ...row("first:sub:a", "key-old", "lane-1", 11, gone), spawnKind: "native_subagent" }], nextCursor: null },
     ];
     const steps: string[] = [];
+    const groups: unknown[] = [];
     const warnings: string[] = [];
     const api = {
       savedChats: async (args: { projectKey: string; cursor: string | null }) => {
@@ -174,7 +175,7 @@ describe("restoreLaneChats", () => {
       // The CLI row has no saved transcript: it isn't restored as a chat.
       savedChat: async ({ machineKey, chatId }: { machineKey: string; chatId: string }) => (chatId === "cli"
         ? null
-        : { chat: row(chatId, machineKey, "lane-1", 10, gone), parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }),
+        : { chat: { ...row(chatId, machineKey, "lane-1", 10, gone), ...(chatId === "first" ? { workGroup: { id: "wg-1", name: "Group" } } : {}) }, parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }),
       capsuleManifest: async () => null,
       moveSavedChat: async (from: string, chatId: string, move: { toMachineKey: string }) => {
         steps.push(`move ${from}/${chatId} -> ${move.toMachineKey}`);
@@ -187,8 +188,9 @@ describe("restoreLaneChats", () => {
       instanceId: "newbox1234",
       machineKey: "key-new",
       logger: { info: () => {}, warn: (event: string) => warnings.push(event) } as never,
-      restore: async (args: { sessionId: string; laneId: string }) => {
+      restore: async (args: { sessionId: string; laneId: string; workGroup?: unknown }) => {
         steps.push(`restore ${args.sessionId} in ${args.laneId}`);
+        groups.push(args.workGroup);
         return { sessionId: args.sessionId, restoredWith: "replay" as const };
       },
       adopt: async () => true,
@@ -207,6 +209,8 @@ describe("restoreLaneChats", () => {
       "move key-old/first -> key-new",
       "restore first in lane-1",
     ]);
+    // Each keeps the Workstream Group its copy names; one that names none leaves it to the capsule.
+    expect(groups).toEqual([undefined, { id: "wg-1", name: "Group" }]);
     expect(warnings).toEqual(["cloud.lane_chat_restore_failed"]);
   });
 });

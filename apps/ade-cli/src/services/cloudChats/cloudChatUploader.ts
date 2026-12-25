@@ -50,10 +50,11 @@ const SENSITIVE_KEY = /^(?:api[_-]?key|secret|token|password|authorization)$/i;
  * `rowStale`: the chat's title, status or lane name changed after its last part; the next upload sends the row even with no new text.
  * `settings`: the composer settings the saved row last carried (`settingsKey`), so a setting changed with no turn after it still reaches the copy before a rest.
  * `marks`: the pin and snooze the saved row last carried (`marksKey`), sent again before a rest when they changed.
+ * `group`: the Workstream Group the saved row last carried (`groupKey`), sent again before a rest when it changed.
  * `laneColor`: the lane color the saved row last carried, so a lane recolored (or a copy saved before rows carried it) gets its row again before a rest.
  * `generation`: counts the server copies this chat started over (`deleteAndRestart`): what went with an earlier copy (its proof) went with its delete.
  */
-type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
+type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
 
 /** The settings of a row as one comparable string; "" when it has none. */
 function settingsKey(row: CloudSavedChatRowInput): string {
@@ -63,6 +64,11 @@ function settingsKey(row: CloudSavedChatRowInput): string {
 /** The pin and snooze of a row as one comparable string; "" when it has neither. */
 function marksKey(row: CloudSavedChatRowInput): string {
   return row.pinned || row.snoozedUntil ? JSON.stringify([row.pinned === true, row.snoozedUntil ?? null]) : "";
+}
+
+/** The Workstream Group of a row as one comparable string; "" when it is in none. */
+function groupKey(row: CloudSavedChatRowInput): string {
+  return row.workGroup ? JSON.stringify(row.workGroup) : "";
 }
 
 /**
@@ -106,7 +112,7 @@ export type CloudChatUploaderDeps = {
   /**
    * Does to this project's own session what a client did to its saved copy
    * while the computer rested: a delete (into Recently deleted), a name, a
-   * pin, a snooze, a CLI's settle. False when the session is not this
+   * pin, a snooze, a Workstream Group, a CLI's settle. False when the session is not this
    * project's; a throw leaves the edit for the next try.
    */
   applySavedEdit?: (edit: CloudPendingSessionEdit) => Promise<boolean>;
@@ -743,6 +749,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       entry.laneId = row.laneId;
       entry.settings = settingsKey(row);
       entry.marks = marksKey(row);
+      entry.group = groupKey(row);
       entry.laneColor = row.laneColor ?? null;
       entry.settledAt = row.settledAt ?? null;
       persist();
@@ -795,6 +802,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     entry.laneId = row.laneId;
     entry.settings = settingsKey(row);
     entry.marks = marksKey(row);
+    entry.group = groupKey(row);
     entry.laneColor = row.laneColor ?? null;
     entry.settledAt = row.settledAt ?? null;
     persist();
@@ -940,7 +948,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         const mine = await apply(edit);
         failedDeletes.delete(edit.sessionId);
         if (!mine) continue;
-        applied = [...applied, { sessionId: edit.sessionId, updatedAt: edit.updatedAt }];
+        applied = [...applied, { sessionId: edit.sessionId, updatedAt: edit.updatedAt, ...(edit.workGroup !== undefined ? { workGroup: true as const } : {}) }];
         doneNow += 1;
         state.doneEdits = applied;
         persist();
@@ -1003,7 +1011,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       // A pin or snooze the copy doesn't show yet, and a chat of the main checkout filed under the computer's lane.
       const marksChanged = marksKey(row) !== (entry.marks ?? "");
       const laneChanged = Boolean(row.laneId) && row.laneId !== entry.laneId;
-      if (!colorChanged && !settleChanged && !marksChanged && !laneChanged && entry.settings !== undefined && key === entry.settings) return;
+      const groupChanged = groupKey(row) !== (entry.group ?? "");
+      if (!colorChanged && !settleChanged && !marksChanged && !groupChanged && !laneChanged && entry.settings !== undefined && key === entry.settings) return;
       entry.rowStale = true;
       entry.dirty = true;
       marked.push(sessionId);

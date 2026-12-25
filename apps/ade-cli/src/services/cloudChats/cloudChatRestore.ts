@@ -21,6 +21,7 @@
 
 import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
+import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
@@ -51,6 +52,8 @@ export type CloudChatRestoreDeps = {
     laneId: string;
     modelId: string;
     title: string | null;
+    /** The group its saved copy has; null: none. Undefined: the copy doesn't say, so the capsule's. */
+    workGroup?: SessionWorkGroup | null;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
@@ -67,6 +70,7 @@ export type CloudChatRestoreDeps = {
     laneId: string;
     toolType: string;
     title: string | null;
+    workGroup?: SessionWorkGroup | null;
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     prompt: string;
     clientMessageId: string;
@@ -267,6 +271,7 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       laneId: args.laneId,
       toolType,
       title: copy?.session.title ?? capsule?.source.title ?? null,
+      workGroup: copy?.session.workGroup,
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,
@@ -393,6 +398,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       laneId: args.laneId,
       modelId,
       title: saved.chat.title ?? null,
+      workGroup: saved.chat.workGroup,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,

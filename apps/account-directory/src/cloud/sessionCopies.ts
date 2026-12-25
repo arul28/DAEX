@@ -12,6 +12,7 @@ import {
   type CloudSessionMoveResult,
   CLOUD_INSTANCE_ID,
   cloudLaneColorOf,
+  cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
@@ -171,6 +172,7 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     pinned: record.pinned === true,
     snoozedUntil: time("snoozedUntil"),
     settledAt: time("settledAt"),
+    workGroup: cloudWorkGroupOf(record.workGroup),
   };
 }
 
@@ -234,12 +236,21 @@ export async function subagentSessionIdsUnder(
   return out;
 }
 
+/** The Workstream Group a copy's row has now; undefined when it names none, or there is no copy. */
+async function savedWorkGroup(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, sessionId: string): Promise<CloudSessionRow["workGroup"]> {
+  const row = await env.DB.prepare("select summary_sealed from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+    .bind(userId, machineKey, sessionId).first<Pick<SessionRow, "summary_sealed">>();
+  const summary = row ? await openJson(keys, summaryAad(userId, machineKey, sessionId), row.summary_sealed) : null;
+  return cloudWorkGroupOf((summary as Record<string, unknown> | null | undefined)?.workGroup);
+}
+
 async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> {
   const summary = await openJson(keys, summaryAad(row.user_id, row.machine_key, row.session_id), row.summary_sealed);
   const record = summary && typeof summary === "object" && !Array.isArray(summary) ? summary as Record<string, unknown> : {};
   const text = (key: string): string | null => (typeof record[key] === "string" && record[key] ? record[key] as string : null);
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const chatSessionId = text("chatSessionId");
+  const workGroup = cloudWorkGroupOf(record.workGroup);
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -260,6 +271,7 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     pinned: record.pinned === true,
     snoozedUntil: text("snoozedUntil"),
     settledAt: text("settledAt"),
+    ...(workGroup !== undefined ? { workGroup } : {}),
     lineCount: row.line_count,
     bytes: row.bytes,
     updatedAt: row.updated_at,
@@ -291,6 +303,8 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (!keys) return unavailable();
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
+  // An older computer says nothing about the group: the copy keeps the one it has.
+  const workGroup = input.workGroup !== undefined ? input.workGroup : await savedWorkGroup(env, keys, userId, machineKey, sessionId);
   const [sealed, summary] = await Promise.all([
     sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text }))),
     sealJson(keys, summaryAad(userId, machineKey, sessionId), {
@@ -306,6 +320,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       ...(input.pinned ? { pinned: true } : {}),
       ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
       ...(input.settledAt ? { settledAt: input.settledAt } : {}),
+      ...(workGroup !== undefined ? { workGroup } : {}),
       ...pending.values,
     }),
   ]);

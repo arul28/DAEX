@@ -84,6 +84,7 @@ import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects
 import type { LanePullRequest } from "../../../../desktop/src/main/services/prs/prService";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
+import { redactedWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import type { AdeRuntime } from "../../bootstrap";
 import { canonicalGithubRepoHere } from "../projects/accountProjectAliases";
@@ -1117,6 +1118,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowSpawnKind = row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null;
         const rowChatSessionId = row.chatSessionId?.trim() || null;
         const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
+        const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
         const set = JSON.stringify({
           pinned: row.pinned || undefined,
           snoozedUntil: row.snoozedUntil || undefined,
@@ -1127,6 +1129,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           spawnKind: rowSpawnKind || undefined,
           chatSessionId: rowChatSessionId || undefined,
           parentChatId: rowParentChatId || undefined,
+          workGroup: workGroup || undefined,
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
@@ -1182,6 +1185,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           pinned: row.pinned === true,
           snoozedUntil: row.snoozedUntil ?? null,
           settledAt: row.settledAt ?? null,
+          workGroup,
         };
         // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
         const deleted = () => !runtime.sessionService.get(row.id);

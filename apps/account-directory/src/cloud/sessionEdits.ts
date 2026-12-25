@@ -3,6 +3,7 @@ import {
   CLOUD_PATHS,
   CLOUD_PENDING_EDITS_MAX,
   CLOUD_SESSION_EDIT_MAX_IDS,
+  cloudWorkGroupOf,
   type CloudPendingSessionEdit,
   type CloudPendingSessionEdits,
   type CloudSessionEdit,
@@ -12,14 +13,14 @@ import type { CloudWaitUntil } from "./analytics";
 import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
-import { sealJson, userKeys, type UserKeys } from "./seal";
+import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
-import { editTitleAad, editValues, pendingValues, showPendingSettles, takeBackDelete, type EditRow, type SummaryPatch } from "./sessionEditRows";
+import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * What a person does to a chat, CLI or shell of a DAEX Cloud computer that is
- * not awake (README, "Saved chats"): delete, rename, pin, snooze, settle a CLI.
+ * not awake (README, "Saved chats"): delete, rename, pin, snooze, group, settle a CLI.
  * Nothing wakes. The saved lists show the change at once, and the computer
  * does the same to its own session at its next wake (or right away, when it
  * turns out to be on: `nudge`). A delete there is a normal delete, so the chat
@@ -58,6 +59,11 @@ function readEdit(value: unknown): CloudSessionEdit | null {
     const until = isoTimeOf(record.snoozedUntil);
     if (record.snoozedUntil !== null && !until) return null;
     edit.snoozedUntil = until;
+  }
+  if (record.workGroup !== undefined) {
+    const workGroup = cloudWorkGroupOf(record.workGroup);
+    if (workGroup === undefined) return null;
+    edit.workGroup = workGroup;
   }
   return Object.keys(edit).length ? edit : null;
 }
@@ -230,12 +236,48 @@ async function editDelete(env: CloudEnv, userId: string, computer: ComputerRow |
   return changed;
 }
 
-/** Renames, pins, snoozes or settles sessions of one computer; null when it is gone and only their copies are left. */
+/** The edit of each session with these words, merged into the words it waits with: two devices at once lose neither's. */
+async function writeEdits(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, sessionIds: string[], text: EditText, edit: CloudSessionEdit, settledAt: number | undefined, now: number): Promise<void> {
+  const setsText = Object.keys(text).length > 0;
+  let left = sessionIds;
+  for (let attempt = 0; attempt < 5 && left.length; attempt += 1) {
+    const held = new Map(!setsText ? [] : ((await env.DB.prepare(`
+      select user_id, session_id, title_sealed from cloud_session_edits where user_id = ? and machine_key = ? and session_id in (select value from json_each(?))
+    `).bind(userId, machineKey, JSON.stringify(left)).all<Pick<EditRow, "user_id" | "session_id" | "title_sealed">>()).results ?? []).map((row) => [row.session_id, row] as const));
+    const written = await env.DB.batch(await Promise.all(left.map(async (id) => {
+      const row = held.get(id);
+      return env.DB.prepare(`
+        insert into cloud_session_edits (user_id, machine_key, session_id, title_sealed, pinned, snoozed_until, settled_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict (user_id, machine_key, session_id) do update set
+          title_sealed = coalesce(excluded.title_sealed, title_sealed), pinned = coalesce(excluded.pinned, pinned),
+          snoozed_until = coalesce(excluded.snoozed_until, snoozed_until), settled_at = coalesce(excluded.settled_at, settled_at),
+          updated_at = max(updated_at + 1, excluded.updated_at)
+        where excluded.title_sealed is null or title_sealed is ?
+      `).bind(
+        userId, machineKey, id,
+        setsText ? await sealEditText(keys, userId, id, { ...(row ? await openEditText(keys, row) : {}), ...text }) : null,
+        edit.pinned === undefined ? null : edit.pinned ? 1 : 0,
+        edit.snoozedUntil === undefined ? null : edit.snoozedUntil ? Date.parse(edit.snoozedUntil) : 0,
+        settledAt ?? null,
+        now,
+        row?.title_sealed ?? null,
+      );
+    })));
+    left = left.filter((_id, index) => (written[index]?.meta?.changes ?? 0) === 0);
+  }
+  if (left.length) throw new Error("session edits kept changing");
+}
+
+/** Renames, pins, snoozes, groups or settles sessions of one computer; null when it is gone and only their copies are left. */
 async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, computer: ComputerRow | null, machineKey: string, sessionIds: string[], edit: CloudSessionEdit, now: number): Promise<string[]> {
   const { chats, sessions } = await savedRows(env, userId, computer ? machineKey : null, sessionIds);
   const settledAt = edit.settled === undefined ? undefined : edit.settled ? now : 0;
-  const patch: SummaryPatch = {
+  const text: EditText = {
     ...(edit.title !== undefined ? { title: edit.title } : {}),
+    ...(edit.workGroup !== undefined ? { workGroup: edit.workGroup } : {}),
+  };
+  const patch: SummaryPatch = {
+    ...text,
     ...(edit.pinned !== undefined ? { pinned: edit.pinned } : {}),
     ...(edit.snoozedUntil !== undefined ? { snoozedUntil: edit.snoozedUntil } : {}),
     ...(settledAt !== undefined ? { settledAt: settledAt ? new Date(settledAt).toISOString() : null } : {}),
@@ -243,22 +285,7 @@ async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, compu
   // Two devices at once: the edit row has the last word, so the saved row takes what that says.
   const patchOf = (id: string) => async (): Promise<SummaryPatch> => (computer ? await pendingValues(env, keys, userId, machineKey, id) : patch);
   // The computer hears of it before the saved row shows it, so a change a client sees is never one the computer misses.
-  if (computer) {
-    await env.DB.batch(await Promise.all(sessionIds.map(async (id) => env.DB.prepare(`
-      insert into cloud_session_edits (user_id, machine_key, session_id, title_sealed, pinned, snoozed_until, settled_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)
-      on conflict (user_id, machine_key, session_id) do update set
-        title_sealed = coalesce(excluded.title_sealed, title_sealed), pinned = coalesce(excluded.pinned, pinned),
-        snoozed_until = coalesce(excluded.snoozed_until, snoozed_until), settled_at = coalesce(excluded.settled_at, settled_at),
-        updated_at = max(updated_at + 1, excluded.updated_at)
-    `).bind(
-      userId, machineKey, id,
-      edit.title !== undefined ? await sealJson(keys, editTitleAad(userId, id), edit.title) : null,
-      edit.pinned === undefined ? null : edit.pinned ? 1 : 0,
-      edit.snoozedUntil === undefined ? null : edit.snoozedUntil ? Date.parse(edit.snoozedUntil) : 0,
-      settledAt ?? null,
-      now,
-    ))));
-  }
+  if (computer) await writeEdits(env, keys, userId, machineKey, sessionIds, text, edit, settledAt, now);
   if (settledAt !== undefined && computer) await showPendingSettles(env, userId, machineKey, chats.map((row) => row.chat_id));
   else if (settledAt !== undefined && chats.length) {
     await env.DB.prepare("update cloud_chat_copies set settled_at = ? where user_id = ? and machine_key in (select value from json_each(?)) and chat_id in (select value from json_each(?))")
@@ -292,6 +319,25 @@ async function handlePending(env: CloudEnv, keys: UserKeys, userId: string, mach
   // By page, not "the rest once these are done": edits of sessions the computer no longer has are never done.
   const nextCursor = rows.length === CLOUD_PENDING_EDITS_MAX ? rows[rows.length - 1]!.session_id : null;
   return json({ edits, nextCursor } satisfies CloudPendingSessionEdits);
+}
+
+/**
+ * An older computer did this edit but not its Workstream Group, which it does
+ * not know: only the group stays, for the day it updates. False when the edit
+ * has none.
+ */
+async function keepGroupEdit(env: CloudEnv, userId: string, machineKey: string, sessionId: string, updatedAt: number, now: number): Promise<boolean> {
+  const row = await env.DB.prepare("select * from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and deleted_at is null and title_sealed is not null")
+    .bind(userId, machineKey, sessionId, updatedAt).first<EditRow>();
+  if (!row) return false;
+  const keys = await userKeys(env, userId, now);
+  // Not readable now: the edit stays whole, and the computer is asked again.
+  if (!keys) return true;
+  const { workGroup } = await openEditText(keys, row);
+  if (workGroup === undefined) return false;
+  await env.DB.prepare("update cloud_session_edits set title_sealed = ?, pinned = null, snoozed_until = null, settled_at = null where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
+    .bind(await sealEditText(keys, userId, sessionId, { workGroup }), userId, machineKey, sessionId, updatedAt).run();
+  return true;
 }
 
 /**
@@ -335,8 +381,9 @@ async function handleApplied(request: Request, env: CloudEnv, userId: string, ma
   const body = await readJson(request);
   const applied: unknown[] = Array.isArray(body?.applied) ? body.applied.slice(0, CLOUD_PENDING_EDITS_MAX) : [];
   for (const entry of applied) {
-    const { sessionId, updatedAt } = (entry ?? {}) as { sessionId?: unknown; updatedAt?: unknown };
+    const { sessionId, updatedAt, workGroup } = (entry ?? {}) as { sessionId?: unknown; updatedAt?: unknown; workGroup?: unknown };
     if (typeof sessionId !== "string" || !ROW_ID.test(sessionId) || typeof updatedAt !== "number") continue;
+    if (workGroup !== true && await keepGroupEdit(env, userId, machineKey, sessionId, updatedAt, now)) continue;
     await finishEdit(env, userId, machineKey, sessionId, updatedAt, now);
   }
   return json({ ok: true });

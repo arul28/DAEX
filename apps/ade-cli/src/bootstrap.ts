@@ -419,6 +419,7 @@ import { repointMovedDataFolders } from "./services/projects/dataFolderRepoint";
 import { captureProblem } from "../../desktop/src/shared/sentry/capture";
 import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
+import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf } from "../../desktop/src/shared/cloudSavedChats";
@@ -3978,6 +3979,7 @@ export async function createAdeRuntime(args: {
               settledAt: row.settledAt ?? null,
               pinned: row.pinned === true,
               snoozedUntil: row.snoozedUntil ?? null,
+              workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
@@ -4008,6 +4010,7 @@ export async function createAdeRuntime(args: {
               else sessionService.updateMeta({ sessionId, title: edit.title, manuallyNamed: true });
             }
             if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
+            if (edit.workGroup !== undefined) sessionService.setWorkGroup(sessionId, edit.workGroup);
             if (edit.snoozedUntil) {
               if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
               // It ended while the computer slept, and so does the longer snooze it took the place of.

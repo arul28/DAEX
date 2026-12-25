@@ -1155,7 +1155,7 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 
 | Route | What it holds | Caps |
 | --- | --- | --- |
-| `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
+| `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. So is the chat's Workstream Group (below). | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
@@ -1164,6 +1164,18 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
 | `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
 | `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. Each lane has its pull requests (`lanes[].prs`, at most 10; the Git summaries here leave them out) from three sources: its Git summary, its Upstream task (also a pull request from a fork, which comes first so a full saved list never drops it, and a merge while the computer sleeps), and the number in the account lane index when the summary has no `prs`. One fixed set of indexed reads, no provider call. | |
+
+**Workstream Group** (`workGroup` on saved chats and on CLI and shell copies;
+`cloudWorkGroupOf`). The id, name, icon and color are sealed in the summary,
+never plain in D1 or in a log. A row says one of three things: a group, `null`
+(in no group), or nothing (no key: saved by an older computer). A save that says
+nothing, or holds a malformed group, keeps the group the copy has. A client
+changes it at rest with `POST /cloud/chats/:m/edits` (`{ workGroup }`, `null` to
+take it out; malformed is a 400). A group edit waits in `title_sealed` as a
+sealed `{ title?, workGroup? }`; a title alone stays a plain sealed string, which
+older server versions read. A computer that does groups answers
+`/edits/applied` with `workGroup: true`. Without it, the rest of the edit ends
+and the group waits until that computer updates.
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git

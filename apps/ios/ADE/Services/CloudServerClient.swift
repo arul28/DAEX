@@ -345,11 +345,14 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// Pinned, and the ISO time a snooze ends. Older computers and servers leave them out.
   var pinned: Bool
   var snoozedUntil: String?
+  /// The Workstream Group the chat is in. Nil for none, and from an older
+  /// computer or server.
+  let workGroup: SessionWorkGroup?
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil
+    case pinned, snoozedUntil, workGroup
   }
 
   init(from decoder: Decoder) throws {
@@ -379,6 +382,7 @@ struct CloudSavedChatRow: Decodable, Equatable {
     settledAt = c.lenient(String.self, forKey: .settledAt)
     pinned = c.lenient(Bool.self, forKey: .pinned) ?? false
     snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
+    workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
   }
 }
 

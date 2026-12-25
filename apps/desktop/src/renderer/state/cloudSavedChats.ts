@@ -16,6 +16,7 @@ import {
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
+import { normalizeSessionWorkGroup } from "../../shared/workGroups";
 import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
 import type {
@@ -293,6 +294,8 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     cloudSavedCopy: true,
     ...(row.settledAt ? { settledAt: row.settledAt } : {}),
     ...(row.snoozedUntil ? { snoozedUntil: row.snoozedUntil } : {}),
+    // In its Workstream Group while its computer rests, beside the group's live chats.
+    workGroup: normalizeSessionWorkGroup(row.workGroup),
     // It waits on the person's answer, which wakes its computer: Needs you, as live.
     ...(waiting && !computerGone ? { attentionSource: "provider_structured" as const } : {}),
     // Its computer saved it after a turn that died on an error: Failed, as live.

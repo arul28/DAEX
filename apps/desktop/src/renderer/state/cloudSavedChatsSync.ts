@@ -173,7 +173,7 @@ export function forgetCloudSavedChatsDeleted(chatIds: Iterable<string>, upTo: nu
 }
 
 /** What a client can change on a saved row, chat or CLI. */
-export type SavedRowPatch = Partial<Pick<CloudSavedChatRow, "title" | "pinned" | "snoozedUntil" | "settledAt">>;
+export type SavedRowPatch = Partial<Pick<CloudSavedChatRow, "title" | "pinned" | "snoozedUntil" | "settledAt" | "workGroup">>;
 /** Changes this window made, each with its tick on the delete clock: a read that started before one still answers with the older values. */
 let patchedSince: Array<{ tick: number; sessionIds: ReadonlySet<string>; patch: SavedRowPatch }> = [];
 

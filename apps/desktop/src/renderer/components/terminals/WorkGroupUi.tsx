@@ -37,6 +37,8 @@ import { ContextMenu, type ContextMenuEntry } from "../ui/ContextMenu";
 import { Dialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
 import { personErrorText } from "../../lib/format";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { editSavedCloudSessions, editSavedWorkGroup } from "../../state/cloudSavedSessionEdits";
 
 /** Drag-and-drop payload when moving a session card into/out of a Workstream Group. */
 export const WORK_GROUP_SESSION_DND_MIME = "application/x-ade-work-group-session";
@@ -246,6 +248,9 @@ export async function assignSessionWorkGroup(
   binding?: OpenProjectBinding | null,
 ): Promise<boolean> {
   try {
+    // A chat whose DAEX Cloud computer rests: the account keeps the change, and the computer makes it at its next wake.
+    const restingKey = cloudMachineKeyAtRest(binding);
+    if (restingKey) return (await editSavedCloudSessions(restingKey, [sessionId], { workGroup: group }, binding)).includes(sessionId);
     const api = window.ade?.sessions;
     if (!api?.setWorkGroup) return false;
     return await api.setWorkGroup(sessionId, group, binding ?? null);
@@ -298,6 +303,15 @@ export async function updateWorkGroupAcrossTargets(
   const api = window.ade?.sessions;
   if (!api?.updateWorkGroup) return 0;
   return runAcrossUniqueBindings(bindings, "update workstream group", async (pin) => {
+    const restingKey = cloudMachineKeyAtRest(pin);
+    if (restingKey) {
+      return await editSavedWorkGroup(restingKey, groupId, (group) => ({
+        id: group.id,
+        name: patch.name ?? group.name,
+        icon: patch.icon !== undefined ? patch.icon : group.icon,
+        color: patch.color !== undefined ? patch.color : group.color,
+      }), pin);
+    }
     const res = await api.updateWorkGroup(groupId, patch, pin);
     return res?.updated ?? 0;
   });
@@ -309,9 +323,10 @@ export async function dissolveWorkGroupAcrossTargets(
 ): Promise<number> {
   const api = window.ade?.sessions;
   if (!api?.dissolveWorkGroup) return 0;
-  return runAcrossUniqueBindings(bindings, "ungroup threads", async (pin) => (
-    await api.dissolveWorkGroup(groupId, pin)
-  ));
+  return runAcrossUniqueBindings(bindings, "ungroup threads", async (pin) => {
+    const restingKey = cloudMachineKeyAtRest(pin);
+    return restingKey ? await editSavedWorkGroup(restingKey, groupId, null, pin) : await api.dissolveWorkGroup(groupId, pin);
+  });
 }
 
 export function WorkGroupEditDialog({
