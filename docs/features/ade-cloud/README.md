@@ -2924,10 +2924,10 @@ no answer starts no move.
   The new one's DAEX is stopped first, with any handoff still running or asked
   for there, so no home is written after the account was read. An undo that can't
   take them back keeps both computers and says so, also when the account doesn't
-  say which one has the scouts: both then stay the scout's computers. Until the undo knows which
-  computer has the scouts (`scoutsOn`), or while the old computer is gone and the
-  new one isn't ready, their messages wait (`undoHolds`); an undo of a plain lane
-  move holds none, as the old computer works on.
+  say which one has the scouts: both then stay the scout's computers. Until the
+  undo knows which computer has the scouts (`scoutsOn`), or while the old computer
+  is gone and the new one isn't ready, their messages wait (`undoHolds`); an undo
+  of a plain lane move holds none, as the old computer works on.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
   what arrived whole, and the rest from each scout's account copy
   (`--source-gone`), its projects first. The ask also stays on its disk
@@ -2935,10 +2935,10 @@ no answer starts no move.
   hour, its DAEX goes on by itself, also after a restart, until the scouts live
   there, after 1, 5 and then every 15 minutes. It first asks the account whether
   the old computer is gone: one that is there keeps its scouts, and the ask is
-  dropped after a day. **It can't be deleted:** it is no
-  longer the scout's computer (`cloud_bot_computers.unlinked_at`; the row stays, or
-  the provider's metadata would link it again), so nothing starts it as one, and its
-  DAEX refuses to host a scout whose home is elsewhere.
+  dropped after a day. **It can't be deleted:** it is no longer the scout's
+  computer (`cloud_bot_computers.unlinked_at`; the row stays, or the provider's
+  metadata would link it again), so nothing starts it as one, and its DAEX refuses
+  to host a scout whose home is elsewhere.
 - **After a server rollback** an older server doesn't know the steps of such a
   move (their names start with `scouts_`) and undoes it.
 
