@@ -16,6 +16,7 @@ import { createThreadCommentService } from "../../../main/services/chat/threadCo
 import {
   flushThreadCommentsForSend,
   guestCommentsForNextSend,
+  hasCommentsHostWillTakeForSend,
   threadCommentClientIdsToExclude,
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
@@ -695,7 +696,61 @@ describe("prepareDeviceHeldForSend", () => {
       expect(deleteSpy).toHaveBeenCalledTimes(1);
       expect(host.list({ sessionId })).toEqual([]);
       expect(heldChat(sessionId).gone).toEqual([]);
+
+      // Resting-Cloud stale guest tick: after wake rejects with revision changed,
+      // applyHeldChanges drops the stale tick AND refreshes host comments through
+      // the woken pin so the guest's new rev 1 text appears immediately on screen.
+      const guestComment = host.create(
+        { sessionId, messageKey: "m2", messageExcerpt: "line", anchor, body: "Safe rev 0" },
+        { author: { kind: "guest", userId: "user_guest", name: "Pat" } },
+      );
+      setThreadComments(sessionId, [guestComment]);
+      changeThreadComment(sessionId, guestComment.id, { includeInNextSend: true }, { pin: syntheticPin, machineRests: true });
+      expect(heldChat(sessionId).changes).toHaveLength(1);
+      // Guest edits the comment to rev 1 on the host before Send wakes the computer.
+      host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 1" });
+      const updateSpy = vi.fn(async (args: Parameters<typeof host.update>[0], pin: OpenProjectBinding) => {
+        if (pin !== wokePin) throw new Error("The saved copy cannot update.");
+        return host.update(args);
+      });
+      const apiWithUpdate = withSavedChatReads(
+        { threadComments: { list: listSpy, update: updateSpy, delete: deleteSpy } } as unknown as AgentChatApi,
+        {} as never,
+        (id) => id === wokePin.targetId,
+        { pinFor: vi.fn(async () => wokePin), reached: vi.fn() },
+      );
+      await expect(prepareDeviceHeldForSend({
+        api: apiWithUpdate,
+        sessionId,
+        pin: syntheticPin,
+        attachments: [],
+        carriesComments: true,
+        machineRests: true,
+        machineName: "DAEX Cloud",
+      })).rejects.toThrow(/guest.*comment.*changed/i);
+      expect(heldChat(sessionId).changes).toEqual([]);
+      expect(visibleThreadComments(sessionId)).toMatchObject([
+        { id: guestComment.id, body: "Edited rev 1", revision: 1, includeInNextSend: false },
+      ]);
+
+      // Comments-only empty-send guard must ignore unpicked guest comments that the host skips.
+      const ownerComment = host.create({ sessionId, messageKey: "m3", messageExcerpt: "line", anchor, body: "Owner note" });
+      const otherGuest = host.create(
+        { sessionId, messageKey: "m4", messageExcerpt: "line", anchor, body: "Unpicked guest" },
+        { author: { kind: "guest", userId: "user_guest", name: "Pat" } },
+      );
+      host.update({ sessionId, commentId: otherGuest.id, includeInNextSend: true });
+      // Another device removed ownerComment while ticking otherGuest; intended at Enter was only [ownerComment].
+      host.delete({ sessionId, commentId: ownerComment.id });
+      setThreadComments(sessionId, host.list({ sessionId }));
+      const { picks, changed } = guestCommentsForNextSend([ownerComment], visibleThreadComments(sessionId));
+      expect(changed).toBe(false);
+      expect(picks).toEqual([]);
+      expect(threadCommentsReadyToSend(sessionId, null).map((c) => c.id)).toEqual([otherGuest.id]);
+      expect(hasCommentsHostWillTakeForSend(sessionId, null, picks)).toBe(false);
+      expect(hasCommentsHostWillTakeForSend(sessionId, null, [{ id: otherGuest.id, revision: 0 }])).toBe(true);
     } finally {
+      resetThreadCommentsForTests(sessionId);
       fs.rmSync(dir, { recursive: true, force: true });
       replaceCloudConnectionTargets([]);
       replaceSavedChatLocations([]);

@@ -467,6 +467,7 @@ extension SyncService {
     guard hasPendingThreadCommentSync(sessionId: sessionId)
       || threadCommentSession(sessionId).locals.contains(where: { intendedIds.contains($0.comment.id) })
     else { return }
+    var wokeForSend = false
     if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // A deleted computer took its comments with it; its chat still queues the text.
       if cloudServerInstance(fleetKey: key.machineKey)?.isGone == true { return }
@@ -474,6 +475,7 @@ extension SyncService {
       if savedCloudChatAccountKey(forThreadKey: key) != nil, let failure = cloudWakeFailure(fleetKey: key.machineKey) {
         throw threadCommentUserError(47, failure)
       }
+      wokeForSend = true
     }
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     // Two passes: a try from before the link came back may still have to fail.
@@ -503,7 +505,14 @@ extension SyncService {
       return hostSends && hostClientId == nil
     }
     guard session.locals.contains(where: { intendedIds.contains($0.comment.id) }) || hasBlockingChange
-    else { return }
+    else {
+      if wokeForSend {
+        // Refresh pre-sleep synced comments too so `confirmThreadCommentsForSend`
+        // sees guest edits or removals made while the computer rested.
+        try? await refreshThreadComments(sessionId: sessionId, retryOnChange: true)
+      }
+      return
+    }
     throw threadCommentUserError(
       17,
       "Your comments couldn’t finish syncing to the chat’s computer yet, so nothing was sent. Try Send again in a moment."

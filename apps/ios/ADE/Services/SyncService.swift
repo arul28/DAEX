@@ -22875,17 +22875,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // left out otherwise so older hosts see the payload they always did.
     if let compactFirst { args["compactFirst"] = compactFirst }
     let includeThreadComments = sendingThreadComments != nil
-    if let sendingThreadComments {
-      args["includeThreadComments"] = true
-      let guestPicks = guestCommentsForNextSend(sendingThreadComments)
-      if !guestPicks.isEmpty {
-        args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
-      }
-      let excludedClientIds = threadCommentClientIdsToExclude(sendingThreadComments)
-      if !excludedClientIds.isEmpty {
-        args["excludeThreadCommentClientIds"] = excludedClientIds
-      }
-    }
     // A chat on an ADE Cloud computer with no live link (asleep, or deleted):
     // the server holds the message, wakes the lane's own computer (or makes
     // a new one that continues this chat), and delivers it once. The phone
@@ -22905,6 +22894,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // is actually deleted.
       return cloudServerInstance(fleetKey: fleetKey).map { !$0.isGone } ?? false
     }()
+    var wokeForSend = false
     if (attachments ?? []).isEmpty,
        !threadCommentsNeedComputer,
        let key = chatThreadKey(for: sessionId),
@@ -22922,9 +22912,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .routeMissing:
         await wakeSavedCloudChatComputer(key, reason: .userMessage)
         try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
-        // An older computer with no queue: the caller uploads the files over
-        // its now-live link and sends again.
-        if !cloudFiles.isEmpty { throw CloudChatFilesNeedLiveLink() }
+        wokeForSend = true
       }
     } else if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // Files and thread comments ride a live link only: wake the computer first.
@@ -22939,11 +22927,33 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         ])
       }
       try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
+      wokeForSend = true
+    }
+    if wokeForSend, let sendingThreadComments {
+      // Refresh from the woken computer before confirming or building send args:
+      // pre-sleep state may be stale (a guest edited a ticked comment, or another
+      // device sent/deleted comments), and concurrent steer hides may have changed.
+      try? await refreshThreadComments(sessionId: sessionId, retryOnChange: true)
+      try confirmThreadCommentsForSend(
+        sendingThreadComments,
+        hasOtherContent: !text.isEmpty || !(attachments ?? []).isEmpty || !cloudFiles.isEmpty
+      )
     }
     // Files read for the queue, but the computer came back meanwhile: the
     // caller uploads them over the live link instead of sending text alone.
     if (attachments ?? []).isEmpty, !cloudFiles.isEmpty {
       throw CloudChatFilesNeedLiveLink()
+    }
+    if let sendingThreadComments {
+      args["includeThreadComments"] = true
+      let guestPicks = guestCommentsForNextSend(sendingThreadComments)
+      if !guestPicks.isEmpty {
+        args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
+      }
+      let excludedClientIds = threadCommentClientIdsToExclude(sendingThreadComments)
+      if !excludedClientIds.isEmpty {
+        args["excludeThreadCommentClientIds"] = excludedClientIds
+      }
     }
     let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let sendDirect: () async throws -> Any = { [self] in

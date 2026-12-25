@@ -22,6 +22,7 @@ import { outboxChange, outboxChat } from "./threadCommentsOutbox";
 import {
   hostThreadComments,
   isTakenByAnotherSend,
+  readHostThreadComments,
   shownThreadComments,
   visibleThreadComments,
   type SendingThreadCommentsHandle,
@@ -188,6 +189,16 @@ export function guestCommentsForNextSend(
   return { picks, changed };
 }
 
+/** True when the host's `takeForSend` will take at least one comment for this send. */
+export function hasCommentsHostWillTakeForSend(
+  sessionId: string,
+  sending: SendingThreadCommentsHandle | null,
+  guestPicks: readonly ChatThreadCommentSelection[],
+): boolean {
+  return guestPicks.length > 0
+    || threadCommentsReadyToSend(sessionId, sending).some((comment) => comment.author?.kind !== "guest");
+}
+
 // ── Handing over what this device holds (`threadCommentsHeldOnDevice.ts`) ──
 
 /**
@@ -210,8 +221,18 @@ async function applyHeldChanges(sessionId: string, api: ThreadCommentsApi, reach
         dropHeldChange(sessionId, change);
       } catch (error) {
         // The guest edited it while this tick waited. This send stops for a
-        // review; the stale tick must not stop the next one too.
-        if (isThreadCommentRevisionChanged(error)) dropHeldChange(sessionId, change);
+        // review; drop the stale tick and refresh through `reach` so the woken
+        // computer's new text shows right away instead of the stale pre-sleep copy.
+        if (isThreadCommentRevisionChanged(error)) {
+          dropHeldChange(sessionId, change);
+          const read = async () => {
+            const list = await reach((callPin) => api.list({ sessionId }, callPin));
+            return Array.isArray(list) ? list : null;
+          };
+          await readHostThreadComments(sessionId, read)
+            .then((ok) => (ok ? true : readHostThreadComments(sessionId, read)))
+            .catch(() => undefined);
+        }
         throw error;
       }
     };
