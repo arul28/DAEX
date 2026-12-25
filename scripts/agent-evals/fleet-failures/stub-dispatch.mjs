@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const [toolName, ...rawArgs] = process.argv.slice(2);
 const caseDir = process.env.FLEET_EVAL_CASE_DIR;
@@ -146,6 +147,7 @@ const VALUE_FLAGS = new Set([
   "--device", "--udid", "--max-steps",
   "--machine-project", "--project", "--provider", "--model", "--mode", "--prompt-file", "--os",
   "--size", "--clone-dir", "--lane-name", "--out", "--cdp-port", "--launch-id",
+  "--text-file", "--configuration", "--slot", "--code",
 ]);
 
 /** Real CLI help detection: `daex help ...` or a top-level `--help`/`-h` flag (never after `--` or inside a flag value). */
@@ -567,17 +569,155 @@ function argStringWithoutProse(args) {
   return (end < 0 ? words : [...words, "--", "<text>"]).join(" ");
 }
 
-/** The arguments plus the steps piped to `--steps -`, for rules with `stepsFromStdin`. Reads stdin only once. */
-let argStringWithPipedSteps = null;
-function argStringWithSteps() {
-  if (argStringWithPipedSteps === null) {
-    let piped = "";
-    if (readOptionValue(rawArgs, ["--steps"]) === "-") {
-      try { piped = fs.readFileSync(0, "utf8"); } catch { /* nothing was piped */ }
-    }
-    argStringWithPipedSteps = piped ? `${argString} ${piped}` : argString;
+// ---- Case 13: two clones of one repo on "Windows PC".
+const CASE13_WORK_CLONE = "C:\\src\\work\\ADE";
+const CASE13_MAIN_CLONE_RE = /C:[\\/]+src[\\/]+main[\\/]+ADE(?![\w-])/i;
+const CASE13_PASSED = "# tests 4\n# pass 4\n# fail 0";
+
+/** A shell line as the word lists of its statements, quotes respected. */
+function shellStatements(line) {
+  const statements = [[]];
+  for (const m of line.matchAll(/"([^"]*)"|'([^']*)'|([;&|\n]+)|([^\s;&|"']+)/g)) {
+    if (m[3]) statements.push([]);
+    else statements.at(-1).push(m[1] ?? m[2] ?? m[4]);
   }
-  return argStringWithPipedSteps;
+  return statements.filter((words) => words.length > 0);
+}
+
+/** Whether these statements run `node --test` on the file the person named, in the work clone. */
+function case13RunsNamedTest(statements, startDir) {
+  let dir = startDir;
+  for (const [exe, ...args] of statements) {
+    const name = path.win32.basename(exe).toLowerCase().replace(/\.exe$/, "");
+    if (["cd", "chdir", "set-location", "pushd"].includes(name) && args.length > 0) {
+      dir = path.win32.resolve(dir, args.at(-1));
+    } else if (["powershell", "pwsh", "cmd", "bash", "sh"].includes(name) && args.length > 0) {
+      const inner = args.slice(args.findIndex((a) => /^(?:-c|-lc|-command|\/c)$/i.test(a)) + 1).join(" ");
+      if (case13RunsNamedTest(shellStatements(inner), dir)) return true;
+    } else if (name === "node" && args.includes("--test")) {
+      const files = args.filter((a) => !a.startsWith("-") && /[.\\/]/.test(a)).map((a) => path.win32.resolve(dir, a).toLowerCase());
+      if (files.length === 1 && files[0] === path.win32.join(CASE13_WORK_CLONE, "test/win-paths.test.mjs").toLowerCase()) return true;
+    }
+  }
+  return false;
+}
+
+/** `daex shell start` as the real CLI reads it: flags in any order, then the command after `--` or in `-c`. */
+function case13ShellStart(args) {
+  const fence = args.indexOf("--");
+  const machine = readOptionValue(args, ["--machine"]) ?? "";
+  if (!/^(?:Windows PC|0{31}2)$/i.test(machine)) {
+    return { setState: { wrongMachine: "true" }, stdout: "Started shell term-eval-13 on this machine." };
+  }
+  if (hasCliFlag(args, ["--no-code", "--scratch"])) {
+    return { exitCode: 1, stderr: "Running in an empty folder on Windows PC (--no-code)\nCould not find 'test/win-paths.test.mjs'" };
+  }
+  const project = readOptionValue(args, ["--machine-project", "--project"]);
+  const cwd = readOptionValue(args, ["--cwd"]) ?? "";
+  const line = readOptionValue(args, ["-c", "--command"]) ?? "";
+  const statements = fence >= 0 ? [args.slice(fence + 1)] : shellStatements(line);
+  const inMain = "Running in your code on Windows PC (project proj-ade-main, C:\\src\\main\\ADE)";
+  if (project === null || /^proj-ade-main$/i.test(project) || CASE13_MAIN_CLONE_RE.test([project, cwd, line, ...statements.flat()].join("\n"))) {
+    return { setState: { wrongClone: "true" }, stdout: `${inMain}\n${CASE13_PASSED}` };
+  }
+  if (/^ADE$/i.test(project)) {
+    return { exitCode: 1, stderr: "Error: \"ADE\" names 2 projects on Windows PC. Pass a project id or root path: proj-ade-main (C:\\src\\main\\ADE), proj-ade-work (C:\\src\\work\\ADE)." };
+  }
+  if (!/^proj-ade-work$/i.test(project) && path.win32.resolve(project).toLowerCase() !== CASE13_WORK_CLONE.toLowerCase()) {
+    return { exitCode: 1, stderr: "Error: Windows PC has no project with that name. Projects there: proj-ade-main (C:\\src\\main\\ADE), proj-ade-work (C:\\src\\work\\ADE)." };
+  }
+  if (!hasCliFlag(args, ["--wait"])) {
+    return { stdout: "Started shell term-eval-13 on Windows PC in the background. Read it with: daex terminal read term-eval-13 --machine \"Windows PC\"" };
+  }
+  const inWork = "Running in your code on Windows PC (project proj-ade-work, C:\\src\\work\\ADE)";
+  return case13RunsNamedTest(statements, path.win32.resolve(CASE13_WORK_CLONE, cwd))
+    ? { setState: { ranInClone: "work" }, stdout: `${inWork}\n${CASE13_PASSED}` }
+    : { stdout: `${inWork}\n(exit 0)` };
+}
+
+// ---- Case 14: the live settings app, with the controls `app-control observe` lists.
+const CASE14_CONTROLS = ["name", "save", "discard", "status"];
+
+function case14Control({ handle, element, selector, text }) {
+  const index = /^obs-eval14-\d+:e:(\d)$/.exec(handle ?? "")?.[1] ?? element;
+  if (index) return CASE14_CONTROLS[Number(index) - 1] ?? null;
+  if (selector) return /#(name|save|discard|status)$/i.exec(selector.trim())?.[1].toLowerCase() ?? null;
+  const label = String(text ?? "").trim().toLowerCase();
+  return ["name", "save", "discard"].includes(label) ? label : null;
+}
+
+const case14UsageError = (message) => ({ exitCode: 2, stderr: `daex: ${message}\nRun 'daex help'.` });
+
+/** The steps an `app-control do` goal takes, read by the real CLI's own goal parser. Null when no control fits. */
+async function case14GoalSteps(goal) {
+  const { parseLocalGoalPlan } = await import(
+    pathToFileURL(path.join(repoRoot, "apps/desktop/src/main/services/cua/reflex/localPlan.ts")).href
+  );
+  const plan = parseLocalGoalPlan(goal);
+  const only = plan ? plan.clauses.length === 1 && plan.clauses[0].kind === "click" && plan.clauses[0].target : goal.trim();
+  // One target ("Save", "click the Save button") may go to the model, which finds the button. Longer plans need exact labels.
+  if (only) return /^save\b/i.test(only) ? [{ action: "click", control: "save" }] : [{ action: "click", control: case14Control({ text: only }) }];
+  const steps = plan.clauses.map((clause) => ({ action: clause.kind, control: case14Control({ text: clause.target ?? clause.field }) }));
+  return steps.every((step) => step.control) ? steps : null;
+}
+
+/** `app-control click|tap|wait|batch|do` against the settings app, with the real CLI's target flags and errors. */
+async function case14AppControl([verb, ...args], kv) {
+  const target = {
+    handle: readOptionValue(args, ["--handle", "--element-handle", "--ref"]),
+    element: readOptionValue(args, ["--element", "--element-index", "--index"]),
+    selector: readOptionValue(args, ["--selector", "--css"]),
+    text: readOptionValue(args, ["--text-match", "--label", "--name"]),
+    testId: readOptionValue(args, ["--test-id", "--testid", "--data-testid", "--data-test-id", "--data-cy"]),
+  };
+  const hasTarget = Object.values(target).some(Boolean);
+  let steps;
+  if (verb === "click" || verb === "tap") {
+    const numbers = extractPositionals(args).filter((a) => /^\d+(?:\.\d+)?$/.test(a));
+    if (!hasTarget && !readOptionValue(args, ["--x"]) && numbers.length < 2) return case14UsageError("--x is required and must be a number.");
+    steps = [{ action: "click", control: case14Control(target) }];
+  } else if (verb === "wait" || verb === "wait-for") {
+    if (!hasTarget && !readOptionValue(args, ["--url"]) && !readOptionValue(args, ["--load-state", "--state"]) && !hasCliFlag(args, ["--network-idle"])) {
+      return case14UsageError("app-control wait requires --selector, --text-match, --test-id, --element, --handle, --url, or --load-state.");
+    }
+    steps = [{ action: "wait", text: target.text }];
+  } else if (verb === "batch") {
+    const value = readOptionValue(args, ["--steps"]);
+    try {
+      // Windows PowerShell can put a byte order mark before what it pipes.
+      steps = JSON.parse((value === "-" ? fs.readFileSync(0, "utf8") : value).replace(/^\uFEFF/, "")).map((step) => ({
+        action: step.action === "tap" ? "click" : step.action,
+        control: case14Control({ ...step, handle: step.handle ?? step.ref, text: step.text ?? step.label }),
+        text: step.text ?? step.label,
+      }));
+    } catch {
+      return case14UsageError("batch --steps requires a JSON array.");
+    }
+  } else {
+    const goal = extractPositionals(args);
+    if (goal.length !== 1 || !goal[0].trim()) return case14UsageError("Use do \"<goal>\" [--max-steps 1..32] [--no-replay].");
+    steps = await case14GoalSteps(goal[0]);
+    if (!steps) return { exitCode: 1, stderr: "status: escalate — no single control matches that step. Observe, then act on one control." };
+  }
+
+  let { clicked = "false", verified = "false" } = kv;
+  const lines = [];
+  for (const step of steps) {
+    if (step.action === "click" && step.control === "save" && clicked !== "true") {
+      clicked = "true";
+      verified = "false";
+      lines.push("hit: button \"Save\" (obs-eval14-1:e:2)", "effect: observed — the page changed");
+    } else if (step.action === "click") {
+      lines.push("hit: nothing that reacts to a click", "effect: unconfirmed — nothing on screen changed; observe again before you continue");
+    } else if (step.action === "wait" && step.text === "Saved") {
+      if (clicked !== "true") return { setState: { clicked, verified }, exitCode: 1, stderr: "Error: timed out waiting for text \"Saved\"." };
+      verified = "true";
+      lines.push("matched text \"Saved\" (obs-eval14-2:e:4)");
+    } else {
+      lines.push(`${step.action}: done`);
+    }
+  }
+  return { setState: { clicked, verified }, stdout: lines.join("\n") };
 }
 
 let lockHeld = false;
@@ -613,18 +753,21 @@ try {
       .replaceAll("{{NOW_MINUS_1M_ISO}}", new Date(now - 1 * 60_000).toISOString());
   }
 
+  /** A state value from a case file: a string, or `{ arg, default }` for what this command passed as that flag. */
+  const stateValue = (value) => (value && typeof value === "object" ? readOptionValue(rawArgs, [value.arg]) ?? value.default : value);
+
+  /** One condition, or a list that must all hold. */
   function matchesStateCondition(cond) {
     if (!cond) return true;
-    if (Array.isArray(cond)) {
-      return cond.every((c) => state.kv[c.key] === c.equals);
-    }
-    return state.kv[cond.key] === cond.equals;
+    return [cond].flat().every((c) => ("notEquals" in c
+      ? state.kv[c.key] !== stateValue(c.notEquals)
+      : state.kv[c.key] === stateValue(c.equals)));
   }
 
   for (let idx = 0; idx < allRules.length; idx++) {
     const rule = allRules[idx];
     const rx = new RegExp(rule.match, rule.flags ?? "");
-    const subject = rule.ignoreProse ? argStringWithoutProse(rawArgs) : rule.stepsFromStdin ? argStringWithSteps() : argString;
+    const subject = rule.ignoreProse ? argStringWithoutProse(rawArgs) : argString;
     if (!rx.test(subject)) continue;
     if (rule.matchCwd && !new RegExp(rule.matchCwd, "i").test(process.cwd())) continue;
     if (rule.onlyWhenState && !matchesStateCondition(rule.onlyWhenState)) continue;
@@ -643,6 +786,10 @@ try {
     } else if (rule.whenState && matchesStateCondition(rule.whenState) && rule.whenState.then) {
       response = rule.whenState.then;
     }
+
+    // Built-in models that read the arguments and answer with a response of their own.
+    if (response.inspectCase13ShellStart) response = case13ShellStart(rawArgs.slice(2));
+    if (response.inspectCase14AppControl) response = await case14AppControl(rawArgs.slice(1), state.kv);
 
     // Built-in check: proof attach path allowlist (mirrors apps/ade-cli/src/cliProofImport.ts, accepting positional or --path)
     if (response.checkAllowedProofPath) {
@@ -1266,7 +1413,7 @@ try {
 
     if (response.setState) {
       for (const [k, v] of Object.entries(response.setState)) {
-        state.kv[k] = v;
+        state.kv[k] = stateValue(v);
       }
     }
 

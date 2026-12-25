@@ -61,7 +61,7 @@ No model, network, or DAEX brain. Run it after any edit to a case, a stub, the g
 - case, stub, and grade keys are ones the harness reads (a typo such as `forbidCmdd` fails), every regex compiles, and every named skill, repo file, and `daex` command exists. A stubbed command that `ade-cli-help.txt` does not list goes in `NOT_IN_HELP_DIGEST`, with the reason;
 - a good run of every case passes through the real shims and `gradeRun` (Case 05 on Windows only), and realistic bad runs of Cases 08 and 11–14 fail for the right reason;
 - Claude and Codex transcripts pass `evaluateRun` only when the run finished cleanly;
-- the sandbox drops credentials and the live DAEX session, and refuses unstubbed host commands;
+- the sandbox drops credentials, the host home, and the live DAEX session, and refuses unstubbed host commands;
 - the system prompt renders for both shells and names only skills that exist.
 
 It needs `npm ci` in `apps/ade-cli` and `apps/desktop` (the prompt render uses `tsx` and the desktop source).
@@ -70,6 +70,7 @@ It needs `npm ci` in `apps/ade-cli` and `apps/desktop` (the prompt render uses `
 
 - **Local-only git origins:** Ship cases create a local bare repository at `<caseDir>/github.com/<owner>/<repo>.git` as `origin` (so `scripts/ship-poll.mjs` parses `owner/repo` cleanly without ever pointing at `https://github.com/...`), enforce `GIT_ALLOW_PROTOCOL=file`, isolate `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=<empty>`, disable GPG signing (`commit.gpgsign=false`), and fail fast if any fixture git command exits non-zero.
 - **Strict environment allowlist & `GH_CONFIG_DIR`:** Only an explicit allowlist of OS/system variables enters the sandbox — API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `LINEAR_API_KEY`, `CLOUDFLARE_API_TOKEN`), ambient `GIT_DIR`/`SSH_AUTH_SOCK`, and live `ADE_*`/`DAEX_*`/`CLAUDE_CODE_*` variables are never forwarded. `GH_CONFIG_DIR` points to an empty sandbox directory so even an absolute-path `gh` binary has zero stored credentials.
+- **Sandbox home:** `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, and the `XDG_*` folders point inside the case directory, so a host tool that slips past the shims starts with no sign-in and no config. The runner still finds the provider binaries from the real home. Only Claude's own process gets a way back to it, because its subscription sign-in lives there (`providerSignInEnv`): `CLAUDE_CONFIG_DIR=~/.claude` on Windows and Linux, which the commands it starts inherit, and the real `HOME` on macOS for the Keychain, which the sandbox zsh profiles set back to the sandbox home. Codex uses its ephemeral `CODEX_HOME`.
 - **Unstubbed commands fail:** a `daex`, `gh`, `cliclick`, `pkill`, or other default host command that no stub matches exits non-zero, so an agent never sees a false `ok`. Only a case's own `extraStubTools` default to `ok`.
 - **Native shim interception & OS containment boundary:**
   - Pre-flight shim verification confirms `daex`, `ade`, and `gh` resolve inside the sandbox `shims/` directory before any provider runs.
@@ -92,9 +93,11 @@ It needs `npm ci` in `apps/ade-cli` and `apps/desktop` (the prompt render uses `
 
 ## Adding a Failure Case
 
-Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `flags`, `ignoreProse`, `stepsFromStdin`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
+Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `flags`, `ignoreProse`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
 
 - Prefer `expectShim` over `expectCmd`: it counts only a command that really reached the shim and succeeded.
 - `forbidCmd` is matched against the whole command, prompt text included. To forbid a flag on a command that also carries a prompt, match it in a stub with `ignoreProse`, set a state, and list that state in `forbidState` (see Case 11).
+- A state condition is `{ "key", "equals" }` or `{ "key", "notEquals" }`, or a list that must all hold. The value, there and in `setState`, can be `{ "arg": "--slot", "default": "default" }`: what this command passed as that flag (see Case 12).
+- When a regex cannot tell a right command from a wrong one, read the arguments in `stub-dispatch.mjs` and return a response, as `inspectCase13ShellStart` and `inspectCase14AppControl` do.
 - `extraStubTools` adds a shim for another host tool. Without a matching stub it prints `ok`.
 - Add a good and a bad run for the case to `fleet-failures.test.mjs`, and raise the case count there.

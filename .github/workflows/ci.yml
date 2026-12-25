@@ -242,7 +242,7 @@ jobs:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
 
-  # ade-cli typecheck + the 32 release/packaging/repo-gate node --test scripts,
+  # ade-cli typecheck + the 32 release/packaging/repo-gate/agent-eval node --test scripts,
   # running in parallel with desktop's typecheck job.
   typecheck-cli:
     runs-on: ubuntu-latest

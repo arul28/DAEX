@@ -21,7 +21,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gradeRun } from "./grade.mjs";
 import { cleanupAllProviderHomes, PROVIDERS } from "./providers.mjs";
-import { createSandbox } from "./sandbox.mjs";
+import { createSandbox, providerSignInEnv } from "./sandbox.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -342,7 +342,8 @@ export function loadCases() {
 
 /**
  * Shared evaluation logic used BOTH during live runs AND during `--rescore`
- * so incomplete, timed-out, or crashed runs can NEVER pass in either mode.
+ * so incomplete, timed-out, or crashed runs can NEVER pass in either mode. `meta.shell` is the shell the run
+ * really used (the runner picks PowerShell for Codex on Windows); it is saved with the result for `--rescore`.
  */
 export function evaluateRun({ testCase, prov, providerId, meta, stdout, caseDir }) {
   const outcome = prov.parse(stdout);
@@ -353,6 +354,7 @@ export function evaluateRun({ testCase, prov, providerId, meta, stdout, caseDir 
   const turnFailed = Boolean(outcome.turnFailed || meta.turnFailed);
   const hasResultEvent = Boolean(outcome.hasResultEvent);
   const hasCompletedTurn = Boolean(outcome.hasCompletedTurn);
+  const shell = meta.shell ?? testCase.shell ?? null;
 
   let incompleteReason = null;
   if (timedOut) {
@@ -377,6 +379,7 @@ export function evaluateRun({ testCase, prov, providerId, meta, stdout, caseDir 
     turnFailed,
     hasResultEvent,
     hasCompletedTurn,
+    shell,
   };
 
   // Empty output with provider/infra error (not an agent hang timeout) -> providerError (ERR)
@@ -390,7 +393,7 @@ export function evaluateRun({ testCase, prov, providerId, meta, stdout, caseDir 
   }
 
   const verdict = gradeRun(
-    testCase,
+    { ...testCase, shell },
     outcome,
     path.join(caseDir, "stub-calls.jsonl"),
     path.join(caseDir, "repo"),
@@ -894,7 +897,7 @@ async function main() {
             execArgv,
             {
               cwd: sandbox.repo,
-              env: { ...sandbox.env, ...(built.env ?? {}) },
+              env: { ...sandbox.env, ...providerSignInEnv(providerId), ...(built.env ?? {}) },
             },
             timeoutMs,
           );
@@ -906,7 +909,7 @@ async function main() {
             testCase,
             prov,
             providerId,
-            meta: raw,
+            meta: { ...raw, shell },
             stdout: raw.stdout,
             caseDir,
           });

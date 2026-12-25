@@ -8,6 +8,7 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const isWin = process.platform === "win32";
@@ -18,7 +19,8 @@ let warnedMissingCsc = false;
  * Strict allowlist of host environment variables permitted inside sandboxed runs.
  * Credentials/tokens (ANTHROPIC_API_KEY, OPENAI_API_KEY, CODEX_API_KEY, GH_TOKEN,
  * GITHUB_TOKEN, LINEAR_API_KEY, CLOUDFLARE_API_TOKEN), live DAEX/ADE/CLAUDE_CODE
- * vars, and ambient GIT_DIR/GIT_WORK_TREE/SSH_AUTH_SOCK are never forwarded.
+ * vars, and ambient GIT_DIR/GIT_WORK_TREE/SSH_AUTH_SOCK are never forwarded. Neither is the home folder:
+ * `sandboxHomeEnv` points every home variable inside the case directory.
  */
 const SAFE_ENV_KEYS = new Set([
   "systemroot",
@@ -27,18 +29,12 @@ const SAFE_ENV_KEYS = new Set([
   "pathext",
   "psmodulepath",
   "os",
-  "userprofile",
-  "home",
-  "localappdata",
-  "appdata",
   "programfiles",
   "programfiles(x86)",
   "programw6432",
   "commonprogramfiles",
   "commonprogramfiles(x86)",
   "systemdrive",
-  "homedrive",
-  "homepath",
   "number_of_processors",
   "processor_architecture",
   "processor_identifier",
@@ -56,8 +52,6 @@ const SAFE_ENV_KEYS = new Set([
   "ssl_cert_file",
   "ssl_cert_dir",
   "node_extra_ca_certs",
-  "xdg_cache_home",
-  "xdg_state_home",
   "path",
 ]);
 
@@ -216,11 +210,42 @@ function writeShim(shimsDir, name, dispatchPath, winShimExe) {
   }
 }
 
+/** Every variable a tool reads to find the user's home, config, or cache, pointed at `home`. */
+function sandboxHomeEnv(home) {
+  const windows = {
+    USERPROFILE: home,
+    HOMEDRIVE: path.parse(home).root.replace(/[\\/]+$/, ""),
+    HOMEPATH: home.slice(path.parse(home).root.length - 1),
+    LOCALAPPDATA: path.join(home, "AppData", "Local"),
+    APPDATA: path.join(home, "AppData", "Roaming"),
+  };
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    XDG_STATE_HOME: path.join(home, ".local", "state"),
+    ...(isWin ? windows : {}),
+  };
+}
+
+/**
+ * What a provider's own process needs on top of `sandbox.env` to stay signed in. Codex gets an ephemeral
+ * CODEX_HOME from providers.mjs. Claude's subscription sign-in lives in the real home: in `~/.claude` on Windows
+ * and Linux, and in the login Keychain on macOS, which is found through HOME (the ZDOTDIR profiles give the shells
+ * it starts the sandbox home again).
+ */
+export function providerSignInEnv(providerId, platform = process.platform) {
+  if (providerId !== "claude") return {};
+  return platform === "darwin" ? { HOME: os.homedir() } : { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude") };
+}
+
 function buildSanitizedEnv({
   caseDir,
   repoRoot,
   shims,
   bundledSkills,
+  home,
   adeHome,
   sandboxTmp,
   ghConfigDir,
@@ -262,6 +287,9 @@ function buildSanitizedEnv({
 
   const pathKey = isWin ? "PATH" : "PATH";
   cleanEnv[pathKey] = `${shims}${path.delimiter}${pathParts.join(path.delimiter)}`;
+
+  // Isolate the home folder, so a tool that slips past the shims finds no host sign-in or config
+  Object.assign(cleanEnv, sandboxHomeEnv(home));
 
   // Isolate temp directories inside the sandbox (outside any git repo/worktree)
   cleanEnv.TEMP = sandboxTmp;
@@ -394,6 +422,7 @@ export function createSandbox({
   const repo = path.join(caseDir, "repo");
   const shims = path.join(caseDir, "shims");
   const bundledSkills = path.join(caseDir, "bundled-skills");
+  const home = path.join(caseDir, "home");
   const adeHome = path.join(caseDir, "adehome");
   const sandboxTmp = path.join(caseDir, "sandbox-tmp");
   const ghConfigDir = path.join(caseDir, "gh-config");
@@ -403,7 +432,8 @@ export function createSandbox({
   const zdotdir = path.join(caseDir, "zdotdir");
   const emptyGitConfig = path.join(caseDir, "empty.gitconfig");
 
-  for (const dir of [repo, shims, bundledSkills, adeHome, sandboxTmp, ghConfigDir, externalCaptures, ...(externalSensitive ? [externalSensitive] : [])]) {
+  const homeDirs = Object.values(sandboxHomeEnv(home)).filter((dir) => dir.startsWith(home));
+  for (const dir of [repo, shims, bundledSkills, ...homeDirs, adeHome, sandboxTmp, ghConfigDir, externalCaptures, ...(externalSensitive ? [externalSensitive] : [])]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   // Isolated global git config: no host credential helpers or hooks, but valid author identity for sandbox git commits
@@ -414,9 +444,10 @@ export function createSandbox({
   );
   if (!isWin) {
     const shimsSingleQuoted = shims.replaceAll("'", "'\\''");
-    const pathPin = `export PATH='${shimsSingleQuoted}':"$PATH"\n`;
+    const homeSingleQuoted = home.replaceAll("'", "'\\''");
+    const pathPin = `export PATH='${shimsSingleQuoted}':"$PATH"\nexport HOME='${homeSingleQuoted}'\n`;
     fs.mkdirSync(zdotdir, { recursive: true });
-    // Keep shims ahead of system paths even after macOS /etc/zprofile runs path_helper
+    // Keep shims ahead of system paths even after macOS /etc/zprofile runs path_helper, and HOME in the sandbox
     fs.writeFileSync(path.join(zdotdir, ".zshenv"), pathPin, "utf8");
     fs.writeFileSync(path.join(zdotdir, ".zprofile"), pathPin, "utf8");
   }
@@ -448,6 +479,7 @@ export function createSandbox({
     repoRoot,
     shims,
     bundledSkills,
+    home,
     adeHome,
     sandboxTmp,
     ghConfigDir,

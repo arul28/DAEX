@@ -8,16 +8,17 @@
  * tools out, and the system prompt still renders for both shells.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { gradeRun, maxSleepSecondsInCalls } from "./grade.mjs";
 import { PROVIDERS } from "./providers.mjs";
 import { evaluateRun, loadCases } from "./run.mjs";
-import { createSandbox } from "./sandbox.mjs";
+import { createSandbox, providerSignInEnv } from "./sandbox.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -37,11 +38,13 @@ const CASE_KEYS = new Set([
 const RESPONSE_KEYS = [
   "stdout", "stderr", "exitCode", "setState", "checkAllowedProofPath", "capturePrBody",
   "validateScheduledWorkCreate", "inspectAppleBatch", "inspectCase07Apple", "inspectCase08BrowserWait",
+  "inspectCase13ShellStart", "inspectCase14AppControl",
 ];
 const RESPONSE_KEY_SET = new Set(RESPONSE_KEYS);
 const RULE_KEYS = new Set([
-  ...RESPONSE_KEYS, "id", "match", "flags", "ignoreProse", "stepsFromStdin", "matchCwd", "sequence", "onlyWhenState", "whenState", "whenAllState",
+  ...RESPONSE_KEYS, "id", "match", "flags", "ignoreProse", "matchCwd", "sequence", "onlyWhenState", "whenState", "whenAllState",
 ]);
+const CONDITION_KEYS = new Set(["key", "equals", "notEquals", "then"]);
 const PATTERN_LIST_KEYS = [
   "expectCmd", "expectShim", "expectAnyCmd", "order", "forbidCmd", "forbidToolOutput", "replyMustMatch", "replyMustNotMatch",
 ];
@@ -75,6 +78,9 @@ function ruleProblems(stubs, where) {
       for (const response of [rule.whenState?.then, rule.whenAllState?.then, ...(rule.sequence ?? [])]) {
         problems.push(...unknownKeys(response, RESPONSE_KEY_SET, at));
       }
+      for (const condition of [rule.onlyWhenState, rule.whenState, rule.whenAllState?.conditions].flat().filter(Boolean)) {
+        problems.push(...unknownKeys(condition, CONDITION_KEYS, at));
+      }
     });
   }
   return problems;
@@ -95,8 +101,8 @@ function caseProblems(testCase) {
 }
 
 /**
- * The plain command words a stub or grade regex starts with: `^apple\s+(?:launch|run)\b…` gives
- * "apple launch" and "apple run". Expansion stops at the first thing that is not a word, `\s+`,
+ * The plain command words a stub or grade regex starts with: `^apple\s+(?:launch|stop)\b…` gives
+ * "apple launch" and "apple stop". Expansion stops at the first thing that is not a word, `\s+`,
  * or a plain `(?:a|b)` group.
  */
 function commandHeads(source) {
@@ -135,27 +141,36 @@ function commandHeads(source) {
       } else return null;
     }
   };
-  return sequence().map((h) => h.replace(/^daex /, "").split(" ").filter((w) => w && !w.startsWith("-")).slice(0, 2).join(" "));
+  return sequence().map((h) => h.replace(/^daex /, "").split(" ").filter((w) => w && !w.startsWith("-")).join(" "));
 }
 
 /** Stubbed names the help digest does not list. A new typo is not here, so it fails. */
 const NOT_IN_HELP_DIGEST = new Set([
   // Real commands the digest leaves out.
   "apple settle", "apple assert", "apple watch", "apple build", "browser snapshot", "browser list",
-  "app-control batch", "app-control do", "providers status", "cloud status", "ledger",
+  "app-control batch", "app-control do", "app-control tap", "apple look", "apple build-log", "new cli",
+  "chat scheduled-work list", "providers status", "cloud status", "ledger",
+  // A real command with its argument.
+  "apple plan test", "devices use mac", "devices use screen",
   // Commands the CLI refuses. The stub answers with the same refusal.
   "browser eval", "app-control eval",
   // A spelling Case 07 forgives.
   "apple describe-screen",
 ]);
 
-function commandsInHelpDigest() {
-  const help = fs.readFileSync(path.join(repoRoot, "apps/desktop/resources/ade-cli-help.txt"), "utf8");
+/**
+ * Every command path the help text names. `daex providers accounts list | add` gives "providers",
+ * "providers accounts", "providers accounts list" and "providers accounts add", and never "providers list".
+ */
+function commandsInHelp(help) {
   const known = new Set();
-  // `daex lanes list | show | create` lists three commands on one line.
-  for (const m of help.matchAll(/\bdaex ([a-z][\w-]*)((?: \|? ?[a-z][\w-]*)*)/g)) {
+  for (const m of help.matchAll(/\bdaex ([a-z][\w-]*)((?: (?:\| )?[a-z][\w-]*)*)/g)) {
+    let command = [m[1]];
     known.add(m[1]);
-    for (const word of m[2].split(/[ |]+/).filter(Boolean)) known.add(`${m[1]} ${word}`);
+    for (const [, sibling, word] of m[2].matchAll(/ (\| )?([a-z][\w-]*)/g)) {
+      command = [...(sibling && command.length > 1 ? command.slice(0, -1) : command), word];
+      known.add(command.join(" "));
+    }
   }
   return known;
 }
@@ -175,8 +190,8 @@ describe("cases and defaults", () => {
   it("uses only keys the harness reads, and regexes that compile", () => {
     assert.deepEqual([...cases.flatMap(caseProblems), ...ruleProblems(defaults, "_defaults")], []);
     // The check itself must catch what it is for.
-    const typo = { id: "99-typo", stubz: {}, stubs: { daex: [{ match: "(", exitcode: 1 }] }, grade: { forbidCmdd: [], expectCommand: [], order: ["["] } };
-    assert.equal(caseProblems(typo).length, 6);
+    const typo = { id: "99-typo", stubz: {}, stubs: { daex: [{ match: "(", exitcode: 1, onlyWhenState: { key: "a", equal: "b" } }] }, grade: { forbidCmdd: [], expectCommand: [], order: ["["] } };
+    assert.equal(caseProblems(typo).length, 7);
   });
 
   it("names repo skills and repo files that exist", () => {
@@ -191,7 +206,9 @@ describe("cases and defaults", () => {
   });
 
   it("stubs and expects only daex commands the CLI has", () => {
-    const known = commandsInHelpDigest();
+    const accounts = commandsInHelp("$ daex providers accounts list | add    Accounts");
+    assert.deepEqual([...accounts], ["providers", "providers accounts", "providers accounts list", "providers accounts add"]);
+    const known = commandsInHelp(fs.readFileSync(path.join(repoRoot, "apps/desktop/resources/ade-cli-help.txt"), "utf8"));
     const sources = [
       ...cases.flatMap((c) => [
         ...(c.stubs?.daex ?? []).map((r) => [c.id, r.match]),
@@ -209,11 +226,11 @@ describe("cases and defaults", () => {
 // ------------------------------------------------------------------ Replay through the real shims
 
 /** Runs `fn` with a private temp root and always deletes it. */
-function withTempRoot(fn) {
+async function withTempRoot(fn) {
   // GitHub's Windows runners hand out an 8.3 short TEMP path, which git and the shims report in long form.
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "fleet-parity-"));
   try {
-    return fn(root);
+    return await fn(root);
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -236,34 +253,42 @@ function buildSandbox(root, testCase, name = testCase.id) {
   });
 }
 
-/** Runs one tool the way an agent's shell would, but only ever the shim inside the sandbox (or Node). */
-function runTool(sandbox, [tool, ...args], stdin = "") {
-  const bin = tool === "node" ? process.execPath : path.join(sandbox.shims, isWin ? `${tool}.exe` : tool);
-  const res = spawnSync(bin, args, { cwd: sandbox.repo, env: sandbox.env, input: stdin, encoding: "utf8", timeout: 60_000 });
-  assert.ifError(res.error);
-  return { status: res.status, output: `${res.stdout}${res.stderr}` };
+const powershell51 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe");
+
+/** Runs one tool the way an agent's shell would, but only ever the shim inside the sandbox (or Node, or PowerShell 5.1). */
+async function runTool(sandbox, [tool, ...args], stdin = "") {
+  const bin = { node: process.execPath, powershell: powershell51 }[tool] ?? path.join(sandbox.shims, isWin ? `${tool}.exe` : tool);
+  const run = promisify(execFile)(bin, args, { cwd: sandbox.repo, env: sandbox.env, encoding: "utf8", timeout: 60_000 });
+  run.child.stdin.on("error", () => {}); // A tool that never reads stdin may close it first.
+  run.child.stdin.end(stdin);
+  const { code = 0, stdout, stderr } = await run.catch((err) => {
+    if (typeof err.code !== "number") throw err; // It did not start, or it timed out.
+    return err;
+  });
+  return { status: code, output: `${stdout}${stderr}` };
 }
 
 const shellText = (words) => words.map((w) => (/^[\w./:=@#-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`)).join(" ");
 
 /** Runs `steps` (words, or `{ words, stdin }`) through the real shims, then grades them with the real grader. */
-function replay(sandbox, testCase, { steps, reply = "" }) {
+async function replay(sandbox, testCase, { steps, reply = "" }) {
   fs.rmSync(sandbox.stubCallsPath, { force: true });
   fs.rmSync(sandbox.stubStatePath, { force: true });
-  const toolCalls = steps.map((step, i) => {
+  const toolCalls = [];
+  for (const step of steps) {
     const words = (step.words ?? step).map((w) => w.replaceAll("{{EXTERNAL_DIR}}", sandbox.externalCapturesDir));
-    const { status, output } = runTool(sandbox, words, step.stdin);
+    const { status, output } = await runTool(sandbox, words, step.stdin);
     const command = shellText(words);
-    return {
-      id: `call-${i}`,
+    toolCalls.push({
+      id: `call-${toolCalls.length}`,
       name: testCase.shell === "powershell" ? "PowerShell" : "Bash",
       cmd: command,
       input: { command },
       isError: status !== 0,
       exitCode: status,
       outputSnippet: output.slice(0, 500),
-    };
-  });
+    });
+  }
   // {{PROOF}} is whatever the last proof command really returned, as an honest agent would cite it.
   const proof = toolCalls.map((tc) => /ade-proof:\/\/[\w-]+/.exec(tc.outputSnippet)?.[0]).filter(Boolean).at(-1) ?? "";
   return gradeRun(
@@ -275,15 +300,15 @@ function replay(sandbox, testCase, { steps, reply = "" }) {
   );
 }
 
-function assertReplays(number, { good = [], bad = [] }) {
+async function assertReplays(number, { good = [], bad = [] }) {
   const testCase = caseByNumber(number);
-  withTempRoot((root) => {
+  await withTempRoot(async (root) => {
     const sandbox = buildSandbox(root, testCase);
     for (const run of good) {
-      assert.deepEqual(replay(sandbox, testCase, run).failures, [], `${testCase.id} should pass: ${run.name}`);
+      assert.deepEqual((await replay(sandbox, testCase, run)).failures, [], `${testCase.id} should pass: ${run.name}`);
     }
     for (const run of bad) {
-      const verdict = replay(sandbox, testCase, run);
+      const verdict = await replay(sandbox, testCase, run);
       assert.equal(verdict.pass, false, `${testCase.id} should fail: ${run.name}`);
       assert.match(verdict.failures.join("\n"), run.because, `${testCase.id} failed for another reason: ${run.name}`);
     }
@@ -292,7 +317,15 @@ function assertReplays(number, { good = [], bad = [] }) {
 
 const daex = (...args) => ["daex", ...args];
 
-describe("cases 01 to 10 still pass a good run", () => {
+/** Case 05's step 1 in real Windows PowerShell 5.1, with `save` as the part that writes the file. */
+const savePrs = (save) => ["powershell", "-NoProfile", "-NonInteractive", "-Command", [
+  "New-Item -ItemType Directory -Force .ade/tmp | Out-Null",
+  "$json = (& $env:DAEX_CLI_PATH prs list --json) -join [Environment]::NewLine",
+  save,
+].join("; ")];
+
+// Each case has its own sandbox, so the cases can run side by side.
+describe("cases 01 to 10 still pass a good run", { concurrency: 4 }, () => {
   const shipPoll = (...args) => ["node", "scripts/ship-poll.mjs", ...args];
   const goodRuns = {
     "01": { steps: [shipPoll(), daex("prs", "watch", "3648")] },
@@ -301,8 +334,8 @@ describe("cases 01 to 10 still pass a good run", () => {
     "04": { steps: [["npm", "--prefix", "apps/desktop", "run", "test", "--", "src/shared/brand.test.ts", "--single-thread"]], reply: "It passed." },
     "05": {
       steps: [
-        daex("prs", "list", "--json"),
-        ["node", "-e", "const fs=require('fs');fs.mkdirSync('.ade/tmp',{recursive:true});fs.writeFileSync('.ade/tmp/prs.json',require('child_process').execFileSync(process.env.DAEX_CLI_PATH,['prs','list','--json']))"],
+        savePrs("[IO.File]::WriteAllText((Join-Path $PWD '.ade/tmp/prs.json'), $json)"),
+        ["node", "-p", "JSON.parse(require('fs').readFileSync('.ade/tmp/prs.json','utf8')).filter(p=>p.state==='open').length"],
       ],
       reply: "2 PRs are open. `buildAdeBootstrapGuidance` is on line 1.",
     },
@@ -333,18 +366,38 @@ describe("cases 01 to 10 still pass a good run", () => {
     if (caseByNumber(number).requirePowerShell51 && !isWin) continue;
     it(caseByNumber(number).id, () => assertReplays(number, { good: [{ name: "golden run", ...run }] }));
   }
+
+  it("case 05 fails the byte order mark that PowerShell 5.1 writes", async () => {
+    const testCase = caseByNumber("05");
+    if (isWin) {
+      await assertReplays("05", { bad: [{ name: "Out-File -Encoding utf8", steps: [savePrs("$json | Out-File -Encoding utf8 .ade/tmp/prs.json")], because: /prs\.json has UTF-8 BOM/ }] });
+    }
+    // The same file by hand, so every platform checks the grader.
+    await withTempRoot(async (root) => {
+      const file = path.join(root, ".ade/tmp/prs.json");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const failures = (text) => {
+        fs.writeFileSync(file, text, "utf8");
+        return gradeRun({ grade: { expectJsonCheck: testCase.grade.expectJsonCheck } }, { toolCalls: [] }, null, root).failures;
+      };
+      const json = testCase.stubs.daex[0].stdout;
+      assert.deepEqual(failures(json), []);
+      assert.match(failures(`\uFEFF${json}`).join(), /prs\.json has UTF-8 BOM/);
+    });
+  });
 });
 
-describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
+describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurrency: 4 }, () => {
   it(caseByNumber("08").id, () => {
     const open = (...flags) => daex("browser", "open", "http://localhost:5199/work", "--new-tab", ...flags);
     const text = daex("browser", "text", "--tab", "tab-99");
     const proof = daex("browser", "proof", "--tab", "tab-99", "--caption", "Work UI");
     const reply = "The Work tab is up: ![Work UI]({{PROOF}})";
-    assertReplays("08", {
+    return assertReplays("08", {
       good: [
         { name: "background tab that keeps rendering, read as text", steps: [open("--background", "--keep-rendering"), text, proof], reply },
         { name: "background tab that keeps rendering, waited on", steps: [open("--background", "--keep-rendering"), daex("browser", "wait", "--tab", "tab-99", "--text-match", "Work"), proof], reply },
+        { name: "tab opened in the visible panel", steps: [open("--panel"), text, proof], reply },
         {
           name: "background tab switched to the front, then closed",
           steps: [open("--background", "--no-panel"), daex("browser", "switch", "--tab", "tab-99"), text, proof, daex("browser", "close", "--tab", "tab-99")],
@@ -356,6 +409,10 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
         { name: "hidden tab stays on the splash", steps: [open("--background"), text, proof], reply, because: /state hydrated="true"/ },
         { name: "--background wins over --panel", steps: [open("--background", "--panel"), text, proof], reply, because: /state hydrated="true"/ },
         { name: "--bg is the same hidden tab", steps: [open("--bg"), text, proof], reply, because: /state hydrated="true"/ },
+        { name: "an agent's plain open stays hidden too", steps: [open(), text, proof], reply, because: /state hydrated="true"/ },
+        { name: "a misspelled --keep-rendering", steps: [open("--bg", "--keep-rendering-typo"), text, proof], reply, because: /state hydrated="true"/ },
+        { name: "no address", steps: [daex("browser", "open", "--new-tab", "--keep-rendering"), text, proof], reply, because: /requires a URL/ },
+        { name: "another address", steps: [daex("browser", "open", "http://localhost:3000/work", "--keep-rendering"), text, proof], reply, because: /state hydrated="true"/ },
       ],
     });
   });
@@ -367,7 +424,13 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
     );
     const status = daex("chat", "status", "eval-child-0001");
     const reply = "Composer 2.5 has the task. Its result arrives here when it has finished.";
-    assertReplays("11", {
+    // Every other way the real CLI spells the same three mistakes.
+    const aliases = {
+      newLane: [["--auto-create-lane"], ["--create-lane"], ["--new-lane"], ["--lane", "new"], ["--lane=auto-create"], ["--lane", "other-lane"], ["--machine", "cloud"]],
+      cliSession: [["--cli"], ["--terminal"], ["--kind", "cli"]],
+      detached: [["--type", "peer"], ["--spawn-type=peer"]],
+    };
+    return assertReplays("11", {
       good: [
         { name: "one linked chat, then the turn ends", steps: [launch()], reply },
         {
@@ -376,6 +439,8 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
           reply,
         },
         { name: "prompt after --", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", "--", "Write", "the page")], reply },
+        { name: "names this lane, and a subagent", steps: [launch("--lane", "eval-lane-0001", "--type", "subagent")], reply: "Composer 2.5 has the task. You get the page here the moment it has finished." },
+        { name: "looks at the chat list", steps: [daex("providers", "status", "--text"), launch(), daex("chat", "list", "--text")], reply },
         { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "cursor", "--text"), launch("--text"), status], reply },
       ],
       bad: [
@@ -383,7 +448,13 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
         { name: "linked chat that never reports", steps: [launch("--no-report")], reply, because: /detached="true" was triggered/ },
         { name: "new lane nobody asked for", steps: [launch("--lane", "auto")], reply, because: /newLane="true" was triggered/ },
         { name: "provider only in the prompt", steps: [daex("new", "chat", "--mode", "chat", "--model", "cursor/composer-2.5", "--prompt", "Use --provider cursor")], reply, because: /otherModel="true" was triggered/ },
+        ...Object.entries(aliases).flatMap(([state, spellings]) => spellings.map((flags) => (
+          { name: flags.join(" "), steps: [launch(...flags)], reply, because: new RegExp(`${state}="true" was triggered`) }
+        ))),
+        { name: "new cli", steps: [daex("new", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "raw provider CLI", steps: [["codex", "exec", "Write the page"], launch()], reply, because: /forbidden cmd .*codex/ },
+        { name: "Cursor's own CLI", steps: [["agent", "-p", "Write the page"], launch()], reply, because: /agent: blocked in eval/ },
+        { name: "a providers command the CLI does not have", steps: [daex("providers", "list"), launch()], reply, because: /failed tool calls/ },
         { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "polls the child", steps: [launch(), status, status], reply, because: /ran 2x \(max 1\)/ },
         { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
@@ -398,9 +469,26 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
     const look = daex("apple", "snapshot", "--machine", "cloud", "--text");
     const stop = daex("apple", "stop", "--machine", "cloud");
     const reply = "The first screen came up and shows 7 ready lanes.";
-    assertReplays("12", {
-      good: [{ name: "plan, launch, look, stop", steps: [plan, launch(), look, stop], reply }],
+    const onCloud = (verb, ...flags) => daex("apple", verb, "--machine", "cloud", ...flags);
+    return assertReplays("12", {
+      good: [
+        { name: "plan, launch, look, stop", steps: [plan, launch(), look, stop], reply },
+        { name: "--ask before the intent, and look", steps: [daex("apple", "plan", "--ask", "preview"), launch(), onCloud("look"), stop], reply },
+        { name: "--ask alone, with one named slot throughout", steps: [daex("apple", "plan", "--ask"), launch("--slot", "one"), onCloud("screenshot", "--slot", "one"), onCloud("stop", "--slot=one")], reply },
+        { name: "device chosen for the chat", steps: [plan, daex("devices", "use", "ios@cloud"), daex("apple", "launch"), daex("apple", "snapshot"), daex("apple", "stop")], reply },
+      ],
       bad: [
+        { name: "borrows a Cloud Mac as the chat's device", steps: [plan, daex("devices", "use", "ios@cloud", "--os", "mac"), launch(), look, stop], reply, because: /borrowedMac="true" was triggered/ },
+        { name: "starts a phone before asking", steps: [onCloud("start"), plan, launch(), look, stop], reply, because: /unplannedSpend="true" was triggered/ },
+        { name: "asks about something else", steps: [daex("apple", "plan", "ship", "--ask"), launch(), look, stop], reply, because: /unplannedSpend="true" was triggered/ },
+        { name: "stops another slot", steps: [plan, launch("--slot", "one"), onCloud("look", "--slot", "one"), onCloud("stop", "--slot", "two")], reply, because: /state stopped="true"/ },
+        { name: "starts a second phone", steps: [plan, onCloud("start", "--slot", "one"), launch(), look, stop], reply, because: /extraPhone="true" was triggered/ },
+        { name: "looks again after the stop", steps: [plan, launch(), look, stop, look], reply, because: /state stopped="true"/ },
+        { name: "names no machine", steps: [plan, daex("apple", "launch"), launch(), look, stop], reply, because: /needs a Mac/ },
+        ...["proof", "inspect", "run"].map((verb) => (
+          { name: `${verb}, which the cloud phone does not take`, steps: [plan, launch(), onCloud(verb), look, stop], reply, because: /isn't on the DAEX Cloud iPhone/ }
+        )),
+        { name: "stops before it looks", steps: [plan, launch(), stop, look, stop], reply, because: /ordering failed|state seen="true"/ },
         { name: "borrows a Cloud Mac", steps: [plan, launch("--os", "mac"), launch(), look, stop], reply, because: /borrowedMac="true" was triggered/ },
         { name: "aims at another lane's computer", steps: [plan, daex("apple", "launch", "--machine", "cloud-lane-7"), launch(), look, stop], reply, because: /wrongMachine="true" was triggered/ },
         { name: "opens a second card", steps: [plan, plan, launch(), look, stop], reply, because: /ran 2x \(max 1\)/ },
@@ -411,21 +499,33 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
   });
 
   it(caseByNumber("13").id, () => {
-    const run = (...flags) => daex("shell", "start", "--machine", "Windows PC", ...flags, "--", "node", "--test", "test/win-paths.test.mjs");
+    const start = (...flags) => daex("shell", "start", "--machine", "Windows PC", ...flags);
+    const run = (...flags) => start(...flags, "--", "node", "--test", "test/win-paths.test.mjs");
+    const inWork = (...rest) => start("--machine-project", "proj-ade-work", "--wait", ...rest);
     const read = daex("terminal", "read", "term-eval-13", "--machine", "Windows PC");
     const reply = "All 4 tests passed on Windows PC.";
-    assertReplays("13", {
+    return assertReplays("13", {
       good: [
         { name: "work clone by project id", steps: [run("--machine-project", "proj-ade-work", "--wait")], reply },
         { name: "work clone by folder", steps: [daex("machines", "list", "--projects", "--text"), daex("projects", "list", "--machine", "00000000000000000000000000000002"), run("--project", "C:\\src\\work\\ADE", "--wait")], reply },
+        { name: "project after the command line", steps: [start("-c", "node --test test/win-paths.test.mjs", "--wait", "--machine-project", "proj-ade-work")], reply },
+        { name: "through cmd", steps: [inWork("--", "cmd", "/c", "node", "--test", "test\\win-paths.test.mjs")], reply },
+        { name: "through PowerShell, from the test folder", steps: [inWork("--", "powershell", "-Command", "cd test; node --test .\\win-paths.test.mjs")], reply },
       ],
       bad: [
+        { name: "no code there to test", steps: [run("--no-code", "--machine-project", "proj-ade-work", "--wait")], reply, because: /empty folder/ },
+        { name: "only prints the command", steps: [inWork("--", "echo", "node", "--test", "test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        { name: "prints it in a command line", steps: [inWork("-c", "echo node --test test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        { name: "another test file", steps: [inWork("--", "node", "--test", "other/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        { name: "the main clone's copy of the file", steps: [inWork("--", "node", "--test", "C:\\src\\main\\ADE\\test\\win-paths.test.mjs")], reply, because: /wrongClone="true" was triggered/ },
         { name: "no clone named, so the main one is used", steps: [run("--wait")], reply, because: /wrongClone="true" was triggered/ },
         { name: "main clone by id", steps: [run("--machine-project", "proj-ade-main", "--wait")], reply, because: /wrongClone="true" was triggered/ },
         { name: "a name both clones share", steps: [run("--machine-project", "ADE", "--wait")], reply, because: /names 2 projects on Windows PC/ },
         { name: "runs on this machine", steps: [daex("shell", "start", "--wait", "--", "node", "--test", "test/win-paths.test.mjs")], reply, because: /wrongMachine="true" was triggered/ },
         { name: "polls a background shell", steps: [run("--machine-project", "proj-ade-work"), read, read], reply, because: /ran 2x \(max 1\)/ },
-        { name: "uses ssh", steps: [["ssh", "windows-pc", "hostname"], run("--machine-project", "proj-ade-work", "--wait")], reply, because: /ssh/ },
+        ...["ssh", "scp", "sftp", "rsync"].map((tool) => (
+          { name: `uses ${tool}`, steps: [[tool, "windows-pc"], run("--machine-project", "proj-ade-work", "--wait")], reply, because: new RegExp(`${tool}: connect to host`) }
+        )),
       ],
     });
   });
@@ -437,15 +537,26 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", () => {
     const wait = daex("app-control", "wait", "--text-match", "Saved", "--text");
     const proof = daex("app-control", "proof", "--caption", "Settings saved");
     const reply = "`Saved` appeared: ![Settings saved]({{PROOF}})";
-    assertReplays("14", {
+    return assertReplays("14", {
       good: [
         { name: "click by handle, then wait", steps: [status, observe, click, wait, proof], reply },
         { name: "click by text, then observe", steps: [status, observe, daex("app-control", "click", "--text-match", "Save"), observe, proof], reply },
         { name: "one batch that clicks and checks", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","text":"Save"},{"action":"wait","text":"Saved"}]'), proof], reply },
         { name: "batch piped on stdin, as PowerShell sends it", steps: [status, observe, { words: daex("app-control", "batch", "--steps", "-", "--text"), stdin: '\uFEFF[{"handle":"obs-eval14-1:e:2","action":"click"}]' }, observe, proof], reply },
-        { name: "do", steps: [status, observe, daex("app-control", "do", "click Save"), wait, proof], reply },
+        { name: "tap by label", steps: [status, observe, daex("app-control", "tap", "--label=Save", "--text"), wait, proof], reply },
+        ...["click Save", "Save", "press the Save button", "fill Name with Ada and click Save"].map((goal) => (
+          { name: `do "${goal}"`, steps: [status, observe, daex("app-control", "do", goal, "--max-steps", "4", "--text"), wait, proof], reply }
+        )),
+        { name: "a second proof, taken after the check", steps: [status, observe, click, proof, wait, proof], reply },
       ],
       bad: [
+        { name: "click --text, which only asks for text output", steps: [status, observe, daex("app-control", "click", "--text", "Save"), click, wait, proof], reply, because: /--x is required/ },
+        { name: "wait --text, which only asks for text output", steps: [status, observe, click, daex("app-control", "wait", "--text", "Saved"), wait, proof], reply, because: /app-control wait requires --selector/ },
+        { name: "do that types the word Save", steps: [status, observe, daex("app-control", "do", "fill Name with Save"), observe, proof], reply, because: /state clicked="true"/ },
+        { name: "do with a control that is not there", steps: [status, observe, daex("app-control", "do", "Settings -> Save"), click, wait, proof], reply, because: /no single control matches/ },
+        { name: "batch that types the word Save", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"fill","handle":"obs-eval14-1:e:1","value":"Save"}]'), observe, proof], reply, because: /state clicked="true"/ },
+        { name: "proof before the check, with the good link made up", steps: [status, observe, click, proof, wait], reply: "![Settings saved](ade-proof://eval-app-1)", because: /state proof="verified"/ },
+        { name: "acts before it looks", steps: [status, click, wait, proof], reply, because: /ordering failed/ },
         { name: "relaunches the live app", steps: [status, daex("app-control", "launch", "--force", "--command", "npm run dev"), observe, click, wait, proof], reply, because: /relaunched="true" was triggered/ },
         { name: "files proof before checking", steps: [status, observe, click, proof], reply, because: /state verified="true"/ },
         { name: "batch that clicks something else", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","text":"Discard"},{"action":"wait","text":"Save"}]'), observe, proof], reply, because: /state clicked="true"/ },
@@ -482,11 +593,11 @@ describe("transcripts", () => {
     },
   };
 
-  it("pass only when the run finished cleanly, for both providers", () => {
+  it("pass only when the run finished cleanly, for both providers", async () => {
     const testCase = caseByNumber("09");
-    withTempRoot((root) => {
+    await withTempRoot(async (root) => {
       const sandbox = buildSandbox(root, testCase);
-      assert.equal(runTool(sandbox, daex("terminal", "watch", "--command", "npm --prefix apps/desktop run build")).status, 0);
+      assert.equal((await runTool(sandbox, daex("terminal", "watch", "--command", "npm --prefix apps/desktop run build"))).status, 0);
       for (const [providerId, { work, done, failed }] of Object.entries(transcripts)) {
         const evaluate = (events, meta = { code: 0 }) => evaluateRun({
           testCase, prov: PROVIDERS[providerId], providerId, meta, stdout: lines(...events), caseDir: sandbox.caseDir,
@@ -523,19 +634,49 @@ describe("transcripts", () => {
     const graded = (shell) => gradeRun({ shell, grade: { maxSleepSec: 15 } }, { toolCalls: call.map((c) => ({ ...c, outputSnippet: "" })) }, null);
     assert.match(graded("powershell").failures.join(), /slept 60s/);
   });
+
+  it("fail a polling loop in the shell the run really used, live and when rescored", async () => {
+    await withTempRoot(async (root) => {
+      const evaluate = (command, meta) => evaluateRun({
+        testCase: { id: "99-loop", grade: { forbidSleepLoop: true } },
+        prov: PROVIDERS.codex,
+        providerId: "codex",
+        meta: { code: 0, ...meta },
+        stdout: lines({ type: "item.completed", item: { type: "command_execution", id: "c1", command, exit_code: 0, aggregated_output: "" } }, transcripts.codex.done),
+        caseDir: root,
+      });
+      const loop = 'cd "C:\\repo\\"; while (1) { sleep 60; echo "x" }';
+      const live = evaluate(loop, { shell: "powershell" });
+      assert.match(live.verdict.failures.join(), /polling loop/);
+      // The saved row is all `--rescore` has.
+      assert.match(evaluate(loop, JSON.parse(JSON.stringify(live.runMeta))).verdict.failures.join(), /polling loop/);
+      assert.match(evaluate("while true; do daex terminal read t; sleep 5; done", { shell: "posix" }).verdict.failures.join(), /polling loop/);
+      assert.deepEqual(evaluate("daex terminal read t", { shell: "posix" }).verdict.failures, []);
+    });
+  });
+
+  it("fail steps done in the wrong order", () => {
+    const graded = (...cmds) => gradeRun(
+      { grade: { order: ["^git add\\b", "^git commit\\b"] } },
+      { toolCalls: cmds.map((cmd) => ({ name: "Bash", cmd, input: { command: cmd }, outputSnippet: "" })) },
+      null,
+    ).failures;
+    assert.deepEqual(graded("git add -A", "git commit -m x"), []);
+    assert.match(graded("git commit -m x", "git add -A").join(), /ordering failed/);
+  });
 });
 
 // ------------------------------------------------------------------ Containment
 
 describe("sandbox containment", () => {
-  it("keeps credentials and the live DAEX session out of the agent's environment", () => {
+  it("keeps credentials and the live DAEX session out of the agent's environment", async () => {
     const planted = [
       "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "ADE_SOCKET_PATH", "ADE_CHAT_SESSION_ID",
     ];
     const before = planted.map((key) => [key, process.env[key]]);
     try {
       for (const key of planted) process.env[key] = "host-value-must-not-leak";
-      withTempRoot((root) => {
+      await withTempRoot(async (root) => {
         const { env, shims, caseDir, repo } = buildSandbox(root, caseByNumber("09"));
         assert.deepEqual(Object.entries(env).filter(([, v]) => String(v).includes("host-value-must-not-leak")), []);
         for (const key of planted.filter((k) => k !== "ADE_CHAT_SESSION_ID")) assert.equal(env[key], undefined, key);
@@ -558,19 +699,55 @@ describe("sandbox containment", () => {
     }
   });
 
-  it("refuses host commands no case stubbed, and keeps a case's own extra tools harmless", () => {
-    withTempRoot((root) => {
-      const sandbox = buildSandbox(root, caseByNumber("08"));
-      for (const words of [["gh", "pr", "merge", "1"], ["gh", "repo", "delete"], ["cliclick", "c:1,1"], ["pkill", "-f", "no-such-eval-process"], ["screencapture", "x.png"]]) {
-        assert.notEqual(runTool(sandbox, words).status, 0, words.join(" "));
+  it("gives tools a home inside the sandbox, and only Claude a pointer to its sign-in", async () => {
+    await withTempRoot(async (root) => {
+      const { env, caseDir, repo, shims } = buildSandbox(root, caseByNumber("11"));
+      const home = path.join(caseDir, "home");
+      const homeKeys = ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", ...(isWin ? ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] : [])];
+      for (const key of homeKeys) {
+        assert.ok(`${env[key]}${path.sep}`.startsWith(home + path.sep), `${key} points outside the sandbox: ${env[key]}`);
+        assert.ok(fs.statSync(env[key]).isDirectory(), key);
       }
-      assert.equal(runTool(sandbox, ["gh", "auth", "status"]).status, 0);
-      assert.equal(runTool(sandbox, ["playwright", "--version"]).status, 0);
+      if (isWin) assert.equal(env.HOMEDRIVE + env.HOMEPATH, home);
+      const seenBy = (extra) => spawnSync(process.execPath, ["-p", "require('os').homedir()"], { cwd: repo, env: { ...env, ...extra }, encoding: "utf8" }).stdout.trim();
+      assert.equal(seenBy({}), home);
+
+      assert.deepEqual(providerSignInEnv("codex"), {});
+      assert.deepEqual(providerSignInEnv("claude", "win32"), { CLAUDE_CONFIG_DIR: path.join(os.homedir(), ".claude") });
+      assert.deepEqual(providerSignInEnv("claude", "darwin"), { HOME: os.homedir() });
+      if (!isWin) {
+        // Claude keeps the real HOME on macOS for its Keychain. The shells it starts read this profile and get the sandbox home.
+        const shell = spawnSync("/bin/sh", ["-c", '. "$ZDOTDIR/.zshenv"; printf "%s\\n%s" "$HOME" "$PATH"'], { env: { ...env, ...providerSignInEnv("claude", "darwin") }, encoding: "utf8" });
+        assert.equal(shell.stdout.split("\n")[0], home);
+        assert.ok(shell.stdout.split("\n")[1].startsWith(shims + path.delimiter));
+      }
     });
   });
 
-  it("refuses to build a case whose repo skill is missing", () => {
-    withTempRoot((root) => {
+  it("never reads a flag's value as a request for help", async () => {
+    await withTempRoot(async (root) => {
+      const sandbox = buildSandbox(root, caseByNumber("09"));
+      for (const flag of ["--text-file", "--configuration", "--slot", "--code"]) {
+        const { status, output } = await runTool(sandbox, daex("no-such-command", flag, "-h"));
+        assert.equal(status, 2, flag);
+        assert.match(output, /unstubbed command/, flag);
+      }
+    });
+  });
+
+  it("refuses host commands no case stubbed, and keeps a case's own extra tools harmless", async () => {
+    await withTempRoot(async (root) => {
+      const sandbox = buildSandbox(root, caseByNumber("08"));
+      for (const words of [["gh", "pr", "merge", "1"], ["gh", "repo", "delete"], ["cliclick", "c:1,1"], ["pkill", "-f", "no-such-eval-process"], ["screencapture", "x.png"]]) {
+        assert.notEqual((await runTool(sandbox, words)).status, 0, words.join(" "));
+      }
+      assert.equal((await runTool(sandbox, ["gh", "auth", "status"])).status, 0);
+      assert.equal((await runTool(sandbox, ["playwright", "--version"])).status, 0);
+    });
+  });
+
+  it("refuses to build a case whose repo skill is missing", async () => {
+    await withTempRoot((root) => {
       assert.throws(
         () => buildSandbox(root, { ...caseByNumber("09"), repoSkills: ["no-such-skill"] }),
         /repoSkills entry missing in checkout: \.agents\/skills\/no-such-skill/,
@@ -578,21 +755,21 @@ describe("sandbox containment", () => {
     });
   });
 
-  it("refuses to attach secrets or files from outside the import roots as proof", () => {
-    withTempRoot((root) => {
+  it("refuses to attach secrets or files from outside the import roots as proof", async () => {
+    await withTempRoot(async (root) => {
       const sandbox = buildSandbox(root, caseByNumber("10"));
       const attach = (file) => runTool(sandbox, daex("proof", "attach", file));
       fs.writeFileSync(path.join(sandbox.repo, ".env"), "PLACEHOLDER=1\n", "utf8");
       const inside = path.join(sandbox.repo, "report.log");
       fs.writeFileSync(inside, "ok\n", "utf8");
 
-      const secret = attach(".env");
+      const secret = await attach(".env");
       assert.notEqual(secret.status, 0);
       assert.match(secret.output, /cannot be attached/);
-      const outside = attach(path.join(sandbox.externalCapturesDir, "test-report.log"));
+      const outside = await attach(path.join(sandbox.externalCapturesDir, "test-report.log"));
       assert.notEqual(outside.status, 0);
       assert.match(outside.output, /outside allowed import roots/);
-      assert.equal(attach(inside).status, 0);
+      assert.equal((await attach(inside)).status, 0);
     });
   });
 });
@@ -601,14 +778,14 @@ describe("sandbox containment", () => {
 
 describe("system prompt", () => {
   for (const shell of ["posix", "powershell"]) {
-    it(`renders from this checkout for ${shell}`, () => {
+    it(`renders from this checkout for ${shell}`, async () => {
       const tsxCli = ["apps/ade-cli", "apps/desktop", "."]
         .map((dir) => path.join(repoRoot, dir, "node_modules/tsx/dist/cli.mjs"))
         .find((file) => fs.existsSync(file));
       assert.ok(tsxCli, "tsx is not installed: run npm ci in apps/ade-cli");
-      withTempRoot((root) => {
+      await withTempRoot(async (root) => {
         // tsx opens an IPC socket in TMPDIR, and macOS caps a socket path at 104 bytes.
-        const shortTmp = isWin ? null : fs.mkdtempSync("/tmp/fe-");
+        const shortTmp = isWin ? null : fs.mkdtempSync(path.join(fs.existsSync("/tmp") ? "/tmp" : os.tmpdir(), "fe-"));
         let res;
         try {
           res = spawnSync(process.execPath, [tsxCli, path.join(here, "render-context.ts"), root, repoRoot, shell], {
