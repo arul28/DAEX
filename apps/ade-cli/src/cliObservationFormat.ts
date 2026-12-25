@@ -40,7 +40,8 @@ function displayPrefixWithinCells(value: string, budget: number): string {
 }
 
 export function truncateCell(value: string, width = 42): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
+  // Another computer can send the value: nothing in it may move the cursor or color the terminal.
+  const normalized = value.replace(/[\s\p{Cc}]+/gu, " ").trim();
   if (terminalDisplayWidth(normalized) <= width) return normalized;
   if (width <= 3) return displayPrefixWithinCells(normalized, Math.max(0, width));
   return `${displayPrefixWithinCells(normalized, width - 3)}...`;

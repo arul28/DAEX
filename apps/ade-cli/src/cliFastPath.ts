@@ -24,7 +24,7 @@ import { formatLocalCuaText, isFastPathCuaArgv, localCuaCall } from "./lib/cliCu
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { canDefaultRoleServeRequestedRole, normalizeAdeRuntimeRole, resolveAdeDefaultRole } from "./runtimeRoles";
 import { resolveMachineAdeDir, resolveReachableMachineRuntimeSocketPath } from "./services/projects/machineLayout";
-import { linkedWorktreeParentRoot, readGitDirPointer } from "./services/projects/projectRoots";
+import { readGitDirPointer, verifiedWorktreeParentRoot } from "./services/projects/projectRoots";
 import { computeRuntimeBuildHash } from "./services/runtime/runtimeBuildIdentity";
 
 export type CliFastPathResult =
@@ -101,7 +101,7 @@ function isValidatedLaneWorktree(stopBoundary: string, parentRealRoot: string): 
   if (!isPathInside(realAdminDir, realWorktreesDir) || pathsEqual(realAdminDir, realWorktreesDir)) {
     return false;
   }
-  const parentRoot = linkedWorktreeParentRoot(stopBoundary);
+  const parentRoot = verifiedWorktreeParentRoot(stopBoundary);
   return Boolean(parentRoot && pathsEqual(safeRealpath(parentRoot), parentRealRoot));
 }
 

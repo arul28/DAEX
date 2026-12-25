@@ -42,7 +42,8 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
   if (isWindowsPlatform(options.platform)) {
     return quoteWindowsArg(arg);
   }
-  if (/^[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
+  // zsh, the macOS shell, reads a leading `=` as a program to look up (`=ls`).
+  if (/^(?!=)[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
   if (/[\n\r\t\v\f]/.test(arg)) {
     const escaped = arg
       .replace(/\\/g, "\\\\")

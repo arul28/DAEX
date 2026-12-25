@@ -7,6 +7,14 @@ describe("shell helpers", () => {
     expect(commandArrayToLine(["pnpm", "--filter", "web app", "dev"], { platform: "linux" })).toBe('pnpm --filter "web app" dev');
   });
 
+  it("quotes a word zsh would expand at its start", () => {
+    // zsh replaces a bare `=ls` with /bin/ls, and stops the line when no such program exists.
+    const argv = ["=ls", "~root", "--name=x", "a=~b"];
+    const line = commandArrayToLine(argv, { platform: "darwin" });
+    expect(line).toBe('"=ls" "~root" --name=x "a=~b"');
+    expect(parseCommandLine(line, { platform: "darwin" })).toEqual(argv);
+  });
+
   it("parses quoted args back into argv", () => {
     expect(parseCommandLine('pnpm --filter "web app" dev', { platform: "linux" })).toEqual(["pnpm", "--filter", "web app", "dev"]);
   });

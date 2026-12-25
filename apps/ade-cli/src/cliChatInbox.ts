@@ -2,7 +2,7 @@ import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
 import { isUserOnlyConsentCard } from "../../desktop/src/shared/types/macDesktop";
 import { readPasswordLoginRequestCard } from "../../desktop/src/shared/passwordLoginRequest";
 import { optionsForQuestion } from "../../desktop/src/shared/pendingInputAnswers";
-import { pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
+import { oneLine, pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../desktop/src/shared/types/sessions";
 import { buildDeeplink, parseDeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
@@ -84,8 +84,14 @@ export type ChatInboxItem = {
 };
 
 function clip(text: string, max = MAX_TEXT_CHARS): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = oneLine(text);
   return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
+/** A name another computer sent (a chat's title, a lane, a model), or null. */
+function name(value: unknown): string | null {
+  const text = asString(value);
+  return text === null ? null : oneLine(text) || null;
 }
 
 function inboxKind(request: Pick<PendingInputRequest, "kind">): ChatInboxKind {
@@ -206,10 +212,10 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
     const laneId = asString(row.laneId) ?? "";
     const chat = {
       sessionId,
-      title: asString(row.title),
+      title: name(row.title),
       laneId,
-      lane: asString(row.laneName),
-      model: asString(row.model),
+      lane: name(row.laneName),
+      model: name(row.model),
     };
     // Another computer sends its own ids, and a person or an agent runs these commands here.
     const commands = (...suggested: string[]): string[] => (isCommandId(sessionId) ? suggested : []);
@@ -220,7 +226,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       const message = asString(row.attentionMessage);
       items.push({
         ...chat,
-        model: chat.model ?? asString(row.toolType),
+        model: chat.model ?? name(row.toolType),
         kind: "terminal",
         requestId: null,
         text: message ? clip(message) : "The CLI session is waiting for you.",
@@ -249,8 +255,8 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
           ...chat,
           kind,
           requestId,
-          text: `Sign in to ${signIn.site}`,
-          detail: `${signIn.reason} The person answers this in ${BRAND.NAME}; the login is saved to Passwords and never passes through chat.`,
+          text: `Sign in to ${oneLine(signIn.site)}`,
+          detail: `${oneLine(signIn.reason)} The person answers this in ${BRAND.NAME}; the login is saved to Passwords and never passes through chat.`,
           since,
           respond: [],
           signIn: { site: signIn.site, origin: signIn.origin },
@@ -360,7 +366,11 @@ function ago(iso: string | null): string | null {
   return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
 }
 
-/** `--text`: one block per item, grouped under its chat. Rows merged from other machines lead with the machine. */
+/**
+ * `--text`: one block per item, grouped under its chat. Rows merged from other
+ * machines lead with the machine. Every line goes out without control
+ * characters, whichever field of whichever computer they came in.
+ */
 function formatChatInbox(value: unknown): string {
   const rows = firstArray(value, ["items"]);
   const unavailable = rows.filter((row) => asString(row.unavailable));
@@ -394,5 +404,5 @@ function formatChatInbox(value: unknown): string {
     for (const command of item.respond) lines.push(`  $ ${command}`);
   }
   for (const row of unavailable) lines.push("", `${asString(row.machine) ?? "machine"}: ${asString(row.unavailable)}`);
-  return lines.join("\n");
+  return lines.map((line) => line.replace(/\p{Cc}+/gu, " ")).join("\n");
 }

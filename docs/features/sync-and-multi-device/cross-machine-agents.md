@@ -57,6 +57,8 @@ daex usage limits --all-machines --text
 - `--all-machines` reads every clone of this repo on each machine, never a Git
   worktree registered beside it (`repositoryCheckouts` in `cliAllMachines.ts`),
   a session id once per machine. A second clone's rows name its folder.
+  A folder on a drive that is not plugged in has no `exists` in `projects.list`
+  (a deleted one has `false`): a clone that is there is read in its place.
 - `--all-machines` with `--project-root <project id|owner/name>` (or
   `--machine-project`) reads that project's folders here too, never the current
   folder's (`localSide`). With no folder of it here, only the other machines are

@@ -7,7 +7,7 @@ import { isLinkedWorktree } from "../../../shared/linkedWorktree";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { captureError } from "../../../shared/sentry/capture";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import { resolveThisMachineBindingForOrigin } from "../../state/crossMachineLanes";
+import { resolveThisMachineCtoBinding } from "../../state/crossMachineLanes";
 import { useWithCatalogFolders } from "../../state/thisComputerCatalog";
 import type { BotHomeView } from "./botHome";
 
@@ -39,13 +39,7 @@ export function useBotHomeProjectPin(bot: BotSummary, home: BotHomeView): OpenPr
   return useMemo(() => {
     if (!origin || !home.live) return null;
     const origins = [origin, ...addressKey.split(" ").filter(Boolean).map((address) => `https://${address.slice("repo:".length)}`)];
-    if (home.kind === "this") {
-      const here = (localProjects ?? []).filter((row) => origins.some((at) => resolveThisMachineBindingForOrigin([row], at)));
-      // The folder the CTO lives in, whatever it is; else a real checkout, never a Git worktree of one.
-      const checkouts = here.filter((row) => !isLinkedWorktree(row));
-      const folder = here.find((row) => row.holdsCto) ?? checkouts.find((row) => row.isMain) ?? checkouts[0];
-      return folder ? resolveThisMachineBindingForOrigin([folder], folder.gitOriginUrl) : null;
-    }
+    if (home.kind === "this") return resolveThisMachineCtoBinding(localProjects ?? [], origins);
     const targetId = home.target?.machineId ?? null;
     const connection = targetId ? snapshot?.connections.find((entry) => entry.target.id === targetId) ?? null : null;
     const identities = origins.map(normalizeGitRemoteIdentity);

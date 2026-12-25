@@ -26,6 +26,7 @@ import {
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
   resolveThisMachineBindingForOrigin,
+  resolveThisMachineCtoBinding,
 } from "./crossMachineLanes";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { publishAccountStatus } from "../lib/account";
@@ -264,6 +265,16 @@ describe("this computer's other checkouts of the tab's repository", () => {
     const clone = folder("/work/repo-a");
     expect(resolveThisMachineBindingForOrigin([worktree, clone], origin)?.rootPath).toBe("/work/repo-a");
     expect(resolveThisMachineBindingForOrigin([worktree], origin, new Set([worktree.rootPath]))).toBeNull();
+    // The CTO alone can live in one: another folder here would be a second, empty CTO.
+    const ctoAt = (...folders: RecentProjectSummary[]) => resolveThisMachineCtoBinding(folders, ["https://github.com/acme/old-name", origin])?.rootPath ?? null;
+    const main = { ...clone, isMain: true };
+    const holder = { ...worktree, isMain: false, holdsCto: true };
+    expect(ctoAt(main, holder)).toBe("/work/wt");
+    expect(ctoAt(holder)).toBe("/work/wt");
+    expect(ctoAt(worktree, folder("/work/second"), main)).toBe("/work/repo-a");
+    expect(ctoAt(worktree)).toBeNull();
+    expect(ctoAt(main, { ...holder, exists: false })).toBe("/work/repo-a");
+    expect(ctoAt({ ...holder, gitOriginUrl: "git@github.com:acme/other.git" }, folder("/work/no-origin", { gitOriginUrl: null }))).toBeNull();
   });
 
   it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {

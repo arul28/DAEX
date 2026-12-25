@@ -105,6 +105,15 @@ describe("cross-machine handoff boundaries", () => {
       picked: "opened",
     },
     {
+      label: "a main folder on a drive that is not plugged in, which its brain sends no answer for, never beats a clone that is there",
+      checkouts: [
+        { id: "unplugged", lastOpenedAt: 900, isMain: true },
+        { id: "clone", lastOpenedAt: 100, exists: true },
+        { id: "deleted", lastOpenedAt: 950, isMain: true, exists: false },
+      ],
+      picked: "clone",
+    },
+    {
       label: "an older brain that sends no folder check: the most recent wins",
       checkouts: [{ id: "a", lastOpenedAt: 100 }, { id: "b", lastOpenedAt: 900 }],
       picked: "b",

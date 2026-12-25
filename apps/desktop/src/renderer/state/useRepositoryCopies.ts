@@ -237,7 +237,7 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
   }), [cloudIndex, computers, connections, list.machineNames, thisComputer]);
 }
 
-function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean): RepositoryCopiesState {
+function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean, withCtoWorktree = false): RepositoryCopiesState {
   const on = active && tab != null;
   const list = useAccountProjectList();
   const sources = useRepositoryCopySources(on);
@@ -247,7 +247,7 @@ function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean): Rep
     return list.projects.find((project) => project.id === tab.id)?.copies ?? [];
   }, [list, tab]);
 
-  const inputs = useMemo<RepositoryCopyInputs>(() => ({ ...sources, accountCopies }), [accountCopies, sources]);
+  const inputs = useMemo<RepositoryCopyInputs>(() => ({ ...sources, accountCopies, withCtoWorktree }), [accountCopies, sources, withCtoWorktree]);
 
   const copies = useMemo(
     () => (tab ? buildRepositoryCopies(tab, inputs) : NO_COPIES),
@@ -263,6 +263,11 @@ function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean): Rep
  */
 export function useRepositoryCopies(tab: RepositoryTab | null, active = true): RepositoryCopy[] {
   return useRepositoryCopyState(tab, active).copies;
+}
+
+/** The folders a project's CTO can live in, for `pickCtoCheckout`: the copies, and a Git worktree that holds it. */
+export function useCtoFolders(tab: RepositoryTab | null, active = true): RepositoryCopy[] {
+  return useRepositoryCopyState(tab, active, true).copies;
 }
 
 export type StartOnState = {

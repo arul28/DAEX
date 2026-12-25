@@ -319,9 +319,10 @@ export type RegisteredCheckoutRank = LinkedWorktreeFlags & {
   /** "system" is a folder something ran ADE in, not one the person opened. */
   catalogVisibility?: "recent" | "system" | null;
   /**
-   * Set by `projects.list`: false when the project's folder is not on that
-   * machine (deleted, or on a drive that isn't mounted). Older brains leave it
-   * out, which counts as present.
+   * Set by `projects.list`: true when the project's folder is on that machine,
+   * false when it was deleted. Left out when that is not known: its drive is
+   * not plugged in, or the brain is too old to look. Then a folder that is
+   * there goes first.
    */
   exists?: boolean;
   /**
@@ -340,11 +341,12 @@ export type RegisteredCheckoutRank = LinkedWorktreeFlags & {
  * copies in a temp folder, another tool's worktrees), and every caller that
  * routes by repository must land on the same one: a folder that is there beats
  * one that is gone, a real checkout beats a Git worktree registered as a
- * project, the repository's main folder beats another copy of it, a project the
+ * project, a folder known to be there beats one that may not be (its drive is
+ * not plugged in), the repository's main folder beats another copy of it, a project the
  * person opened beats one ADE registered on its own, then the most recently
  * opened wins, then registry order. A folder that is gone still wins when
- * nothing else matches, so the caller hears why it can't be opened (an
- * unplugged drive) instead of "not found".
+ * nothing else matches, so the caller hears why it can't be opened instead of
+ * "not found".
  *
  * `candidates` are the records that already match the repository.
  */
@@ -370,6 +372,7 @@ function checkoutOutranks(candidate: RegisteredCheckoutRank, current: Registered
   if (candidatePresent !== (current.exists !== false)) return candidatePresent;
   const candidateWorktree = isLinkedWorktree(candidate);
   if (candidateWorktree !== isLinkedWorktree(current)) return !candidateWorktree;
+  if ((candidate.exists === true) !== (current.exists === true)) return candidate.exists === true;
   if ((candidate.isMain === true) !== (current.isMain === true)) return candidate.isMain === true;
   const candidateOpened = candidate.catalogVisibility !== "system";
   if (candidateOpened !== (current.catalogVisibility !== "system")) return candidateOpened;

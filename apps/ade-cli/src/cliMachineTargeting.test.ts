@@ -19,7 +19,9 @@ import {
 import type { GlobalOptions } from "./cli";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 import { ProjectRegistry } from "./services/projects/projectRegistry";
-import { commandFlag } from "../../desktop/src/shared/shell";
+import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../desktop/src/shared/pendingInputCommand";
+import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
+import { commandFlag, parseCommandLine } from "../../desktop/src/shared/shell";
 
 /**
  * A request sent to another machine through this machine's brain. The brain is
@@ -117,9 +119,12 @@ async function serveBrain(answer: (method: string, params: Record<string, any>) 
 
 /**
  * A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here.
- * `unplugged`: its only folder here is on a drive that is not there, and Box has one clone.
+ * `unplugged`: a folder here is on a drive that is not there, which a brain
+ * says by leaving `exists` out: the `main` one beside a live clone, or the
+ * repository's `only` one, or `every` folder of this machine. Box then has one
+ * clone, and Nas is online with no project list.
  */
-async function serveClones({ unplugged = false } = {}) {
+async function serveClones({ unplugged = null }: { unplugged?: "main" | "only" | "every" | null } = {}) {
   const origin = "https://github.com/example/repo.git";
   const main = path.join(dir, "main");
   const second = path.join(dir, "second");
@@ -154,7 +159,13 @@ async function serveClones({ unplugged = false } = {}) {
       return project("p-main", main);
     }
     if (method === "projects.list") {
-      if (unplugged) return [project(goneId, path.join(dir, "gone"), { exists: false }), project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" })];
+      if (unplugged) {
+        return [
+          project(goneId, path.join(dir, "gone"), { exists: undefined, isMain: true, lastOpenedAt: 9 }),
+          ...(unplugged === "main" ? [project("p-main", main)] : []),
+          ...(unplugged === "every" ? [] : [project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" })]),
+        ];
+      }
       return [
         project(secondId, second, { lastOpenedAt: 9 }),
         // An older brain says nothing of a lane's worktree but its path.
@@ -174,12 +185,14 @@ async function serveClones({ unplugged = false } = {}) {
         machines: [
           { machineKey: "here", name: "Here", isThisMachine: true, online: true },
           { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [...(unplugged ? [] : [there("r-second", { lastOpenedAt: 9 })]), there("r-worktree", { isWorktree: true, lastOpenedAt: 99 }), there("r-main", { isMain: true })] },
+          ...(unplugged ? [{ machineKey: "nas", name: "Nas", isThisMachine: false, online: true }] : []),
         ],
       };
     }
     if (method === "machines.call") {
       const request = params.request?.params ?? {};
-      return { machine: { name: "Box" }, result: sessionsOf(params.scope.selector, request.arguments?.action) };
+      const selector = params.scope.kind === "repo" && params.scope.originUrl === origin ? "r-main" : params.scope.selector;
+      return { machine: { name: "Box" }, result: sessionsOf(selector, request.arguments?.action) };
     }
     if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
     return {};
@@ -249,10 +262,26 @@ it("reads the named project with --all-machines, not the current folder", async 
   expect(await list("--project-root", link)).toEqual(mainFirst);
 });
 
-it("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in", async () => {
-  const { list } = await serveClones({ unplugged: true });
+it("reads the clone that is here, and every other machine, while the main folder is on a drive that is not plugged in", async () => {
+  const { main, list } = await serveClones({ unplugged: "main" });
+  const chats = [
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Box", "repo", "box-main"],
+  ];
+  // Nas sent no project list: it finds the repository by the origin of the live clone.
+  expect(await list("--project-root", goneId)).toEqual([...chats, ["Nas", goneId, "box-main"]]);
+  expect(await list("--project-root", main)).toEqual([...chats, ["Nas", null, "box-main"]]);
+  expect((await list("--project-root", "example/repo")).slice(0, 3)).toEqual(chats);
+});
+
+it.each(["only", "every"] as const)("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in (%s folder)", async (unplugged) => {
+  const { list } = await serveClones({ unplugged });
   expect((await list("--project-root", "example/repo")).filter(([machine]) => machine === "Box")).toEqual([["Box", "repo", "box-main"]]);
-  expect(await list("--project-root", goneId)).toEqual([["Box", "repo", "box-main"]]);
+  expect(await list("--project-root", goneId)).toEqual([
+    ["Box", "repo", "box-main"],
+    ["Nas", undefined, `no folder of ${goneId} there`],
+  ]);
 });
 
 it("runs a command that names a repository in its clone here, never in a Git worktree registered as a project", async () => {
@@ -348,6 +377,114 @@ it.each<[string, { machineKey?: string; projectId?: string; sessionId?: string; 
   expect({ here: first("Here"), box: first("Box") }).toEqual(expected);
 });
 
+// The answer runs in this folder. When its path can't go into a command, the
+// repository's address does: this machine's project id means nothing on Box.
+it("suggests an answer that reaches the repository on a machine that names no folder, also from a path no command can hold", async () => {
+  const root = path.join(dir, process.platform === "win32" ? "repo (it's)" : "repo\tone");
+  const origin = "https://github.com/example/repo.git";
+  execFileSync("git", ["init", "-q", root]);
+  execFileSync("git", ["-C", root, "remote", "add", "origin", "git@github.com:example/repo.git"]);
+  const scopes: unknown[] = [];
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add" || method === "projects.list") {
+      const here = { projectId: secondId, rootPath: root, displayName: "repo", gitOriginUrl: origin, exists: true };
+      return method === "projects.add" ? here : [here];
+    }
+    if (method === "machines.list") {
+      return { state: "ok", machines: [
+        { machineKey: "here", name: "Here", isThisMachine: true, online: true },
+        { machineKey: "box", name: "Box", isThisMachine: false, online: true },
+      ] };
+    }
+    if (method !== "machines.call") return {};
+    scopes.push(params.scope);
+    const action = params.request?.params?.arguments?.action;
+    const result = action === "list"
+      ? [{ id: "chat-1", toolType: "claude-chat", title: "Chat", laneId: "lane-1", pendingInputItemId: "item:1" }]
+      : action === "listPendingInputs"
+        ? { ok: true, requests: [{ requestId: "item:1", itemId: "item:1", kind: "approval", title: "Run it?" }] }
+        : { ok: true };
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: "chat", action, result } } };
+  });
+  const { output } = await runCli(["--socket", socketPath, "--project-root", root, "chat", "inbox", "--all-machines", "--json"]);
+  const [command] = (JSON.parse(output).items as Array<{ respond: string[] }>)[0]!.respond;
+  expect(command).toBe(`daex chat respond chat-1 --item item:1 --approve --machine box ${commandFlag("--machine-project", origin)}`);
+  scopes.length = 0;
+  await runCli(["--socket", socketPath, ...parseCommandLine(command!).slice(1), "--json"]);
+  expect(scopes.length).toBeGreaterThan(0);
+  expect(scopes.every((scope) => JSON.stringify(scope) === JSON.stringify({ kind: "repo", originUrl: origin }))).toBe(true);
+});
+
+// Another computer sends its cards. Printed as they are, they could rewrite the terminal's screen, title or clipboard.
+const hostile = (text: string) => `${text}\u001b]52;c;eA==\u0007\u009b2K\r\n${text}`;
+const CONTROL = /[^\P{Cc}\n]/u;
+
+it.each<[string, Partial<PendingInputRequest>, Partial<PendingInputResponseFlags>, number?]>([
+  ["an approval with no decision", { kind: "approval" }, {}],
+  ["an approval of a kind this build does not know", { kind: hostile("other") as PendingInputRequest["kind"], title: undefined, description: undefined }, {}],
+  ["a pick on an approval", { kind: "approval" }, { answers: ["1=2"] }],
+  ["a pick beside a decline", { kind: "approval" }, { answersJson: { a: "b" }, decision: "decline" }],
+  ["a pick that matches nothing", { kind: "question", questions: [{ id: "q", question: "?", options: [{ label: hostile("Yes"), value: "yes" }] }] }, { options: ["no"] }],
+  ["a pick that matches no option of a request without questions", { kind: "model_selection", options: [{ label: hostile("Yes"), value: "yes" }] }, { options: ["no"] }],
+  ["text for a question that takes an option", { kind: "question", questions: [{ id: "q", question: "?", allowsFreeform: false, options: [{ label: hostile("Yes"), value: "yes" }] }] }, { text: "no" }],
+  ["an answer to a question it does not have", { kind: "question", questions: [{ id: "q", question: "?" }] }, { answers: ["9=x"] }],
+  ["two cards", { kind: "approval" }, {}, 2],
+  ["another card's id", { kind: "approval" }, { itemId: hostile("not-it") }],
+  ["a card that could not be read", { kind: "approval" }, { itemId: hostile("not-it"), options: ["1"] }, 0],
+])("refuses %s without printing the card's control characters", (_label, card, flags, count = 1) => {
+  const request = { requestId: hostile("item"), itemId: hostile("item"), title: hostile("Run it?"), description: hostile("rm"), ...card } as PendingInputRequest;
+  let message = "";
+  try {
+    resolvePendingInputResponse(Array.from({ length: count }, () => request), count > 0, { sessionId: "chat-1", ...flags });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  expect(message).not.toBe("");
+  expect(message).not.toMatch(CONTROL);
+});
+
+it("prints an inbox merged from another machine without its control characters", async () => {
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add") return { projectId: "p-1", rootPath: dir, displayName: "repo" };
+    if (method === "projects.list") return [];
+    if (method === "machines.list") {
+      return { state: "ok", machines: [
+        { machineKey: "box", name: hostile("Box"), isThisMachine: false, online: true, projects: [{ projectId: "p-box", name: "repo", rootPath: "/box/repo", origin: "github.com/example/repo", exists: true }] },
+        { machineKey: "nas", name: hostile("Nas"), isThisMachine: false, online: false },
+      ] };
+    }
+    if (method !== "machines.call") return {};
+    const action = params.request?.params?.arguments?.action;
+    const chat = { title: hostile("Chat"), laneName: hostile("lane"), model: hostile("model"), laneId: "lane-1" };
+    const result = action === "list"
+      ? [
+        { ...chat, id: hostile("chat-1"), toolType: "claude-chat", pendingInputItemId: "item" },
+        { ...chat, id: "chat-2", toolType: "claude-chat", attentionRequestedAt: "2026-01-01T00:00:00Z", attentionMessage: hostile("Look") },
+      ]
+      : action === "listPendingInputs"
+        ? { ok: true, requests: [
+          { requestId: hostile("item"), kind: "question", title: hostile("Pick"), questions: [{ id: "q", header: hostile("Head"), question: hostile("Which?"), options: [{ label: hostile("Yes"), description: hostile("why"), value: "yes" }] }] },
+          { requestId: hostile("item-2"), kind: "approval", title: hostile("Run it?"), description: hostile("rm") },
+        ] }
+        : [];
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: "chat", action, result } } };
+  });
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const inbox = ["--socket", socketPath, "--project-root", dir, "chat", "inbox", "--all-machines"];
+  const { output } = await runCli([...inbox, "--text"]);
+  // Everything it sent is there, and none of its control characters.
+  for (const shown of ["Box", "Nas", "Chat", "lane", "model", "Look", "Which?", "Head", "Yes", "why", "Run it?", "rm", "item-2"]) expect(output).toContain(shown);
+  expect(output).not.toMatch(CONTROL);
+  // JSON escapes ESC by itself, but not the one-character forms terminals also act on.
+  const items = JSON.parse((await runCli([...inbox, "--json"])).output).items as Array<Record<string, unknown>>;
+  for (const { title, lane, model, text, detail, questions } of items) {
+    expect(JSON.stringify({ title, lane, model, text, detail, questions })).not.toMatch(/\\u00|\p{Cc}/u);
+  }
+});
+
 it.each<[string, NodeJS.Platform, string | null]>([
   ["project_1", "win32", "--machine project_1"],
   ["Mac Studio", "win32", '--machine "Mac Studio"'],
@@ -368,6 +505,8 @@ it.each<[string, NodeJS.Platform, string | null]>([
   ["$(touch x)", "linux", '--machine "\\$(touch x)"'],
   // `!` recalls history inside double quotes at a prompt.
   ["Box !x", "darwin", "--machine 'Box !x'"],
+  // zsh looks up a word that starts with `=` as a program, and stops the line.
+  ["=peer_id", "darwin", '--machine "=peer_id"'],
   ["-rf", "linux", null],
   ["--machine", "win32", null],
 ])("quotes %s for a command on %s, or drops the command", (value, platform, expected) => {

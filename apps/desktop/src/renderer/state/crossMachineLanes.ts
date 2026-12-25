@@ -443,6 +443,16 @@ function isCheckoutOfRepository(
   return linkedRoots.has(localPathKey(candidate.rootPath));
 }
 
+function localBindingOf(project: RecentProjectSummary): Extract<OpenProjectBinding, { kind: "local" }> {
+  return {
+    kind: "local",
+    key: `local:${project.rootPath}`,
+    rootPath: project.rootPath,
+    displayName: project.displayName,
+    gitOriginUrl: project.gitOriginUrl ?? null,
+  };
+}
+
 export function resolveThisMachineBindingForOrigin(
   projects: readonly RecentProjectSummary[],
   originUrl: string | null | undefined,
@@ -460,14 +470,27 @@ export function resolveThisMachineBindingForOrigin(
   const localProject = checkouts.find((candidate) => candidate.isMain)
     ?? ownOrigin[0]
     ?? checkouts[0];
-  if (!localProject) return null;
-  return {
-    kind: "local",
-    key: `local:${localProject.rootPath}`,
-    rootPath: localProject.rootPath,
-    displayName: localProject.displayName,
-    gitOriginUrl: localProject.gitOriginUrl ?? null,
-  };
+  return localProject ? localBindingOf(localProject) : null;
+}
+
+/**
+ * This computer's folder of a repository's CTO, whose addresses are `origins`:
+ * the folder that holds it, also a Git worktree, else a checkout, the main one
+ * first. A worktree that does not hold it is never the answer.
+ */
+export function resolveThisMachineCtoBinding(
+  projects: readonly RecentProjectSummary[],
+  origins: readonly string[],
+): Extract<OpenProjectBinding, { kind: "local" }> | null {
+  const identities = origins.map(normalizeGitRemoteIdentity);
+  const folders = projects.filter((project) => {
+    if (project.kind === "remote" || project.exists === false) return false;
+    if (project.holdsCto !== true && isLinkedWorktree(project)) return false;
+    const identity = normalizeGitRemoteIdentity(project.gitOriginUrl);
+    return identity !== null && identities.includes(identity);
+  });
+  const folder = folders.find((project) => project.holdsCto) ?? folders.find((project) => project.isMain) ?? folders[0];
+  return folder ? localBindingOf(folder) : null;
 }
 
 /**
@@ -504,13 +527,7 @@ function resolveThisMachineCheckoutsForOrigin(
     .filter((candidate) =>
       !sameLocalPath(candidate.rootPath, exceptRootPath)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
-    .map((candidate) => ({
-      kind: "local" as const,
-      key: `local:${candidate.rootPath}`,
-      rootPath: candidate.rootPath,
-      displayName: candidate.displayName,
-      gitOriginUrl: candidate.gitOriginUrl ?? null,
-    }))
+    .map(localBindingOf)
     .sort((a, b) => a.rootPath.localeCompare(b.rootPath));
 }
 

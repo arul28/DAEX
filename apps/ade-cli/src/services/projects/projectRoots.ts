@@ -308,14 +308,31 @@ export function gitCommonDirOf(checkoutRoot: string): string | null {
   return linkedWorktreeGit(checkoutRoot, stat)?.commonGitDir ?? null;
 }
 
+function mainCheckoutOf(git: LinkedWorktreeGitResult): string | null {
+  return nameEquals(path.basename(git.commonGitDir), ".git") ? path.dirname(git.commonGitDir) : null;
+}
+
+/**
+ * The main checkout that lists `worktreeRoot` as its worktree: the folder's
+ * pointer and the repository's own record name each other. Null while that
+ * record can't be read. For a caller that treats the folder as the main
+ * checkout's; anyone can write a `.git` pointer.
+ */
+export function verifiedWorktreeParentRoot(worktreeRoot: string): string | null {
+  const git = linkedWorktreeGit(worktreeRoot);
+  return git ? mainCheckoutOf(git) : null;
+}
+
 /**
  * The main checkout a linked worktree belongs to: the folder holding the
  * shared `.git` directory. Null for a bare repository, which has no checkout.
- * While that folder can't be read, the one the pointer names: it may not be there.
+ * While that folder can't be read, the one the pointer names: it may not be
+ * there. That name is no proof (`verifiedWorktreeParentRoot`): it only says the
+ * folder is no checkout of its own.
  */
 export function linkedWorktreeParentRoot(worktreeRoot: string): string | null {
   const git = linkedWorktreeGit(worktreeRoot);
-  if (git) return nameEquals(path.basename(git.commonGitDir), ".git") ? path.dirname(git.commonGitDir) : null;
+  if (git) return mainCheckoutOf(git);
   let content: string;
   try {
     const gitPath = path.join(worktreeRoot, ".git");
@@ -570,7 +587,7 @@ export function findLinkedLaneWorktreeRoot(startDir: string): ProjectRootResolut
   const registeredOwner = candidates.find((root) => projectHasLaneAt(root, worktreeRoot));
   if (registeredOwner) return { projectRoot: registeredOwner, workspaceRoot: worktreeRoot };
   if (hasAdeDatabase(worktreeRoot)) return null;
-  const main = linkedWorktreeParentRoot(worktreeRoot);
+  const main = verifiedWorktreeParentRoot(worktreeRoot);
   const mainProject = main ? candidates.find((root) => pathsEqual(root, realpathIfExists(main))) : undefined;
   return mainProject ? { projectRoot: mainProject, workspaceRoot: worktreeRoot } : null;
 }

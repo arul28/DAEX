@@ -1,7 +1,7 @@
 import { accountRepoScopeKey } from "./accountSettingsScope";
 import type { AccountProjectCopy, AccountProjectId, AccountProjectView } from "./accountProject";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
-import { isLinkedWorktree } from "./linkedWorktree";
+import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "./machineIdentity";
 import type { ContainmentPlatform } from "./pathCase";
 import { normalizePathForComparison } from "./pathNormalize";
@@ -228,6 +228,11 @@ export type RepositoryCopyInputs = {
   } | null;
   /** Machine names by account machine key, for machines with no saved connection. */
   machineNames?: Readonly<Record<string, string>>;
+  /**
+   * Keep the Git worktree a project's CTO lives in. It is no copy, so only a
+   * caller that looks for the CTO's folder (`pickCtoCheckout`) asks for it.
+   */
+  withCtoWorktree?: boolean;
   /** A lane's own ADE Cloud computer (`adeCloudLaneComputerForMachine`). */
   isAdeCloudMachine?: (machine: { hostname: string | null; machineKey: string | null }) => boolean;
   /** What an ADE Cloud computer shows ("ADE Cloud"), never its instance id; null for any other machine. */
@@ -267,7 +272,7 @@ function rowBelongsToTab(
 }
 
 function isUsableRemoteRow(row: RemoteRuntimeProjectRecord): boolean {
-  return row.exists !== false && row.registrationSource !== "test" && !isLinkedWorktree(row);
+  return row.exists !== false && row.registrationSource !== "test";
 }
 
 /**
@@ -286,6 +291,8 @@ export function buildRepositoryCopies(
   const thisKey = thisMachine?.machineKey?.trim() || null;
   const thisPlatform = thisMachine?.pathPlatform;
   const isCloud = inputs.isAdeCloudMachine ?? (() => false);
+  const isNoCopy = (row: LinkedWorktreeFlags & { holdsCto?: boolean }): boolean =>
+    isLinkedWorktree(row) && !(inputs.withCtoWorktree && row.holdsCto === true);
   const connectionByKey = new Map<string, RemoteRuntimeConnectionStatus>();
   for (const connection of inputs.connections) {
     connectionByKey.set(connectionMachineKey(connection), connection);
@@ -373,7 +380,7 @@ export function buildRepositoryCopies(
       if (entry.projectId !== tab.id) continue;
       if (thisMachine && thisKey && entry.machineKey === thisKey) {
         const recent = thisMachine.localProjects.find((project) => project.kind !== "remote" && samePath(project.rootPath, entry.rootPath, thisPlatform));
-        if (recent && isLinkedWorktree(recent)) continue;
+        if (recent && isNoCopy(recent)) continue;
         if (has(THIS_MACHINE_ID, entry.rootPath, entry.checkoutId)) continue;
         const copy = localCopy({
           rootPath: entry.rootPath,
@@ -393,7 +400,7 @@ export function buildRepositoryCopies(
       const connection = connectionByKey.get(entry.machineKey) ?? null;
       const row = connection?.projects?.find((project) => project.projectId === entry.checkoutId)
         ?? connection?.projects?.find((project) => samePath(project.rootPath, entry.rootPath));
-      if (row && isLinkedWorktree(row)) continue;
+      if (row && isNoCopy(row)) continue;
       const copy = remoteCopy(connection, {
         machineKey: entry.machineKey,
         rootPath: entry.rootPath,
@@ -414,7 +421,7 @@ export function buildRepositoryCopies(
     const live = thisMachine.localProjects.filter((project) =>
       project.kind !== "remote"
       && project.exists !== false
-      && !isLinkedWorktree(project)
+      && !isNoCopy(project)
       && (tab.kind === "this_computer_only" ? samePath(project.rootPath, tab.rootPath, thisPlatform) : rowBelongsToTab(tab, project)));
     for (const project of live) {
       if (has(THIS_MACHINE_ID, project.rootPath, null)) continue;
@@ -438,7 +445,7 @@ export function buildRepositoryCopies(
     for (const connection of inputs.connections) {
       if (connection.state !== "connected" && inputs.accountCopies != null) continue;
       for (const row of connection.projects ?? []) {
-        if (!isUsableRemoteRow(row) || !rowBelongsToTab(tab, row)) continue;
+        if (!isUsableRemoteRow(row) || isNoCopy(row) || !rowBelongsToTab(tab, row)) continue;
         if (has(connection.target.id, row.rootPath, row.projectId)) continue;
         copies.push(remoteCopy(connection, {
           machineKey: connectionMachineKey(connection),

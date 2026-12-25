@@ -8,7 +8,8 @@ import { originUrlForBinding } from "../lanes/laneMachines";
 import { localOriginOf } from "../projects/accountProjectCopies";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
 import { rememberCtoHomeResolution } from "../../state/ctoHome";
-import { useActiveRepositoryCopies } from "../../state/repositoryScope";
+import { useActiveRepositoryTab } from "../../state/repositoryScope";
+import { useCtoFolders } from "../../state/useRepositoryCopies";
 import { pickCtoCheckout } from "../../../shared/crossMachineHandoff";
 import { machineIdOfSlot } from "../../../shared/machineIdentity";
 import {
@@ -170,11 +171,11 @@ export function useCtoHome(active: boolean, readOnly = false): CtoHomeState {
 
   // The home is a computer, and it can hold two folders of this repository:
   // the CTO's own folder there answers, whichever folder the tab has open.
-  const copies = useActiveRepositoryCopies(active);
+  const folders = useCtoFolders(useActiveRepositoryTab(), active);
   const ctoFolderPin = useCallback((machine: ProjectMachine): OpenProjectBinding | null => {
     const machineId = machineIdOfSlot(machine.machineId);
-    return pickCtoCheckout(copies.filter((copy) => copy.machineId === machineId && copy.address))?.address ?? machine.pin;
-  }, [copies]);
+    return pickCtoCheckout(folders.filter((folder) => folder.machineId === machineId && folder.address))?.address ?? machine.pin;
+  }, [folders]);
   const home = useMemo(() => {
     const machine = stored.record ? resolveCtoHomeMachine(stored.record, machines) : null;
     if (!machine?.pin) return machine;

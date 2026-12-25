@@ -327,7 +327,7 @@ export function parseApplePlanArgs(
 
 function formatArgv(argv: readonly string[]): string {
   return argv
-    .map((part) => (/^[\w@%+=:,./\\-]+$/.test(part) ? part : quoteShellArg(part, { platform: process.platform })))
+    .map((part) => (/^(?!=)[\w@%+=:,./\\-]+$/.test(part) ? part : quoteShellArg(part, { platform: process.platform })))
     .join(" ");
 }
 
