@@ -1261,20 +1261,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
     const { buildCloudTierRequestCard, cloudTierRequestToldOfCard } = await import("../../../shared/cloudTierRequest");
     const requestId = "req_late_wake";
-    let storedCard = buildCloudTierRequestCard(
-      {
-        requestId,
-        instanceId: "inst_1",
-        computerName: "DAEX Cloud Approval Flow",
-        fromSizeId: "medium",
-        toSizeId: "xlarge",
-        toLabel: "X-Large",
-        reason: "Needs more memory",
-        chatSessionId: "chat_1",
-        ownComputer: true,
-      },
-      { from: "Medium", rate: "2×" },
-    );
+    const asked = { instanceId: "inst_1", computerName: "DAEX Cloud Approval Flow", fromSizeId: "medium", toSizeId: "xlarge", toLabel: "X-Large", reason: "Needs more memory", chatSessionId: "chat_1" } as const;
+    const specs = { from: "Medium", rate: "2×" };
+    let storedCard = buildCloudTierRequestCard({ ...asked, requestId, ownComputer: true }, specs);
     // What the card says was told while the agent is being told: a crash then must leave it untold.
     const saidToldMeanwhile: Array<string | null> = [];
     let writesMeanwhile = false;
@@ -1324,19 +1313,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(notes).toEqual([expect.stringContaining("X-Large")]);
 
     // Another computer's change: what the person wrote here meanwhile says nothing about its end.
-    storedCard = buildCloudTierRequestCard(
-      {
-        requestId: "req_normal_wake",
-        instanceId: "inst_1",
-        computerName: "DAEX Cloud Approval Flow",
-        fromSizeId: "medium",
-        toSizeId: "xlarge",
-        toLabel: "X-Large",
-        reason: "Needs more memory",
-        chatSessionId: "chat_1",
-      },
-      { from: "Medium", rate: "2×" },
-    );
+    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_normal_wake" }, specs);
     const woke = await actions.tier_request_answer({
       chatSessionId: "chat_1",
       requestId: "req_normal_wake",
@@ -1349,10 +1326,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
 
     // Two screens keep the size while the person writes: the agent is told once, and what they wrote stays the newest.
-    storedCard = buildCloudTierRequestCard(
-      { requestId: "req_two_screens", instanceId: "inst_1", computerName: "DAEX Cloud Approval Flow", fromSizeId: "medium", toSizeId: "xlarge", toLabel: "X-Large", reason: "Needs more memory", chatSessionId: "chat_1" },
-      { from: "Medium", rate: "2×" },
-    );
+    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_two_screens" }, specs);
     writesMeanwhile = true;
     const keep = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_two_screens", answer: "dismiss" });
     await expect(Promise.all([keep(), keep()])).resolves.toEqual([{ answered: true, toldAgent: true }, { answered: true, toldAgent: false }]);
