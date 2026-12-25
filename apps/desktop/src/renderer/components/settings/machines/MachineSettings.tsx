@@ -159,7 +159,9 @@ export function MachineSettings({
                   : local.error.pressure ? "Couldn't read" : "Checking…"}
                 control={local.error.pressure
                   ? <OpenButton word="Try again" label="Read the disk again" onClick={local.retry} />
-                  : <OpenButton label="Open disk space" onClick={() => openTab("storage")} />}
+                  : hasProject
+                    ? <OpenButton label="Open disk space" onClick={() => openTab("storage")} />
+                    : <span className="ade-modern-muted">No project open</span>}
               />
             ) : null}
             {projects ? (

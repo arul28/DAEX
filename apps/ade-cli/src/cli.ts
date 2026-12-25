@@ -39817,7 +39817,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, savedSessionEditedAt, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -39891,6 +39891,7 @@ async function runServe(
       textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
       savedChats: savedCloudChats,
+      sessionEditedAt: savedSessionEditedAt,
       onPrWakesSynced: (serverWatched) => {
         cloudPrWakesServerWatched = serverWatched;
       },

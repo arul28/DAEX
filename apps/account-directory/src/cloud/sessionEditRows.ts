@@ -1,5 +1,6 @@
-import type { CloudComputerFeature } from "./contract";
-import { openJson, type UserKeys } from "./seal";
+import type { SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
+import { cloudWorkGroupOf, type CloudComputerFeature } from "./contract";
+import { openJson, sealJson, type UserKeys } from "./seal";
 import { logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -13,6 +14,7 @@ export type EditRow = {
   user_id: string;
   machine_key: string;
   session_id: string;
+  /** The new title, or with a Workstream Group change both (`EditText`). */
   title_sealed: string | null;
   pinned: number | null;
   snoozed_until: number | null;
@@ -26,18 +28,35 @@ export type EditRow = {
 };
 
 /** What a client set on a session, as its saved row's sealed summary carries it. */
-export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null };
+export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null; workGroup?: SessionWorkGroup | null };
 
 const SESSION_EDITS_FEATURE: CloudComputerFeature = "session_edits";
 
-export const editTitleAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
+/** The words of an edit, sealed in one column. */
+export type EditText = Pick<SummaryPatch, "title" | "workGroup">;
+
+const editTextAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
+
+/** A title alone is stored as plain text, as every server version reads it. */
+export async function sealEditText(keys: UserKeys, userId: string, sessionId: string, text: EditText): Promise<string> {
+  return await sealJson(keys, editTextAad(userId, sessionId), text.workGroup === undefined ? text.title : text);
+}
+
+export async function openEditText(keys: UserKeys, row: Pick<EditRow, "user_id" | "session_id" | "title_sealed">): Promise<EditText> {
+  const opened = row.title_sealed ? await openJson(keys, editTextAad(row.user_id, row.session_id), row.title_sealed) : undefined;
+  if (typeof opened === "string") return { title: opened };
+  if (!opened || typeof opened !== "object") return {};
+  const { title, workGroup: group } = opened as Record<string, unknown>;
+  const workGroup = cloudWorkGroupOf(group);
+  return { ...(typeof title === "string" ? { title } : {}), ...(workGroup !== undefined ? { workGroup } : {}) };
+}
+
 const isoOrNull = (ms: number): string | null => (ms > 0 ? new Date(ms).toISOString() : null);
 
 /** What an edit sets; a key left out is no change. */
 export async function editValues(keys: UserKeys, row: EditRow): Promise<SummaryPatch> {
-  const title = row.title_sealed ? await openJson(keys, editTitleAad(row.user_id, row.session_id), row.title_sealed) : undefined;
   return {
-    ...(typeof title === "string" ? { title } : {}),
+    ...await openEditText(keys, row),
     ...(row.pinned != null ? { pinned: row.pinned === 1 } : {}),
     ...(row.snoozed_until != null ? { snoozedUntil: isoOrNull(row.snoozed_until) } : {}),
     ...(row.settled_at != null ? { settledAt: isoOrNull(row.settled_at) } : {}),
@@ -59,24 +78,41 @@ export async function pendingValues(env: Pick<CloudEnv, "DB">, keys: UserKeys, u
  * The same, for the row a computer saves now, whose own values would take
  * them back. A computer on an older DAEX never does an edit: a delete waiting
  * for it ends once the session is used there again, or it would take that
- * later work the day the computer updates.
+ * later work the day the computer updates. The same for a Workstream Group
+ * change and a computer that says nothing of groups in its row, so can't make
+ * one (`groupEnded`): the copy then says nothing of a group either, as its computer.
  */
 export async function pendingValuesAtSave(
   env: Pick<CloudEnv, "DB">,
   keys: UserKeys,
   computer: Pick<ComputerRow, "ade_version_at" | "ade_features">,
-  saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null },
+  saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null; saysGroup: boolean },
   now: number,
-): Promise<{ values: SummaryPatch; editedAt: number | null }> {
+): Promise<{ values: SummaryPatch; editedAt: number | null; groupEnded: boolean }> {
   const { userId, machineKey, sessionId } = saved;
   const row = await pendingEdit(env, userId, machineKey, sessionId);
-  if (!row) return { values: {}, editedAt: null };
+  if (!row) return { values: {}, editedAt: null, groupEnded: false };
   const olderDaex = computer.ade_version_at != null && !namesFeature(computer.ade_features, SESSION_EDITS_FEATURE);
   if (olderDaex && row.deleted_at != null && (saved.lastActivityMs ?? 0) > row.deleted_at) {
     await takeBackDelete(env, userId, machineKey, row.deleted_with ?? sessionId, now);
     logCloud("cloud.session_delete_outlived", { userId, machineKey, sessionId });
   }
-  return { values: await editValues(keys, row), editedAt: row.updated_at };
+  const values = await editValues(keys, row);
+  const groupEnded = !saved.saysGroup && values.workGroup !== undefined && (saved.lastActivityMs ?? 0) > row.updated_at;
+  if (groupEnded) {
+    delete values.workGroup;
+    const edit = [userId, machineKey, sessionId, row.updated_at];
+    const [ended] = await env.DB.batch([
+      env.DB.prepare("update cloud_session_edits set title_sealed = ? where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and title_sealed is ?")
+        .bind(values.title === undefined ? null : await sealEditText(keys, userId, sessionId, { title: values.title }), ...edit, row.title_sealed),
+      env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
+        .bind(...edit),
+    ]);
+    // Changed since it was read, by an answer or another edit: what waits now decides.
+    if (!ended?.meta?.changes) return pendingValuesAtSave(env, keys, computer, saved, now);
+    logCloud("cloud.session_group_outlived", { userId, machineKey, sessionId });
+  }
+  return { values, editedAt: row.updated_at, groupEnded };
 }
 
 /**

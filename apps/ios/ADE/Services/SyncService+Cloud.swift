@@ -1457,7 +1457,7 @@ extension SyncService {
     return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
   }
 
-  /// Deletes, renames, pins, snoozes or settles a session whose computer isn't
+  /// Deletes, renames, pins, groups, snoozes or settles a session whose computer isn't
   /// awake, through the account: every device shows it now, and the computer
   /// does the same at its next wake. Nothing wakes here. False when the
   /// session's own computer takes the change (it is live, or not a cloud one).
@@ -1530,6 +1530,7 @@ extension SyncService {
         case .pinned(let pinned): row.pinned = pinned
         case .snoozedUntil(let until): row.snoozedUntil = until
         case .settled: row.settledAt = settledAt
+        case .workGroup(let group): row.workGroup = group
         case .deleted: return nil
         }
         return row
@@ -2547,6 +2548,7 @@ extension SyncService {
           // that died on an error reads Failed.
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
+          workGroup: row.workGroup,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
           snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
           savedSettings: row.settings
@@ -2596,6 +2598,7 @@ extension SyncService {
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
             ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000)),
           settledAt: nonEmptyTrimmed(copy.settledAt),
+          workGroup: copy.workGroup,
           snoozedUntil: nonEmptyTrimmed(copy.snoozedUntil)
         ))
       }

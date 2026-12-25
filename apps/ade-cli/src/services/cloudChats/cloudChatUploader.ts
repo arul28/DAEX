@@ -26,6 +26,7 @@ import {
 } from "../../../../desktop/src/shared/cloudSavedChats";
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
+import { redactedWorkGroup, type SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
@@ -50,10 +51,11 @@ const SENSITIVE_KEY = /^(?:api[_-]?key|secret|token|password|authorization)$/i;
  * `rowStale`: the chat's title, status or lane name changed after its last part; the next upload sends the row even with no new text.
  * `settings`: the composer settings the saved row last carried (`settingsKey`), so a setting changed with no turn after it still reaches the copy before a rest.
  * `marks`: the pin and snooze the saved row last carried (`marksKey`), sent again before a rest when they changed.
+ * `group`: the Workstream Group the saved row last carried (`groupKey`), sent again before a rest when it changed.
  * `laneColor`: the lane color the saved row last carried, so a lane recolored (or a copy saved before rows carried it) gets its row again before a rest.
  * `generation`: counts the server copies this chat started over (`deleteAndRestart`): what went with an earlier copy (its proof) went with its delete.
  */
-type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
+type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; laneColor?: string | null; generation?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
 
 /** The settings of a row as one comparable string; "" when it has none. */
 function settingsKey(row: CloudSavedChatRowInput): string {
@@ -63,6 +65,11 @@ function settingsKey(row: CloudSavedChatRowInput): string {
 /** The pin and snooze of a row as one comparable string; "" when it has neither. */
 function marksKey(row: CloudSavedChatRowInput): string {
   return row.pinned || row.snoozedUntil ? JSON.stringify([row.pinned === true, row.snoozedUntil ?? null]) : "";
+}
+
+/** The Workstream Group of a row as one comparable string; "" when it is in none. */
+function groupKey(row: Pick<CloudSavedChatRowInput, "workGroup">): string {
+  return row.workGroup ? JSON.stringify(row.workGroup) : "";
 }
 
 /**
@@ -83,7 +90,11 @@ type StateFile = {
   subagentCopies?: Record<string, string[]>;
   /** Edits done here that the server hasn't confirmed: answered again, never done again (a chat reopened since stays). */
   doneEdits?: CloudSessionEditsAppliedRequest["applied"];
+  /** CLI or shell id → its newest edit done here (`savedSessionEditedAt`), the last `EDITED_SESSIONS_KEPT` of them. */
+  editedSessions?: Record<string, number>;
 };
+/** Above the copies a computer keeps; one that falls out is only saved once more. */
+const EDITED_SESSIONS_KEPT = 200;
 const emptyState = (): StateFile => ({ v: 1, machineKey: null, chats: {}, deletes: [], subagentCopies: {} });
 
 export type CloudChatUploaderDeps = {
@@ -106,7 +117,7 @@ export type CloudChatUploaderDeps = {
   /**
    * Does to this project's own session what a client did to its saved copy
    * while the computer rested: a delete (into Recently deleted), a name, a
-   * pin, a snooze, a CLI's settle. False when the session is not this
+   * pin, a snooze, a Workstream Group, a CLI's settle. False when the session is not this
    * project's; a throw leaves the edit for the next try.
    */
   applySavedEdit?: (edit: CloudPendingSessionEdit) => Promise<boolean>;
@@ -134,6 +145,10 @@ export type CloudChatUploader = {
   noteTurnEnded(sessionId: string, turnStatus?: string): void;
   /** The chat's name changed (a title set after its turn ended): its saved copy gets the new row. */
   noteRowChanged(sessionId: string): void;
+  /** The chat's row was written while the computer is on: its saved copy gets the new row when its Workstream Group is another one than the copy has. */
+  noteWorkGroup(sessionId: string, group: SessionWorkGroup | null): void;
+  /** When a client made the newest edit done here to a CLI or shell; undefined when none was. */
+  sessionEditedAt(sessionId: string): number | undefined;
   /** A chat was deleted: its copy goes too. */
   noteChatDeleted(sessionId: string): void;
   /** A lane was deleted: every copy of its chats goes too. */
@@ -255,6 +270,19 @@ export function savedCloudChats(): Map<string, number> {
   const chats = new Map<string, number>();
   for (const uploader of uploaders) for (const { id, generation } of uploader.savedChats()) chats.set(id, generation);
   return chats;
+}
+
+/**
+ * When a client made the newest edit this computer did to a CLI or shell. The
+ * account changed the saved copy by itself, so what this computer last saved
+ * of it (`cloudRestSave.ts`) says nothing about what the copy holds now.
+ */
+export function savedSessionEditedAt(sessionId: string): number | undefined {
+  for (const uploader of uploaders) {
+    const editedAt = uploader.sessionEditedAt(sessionId);
+    if (editedAt !== undefined) return editedAt;
+  }
+  return undefined;
 }
 
 /** Whether the chat was deleted on this computer and the server doesn't know yet: its saved copy must not come back. */
@@ -743,6 +771,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       entry.laneId = row.laneId;
       entry.settings = settingsKey(row);
       entry.marks = marksKey(row);
+      entry.group = groupKey(row);
       entry.laneColor = row.laneColor ?? null;
       entry.settledAt = row.settledAt ?? null;
       persist();
@@ -795,6 +824,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     entry.laneId = row.laneId;
     entry.settings = settingsKey(row);
     entry.marks = marksKey(row);
+    entry.group = groupKey(row);
     entry.laneColor = row.laneColor ?? null;
     entry.settledAt = row.settledAt ?? null;
     persist();
@@ -930,6 +960,9 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       const deletes = new Set(edits.filter((edit) => edit.deleted).map((edit) => edit.sessionId));
       for (const id of failedDeletes) if (!deletes.has(id)) failedDeletes.delete(id);
     }
+    // Done before this computer updated, by a version that knows no groups: the group is still to do.
+    const groupEdits = new Set(edits.filter((edit) => edit.workGroup !== undefined).map(keyOf));
+    applied = applied.filter((done) => done.workGroup === true || !groupEdits.has(keyOf(done)));
     const doneBefore = new Set(applied.map(keyOf));
     let doneNow = 0;
     for (const edit of edits) {
@@ -940,9 +973,13 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         const mine = await apply(edit);
         failedDeletes.delete(edit.sessionId);
         if (!mine) continue;
-        applied = [...applied, { sessionId: edit.sessionId, updatedAt: edit.updatedAt }];
+        applied = [...applied, { sessionId: edit.sessionId, updatedAt: edit.updatedAt, ...(edit.workGroup !== undefined ? { workGroup: true as const } : {}) }];
         doneNow += 1;
         state.doneEdits = applied;
+        if (!edit.deleted && !state.chats[edit.sessionId]) {
+          const { [edit.sessionId]: _older, ...others } = state.editedSessions ?? {};
+          state.editedSessions = Object.fromEntries([...Object.entries(others), [edit.sessionId, edit.updatedAt]].slice(-EDITED_SESSIONS_KEPT));
+        }
         persist();
         if (!edit.deleted) uploader.noteRowChanged(edit.sessionId);
       } catch (error) {
@@ -1003,7 +1040,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       // A pin or snooze the copy doesn't show yet, and a chat of the main checkout filed under the computer's lane.
       const marksChanged = marksKey(row) !== (entry.marks ?? "");
       const laneChanged = Boolean(row.laneId) && row.laneId !== entry.laneId;
-      if (!colorChanged && !settleChanged && !marksChanged && !laneChanged && entry.settings !== undefined && key === entry.settings) return;
+      const groupChanged = groupKey(row) !== (entry.group ?? "");
+      if (!colorChanged && !settleChanged && !marksChanged && !groupChanged && !laneChanged && entry.settings !== undefined && key === entry.settings) return;
       entry.rowStale = true;
       entry.dirty = true;
       marked.push(sessionId);
@@ -1110,6 +1148,14 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       persist();
       void schedule(sessionId);
     },
+    noteWorkGroup(sessionId, group) {
+      const entry = state.chats[sessionId];
+      if (disposed || !entry || entry.seq < 1) return;
+      // While an upload runs, `entry.group` is not what the copy gets: the row goes again.
+      if (!running.has(sessionId) && groupKey({ workGroup: redactedWorkGroup(group, deps.redactSecrets) }) === (entry.group ?? "")) return;
+      uploader.noteRowChanged(sessionId);
+    },
+    sessionEditedAt: (sessionId) => (disposed ? undefined : state.editedSessions?.[sessionId]),
     noteChatDeleted(sessionId) {
       if (!sessionId) return;
       delete state.chats[sessionId];

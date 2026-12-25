@@ -111,8 +111,8 @@ const chatCopyKey = (origin: WorkGroupWriteOrigin, { sessionId, binding }: WorkG
 export function createWorkGroupWriter(view: {
   /** What the tab shows now, which can be another project or another machine's copy of this one. */
   tab: () => WorkGroupWriteOrigin;
-  /** Changes the lists kept for the tab's project, which can be off screen. */
-  keepTabRows: (changes: WorkGroupChanges, origin: WorkGroupWriteOrigin) => void;
+  /** Changes the lists kept for a tab on the machine that owns the chats, which can be off screen. */
+  keepTabRows: (changes: WorkGroupChanges, owner: WorkGroupWriteOrigin) => void;
   showTabRows: (changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
   showForeignRows: (binding: OpenProjectBinding, changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
 }) {
@@ -122,12 +122,21 @@ export function createWorkGroupWriter(view: {
 
   const show = (origin: WorkGroupWriteOrigin, rows: ReadonlyArray<Row>, state: WorkGroupHoldState): void => {
     const tab = view.tab();
-    const kept = new Map<string, SessionWorkGroup | null>();
+    const kept = new Map<string, { owner: WorkGroupWriteOrigin; changes: Map<string, SessionWorkGroup | null> }>();
     const tabRows = new Map<string, SessionWorkGroup | null>();
     const foreign = new Map<string, { machine: OpenProjectBinding; changes: Map<string, SessionWorkGroup | null> }>();
     for (const { target: { sessionId, binding }, workGroup, newest } of rows) {
       const machine = binding ?? origin.binding;
-      if (!machineOutsideTab(origin, binding)) kept.set(sessionId, workGroup);
+      // Every tab shares the kept lists, so only the newest change to a chat
+      // goes in. It goes to the list of the machine that owns the chat, which
+      // can be another tab's: the overtaken change there no longer corrects it.
+      if (newest) {
+        const outside = machineOutsideTab(origin, binding);
+        const owner = outside ? workGroupWriteOrigin({ project: null, projectBinding: outside }) : origin;
+        const entry = kept.get(machine?.key ?? "") ?? { owner, changes: new Map() };
+        entry.changes.set(sessionId, workGroup);
+        kept.set(machine?.key ?? "", entry);
+      }
       if (machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey) {
         tabRows.set(sessionId, workGroup);
       }
@@ -140,7 +149,7 @@ export function createWorkGroupWriter(view: {
         foreign.set(machine.key, entry);
       }
     }
-    if (kept.size > 0) view.keepTabRows(kept, origin);
+    for (const { owner, changes } of kept.values()) view.keepTabRows(changes, owner);
     if (tabRows.size > 0) view.showTabRows(tabRows, state);
     for (const { machine, changes } of foreign.values()) view.showForeignRows(machine, changes, state);
   };

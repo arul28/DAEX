@@ -2,6 +2,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
+import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
 import type { CloudPlanId } from "./billingPaths";
@@ -2267,6 +2268,11 @@ export type CloudChatRowInput = {
   pinned?: boolean;
   /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
   snoozedUntil?: string | null;
+  /**
+   * The Workstream Group the chat is in; null: in none. Left out: an older
+   * computer that says nothing about it, never "in none" (`cloudWorkGroupOf`).
+   */
+  workGroup?: SessionWorkGroup | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2275,6 +2281,15 @@ const CLOUD_LANE_COLOR = /^#[0-9a-fA-F]{6}$/;
 /** The lane color in `value`, or null when it isn't a `#rrggbb` hex. Never a refusal. */
 export function cloudLaneColorOf(value: unknown): string | null {
   return typeof value === "string" && CLOUD_LANE_COLOR.test(value.trim()) ? value.trim().toLowerCase() : null;
+}
+
+/**
+ * The Workstream Group in a saved row, checked and capped
+ * (`normalizeSessionWorkGroup`); null: in none. Undefined says nothing: it was
+ * left out, or doesn't check out. Never a refusal.
+ */
+export function cloudWorkGroupOf(value: unknown): SessionWorkGroup | null | undefined {
+  return value === null ? null : normalizeSessionWorkGroup(value) ?? undefined;
 }
 
 /** The agent controls a queued message can carry: each a short word, as the chat's own settings name them. */
@@ -2445,6 +2460,8 @@ export type CloudSessionEdit = {
   snoozedUntil?: string | null;
   /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
   settled?: boolean;
+  /** Puts it in this Workstream Group; null takes it out of its group. An older server refuses it. */
+  workGroup?: SessionWorkGroup | null;
   /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
   deleted?: boolean;
   /**
@@ -2475,6 +2492,7 @@ export type CloudPendingSessionEdit = {
   snoozedUntil?: string | null;
   /** A CLI's settle; a chat's travels on its saved row. */
   settledAt?: string | null;
+  workGroup?: SessionWorkGroup | null;
   deleted?: true;
   /** Names this version of the edit in the computer's answer. */
   updatedAt: number;
@@ -2484,8 +2502,12 @@ export type CloudPendingSessionEdit = {
 export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
 export const CLOUD_PENDING_EDITS_MAX = 500;
 
-/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
-export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
+/**
+ * `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done
+ * there. `workGroup`: the edit's group too. An older computer does the rest of
+ * an edit and never names it, so its group waits for the computer's update.
+ */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number; workGroup?: true }> };
 
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
@@ -3234,10 +3256,11 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
-  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  /** Pinned, snoozed until, settled at and Workstream Group, as on a chat's row. Older computers leave them out. */
   pinned?: boolean;
   snoozedUntil?: string | null;
   settledAt?: string | null;
+  workGroup?: SessionWorkGroup | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {

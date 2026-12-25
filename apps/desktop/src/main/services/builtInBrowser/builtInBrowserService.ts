@@ -906,6 +906,8 @@ type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {
   timer: ReturnType<typeof setTimeout> | null;
   /** Resolved by whichever path ends the handoff, so `waitForHandoff` can block. */
   waiters: Set<(outcome: { endedBy: BuiltInBrowserHandoffEndedBy; durationMs: number }) => void>;
+  /** The person loaded a page here or kept the tab: with no hand-back it stays theirs. */
+  takenByPerson: boolean;
 };
 
 type BrowserPendingNetworkRequest = {
@@ -3171,14 +3173,26 @@ function createBuiltInBrowserWindowService(args: {
   const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && !isOutsideAppCall(input);
   /** What outside apps opened, less what the person sent elsewhere since. */
   const outsideAppTabs = new WeakSet<BrowserTabState>();
-  const outsideAppWorksIn = (tab: BrowserTabState): boolean =>
-    outsideAppTabs.has(tab) && !tab.ownerChatSessionId && !tab.ownerLaneId
+  /** No chat or lane has it, nor gets it back when the person is done signing in. */
+  const isHeldByNoAgent = (tab: BrowserTabState): boolean =>
+    !tab.ownerChatSessionId && !tab.ownerLaneId
     && !tab.handoff?.previousOwner.chatSessionId && !tab.handoff?.previousOwner.laneId;
+  const outsideAppWorksIn = (tab: BrowserTabState): boolean => outsideAppTabs.has(tab) && isHeldByNoAgent(tab);
   /** One no person used either, so the app may load over it. */
   const isOutsideAppTab = (tab: BrowserTabState): boolean => outsideAppWorksIn(tab) && !tab.keptByPerson;
   /** The tab an outside app last opened, loaded or switched to, until the person sends it elsewhere. */
   let outsideAppCurrentTabId: string | null = null;
   let outsideAppHadTab = false;
+  /** The person sent the tab elsewhere: the app's next command needs a tab of its own. */
+  const takeFromOutsideApp = (tab: BrowserTabState): void => {
+    outsideAppTabs.delete(tab);
+    if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
+  };
+  /** The person made the tab theirs. During a sign-in that waits for its end: after a hand-back the app goes on there. */
+  const takeForPerson = (tab: BrowserTabState): void => {
+    if (tab.handoff) tab.handoff.takenByPerson = true;
+    else takeFromOutsideApp(tab);
+  };
   let lastCurrentOrder = 0;
   const makeCurrentTab = (tab: BrowserTabState, input: BrowserCaller = {}): void => {
     tab.currentOrder = ++lastCurrentOrder;
@@ -3204,6 +3218,8 @@ function createBuiltInBrowserWindowService(args: {
   const agentMayTakeFront = (input: BrowserCaller & { openPanel?: boolean }): boolean => {
     const front = activeTab();
     if (!front) return true;
+    // The person signs in there, also when the agent asked for it.
+    if (front.handoff) return false;
     const outside = isOutsideAppCall(input);
     if (outside && input.openPanel === true) return true;
     return (outside ? isOutsideAppTab(front) : isAgentWorkTab(front) && tabMatchesOwnerInput(front, input))
@@ -3215,9 +3231,8 @@ function createBuiltInBrowserWindowService(args: {
   ): boolean => {
     if (!activeTabId) return true;
     if (input.background === true) return false;
-    if (!isPersonCall(input) && (visible || input.openPanel === true || input.activate === false)) {
-      return agentMayTakeFront(input);
-    }
+    // Also with the pane closed: the person finds their page in front when they open it.
+    if (!isPersonCall(input)) return agentMayTakeFront(input);
     return input.openPanel === true || input.activate !== false;
   };
   let bounds: BuiltInBrowserFrame = { x: 0, y: 0, width: 0, height: 0 };
@@ -3701,6 +3716,7 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return false;
     assertTabLeaseAvailable(tab, input);
+    takeFromOutsideApp(tab);
     // What a person gave to one chat is not the next one's to replace.
     if (!tabMatchesOwnerInput(tab, input)) tab.ownerMayReplace = isAgentWorkTab(tab);
     let changed = false;
@@ -3832,8 +3848,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
-    outsideAppTabs.delete(tab);
-    if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
+    takeForPerson(tab);
     tab.keptByPerson = true;
     tab.ownerMayReplace = false;
     tab.autoCloseAtMs = null;
@@ -4121,7 +4136,7 @@ function createBuiltInBrowserWindowService(args: {
     pruneDestroyedTabs();
     const outside = isOutsideAppCall(input);
     const named = outside ? tabs.find((entry) => entry.id === outsideAppCurrentTabId) : null;
-    if (named && !named.ownerChatSessionId && !named.ownerLaneId && accept(named)) return named;
+    if (named && isHeldByNoAgent(named) && accept(named)) return named;
     const matches = (entry: BrowserTabState): boolean => accept(entry)
       && (outside ? outsideAppWorksIn(entry) : tabMatchesOwnerInput(entry, input));
     return tabs.filter(matches).reduce<BrowserTabState | null>(
@@ -7156,6 +7171,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     unregisterWindowWatchers();
     removeTabViewsFromWindow();
+    keyboardTabId = null;
 
     win = nextWin;
     winClosedListener = () => {
@@ -7178,6 +7194,8 @@ function createBuiltInBrowserWindowService(args: {
     }
     unregisterWindowWatchers();
     removeTabViewsFromWindow();
+    // Nobody reports the app's own UI taking the keyboard from here on.
+    keyboardTabId = null;
     win = null;
     visible = false;
     if (shouldEmitStatus) emitStatus();
@@ -7750,6 +7768,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!tabId) throw new Error("Browser tab id is required.");
     const tab = tabs.find((entry) => entry.id === tabId);
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
+    takeForPerson(tab);
     keepTabForPerson(tab, "keep");
     return scopeStatusForInput(getStatus(), input);
   }
@@ -7895,6 +7914,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     // Nobody gave it back when the time ran out: they may be typing still.
     if (endedBy !== "timeout") tab.ownerMayReplace = true;
+    else if (handoff.takenByPerson) takeFromOutsideApp(tab);
     const traceDraft = beginActionTrace(tab, "handoff-end", {
       reason: handoff.reason,
       endedBy,
@@ -8018,8 +8038,10 @@ function createBuiltInBrowserWindowService(args: {
       startedAtMs,
       timer: null,
       waiters: new Set(),
+      takenByPerson: false,
     };
     tab.handoff = handoff;
+    if (!isHeldByNoAgent(tab)) takeFromOutsideApp(tab);
     // Suspend the lease rather than leave it in place: the pane's owner text has
     // to read "you own this tab", and a lapsed-lease sweep must not hand the tab
     // to a different agent while the human is mid-login.
@@ -8537,6 +8559,7 @@ function createBuiltInBrowserWindowService(args: {
     if (tab.handoff) throw new Error("Someone is signing in on this tab. Hand it back before attaching it to a chat.");
     const chatSessionId = stringOrNull(input.chatSessionId);
     const laneId = chatSessionId ? stringOrNull(input.laneId) : null;
+    takeFromOutsideApp(tab);
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
     // What they typed there is not the chat's to lose. With no chat yet (a
