@@ -366,6 +366,36 @@ export async function computersInJobs(env: CloudEnv): Promise<Set<string>> {
   return out;
 }
 
+/** The words of every refusal of a computer a job or a move works on. */
+export const COMPUTER_IN_JOB_MESSAGE = "This computer is being moved, copied or saved. Try again when that's done.";
+export const COMPUTER_IN_MOVE_MESSAGE = "This computer is in the middle of a move. Try again when the move is done.";
+
+/**
+ * SQL: the `cloud_computers` row `alias` is in no move (either end) and no
+ * live job. For a write that must hold it, so nothing slips in between a read
+ * and the write.
+ */
+export const notInJobSql = (alias: string): string => `${alias}.moving_from is null
+  and not exists (select 1 from cloud_computers mv where mv.moving_from = ${alias}.instance_id and mv.deleted_at is null)
+  and not exists (select 1 from cloud_jobs jb where jb.state not in ('done', 'failed', 'cancelled')
+    and (jb.source_instance_id = ${alias}.instance_id or jb.target_instance_id = ${alias}.instance_id))`;
+
+/**
+ * Why nothing may restart, resize or move this computer now: a move copies
+ * from it or into it (its row, or the one `moving_from` it: a move an app
+ * runs has no job here), or a live job works on it. Null when it is free.
+ */
+export async function computerJobBusy(env: CloudEnv, instanceId: string): Promise<string | null> {
+  const row = await env.DB.prepare(`
+    select
+      exists (select 1 from cloud_computers where deleted_at is null and (moving_from = ?1 or (instance_id = ?1 and moving_from is not null)))
+        or exists (select 1 from cloud_jobs where kind = 'move' and state not in ('done', 'failed', 'cancelled') and (source_instance_id = ?1 or target_instance_id = ?1)) as moving,
+      exists (select 1 from cloud_jobs where state not in ('done', 'failed', 'cancelled') and (source_instance_id = ?1 or target_instance_id = ?1)) as working
+  `).bind(instanceId).first<{ moving: number; working: number }>();
+  if (row?.moving) return COMPUTER_IN_MOVE_MESSAGE;
+  return row?.working ? COMPUTER_IN_JOB_MESSAGE : null;
+}
+
 /**
  * A read of a job by a caller that watches it (`GET /cloud/moves/:id`,
  * `GET /cloud/frees/:id`) runs its due step after the answer, so a watched

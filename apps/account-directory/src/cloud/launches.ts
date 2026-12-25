@@ -100,7 +100,7 @@ import {
   PENDING_TIMEOUT_MS,
   deleteComputer,
   deleteOwedMeterStatements,
-  freeWakeStatements,
+  endFreeWindowStatements,
   hasNoFreePlan,
   isOutOfHoursFor,
   listComputers,
@@ -112,7 +112,6 @@ import {
   readSetting,
   reportCloudFailure,
   statusChangeStatements,
-  statusGuard,
   stripeRules,
   type CloudEnv,
   type ComputerRow,
@@ -1657,6 +1656,8 @@ export type MachineLaunchInput = {
   channel: CloudUpdateChannel | null;
   /** A move: the computer this one replaces. Its disk carries over, under the plan's limits as a move. */
   moveFromInstanceId?: string | null;
+  /** A server move onto a smaller disk (`CreateComputerExtras.moveDiskGb`). */
+  moveDiskGb?: number | null;
   /** More metadata for the computer (a move's lane facts, `ade_moved_from`). */
   metadata?: Record<string, string>;
 };
@@ -1737,6 +1738,7 @@ export async function startMachineLaunch(env: CloudEnv, userId: string, input: M
       channel: launchChannel(await readUpdateTargets(env), input.channel),
       ...(input.moveFromInstanceId ? { moveFromInstanceId: input.moveFromInstanceId } : {}),
     },
+    ...(input.moveDiskGb ? { moveDiskGb: input.moveDiskGb } : {}),
     // The version that knows `machine`, installed before the first brain start.
     serverEnv: { [CLOUD_LAUNCH_ENV.launchId]: launchId, [CLOUD_LAUNCH_ENV.join]: joinCode, ADE_MIN_VERSION: minVersion },
     onMade: (instance) => [
@@ -2814,15 +2816,7 @@ async function deleteStillOwed(env: CloudEnv, computer: ComputerRow, owed: Delet
 
 /** An owed delete that may not go any more: the computer is the person's again, and its meter runs from now. */
 async function dropDeleteOwed(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
-  const statements: D1PreparedStatement[] = [];
-  if (computer.awake_since != null && computer.awake_since > now && computer.free_wake_started_at != null) {
-    const guard = statusGuard(computer);
-    statements.push(
-      ...freeWakeStatements(env, computer, now, guard),
-      env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
-        .bind(now, computer.instance_id, ...guard.binds),
-    );
-  }
+  const statements = endFreeWindowStatements(env, computer, now);
   statements.push(env.DB.prepare(`
     update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null where instance_id = ? and mac_delete_after_save_at = ?
   `).bind(computer.instance_id, computer.mac_delete_after_save_at));

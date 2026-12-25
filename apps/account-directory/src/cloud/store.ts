@@ -1285,6 +1285,39 @@ export function freeWakeStatements(env: CloudDb, computer: ComputerRow, closedAt
     `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds, ...window.binds));
 }
 
+/** How long a move's new computer may run free at most, from its making: past every wait a move has (`moves.ts`). */
+const MOVE_FREE_MAX_MS = 3 * 60 * 60_000;
+
+/**
+ * A move charges one computer at a time: its new one runs free from its start
+ * until the old one is gone (`endFreeWindowStatements`), as the old one is
+ * charged meanwhile. The window is as an update's: the meter waits at its end,
+ * and the free time lands in `free_ms`. Null when nothing is metered yet, one
+ * is open, or the move ran past `MOVE_FREE_MAX_MS`: the new one is charged
+ * again from there. The write holds only while the meter is the one read and
+ * the row is still a move's.
+ */
+export function moveFreeStatement(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement | null {
+  const start = computer.awake_since;
+  const until = computer.created_at + MOVE_FREE_MAX_MS;
+  if (start == null || start > now || computer.free_wake_started_at != null || until <= now) return null;
+  return env.DB.prepare(`
+    update cloud_computers set awake_since = ?, free_wake_started_at = ?, free_wake_until = ?
+    where instance_id = ? and awake_since = ? and free_wake_started_at is null and moving_from is not null and deleted_at is null
+  `).bind(until, start, until, computer.instance_id, start);
+}
+
+/** Ends an open free window now: its time so far is recorded and the meter runs from here. Empty when none is open. */
+export function endFreeWindowStatements(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement[] {
+  if (computer.awake_since == null || computer.awake_since <= now || computer.free_wake_started_at == null) return [];
+  const guard = statusGuard(computer);
+  return [
+    ...freeWakeStatements(env, computer, now, guard),
+    env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
+      .bind(now, computer.instance_id, ...guard.binds),
+  ];
+}
+
 /**
  * A computer whose delete the person asked for but the provider refused (a
  * launch's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
