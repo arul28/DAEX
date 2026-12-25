@@ -1340,6 +1340,81 @@ private struct WorkStreamGroupsPreviewHost: View {
     bucket.isCollapsed(markers: collapsedSectionIds)
   }
 
+  private func collapsed(_ group: WorkSessionGroup) -> Bool {
+    if group.isHeaderless { return false }
+    return group.isQuiet
+      ? !collapsedSectionIds.contains(group.quietOpenSectionId)
+      : collapsedSectionIds.contains(group.id)
+  }
+
+  private func buckets(on shelf: WorkStreamGroupShelf) -> [WorkStreamGroupBucket] {
+    presentation.workStreamGroups.filter { $0.shelf == shelf }
+  }
+
+  private var visibleSessionGroups: [WorkSessionGroup] {
+    let groups = presentation.sessionGroups
+    guard let shelf = groups.first(where: { $0.id == workWorkingSectionId }),
+          collapsed(shelf) else { return groups }
+    return groups.filter { !$0.inWorkingShelf }
+  }
+
+  @ViewBuilder
+  private func bucketSection(_ bucket: WorkStreamGroupBucket) -> some View {
+    let rail = WorkGroupAppearance.color(for: bucket.group.color)
+      .opacity(WorkRootListScreen.workLaneRailOpacity)
+    let items = buildWorkStreamGroupItems(
+      bucket,
+      shownSessionIds: presentation.topLevelDisplaySessionIds,
+      openMarkers: collapsedSectionIds,
+      lanesById: Dictionary(uniqueKeysWithValues: WorkPreviewData.rootLanes.map { ($0.id, $0) })
+    )
+    Section {
+      if !collapsed(bucket) {
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          ListCell {
+            WorkStreamGroupItemCell(
+              item: item,
+              groupKey: bucket.canonicalKey,
+              railColor: rail,
+              isFirst: index == 0,
+              isLast: index == items.count - 1,
+              nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+              wide: false,
+              onToggleMarker: toggleCollapsed
+            ) { session, layout in
+              row(
+                session,
+                compact: layout.compact,
+                showsLaneIdentity: layout.showsLane,
+                railColor: rail,
+                isFirst: layout.isFirst,
+                isLast: layout.isLast,
+                showsDivider: layout.showsDivider,
+                cluster: layout.cluster
+              )
+            }
+          }
+          .workListCellTraits(insets: rowInsets)
+        }
+      }
+    } header: {
+      WorkStreamGroupSectionHeader(
+        bucket: bucket,
+        collapsed: collapsed(bucket),
+        canEdit: true,
+        canDissolve: true,
+        onToggle: { toggleCollapsed(bucket.collapseMarker) },
+        onEdit: { editorTarget = bucket.editorTarget },
+        onDissolve: {}
+      )
+      .opacity(bucket.isQuiet && collapsed(bucket) ? 0.72 : 1)
+      .listRowBackground(ADEColor.pageBackground)
+      .listRowSeparator(.hidden)
+      .listRowInsets(rowInsets)
+    }
+    .id(bucket.canonicalKey)
+  }
+
   private func row(
     _ session: TerminalSessionSummary,
     compact: Bool = false,
@@ -1384,64 +1459,20 @@ private struct WorkStreamGroupsPreviewHost: View {
   var body: some View {
     NavigationStack {
       List {
-        ForEach(presentation.workStreamGroups) { bucket in
-          let rail = WorkGroupAppearance.color(for: bucket.group.color)
-            .opacity(WorkRootListScreen.workLaneRailOpacity)
-          let items = buildWorkStreamGroupItems(
-            bucket,
-            shownSessionIds: presentation.topLevelDisplaySessionIds,
-            openMarkers: collapsedSectionIds,
-            lanesById: Dictionary(uniqueKeysWithValues: WorkPreviewData.rootLanes.map { ($0.id, $0) })
-          )
-          Section {
-            if !collapsed(bucket) {
-              ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                ListCell {
-                  WorkStreamGroupItemCell(
-                    item: item,
-                    groupKey: bucket.canonicalKey,
-                    railColor: rail,
-                    isFirst: index == 0,
-                    isLast: index == items.count - 1,
-                    nextIsRow: index + 1 < items.count && items[index + 1].isRow,
-                    wide: false,
-                    onToggleMarker: toggleCollapsed
-                  ) { session, layout in
-                    row(
-                      session,
-                      compact: layout.compact,
-                      showsLaneIdentity: layout.showsLane,
-                      railColor: rail,
-                      isFirst: layout.isFirst,
-                      isLast: layout.isLast,
-                      showsDivider: layout.showsDivider,
-                      cluster: layout.cluster
-                    )
-                  }
-                }
-                .workListCellTraits(insets: rowInsets)
-              }
-            }
-          } header: {
-            WorkStreamGroupSectionHeader(
-              bucket: bucket,
-              collapsed: collapsed(bucket),
-              canEdit: true,
-              canDissolve: true,
-              onToggle: { toggleCollapsed(bucket.collapseMarker) },
-              onEdit: { editorTarget = bucket.editorTarget },
-              onDissolve: {}
-            )
-            .listRowBackground(ADEColor.pageBackground)
-            .listRowSeparator(.hidden)
-            .listRowInsets(rowInsets)
-          }
-          .id(bucket.canonicalKey)
+        ForEach(buckets(on: .active)) { bucket in
+          bucketSection(bucket)
         }
-        ForEach(presentation.sessionGroups) { group in
+        ForEach(visibleSessionGroups) { group in
           let rows = group.sessions.filter {
             presentation.topLevelDisplaySessionIds.contains($0.id)
           }
+          let shelfBuckets: [WorkStreamGroupBucket] = {
+            if group.id == workWorkingSectionId { return buckets(on: .working) }
+            if group.id == workSnoozedSectionId { return buckets(on: .snoozed) }
+            if group.id == workSettledSectionId { return buckets(on: .settled) }
+            return []
+          }()
+          let isCollapsed = collapsed(group)
           if group.isHeaderless {
             Section {
               ForEach(rows) { session in
@@ -1458,9 +1489,44 @@ private struct WorkStreamGroupsPreviewHost: View {
               }
             }
             .id(group.id)
+          } else if !shelfBuckets.isEmpty {
+            Section {
+            } header: {
+              WorkSidebarSectionHeader(
+                group: group,
+                collapsed: isCollapsed,
+                onToggle: { toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id) }
+              )
+              .listRowBackground(ADEColor.pageBackground)
+              .listRowSeparator(.hidden)
+              .listRowInsets(rowInsets)
+            }
+            .id(group.id)
+            if !isCollapsed {
+              ForEach(shelfBuckets) { bucket in
+                bucketSection(bucket)
+              }
+              if !rows.isEmpty {
+                Section {
+                  ForEach(rows) { session in
+                    row(
+                      session,
+                      showsLaneIdentity: true,
+                      railColor: nil,
+                      isFirst: session.id == rows.first?.id,
+                      isLast: session.id == rows.last?.id
+                    )
+                    .listRowInsets(rowInsets)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                  }
+                }
+                .id("\(group.id):ungrouped")
+              }
+            }
           } else {
             Section {
-              if !collapsedSectionIds.contains(group.id) {
+              if !isCollapsed {
                 ForEach(rows) { session in
                   row(
                     session,
@@ -1480,8 +1546,8 @@ private struct WorkStreamGroupsPreviewHost: View {
             } header: {
               WorkSidebarSectionHeader(
                 group: group,
-                collapsed: collapsedSectionIds.contains(group.id),
-                onToggle: { toggleCollapsed(group.id) }
+                collapsed: isCollapsed,
+                onToggle: { toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id) }
               )
               .listRowBackground(ADEColor.pageBackground)
               .listRowSeparator(.hidden)

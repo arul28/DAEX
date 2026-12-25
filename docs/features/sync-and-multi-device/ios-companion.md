@@ -1046,15 +1046,17 @@ device. Sections receive plain snapshots from
 
 - **Grouping** (`WorkSessionGrouping.swift`): the list groups by Lane, Status
   or Time, with the Working/Snoozed/Settled shelves, quiet lanes, pinned lanes
-  and nested subagents the desktop sidebar has. By Lane, Workstream Groups sit
-  above the lane folders (`WorkStreamGroupBuckets.swift`): a group is a
-  chat-carried `work_group_json` record, so it spans lanes and machines with no
-  table to replicate. The group header carries the glyph and colour, the
-  attention/working roll-up while folded and the member count; its "…" menu
-  edits or dissolves it. Inside a group, a lane with several chats becomes a
-  recessed lane cluster with its own small heading, while a one-chat lane stays
-  a plain row with its lane chip. Snoozed and settled members fold into the
-  group's own Snoozed/Settled tails, which start closed
+  and nested subagents the desktop sidebar has. By Lane, Workstream Groups span
+  all four shelves (`WorkStreamGroupBuckets.swift`): active groups sit above the
+  lane folders, busy groups fold intact into the Working shelf when Focus
+  folding is on, and fully quiet groups move intact into the Snoozed or Settled
+  shelf (while mixed groups keep snoozed and settled members in their own closed
+  Snoozed/Settled tails). A group is a chat-carried `work_group_json` record, so
+  it spans lanes and machines with no table to replicate. The group header
+  carries the glyph and colour, the attention/working roll-up while folded and
+  the member count; its "…" menu edits or dissolves it. Inside a group, a lane
+  with several chats becomes a recessed lane cluster with its own small heading,
+  while a one-chat lane stays a plain row with its lane chip
   (`buildWorkStreamGroupItems` in `WorkStreamGroupUi.swift`, matching desktop's
   `renderWorkGroups`). A row's long-press menu assigns, creates or removes a
   group (`session.setWorkGroup`, `session.updateWorkGroup`,

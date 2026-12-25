@@ -75,6 +75,7 @@ export type SpawnNestingIndex<T extends SpawnNestingSession = SpawnNestingSessio
 
 export type WorkNesting<T extends SpawnNestingSession = SpawnNestingSession> = {
   subagentsByParentId: Map<string, T[]>;
+  attachedShellsByParentId: Map<string, T[]>;
   nestedChildIds: Set<string>;
   nestedChildToRootParentId: Map<string, string>;
   excludedTopLevelIds: Set<string>;
@@ -403,6 +404,7 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   }
   return {
     subagentsByParentId: index.childrenByRootParentId,
+    attachedShellsByParentId,
     nestedChildIds: index.nestedChildIds,
     nestedChildToRootParentId: index.nestedChildToRootParentId,
     excludedTopLevelIds,

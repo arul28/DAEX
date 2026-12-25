@@ -196,7 +196,7 @@ export function ModelsPage() {
               lines={["No AI account, no key.", "Free Models."]}
               line={
                 <>
-                  <span>GPT-6, DeepSeek, GLM and Muse.</span>
+                  <span>GPT-6, DeepSeek and GLM.</span>
                   <span>Start coding right away.</span>
                 </>
               }

@@ -18,6 +18,56 @@ struct WorkSpawnNestingIndex: Equatable {
   )
 }
 
+/// Whether a child subagent still keeps its parent's work open: mid-turn,
+/// stale, or parked on a pending scheduled wake. Archived, snoozed, settled,
+/// finished, or failed children do not. Mirrors desktop `subagentKeepsParentBusy`.
+private func workSubagentKeepsParentBusy(
+  _ child: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  archivedSessionIds: Set<String>,
+  now: Date
+) -> Bool {
+  let archivedAt = child.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard archivedAt.isEmpty,
+        !archivedSessionIds.contains(child.id),
+        !child.isFiledAsSnoozed(summary: summary, now: now)
+  else { return false }
+  let phase = workCanonicalSessionState(
+    session: child,
+    summary: summary,
+    now: now
+  ).phase
+  switch phase {
+  case .starting, .running, .stale:
+    return true
+  case .ready, .idle:
+    return workScheduledWakeIsPending(summary?.nextWakeAt, now: now)
+  case .needsYou, .failed, .stopped, .ended, .settled:
+    return false
+  }
+}
+
+/// The chat that owns or launched `session`, unwrapping cross-machine
+/// `remote:<deviceId>:<chatId>` ids. Mirrors desktop `sessionParentOrLauncherId`.
+func workUnwrappedLauncherSessionId(
+  _ session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?
+) -> String? {
+  let candidates = [
+    session.orchestrationParentSessionId,
+    session.resumeMetadata?.orchestrationParentSessionId,
+    summary?.orchestrationParentSessionId,
+    session.launchedBySessionId,
+    summary?.launchedBySessionId,
+  ]
+  for raw in candidates {
+    if let resolved = workParentChatRowId(raw) {
+      return resolved
+    }
+  }
+  return nil
+}
+
 /// Root parents whose same-lane nested subagents still keep them busy.
 /// Mirrors desktop `parentsWithBusySubagents`; the nesting index owns lineage
 /// validation and grandchild flattening, while this predicate owns liveness.
@@ -25,36 +75,78 @@ func workBusySubagentParentIds(
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
+  nesting: WorkSpawnNestingIndex? = nil,
   now: Date
 ) -> Set<String> {
-  let nesting = workIndexNestedSubagents(
+  let resolvedNesting = nesting ?? workIndexNestedSubagents(
     sessions: sessions,
     chatSummaries: chatSummaries,
     now: now,
     visibleParentIds: Set(sessions.map(\.id))
   )
   var parents: Set<String> = []
-  for (rootParentId, children) in nesting.childrenByRootParentId {
+  for (rootParentId, children) in resolvedNesting.childrenByRootParentId {
     for child in children {
-      let archivedAt = child.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard archivedAt.isEmpty, !archivedSessionIds.contains(child.id),
-        !child.isFiledAsSnoozed(summary: chatSummaries[child.id], now: now)
-      else { continue }
-      let phase = workCanonicalSessionState(
-        session: child,
+      if workSubagentKeepsParentBusy(
+        child,
         summary: chatSummaries[child.id],
+        archivedSessionIds: archivedSessionIds,
         now: now
-      ).phase
-      switch phase {
-      case .starting, .running, .stale:
+      ) {
         parents.insert(rootParentId)
-      case .ready, .idle:
-        if workScheduledWakeIsPending(chatSummaries[child.id]?.nextWakeAt, now: now) {
-          parents.insert(rootParentId)
-        }
-      case .needsYou, .failed, .stopped, .ended, .settled:
-        continue
       }
+    }
+  }
+  return parents
+}
+
+/// Chats kept busy by at least one live `spawnKind == .subagent` across
+/// same-lane, cross-lane, OR cross-machine (`remote:<deviceId>:<chatId>`)
+/// boundaries, plus resting chats whose `awaitingOwnWorkAt` verdict is backed
+/// by a busy launched child. Mirrors desktop `parentsWithAnyBusySubagents`
+/// without altering same-lane visual nesting (`workIndexNestedSubagents`).
+func workParentsWithAnyBusySubagents(
+  sessions: [TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary],
+  archivedSessionIds: Set<String> = [],
+  now: Date
+) -> Set<String> {
+  guard !sessions.isEmpty else { return [] }
+  let byId = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  var parents: Set<String> = []
+  for session in sessions {
+    let summary = chatSummaries[session.id]
+    let directParentId = workSpawnKind(session, summary: summary) == .subagent
+      ? workParentChatRowId(workOrchestrationParentId(session, summary: summary))
+      : nil
+    let launcherId = workUnwrappedLauncherSessionId(session, summary: summary)
+    if (directParentId == nil || directParentId == session.id)
+      && (launcherId == nil || launcherId == session.id) {
+      continue
+    }
+    guard workSubagentKeepsParentBusy(
+      session,
+      summary: summary,
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    ) else { continue }
+    if let directParentId, directParentId != session.id {
+      var cursor: String? = directParentId
+      var seen: Set<String> = [session.id]
+      while let currentId = cursor, seen.insert(currentId).inserted {
+        guard let parent = byId[currentId], isWorkChatToolType(parent.toolType) else { break }
+        parents.insert(parent.id)
+        let parentSummary = chatSummaries[parent.id]
+        cursor = workSpawnKind(parent, summary: parentSummary) == .subagent
+          ? workParentChatRowId(workOrchestrationParentId(parent, summary: parentSummary))
+          : nil
+      }
+    }
+    if let launcherId, launcherId != session.id,
+       let launcher = byId[launcherId],
+       isWorkChatToolType(launcher.toolType),
+       !(chatSummaries[launcherId]?.awaitingOwnWorkAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+      parents.insert(launcher.id)
     }
   }
   return parents

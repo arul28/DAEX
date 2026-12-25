@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   collectWorkGroups,
   createSessionWorkGroupId,
-  evaluateWorkGroupFocus,
   sameWorkGroup,
+  workGroupFolds,
 } from "./workGroups";
 import {
   indexNestedSubagents,
@@ -86,42 +86,57 @@ describe("workGroups cross-machine identity and Focus folding", () => {
     expect(parentsWithAnyBusySubagents([coordinator, remoteChild], nowMs).has("coord-1")).toBe(true);
   });
 
-  it("folds multi-hop coordinator+subagent groups while keeping hold-outs and independent peers anchored", () => {
-    // Coordinator waiting on 2 running subagents + 1 finished subagent + 1 finished grandchild -> folds
+  it("matches normal-lane Focus folding: folds when busy with no hold-outs, stays upstairs when idle or held out", () => {
+    // Zero members -> stays upstairs
+    expect(workGroupFolds([])).toBe(false);
+
+    // Busy agent alongside independent cleanly finished / stopped Done sibling -> folds ("Done is not a request")
     expect(
-      evaluateWorkGroupFocus([
-        { id: "coord", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "sub-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-2", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-3", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "grandchild", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "sub-3" },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
     ).toBe(true);
 
-    // Cycle among finished non-busy nodes stays anchored without looping
+    // Waiting-only member (e.g. pending scheduled wake or awaitingOwnWorkAt coordinator) + Done sibling -> folds
     expect(
-      evaluateWorkGroupFocus([
-        { id: "busy", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: null },
-        { id: "cyc-a", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "cyc-b" },
-        { id: "cyc-b", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "cyc-a" },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
+    ).toBe(true);
+
+    // Coordinator waiting on running subagents + finished descendants -> folds
+    expect(
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
+    ).toBe(true);
+
+    // All Done (zero busy agents) -> stays upstairs so finished work stays visible
+    expect(
+      workGroupFolds([
+        { isRunning: false, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
     ).toBe(false);
 
-    // Any subagent holding out (Needs you / unacknowledged failure) -> stays upstairs
+    // Any member holding out (Needs you, unacknowledged failure, stale/stalled, overdue wake, nested hold-out, or pinned lane) -> stays upstairs
     expect(
-      evaluateWorkGroupFocus([
-        { id: "coord", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "sub-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-2", isRunning: false, isWaiting: false, holdsOut: true, parentSessionId: "coord" },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: true },
+      ]),
     ).toBe(false);
 
-    // Independent Done peer chat alongside 1 running chat -> stays upstairs
+    // Pinned live running member marked holdsOut -> stays upstairs
     expect(
-      evaluateWorkGroupFocus([
-        { id: "peer-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: null },
-        { id: "peer-2", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: null },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: true, isWaiting: false, holdsOut: true },
+      ]),
     ).toBe(false);
   });
 });

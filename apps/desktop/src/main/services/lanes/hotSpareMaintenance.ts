@@ -6,10 +6,12 @@ import { runGit } from "../git/git";
 import { cleanupAbandonedTempFiles } from "../state/durableFile";
 import {
   holdLockFile,
-  isHotSparePoolInPlace,
+  isExistingPoolInPlace,
   isPathInsideHotSparePool,
+  isPoolDirInPlace,
   isSpareSlotId,
   laneIdOfManifest,
+  lstatSafe,
   MANIFEST_WRITING_SUFFIX,
   manifestWriter,
   quarantineAndRemoveDir,
@@ -84,30 +86,8 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     evictedSpares: 0,
   };
 
-  const lstatSafe = (target: string): fs.Stats | undefined | "error" => {
-    try {
-      return fs.lstatSync(target, { throwIfNoEntry: false });
-    } catch {
-      return "error";
-    }
-  };
-  const isPoolInPlace = (): boolean => {
-    const st = lstatSafe(poolRoot);
-    return Boolean(st && st !== "error" && st.isDirectory() && !st.isSymbolicLink() && isHotSparePoolInPlace(projectRoot, poolRoot));
-  };
-  /**
-   * True when `dir` (a direct child of `poolRoot`) is a real folder at its own place under
-   * `projectRoot`, or does not exist yet while its parent (`poolRoot`) is a real directory
-   * at its own place. Fails closed on symlinks/junctions, non-directories, or stat errors.
-   */
-  const isPoolChildInPlace = (dir: string): boolean => {
-    const st = lstatSafe(dir);
-    if (st === "error") return false;
-    if (st) return st.isDirectory() && !st.isSymbolicLink() && isAtOwnPlace(projectRoot, dir);
-    const parent = path.dirname(dir);
-    const parentStat = lstatSafe(parent);
-    return Boolean(parentStat && parentStat !== "error" && parentStat.isDirectory() && !parentStat.isSymbolicLink() && isAtOwnPlace(projectRoot, parent));
-  };
+  const isPoolInPlace = (): boolean => isExistingPoolInPlace(projectRoot, poolRoot);
+  const isPoolChildInPlace = (dir: string): boolean => isPoolDirInPlace(projectRoot, dir);
 
   if (!isPoolInPlace()) return result;
 
@@ -165,8 +145,10 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       if (!entry.isFile() || !entry.name.endsWith(".meta.json")) continue;
       if (!isAtOwnPlace(projectRoot, slotsDir)) break;
       const slotId = entry.name.slice(0, -".meta.json".length);
-      if (activeLockedSlotIds.has(slotId)) {
+      if (activeLockedSlotIds.has(slotId) || fs.existsSync(slotClaimLockPath(slotId))) {
         knownSlotDirs.add(slotId);
+        const lockedMeta = readSpareSlotMeta(slotsDir, slotId);
+        if (lockedMeta) validAdminIds.add(lockedMeta.gitWorktreeId);
         continue;
       }
       const metaPath = path.join(slotsDir, entry.name);
@@ -188,6 +170,11 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         // `unlinkSync` works on both Node and Electron 44.10.1 Windows junctions where `rmSync` throws EISDIR)
         // and drop the broken slot metadata so it cannot occupy a pool slot or get claimed.
         if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+        if (fs.existsSync(slotClaimLockPath(slotId))) {
+          knownSlotDirs.add(slotId);
+          if (meta) validAdminIds.add(meta.gitWorktreeId);
+          continue;
+        }
         try {
           fs.unlinkSync(dir);
         } catch {
@@ -206,6 +193,13 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       );
       if (!meta || meta.state !== "ready" || !dirStat || (commonGitDir && !adminExists)) {
         if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+        // Re-check `.claim.lock` live right before cleanup: another process may have started
+        // claiming this slot (and moved `slots/<slotId>` away) after Step 2a's `readdirSync`.
+        if (fs.existsSync(slotClaimLockPath(slotId))) {
+          knownSlotDirs.add(slotId);
+          if (meta) validAdminIds.add(meta.gitWorktreeId);
+          continue;
+        }
         if (dirStat && !isPoolChildInPlace(quarantineDir)) break;
         if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
         if (dirStat) {
@@ -242,10 +236,11 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         if (ownRecord) fs.rmSync(ownRecord, { recursive: true, force: true });
       }
       if (!isAtOwnPlace(projectRoot, orphanDir) || !isPoolChildInPlace(quarantineDir)) break;
-      quarantineAndRemoveDir(orphanDir, quarantineDir, `${entry.name}-orphan-dir`, renameSyncFn, logger, {
+      const removed = quarantineAndRemoveDir(orphanDir, quarantineDir, `${entry.name}-orphan-dir`, renameSyncFn, logger, {
         isSourceInPlace: () => isAtOwnPlace(projectRoot, orphanDir),
         isQuarantineInPlace: () => isPoolChildInPlace(quarantineDir),
       });
+      if (!removed) break;
       result.cleanedOrphanSlots += 1;
     }
   }
@@ -287,12 +282,34 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   const lowDisk = freeBytes !== null && freeBytes < config.minFreeDiskBytes;
   const nowMs = Date.now();
 
-  // Refresh live ready slots after `await getFreeDiskBytesFn` so a spare claimed during the
-  // disk check does not inflate `remainingReady` and trigger excess eviction of a remaining spare.
-  const liveReadySlots = readySlots.filter((slot) => {
-    const current = readSpareSlotMeta(slotsDir, slot.slotId);
-    return Boolean(current && current.state === "ready" && current.gitWorktreeId === slot.gitWorktreeId);
-  });
+  // Refresh live ready slots after `await getFreeDiskBytesFn` so a spare claimed (or being
+  // claimed right now under `.claim.lock`) does not inflate `remainingReady` and trigger
+  // excess eviction of a surviving ready spare.
+  const isLiveUncontendedReadySlot = (slotId: string, expectedGitWorktreeId?: string): boolean => {
+    if (fs.existsSync(slotClaimLockPath(slotId))) return false;
+    const dirStat = lstatSafe(slotDirPath(slotId));
+    if (!dirStat || dirStat === "error" || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    const current = readSpareSlotMeta(slotsDir, slotId);
+    if (!current || current.state !== "ready") return false;
+    if (expectedGitWorktreeId !== undefined && current.gitWorktreeId !== expectedGitWorktreeId) return false;
+    return true;
+  };
+  const countOtherLiveReadySlots = (excludeSlotId: string): number => {
+    if (!isAtOwnPlace(projectRoot, slotsDir)) return 0;
+    let count = 0;
+    try {
+      for (const entry of fs.readdirSync(slotsDir)) {
+        if (!entry.endsWith(".meta.json")) continue;
+        const otherId = entry.slice(0, -".meta.json".length);
+        if (!otherId || otherId === excludeSlotId) continue;
+        if (isLiveUncontendedReadySlot(otherId)) count += 1;
+      }
+    } catch {
+      return 0;
+    }
+    return count;
+  };
+  const liveReadySlots = readySlots.filter((slot) => isLiveUncontendedReadySlot(slot.slotId, slot.gitWorktreeId));
   liveReadySlots.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
   let remainingReady = liveReadySlots.length;
 
@@ -310,7 +327,18 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       undefined,
       () => isAtOwnPlace(projectRoot, slotsDir),
     );
-    if (!lock) continue;
+    if (!lock) {
+      if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+      // Another worker acquired `<slotId>.claim.lock` (or completed a claim) between the
+      // refresh above and lock acquisition, so this slot is no longer available as a ready spare.
+      if (
+        fs.existsSync(slotClaimLockPath(slot.slotId)) ||
+        readSpareSlotMeta(slotsDir, slot.slotId)?.state !== "ready"
+      ) {
+        remainingReady -= 1;
+      }
+      continue;
+    }
     try {
       if (!isAtOwnPlace(projectRoot, slotsDir)) break;
       // Re-read metadata under the eviction lock: a concurrent claim may have consumed or
@@ -337,6 +365,16 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         remainingReady -= 1;
         result.evictedSpares += 1;
         continue;
+      }
+      // Maintenance evicts oldest-first while `claimSpare` prefers newest-first. Before
+      // committing an excess-only eviction, recount other live uncontended ready spares under
+      // the lock so a concurrent claim on a newer spare cannot drop the pool below `targetCount`.
+      if (config.enabled && !isIdleExpired && !lowDisk) {
+        const otherReady = countOtherLiveReadySlots(slot.slotId);
+        if (otherReady < config.targetCount) {
+          remainingReady = otherReady + 1;
+          continue;
+        }
       }
       if (dirStat && !isAtOwnPlace(projectRoot, dir)) break;
       if (dirStat && !isPoolChildInPlace(quarantineDir)) break;
