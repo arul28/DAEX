@@ -1088,10 +1088,10 @@ final class AccessibilityDriver {
         }
         _ = Self.focus(element, in: page)
         if Self.settles(within: 0.25, holds) { return true }
-        guard takeWindow() else { return false }
-        // A slow page can still have the first focus on its way.
-        if !Self.isFocused(element) { _ = Self.focus(element, in: page) }
-        return Self.settles(within: 0.5, holds)
+        // The app can have lost the front since. The field gets no second focus:
+        // a slow page can still have the first on its way, and another page
+        // moved it on, to a date picker that would close.
+        return takeWindow() && Self.settles(within: 0.5, holds)
     }
 
     private func isInKeyWindow(_ element: AXUIElement, pid: pid_t) -> Bool {

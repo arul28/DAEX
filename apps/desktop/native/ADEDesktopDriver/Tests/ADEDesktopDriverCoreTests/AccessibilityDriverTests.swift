@@ -164,6 +164,7 @@ final class AccessibilityDriverTests: XCTestCase {
         let picker = try WebKitWindow()
         picker.field.onFocus = { [unowned picker] in (picker.field.focused, picker.page.focused) = (false, true) }
         XCTAssertNoThrow(try picker.driver.click(picker.element, record: picker.record) {})
+        XCTAssertEqual(picker.field.focusWrites, 1)
 
         // Any other text field still gets its caret from the click.
         let native = try WebKitWindow(isWebKit: false)
