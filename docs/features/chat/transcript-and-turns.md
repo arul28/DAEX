@@ -125,9 +125,7 @@ fragments and canonical text (iOS, web) reconcile them, so:
 ## Parsing
 
 `parseAgentChatTranscript(raw)` skips malformed lines, fills missing timestamps,
-and keeps only envelopes with a `sessionId` and an `event`. Helpers:
-`hasMaterialWorkerChatEvent`, `hasWorkerChatLifecycleEvent`,
-`deriveAgentChatTranscriptSummary`.
+and keeps only envelopes with a `sessionId` and an `event`.
 
 ## The event union
 

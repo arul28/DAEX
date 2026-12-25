@@ -291,20 +291,6 @@ type FenceSpan = {
 };
 
 /**
- * Every top-level fence in a markdown document, in order.
- *
- * The same line scanner `hasOpenSceneFence` uses, and deliberately so: the two
- * have to agree on \`\`\` versus ~~~, on up to three spaces of indentation, and on
- * the rule that a fence inside an open block closes that block rather than
- * opening a nested one. A second, looser regex somewhere else is how "the
- * streaming guard says a scene is open" and "the splitter found no scene" end
- * up both being true.
- */
-function readFenceSpans(markdown: string): FenceSpan[] {
-  return scanFences(markdown).spans;
-}
-
-/**
  * For each line of `markdown`, whether it belongs to a fenced code block (its
  * opening and closing lines included, and a fence still open at the end). For
  * passes that must leave code alone, such as the math delimiter rewrite, so
@@ -351,39 +337,6 @@ function scanFences(markdown: string): { spans: FenceSpan[]; open: FenceSpan | n
     ? { language: opener.language, startLine: opener.at, endLineExclusive: lines.length, body: lines.slice(opener.at + 1).join("\n") }
     : null;
   return { spans, open };
-}
-
-/**
- * Split a message into what should be read aloud and the one scene it drew.
- *
- * The fence has to come OUT of the prose or a voice model reads HTML aloud —
- * and so does every OTHER scene fence, because the prompt allows exactly one
- * and a second one left behind is read out in full. Only the first VALID fence
- * becomes the scene; a malformed one is left in the prose rather than silently
- * dropped, so the failure is audible instead of invisible.
- */
-export function extractSceneFence(markdown: string): {
-  spoken: string;
-  sceneSource?: string;
-} {
-  const text = String(markdown ?? "");
-  const spans = readFenceSpans(text).filter((span) => span.language === SCENE_FENCE_LANGUAGE);
-  if (!spans.length) return { spoken: text.trim() };
-
-  const chosen = spans.find((span) => !isSceneParseFailure(parseSceneFence(span.body))) ?? null;
-  // Every scene fence leaves the prose, valid or not, EXCEPT a malformed one
-  // that is the only candidate — that one stays, so the user hears that
-  // something was meant to be here.
-  const removed = chosen ? spans : spans.slice(1);
-  if (!removed.length) return { spoken: text.trim() };
-
-  const lines = text.split("\n");
-  const dropped = new Set<number>();
-  for (const span of removed) {
-    for (let i = span.startLine; i < span.endLineExclusive; i += 1) dropped.add(i);
-  }
-  const spoken = lines.filter((_line, index) => !dropped.has(index)).join("\n").trim();
-  return chosen ? { spoken, sceneSource: chosen.body } : { spoken };
 }
 
 /** `Buffer` does not exist in the renderer; this file is shared by both sides. */

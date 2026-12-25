@@ -7,7 +7,6 @@
  */
 
 import type { ComputerUseArtifactOwner } from "./types/computerUseArtifacts";
-import { BRAND } from "./brand";
 
 export type ComputerUseProofSource = "ade-recorder" | "ade-capture" | "attached";
 
@@ -89,46 +88,6 @@ export function proofIdleCutLabel(idleCutMs: number | null | undefined): string 
 /** "10:24 AM" in the viewer's locale and time zone. */
 export function formatProofClock(iso: string, locale?: string): string {
   return new Date(iso).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
-}
-
-/**
- * "10:24–10:25 AM". A day period both ends share is said once; a 24-hour
- * locale has none and reads "10:24–10:25". The period is everything after the
- * last digit, so a dotted one ("a.m.", "a. m.") stays whole.
- */
-export function formatProofClockRange(fromIso: string, toIso: string, locale?: string): string {
-  const from = formatProofClock(fromIso, locale);
-  const to = formatProofClock(toIso, locale);
-  if (from === to) return from;
-  const period = /\P{Nd}+$/u.exec(to)?.[0] ?? "";
-  if (period && from.endsWith(period)) return `${from.slice(0, -period.length)}–${to}`;
-  return `${from}–${to}`;
-}
-
-/**
- * "Recorded by ADE · 10:24–10:27 AM · idle cut 1:52" / "Captured by ADE" /
- * "Attached by the agent". Null for a row that predates the field. The times
- * are wall-clock; the idle cut says why the video is shorter than they span.
- */
-export function proofSourceLine(provenance: ProofProvenance, locale?: string): string | null {
-  switch (provenance.source) {
-    case "ade-recorder": {
-      const { recordedFrom, recordedTo } = provenance;
-      const idleCut = proofIdleCutLabel(provenance.idleCutMs);
-      const suffix = idleCut ? ` · ${idleCut}` : "";
-      if (recordedFrom && recordedTo) {
-        return `Recorded by ${BRAND.NAME} · ${formatProofClockRange(recordedFrom, recordedTo, locale)}${suffix}`;
-      }
-      const single = recordedFrom ?? recordedTo;
-      return single ? `Recorded by ${BRAND.NAME} · ${formatProofClock(single, locale)}${suffix}` : `Recorded by ${BRAND.NAME}${suffix}`;
-    }
-    case "ade-capture":
-      return `Captured by ${BRAND.NAME}`;
-    case "attached":
-      return "Attached by the agent";
-    default:
-      return null;
-  }
 }
 
 /** "Recorded at 5:19 AM, before this request." Null unless flagged. */

@@ -171,49 +171,6 @@ export function buildLinearLaneInitialComment(args: {
   return `${BRAND.NAME} lane available for this issue — [Open in ${BRAND.NAME}](${url}) (branch \`${branch}\`).`;
 }
 
-export function buildLinearIssueQuickViewAttachment(args: {
-  issue: LinearIssueCardIssue;
-  branch?: string | null;
-  linkedAt?: string | null;
-}): IssueTrackerIssueAttachmentInput {
-  const linkedAt = args.linkedAt?.trim() || new Date().toISOString();
-  const branch = args.branch?.trim() || args.issue.branchName?.trim() || null;
-  const url = buildDeeplink(
-    {
-      kind: "linear-issue",
-      issueIdentifier: args.issue.identifier,
-      ...(branch ? { branch } : {}),
-    },
-    { form: "https" },
-  );
-
-  return {
-    issueId: args.issue.id,
-    title: `Open in ${BRAND.NAME}: ${truncate(args.issue.identifier, 54)}`,
-    subtitle: `${truncate(args.issue.title, 56)} - linked {linkedAt__since}`,
-    url,
-    metadata: {
-      title: `${BRAND.NAME} Linear pane link for ${args.issue.identifier}`,
-      issueIdentifier: args.issue.identifier,
-      branch,
-      adeUrl: url,
-      linkedAt,
-      attributes: [
-        ...linearIssueCardAttributes(args.issue, linkedAt),
-        ...(branch ? [{ name: "Suggested branch", value: branch }] : []),
-        { name: `${BRAND.NAME} view`, value: "Linear pane" },
-      ],
-      messages: [
-        {
-          subject: `${BRAND.NAME} issue link added`,
-          body: `Open ${args.issue.identifier} in ${BRAND.NAME}'s Linear pane to create lanes, start chats, or run issue actions.`,
-          timestamp: linkedAt,
-        },
-      ],
-    },
-  };
-}
-
 export function buildLinearChatSessionAttachment(args: {
   issue: LinearIssueCardIssue;
   laneId: string;
@@ -416,21 +373,6 @@ export async function publishLinearPrCard(args: {
       repoName: args.repoName,
       prNumber: args.prNumber,
       githubUrl: args.githubUrl,
-      linkedAt: args.linkedAt,
-    }),
-  );
-}
-
-export async function publishLinearIssueQuickViewAttachment(args: {
-  issueTracker: IssueTracker;
-  issue: LinearIssueCardIssue;
-  branch?: string | null;
-  linkedAt?: string | null;
-}): Promise<{ url: string; id?: string }> {
-  return await args.issueTracker.createIssueAttachment(
-    buildLinearIssueQuickViewAttachment({
-      issue: args.issue,
-      branch: args.branch ?? null,
       linkedAt: args.linkedAt,
     }),
   );

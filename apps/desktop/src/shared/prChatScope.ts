@@ -1,9 +1,5 @@
 import type { PrSummary } from "./types";
 
-function normalizeBranch(value: string | null | undefined): string {
-  return (value ?? "").replace(/^refs\/heads\//i, "").trim().toLowerCase();
-}
-
 function linkedSessionIds(pr: Pick<PrSummary, "chatSessionIds">): string[] {
   return (pr.chatSessionIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean);
 }
@@ -26,36 +22,6 @@ export function prClaimedByOtherChat(pr: PrSummary, sessionId: string): boolean 
 
 export function dismissedSessionIds(pr: Pick<PrSummary, "dismissedChatSessionIds">): string[] {
   return (pr.dismissedChatSessionIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean);
-}
-
-/**
- * Scope PRs to one chat.
- *
- * Edges win: if this chat linked any PRs, show only those — including
- * cross-lane GitHub stack members. A zero-edge chat may display unedged
- * current-branch PRs (no silent write). Never show a PR another chat on its
- * lane claimed; a link from a chat on another lane is not a claim.
- * An unlinked (dismissed) PR does not revive as fallback.
- */
-export function selectPrsForChat(
-  prs: readonly PrSummary[],
-  sessionId?: string | null,
-  options?: {
-    currentBranch?: string | null;
-  },
-): PrSummary[] {
-  if (!sessionId) return [...prs];
-  const edged = prs.filter((pr) => linkedSessionIds(pr).includes(sessionId));
-  if (edged.length > 0) return edged;
-
-  const branch = normalizeBranch(options?.currentBranch);
-  return prs.filter((pr) => {
-    if (dismissedSessionIds(pr).includes(sessionId)) return false;
-    if (claimingSessionIds(pr).length > 0) return false;
-    if (!branch) return true;
-    const head = normalizeBranch(pr.headBranch);
-    return !head || head === branch;
-  });
 }
 
 /**

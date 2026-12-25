@@ -410,9 +410,6 @@ export function accountMachineSpokenName(machine: AdeAccountMachine): string | n
   return machine.channel === "stable" ? accountMachineDisplayName(machine) : accountMachineRowLabel(machine);
 }
 
-/** A Remove warns when the machine reported in within this window. */
-export const ACCOUNT_MACHINE_RECENT_ACTIVITY_MS = 5 * 60_000;
-
 /**
  * The header every DAEX brain, desktop and CLI request to the account server
  * and the push relay carries with this computer's machine key. A computer
@@ -423,28 +420,6 @@ export const ACCOUNT_MACHINE_KEY_HEADER = "X-ADE-Machine-Key";
 
 /** The account server's answer when a live DAEX Cloud computer is removed or forgotten. */
 export const ACCOUNT_MACHINE_CLOUD_COMPUTER_CODE = "cloud_computer";
-
-/**
- * The warning a Remove confirmation adds for a machine that is probably in use
- * right now, or null. Removing it signs it out, so removing a live one by
- * mistake cuts off whoever is at it.
- */
-export function accountMachineRecentActivityWarning(
-  machine: AdeAccountMachine,
-  nowMs: number = Date.now(),
-): string | null {
-  const lastSeenAt = machine.lastSeenAt;
-  if (lastSeenAt == null || !Number.isFinite(lastSeenAt)) return null;
-  const ageMs = Math.max(0, nowMs - lastSeenAt);
-  if (ageMs >= ACCOUNT_MACHINE_RECENT_ACTIVITY_MS) return null;
-  const minutes = Math.floor(ageMs / 60_000);
-  const when = minutes < 1
-    ? "less than a minute ago"
-    : minutes === 1
-      ? "1 minute ago"
-      : `${minutes} minutes ago`;
-  return `It was active ${when}, so someone may be using it.`;
-}
 
 /*
  * "Remove from account" signs a machine out; "Forget" only hides it. The copy
@@ -518,11 +493,6 @@ export function accountMachineForgottenToast(name: string | null | undefined): s
 
 export function accountMachineShownAgainToast(name: string | null | undefined): string {
   return `${capitalized(nameOrThisComputer(name))} is back in your list`;
-}
-
-/** The disclosure that lists forgotten machines. */
-export function forgottenAccountMachinesHeading(count: number): string {
-  return `Forgotten computers (${count})`;
 }
 
 export const ACCOUNT_MACHINE_SHOW_AGAIN_LABEL = "Show again";

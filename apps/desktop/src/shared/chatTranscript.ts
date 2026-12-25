@@ -34,35 +34,6 @@ export function recoveryHealthKey(
   return match;
 }
 
-const MATERIAL_WORKER_EVENT_TYPES = new Set<AgentChatEvent["type"]>([
-  "text",
-  "reasoning",
-  "tool_call",
-  "tool_result",
-  "command",
-  "file_change",
-]);
-
-function compactText(value: string, maxChars: number): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
-}
-
-function readSummaryCandidate(event: AgentChatEvent): string | null {
-  switch (event.type) {
-    case "text":
-    case "reasoning":
-      return typeof event.text === "string" ? event.text : null;
-    case "error":
-      return typeof event.message === "string" ? event.message : null;
-    case "status":
-      return typeof event.message === "string" ? event.message : null;
-    default:
-      return null;
-  }
-}
-
 const SAFE_ASCII_SESSION_ID_RE = /^[A-Za-z0-9_.:-]+$/;
 
 export function parseTranscriptLineEnvelope(
@@ -252,26 +223,6 @@ export async function parseAgentChatTranscriptAsync(
     }
   }
   return events;
-}
-
-export function hasMaterialWorkerChatEvent(events: AgentChatEventEnvelope[]): boolean {
-  return events.some((entry) => isParentVisibleTranscriptEnvelope(entry) && MATERIAL_WORKER_EVENT_TYPES.has(entry.event.type));
-}
-
-export function hasWorkerChatLifecycleEvent(events: AgentChatEventEnvelope[]): boolean {
-  return events.some((entry) => isParentVisibleTranscriptEnvelope(entry) && entry.event.type !== "user_message");
-}
-
-export function deriveAgentChatTranscriptSummary(
-  events: AgentChatEventEnvelope[],
-  maxChars = 280,
-): string | null {
-  const candidates = events
-    .filter(isParentVisibleTranscriptEnvelope)
-    .map((entry) => readSummaryCandidate(entry.event))
-    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-  if (!candidates.length) return null;
-  return compactText(candidates[candidates.length - 1]!, maxChars);
 }
 
 /**

@@ -1151,22 +1151,6 @@ export function withPowerShellProviderCommand(
   );
 }
 
-export function defaultTrackedCliStartupCommand(provider: CliProvider): string {
-  if (provider === "codex") return withCodexNoAltScreen("codex");
-  if (provider === "cursor") return "cursor-agent --model auto";
-  if (provider === "droid") return "droid";
-  if (provider === "opencode") return "opencode";
-  if (provider === "pi") return "pi";
-  if (provider === "muse") return "muse --contributor-mode off";
-  if (provider === "qwen") return "qwen";
-  if (provider === "kimi") return "kimi";
-  if (provider === "grok") return "grok --no-alt-screen";
-  if (provider === "copilot") return "copilot";
-  if (provider === "devin") return "devin";
-  if (provider === "antigravity") return ANTIGRAVITY_CLI_COMMAND;
-  return "claude";
-}
-
 export function codexComputerUseMcpFlags(
   config: CodexComputerUseCliConfig | null | undefined,
 ): string[] {
@@ -2359,12 +2343,6 @@ export function codexServiceTierFlags(
   if (fastMode === false) {
     return ["-c", "service_tier=\"default\""];
   }
-  return [];
-}
-
-export function claudeFastModeSettingsFlags(fastMode: boolean | null | undefined): string[] {
-  if (fastMode === true) return ["--settings", JSON.stringify({ fastMode: true })];
-  if (fastMode === false) return ["--settings", JSON.stringify({ fastMode: false })];
   return [];
 }
 
@@ -3704,14 +3682,6 @@ export function buildTrackedCliResumeCommand(
   // Persisted/display commands retain the established POSIX representation.
   // The PTY resume path consumes the structured descriptor on Windows.
   return buildTrackedCliResumeLaunchCommand(metadata, overrides, { platform: "linux" }).startupCommand;
-}
-
-export function resolveTrackedCliResumeCommand(session: Pick<TerminalSessionSummary, "resumeCommand" | "resumeMetadata">): string | null {
-  if (session.resumeMetadata) {
-    return buildTrackedCliResumeCommand(session.resumeMetadata);
-  }
-  const command = session.resumeCommand?.trim() ?? "";
-  return command.length > 0 ? command : null;
 }
 
 /**
