@@ -3826,11 +3826,11 @@ function AgentChatComposerImpl({
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
   const modelMentionOptions = useMemo(() => {
     ensureRuntimeCatalogDescriptors(modelCatalogScopeKey, true);
-    return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey);
+    return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey, modelsFromAccount);
     // runtimeCatalogTick is not read here: it changes when the runtime catalog
     // loads, which the descriptor lookups above read from module state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, runtimeCatalogTick]);
+  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, runtimeCatalogTick]);
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a

@@ -78,6 +78,7 @@ function sameChildChat(left: ChildChat | undefined, right: ChildChat): boolean {
     && left.session.laneId === right.session.laneId
     && primarySessionLabel(left.session) === primarySessionLabel(right.session)
     && left.session.toolType === right.session.toolType
+    && left.session.spawnKind === right.session.spawnKind
     && left.session.startedAt === right.session.startedAt
     && left.session.endedAt === right.session.endedAt
     && left.session.lastActivityAt === right.session.lastActivityAt;

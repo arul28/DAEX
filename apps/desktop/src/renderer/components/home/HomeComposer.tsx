@@ -659,7 +659,7 @@ export default function HomeComposer({
   const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
-  const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey);
+  const descriptor = resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
   const preset = useMemo(
     () => resolveHarnessLaunchTarget(modelChoice?.options.presetId, harnessPresets, destinationScopeKey),
     [modelChoice?.options.presetId, harnessPresets, destinationScopeKey],
@@ -670,6 +670,7 @@ export default function HomeComposer({
   const reasoningDescriptor = resolveScopedModelDescriptor(
     preset ? reasoningModelIdForLaunchTarget(preset) : effectiveModelId,
     destinationScopeKey,
+    isCloudTarget,
   );
   const reasoningTiers = useMemo(
     () => harnessEffortTiers(preset?.harness, preset?.reasoningTiers?.length
@@ -710,7 +711,7 @@ export default function HomeComposer({
     if (!isCloudTarget) return undefined;
     const auth: ReturnType<typeof familiesFromStatus> = {};
     for (const id of cloudModels) {
-      const model = resolveScopedModelDescriptor(id, destinationScopeKey);
+      const model = resolveScopedModelDescriptor(id, destinationScopeKey, isCloudTarget);
       if (model) auth[isPiRoutedModel(model) ? "pi" : model.family] = "ok";
     }
     return auth;

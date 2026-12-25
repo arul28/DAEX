@@ -9550,7 +9550,10 @@ function AgentChatPaneContent({
     () => resolveHarnessLaunchTarget(activeHarnessPresetId, harnessPresets, modelCatalogScopeKey),
     [activeHarnessPresetId, harnessPresets, modelCatalogScopeKey],
   );
-  const preferRestingAccountDescriptors = Boolean(selectedSessionId && chatComputerAway != null);
+  const preferRestingAccountDescriptors = cursorRuntime !== "cloud"
+    && (selectedSessionId
+      ? chatComputerAway != null
+      : (adeCloudPicked || isAdeCloudBinding(projectBinding) || adeCloudModeRef.current));
   const selectedModelDesc = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
   const subagentViewCacheKey = subagentView
     ? `subagent:${renderedSessionId ?? "chat-draft"}:${subagentView.taskId}`
@@ -10771,33 +10774,45 @@ function AgentChatPaneContent({
   // credentialId), so exclude saved-key synthetic models (`credentialId != null`)
   // matching iOS `CloudAtRestReads.swift`, while keeping the chat's own current
   // model so an existing saved-key chat still renders its label cleanly.
+  const isRestingSavedKeyModel = useCallback((id: string): boolean => (
+    Boolean(resolveScopedModelDescriptor(id, modelCatalogScopeKey, preferRestingAccountDescriptors)?.credentialId)
+  ), [modelCatalogScopeKey, preferRestingAccountDescriptors]);
   const restingSwitchableModels = useMemo(
-    () => restingModels?.filter((model) => !model.credentialId || model.id === selectedSessionModelId) ?? null,
-    [restingModels, selectedSessionModelId],
+    () => restingModels?.filter((model) => (
+      (!model.credentialId && !isRestingSavedKeyModel(model.id)) || model.id === selectedSessionModelId
+    )) ?? null,
+    [isRestingSavedKeyModel, restingModels, selectedSessionModelId],
   );
   const restingModelIds = useStableIdentity(useMemo(
     () => restingSwitchableModels?.map((model) => model.id) ?? null,
     [restingSwitchableModels],
   ), sameOptionalKeyList);
   const handoffAvailableModelIds = useMemo(() => {
-    if (restingModelIds) return restingModelIds;
+    if (restingModelIds) {
+      // Handoff launches carry no credentialId either, so omit saved-key rows
+      // even when the source chat itself was running on one.
+      return restingModelIds.filter((id) => !isRestingSavedKeyModel(id));
+    }
     const merged = new Set<string>(availableModelIds);
     for (const id of runtimeCatalogModelIds(modelCatalogScopeKey)) merged.add(id);
     if (selectedSessionModelId) {
       merged.add(selectedSessionModelId);
     }
-    const filtered = filterCursorModelIdsForDraftKind([...merged], "chat", modelCatalogScopeKey);
+    const baseIds = chatComputerAway != null
+      ? [...merged].filter((id) => !isRestingSavedKeyModel(id))
+      : [...merged];
+    const filtered = filterCursorModelIdsForDraftKind(baseIds, "chat", modelCatalogScopeKey);
     const ordered = MODEL_REGISTRY
       .filter((model) => !model.deprecated && filtered.includes(model.id))
       .map((model) => model.id);
     const extras = filtered.filter((modelId) => !ordered.includes(modelId));
     extras.sort((left, right) => {
-      const leftLabel = resolveModelDescriptorWithRuntimeCatalog(left, modelCatalogScopeKey)?.displayName ?? left;
-      const rightLabel = resolveModelDescriptorWithRuntimeCatalog(right, modelCatalogScopeKey)?.displayName ?? right;
+      const leftLabel = resolveModelDescriptorWithRuntimeCatalog(left, modelCatalogScopeKey, preferRestingAccountDescriptors)?.displayName ?? left;
+      const rightLabel = resolveModelDescriptorWithRuntimeCatalog(right, modelCatalogScopeKey, preferRestingAccountDescriptors)?.displayName ?? right;
       return compareTextInsensitive(leftLabel, rightLabel);
     });
     return [...ordered, ...extras];
-  }, [availableModelIds, modelCatalogScopeKey, restingModelIds, runtimeCatalogVersion, selectedSessionModelId]);
+  }, [availableModelIds, chatComputerAway, isRestingSavedKeyModel, modelCatalogScopeKey, preferRestingAccountDescriptors, restingModelIds, runtimeCatalogVersion, selectedSessionModelId]);
   const canShowHandoff = Boolean(
     lockSessionId
       && selectedSessionId
@@ -10826,8 +10841,8 @@ function AgentChatPaneContent({
     if (!chatActionsAvailable && chatActionsOpen) setChatActionsOpen(false);
   }, [chatActionsAvailable, chatActionsOpen]);
   const handoffTargetDescriptor = useMemo(
-    () => (handoffModelId ? (resolveScopedModelDescriptor(handoffModelId, modelCatalogScopeKey) ?? null) : null),
-    [handoffModelId, modelCatalogScopeKey],
+    () => (handoffModelId ? (resolveScopedModelDescriptor(handoffModelId, modelCatalogScopeKey, preferRestingAccountDescriptors) ?? null) : null),
+    [handoffModelId, modelCatalogScopeKey, preferRestingAccountDescriptors],
   );
   const handoffTargetProvider = useMemo(
     () => (handoffTargetDescriptor ? resolveProviderGroupForModel(handoffTargetDescriptor) : null),
@@ -10903,8 +10918,10 @@ function AgentChatPaneContent({
   // provider independently of the local-handoff picker. Reasoning/permission
   // fields still inherit the source-session-derived handoff defaults.
   const remoteHandoffTargetDescriptor = useMemo(
-    () => (remoteHandoffModelId ? (resolveModelDescriptorWithRuntimeCatalog(remoteHandoffModelId) ?? null) : null),
-    [remoteHandoffModelId],
+    () => (remoteHandoffModelId
+      ? (resolveModelDescriptorWithRuntimeCatalog(remoteHandoffModelId, modelCatalogScopeKey, preferRestingAccountDescriptors) ?? null)
+      : null),
+    [modelCatalogScopeKey, preferRestingAccountDescriptors, remoteHandoffModelId],
   );
   const remoteHandoffTargetProvider = useMemo(
     () => (remoteHandoffTargetDescriptor ? resolveProviderGroupForModel(remoteHandoffTargetDescriptor) : null),
@@ -17234,7 +17251,7 @@ function AgentChatPaneContent({
     };
   }, []);
   const buildModelSelectionSnapshot = useCallback((nextModelId: string) => {
-    const nextDesc = resolveScopedModelDescriptor(nextModelId, modelCatalogScopeKey);
+    const nextDesc = resolveScopedModelDescriptor(nextModelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
     const nextProvider = resolveChatRuntimeProvider(nextDesc);
     const nextModel = nextProvider === "opencode" ? nextModelId : runtimeFacingModelId(nextDesc, nextModelId);
     return {
@@ -17243,7 +17260,7 @@ function AgentChatPaneContent({
       nextModel,
       nextProvider,
     };
-  }, [modelCatalogScopeKey]);
+  }, [modelCatalogScopeKey, preferRestingAccountDescriptors]);
   const applyModelSelectionSnapshot = useCallback((snapshot: {
     nextModelId: string;
   }) => {
@@ -21239,7 +21256,7 @@ function AgentChatPaneContent({
     const picked = buildDeferredSessionUpdate(chat.chatId, nativeControlsRef.current, true).update;
     const pickedAtMs = Date.now();
     const { settings, carried } = queuedSendSettings(
-      savedChatLocation(chatForeignPin, chat.chatId, () => false) ?? { chatId: chat.chatId, row: { provider } },
+      savedChatLocation(chatForeignPin, chat.chatId, () => false) ?? { chatId: chat.chatId, pinKey: modelCatalogScopeKey, row: { provider } },
       { ...picked, ...(modelId ? { modelId } : {}) },
     );
     setChatSending(chat.chatId, true);
@@ -27477,7 +27494,7 @@ function AgentChatPaneContent({
               modelId={handoffModelId}
               reasoningEffort={handoffReasoningEffort}
               onChange={setHandoffReasoningEffort}
-              catalogScopeKey={composerModelCatalogScopeKey}
+              catalogScopeKey={modelCatalogScopeKey}
               preferAccount={Boolean(restingModelsSource)}
               compact
             />

@@ -79,7 +79,7 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
     expect(send).toHaveBeenCalledTimes(1);
     // The queue sends the same id the direct send carried, so the computer runs it once.
     expect(queueSend.mock.calls).toEqual(queued
-      ? [[{ machineKey: "machine-key-1", chatId: "chat-1", row: { provider: null, model: null } }, ARGS]]
+      ? [[{ machineKey: "machine-key-1", chatId: "chat-1", pinKey: PIN.key, row: { provider: null, model: null } }, ARGS]]
       : []);
   });
 
@@ -689,24 +689,33 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
         providerRoute: "claude-sdk",
         providerModelId: "claude-future-9",
       }]);
-      // Simulate a stale pre-sleep live descriptor in the same scope.
+      // Simulate a stale pre-sleep live descriptor in the same scope with Fast and custom window.
       runtimeCatalogScopeDescriptors(scopeKey).set("anthropic/claude-future-9", {
         id: "anthropic/claude-future-9",
         shortId: "claude-future-9",
         displayName: "Claude Future 9 (stale live)",
         family: "anthropic",
         authTypes: ["oauth"],
-        contextWindow: 200_000,
+        contextWindow: 400_000,
         maxOutputTokens: 16_000,
         capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
         color: "#D97757",
         reasoningTiers: ["low"],
+        defaultReasoningEffort: "low",
+        serviceTiers: ["fast"],
         providerRoute: "claude-sdk",
         providerModelId: "claude-future-9",
         isCliWrapped: true,
       });
 
-      expect(resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, true)?.reasoningTiers).toEqual(["low", "high", "max"]);
+      const preferred = resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, true);
+      expect(preferred?.displayName).toBe("Claude Future 9 (saved)");
+      expect(preferred?.reasoningTiers).toEqual(["low", "high", "max"]);
+      // Live-only fields that saved lists omit (serviceTiers, contextWindow, valid default) are preserved.
+      expect(preferred?.serviceTiers).toEqual(["fast"]);
+      expect(preferred?.contextWindow).toBe(400_000);
+      expect(preferred?.defaultReasoningEffort).toBe("low");
+      expect(preferred?.capabilities.reasoning).toBe(true);
       expect(resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, false)?.reasoningTiers).toEqual(["low"]);
 
       const row = {

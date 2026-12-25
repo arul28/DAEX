@@ -169,6 +169,27 @@ export function getRuntimeCatalogModelDescriptor(
   return peekRuntimeCatalogScopeDescriptors(scopeKey)?.get(id);
 }
 
+function mergeAccountOverLive(account: ModelDescriptor, live: ModelDescriptor): ModelDescriptor {
+  const tiers = account.reasoningTiers ?? [];
+  const defaultEffort = live.defaultReasoningEffort && tiers.includes(live.defaultReasoningEffort)
+    ? live.defaultReasoningEffort
+    : account.defaultReasoningEffort;
+  return {
+    ...live,
+    displayName: account.displayName,
+    family: account.family,
+    reasoningTiers: [...tiers],
+    capabilities: {
+      ...live.capabilities,
+      reasoning: tiers.length > 0 || live.capabilities.reasoning,
+    },
+    ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : { defaultReasoningEffort: undefined }),
+    ...(account.providerRoute ? { providerRoute: account.providerRoute, isCliWrapped: account.isCliWrapped } : {}),
+    ...(account.providerModelId ? { providerModelId: account.providerModelId, shortId: account.shortId } : {}),
+    ...(account.credentialId ? { credentialId: account.credentialId } : {}),
+  };
+}
+
 export function resolveModelDescriptorWithRuntimeCatalog(
   modelId: string | null | undefined,
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
@@ -177,10 +198,10 @@ export function resolveModelDescriptorWithRuntimeCatalog(
   const id = modelId?.trim();
   if (!id) return undefined;
   if (preferAccount) {
-    return accountModelDescriptor(scopeKey, id)
-      ?? accountModelDescriptor(null, id)
-      ?? getRuntimeCatalogModelDescriptor(id, scopeKey)
-      ?? resolveModelDescriptor(id);
+    const live = getRuntimeCatalogModelDescriptor(id, scopeKey);
+    const account = accountModelDescriptor(scopeKey, id) ?? accountModelDescriptor(null, id);
+    if (account && live) return mergeAccountOverLive(account, live);
+    return account ?? live ?? resolveModelDescriptor(id);
   }
   return getRuntimeCatalogModelDescriptor(id, scopeKey)
     ?? accountModelDescriptor(scopeKey, id)
@@ -225,6 +246,10 @@ export function rememberAccountModels(
       id,
       displayName,
       family: pickerFamilyForCatalogGroup(provider, base.family),
+      capabilities: {
+        ...base.capabilities,
+        reasoning: reasoningTiers.length > 0 || base.capabilities.reasoning,
+      },
       reasoningTiers: [...reasoningTiers],
       ...(defaultReasoningEffort && reasoningTiers.includes(defaultReasoningEffort) ? { defaultReasoningEffort } : {}),
       // The server lists only the Cursor models that a chat can run.

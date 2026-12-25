@@ -611,5 +611,27 @@ describe("settling a saved cloud chat with no live computer", () => {
     const roster = buildChatChildRoster([peerCli], "chat-parent-1", ["cli-peer-1"], "lane-1");
     expect(roster.byId.get("cli-peer-1")?.session.id).toBe(peerCli.id);
     expect(roster.byId.get(peerCli.id)?.session.spawnKind).toBe("peer");
+
+    const interruptedCli = savedTerminalSession({
+      machineKey: "key-asleep",
+      sessionId: "cli-running-1",
+      instanceId: "inst-1",
+      kind: "cli",
+      title: "still-running",
+      laneId: "lane-1",
+      laneName: "fix-bug",
+      toolType: "codex",
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      parentChatId: "chat-parent-1",
+      spawnKind: "subagent",
+      chatSessionId: null,
+      status: "running",
+      lastActivityAt: "2026-12-24T10:01:00.000Z",
+      lineCount: 10,
+      bytes: 200,
+      updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
+    });
+    expect(interruptedCli.status).toBe("disposed");
   });
 });
