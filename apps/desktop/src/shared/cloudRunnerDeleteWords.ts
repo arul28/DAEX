@@ -52,6 +52,13 @@ export function cloudRunnerDeleteSentence(
   return `This also deletes ${what} ${by}. Anything saved only on them is gone.`;
 }
 
+/** The same for a lane when not all its saved chats could be read (`unread`): one that nobody read can have borrowed another. */
+export function laneRunnersDeleteWarning(named: string | null, unread: boolean): string | null {
+  if (!unread) return named;
+  const rest = `${BRAND.NAME} couldn't read all of this lane's chats. If ${named ? "another" : "one"} of them borrowed a ${BRAND.CLOUD_NAME} computer, that computer is deleted too.`;
+  return named ? `${named} ${rest}` : rest;
+}
+
 /** Puts the borrowed computers' sentence in front of a delete question, when there is one. */
 export function withBorrowedLead(warning: string | null | undefined, message: string): string {
   return warning ? `${warning} ${message}` : message;
