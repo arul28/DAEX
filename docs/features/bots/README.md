@@ -686,7 +686,9 @@ once those are taken.
   A text still in Claude's queue when the home restarts is lost with it, so the scout
   texts "I missed your last text. Can you send it again?". A text Claude never reads is
   owed no answer: one lost that way, one taken back in DAEX, and one in the queue of a
-  turn that failed ("I ran into a problem" already covers it).
+  turn that failed. "I ran into a problem" covers that one, unless the scout goes on
+  with something else first. Then, if Claude hasn't started on it by the end of that
+  turn, the scout adds "I also missed an earlier text. Can you send it again?".
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX.
