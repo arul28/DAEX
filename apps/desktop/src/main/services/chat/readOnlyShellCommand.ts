@@ -18,10 +18,7 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { ADE_CLI_COMMAND_NAMES, ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
-import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
 import {
   ADE_ALPHA_HOME_NAME,
   ADE_DIR_NAME,
@@ -32,8 +29,8 @@ import {
 import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
-
-export type ReadOnlyShellDialect = "bash" | "powershell";
+import { foldersAfterCd, foldersFrom, insideEmbeddedRepository, realPlace } from "./shellFolders";
+import { FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
  * Narrows a check to commands whose every program is in `programs` (and still
@@ -231,8 +228,6 @@ const JQ_READING_WORDS = /(?<!(?:^|[^.])\.)\b(env|ENV|import|include)\b/;
 const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file|--run-tests)/;
 /** `gh`'s own jq filter (`--jq env`, `-q env`). */
 const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
-/** Programs that move the folder the next command runs in. */
-const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location", "sl", "chdir"]);
 /**
  * A read that walks folders and opens the files it finds reaches DAEX's data
  * folder (`.daex/secrets`) from any root above it, though no argument names
@@ -360,12 +355,6 @@ function climbsInsideProcessData(cwd: string, segments: Segment[]): boolean {
     && [cwd, ...args].some((word) => /(^|[\\/=])(proc|fd)([\\/]|$)/.test(word));
 }
 
-/** Null-device targets a redirection may name. */
-const NULL_TARGETS: Readonly<Record<ReadOnlyShellDialect, ReadonlySet<string>>> = {
-  bash: new Set(["/dev/null"]),
-  // `NUL` is a file name on a POSIX host; only Windows makes it the null device.
-  powershell: new Set(["$null", "nul", "NUL"]),
-};
 /**
  * An argument naming DAEX's data folder or a path through it (`./.daex`,
  * `--path=.daex/x`). Both names: after the move `.ade` is a link to `.daex`,
@@ -449,276 +438,6 @@ const NOT_CYGWIN_PROGRAMS: ReadonlySet<string> = new Set([...POWERSHELL_NATIVE_P
 const TRUSTED_SHELL = /^\/(bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^\\/]+$/;
 /** The same on Windows. Elsewhere `c:/windows/bash` is a path in the working folder. */
 const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/](windowspowershell[\\/]v1\.0[\\/])?|program files[\\/]powershell[\\/]\d+(-preview)?[\\/])[^\\/]+$/i;
-
-/**
- * One word of a command. `unsafe` marks a word the shell would rewrite before
- * the program sees it, so its text cannot be judged: a `$` expansion outside
- * single quotes, or a glob (`*`, `?`, `[`). A glob could expand to a file named
- * `-delete`, or to `.ade/secrets/...` past a guard that reads the literal
- * path. Bash expands only unquoted globs; PowerShell readers expand wildcards
- * in quoted paths too, so there every glob character counts. zsh can also
- * expand `^` and `#` (`.^git`, `x#.ade`); only a name that starts with a dot
- * matters there, and `HEAD^` and `a#b` stay plain words.
- */
-type Word = { text: string; unsafe: boolean };
-/** One command; `piped` when a `|` feeds it, `called` when PowerShell's `&` runs it. */
-type Segment = Word[] & { piped?: boolean; called?: boolean };
-/** Longer than any read a person or an agent writes, and short enough for every pattern in this file. */
-const MAX_COMMAND_LENGTH = 20_000;
-
-/**
- * A word that PowerShell does not hand to a program as it reads: Windows
- * PowerShell drops an empty one and leaves a `"` or an ending `\` to break the
- * quotes around it (`'a" --output=x "'` is three arguments), and every version
- * cuts a parameter at some dots and colons (`-M./x`, `a,-M:x`, `-S:-M:x`).
- */
-const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^-[^:]*:-[^:]*:/s;
-
-/**
- * Splits a command into its commands' words, honoring quotes. Returns null
- * for any construct this check refuses outright.
- */
-function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[] | null {
-  if (command.length > MAX_COMMAND_LENGTH) return null;
-  // Substitution and backticks are refused anywhere, quoted or not: the
-  // check never tries to judge what a nested command would do.
-  if (/`|\$\(|\$\{[^}]*[=:]/.test(command)) return null;
-  // `$'-delete'` and `$"..."` are quoting forms this check does not parse.
-  if (/\$['"]/.test(command)) return null;
-  // bash keeps a return in the word: `find . -not -name x\recho -delete`.
-  if (dialect === "bash" && command.includes("\r")) return null;
-  // PowerShell also reads curly quotes as quotes, long dashes as dashes and more
-  // characters as spaces, starts a here-string with `@'`, puts a variable's items
-  // in place of `@name`, and ends quoting after `--%`.
-  if (dialect === "powershell" && /@[({'"]|(^|[\s,;|&])@|--%|[\u2013-\u201e\u0085\u180e]|[^\S \t\r\n]/.test(command)) return null;
-
-  const segments: Segment[] = [];
-  let words: Segment = [];
-  let piped = false;
-  let word = "";
-  let wordStarted = false;
-  let wordUnsafe = false;
-  let wordQuoted = false;
-  let wordHash = false;
-  let wordList = false;
-  let quote: "'" | '"' | null = null;
-  // A redirection's target is the next word; it must name the null device.
-  let pendingRedirect = false;
-
-  const endWord = (): boolean => {
-    if (!wordStarted) return true;
-    if (pendingRedirect) {
-      if (!NULL_TARGETS[dialect].has(word)) return false;
-      pendingRedirect = false;
-    } else {
-      if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
-      // After a `--`, PowerShell cuts `-M:x` too.
-      if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
-      words.push({ text: word, unsafe: wordUnsafe || (wordHash && word.includes(".")) });
-    }
-    word = "";
-    wordStarted = false;
-    wordUnsafe = false;
-    wordQuoted = false;
-    wordHash = false;
-    wordList = false;
-    return true;
-  };
-  // PowerShell gives a program a comma list as its source text and cuts that at
-  // each space, quoted or not: `a,"b --output=x"` is `a,"b` and `--output=x"`.
-  // Only a cmdlet (`Select-Object Name, Length`) gets the items.
-  const listIsCut = (): boolean => dialect === "powershell" && !/^[a-z]+-[a-z]+$/i.test(words[0]?.text ?? "");
-  const endSegment = (): boolean => {
-    if (!endWord() || pendingRedirect) return false;
-    if (words.length === 0) return false;
-    // After a comma, PowerShell reads the next line as more of the same command.
-    if (dialect === "powershell" && words[words.length - 1]!.text.endsWith(",")) return false;
-    if (piped) words.piped = true;
-    piped = false;
-    segments.push(words);
-    words = [];
-    return true;
-  };
-
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i]!;
-    if (quote) {
-      if (char === quote) {
-        if (dialect === "powershell") {
-          // A doubled quote is one quote character of the text.
-          if (command[i + 1] === quote) {
-            word += quote;
-            i += 1;
-            continue;
-          }
-          // The end of a quote can end the word: `'a'--output=x` is two words, and `'a'#` starts a comment.
-          if (!/^[ \t\r\n;|&]?$/.test(command[i + 1] ?? "")) return null;
-        }
-        quote = null;
-      }
-      // Inside bash double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline (which it removes).
-      else if (char === "\\" && quote === '"' && dialect === "bash" && /[$`"\\\n]/.test(command[i + 1] ?? "")) {
-        i += 1;
-        if (command[i] !== "\n") word += command[i];
-      }
-      else {
-        if (char === "$" && quote === '"') wordUnsafe = true;
-        if (dialect === "powershell" && (char === "*" || char === "?" || char === "[")) wordUnsafe = true;
-        word += char;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      // `.'x'` is PowerShell's dot operator and a string.
-      if (dialect === "powershell" && word.endsWith(".")) return null;
-      if (wordList && listIsCut()) return null;
-      quote = char;
-      wordStarted = true;
-      wordQuoted = true;
-      continue;
-    }
-    if (char === "\\" && dialect === "bash") {
-      if (i + 1 >= command.length) return null;
-      const next = command[++i]!;
-      if (next === "\n") {
-        // zsh reads `1\<newline>>x` as an argument and a redirection.
-        if (wordStarted) wordQuoted = true;
-        continue;
-      }
-      word += next;
-      wordStarted = true;
-      wordQuoted = true;
-      continue;
-    }
-    if (char === " " || char === "\t") {
-      if (!endWord()) return null;
-      continue;
-    }
-    if (char === "\n" || char === "\r" || char === ";") {
-      if (char === "\r" && command[i + 1] === "\n") i += 1;
-      if (words.length === 0 && !wordStarted) continue;
-      if (!endSegment()) return null;
-      continue;
-    }
-    if (char === "|") {
-      const or = command[i + 1] === "|";
-      if (or) i += 1;
-      if (!endSegment()) return null;
-      piped = !or;
-      continue;
-    }
-    if (char === "&") {
-      if (command[i + 1] === "&") {
-        i += 1;
-        if (!endSegment()) return null;
-        continue;
-      }
-      // PowerShell's call operator, `& "$env:DAEX_CLI_PATH" linear issue`.
-      if (dialect === "powershell" && words.length === 0 && !wordStarted) {
-        words.called = true;
-        continue;
-      }
-      return null; // a background job
-    }
-    if (char === ">") {
-      // `>`, `>>`, `2>`, `2>&1`, PowerShell's `*>`: the word so far may be a stream. A quoted `"1">x` is an argument.
-      if (wordStarted && (wordQuoted || !(dialect === "powershell" ? /^[1-6*]$/ : /^[0-9]$/).test(word))) return null;
-      word = "";
-      wordStarted = false;
-      wordUnsafe = false;
-      const appends = command[i + 1] === ">";
-      if (appends) i += 1;
-      if (command[i + 1] === "&") {
-        const fd = command[i + 2];
-        // `>&1file` writes `1file`, and zsh's `>>&1` writes `1`.
-        if (appends || (fd !== "1" && fd !== "2") || !/^[ \t\r\n;|&]?$/.test(command[i + 3] ?? "")) return null;
-        i += 2;
-        continue;
-      }
-      pendingRedirect = true;
-      continue;
-    }
-    if (char === "<" || char === "(" || char === ")" || char === "{" || char === "}") return null;
-    // `]--output=x` is two words to PowerShell.
-    if (char === "]" && dialect === "powershell") return null;
-    // `#` starting a word opens a comment, and a quote inside it would hide
-    // the lines after it from this parser while the shell runs them.
-    if (char === "#" && (!wordStarted || (dialect === "powershell" && word.endsWith(",")))) return null;
-    if (char === "$") wordUnsafe = true;
-    if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
-    if ((char === "^" || char === "#") && /(^|[\\/=:])\.[^\\/]*$/.test(word)) wordUnsafe = true;
-    if (char === "#") wordHash = true;
-    if (char === ",") {
-      if (listIsCut() && (!wordStarted || !/^[^\s;|&]/.test(command[i + 1] ?? ""))) return null;
-      wordList = true;
-    }
-    word += char;
-    wordStarted = true;
-  }
-  if (quote) return null;
-  if (words.length === 0 && !wordStarted && !pendingRedirect) {
-    return segments.length > 0 ? segments : null;
-  }
-  if (!endSegment()) return null;
-  return segments;
-}
-
-/**
- * How `cmd.exe` may split a line: `'` quotes nothing, `^` goes away, and `;`
- * separates nothing. An agent that escapes the line's quotes (`\"`) ends them
- * early there, so no quote counts, and each word is judged on its own. Null
- * when the line writes a file, or may name a variable that `cmd.exe` replaces
- * (`%GITHUB_TOKEN%`, and also git's `%h%x09`).
- */
-function splitForCmd(command: string): Segment[] | null {
-  if (/%[^%\s:]+(:([~*][^%]*|[^%]*=[^%]*)?)?%|\^[\r\n]/.test(command)) return null;
-  const line = command.replace(/["'^]/g, "").replace(/;|[12]?>&[12](?=[\s&|;]|$)/g, " ");
-  if (/[<>]/.test(line)) return null;
-  return line.split(/[&|\r\n]+/).filter((part) => part.trim()).map((part) => {
-    const words: Segment = part.trim().split(/\s+/).map((text) => ({ text, unsafe: false }));
-    // The rest of a `cd` line is the folder's name.
-    return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") ? words.slice(0, 2) : words;
-  });
-}
-
-/** The CLI path variable in a shell's spelling: `$DAEX_CLI_PATH`, `${env:DAEX_CLI_PATH}` (and the `ADE_` names). */
-const CLI_PATH_VARIABLE = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH(\})?$`, "i");
-/** The CLI under its bin-dir variable: `$DAEX_CLI_BIN_DIR/daex.cmd` (either variable name, either command name). */
-const CLI_BIN_DIR_COMMAND = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_BIN_DIR(\})?[\\/]${ADE_CLI_NAME_SOURCE}(\.cmd|\.exe|\.ps1)?$`, "i");
-
-/**
- * The program a command's first word names, or null when this check cannot
- * trust it. A bare name (`ls`, `ade.cmd`) and ADE's own CLI variables
- * (`$DAEX_CLI_PATH`, `$ADE_CLI_PATH`) are trusted; any other path is not, since `./scripts/ls`
- * can do anything. `trustedPath` admits the absolute paths it matches (a
- * provider's `/bin/zsh -lc` wrapper).
- */
-function programName(word: Word | undefined, trustedPath?: RegExp): string | null {
-  if (!word) return null;
-  const raw = word.text;
-  if (CLI_PATH_VARIABLE.test(raw)) return "ade";
-  if (CLI_BIN_DIR_COMMAND.test(raw)) return "ade";
-  if (word.unsafe) return null;
-  if (/[\\/]/.test(raw) && !trustedPath?.test(raw)) return null;
-  const base = raw.split(/[\\/]/).pop() ?? raw;
-  const name = base.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
-  // `daex` and its alias `ade` are one CLI: both are judged, and matched in `programs`, as `ade`.
-  return (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(name) ? "ade" : name;
-}
-
-/**
- * Whether PowerShell may run something else for a line that starts with a
- * variable. `& $env:DAEX_CLI_PATH issue view` runs the CLI, but `$DAEX_CLI_PATH`
- * is a variable of the script, which a cmdlet before it can set. Without the
- * `&` the line is an expression: `$env:DAEX_CLI_PATH = node x.js` runs `node`.
- * Only a plain word after the variable is safe there, as a syntax error (the
- * line is for bash, `"$DAEX_CLI_PATH" linear issue`).
- */
-function powerShellMayRunOther(words: Segment): boolean {
-  const first = words[0]?.text ?? "";
-  if (!first.startsWith("$")) return false;
-  return words.called ? !/^\$\{?env:/i.test(first) : !/^[a-z]/i.test(words[1]?.text ?? "");
-}
 
 function adeCommandIsReadOnly(args: string[]): boolean {
   if (argvAlwaysShowsHelp(args)) return true;
@@ -943,65 +662,6 @@ function leavesFolder(place: string, options: ReadOnlyShellOptions): boolean {
   if (!/^(\/|[A-Za-z]:)/.test(name)) return false;
   if (options.cwd !== undefined) return !isPathInside(path.resolve(options.cwd, name), options.root ?? options.cwd);
   return name.replace(ADE_LANE_WORKTREE, "") === name;
-}
-
-/** Where a place is on disk, links and `..` followed as the system does, or null when nothing is there. */
-function realPlace(folder: string, place: string): string | null {
-  try {
-    return fs.realpathSync.native(path.isAbsolute(place) ? place : `${folder}${path.sep}${place}`);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The folders a place can be, seen from each of `folders`: as its text says,
- * where a link before a `..` leads, and below the home folder for a `~`, which
- * may be quoted. Null when a shell gives the place another meaning (`~+`,
- * `~name`, `C:name`, a mount of Git Bash) or there are too many to follow.
- */
-function foldersFrom(folders: string[], place: string): string[] | null {
-  if (/^(~|[A-Za-z]:)[^\\/]/.test(place) || folders.length > 16) return null;
-  let name = place;
-  if (path.sep === "\\" && place.startsWith("/")) {
-    const drive = /^\/([a-z])(\/.*)?$/i.exec(place);
-    if (!drive) return null;
-    name = `${drive[1]}:${drive[2] ?? "/"}`;
-  }
-  const named = folders.map((folder) => path.resolve(folder, name));
-  if (name.includes("..")) named.push(...folders.map((folder) => realPlace(folder, name)).filter((real) => real !== null));
-  if (name.startsWith("~")) named.push(path.join(os.homedir(), name.slice(1)));
-  return [...new Set(named)];
-}
-
-/** Every folder the next command can be in: a `cd` that fails leaves it in the one before, and a bare one goes home. */
-function foldersAfterCd(folders: string[], place = "~"): string[] | null {
-  const next = foldersFrom(folders, place);
-  return next && [...folders, ...next];
-}
-
-/**
- * Whether git, started in this folder, takes an ordinary folder of the project
- * for its repository. A project can hold `HEAD`, `objects/` and `refs/` with a
- * `config` that names a program, and even `git status` runs that program. Git
- * looks in the folder and each one above it, for a `.git` first.
- */
-function insideEmbeddedRepository(folder: string): boolean {
-  try {
-    let place = fs.realpathSync(folder);
-    for (;;) {
-      const has = (...names: string[]): fs.Stats | undefined => fs.lstatSync(path.join(place, ...names), { throwIfNoEntry: false });
-      if (has(".git")?.isFile() || has(".git", "HEAD")) return false;
-      const head = has("HEAD");
-      if (head && !head.isDirectory() && (has("objects") || has("commondir"))) return true;
-      const above = path.dirname(place);
-      if (above === place) return false;
-      place = above;
-    }
-  } catch (error) {
-    // Nothing runs in a folder that is not there.
-    return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
-  }
 }
 
 /**

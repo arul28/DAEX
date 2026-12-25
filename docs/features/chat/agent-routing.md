@@ -710,8 +710,19 @@ with `--` and without `--no-index`. Git needs both to exist, so in a known folde
 two operands pass when one of them is not on the disk. A caller that knows only
 where the chat's shell started (`startsIn`) also needs one operand that looks like
 a revision (`HEAD~1`, `main..dev`) and no `.`. No operand, `-C` or earlier `cd` may
-leave the folder. A caller that knows the command's folder (the ACP agents) also
-gets a `..` path judged from there. A `jq` or `gh --jq` filter that
+leave the folder.
+
+A lane's checkout is inside the data folder, so the folder a command runs in
+counts too. The Claude hooks, Pi, OpenCode, the ACP agents, and a Cursor call that
+names a folder know it (`cwd`). Copilot, Claude's `canUseTool` and other Cursor calls
+do not (`startsIn`). From inside the data folder a `..` path is refused, and so is a
+`cd` from the main checkout into a lane. `reachesPastItsText` then looks at the disk:
+it refuses a link that leads into the data folder, and a `cd`, `git -C` or start
+folder that git takes for a repository although it is an ordinary folder of the
+project (its `config` can name a program that `git status` runs). On Windows a
+path to another computer (`\\host\share`) is refused.
+
+A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are
 `/proc/<process>` and `gh auth status -t`. `find`, `rg`, `grep`, `uniq`, `sort`,
 `tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
@@ -722,7 +733,8 @@ programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
 plan/ask gets `shell` behind the read-only hook; Pi gets `bash` (and
 `powershell` on Windows) behind `withPiReadOnlyShell`; OpenCode and Copilot
-answer a plan's shell ask `once` when it reads; Grok, Kimi, Qwen, Devin and
+answer a plan's shell ask `once` when it reads, but not when a host policy says
+`ask` (on OpenCode, any host policy); Grok, Kimi, Qwen, Devin and
 Antigravity allow an `execute` request once when it reads. Droid and Muse keep
 their own read-only modes. On Windows DAEX does not know which shell runs a
 Cursor or OpenCode command, so it must read under PowerShell, a POSIX shell and
@@ -731,9 +743,13 @@ Cursor or OpenCode command, so it must read under PowerShell, a POSIX shell and
 run the outer line sees one call with the same words
 (`shellInvocationIsReadOnly`). Text that a shell or a program can split again is
 refused: a PowerShell word with a `"` inside, a comma list with quotes or spaces
-for a program (`a,"b --output=x"` is two arguments), `%NAME%` in `cmd.exe`, and
+for a program (`a,"b --output=x"` is two arguments), a word with `'`, `{`, `}` or a
+first `@` for a program that Git for Windows may bring (it reads its arguments
+again), `%NAME%` in `cmd.exe`, and
 `&`, `|`, `<`, `>`, `^`, `%` in the words of a `.cmd` file, which `daex` is on
-Windows.
+Windows. PowerShell also refuses a cmdlet option that stores its output in a
+variable, and a line that starts with a variable without `&`. `shellWords.ts`
+splits the line, `shellFolders.ts` looks at the disk.
 
 
 ## Model selection flow

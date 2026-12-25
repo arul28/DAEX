@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { shellCommandIsReadOnly, type ReadOnlyShellDialect, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
+import { shellCommandIsReadOnly, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
+import type { ReadOnlyShellDialect } from "./shellWords";
 
 /**
  * What ADE knows about one Claude tool call before it decides anything.
