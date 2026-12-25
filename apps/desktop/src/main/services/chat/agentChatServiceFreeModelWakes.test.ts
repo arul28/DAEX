@@ -42,35 +42,29 @@ describe("scheduled wakes on a DAEX Free Model", () => {
     return {
       service,
       sessionId: session.id,
-      restart: (stored: Partial<ChatScheduledWorkRecord>) => {
+      restart: (stored: Partial<ChatScheduledWorkRecord>, persisted: Record<string, unknown>) => {
+        service.forceDisposeAll();
+        writePersistedChatState(session.id, { ...readPersistedChatState(session.id), ...persisted });
         const state = scheduledWork.readState()!;
         scheduledWork = createScheduledWorkDb({ ...state, schedules: state.schedules.map((row) => ({ ...row, ...stored })) });
         return start();
       },
       cron: () => scheduledWork.readState()!.schedules.find((row) => row.id === item.id)!,
       pausedNotices: () => events.filter(({ event }) => event.type === "system_notice" && /wake-ups are paused/.test(event.message)),
+      messages: () => events.flatMap(({ event }) => event.type === "user_message"
+        ? [event.metadata?.hostContinuation?.reason ?? event.metadata?.scheduledWake?.kind ?? event.text]
+        : []),
       turns: () => events.filter(({ event }) => event.type === "status"),
     };
   };
 
   it.each([
-    ["wake an older build left armed", {}, { modelId: FREE_MODEL_ID }],
+    ["wake", {}],
     // Its check wakes only on news, so most of its runs start no turn.
-    ["wake with a check", { check: "echo same" }, { modelId: FREE_MODEL_ID }],
-    // The send itself moves the chat, after it allowed the wake on the backup.
-    ["wake that takes the chat back from its backup", {}, {
-      fallbackChain: { steps: [{ provider: "opencode", modelId: PAID_MODEL_ID }], end: "wait", returnWhenReset: true },
-      fallbackChainState: {
-        stepIndex: 0,
-        origin: { provider: "opencode", modelId: FREE_MODEL_ID, model: FREE_MODEL_ID },
-        returnAt: new Date(SCHEDULE_TEST_START).toISOString(),
-      },
-    }],
-  ])("stops a recurring %s there, after one notice and no turn", async (_label, stored, persisted) => {
+    ["wake with a check", { check: "echo same" }],
+  ])("stops a recurring %s an older build left armed there, after one notice and no turn", async (_label, stored) => {
     const chat = await setUp();
-    chat.service.forceDisposeAll();
-    writePersistedChatState(chat.sessionId, { ...readPersistedChatState(chat.sessionId), ...persisted });
-    const service = chat.restart(stored);
+    const service = chat.restart(stored, { modelId: FREE_MODEL_ID });
 
     await vi.advanceTimersByTimeAsync(3 * HOUR_MS);
 
@@ -85,6 +79,28 @@ describe("scheduled wakes on a DAEX Free Model", () => {
       .resolves.toMatchObject({ fired: false });
     await expect(service.createScheduledWork({ sessionId: chat.sessionId, delaySeconds: 60, prompt: "Again." }))
       .rejects.toThrow(/free models/i);
+    service.forceDisposeAll();
+  });
+
+  it("runs a wake on the backup of a free model, and leaves the way back to the person's message", async () => {
+    const chat = await setUp();
+    const service = chat.restart({}, {
+      fallbackChain: { steps: [{ provider: "opencode", modelId: PAID_MODEL_ID }], end: "wait", returnWhenReset: true },
+      fallbackChainState: {
+        stepIndex: 0,
+        origin: { provider: "opencode", modelId: FREE_MODEL_ID, model: FREE_MODEL_ID },
+        returnAt: new Date(SCHEDULE_TEST_START).toISOString(),
+      },
+    });
+
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    // Moved back by the wake, the chat refused it and every later one.
+    expect(chat.cron().status).toBe("scheduled");
+    expect(chat.turns()).not.toEqual([]);
+
+    await service.sendMessage({ sessionId: chat.sessionId, text: "I am back." });
+    expect((await service.getSessionSummary(chat.sessionId))?.modelId).toBe(FREE_MODEL_ID);
+    expect(chat.cron().status).toBe("paused");
     service.forceDisposeAll();
   });
 
@@ -104,6 +120,31 @@ describe("scheduled wakes on a DAEX Free Model", () => {
 
     await chat.service.updateSession({ sessionId: chat.sessionId, modelId: PAID_MODEL_ID });
     expect(chat.cron().status).toBe(afterSwitchBack);
+    chat.service.forceDisposeAll();
+  });
+
+  it("continues a limited task on the new model before a wake that came due in the meantime", async () => {
+    const chat = await setUp();
+    await chat.service.createScheduledWork({ sessionId: chat.sessionId, delaySeconds: 60, prompt: "Check CI." });
+    await chat.service.updateSession({ sessionId: chat.sessionId, modelId: FREE_MODEL_ID });
+    await chat.service.runSessionTurn({ sessionId: chat.sessionId, text: "Start OpenCode." });
+    const { client, publish } = mockState.openCodeServer!;
+    client.session.prompt.mockImplementationOnce(async ({ sessionID }: { sessionID: string }) => {
+      publish({ type: "session.execution.started", data: { sessionID } });
+      publish({
+        type: "session.execution.failed",
+        data: { sessionID, error: { type: "provider.go-limit", message: "OpenCode Go usage limit reached.", status: 429 } },
+      });
+      return {};
+    });
+    await chat.service.runSessionTurn({ sessionId: chat.sessionId, text: "Fix the bug." }).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    const before = chat.messages().length;
+
+    await chat.service.updateSession({ sessionId: chat.sessionId, modelId: PAID_MODEL_ID });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(chat.messages().slice(before)).toEqual(["usage_limit_move", "wakeup"]);
     chat.service.forceDisposeAll();
   });
 

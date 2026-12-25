@@ -1089,6 +1089,8 @@ export function buildRestartNote(args: {
   interruptedTurn: boolean;
   cancelled: readonly RestartCancelledWork[];
   cause?: RestartCause | null;
+  /** DAEX stops what the crash left of this chat's work (`stopsLeftoversOf`). */
+  leftoversStop?: boolean;
 }): string | null {
   if (!args.interruptedTurn && args.cancelled.length === 0) return null;
   const restarted = args.cause ? restartCauseShort(args.cause) : `${BRAND.NAME} restarted`;
@@ -1105,7 +1107,9 @@ export function buildRestartNote(args: {
     if (args.cancelled.length > RESTART_CANCELLED_WORK_LIMIT) {
       lines.push(`- and ${args.cancelled.length - RESTART_CANCELLED_WORK_LIMIT} more`);
     }
-    lines.push("Check what still runs, then start again whatever of it you still need.");
+    lines.push(args.leftoversStop
+      ? `${BRAND.NAME} stops what it finds of it within a minute of the restart. Wait for that, then start again whatever of it you still need.`
+      : "Check what still runs, then start again whatever of it you still need.");
   }
   return lines.join("\n");
 }

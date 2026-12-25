@@ -887,7 +887,7 @@ describe("createClaudeSubprocessReaper", () => {
     taskkill.capture = [];
     vi.useFakeTimers();
     try {
-      createClaudeSubprocessReaper({
+      const reaper = createClaudeSubprocessReaper({
         logger: createLogger(),
         platform: "win32",
         registryPath,
@@ -899,6 +899,12 @@ describe("createClaudeSubprocessReaper", () => {
       expect(taskkill.capture).toEqual([]);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(taskkill.capture.map((call) => call.args)).toEqual(killed);
+
+      // The chat's wakes wait for the end of it: its agent must not find a command that then stops.
+      expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(crashedPid != null);
+      for (const { done } of taskkill.capture) done(null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(false);
 
       // Kept for the brain that knows how its owner ended: another channel can start first.
       expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toHaveLength(crashedPid ? 0 : 1);

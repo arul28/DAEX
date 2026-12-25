@@ -826,7 +826,8 @@ still wait for the person's Resume. DAEX's own continues are not armed there:
 after a restart the hold is `free_model` (`restartResumeHold`), a usage limit
 shows no resume time, and a fallback chain that ends there stops. After a limit
 or a model move, the chat's own continue goes before an overdue wake
-(`shouldDefer`).
+(`shouldDefer`). A wake on the paid backup of a free model runs there; the
+person's next message takes the chat back.
 
 ### Schedule teardown
 
@@ -1364,8 +1365,9 @@ maximum context; the running thread's reported limit is authoritative. See
   children at shutdown, and the next start reaps what a crashed brain left. On
   Windows a brain crash ends Claude but not what Claude started, so 30 seconds
   after that start it also stops the dead Claude's own children, found by parent
-  pid and start time (`killOrphansOfDeadWindowsProcesses`). The chat continues
-  after that, so its agent never finds a command that DAEX is about to stop.
+  pid and start time (`killOrphansOfDeadWindowsProcesses`). The chat's wakes and
+  its continue wait for that (`stopsLeftoversOf`), and the note for its next turn
+  says that DAEX stops them.
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.

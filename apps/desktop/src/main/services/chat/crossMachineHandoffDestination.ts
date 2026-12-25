@@ -777,23 +777,28 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
     ].filter((line): line is string => line != null).join("\n\n");
   };
 
-  /** Recreates the chat's carried scheduled work (wakeups, crons, loops) on the chat here. */
+  /**
+   * Recreates the chat's carried scheduled work (wakeups, crons, loops) on the
+   * chat here. `reopens`: the chat comes back and is still locked, so its move
+   * away cancelled the rows that are cancelled here, and they start again. In
+   * any other case the person cancelled them.
+   */
   const recreateScheduledWork = async (
     capsule: AgentChatCrossMachineHandoffCapsule,
     destinationSessionId: string,
+    options?: { reopens: boolean },
   ): Promise<void> => {
     // Most single moves carry none; they must not depend on the scheduler.
     if (!capsule.scheduledWork?.length) return;
     const scheduler = await deps.scheduledWork();
     if (!scheduler) throw new Error("Scheduled work is not ready yet. Try the handoff again in a moment.");
-    // A chat that comes back finds the rows its move away cancelled here. A row
-    // that ran or finished since stays as it is when this step runs again.
-    const cancelledHere = new Set(scheduler.list(destinationSessionId)
-      .filter((schedule) => schedule.status === "cancelled").map((schedule) => schedule.id));
+    const cancelledByMove = new Set(options?.reopens
+      ? scheduler.list(destinationSessionId).filter((schedule) => schedule.status === "cancelled").map((schedule) => schedule.id)
+      : []);
     for (const [index, item] of capsule.scheduledWork.entries()) {
       const id = item.id?.trim() || crossMachineScheduledWorkId(capsule.handoffId, index);
       await scheduler.upsert({
-        ...(cancelledHere.has(id) ? { status: "scheduled", pausedFlag: false, ...(item.kind === "cron" ? { fireAt: undefined } : {}) } : {}),
+        ...(cancelledByMove.has(id) ? { status: "scheduled", pausedFlag: false, ...(item.kind === "cron" ? { fireAt: undefined } : {}) } : {}),
         id,
         sessionId: destinationSessionId,
         kind: item.kind,
@@ -1080,11 +1085,11 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
 
       if (!receiptStep("unlocked")) {
         const latestMove = deps.chat.readMove(address.sessionId);
-        if (
-          latestMove?.record.handoffId === address.arrivalHandoffId
+        const reopens = latestMove?.record.handoffId === address.arrivalHandoffId
           && latestMove.record.state === "continued"
-          && !latestMove.record.resumedHere
-        ) {
+          && !latestMove.record.resumedHere;
+        await recreateScheduledWork(capsule, address.sessionId, { reopens });
+        if (reopens) {
           deps.chat.writeMove(address.sessionId, {
             ...latestMove,
             record: {
@@ -1099,7 +1104,6 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
             },
           });
         }
-        await recreateScheduledWork(capsule, address.sessionId);
 
         const returnPrompt = capsule.mode === "brief"
           ? [

@@ -165,7 +165,7 @@ function createReaperSpy(): ClaudeSubprocessReaper {
     spawnClaudeCodeProcess: vi.fn(() => ({ pid: 4321 }) as any),
     liveRecords: vi.fn(() => []),
     recordsForSession: vi.fn(() => []),
-    continueAfterMs: () => 0,
+    stopsLeftoversOf: () => false,
     terminatedByAdeSince: vi.fn(() => false),
     stderrTail: () => null,
     watchOutput: () => () => undefined,

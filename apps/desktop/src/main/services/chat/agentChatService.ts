@@ -31246,7 +31246,7 @@ export function createAgentChatService(args: {
           kind: "wakeup",
           prompt: resume.prompt,
           reason: resume.reason,
-          fireAt: Math.max(createdAt, claudeSubprocessReaper.continueAfterMs(sessionId)),
+          fireAt: createdAt,
           createdAt,
           status: "scheduled",
           lateFlag: false,
@@ -31404,7 +31404,12 @@ export function createAgentChatService(args: {
       run: brainRestartCauseRun(),
       events: chatEvents,
     });
-    const note = buildRestartNote({ interruptedTurn: unsettled !== null, cancelled, cause: restartCause });
+    const note = buildRestartNote({
+      interruptedTurn: unsettled !== null,
+      cancelled,
+      cause: restartCause,
+      leftoversStop: claudeSubprocessReaper.stopsLeftoversOf(managed.session.id),
+    });
     // Merged, not replaced: a shutdown that ended this chat's agent process
     // may already have left a note naming work it stopped.
     if (note) managed.pendingRestartNote = mergePendingRestartNote(managed.pendingRestartNote, note);
@@ -86241,8 +86246,8 @@ export function createAgentChatService(args: {
     const capRoute = (): string => [managed.session.provider, managed.session.modelId ?? managed.session.model ?? "", managed.session.instanceId ?? ""].join("\u0000");
     let capCheckDue = false;
     // A scheduled wake that meets an ADE Free Model goes back to the scheduler,
-    // which pauses it, with no failed turn. Asked again before the turn: the chat
-    // can move onto one in the waits below (`maybeReturn`, the person).
+    // which pauses it, with no failed turn. Asked again before the turn: the person
+    // can pick one in the waits below.
     const refuseWakeOnFreeModel = (): void => {
       const blocked = args.metadata?.scheduledWake ? adeFreeModelBlockReason(managed, args.metadata) : null;
       if (blocked) throw new AdeExpectedError(blocked, "user");
@@ -86372,8 +86377,13 @@ export function createAgentChatService(args: {
     }
     // A chat on a fallback step whose left model's limit has reset, with
     // "return when reset" on, starts this turn on that model again (before
-    // the prepare reads the model).
-    if (!options?.preparedMessage && managed.session.fallbackChainState?.returnAt) {
+    // the prepare reads the model). An ADE Free Model takes no scheduled wake:
+    // one runs here, and the person's next message goes back.
+    if (
+      !options?.preparedMessage
+      && managed.session.fallbackChainState?.returnAt
+      && !(args.metadata?.scheduledWake && isAdeFreeModelId(managed.session.fallbackChainState.origin?.modelId))
+    ) {
       await chatFallbackChains.maybeReturn(managed);
     }
     // An account picked in Settings while the CTO was busy applies here, before the turn starts.
@@ -110770,6 +110780,10 @@ export function createAgentChatService(args: {
         || usageLimitMoveInFlight.has(schedule.sessionId)
         || (liveManaged && usageLimitReleaseKicks.has(liveManaged))
       ) return true;
+      // Else the agent finds a command that a crash left, and then loses it.
+      if (claudeSubprocessReaper.stopsLeftoversOf(schedule.sessionId)) {
+        return { reason: `${BRAND.NAME} is still stopping what a crash left running for this chat. Try again in a minute.` };
+      }
       return schedule.provider === "claude"
         && liveRuntime?.query != null
         && liveRuntime.busy;
