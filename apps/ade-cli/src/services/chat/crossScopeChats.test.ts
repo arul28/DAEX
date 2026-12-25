@@ -1389,9 +1389,7 @@ describe("cross-scope chat wakes", () => {
     const cancelled: Array<{ launchId: string; parentChatSessionId: string }> = [];
     const logger = { info: vi.fn(), warn: vi.fn() };
     const { service, stateDir } = setup({
-      callRemote: async () => {
-        throw new Error("machine unreachable");
-      },
+      callRemote: async () => { throw new Error("machine unreachable"); },
       cancelCloudLaunch: async (input) => {
         cancelled.push(input);
         if (input.launchId === "launch-err") throw new Error("cloud api offline");
@@ -1408,66 +1406,49 @@ describe("cross-scope chat wakes", () => {
       ["launch-peer", { machineKey: null, peer: true as const }],
     ] as const) {
       service.recordRemoteChild({
-        parentChatSessionId: "lead-del",
-        parentScope: { kind: "project", projectId: "project-b" },
-        childSessionId: id,
-        machineName: "DAEX Cloud",
-        cloud: true,
-        wakeToken: `tok-${id}`,
-        ...extra,
+        parentChatSessionId: "lead-del", parentScope: { kind: "project", projectId: "project-b" },
+        childSessionId: id, machineName: "DAEX Cloud", cloud: true, wakeToken: `tok-${id}`, ...extra,
       });
     }
     expect(service.countActiveRemoteChildren("lead-del")).toBe(4);
-
     service.router.deleteSubagentsElsewhere?.(["lead-del"]);
     await vi.waitFor(() => expect(cancelled).toHaveLength(4));
-    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
-      "cross_scope_chats.subagent_delete_failed",
-      expect.objectContaining({ step: "cloud_launch", error: "cloud api offline" }),
-    ));
-    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
-      "cross_scope_chats.subagent_delete_failed",
-      expect.objectContaining({ step: "other_machine", error: "machine unreachable" }),
-    ));
-    expect(logger.info).toHaveBeenCalledWith(
-      "cross_scope_chats.cloud_launch_cancelled",
-      expect.objectContaining({ launchId: "launch-ok" }),
-    );
-    expect(logger.info).not.toHaveBeenCalledWith(
-      "cross_scope_chats.cloud_launch_cancelled",
-      expect.objectContaining({ launchId: "launch-noop" }),
-    );
-    expect(logger.warn).toHaveBeenCalledWith(
-      "cross_scope_chats.cloud_launch_cancel_skipped",
-      expect.objectContaining({ launchId: "launch-noop", reason: "launch_not_found" }),
-    );
+    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith("cross_scope_chats.subagent_delete_failed", expect.objectContaining({ step: "cloud_launch", error: "cloud api offline" })));
+    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith("cross_scope_chats.subagent_delete_failed", expect.objectContaining({ step: "other_machine", error: "machine unreachable" })));
+    expect(logger.info).toHaveBeenCalledWith("cross_scope_chats.cloud_launch_cancelled", expect.objectContaining({ launchId: "launch-ok" }));
+    expect(logger.info).not.toHaveBeenCalledWith("cross_scope_chats.cloud_launch_cancelled", expect.objectContaining({ launchId: "launch-noop" }));
+    expect(logger.warn).toHaveBeenCalledWith("cross_scope_chats.cloud_launch_cancel_skipped", expect.objectContaining({ launchId: "launch-noop", reason: "launch_not_found" }));
     // Only the confirmed cancel (`launch-ok`) cleared `working`; failed/no-op cancels remain `working: true`.
     expect(service.countActiveRemoteChildren("lead-del")).toBe(3);
-    const reloaded = setup({ stateDir });
-    expect(reloaded.service.countActiveRemoteChildren("lead-del")).toBe(3);
+    expect(setup({ stateDir }).service.countActiveRemoteChildren("lead-del")).toBe(3);
   });
 
-  it("fails retryably on open-blocked or unbootable child scopes without dropping cards, and prunes cards on non-cascade delete", async () => {
-    const onDeleteParents = vi.fn();
-    const cancelCloudLaunch = vi.fn();
-    const logger = { info: vi.fn(), warn: vi.fn() };
+  it("fails retryably on indeterminate scopes (cards & completions) and tombstones pruned deleted parents against stale card opens", async () => {
+    const onDeleteParents = vi.fn(), cancelCloudLaunch = vi.fn(), logger = { info: vi.fn(), warn: vi.fn() };
     let blocked = true;
-    const { service, stateDir } = setup({
+    const { service } = setup({
       projects: [{ projectId: "project-b", rootPath: "/projects/b" }],
       isOpenBlocked: (id) => blocked && id === "project-b",
       scopeGet: async () => { throw new Error("disk busy"); },
-      onDeleteParents,
-      cancelCloudLaunch,
-      logger,
+      onDeleteParents, cancelCloudLaunch, logger,
     });
-    const req = { requestId: "req-b", itemId: "item-b", source: "claude", kind: "approval", blocking: true, canProceedWithoutAnswer: false } as never;
+    const req = { requestId: "req-b", itemId: "item-b", source: "claude", kind: "approval", blocking: true, canProceedWithoutAnswer: false, questions: [] } as never;
     rememberChildWakeToken("child-b", "tok-b");
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-keep", parentScope: { kind: "project", projectId: "project-b" },
+      childSessionId: "cloud-prov-1", machineKey: "mk-1", machineName: "DAEX Cloud", cloud: true, wakeToken: "tok-cloud-prov-1",
+    });
     service.router.mirrorChildPendingInput?.({
       kind: "open", parentSessionId: "lead-keep", childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-b",
       eventKind: "tool_call", description: "Approve?", request: req,
     });
+    const wake = {
+      childSessionId: "cloud-prov-1", childTitle: "Child", childProvider: "claude", spawnKind: "subagent" as const,
+      resultStatus: "completed" as const, wakeText: "done", spawnCompletion: { childSessionId: "cloud-prov-1", childTurnId: "t-1", status: "completed" as const },
+    };
     for (const nextBlocked of [true, false]) {
       blocked = nextBlocked;
+      expect(await service.acceptRemoteWake({ parentChatSessionId: "lead-keep", wakeToken: "tok-cloud-prov-1", wake })).toBe("failed");
       if (blocked) {
         expect(await service.acceptRemoteWake({
           wakeToken: "tok-b", cardAnswer: { childSessionId: "child-b", childItemId: "item-b", response: { decision: "accept" } },
@@ -1485,13 +1466,22 @@ describe("cross-scope chat wakes", () => {
 
     service.recordRemoteChild({
       parentChatSessionId: "lead-keep", parentScope: { kind: "project", projectId: "project-b" },
-      childSessionId: "cloud-prov-1", machineKey: null, machineName: "DAEX Cloud", cloud: true, wakeToken: "tok-cloud-prov-1",
+      childSessionId: "cloud-prov-2", machineKey: null, machineName: "DAEX Cloud", cloud: true, wakeToken: "tok-cloud-prov-2",
     });
     service.router.pruneMirroredCardsForDeletedParents?.(["lead-keep"]);
+    expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toEqual([]);
+    // Stale remote heartbeat and local cross-scope re-open must not revive activeMirroredCards.
+    expect(await service.acceptRemoteWake({
+      parentChatSessionId: "lead-keep", wakeToken: "tok-cloud-prov-1", fromMachineKey: "mk-1",
+      card: { kind: "open", childSessionId: "cloud-prov-1", childItemId: "item-hb", eventKind: "tool_call", description: "Approve?", request: req },
+    })).toBe("parent_gone");
+    service.router.mirrorChildPendingInput?.({
+      kind: "open", parentSessionId: "lead-keep", childSessionId: "child-b", childProjectRoot: "/projects/b", childItemId: "item-reopen",
+      eventKind: "tool_call", description: "Approve?", request: req,
+    });
     expect(service.router.collectExternalChildPendingInputs?.("lead-keep")).toEqual([]);
     expect(service.countActiveRemoteChildren("lead-keep")).toBe(1);
     expect(onDeleteParents).not.toHaveBeenCalled();
     expect(cancelCloudLaunch).not.toHaveBeenCalled();
-    void stateDir;
   });
 });

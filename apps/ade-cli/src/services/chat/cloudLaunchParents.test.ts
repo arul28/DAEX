@@ -69,7 +69,7 @@ function brain(name: string, chatId: string, deps: Partial<CrossScopeChatsDeps>)
     noteExternalParentUnreachable: vi.fn(),
     notifyRemoteChildSpawned: vi.fn(() => true),
   };
-  const runtime = { agentChatService: chat, sessionService: { get: () => ({}) } };
+  const runtime = { agentChatService: chat, sessionService: { get: (id: string) => (id === chatId ? {} : null) } };
   const stateDir = path.join(dir, name);
   const service = createCrossScopeChats({
     projectRegistry: { list: () => [{ projectId: name, rootPath: `/projects/${name}` }] },

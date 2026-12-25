@@ -813,6 +813,22 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     return at >= since;
   };
+  /** Parents whose mirrored cards were pruned on delete; stops stale heartbeats/re-opens from reviving `activeMirroredCards`. */
+  const MAX_DELETED_PARENTS = 1024;
+  const deletedParents = new Set<string>();
+  const recordDeletedParents = (parents: Iterable<string>): void => {
+    for (const id of parents) {
+      const trimmed = id.trim();
+      if (!trimmed) continue;
+      deletedParents.delete(trimmed);
+      deletedParents.add(trimmed);
+    }
+    while (deletedParents.size > MAX_DELETED_PARENTS) {
+      const oldest = deletedParents.keys().next().value;
+      if (oldest === undefined) break;
+      deletedParents.delete(oldest);
+    }
+  };
   const cardSender = deps.deliverRemoteCard
     ? createRemoteCardSender({
         send: deps.deliverRemoteCard,
@@ -990,7 +1006,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * open-blocked projects, or the discovered scope booted cleanly without the
    * row). Returns `undefined` when reachability is indeterminate (open-blocked
    * project or transient boot error) so callers (`resolveParentAfterCall` failing
-   * open, `acceptRemoteCardAnswer` returning `"failed"`, and
+   * open, `deliverLocally` and `acceptRemoteCardAnswer` returning `"failed"`, and
    * `respondToExternalChildPendingInput` throwing a retryable error) never
    * mistake an unbootable scope for a deleted chat.
    */
@@ -1097,6 +1113,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const record = rebound
       ? { ...asked, parentChatSessionId: rebound.to, parentScope: rebound.toScope, formerParents: [asked.parentChatSessionId] }
       : asked;
+    deletedParents.delete(record.parentChatSessionId.trim());
     remoteChildren = remoteChildren.filter((entry) =>
       entry.childSessionId !== record.childSessionId && at - entry.usedAt < REMOTE_CHILD_UNUSED_MS);
     remoteChildren.push({
@@ -1203,6 +1220,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       void pump();
     }
     let movedCards = 0;
+    deletedParents.delete(to);
     const oldParentScope = externalChatContext(from)?.scope ?? null;
     for (const [key, card] of [...activeMirroredCards]) {
       if (card.parentSessionId !== from) continue;
@@ -1329,10 +1347,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     hint: ExternalChatScope | null,
     childProjectRoot?: string,
   ): Promise<ExternalWakeDeliveryResult> => {
-    const located = await locateChat(parentSessionId, { boot: true, hint });
+    const located = await locateChatBootingIfFound(parentSessionId, hint);
     if (!located?.runtime.agentChatService) {
-      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot) ?? "parent_gone";
+      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot)
+        ?? (located === undefined ? "failed" : "parent_gone");
     }
+    deletedParents.delete(parentSessionId.trim());
     return await located.runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
   };
 
@@ -1554,6 +1574,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return "refused";
     }
     const parentSessionId = child.parentChatSessionId;
+    if (card.kind === "open" && deletedParents.has(parentSessionId)) {
+      const liveParent = await locateChat(parentSessionId, { boot: false, hint: child.parentScope });
+      if (!liveParent?.runtime.agentChatService) return "parent_gone";
+      deletedParents.delete(parentSessionId);
+    }
     bindFromReport(child, record.fromMachineKey);
     const key = mirroredCardKey(parentSessionId, card.childSessionId, card.childItemId);
     if (card.kind === "resolved") {
@@ -2341,6 +2366,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     new Set(parentSessionIds.map((id) => id.trim()).filter(Boolean));
 
   const pruneActiveMirroredCards = (parents: ReadonlySet<string>): void => {
+    recordDeletedParents(parents);
     for (const [key, card] of [...activeMirroredCards]) {
       if (parents.has(card.parentSessionId)) deleteMirroredCard(key);
     }
@@ -2463,6 +2489,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         if (machineKey && foreign.chatSessionId) cardSender?.push(event, { machineKey, parentChatSessionId: foreign.chatSessionId });
         return;
       }
+      const trimmedParentId = event.parentSessionId.trim();
+      if (event.kind === "open" && deletedParents.has(trimmedParentId)) return;
       const cardKey = mirroredCardKey(event.parentSessionId, event.childSessionId, event.childItemId);
       if (event.kind === "open") {
         const at = now();
@@ -2837,6 +2865,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       pendingAnsweredMirroredCards.clear();
       reboundParents.clear();
       cascadeDeletedParents.clear();
+      deletedParents.clear();
       cardSender?.clear();
     },
   };
