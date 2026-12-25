@@ -103,6 +103,12 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await box.pending()).toEqual([]);
     // Already back: there is nothing left to undo.
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
+    // Deleted twice, and a size change handed the first to the new computer: one undo takes back both.
+    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+    box.exec("update cloud_session_edits set machine_key = 'mk-2'");
+    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: ["main"] });
+    expect(await box.ids()).toEqual(["child", "grandchild", "main", "peer", "stray"]);
   });
 
   it("keeps a deleted chat hidden until its computer answers for that exact change, then removes its copies", async () => {
@@ -120,10 +126,14 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
     // The computer has read the delete: an undo is too late, and says so.
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
+    // A size change that left its old computer: the same delete waits there, unread.
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, updated_at) values ('user-1', 'mk-left', 'main', ?, ?)", NOW, NOW);
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: deleted!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
     expect([...box.r2.store.keys()].some((key) => /\/(main|child|grandchild)~/.test(key))).toBe(false);
+    // This computer deleted it, so an undo stays too late.
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
   });
 
   it("leaves a subagent of another project its own delete, which that project does when it next opens", async () => {
@@ -162,6 +172,16 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.call("POST", "/applied", { applied: [{ sessionId: "elsewhere", updatedAt: waiting!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
+
+    // An old computer that stayed after a size change has the same deletes to do. The first answer takes all the copies, by which it would tell.
+    const left = "select session_id, deleted_with, taken_at is not null as taken from cloud_session_edits where machine_key = 'mk-2' order by session_id";
+    for (const [machineKey, sessionId, parent] of [["mk-1", "main", null], ["mk-2", "main", null], ["mk-2", "elsewhere", "main"], ["mk-2", "open", "main"]] as const) {
+      box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, deleted_with, other_project, updated_at) values ('user-1', ?, ?, ?, ?, ?, ?)", machineKey, sessionId, NOW, parent, sessionId === "elsewhere" ? 1 : null, NOW);
+    }
+    await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: NOW }] });
+    expect((await box.env.DB.prepare(left).all()).results).toEqual([
+      { session_id: "elsewhere", deleted_with: null, taken: 0 }, { session_id: "main", deleted_with: null, taken: 1 }, { session_id: "open", deleted_with: "main", taken: 0 },
+    ]);
   });
 
   it("hides and removes the old computer's copies too when the chat's lane moved to a new one", async () => {
@@ -197,6 +217,8 @@ describe("changes to a chat whose cloud computer is not awake", () => {
        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       "inst2", "user-1", "mk-2", "New box", "container", 2, 4, 20, 1000, "running", NOW, NOW,
     );
+    // The new computer has a change of its own yet to do.
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-2', 'main', 1, ?)", NOW + 2000);
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
     const url = new URL("https://dir.test/cloud/chats/mk-1/main/move");
     const moved = await routeSavedChats(new Request(url, {
@@ -286,6 +308,8 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.save("peer", { workGroup: sleepy }, 5);
     expect(await peer()).toMatchObject({ workGroup: null });
     expect(await box.pending()).toMatchObject([{ sessionId: "peer", workGroup: null }]);
+    const words = async () => (await box.env.DB.prepare("select title_sealed from cloud_session_edits").first<{ title_sealed: string }>())!.title_sealed;
+    const ungrouped = await words();
     await answer({ workGroup: true });
     expect(await box.pending()).toEqual([]);
     await box.save("peer", {}, 6);
@@ -294,6 +318,9 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     // A name and a group from two devices both stay. An older computer did only the name: the group waits for its update.
     // The name lands after the group's request read the words that wait, and before it wrote them.
     await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "Older name" } });
+    // The same from two computers, put together after a size change.
+    box.exec("update cloud_session_edits set title_sealed = ?", `${ungrouped}\n${await words()}`);
+    expect(await box.pending()).toMatchObject([{ title: "Older name", workGroup: null }]);
     betweenReadAndWrite(box, () => box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } }));
     await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: other } });
     expect(await box.pending()).toMatchObject([{ title: "New name", workGroup: other }]);
@@ -382,19 +409,28 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
   it("deletes the saved copy itself when the computer is gone, and finishes a delete it never got to", async () => {
     const box = await sleepingComputer();
+    // A subagent on a second computer, which stays: its saved copy says where it lives, also for what it borrowed.
+    await box.save("helper", { parentChatId: "peer", spawnKind: "subagent" });
+    await box.save("aide", { parentChatId: "main", spawnKind: "subagent", laneId: "lane-aide" });
+    box.exec(
+      `insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+       values ('inst2', 'user-1', 'mk-2', 'Other box', 'container', 2, 4, 20, 1000, 'sleeping', ?, ?)`, NOW, NOW,
+    );
+    box.exec("update cloud_chat_copies set machine_key = 'mk-2', instance_id = 'inst2' where chat_id in ('helper', 'aide')");
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+    expect(await box.ids()).toEqual(["aide", "helper", "peer", "stray"]);
     box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst1'", NOW + 2 * DAY_MS);
     // A computer being replaced has its key back within a day of its deletion: nothing is final before that, however old the edit.
     expect(await finishOrphanedSessionEdits(box.env, NOW + 2 * DAY_MS + 1000)).toBe(0);
     expect(await finishOrphanedSessionEdits(box.env, NOW + 4 * DAY_MS)).toBe(1);
-    expect(await box.ids()).toEqual(["peer", "stray"]);
+    expect(await box.ids()).toEqual(["aide", "helper", "peer", "stray"]);
 
     // Nothing could bring this one back, so a client that didn't say so is refused.
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
-    expect(await box.ids()).toEqual(["peer", "stray"]);
+    expect(await box.ids()).toEqual(["aide", "helper", "peer", "stray"]);
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true, permanent: true } })).toMatchObject({ sessionIds: ["peer"] });
-    expect(await box.ids()).toEqual(["stray"]);
-    expect(box.r2.store.size).toBe(1);
+    expect(await box.ids()).toEqual(["aide", "helper", "stray"]);
+    expect(box.r2.store.size).toBe(3);
   });
 
   it("lists a chat from the main checkout under the computer's one lane, for that lane's filter too", async () => {

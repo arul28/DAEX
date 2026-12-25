@@ -65,6 +65,7 @@ import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integration
 import { routeCloudAlwaysAllow } from "./alwaysAllow";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
 import { routeSessionEdits } from "./sessionEdits";
+import { movePendingEditsStatements } from "./sessionEditRows";
 import { routeSessionCopies } from "./sessionCopies";
 import { routeGitSummaries } from "./gitSummaries";
 import { routeMentionSnapshots } from "./mentionSnapshots";
@@ -2734,6 +2735,26 @@ async function handleDelete(request: Request, env: CloudEnv, computer: ComputerR
 }
 
 /**
+ * An app's own size change can't delete the old computer, so both go on (`moveHere`, `cloudMachineCopy.ts`; a server's
+ * move does the same in `keepSource`). The app asks for that delete only once the new one has the files, so what
+ * clients changed meanwhile is the new one's to do.
+ */
+async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow): Promise<void> {
+  try {
+    const target = await env.DB.prepare(`
+      select machine_key from cloud_computers
+      where user_id = ? and moving_from = ? and deleted_at is null and mac_delete_after_save_at is null
+        and machine_key is not null and instance_id not like 'pending:%'
+      order by created_at desc limit 1
+    `).bind(computer.user_id, computer.instance_id).first<{ machine_key: string }>();
+    if (!target || !computer.machine_key || target.machine_key === computer.machine_key) return;
+    await env.DB.batch(movePendingEditsStatements(env, { userId: computer.user_id, fromMachineKey: computer.machine_key, toMachineKey: target.machine_key, fromStays: true }));
+  } catch (error) {
+    reportCloudFailure("cloud.left_computer_edits_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
  * `DELETE /cloud/instances/:id` once its body is read (`who`, `reason`,
  * `keepLane`, `onlyIfRestedAt`): the delete a person's Settings, a lane's
  * Delete and the server's own scout release (`botComputerRelease.ts`) all go
@@ -2869,6 +2890,7 @@ export async function deleteComputerAsAsked(
       waitsForMac = true;
       logCloud("cloud.mac_delete_after_save", { userId: computer.user_id, instanceId: computer.instance_id, reason });
     } else {
+      if (reason === "moved" && !providerDeleted) await handOverEditsOfLeftComputer(env, computer);
       throw error;
     }
   } finally {
@@ -3024,7 +3046,8 @@ async function buildInstancesPayload(
   const [personStopped, chatComputers] = await Promise.all([
     macsStoppedByPerson(env, [...rowById.values()]),
     borrowingChats.length
-      ? chatsOnLiveComputers(env, userId, borrowingChats).catch((error: unknown) => {
+      // Once more: a client that isn't told can't name what a delete takes along.
+      ? chatsOnLiveComputers(env, userId, borrowingChats).catch(() => chatsOnLiveComputers(env, userId, borrowingChats)).catch((error: unknown) => {
           reportCloudFailure("cloud.runner_chat_place_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
           return null;
         })

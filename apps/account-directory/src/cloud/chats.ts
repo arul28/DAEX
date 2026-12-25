@@ -42,7 +42,7 @@ import { deleteAllAccountPrProof } from "./prProof";
 import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, showPendingSettles, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatements, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, showPendingSettles, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -1012,13 +1012,13 @@ async function deleteObjectsUnder(bucket: R2Bucket, prefix: string): Promise<num
  * their own that no list shows (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`). Only once
  * the account has no copy of the chat: a move that ran meanwhile keeps both.
  */
-async function deleteOrphanedSubagentCopies(env: CloudEnv, userId: string, parentChatId: string): Promise<void> {
+async function deleteOrphanedSubagentCopies(env: CloudEnv, userId: string, parentChatId: string, allowMissingBucket?: boolean): Promise<void> {
   const rows = await env.DB.prepare(`
     select machine_key, chat_id from cloud_chat_copies
     where user_id = ? and parent_chat_id = ? and spawn_kind = ?
       and not exists (select 1 from cloud_chat_copies where user_id = ? and chat_id = ?)
   `).bind(userId, parentChatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, userId, parentChatId).all<{ machine_key: string; chat_id: string }>();
-  for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false });
+  for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false, allowMissingBucket });
 }
 
 /**
@@ -1041,7 +1041,7 @@ export async function deleteSavedChat(
     ?? (options.followMove === false ? null : await movedRow(env, userId, namedMachineKey, chatId));
   if (!row) {
     // Deleted already; a delete that failed part way leaves its subagents' transcripts to this one.
-    if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
+    if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId, options.allowMissingBucket);
     return false;
   }
   const machineKey = row.machine_key;
@@ -1069,7 +1069,7 @@ export async function deleteSavedChat(
   await deleteCapsule(env, userId, machineKey, chatId);
   if (row.forked_from_machine_key && row.forked_from_machine_key !== machineKey) await deleteCapsule(env, userId, row.forked_from_machine_key, chatId);
   await sweep(env, [{ key: row.r2_key, exact: false }]);
-  if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
+  if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId, options.allowMissingBucket);
   logCloud("cloud.chat_deleted", { userId, machineKey, chatId });
   return true;
 }
@@ -1149,10 +1149,10 @@ async function handleMove(request: Request, env: CloudEnv, userId: string, machi
     ),
     moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId, instanceId: targetInstanceId, now }),
     // Only a cloud computer reads them.
-    ...(targetInstanceId ? [movePendingEditsStatement(env, {
+    ...(targetInstanceId ? movePendingEditsStatements(env, {
       userId, fromMachineKey: machineKey, toMachineKey, sessionId: chatId,
       onlyIf: { sql: "exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ? and forked_from_machine_key = ?)", binds: [userId, toMachineKey, chatId, machineKey] },
-    })] : []),
+    }) : []),
   ]);
   if ((moved[0]?.meta?.changes ?? 0) !== 1) return notFound();
   // Used now. A caller that keeps it reads it from the key the row moved from (`forkedFrom`) until its restore succeeds.
@@ -1203,8 +1203,9 @@ export async function deleteSavedChatsForLane(
  * Deletes every saved chat, CLI/shell copy, fork capsule, Git summary and queued
  * message saved under one deleted computer's `machineKey` (`@` menus are owned
  * separately by `deleteMenusWithComputer`). With `workedAfter` (another
- * computer took its place then), only what had work there later, and the
- * changes it never read: the rest went along.
+ * computer took its place then), only what had work there later: the rest went
+ * along. A change it never read goes with its session's copy; one whose copy
+ * stays has nobody to do it, and the tick ends it (`finishOrphanedSessionEdits`).
  */
 export async function deleteSavedDataForMachine(
   env: CloudEnv,
@@ -1221,13 +1222,17 @@ export async function deleteSavedDataForMachine(
         if (await deleteSavedChat(env, userId, machineKey, row.chat_id, { followMove: false, keepOwnMenus: true, allowMissingBucket: true })) {
           deleted += 1;
         }
-        if (workedAfter != null) await deleteOrphanedSubagentCopies(env, userId, row.chat_id);
+        if (workedAfter != null) await deleteOrphanedSubagentCopies(env, userId, row.chat_id, true);
       }
       return deleted;
     },
   );
   await deleteSessionCopiesForMachine(env, userId, machineKey, workedAfter);
-  const editsGone = env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey);
+  const editsGone = env.DB.prepare(`
+    delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?2
+      and not exists (select 1 from cloud_chat_copies k where k.user_id = ?1 and k.machine_key = ?2 and k.chat_id = coalesce(e.deleted_with, e.session_id))
+      and not exists (select 1 from cloud_session_copies k where k.user_id = ?1 and k.machine_key = ?2 and k.session_id = coalesce(e.deleted_with, e.session_id))
+  `).bind(userId, machineKey);
   if (workedAfter != null) {
     await editsGone.run();
     return removed;

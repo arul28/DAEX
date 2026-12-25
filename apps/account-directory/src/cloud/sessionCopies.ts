@@ -23,7 +23,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, type CloudEnv, type ComputerRow } from "./store";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload, type SweepTarget } from "./storageSweeps";
 import { readBoundedBytes } from "../sinkUtils";
-import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatements, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * CLI-session and shell copies (README, "ADE without a computer"). A cloud
@@ -591,13 +591,13 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
       const targetStillHere = stillAt(toMachineKey, target.r2_key);
       const both = { sql: `${sourceStillHere.sql} and ${targetStillHere.sql}`, binds: [...sourceStillHere.binds, ...targetStillHere.binds] };
       const results = await env.DB.batch([
-        movePendingEditsStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf: both }),
+        ...movePendingEditsStatements(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf: both }),
         moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId: sessionId, instanceId: computer.instance_id, now, onlyIf: both }),
         sweepStatement(env, userId, objectOf(source.r2_key), now, both),
         env.DB.prepare(`delete from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${targetStillHere.sql}`)
           .bind(userId, machineKey, sessionId, source.r2_key, ...targetStillHere.binds),
       ]);
-      if ((results[3]?.meta?.changes ?? 0) !== 1) continue;
+      if ((results.at(-1)?.meta?.changes ?? 0) !== 1) continue;
       await sweep(env, [objectOf(source.r2_key)]);
       return done(true);
     }
@@ -631,7 +631,7 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
       `).bind(userId, toMachineKey, sessionId, computer.instance_id, source.project_key, source.lane_id, source.kind, source.parent_chat_id, resealed, staged,
         source.bytes, source.line_count, source.last_activity_at, now, ...sourceStillHere.binds, userId, toMachineKey, sessionId, ...stagedUnclaimed.binds),
       moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId: sessionId, instanceId: computer.instance_id, now, onlyIf: insertedHere }),
-      movePendingEditsStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf: insertedHere }),
+      ...movePendingEditsStatements(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf: insertedHere }),
       sweepStatement(env, userId, objectOf(source.r2_key), now, insertedHere),
       env.DB.prepare(`delete from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${insertedHere.sql}`)
         .bind(userId, machineKey, sessionId, source.r2_key, ...insertedHere.binds),

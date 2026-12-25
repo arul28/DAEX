@@ -1602,16 +1602,65 @@ export const serverMoveToSql = (job: string, target: string): string =>
  * The live computers that took the place of computer `?2` of account `?1`, through every size change since
  * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along.
  */
-export const REPLACED_BY_SQL = `(
+const REPLACED_BY_SQL = `(
   with recursive took(instance_id, moved_at) as (
     select target_instance_id, created_at from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
     union
     select m.target_instance_id, min(m.created_at, took.moved_at) from took
     join cloud_computer_moves m on m.source_instance_id = took.instance_id and m.user_id = ?1
   )
-  select t.instance_id, t.machine_key, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
+  select t.instance_id, t.machine_key, t.created_at, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
   where t.user_id = ?1 and t.deleted_at is null and t.mac_delete_after_save_at is null
 )`;
+
+/** When a live computer took this one's place in a size change, if any did: it has the chats at rest by then, and may have saved none of them yet. */
+export async function replacedAt(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id">): Promise<number | null> {
+  return (await env.DB.prepare(`select max(moved_at) as at from ${REPLACED_BY_SQL}`)
+    .bind(computer.user_id, computer.instance_id).first<{ at: number | null }>())?.at ?? null;
+}
+
+const EDIT_WORDS = ["pinned", "snoozed_until", "settled_at"];
+const EDIT_DELETED_WITH = ["deleted_with", "other_project"];
+
+/**
+ * Puts the edits that `from` reads (`cloud_session_edits e …`) under the machine key `to`, together with what already
+ * waits there for the same session: of each word the newer one stands, and a delete stands (an undo leaves none
+ * waiting, `takeBackDelete`), as a delete of its own when either is, and read when either was. Sealed words can't be read here: both stay, the
+ * newer first (`openEditText`). The time moves on, so a computer that read the row before does not end what came in since.
+ */
+export const handOverEditsSql = (to: string, from: string): string => {
+  const columns = ["title_sealed", ...EDIT_WORDS, ...EDIT_DELETED_WITH, "taken_at", "deleted_at", "updated_at"];
+  const newer = "excluded.updated_at > updated_at";
+  return `
+    insert into cloud_session_edits (user_id, machine_key, session_id, ${columns.join(", ")})
+    select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from}
+    on conflict (user_id, machine_key, session_id) do update set
+      title_sealed = case when title_sealed is null or excluded.title_sealed is null then coalesce(title_sealed, excluded.title_sealed)
+        when ${newer} then excluded.title_sealed || char(10) || title_sealed else title_sealed || char(10) || excluded.title_sealed end,
+      ${EDIT_WORDS.map((name) => `${name} = case when ${newer} then coalesce(excluded.${name}, ${name}) else coalesce(${name}, excluded.${name}) end`).join(",\n      ")},
+      ${EDIT_DELETED_WITH.map((name) => `${name} = case when deleted_at is null or (excluded.deleted_at is not null and excluded.deleted_with is null) then excluded.${name} else ${name} end`).join(",\n      ")},
+      taken_at = case when deleted_at is null then excluded.taken_at when excluded.deleted_at is null then taken_at else coalesce(taken_at, excluded.taken_at) end,
+      deleted_at = coalesce(deleted_at, excluded.deleted_at),
+      updated_at = max(updated_at + 1, excluded.updated_at)`;
+};
+
+/**
+ * What clients did to the sessions of a computer that closes, and it never read, is the one's to do that took its
+ * place, and a delete can still be taken back there. By the link, as a change that ended with both computers has no
+ * mark left; a session with later work here never went along, nor did what was deleted with it.
+ */
+function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key">): D1PreparedStatement[] {
+  if (!computer.machine_key) return [];
+  const taker = `(select machine_key, moved_at from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc, created_at desc limit 1) m`;
+  const laterWork = (table: string, id: string) => `exists (select 1 from ${table} k where k.user_id = ?1 and k.machine_key = ?3
+    and k.${id} = coalesce(e.deleted_with, e.session_id) and k.last_activity_at > m.moved_at)`;
+  // The same key on both: they are under it already.
+  const wentAlong = `m.machine_key <> ?3 and not ${laterWork("cloud_chat_copies", "chat_id")} and not ${laterWork("cloud_session_copies", "session_id")}`;
+  return [
+    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and ${wentAlong}`),
+    `delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?3 and exists (select 1 from ${taker} where ${wentAlong})`,
+  ].map((sql) => env.DB.prepare(sql).bind(computer.user_id, computer.instance_id, computer.machine_key));
+}
 
 /**
  * The log entry and the closed row for a computer that's gone. A row marked to
@@ -1637,25 +1686,13 @@ export function closedComputerStatements(
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
     // Which computer took its place, for a size change it was in, whoever closes it: a close after a crash (the tick
     // finding the computer gone) says so too. Not before: until its files are copied, the new computer holds none of
-    // its chats, and may never.
+    // its chats, and may never. A reservation (`pending:`) is no computer yet.
     ...(args.reason === "account_deleted" ? [] : [env.DB.prepare(`
       insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
       select t.moving_from, t.instance_id, t.user_id, ? from cloud_computers t where t.user_id = ? and t.moving_from = ? and t.deleted_at is null
-        and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
+        and t.instance_id not like 'pending:%' and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
     `).bind(now, computer.user_id, computer.instance_id),
-    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back
-    // there. By the link, as a change that ended with both computers has no mark left; a session with later work here
-    // never went along, nor did what was deleted with it.
-    env.DB.prepare(`
-      update or ignore cloud_session_edits set machine_key = m.machine_key from (
-        select machine_key, moved_at from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc limit 1
-      ) m
-      where cloud_session_edits.user_id = ?1 and cloud_session_edits.machine_key = ?3
-        and not exists (select 1 from cloud_chat_copies k where k.user_id = ?1 and k.machine_key = ?3
-          and k.chat_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
-        and not exists (select 1 from cloud_session_copies k where k.user_id = ?1 and k.machine_key = ?3
-          and k.session_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
-    `).bind(computer.user_id, computer.instance_id, computer.machine_key ?? "")]),
+    ...handOverEditsStatements(env, computer)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
