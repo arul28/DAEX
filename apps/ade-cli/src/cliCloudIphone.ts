@@ -98,6 +98,46 @@ const VALUE_FLAGS = [
 type ValueFlag = (typeof VALUE_FLAGS)[number];
 const VALUE_FLAG_SET: ReadonlySet<string> = new Set(VALUE_FLAGS);
 
+/** How `tap` and `tap-element` name an element here, every spelling a Mac takes. One of them, once: a step matches one thing. */
+const TAP_TEXT_FLAGS: readonly string[] = ["--text", "--text-match", "--contains"];
+const TAP_ELEMENT_FLAGS: readonly string[] = ["--label", "--id", "--identifier", "--accessibility-id", ...TAP_TEXT_FLAGS];
+/** What only a Mac's simulator can pick by: refused by name, never dropped. */
+const TAP_MAC_FLAGS: readonly string[] = ["--ref", "--element-ref", "--role", "--index", "--nth", "--udid"];
+const TAP_HOLD_FLAGS: readonly string[] = ["--hold-ms", "--hold", "--long-press-ms"];
+/**
+ * Every flag of a tap that takes a value, so a missing one is an error and a
+ * number after one is never a coordinate. Only for a tap: `--text` is no such
+ * flag elsewhere (`type --text hello` types the word).
+ */
+const TAP_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  ...VALUE_FLAGS, ...TAP_ELEMENT_FLAGS, ...TAP_MAC_FLAGS, ...TAP_HOLD_FLAGS, "--count", "--session", "--session-id",
+]);
+const TAP_VERBS: ReadonlySet<string> = new Set(["tap", "tap-element"]);
+
+/** A tap's words, with each value flag's value checked and a bare `--text` (the output switch) taken out. */
+function tapTokens(verb: string, tokens: readonly string[]): string[] {
+  const kept: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token === "--") return [...kept, ...tokens.slice(index)];
+    const [, inlineName, inlineValue] = /^(--[^=]+)=(.*)$/s.exec(token) ?? [];
+    const name = inlineName ?? token;
+    if (!TAP_VALUE_FLAGS.has(name)) {
+      kept.push(token);
+      continue;
+    }
+    const value = inlineValue ?? tokens[index + 1];
+    // A value that starts with `--` is the next flag, unless it was joined with `=`.
+    if (!value?.trim() || (inlineName === undefined && value.startsWith("--"))) {
+      if (token === "--text") continue;
+      throw new CliUsageError(`daex apple ${verb}: ${name} needs a value.`);
+    }
+    kept.push(`${name}=${value}`);
+    if (inlineName === undefined) index += 1;
+  }
+  return kept;
+}
+
 const flag = (args: Args, name: ValueFlag): string | null => {
   const value = args.flags.get(name);
   return typeof value === "string" ? value : null;
@@ -120,7 +160,7 @@ function target(args: Args, verb: string): string {
 
 function point(args: Args, verb: string): string {
   const named = args.flags.has("--x") || args.flags.has("--y");
-  const words = named ? [flag(args, "--x"), flag(args, "--y")].filter((value) => value?.trim()) : args.words;
+  const words = (named ? [flag(args, "--x"), flag(args, "--y")] : args.words).filter((value) => value?.trim());
   const [x, y] = words.map(Number);
   if (words.length < 2 || (named && args.words.length) || !Number.isFinite(x) || !Number.isFinite(y)) throw new CliUsageError(`daex apple ${verb} <x> <y> (points, as snapshot prints them).`);
   return `@${x},${y}`;
@@ -331,9 +371,34 @@ function installAppCall(args: Args, app: string): Call {
   };
 }
 
-function tapElementCall(args: Args, verb: string): Call {
-  const hold = Number(flag(args, "--hold-ms"));
-  return act([Number.isFinite(hold) && hold > 0 ? `hold ${target(args, verb)} ${Math.min(10, Math.max(0.1, hold / 1000))}` : `tap ${target(args, verb)}`], "tap");
+/** `tap` (a point or an element) and `tap-element` (an element, whose label can be bare words). */
+function tapCall(args: Args, verb: string): Call {
+  const where = `daex apple ${verb} on the ${BRAND.CLOUD_NAME} iPhone`;
+  const given = (names: readonly string[]): string[] => names.filter((name) => args.flags.has(name));
+  const macOnly = given(TAP_MAC_FLAGS);
+  if (macOnly.length) {
+    throw new CliUsageError(`${where} can't use ${macOnly.join(" or ")} (a Mac simulator's). Name the element with --label "<text>", --id <accessibility id> or --text "<part of its text>", or tap a point.`);
+  }
+  const count = args.flags.get("--count");
+  if (count !== undefined && Number(count) !== 1) throw new CliUsageError(`${where} taps once: --count ${String(count)} works on a Mac simulator only.`);
+
+  const named = given(TAP_ELEMENT_FLAGS);
+  if (named.length > 1) throw new CliUsageError(`${where} finds an element by one thing: pass only one of ${named.join(", ")}.`);
+  let at: string;
+  if (named.length || verb !== "tap") {
+    if (named.length && (args.words.length || args.flags.has("--x") || args.flags.has("--y"))) {
+      throw new CliUsageError(`${where} takes a point (<x> <y>, or --x and --y) or an element (--label "<text>", --id <accessibility id> or --text "<part of its text>"), not both.`);
+    }
+    at = named.length && TAP_TEXT_FLAGS.includes(named[0]!) ? quoted(String(args.flags.get(named[0]!))) : target(args, verb);
+  } else {
+    if (args.words.length > 2) throw new CliUsageError(`${where} takes one point, <x> <y>, not ${args.words.join(" ")}.`);
+    at = point(args, verb);
+  }
+
+  const holdFlag = given(TAP_HOLD_FLAGS)[0];
+  const hold = holdFlag ? Number(args.flags.get(holdFlag)) : 0;
+  if (!Number.isFinite(hold) || hold < 0) throw new CliUsageError(`daex apple ${verb}: ${holdFlag} takes milliseconds.`);
+  return act([hold > 0 ? `hold ${at} ${Math.min(10, Math.max(0.1, hold / 1000))}` : `tap ${at}`], "tap");
 }
 
 function swipeCall(args: Args, verb: string): Call {
@@ -511,15 +576,8 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   look: readScreenCall,
   // Which app is in front: the screen text's first line names it.
   foreground: () => ({ action: "look", args: {}, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "the app in front", format: foregroundText }),
-  "tap-element": tapElementCall,
-  tap: (args, verb) => {
-    const element = ["--label", "--id", "--identifier", "--accessibility-id"].some((name) => args.flags.has(name));
-    if (!element) return act([`tap ${point(args, verb)}`], "tap");
-    if (args.words.length || args.flags.has("--x") || args.flags.has("--y")) {
-      throw new CliUsageError(`daex apple tap on the ${BRAND.CLOUD_NAME} iPhone takes a point (<x> <y>, or --x and --y) or an element (--label "<text>" or --id <accessibility id>), not both.`);
-    }
-    return tapElementCall(args, verb);
-  },
+  "tap-element": tapCall,
+  tap: tapCall,
   "long-press": (args, verb) => {
     const ms = Number(flag(args, "--duration-ms") ?? 1000);
     return act([`hold ${point(args, verb)} ${Math.min(10, Math.max(0.1, (Number.isFinite(ms) ? ms : 1000) / 1000))}`], "long press");
@@ -930,7 +988,7 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
       helpTopic: "expo",
     });
   }
-  const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
+  const parsedArgs = TAP_VERBS.has(verb) ? readArgs(tapTokens(verb, tokens), TAP_VALUE_FLAGS, root) : readArgs(tokens, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
   if (slot && SLOT_ACTIONS.has(call.action)) {

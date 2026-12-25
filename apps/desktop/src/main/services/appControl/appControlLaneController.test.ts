@@ -1,4 +1,6 @@
+import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { scrollProbeAnswer, scrollProbeSource, type ScrollProbePhase } from "../builtInBrowser/webInput";
 import { createAppControlAgentActions, type AppControlAgentActionDeps } from "./appControlAgentActions";
 import { createAppControlLaneController, type AppControlLaneControllerContext } from "./appControlLaneController";
 
@@ -97,17 +99,44 @@ describe("an agent's scroll", () => {
 
   it("scrolls the page itself, once, when the wheel moved nothing", async () => {
     const { log, scroll } = page({ takesWheel: false });
-    await scroll({ deltaY: 600 });
+    expect((await scroll({ deltaY: 600 })).effect).toEqual({ status: "observed", reason: "div#feed scrolled 600 px down" });
     expect(log).toEqual(["begin", "mouseWheel 500,350 by 0,600", "script", "end"]);
   });
 
-  it("turns the wheel over a named element, and refuses a covered one or half a point before any input", async () => {
+  it.each([[true, 0], [false, 600]])("when the page canceled the wheel: %s, the container around it moves %i px", (canceled, movedY) => {
+    const listeners = new Set<(event: object) => void>();
+    const sidebar = {
+      tagName: "DIV", id: "side", className: "", isConnected: true, parentElement: null,
+      scrollTop: 0, scrollLeft: 0, clientHeight: 100, clientWidth: 100, scrollHeight: 900, scrollWidth: 100,
+      scrollBy({ top }: { top: number }) { this.scrollTop += top; },
+    };
+    const context = vm.createContext({
+      document: { scrollingElement: {}, elementFromPoint: () => sidebar },
+      getComputedStyle: () => ({ overflowY: "auto", overflowX: "hidden" }),
+      addEventListener: (_type: string, listener: (event: object) => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: object) => void) => listeners.delete(listener),
+    });
+    const probe = (phase: ScrollProbePhase) =>
+      scrollProbeAnswer(vm.runInContext(scrollProbeSource(phase, { id: "s-1", x: 5, y: 5, dx: 0, dy: 600 }), context));
+    expect(probe("begin")).toMatchObject({ found: true });
+    // The capture listener sees the wheel before the page's own handler cancels it.
+    const wheel = { defaultPrevented: false };
+    for (const listener of listeners) listener(wheel);
+    wheel.defaultPrevented = canceled;
+    expect(probe("script")).toMatchObject({ found: true, movedY });
+    probe("end");
+    expect(listeners.size).toBe(0);
+  });
+
+  it("turns the wheel over a named element, and refuses a covered or unclear target or an endless scroll before any input", async () => {
     const open = page();
     await open.scroll({ deltaY: 600, selector: "#feed" });
     expect(open.log).toContain("mouseWheel 250,400 by 0,600");
     const covered = page({ reachable: false });
     await expect(covered.scroll({ deltaY: 600, selector: "#feed" })).rejects.toThrow(/covered by div\.modal/);
     await expect(covered.scroll({ deltaY: 600, x: 5 })).rejects.toThrow(/both x and y/);
+    await expect(covered.scroll({ deltaY: 600, x: 5, y: 5, selector: "#feed" })).rejects.toThrow(/not both/);
+    await expect(covered.scroll({ deltaY: -100_001 })).rejects.toThrow(/at most 100000 px/);
     expect(covered.log).toEqual([]);
   });
 });

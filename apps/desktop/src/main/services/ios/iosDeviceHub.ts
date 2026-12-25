@@ -98,6 +98,8 @@ export class IosDeviceOwnedByOtherSessionError extends Error {
 }
 
 const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
+/** How long a relaunch asks for the pid it is about to replace. */
+const PREVIOUS_PID_TIMEOUT_MS = 1_500;
 const MAX_WAIT_TIMEOUT_MS = 60_000;
 const WAIT_POLL_INTERVAL_MS = 350;
 const PROOF_LOG_ROW_DEFAULT = 50;
@@ -1369,7 +1371,10 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       // `launch` anyway.
       if (!args.bundleId?.trim()) throw new Error("A relaunch needs a bundle id.");
       const launchArguments = normalizeLaunchArguments(args.arguments);
-      const previousPid = deps.waitForForeground ? (await tools.getAppState(udid, args.bundleId)).pid : null;
+      // Only a hint for the wait below, so a slow simulator costs it a moment, never the relaunch.
+      const previousPid = deps.waitForForeground
+        ? await tools.getAppState(udid, args.bundleId, PREVIOUS_PID_TIMEOUT_MS).then((state) => state.pid, () => null)
+        : null;
       await tools.terminateApp(udid, args.bundleId).catch(() => {
         // Terminating an app that is not running is not a failure; the launch
         // below is what the caller actually asked for.

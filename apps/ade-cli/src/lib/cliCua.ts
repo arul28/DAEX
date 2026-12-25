@@ -1,6 +1,7 @@
 import { proofCallerRootArgs } from "./cliRequest";
 import { parseCoordinatePair, parseDragPath } from "./cliDragPath";
 import type { DeviceKind } from "../../../desktop/src/shared/types/deviceSources";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../desktop/src/shared/types/appControl";
 
 import {
   asString, browserTargetLine, deviceNoticeLines, isRecord, formatAppControlAction, formatAppControlObservation,
@@ -771,9 +772,13 @@ export function localCuaCall(argv: readonly string[], laneId: string, chatSessio
       const y = parseNumFlag(rest, ["--y"]);
       if ([dy, dx, down, up, right, left, x, y].some((v) => v === null)) return null;
       if ((x == null) !== (y == null) || rest.length) return null;
+      // The full CLI words each refusal: two opposite directions, a point and an element, an endless scroll.
+      if ((down != null && up != null) || (right != null && left != null)) return null;
       const deltaX = dx ?? (right != null ? Math.abs(right) : left != null ? -Math.abs(left) : 0);
       const deltaY = dy ?? (down != null ? Math.abs(down) : up != null ? -Math.abs(up) : 0);
       if (deltaX === 0 && deltaY === 0) return null;
+      if (!isBrowser && ((x != null && Object.keys(target.target).length > 0)
+        || Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_SCROLL_MAX_PX)) return null;
       return emit(isBrowser ? "scroll" : "agentScroll", {
         ...commonAction,
         ...target.target,

@@ -3508,7 +3508,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // `fill-element` reads its field back itself, a better check than focus.
         typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, ...stayIn(runtime) }, { checkFocus: false, secure, clear }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
-        waitForForeground: (deviceUdid, bundleId, pids) => waitForLaunchForeground(deviceUdid, bundleId, pids),
+        waitForForeground: (deviceUdid, bundleId, pids) => waitForLaunchForeground(deviceUdid, bundleId, { ...pids, timeoutMs: 1_000 }),
         bootDevice: (device) => ensureDeviceBooted(device, runtime.laneId),
         powerOffDevice: (deviceUdid) => power.powerOffDevice(deviceUdid, "hub-power"),
         resolveBuildRoot: (scope) => resolveScopedRootForSession(scope, runtime),
@@ -6403,7 +6403,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const waitForLaunchForeground = async (
     udid: string,
     bundleId: string,
-    { timeoutMs = 2_000, ...pids }: { expectedPid?: number | null; previousPid?: number | null; timeoutMs?: number } = {},
+    { timeoutMs, ...pids }: { expectedPid?: number | null; previousPid?: number | null; timeoutMs: number },
   ) => {
     if (!helperToolInfo().present || helperClient?.refusedProtocol() != null) return;
     const deadline = Date.now() + timeoutMs;

@@ -1,6 +1,7 @@
 import type { ReflexServices } from "./cuaGoal";
 import { createHash, randomBytes } from "node:crypto";
 import { normalizeDragPoints } from "../lib/cliDragPath";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../desktop/src/shared/types/appControl";
 
 type Fields = Record<string, unknown>;
 type Invoke = (args: Fields) => Promise<unknown>;
@@ -415,10 +416,17 @@ function parseSteps(domain: string, steps: unknown): Step[] {
         if (deltaX === 0 && deltaY === 0) {
           throw err(`(scroll): requires "direction" or non-zero "deltaX"/"deltaY".`);
         }
+        const target = extractWebTarget();
+        if (domain === "app_control") {
+          if (args.x !== undefined && Object.keys(target).length) throw err(`(scroll): pass "x" and "y" or an element, not both.`);
+          if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_SCROLL_MAX_PX) {
+            throw err(`(scroll): goes at most ${APP_CONTROL_SCROLL_MAX_PX} px at a time.`);
+          }
+        }
         return makeAction(methods[domain]!.scroll!, {
           deltaX,
           deltaY,
-          ...extractWebTarget(),
+          ...target,
           ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : {}),
         });
       }

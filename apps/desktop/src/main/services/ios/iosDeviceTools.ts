@@ -116,7 +116,8 @@ export type IosDeviceTools = {
   uninstallApp: (deviceUdid: string, bundleId: string) => Promise<void>;
   setStatusBar: (args: IosDeviceToolsStatusBarArgs) => Promise<void>;
   clearStatusBar: (deviceUdid: string) => Promise<void>;
-  getAppState: (deviceUdid: string, bundleId: string) => Promise<IosSimulatorAppState>;
+  /** `timeoutMs`: give up sooner than `simctl`'s own limit, and answer "not running". */
+  getAppState: (deviceUdid: string, bundleId: string, timeoutMs?: number) => Promise<IosSimulatorAppState>;
 };
 
 function assertDeviceUdid(deviceUdid: string): string {
@@ -294,7 +295,7 @@ export function parseAppStateFromLaunchctlList(stdout: string, bundleId: string)
 /**
  * Whether the app accessibility reports in front is the process a launch just
  * started. Without the new pid (`simctl` printed none), any process but the
- * one it replaced counts; a front app with no pid counts only when nothing ran before.
+ * one it replaced counts. A front app with no pid counts only when nothing ran before.
  */
 export function isLaunchedAppInFront(
   front: { bundleId: string; pid: number | null } | null,
@@ -303,7 +304,7 @@ export function isLaunchedAppInFront(
 ): boolean {
   if (front?.bundleId !== bundleId) return false;
   if (expectedPid != null) return front.pid === expectedPid || (front.pid == null && previousPid == null);
-  return previousPid == null || front.pid !== previousPid;
+  return previousPid == null || (front.pid != null && front.pid !== previousPid);
 }
 
 function parseToggleOutput(stdout: string): boolean | null {
@@ -583,13 +584,13 @@ export function createIosDeviceTools(deps: IosDeviceToolsDeps): IosDeviceTools {
     await simctl(["status_bar", udid, "clear"]);
   }
 
-  async function getAppState(deviceUdid: string, bundleId: string): Promise<IosSimulatorAppState> {
+  async function getAppState(deviceUdid: string, bundleId: string, timeoutMs?: number): Promise<IosSimulatorAppState> {
     const udid = assertDeviceUdid(deviceUdid);
     const app = assertBundleId(bundleId);
     const checkedAt = now().toISOString();
     let stdout = "";
     try {
-      stdout = await simctl(["spawn", udid, "launchctl", "list"]);
+      stdout = await simctl(["spawn", udid, "launchctl", "list"], timeoutMs);
     } catch {
       // A shut down device answers nothing. Report "not running" rather than
       // failing the whole tools panel.

@@ -1,3 +1,5 @@
+import type { ComputerUseActionEffect } from "../../../shared/types/agentObservation";
+
 // Evaluate in the same CDP session that will receive the text, including
 // a child target for an out-of-process iframe.
 const EDITABLE_FOCUS_INNER = `
@@ -145,15 +147,22 @@ export type ScrollProbeAnswer = {
  * then each ancestor in the flat tree (slots, shadow hosts), the first that
  * can still scroll in the asked direction, and the document last. `check`
  * reports how far it has moved since. `script` scrolls it directly: the
- * fallback for a wheel that cannot move it (a tab off screen). `end` forgets
- * it. Each scroll keys its container by its own `id`, so two scrolls of one
- * tab that overlap never move each other's container.
+ * fallback for a wheel that cannot move it (a tab off screen). It leaves the
+ * container alone when the page canceled the wheel: an editor, map or virtual
+ * list scrolled itself, and the container around it must not move too. `end`
+ * forgets it. Each scroll keys its container by its own `id`, so two scrolls
+ * of one tab that overlap never move each other's container.
  */
 export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs): string {
   return `(() => {
   const a = ${JSON.stringify({ phase, ...args })};
   const probes = globalThis.__daexScrollProbes || (globalThis.__daexScrollProbes = new Map());
-  if (a.phase === "end") { probes.delete(a.id); return null; }
+  const forget = (id) => {
+    const p = probes.get(id);
+    if (p && p.stop) p.stop();
+    probes.delete(id);
+  };
+  if (a.phase === "end") { forget(a.id); return null; }
   const root = document.scrollingElement || document.documentElement;
   const answer = (found, el) => {
     const p = probes.get(a.id);
@@ -163,7 +172,7 @@ export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs
   };
   if (a.phase === "begin") {
     // A scroll whose 'end' never ran (its page call failed) must not pile up.
-    if (probes.size > 16) probes.clear();
+    if (probes.size > 16) for (const id of [...probes.keys()]) forget(id);
     const roomY = (el, h) => (a.dy > 0 && el.scrollTop + h < el.scrollHeight - 1) || (a.dy < 0 && el.scrollTop > 0);
     const roomX = (el, w) => (a.dx > 0 && el.scrollLeft + w < el.scrollWidth - 1) || (a.dx < 0 && el.scrollLeft > 0);
     const canScroll = (el) => {
@@ -186,7 +195,7 @@ export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs
     // Over an embedded frame the wheel scrolls inside it, which this document
     // cannot see: report nothing to scroll here, so no fallback moves the outer page.
     if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
-      probes.delete(a.id);
+      forget(a.id);
       return answer(false, null);
     }
     for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
@@ -213,13 +222,22 @@ export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs
         if (area > bestArea) { bestArea = area; target = el; }
       }
     }
-    if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
-    else probes.delete(a.id);
+    forget(a.id);
+    if (target) {
+      // Kept, not read here: capture runs before the page's own handler cancels the wheel.
+      const wheels = [];
+      const onWheel = (event) => { if (wheels.length < 32) wheels.push(event); };
+      addEventListener("wheel", onWheel, { capture: true, passive: true });
+      probes.set(a.id, {
+        el: target, top: target.scrollTop, left: target.scrollLeft, wheels,
+        stop: () => removeEventListener("wheel", onWheel, { capture: true }),
+      });
+    }
     return answer(Boolean(target), target);
   }
   const p = probes.get(a.id);
   if (!p || !p.el.isConnected) return answer(false, null);
-  if (a.phase === "script") p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
+  if (a.phase === "script" && !(p.wheels || []).some((event) => event.defaultPrevented)) p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
   return answer(true, p.el);
 })()`;
 }
@@ -238,7 +256,8 @@ export function scrollProbeAnswer(value: unknown): ScrollProbeAnswer | null {
 
 /**
  * After the wheel: give the container a moment to start moving (smooth
- * scrolling animates), then scroll the same container directly.
+ * scrolling animates), then scroll the same container directly, unless the
+ * page handled the wheel itself.
  */
 export async function finishWheelScroll(
   probe: (phase: "check" | "script") => Promise<ScrollProbeAnswer | null>,
@@ -250,4 +269,28 @@ export async function finishWheelScroll(
     await new Promise((resolve) => setTimeout(resolve, SCROLL_WHEEL_POLL_MS));
   } while (Date.now() < deadline);
   return probe("script");
+}
+
+/**
+ * `scroll`'s effect line from what its container did, over the DOM comparison:
+ * the fingerprint lists elements, so a panel of plain text that scrolled read
+ * as "nothing on screen changed", and a point over nothing scrollable gave no
+ * reason at all.
+ */
+export function scrollEffect(scroll: ScrollProbeAnswer | null, effect: ComputerUseActionEffect): ComputerUseActionEffect {
+  if (!scroll || effect.status === "waiting_for_approval") return effect;
+  if (scroll.movedX !== 0 || scroll.movedY !== 0) {
+    if (effect.status === "observed") return effect;
+    const part = (px: number, plus: string, minus: string): string | null =>
+      px ? `${Math.abs(Math.round(px))} px ${px > 0 ? plus : minus}` : null;
+    const moved = [part(scroll.movedY, "down", "up"), part(scroll.movedX, "right", "left")].filter(Boolean).join(", ");
+    return { status: "observed", reason: `${scroll.label ?? "the page"} scrolled ${moved}` };
+  }
+  if (!scroll.found && effect.status === "unconfirmed") {
+    return {
+      ...effect,
+      reason: "nothing under that point can scroll further in that direction (it is at its end, or the point is over a frame or nothing scrollable)",
+    };
+  }
+  return effect;
 }

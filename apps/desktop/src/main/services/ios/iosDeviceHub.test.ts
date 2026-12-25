@@ -300,6 +300,7 @@ describe("iosDeviceHub relaunch", () => {
     expect(front).toEqual([]);
     expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: 42, previousPid: 41 })).toBe(false);
     expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: 42, previousPid: null })).toBe(true);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: null, previousPid: 41 })).toBe(false);
   });
 
   it("still reports the relaunched app when the helper is missing or fails", async () => {
@@ -307,6 +308,23 @@ describe("iosDeviceHub relaunch", () => {
       const { hub } = createHarness({ device: { state: "Booted" }, simctlOutput: simulator(`${app}: 42\n`), waitForForeground });
       expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
     }
+  });
+
+  it("gives up early on the old pid, and relaunches without it", async () => {
+    const prints = simulator("");
+    let lookups = 0;
+    const waited: unknown[] = [];
+    const { hub, runs } = createHarness({
+      device: { state: "Booted" },
+      simctlOutput: (args) => {
+        if (args.includes("launchctl") && lookups++ === 0) throw new Error("simctl timed out.");
+        return prints(args);
+      },
+      waitForForeground: async (_udid, _bundleId, pids) => { waited.push(pids); },
+    });
+    expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    expect(waited).toEqual([{ expectedPid: null, previousPid: null }]);
+    expect(runs.find((run) => run.args.includes("launchctl"))!.timeoutMs).toBeLessThanOrEqual(2_000);
   });
 });
 

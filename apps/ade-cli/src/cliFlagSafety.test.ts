@@ -171,6 +171,24 @@ describe("apple tap", () => {
       expect(readers.mac(...argv)).toMatchObject({ action: "tap", args: { x: 10, y: 20 } });
     }
     expect(readers.cloud("--x", "10", "--y", "20")).toEqual(readers.cloud("10", "20"));
+    // `--text` before a point is the output switch; before one number it is an element's text.
+    expect(parseCliArgs(["apple", "tap", "--text", "120", "420"])).toMatchObject({ command: ["apple", "tap", "120", "420"], options: { text: true } });
+    expect(parseCliArgs(["apple", "tap", "--text", "5"])).toMatchObject({ command: ["apple", "tap", "--text", "5"], options: { text: false } });
+  });
+
+  it("on the cloud iPhone finds an element by one thing and never reads a flag's number as a point", () => {
+    const steps = (...argv: string[]) => readers.cloud(...argv).args.steps;
+    for (const flag of ["--text", "--contains", "--text-match", "--label"]) expect(steps(flag, "Sign In")).toEqual(['tap "Sign In"']);
+    expect(steps("--text=Go", "--hold-ms", "1500")).toEqual(['hold "Go" 1.5']);
+    expect(steps("10", "20", "--session", "7", "--count", "1")).toEqual(["tap @10,20"]);
+    for (const argv of [
+      ["--label"], ["--label", "--hold-ms", "500"], ["--identifier="], ["--count"], ["10", "20", "--session"],
+      ["--label", "Go", "--identifier", "go"], ["--label", "Go", "--text=Now"], ["--label", "Go", "--index", "2"], ["--ref", "e1"],
+      ["10", "20", "--udid", "30"], ["10", "20", "--count", "2"], ["--count", "2", "10"], ["10", "20", "30"], ["10"], ["10", "Go"], ["10", ""],
+    ]) {
+      expect(() => readers.cloud(...argv), argv.join(" ")).toThrow(CliUsageError);
+    }
+    expect(() => cloudAppleCall("tap-element", ["--label", "Go", "--role", "button"], () => dir)).toThrow(/--role/);
   });
 
   it("refuses a point and an element together instead of picking one", () => {
@@ -196,7 +214,10 @@ describe("app-control", () => {
       expect(read("scroll", "--up", "300", "--selector", "#feed")).toMatchObject({ deltaY: -300, selector: "#feed" });
       expect(read("scroll", "--right", "40", "--x", "5", "--y", "6")).toMatchObject({ deltaX: 40, x: 5, y: 6 });
     }
-    expect(() => plan("app-control", "scroll", "--down", "600", "--x", "5")).toThrow(CliUsageError);
+    for (const refused of [["--x", "5"], ["--x", "5", "--y", "6", "--selector", "#feed"], ["--up", "5"], ["--dy", "100001"], ["--left", "1", "--right", "1"]]) {
+      expect(() => plan("app-control", "scroll", "--down", "600", ...refused), refused.join(" ")).toThrow(CliUsageError);
+      expect(fast("scroll", "--down", "600", ...refused), refused.join(" ")).toBeUndefined();
+    }
   });
 });
 
@@ -255,7 +276,22 @@ describe("a review thread", () => {
       await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/daex\/older.*resolve-thread <pr>/s);
       lanePr = null;
       await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/no linked PR.*resolve-thread <pr>/s);
-      await expect(prs("resolve-thread", "--thread", "PRRT_x", "123", "--pr", "124")).rejects.toThrow("two PRs");
+      // The lane's own branch, not a branch GitHub literally calls `origin/…`.
+      lanePr = { ...linked, headBranch: "origin/daex/feature" };
+      await expect(prs("resolve-thread", "--thread", "PRRT_x")).rejects.toThrow(/origin\/daex\/feature.*resolve-thread <pr>/s);
+      for (const two of [["123", "--pr", "124"], ["123", "456"], ["123", "--arg", "prId=456"]]) {
+        await expect(prs("resolve-thread", "--thread", "PRRT_x", ...two)).rejects.toThrow("more than one PR");
+      }
+      await expect(prs("resolve-thread", "PRRT_x", "--repo", "owner/name")).rejects.toThrow("unknown option --repo");
+      // A generic argument is one more way to name the thread, never a way around its check.
+      await prs("resolve-thread", "123", "--arg", "threadId=PRRT_x");
+      expect(target()).toMatchObject({ prId: "123", threadId: "PRRT_x" });
+      await expect(prs("resolve-thread", "123", "--thread", "PRRT_x", "--arg", "threadId=PRRT_y")).rejects.toThrow("one review thread");
+      await expect(prs("resolve-thread", "123", "--arg", "threadId=PRRC_x")).rejects.toThrow(/PRRT_/);
+      // Another machine has its own lanes: this folder is none of them.
+      vi.stubEnv("ADE_LANE_ID", "");
+      expect(() => buildCliPlan(["prs", "checks"], { ...parseCliArgs([]).options, machine: "mac" })).toThrow(/with --machine.*--lane <lane>/);
+      vi.stubEnv("ADE_LANE_ID", "lane-1");
       await expect(prs("resolve-thread", "--thread", "PRRT_x", "--pr", "123", "--lane", "lane-1")).rejects.toThrow("not both");
       // What changes the PR itself always names it.
       lanePr = linked;

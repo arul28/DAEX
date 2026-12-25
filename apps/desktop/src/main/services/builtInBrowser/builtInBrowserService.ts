@@ -5,6 +5,7 @@ import {
   viewportMetrics,
   webGeometry,
   finishWheelScroll,
+  scrollEffect,
   scrollProbeAnswer,
   scrollProbeSource,
   type ScrollProbeAnswer,
@@ -12144,30 +12145,6 @@ function clipFrameToViewport(
     width: Math.max(0, right - x),
     height: Math.max(0, bottom - y),
   };
-}
-
-/**
- * `scroll`'s effect line from what its container did, over the DOM comparison:
- * the fingerprint lists elements, so a panel of plain text that scrolled read
- * as "nothing on screen changed", and a point over nothing scrollable gave no
- * reason at all.
- */
-function scrollEffect(scroll: ScrollProbeAnswer | null, effect: ComputerUseActionEffect): ComputerUseActionEffect {
-  if (!scroll || effect.status === "waiting_for_approval") return effect;
-  if (scroll.movedX !== 0 || scroll.movedY !== 0) {
-    if (effect.status === "observed") return effect;
-    const part = (px: number, plus: string, minus: string): string | null =>
-      px ? `${Math.abs(Math.round(px))} px ${px > 0 ? plus : minus}` : null;
-    const moved = [part(scroll.movedY, "down", "up"), part(scroll.movedX, "right", "left")].filter(Boolean).join(", ");
-    return { status: "observed", reason: `${scroll.label ?? "the page"} scrolled ${moved}` };
-  }
-  if (!scroll.found && effect.status === "unconfirmed") {
-    return {
-      ...effect,
-      reason: "nothing under that point can scroll further in that direction (it is at its end, or the point is over a frame or nothing scrollable)",
-    };
-  }
-  return effect;
 }
 
 function delay(ms: number): Promise<void> {

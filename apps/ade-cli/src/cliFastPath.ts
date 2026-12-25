@@ -19,7 +19,10 @@ import {
   VERSION,
 } from "./lib/cliRequest";
 import { readMachineRuntimeInfo, runningRuntimeStatus } from "./lib/runtimeStatus";
-import { CliToolError, isActionRecord, unwrapActionEnvelope, unwrapToolResult, waitThroughBrowserApproval } from "./lib/cliActionResult";
+import {
+  CliToolError, COMMAND_FAILED_NEXT_ACTION, commandFailedMessage, formatTextErrorRecoveryLines, isActionRecord, unwrapActionEnvelope, unwrapToolResult,
+  waitThroughBrowserApproval,
+} from "./lib/cliActionResult";
 import { formatBrainStatus, omitIosPreview, renderKeyValues } from "./cliObservationFormat";
 import { formatLocalCuaText, isFastPathCuaArgv, localCuaCall } from "./lib/cliCua";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
@@ -510,9 +513,21 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
 }
 
 /** The answer once a call with an effect was sent: final, so neither entrypoint runs the command again. */
-function sentButFailed(error: unknown, options: { details: boolean } = { details: true }): CliFastPathResult {
-  const detail = options.details && error instanceof CliToolError && error.details !== undefined ? JSON.stringify(error.details, null, 2) + "\n" : "";
+function sentButFailed(error: unknown): CliFastPathResult {
+  const detail = error instanceof CliToolError && error.details !== undefined ? JSON.stringify(error.details, null, 2) + "\n" : "";
   return { handled: true, stderr: "daex: " + (error instanceof Error ? error.message : String(error)) + "\n" + detail, exitCode: 1 };
+}
+
+/** `sentButFailed` for a report, in the full CLI's words: what failed, why, and what to try. */
+function reportFailed(error: unknown, report: { label: string; text: boolean; projectRoot: string; socketPath: string }): CliFastPathResult {
+  const cause = error instanceof Error ? error.message : String(error);
+  const [headline, details] = error instanceof CliToolError
+    ? [cause, error.details]
+    : [commandFailedMessage(report.label), {
+      cause, mode: "runtime-socket", projectRoot: report.projectRoot, socketPath: report.socketPath, nextAction: COMMAND_FAILED_NEXT_ACTION,
+    }];
+  const more = report.text ? formatTextErrorRecoveryLines(headline, details) : details === undefined ? [] : [JSON.stringify(details, null, 2)];
+  return { handled: true, stderr: [`daex: ${headline}`, ...more, ""].join("\n"), exitCode: 1 };
 }
 
 /**
@@ -574,6 +589,8 @@ async function runChatNote(argv: readonly string[]): Promise<CliFastPathResult> 
   if (!here || (envRoot && (!path.isAbsolute(envRoot) || lookupRegisteredProject(envRoot, adeDir, false)?.projectId !== here.projectId))) {
     return { handled: false };
   }
+  // A named brain with an inherited project: the full CLI may refuse to pair them.
+  if (leading.socket && envRoot) return { handled: false };
   const socket = fastPathEndpoint(env, leading.socket);
   if (!socket) return { handled: false };
   const args = {
@@ -593,7 +610,7 @@ async function runChatNote(argv: readonly string[]): Promise<CliFastPathResult> 
         ? renderKeyValues(`${BRAND.NAME} result`, Object.entries(value).slice(0, 24), ["link"])
         : JSON.stringify(value, null, 2));
     } catch (error) {
-      return sentButFailed(error, { details: !report.text });
+      return reportFailed(error, { label: "chat note", text: report.text, projectRoot: envRoot ? path.resolve(envRoot) : here.rootPath, socketPath: socket });
     }
   });
 }
@@ -651,7 +668,7 @@ async function runLedgerRecord(argv: readonly string[]): Promise<CliFastPathResu
       const value = await client.request(step.method, step.params, { timeoutMs: 600_000 });
       return reportAnswer(value, report.text ? formatLedgerCliOutput("ledger-record", value) : JSON.stringify(value, null, 2));
     } catch (error) {
-      return sentButFailed(error);
+      return reportFailed(error, { label: plan.label, text: report.text, projectRoot: path.resolve(projectRoot), socketPath: socket });
     }
   });
 }

@@ -7,8 +7,10 @@ import {
   dragPath,
   drawPath,
   finishWheelScroll,
+  scrollEffect,
   scrollProbeAnswer,
   scrollProbeSource,
+  type ScrollProbeAnswer,
   type ScrollProbePhase,
 } from "../builtInBrowser/webInput";
 import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "../builtInBrowser/builtInBrowserSettle";
@@ -47,6 +49,7 @@ import type {
   AppControlTraceArgs,
   AppControlTraceResult,
 } from "../../../shared/types";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../shared/types/appControl";
 import {
   AGENT_DOM_COLLECTOR_FUNCTION,
   AGENT_ELEMENT_MAP_OVERLAY_FUNCTION,
@@ -759,6 +762,9 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     if ((x == null) !== (y == null)) {
       throw new Error("App Control scroll requires both x and y when using coordinates.");
     }
+    if (x != null && hasElementTarget(input)) {
+      throw new Error("App Control scroll takes x and y or an element target, not both.");
+    }
     if (x != null && y != null) {
       await captureActionBaseline(client, input, tracker);
       const point = await deps.normalizeViewportPoint(client, {
@@ -1086,11 +1092,15 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       await client.send("Input.dispatchKeyEvent", events.up);
     }));
 
-  const agentScroll = async (input: AppControlAgentScrollArgs): Promise<AppControlAgentActionResult> =>
-    runAgentAction("scroll", input, async (client, session, tracker) => {
+  const agentScroll = async (input: AppControlAgentScrollArgs): Promise<AppControlAgentActionResult> => {
+    let scroll: ScrollProbeAnswer | null = null;
+    const result = await runAgentAction("scroll", input, async (client, session, tracker) => {
       const deltaX = Math.round(finiteNumber(input.deltaX));
       const deltaY = Math.round(finiteNumber(input.deltaY));
       if (deltaX === 0 && deltaY === 0) throw new Error("App Control scroll requires deltaX or deltaY.");
+      if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_SCROLL_MAX_PX) {
+        throw new Error(`App Control scroll goes at most ${APP_CONTROL_SCROLL_MAX_PX} px at a time.`);
+      }
       const { point, element, untargeted } = await resolveScrollPoint(client, session, input, tracker);
       await noteDemoAction(client, session, "scroll", { point: untargeted ? null : point, element });
       await deps.enablePageDomain(client);
@@ -1120,11 +1130,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
           modifiers: 0,
         });
         // A window that is covered or minimized drops the wheel: nothing moves.
-        if (container?.found) await finishWheelScroll(probe);
+        const outcome = container?.found ? await finishWheelScroll(probe) : null;
+        if (container) scroll = { ...(outcome ?? container), found: container.found };
       } finally {
         await probe("end");
       }
     });
+    return result.observationError ? result : { ...result, effect: scrollEffect(scroll, result.effect) };
+  };
 
   const agentWaitConditionMatched = async (
     client: TClient,

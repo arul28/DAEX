@@ -52,7 +52,7 @@ daex app-control trace --limit 20 --text
 ```
 
 - `fill` and `type` support `<input type="date|time|datetime-local|month|week|color">` and `contenteditable` editors (including inside shadow roots and same-origin iframes).
-- `scroll` takes an element target, both `--x` and `--y`, or neither. An element target gets the same covered-target check as a click.
+- `scroll` takes an element target, both `--x` and `--y`, or neither, never a point and an element together, and at most 100,000 px at a time. An element target gets the same covered-target check as a click.
 - There is no `eval`: App Control does not run JavaScript in the app for agents. Read with `observe`, `snapshot` or `logs`, then act with the commands above.
 - Read `hit:` and `effect:` (`observed`, `unconfirmed`, `not_checked`) after every act. On `unconfirmed`, re-observe or `wait` before retrying.
 

@@ -61,7 +61,7 @@ describe("fast path against a running brain", () => {
   /** Every request after the greeting, with what it carried. */
   let sent: Array<{ method: string; params: any }>;
   let runtimeInfo: Record<string, unknown>;
-  /** The brain's answer to a request after the greeting; null closes the connection instead. */
+  /** The brain's answer to a request after the greeting; null closes the connection instead, and a throw is the brain's error. */
   let answer: (method: string) => unknown;
 
   /** A brain on the endpoint kind this system uses: a named pipe on Windows. */
@@ -94,9 +94,14 @@ describe("fast path against a running brain", () => {
           buffered = buffered.slice(end + 1);
           methods.push(method);
           if (method !== "ade/initialize") sent.push({ method, params });
-          const result = method === "ade/initialize" ? { runtimeInfo } : answer(method);
-          if (result === null) socket.destroy();
-          else socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+          let reply: { result: unknown } | { error: { code: number; message: string } };
+          try {
+            reply = { result: method === "ade/initialize" ? { runtimeInfo } : answer(method) };
+          } catch (error) {
+            reply = { error: { code: -32000, message: (error as Error).message } };
+          }
+          if ("result" in reply && reply.result === null) socket.destroy();
+          else socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...reply })}\n`);
         }
       });
     });
@@ -129,6 +134,8 @@ describe("fast path against a running brain", () => {
     /** This build's own brain, and a shell standing in a registered project. */
     beforeEach(() => {
       const project = fs.realpathSync.native(home);
+      // Its own repository, so a `.daex` or `.ade` above the temp folder is never this shell's project.
+      fs.mkdirSync(path.join(project, ".git"));
       fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ projects: [{ projectId: "p-1", rootPath: project }] }));
       vi.spyOn(process, "cwd").mockReturnValue(project);
       vi.stubEnv("ADE_PROJECT_ROOT", project);
@@ -192,6 +199,8 @@ describe("fast path against a running brain", () => {
       vi.mocked(process.cwd).mockReturnValue(os.tmpdir());
       await unhandled(note);
       vi.mocked(process.cwd).mockReturnValue(fs.realpathSync.native(home));
+      // The full CLI decides whether a named brain may take the project this shell inherited.
+      await unhandled(["--socket", endpoint, ...note]);
       for (const other of [{ buildHash: "other" }, { version: "9.9.9" }, { defaultRole: null }]) {
         const own = { ...runtimeInfo };
         Object.assign(runtimeInfo, other);
@@ -205,6 +214,21 @@ describe("fast path against a running brain", () => {
       answer = () => null;
       expect(await runCliFastPath(argv)).toMatchObject({ handled: true, exitCode: 1, stderr: expect.stringMatching(/^daex: /) });
       expect(sent).toHaveLength(1);
+    });
+
+    it.each([[note], [record]])("%j gives the full CLI's reason and next step when the brain fails it", async (argv) => {
+      answer = (method) => {
+        if (method === "projects.add") return { projectId: "p-1" };
+        throw new Error("The database is locked.");
+      };
+      const full = await runCli(["--socket", endpoint, ...argv]).then(() => null, (error) => error as Error & { details: Record<string, unknown> });
+      expect(full!.details).toMatchObject({ cause: expect.stringContaining("The database is locked.") });
+      const failed = await runCliFastPath(argv) as { stderr: string };
+      const [headline, ...details] = failed.stderr.split("\n");
+      expect(headline).toBe(`daex: ${full!.message}`);
+      expect(full!.details).toMatchObject(JSON.parse(details.join("\n")));
+      const text = await runCliFastPath([...argv, "--text"]) as { stderr: string };
+      expect(text.stderr).toBe(`daex: ${full!.message}\n${full!.details.cause}\n${full!.details.nextAction}\n`);
     });
   });
 });
