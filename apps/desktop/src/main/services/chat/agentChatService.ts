@@ -102572,7 +102572,8 @@ export function createAgentChatService(args: {
         ensureWritable();
         runtime.sendResponse(pending.requestId, {
           permissions: approved ? (pending.permissions ?? {}) : {},
-          scope: resolvedDecision === "accept_for_session" ? "session" : "turn",
+          // A grant for the session would outlive the plan.
+          scope: resolvedDecision === "accept_for_session" && !isPlanningApprovalGuarded(managed, runtime, pending.request?.turnId) ? "session" : "turn",
         });
         completeCodexPendingInput();
         return;

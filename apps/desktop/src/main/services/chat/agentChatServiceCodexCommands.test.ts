@@ -206,6 +206,26 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("grants permissions for one turn when the chat enters plan mode while the card is open", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "edit" });
+      await service.sendMessage({ sessionId, text: "Do it." }, { awaitDispatch: true });
+      const permissions = { network: { enabled: true } };
+      const ask = async (id: string) => {
+        mockState.emitCodexPayload({ jsonrpc: "2.0", id, method: "item/permissions/requestApproval", params: { itemId: id, turnId: "turn-1", permissions } });
+        await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([id]));
+      };
+      const answer = async (id: string) => {
+        await service.respondToInput({ sessionId, itemId: id, decision: "accept_for_session" });
+        return mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result;
+      };
+      await ask("perm-before");
+      expect(await answer("perm-before")).toEqual({ permissions, scope: "session" });
+      await ask("perm-open");
+      await service.updateSession({ sessionId, permissionMode: "plan" });
+      expect(await answer("perm-open")).toEqual({ permissions, scope: "turn" });
+    });
+
     it("allows an MCP call once when the chat enters plan mode during the turn, and offers no more", async () => {
       const { service } = createService();
       const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "full-auto", codexApprovalPolicy: "never", codexSandbox: "danger-full-access" });
