@@ -394,10 +394,25 @@ function packSingleFileTarGz(filename: string, bytes: Buffer): Buffer {
 export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDriver {
   const { fetcher } = ctx;
 
+  /**
+   * One request to the phone, answered. The phone runs a few calls at a time and refuses the next with `phone_busy`,
+   * before it starts: asked again for up to a minute. Passed on, a status question refused once ended a build that ran.
+   */
+  async function send(url: string, init: RequestInit): Promise<NomacAnswer> {
+    const by = Date.now() + PHONE_BUSY_WAIT_MS;
+    for (;;) {
+      const response = await fetcher(url, { ...init, signal: AbortSignal.timeout(90_000), redirect: "error" });
+      const parsed = await response.json().catch(() => null) as unknown;
+      const answer: NomacAnswer = { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
+      if (answer.status !== 429 || errorCodeOf(answer) !== "phone_busy" || Date.now() >= by) return answer;
+      await sleep(CALL_POLL_MS);
+    }
+  }
+
   /** One call to the phone's NoMac session. A POST that must run once passes an `idempotencyKey` (`newKey()`, or one its retries share). */
   async function nomac(phone: CloudPhoneHeld, method: string, route: string, body?: unknown, idempotencyKey?: string): Promise<NomacAnswer> {
     if (phone.provider !== "nomac") throw new CloudPhoneError("This cloud iPhone takes its calls another way.", "wrong_provider");
-    const response = await fetcher(`${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}${route}`, {
+    return await send(`${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}${route}`, {
       method,
       headers: {
         authorization: `Bearer ${phone.token}`,
@@ -406,11 +421,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(90_000),
-      redirect: "error",
     });
-    const parsed = await response.json().catch(() => null) as unknown;
-    return { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
   }
 
   const newKey = (): string => `ade-${randomUUID()}`;
@@ -428,16 +439,6 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     }
     if (gone) ctx.logger?.info?.("cloud_phone.gone", { status: answer.status, code: errorCodeOf(answer) });
     return gone;
-  }
-
-  /** The phone runs a few calls at a time and refuses the next with `phone_busy`, before it starts: asked again for up to a minute. */
-  async function whenFree(call: () => Promise<NomacAnswer>): Promise<NomacAnswer> {
-    const by = Date.now() + PHONE_BUSY_WAIT_MS;
-    for (;;) {
-      const answer = await call();
-      if (answer.status !== 429 || errorCodeOf(answer) !== "phone_busy" || Date.now() >= by) return answer;
-      await sleep(CALL_POLL_MS);
-    }
   }
 
   /**
@@ -759,23 +760,16 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   /** Uploads a raw binary chunk to NoMac's inline blob sync endpoint (`PUT /sync/blobs/:sum`). */
   async function nomacPutBlob(phone: CloudPhoneHeld, sum: string, totalSize: number, offset: number, chunk: Buffer): Promise<NomacAnswer> {
     if (phone.provider !== "nomac") throw new CloudPhoneError("This cloud iPhone takes its calls another way.", "wrong_provider");
-    const response = await fetcher(
-      `${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}/sync/blobs/${encodeURIComponent(sum)}?size=${totalSize}&offset=${offset}`,
-      {
-        method: "PUT",
-        headers: {
-          authorization: `Bearer ${phone.token}`,
-          accept: "application/json",
-          "content-type": "application/octet-stream",
-          "content-length": String(chunk.length),
-        },
-        body: new Uint8Array(chunk),
-        signal: AbortSignal.timeout(90_000),
-        redirect: "error",
+    return await send(`${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}/sync/blobs/${encodeURIComponent(sum)}?size=${totalSize}&offset=${offset}`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${phone.token}`,
+        accept: "application/json",
+        "content-type": "application/octet-stream",
+        "content-length": String(chunk.length),
       },
-    );
-    const parsed = await response.json().catch(() => null) as unknown;
-    return { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
+      body: new Uint8Array(chunk),
+    });
   }
 
   /**
@@ -829,14 +823,14 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         while (nextPage < book.length && !unsupported && !payloadTooLarge) {
           const page = nextPage++;
           const pageEntries = book[page]!;
-          const answer = await whenFree(() => nomac(phone, "POST", "/sync", {
+          const answer = await nomac(phone, "POST", "/sync", {
             op: "manifest",
             sync: syncId,
             project: plan.projectId,
             page,
             pages: book.length,
             entries: pageEntries,
-          }));
+          });
           // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
           if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
             unsupported = true;
@@ -878,7 +872,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
             while (nextChunk < offsets.length && !goneError && !firstError) {
               const offset = offsets[nextChunk++]!;
               try {
-                const put = await whenFree(() => nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length))));
+                const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
                 if (await isGone(phone, put)) throw new CloudPhoneGoneError();
                 if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
               } catch (error) {
@@ -914,7 +908,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     }
     const deadline = Date.now() + 10 * 60_000;
     for (;;) {
-      const placed = await whenFree(() => nomac(phone, "POST", "/sync", { op: "place", sync: syncId, ...(archive ? { archive } : {}) }));
+      const placed = await nomac(phone, "POST", "/sync", { op: "place", sync: syncId, ...(archive ? { archive } : {}) });
       if (await isGone(phone, placed)) throw new CloudPhoneGoneError();
       if (placed.status !== 200) throw failureOf(placed, "Applying synced project files");
       if (placed.body?.state === "done" && typeof placed.body.root === "string") {
