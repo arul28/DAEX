@@ -22,6 +22,7 @@ import type { Logger } from "../logging/logger";
 import { withDeadline } from "../shared/withTimeout";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 type AccountAttentionClient = Pick<
   PushRelayClient,
@@ -108,10 +109,6 @@ export class ActivityAcknowledgmentStaleError extends Error {
 /** No brain to ask yet: a state of this computer, not a defect. */
 function accountActivityNotReadyError(): AdeExpectedError {
   return new AdeExpectedError(`Account Activity is unavailable until this computer's ${BRAND.NAME} brain is ready.`, "environment");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**

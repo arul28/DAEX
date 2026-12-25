@@ -161,13 +161,15 @@ export function cloudLaunchComputerWords(cloud: Pick<ChatLaunchCloudState, "os" 
 /**
  * The server started a default-size launch bigger (this repository's setup
  * needed it before) or moved it up since: the snapshot takes the computer's
- * real size, and why. True when the size changed.
+ * real size, and why, and keeps the one first asked for. True when the size changed.
  */
 export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: CloudLaunchRecord): boolean {
   const { cloud } = snapshot;
   const shape = server.autoSizeShape;
+  const asked = cloud.askedSize ?? { sizeId: cloud.sizeId, ...(cloud.shapeId ? { shapeId: cloud.shapeId } : {}) };
   if (shape) {
     if (shape.shapeId === cloud.shapeId) return false;
+    cloud.askedSize = asked;
     cloud.sizeId = shape.sizeId;
     cloud.shapeId = shape.shapeId;
     cloud.sizeNote = shape.note;
@@ -175,6 +177,7 @@ export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: C
   }
   // A shape nobody moved it to (`shapeId` alone) is the one its request asked for; its `sizeId` is only the nearest tier.
   if (!server.sizeId || server.shapeId || (server.sizeId === cloud.sizeId && !cloud.shapeId)) return false;
+  cloud.askedSize = asked;
   cloud.sizeId = server.sizeId;
   delete cloud.shapeId;
   cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;

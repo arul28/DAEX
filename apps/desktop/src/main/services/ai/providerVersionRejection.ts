@@ -42,6 +42,7 @@
  */
 
 import { BRAND } from "../../../shared/brand";
+import { readRecord } from "../../../shared/guards";
 
 export type ClaudeVersionRejectionSignal = "startup_min_version" | "api_min_version" | "client_data_min_version";
 
@@ -82,10 +83,6 @@ const COPILOT_UPDATE_REQUIRED_TEXT =
 
 const VERSION_PATTERN = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
 function version(raw: string | undefined): string | null {
   const trimmed = raw?.replace(/[.,;:]+$/, "").replace(/^v/i, "") ?? "";
   return VERSION_PATTERN.test(trimmed) ? trimmed : null;
@@ -98,7 +95,7 @@ function oneLine(text: string): string {
 function textsOf(value: unknown): string[] {
   if (typeof value === "string") return value.trim() ? [value] : [];
   if (Array.isArray(value)) return value.flatMap((entry) => textsOf(entry));
-  const record = asRecord(value);
+  const record = readRecord(value);
   if (!record) return [];
   // Content blocks carry their words in `text`.
   return typeof record.text === "string" && record.text.trim() ? [record.text] : [];
@@ -149,7 +146,7 @@ function apiFloor(text: string, typed: boolean): ClaudeVersionRejection | null {
  * only messages the CLI marks as errors are read.
  */
 export function detectClaudeVersionRejectionInMessage(message: unknown): ClaudeVersionRejection | null {
-  const record = asRecord(message);
+  const record = readRecord(message);
   if (!record) return null;
   if (record.type === "result") {
     if (record.is_error !== true) return null;
@@ -171,7 +168,7 @@ export function detectClaudeVersionRejectionInMessage(message: unknown): ClaudeV
     if (record.is_api_error_message !== true) return null;
     const status = record.api_error_status;
     if (typeof status === "number" && status !== 400) return null;
-    const text = textsOf(asRecord(record.message)?.content).join("\n");
+    const text = textsOf(readRecord(record.message)?.content).join("\n");
     const typed = record.api_error === CLAUDE_API_ERROR_CODE || record.api_error_code === CLAUDE_API_ERROR_CODE;
     return apiFloor(text, typed);
   }
@@ -225,7 +222,7 @@ export function detectClaudeVersionRejectionInError(error: unknown): ClaudeVersi
  * "has requested version X" warning and every other error never count.
  */
 export function detectCopilotVersionRejection(input: unknown): CopilotVersionRejection | null {
-  const record = asRecord(input);
+  const record = readRecord(input);
   const text = input instanceof Error
     ? input.message
     : typeof input === "string"
@@ -289,7 +286,7 @@ export function codexErrorKind(errorInfo: unknown): string | null {
     }
     return text.replace(/[_\s-]/g, "").toLowerCase();
   }
-  const record = asRecord(errorInfo);
+  const record = readRecord(errorInfo);
   const keys = record ? Object.keys(record) : [];
   return keys.length === 1 ? keys[0]!.replace(/[_\s-]/g, "").toLowerCase() : "unknown";
 }
@@ -346,16 +343,16 @@ export function detectCodexVersionRejectionInExecEvents(jsonl: string): CodexVer
     if (!line.trim().startsWith("{")) continue;
     let event: Record<string, unknown> | null = null;
     try {
-      event = asRecord(JSON.parse(line));
+      event = readRecord(JSON.parse(line));
     } catch {
       continue;
     }
     if (!event) continue;
-    const item = asRecord(event.item);
+    const item = readRecord(event.item);
     const message = event.type === "error"
       ? event.message
       : event.type === "turn.failed"
-        ? asRecord(event.error)?.message
+        ? readRecord(event.error)?.message
         : event.type === "item.completed" && item?.type === "error" ? item.message : null;
     if (typeof message !== "string") continue;
     const rejection = codexFloorIn(message);
@@ -374,7 +371,7 @@ export type MuseChannelDocument = {
 
 /** The channel document's fields, or null when it is not one (wrong channel, not an object). */
 export function parseMuseChannelDocument(raw: unknown, channel = "muse-stable"): MuseChannelDocument | null {
-  const record = asRecord(raw);
+  const record = readRecord(raw);
   if (!record || record.channel !== channel) return null;
   const text = (key: string): string | null => typeof record[key] === "string" && (record[key] as string).trim() ? (record[key] as string).trim() : null;
   if (record.min_version !== null && record.min_version !== undefined && typeof record.min_version !== "string") return null;

@@ -51,8 +51,8 @@ function directory(answer: () => Response, seen: Array<string | null>) {
 describe("deleted account purge", () => {
   it("deletes or clears every row of each listed account, keeps shared rows and other accounts, and skips the dev directory that refuses", async () => {
     const data = sqliteD1();
-    seed(data, GONE);
     seed(data, KEPT);
+    seed(data, GONE);
     const secrets: Array<string | null> = [];
     const env = {
       DB: data.DB,
@@ -70,6 +70,11 @@ describe("deleted account purge", () => {
     // Only the purge record names the account, until it goes 25 hours after the last purge.
     expect(mentions(data, GONE)).toEqual(["deleted_account_purges.account_id"]);
     expect(mentions(data, KEPT)).toEqual(keptBefore);
+    // Clients page by row number: the next event must not get the number of a purged one.
+    for (const table of ["github_events", "linear_events", "cursor_events"]) {
+      expect(data.rows(`select rowid as seq, event_id from ${table} order by rowid`), table)
+        .toEqual([{ seq: 1, event_id: expect.stringContaining(KEPT) }, { seq: 3, event_id: "purged:2" }]);
+    }
     // Shared rows stay without the account: another account can link the repository or workspace again.
     expect(data.rows(`select repository_key from github_app_repositories where repository_key like '%${GONE}' order by repository_key`))
       .toEqual([{ repository_key: `old-repo-${GONE}` }, { repository_key: `repo-${GONE}` }]);

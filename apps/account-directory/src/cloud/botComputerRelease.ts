@@ -217,7 +217,7 @@ async function release(env: RelayEnv, provider: CloudProvider, candidate: Candid
       who: `${BRAND.NAME} (its ${BRAND.BOT_NOUN} was deleted)`,
       reason: BOT_DELETED_DELETE_REASON,
       ...(restedSaved ? { onlyIfRestedAt: computer.backup_rest_at } : {}),
-    }, { now, waitUntil }, "system");
+    }, { now, waitUntil }, { origin: "system", claimed: claimedUnjoined });
     if (response.ok) {
       deleted = true;
       logCloud("cloud.bot_computer_freed", meta);

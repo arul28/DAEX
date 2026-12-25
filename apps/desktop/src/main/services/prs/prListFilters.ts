@@ -39,6 +39,7 @@ import type { createGithubService } from "../github/githubService";
 import type { Logger } from "../logging/logger";
 import { createKeyedPromiseCache } from "../../../shared/expiringPromiseCache";
 import { githubRepoKey } from "./prGithubReadCache";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 const FILTER_OPTIONS_TTL_MS = 5 * 60_000;
 const SEARCH_TTL_MS = 60_000;
@@ -69,10 +70,6 @@ export type PrListFilterDeps<TTarget extends PrTarget> = {
 };
 
 const asString = (value: unknown): string => (typeof value === "string" ? value : "");
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function httpStatusOf(error: unknown): number | null {
   const status = (error as { status?: unknown } | null)?.status;

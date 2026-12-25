@@ -8,7 +8,7 @@ import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
-import { loadAccount, statusChangeStatements, type ComputerRow } from "../src/cloud/store";
+import { loadAccount, RESIZE_UNANSWERED_ACTION, statusChangeStatements, type ComputerRow } from "../src/cloud/store";
 import { runCloudWakes } from "../src/cloudWake";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, landBeforeIn, MINUTE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
@@ -175,6 +175,12 @@ describe("the Free plan's 60 GB of disk", () => {
 
   const post = (url: string, body: Row) => harness.send(OWNER, "POST", url, body);
   const resize = (body: Row) => post(`/cloud/instances/${INSTANCE}/resize`, { ...XLARGE, ...body });
+  /** `INSTANCE`'s grow from `was` is on the row, and its answer was lost: the provider still has the smaller disk. */
+  function growUnanswered(was: number): void {
+    harness.exec("update cloud_computers set disk_reserved_at = ?, disk_confirmed_gb = ? where instance_id = ?", NOW - MINUTE, was, INSTANCE);
+    harness.insert("cloud_power_log", { instance_id: INSTANCE, user_id: OWNER, action: RESIZE_UNANSWERED_ACTION, reason: "resize", created_at: NOW - MINUTE });
+    harness.net.instances.get(INSTANCE)!.resources = { ...XLARGE, disk: was };
+  }
   /** A Small starts at 4 GB; a grow asks for one step, 4 GB more. */
   const asks = {
     create: () => post("/cloud/instances", { type: "default", resources: { cpu: 2, memory: 4 } }),
@@ -184,11 +190,9 @@ describe("the Free plan's 60 GB of disk", () => {
     }),
     copy: () => post(`/cloud/instances/${INSTANCE}/fork`, {}),
     grow: () => resize({ disk: Number(computer(harness).disk_gb) + 4 }),
-    // The grow is on the row already, and its answer was lost: the provider still has the smaller disk.
     "grow again": () => {
       const disk = Number(computer(harness).disk_gb);
-      harness.exec("update cloud_computers set disk_reserved_at = ?, disk_confirmed_gb = ? where instance_id = ?", NOW - MINUTE, disk - 4, INSTANCE);
-      harness.net.instances.get(INSTANCE)!.resources = { ...XLARGE, disk: disk - 4 };
+      growUnanswered(disk - 4);
       return resize({ disk });
     },
     "size change": () => resize({ cpu: 4, memory: 8 }),
@@ -259,17 +263,15 @@ describe("the Free plan's 60 GB of disk", () => {
     expect(providerCalls(harness, /POST .*\/instances$/)[0]?.body?.resources).toMatchObject({ disk: 8 });
   });
 
-  it("a smaller grow sent while a bigger one runs gives back none of its room", async () => {
-    seedDisks({}, [4, 4]);
+  it("a smaller grow over a bigger one with no answer keeps that one's room while it runs: refused, it gives the bigger one back", async () => {
+    seedDisks({}, [56, 4]);
+    growUnanswered(4);
     let other: Response | undefined;
-    harness.net.after.push(
-      { match: /POST .*\/resize$/, run: async () => { await resize({ disk: 8 }); } },
-      { match: /POST .*\/resize$/, run: async () => { other = await post("/cloud/instances/other1/resize", { ...XLARGE, disk: 48 }); } },
-    );
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { other = await post("/cloud/instances/other1/resize", { ...XLARGE, disk: 48 }); } });
 
-    expect((await resize({ disk: 56 })).status).toBe(200);
+    expect((await resize({ disk: 8 })).status).toBe(200);
 
-    expect(other?.ok ?? false).toBe(false);
+    expect(other?.status).toBe(403);
     expect(held().find((row) => row.instance_id === "other1")?.disk_gb).toBe(4);
   });
 

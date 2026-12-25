@@ -1588,7 +1588,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
 
-      const visitedCursors = new Set(startCursor ? [startCursor] : []);
+      // Without the start: when the relay's numbers have stepped back, a later
+      // page can end on that number again. A true loop still repeats a page's cursor.
+      const visitedCursors = new Set<string>();
       let pageCursor = startCursor;
       let lastSeenCursor = startCursor;
       let lastDeliveryAt: string | null = null;
@@ -1606,8 +1608,10 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           nextCursor?: unknown;
           cursorExpired?: unknown;
           retentionDays?: unknown;
+          retentionMs?: unknown;
           hasMore?: unknown;
         };
+        const pageReadAt = Date.now();
         const events = Array.isArray(payload.events)
           ? useLegacyProjectRoute ? [...payload.events].reverse() : payload.events
           : [];
@@ -1794,9 +1798,15 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         if (responseCursor) pageLastCursor = responseCursor;
         // A seq: cursor still works after its events are pruned. On a cold
         // start or a long disconnect, repair only numbered waits old enough
-        // to have missed history. Older relays keep at least one day.
+        // to have missed history. A relay whose database was full holds less
+        // than a day and says so in `retentionMs`; older relays send days, and
+        // keep at least one. Count back from the answer, not from the request:
+        // an event the relay dropped in between is then inside the gap.
         const retentionDays = typeof payload.retentionDays === "number" && payload.retentionDays >= 1 ? payload.retentionDays : 1;
-        const cutoff = relayReadAt - retentionDays * 86_400_000;
+        const retentionMs = typeof payload.retentionMs === "number" && payload.retentionMs >= 0
+          ? payload.retentionMs
+          : retentionDays * 86_400_000;
+        const cutoff = pageReadAt - retentionMs;
         const possibleGap = pageCursor === startCursor && lastCompleteRelayReadAt < cutoff;
         if (repo && waits?.reconcile && (payload.cursorExpired === true || possibleGap)) {
           const waitRepo = detectedRepo ?? repo;

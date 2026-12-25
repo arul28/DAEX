@@ -301,7 +301,8 @@ type LaneLinearIssueLinkRow = {
   updated_at: string;
 };
 
-type SessionLinearIssueLinkRow = {
+/** One row of any `session_<tracker>_issues` table; the three share their columns. */
+type SessionIssueLinkRow = {
   id: string;
   project_id: string;
   session_id: string;
@@ -317,8 +318,39 @@ type SessionLinearIssueLinkRow = {
   updated_at: string;
 };
 
-type SessionGitHubIssueLinkRow = SessionLinearIssueLinkRow;
-type SessionJiraIssueLinkRow = SessionLinearIssueLinkRow;
+type SessionIssueLink<TIssue> = Omit<SessionLinearIssueLink, "issue"> & { issue: TIssue };
+type LaneIssueLink<TIssue> = Omit<LaneLinearIssueLink, "issue"> & { issue: TIssue };
+
+type SessionIssueLinkOptions = {
+  role?: LaneLinearIssueLinkRole;
+  source?: LaneLinearIssueLinkSource;
+  includeInPr?: boolean;
+  closeOnMerge?: boolean;
+  evidence?: SessionLinearIssueLink["evidence"];
+};
+
+type AttachSessionIssuesArgs<TIssue> = SessionIssueLinkOptions & { chatSessionId: string; issues: TIssue[] };
+
+/** What differs between the trackers whose links live in a `session_<tracker>_issues` table. */
+type SessionIssueTracker<TIssue> = {
+  table: "session_linear_issues" | "session_github_issues" | "session_jira_issues";
+  /** What a missing `closeOnMerge` means: true for GitHub, false for Linear and Jira. */
+  defaultCloseOnMerge: boolean;
+  parseJson: (raw: string | null) => TIssue | null;
+  clone: (issue: TIssue) => TIssue;
+  sessionReadFailedEvent: string;
+  laneSessionsReadFailedEvent: string;
+};
+
+/** A tracker with no lane table of its own: the lane's links are session rows too. */
+type SessionOnlyIssueTracker<TIssue> = SessionIssueTracker<TIssue> & {
+  parseValue: (value: unknown) => TIssue | null;
+  /** Whether a detach request's `issueId` names this issue. */
+  matchesIssueId: (issue: TIssue, issueId: string) => boolean;
+  laneReadFailedEvent: string;
+  laneLinkFailedEvent: string;
+  laneLinkFailedMeta: (issue: TIssue) => Record<string, string>;
+};
 
 /** `getAutoArchiveFacts`: what the archive rules read about one lane. */
 export type LaneAutoArchiveFacts = {
@@ -776,9 +808,11 @@ function parseLaneLinearIssueLink(row: LaneLinearIssueLinkRow | null | undefined
   };
 }
 
-function parseSessionLinearIssueLink(row: SessionLinearIssueLinkRow | null | undefined): SessionLinearIssueLink | null {
-  if (!row) return null;
-  const issue = parseLaneLinearIssueJson(row.issue_json);
+function parseSessionIssueLink<TIssue>(
+  row: SessionIssueLinkRow,
+  parseIssue: (raw: string | null) => TIssue | null,
+): SessionIssueLink<TIssue> | null {
+  const issue = parseIssue(row.issue_json);
   if (!issue) return null;
   return {
     id: row.id,
@@ -795,53 +829,8 @@ function parseSessionLinearIssueLink(row: SessionLinearIssueLinkRow | null | und
   };
 }
 
-function parseSessionGitHubIssueLink(row: SessionGitHubIssueLinkRow | null | undefined): SessionGitHubIssueLink | null {
-  if (!row) return null;
-  const issue = parseLaneGitHubIssueJson(row.issue_json);
-  if (!issue) return null;
-  return {
-    id: row.id,
-    sessionId: row.session_id,
-    laneId: row.lane_id ?? null,
-    issue,
-    role: normalizeLaneLinearIssueLinkRole(row.role),
-    source: normalizeLaneLinearIssueLinkSource(row.source),
-    includeInPr: row.include_in_pr === 1,
-    closeOnMerge: row.close_on_merge === 1,
-    evidence: parseIssueLinkEvidence(row.evidence_json),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function parseSessionJiraIssueLink(row: SessionJiraIssueLinkRow | null | undefined): SessionJiraIssueLink | null {
-  if (!row) return null;
-  const issue = parseLaneJiraIssueJson(row.issue_json);
-  if (!issue) return null;
-  return {
-    id: row.id,
-    sessionId: row.session_id,
-    laneId: row.lane_id ?? null,
-    issue,
-    role: normalizeLaneLinearIssueLinkRole(row.role),
-    source: normalizeLaneLinearIssueLinkSource(row.source),
-    includeInPr: row.include_in_pr === 1,
-    closeOnMerge: row.close_on_merge === 1,
-    evidence: parseIssueLinkEvidence(row.evidence_json),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-/** The lane-shaped view of a GitHub issue link; a lane's own link has no chat in its evidence. */
-function laneGitHubIssueLinkFromSession(link: SessionGitHubIssueLink | null): LaneGitHubIssueLink | null {
-  if (!link?.laneId) return null;
-  const { sessionId: _sessionId, ...rest } = link;
-  return { ...rest, laneId: link.laneId };
-}
-
-/** The lane-shaped view of a Jira issue link. */
-function laneJiraIssueLinkFromSession(link: SessionJiraIssueLink | null): LaneJiraIssueLink | null {
+/** The lane-shaped view of a session issue link; a lane's own link has no chat in its evidence. */
+function laneIssueLinkFromSession<TIssue>(link: SessionIssueLink<TIssue> | null): LaneIssueLink<TIssue> | null {
   if (!link?.laneId) return null;
   const { sessionId: _sessionId, ...rest } = link;
   return { ...rest, laneId: link.laneId };
@@ -2211,43 +2200,6 @@ export function createLaneService({
     }
   };
 
-  /**
-   * GitHub issues the lane is linked to: its own link (a lane made for an
-   * issue, stored under the session id `lane:<laneId>`) and every chat in it
-   * that was handed one.
-   */
-  const getLaneGitHubIssueLinks = (laneId: string): LaneGitHubIssueLink[] => readIssueLinks(
-    "laneService.lane_github_issue_links_read_failed",
-    { laneId },
-    () => db.all<SessionGitHubIssueLinkRow>(
-      `
-        select *
-        from session_github_issues
-        where project_id = ?
-          and lane_id = ?
-        order by updated_at desc
-      `,
-      [projectId, laneId],
-    ).map((row) => laneGitHubIssueLinkFromSession(parseSessionGitHubIssueLink(row)))
-      .filter((link): link is LaneGitHubIssueLink => Boolean(link)),
-  );
-
-  const getLaneJiraIssueLinks = (laneId: string): LaneJiraIssueLink[] => readIssueLinks(
-    "laneService.lane_jira_issue_links_read_failed",
-    { laneId },
-    () => db.all<SessionJiraIssueLinkRow>(
-      `
-        select *
-        from session_jira_issues
-        where project_id = ?
-          and lane_id = ?
-        order by updated_at desc
-      `,
-      [projectId, laneId],
-    ).map((row) => laneJiraIssueLinkFromSession(parseSessionJiraIssueLink(row)))
-      .filter((link): link is LaneJiraIssueLink => Boolean(link)),
-  );
-
   const getLaneLinearIssueLinks = (laneId: string): LaneLinearIssueLink[] => readIssueLinks(
     "laneService.lane_linear_issue_links_read_failed",
     { laneId },
@@ -2370,319 +2322,292 @@ export function createLaneService({
       linearIssueLinks: getLaneLinearIssueLinks(row.id),
     });
 
-  const getSessionLinearIssueLinks = (sessionId: string): SessionLinearIssueLink[] => {
-    const id = sessionId.trim();
-    if (!id) return [];
-    return readIssueLinks("laneService.session_linear_issue_links_read_failed", { sessionId: id }, () => db.all<SessionLinearIssueLinkRow>(
+  /** Read and write one tracker's `session_<tracker>_issues` rows. */
+  const createSessionIssueLinkStore = <TIssue extends { id: string }>(tracker: SessionIssueTracker<TIssue>) => {
+    const { table } = tracker;
+    const list = (
+      event: string,
+      meta: Record<string, string>,
+      scope: "session_id" | "lane_id",
+      scopeId: string,
+    ): SessionIssueLink<TIssue>[] => readIssueLinks(event, meta, () => db.all<SessionIssueLinkRow>(
       `
         select *
-        from session_linear_issues
+        from ${table}
         where project_id = ?
-          and session_id = ?
+          and ${scope} = ?
         order by
           case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
           updated_at desc
       `,
-      [projectId, id],
-    ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link)));
+      [projectId, scopeId],
+    ).map((row) => parseSessionIssueLink(row, tracker.parseJson))
+      .filter((link): link is SessionIssueLink<TIssue> => Boolean(link)));
+
+    return {
+      listForSession: (sessionId: string): SessionIssueLink<TIssue>[] => {
+        const id = sessionId.trim();
+        return id ? list(tracker.sessionReadFailedEvent, { sessionId: id }, "session_id", id) : [];
+      },
+
+      listForLaneSessions: (laneId: string): SessionIssueLink<TIssue>[] => {
+        const id = laneId.trim();
+        return id ? list(tracker.laneSessionsReadFailedEvent, { laneId: id }, "lane_id", id) : [];
+      },
+
+      upsert: (args: SessionIssueLinkOptions & {
+        sessionId: string;
+        laneId?: string | null;
+        issue: TIssue;
+        role: LaneLinearIssueLinkRole;
+        source: LaneLinearIssueLinkSource;
+      }): SessionIssueLink<TIssue> => {
+        const sessionId = args.sessionId.trim();
+        const laneId = args.laneId?.trim() || null;
+        const now = new Date().toISOString();
+        const includeInPr = args.includeInPr !== false;
+        const closeOnMerge = tracker.defaultCloseOnMerge ? args.closeOnMerge !== false : args.closeOnMerge === true;
+        db.run("begin");
+        try {
+          db.run(
+            `
+              delete from ${table}
+              where project_id = ?
+                and session_id = ?
+                and issue_id = ?
+                and role = ?
+            `,
+            [projectId, sessionId, args.issue.id, args.role],
+          );
+          const id = randomUUID();
+          db.run(
+            `
+              insert into ${table}(
+                id, project_id, session_id, lane_id, issue_id, issue_json, role, source,
+                include_in_pr, close_on_merge, evidence_json, created_at, updated_at
+              )
+              values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `,
+            [
+              id,
+              projectId,
+              sessionId,
+              laneId,
+              args.issue.id,
+              JSON.stringify(args.issue),
+              args.role,
+              args.source,
+              includeInPr ? 1 : 0,
+              closeOnMerge ? 1 : 0,
+              args.evidence ? JSON.stringify(args.evidence) : null,
+              now,
+              now,
+            ],
+          );
+          db.run("commit");
+          return {
+            id,
+            sessionId,
+            laneId,
+            issue: tracker.clone(args.issue),
+            role: args.role,
+            source: args.source,
+            includeInPr,
+            closeOnMerge,
+            evidence: args.evidence ?? null,
+            createdAt: now,
+            updatedAt: now,
+          };
+        } catch (err) {
+          try { db.run("rollback"); } catch { /* keep original issue-link error */ }
+          throw err;
+        }
+      },
+    };
   };
 
-  const upsertSessionLinearIssueLink = (args: {
-    sessionId: string;
-    laneId?: string | null;
-    issue: LaneLinearIssue;
-    role: LaneLinearIssueLinkRole;
-    source: LaneLinearIssueLinkSource;
-    includeInPr?: boolean;
-    closeOnMerge?: boolean;
-    evidence?: SessionLinearIssueLink["evidence"];
-  }): SessionLinearIssueLink => {
-    const sessionId = args.sessionId.trim();
-    const laneId = args.laneId?.trim() || null;
-    const now = new Date().toISOString();
-    const includeInPr = args.includeInPr !== false;
-    const closeOnMerge = args.closeOnMerge === true;
-    db.run("begin");
-    try {
-      db.run(
-        `
-          delete from session_linear_issues
-          where project_id = ?
-            and session_id = ?
-            and issue_id = ?
-            and role = ?
-        `,
-        [projectId, sessionId, args.issue.id, args.role],
-      );
-      const id = randomUUID();
-      db.run(
-        `
-          insert into session_linear_issues(
-            id, project_id, session_id, lane_id, issue_id, issue_json, role, source,
-            include_in_pr, close_on_merge, evidence_json, created_at, updated_at
-          )
-          values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-        [
-          id,
-          projectId,
-          sessionId,
-          laneId,
-          args.issue.id,
-          JSON.stringify(args.issue),
-          args.role,
-          args.source,
-          includeInPr ? 1 : 0,
-          closeOnMerge ? 1 : 0,
-          args.evidence ? JSON.stringify(args.evidence) : null,
-          now,
-          now,
-        ],
-      );
-      db.run("commit");
-      return {
-        id,
-        sessionId,
-        laneId,
-        issue: cloneLaneLinearIssue(args.issue),
-        role: args.role,
-        source: args.source,
-        includeInPr,
-        closeOnMerge,
-        evidence: args.evidence ?? null,
-        createdAt: now,
-        updatedAt: now,
-      };
-    } catch (err) {
-      try { db.run("rollback"); } catch { /* keep original issue-link error */ }
-      throw err;
-    }
+  /** The whole link life cycle of a tracker whose lane links are session rows (GitHub, Jira). */
+  const createSessionOnlyIssueLinkStore = <TIssue extends { id: string }>(tracker: SessionOnlyIssueTracker<TIssue>) => {
+    const { table } = tracker;
+    const store = createSessionIssueLinkStore(tracker);
+    const parseLaneLinks = (rows: SessionIssueLinkRow[]): LaneIssueLink<TIssue>[] => rows
+      .map((row) => laneIssueLinkFromSession(parseSessionIssueLink(row, tracker.parseJson)))
+      .filter((link): link is LaneIssueLink<TIssue> => Boolean(link));
+
+    return {
+      ...store,
+
+      /**
+       * Issues the lane is linked to: its own link (a lane made for an issue,
+       * stored under the session id `lane:<laneId>`) and every chat in it that
+       * was handed one. Newest first; `listForLaneSessions` sorts by role first.
+       */
+      listForLane: (laneId: string): LaneIssueLink<TIssue>[] => readIssueLinks(
+        tracker.laneReadFailedEvent,
+        { laneId },
+        () => parseLaneLinks(db.all<SessionIssueLinkRow>(
+          `
+            select *
+            from ${table}
+            where project_id = ?
+              and lane_id = ?
+            order by updated_at desc
+          `,
+          [projectId, laneId],
+        )),
+      ),
+
+      /** `listForLane` for every lane at once. */
+      listByLaneId: (): Map<string, LaneIssueLink<TIssue>[]> => {
+        const linksByLaneId = new Map<string, LaneIssueLink<TIssue>[]>();
+        try {
+          const links = parseLaneLinks(db.all<SessionIssueLinkRow>(
+            `
+              select *
+              from ${table}
+              where project_id = ?
+                and lane_id is not null
+              order by updated_at desc
+            `,
+            [projectId],
+          ));
+          for (const link of links) {
+            const list = linksByLaneId.get(link.laneId) ?? [];
+            list.push(link);
+            linksByLaneId.set(link.laneId, list);
+          }
+        } catch {
+          // Non-fatal — linked issue metadata is additive.
+        }
+        return linksByLaneId;
+      },
+
+      /** A lane made for an issue: one link row under `lane:<laneId>`, so its PR names the issue. */
+      linkToLane: (laneId: string, value: TIssue | null): void => {
+        const issue = value ? tracker.parseValue(value) : null;
+        if (!issue) return;
+        try {
+          store.upsert({
+            sessionId: `lane:${laneId}`,
+            laneId,
+            issue,
+            role: "primary",
+            source: "lane_link",
+            includeInPr: true,
+            closeOnMerge: tracker.defaultCloseOnMerge,
+          });
+        } catch (error) {
+          logger.warn(tracker.laneLinkFailedEvent, {
+            laneId,
+            ...tracker.laneLinkFailedMeta(issue),
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+
+      attach: (args: AttachSessionIssuesArgs<TIssue>): SessionIssueLink<TIssue>[] => {
+        const chatSessionId = args.chatSessionId.trim();
+        if (!chatSessionId) throw new Error("chatSessionId is required.");
+        const laneId = resolveSessionLaneId(chatSessionId);
+        const role = args.role ?? "worked";
+        const source = args.source ?? "chat_attach";
+        const includeInPr = args.includeInPr ?? true;
+        const closeOnMerge = args.closeOnMerge ?? tracker.defaultCloseOnMerge;
+        const evidence = args.evidence ?? { chatSessionId };
+        const links: SessionIssueLink<TIssue>[] = [];
+        const seen = new Set<string>();
+        for (const issue of args.issues) {
+          const normalized = tracker.parseValue(issue);
+          if (!normalized || seen.has(normalized.id)) continue;
+          seen.add(normalized.id);
+          links.push(store.upsert({
+            sessionId: chatSessionId,
+            laneId,
+            issue: normalized,
+            role,
+            source,
+            includeInPr,
+            closeOnMerge,
+            evidence,
+          }));
+        }
+        // The lane summary carries these links ("Linked in ADE", the PR's closes).
+        if (laneId && links.length > 0) invalidateLaneListCache();
+        return links;
+      },
+
+      detach: (args: { chatSessionId: string; issueId?: string }): boolean => {
+        const chatSessionId = args.chatSessionId.trim();
+        if (!chatSessionId) throw new Error("chatSessionId is required.");
+        const issueId = args.issueId?.trim() || null;
+        const before = store.listForSession(chatSessionId);
+        const target = issueId ? before.filter((link) => tracker.matchesIssueId(link.issue, issueId)) : before;
+        if (!target.length) return false;
+        db.run("begin");
+        try {
+          for (const link of target) {
+            db.run(`delete from ${table} where project_id = ? and id = ?`, [projectId, link.id]);
+            // The lane made for this issue carries its own link (`lane:<laneId>`).
+            // Taking the issue off the chat also takes it off the lane, or the
+            // lane's PR would still close an issue the user detached.
+            if (link.laneId && !chatSessionId.startsWith("lane:")) {
+              db.run(
+                `delete from ${table} where project_id = ? and session_id = ? and issue_id = ?`,
+                [projectId, `lane:${link.laneId}`, link.issue.id],
+              );
+            }
+          }
+          db.run("commit");
+        } catch (err) {
+          try { db.run("rollback"); } catch { /* keep original detach error */ }
+          throw err;
+        }
+        if (target.some((link) => link.laneId)) invalidateLaneListCache();
+        return true;
+      },
+    };
   };
 
-  const getSessionGitHubIssueLinks = (sessionId: string): SessionGitHubIssueLink[] => {
-    const id = sessionId.trim();
-    if (!id) return [];
-    return readIssueLinks("laneService.session_github_issue_links_read_failed", { sessionId: id }, () => db.all<SessionGitHubIssueLinkRow>(
-      `
-        select *
-        from session_github_issues
-        where project_id = ?
-          and session_id = ?
-        order by
-          case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-          updated_at desc
-      `,
-      [projectId, id],
-    ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link)));
-  };
+  const {
+    upsert: upsertSessionLinearIssueLink,
+    listForSession: getSessionLinearIssueLinks,
+    listForLaneSessions: getLaneSessionsLinearIssueLinks,
+  } = createSessionIssueLinkStore<LaneLinearIssue>({
+    table: "session_linear_issues",
+    defaultCloseOnMerge: false,
+    parseJson: parseLaneLinearIssueJson,
+    clone: cloneLaneLinearIssue,
+    sessionReadFailedEvent: "laneService.session_linear_issue_links_read_failed",
+    laneSessionsReadFailedEvent: "laneService.lane_sessions_linear_issue_links_read_failed",
+  });
 
-  const getSessionJiraIssueLinks = (sessionId: string): SessionJiraIssueLink[] => {
-    const id = sessionId.trim();
-    if (!id) return [];
-    return readIssueLinks("laneService.session_jira_issue_links_read_failed", { sessionId: id }, () => db.all<SessionJiraIssueLinkRow>(
-      `
-        select *
-        from session_jira_issues
-        where project_id = ?
-          and session_id = ?
-        order by
-          case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-          updated_at desc
-      `,
-      [projectId, id],
-    ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link)));
-  };
+  const githubIssueLinks = createSessionOnlyIssueLinkStore<LaneGitHubIssue>({
+    table: "session_github_issues",
+    defaultCloseOnMerge: true,
+    parseJson: parseLaneGitHubIssueJson,
+    parseValue: parseLaneGitHubIssueValue,
+    clone: cloneLaneGitHubIssue,
+    matchesIssueId: (issue, issueId) => issue.id === issueId || `${issue.owner}/${issue.repo}#${issue.number}` === issueId,
+    sessionReadFailedEvent: "laneService.session_github_issue_links_read_failed",
+    laneSessionsReadFailedEvent: "laneService.lane_sessions_github_issue_links_read_failed",
+    laneReadFailedEvent: "laneService.lane_github_issue_links_read_failed",
+    laneLinkFailedEvent: "laneService.github_issue_link_failed",
+    laneLinkFailedMeta: (issue) => ({ issueId: issue.id }),
+  });
 
-  const upsertSessionGitHubIssueLink = (args: {
-    sessionId: string;
-    laneId?: string | null;
-    issue: LaneGitHubIssue;
-    role: LaneLinearIssueLinkRole;
-    source: LaneLinearIssueLinkSource;
-    includeInPr?: boolean;
-    closeOnMerge?: boolean;
-    evidence?: SessionGitHubIssueLink["evidence"];
-  }): SessionGitHubIssueLink => {
-    const sessionId = args.sessionId.trim();
-    const laneId = args.laneId?.trim() || null;
-    const now = new Date().toISOString();
-    const includeInPr = args.includeInPr !== false;
-    const closeOnMerge = args.closeOnMerge !== false;
-    db.run("begin");
-    try {
-      db.run(
-        `
-          delete from session_github_issues
-          where project_id = ?
-            and session_id = ?
-            and issue_id = ?
-            and role = ?
-        `,
-        [projectId, sessionId, args.issue.id, args.role],
-      );
-      const id = randomUUID();
-      db.run(
-        `
-          insert into session_github_issues(
-            id, project_id, session_id, lane_id, issue_id, issue_json, role, source,
-            include_in_pr, close_on_merge, evidence_json, created_at, updated_at
-          )
-          values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-        [
-          id,
-          projectId,
-          sessionId,
-          laneId,
-          args.issue.id,
-          JSON.stringify(args.issue),
-          args.role,
-          args.source,
-          includeInPr ? 1 : 0,
-          closeOnMerge ? 1 : 0,
-          args.evidence ? JSON.stringify(args.evidence) : null,
-          now,
-          now,
-        ],
-      );
-      db.run("commit");
-      return {
-        id,
-        sessionId,
-        laneId,
-        issue: cloneLaneGitHubIssue(args.issue),
-        role: args.role,
-        source: args.source,
-        includeInPr,
-        closeOnMerge,
-        evidence: args.evidence ?? null,
-        createdAt: now,
-        updatedAt: now,
-      };
-    } catch (err) {
-      try { db.run("rollback"); } catch { /* keep original issue-link error */ }
-      throw err;
-    }
-  };
-
-  const upsertSessionJiraIssueLink = (args: {
-    sessionId: string;
-    laneId?: string | null;
-    issue: LaneJiraIssue;
-    role: LaneLinearIssueLinkRole;
-    source: LaneLinearIssueLinkSource;
-    includeInPr?: boolean;
-    closeOnMerge?: boolean;
-    evidence?: SessionJiraIssueLink["evidence"];
-  }): SessionJiraIssueLink => {
-    const sessionId = args.sessionId.trim();
-    const laneId = args.laneId?.trim() || null;
-    const now = new Date().toISOString();
-    const includeInPr = args.includeInPr !== false;
-    const closeOnMerge = args.closeOnMerge === true;
-    db.run("begin");
-    try {
-      db.run(
-        `
-          delete from session_jira_issues
-          where project_id = ?
-            and session_id = ?
-            and issue_id = ?
-            and role = ?
-        `,
-        [projectId, sessionId, args.issue.id, args.role],
-      );
-      const id = randomUUID();
-      db.run(
-        `
-          insert into session_jira_issues(
-            id, project_id, session_id, lane_id, issue_id, issue_json, role, source,
-            include_in_pr, close_on_merge, evidence_json, created_at, updated_at
-          )
-          values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-        [
-          id,
-          projectId,
-          sessionId,
-          laneId,
-          args.issue.id,
-          JSON.stringify(args.issue),
-          args.role,
-          args.source,
-          includeInPr ? 1 : 0,
-          closeOnMerge ? 1 : 0,
-          args.evidence ? JSON.stringify(args.evidence) : null,
-          now,
-          now,
-        ],
-      );
-      db.run("commit");
-      return {
-        id,
-        sessionId,
-        laneId,
-        issue: cloneLaneJiraIssue(args.issue),
-        role: args.role,
-        source: args.source,
-        includeInPr,
-        closeOnMerge,
-        evidence: args.evidence ?? null,
-        createdAt: now,
-        updatedAt: now,
-      };
-    } catch (err) {
-      try { db.run("rollback"); } catch { /* keep original issue-link error */ }
-      throw err;
-    }
-  };
-
-  /** A lane made for a GitHub issue: one link row under `lane:<laneId>`, so its PR closes the issue. */
-  const linkGitHubIssueToLane = (laneId: string, value: LaneGitHubIssue | null): void => {
-    const issue = value ? parseLaneGitHubIssueValue(value) : null;
-    if (!issue) return;
-    try {
-      upsertSessionGitHubIssueLink({
-        sessionId: `lane:${laneId}`,
-        laneId,
-        issue,
-        role: "primary",
-        source: "lane_link",
-        includeInPr: true,
-        closeOnMerge: true,
-      });
-    } catch (error) {
-      logger.warn("laneService.github_issue_link_failed", {
-        laneId,
-        issueId: issue.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  /** A lane made for a Jira issue keeps its own issue link for PR references. */
-  const linkJiraIssueToLane = (laneId: string, value: LaneJiraIssue | null): void => {
-    const issue = value ? parseLaneJiraIssueValue(value) : null;
-    if (!issue) return;
-    try {
-      upsertSessionJiraIssueLink({
-        sessionId: `lane:${laneId}`,
-        laneId,
-        issue,
-        role: "primary",
-        source: "lane_link",
-        includeInPr: true,
-        closeOnMerge: false,
-      });
-    } catch (error) {
-      logger.warn("laneService.jira_issue_link_failed", {
-        laneId,
-        issueId: issue.id,
-        issueKey: issue.key,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
+  const jiraIssueLinks = createSessionOnlyIssueLinkStore<LaneJiraIssue>({
+    table: "session_jira_issues",
+    defaultCloseOnMerge: false,
+    parseJson: parseLaneJiraIssueJson,
+    parseValue: parseLaneJiraIssueValue,
+    clone: cloneLaneJiraIssue,
+    matchesIssueId: (issue, issueId) => issue.id === issueId || issue.key === issueId,
+    sessionReadFailedEvent: "laneService.session_jira_issue_links_read_failed",
+    laneSessionsReadFailedEvent: "laneService.lane_sessions_jira_issue_links_read_failed",
+    laneReadFailedEvent: "laneService.lane_jira_issue_links_read_failed",
+    laneLinkFailedEvent: "laneService.jira_issue_link_failed",
+    laneLinkFailedMeta: (issue) => ({ issueId: issue.id, issueKey: issue.key }),
+  });
 
   const getAllLaneRows = (includeArchived = false) =>
     db.all<LaneRow>(
@@ -4372,51 +4297,8 @@ export function createLaneService({
       // Non-fatal — linked issue metadata is additive.
     }
 
-    const githubIssueLinksByLaneId = new Map<string, LaneGitHubIssueLink[]>();
-    try {
-      const githubRows = db.all<SessionGitHubIssueLinkRow>(
-        `
-          select *
-          from session_github_issues
-          where project_id = ?
-            and lane_id is not null
-          order by updated_at desc
-        `,
-        [projectId],
-      );
-      for (const githubRow of githubRows) {
-        const link = laneGitHubIssueLinkFromSession(parseSessionGitHubIssueLink(githubRow));
-        if (!link) continue;
-        const list = githubIssueLinksByLaneId.get(link.laneId) ?? [];
-        list.push(link);
-        githubIssueLinksByLaneId.set(link.laneId, list);
-      }
-    } catch {
-      // Non-fatal — linked issue metadata is additive.
-    }
-
-    const jiraIssueLinksByLaneId = new Map<string, LaneJiraIssueLink[]>();
-    try {
-      const jiraRows = db.all<SessionJiraIssueLinkRow>(
-        `
-          select *
-          from session_jira_issues
-          where project_id = ?
-            and lane_id is not null
-          order by updated_at desc
-        `,
-        [projectId],
-      );
-      for (const jiraRow of jiraRows) {
-        const link = laneJiraIssueLinkFromSession(parseSessionJiraIssueLink(jiraRow));
-        if (!link) continue;
-        const list = jiraIssueLinksByLaneId.get(link.laneId) ?? [];
-        list.push(link);
-        jiraIssueLinksByLaneId.set(link.laneId, list);
-      }
-    } catch {
-      // Non-fatal — linked issue metadata is additive.
-    }
+    const githubIssueLinksByLaneId = githubIssueLinks.listByLaneId();
+    const jiraIssueLinksByLaneId = jiraIssueLinks.listByLaneId();
 
     const { resolveWorktreeAvailable, resolveStatus } = await createLaneStatusResolver({
       rows,
@@ -4807,8 +4689,8 @@ export function createLaneService({
         linearIssue = args.linearIssue
           ? upsertLaneLinearIssue(laneId, args.linearIssue, branchRef)
           : null;
-        linkGitHubIssueToLane(laneId, args.githubIssue ?? null);
-        linkJiraIssueToLane(laneId, args.jiraIssue ?? null);
+        githubIssueLinks.linkToLane(laneId, args.githubIssue ?? null);
+        jiraIssueLinks.linkToLane(laneId, args.jiraIssue ?? null);
         invalidateLanePathCaches();
 
       } catch (error) {
@@ -4858,8 +4740,8 @@ export function createLaneService({
       activeBranchProfile: ensureBranchProfileForRow(row),
       linearIssue,
       linearIssueLinks: getLaneLinearIssueLinks(laneId),
-      githubIssueLinks: getLaneGitHubIssueLinks(laneId),
-      jiraIssueLinks: getLaneJiraIssueLinks(laneId),
+      githubIssueLinks: githubIssueLinks.listForLane(laneId),
+      jiraIssueLinks: jiraIssueLinks.listForLane(laneId),
     });
     if (linearIssue) notifyLinearIssueLinked(summary, linearIssue);
 
@@ -7383,8 +7265,8 @@ export function createLaneService({
         activeBranchProfile: ensureBranchProfileForRow(row),
         linearIssue: getLaneLinearIssue(row.id),
         linearIssueLinks: getLaneLinearIssueLinks(row.id),
-        githubIssueLinks: getLaneGitHubIssueLinks(row.id),
-        jiraIssueLinks: getLaneJiraIssueLinks(row.id),
+        githubIssueLinks: githubIssueLinks.listForLane(row.id),
+        jiraIssueLinks: jiraIssueLinks.listForLane(row.id),
       });
     },
 
@@ -7676,20 +7558,7 @@ export function createLaneService({
      * lane → Linear attachment for issues that were only attached to a session.
      */
     listLinearIssuesForLaneSessions(args: { laneId: string }): SessionLinearIssueLink[] {
-      const id = args.laneId.trim();
-      if (!id) return [];
-      return readIssueLinks("laneService.lane_sessions_linear_issue_links_read_failed", { laneId: id }, () => db.all<SessionLinearIssueLinkRow>(
-        `
-          select *
-          from session_linear_issues
-          where project_id = ?
-            and lane_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, id],
-      ).map(parseSessionLinearIssueLink).filter((link): link is SessionLinearIssueLink => Boolean(link)));
+      return getLaneSessionsLinearIssueLinks(args.laneId);
     },
 
     /**
@@ -7697,174 +7566,33 @@ export function createLaneService({
      * GitHub links stay session-scoped (no lane-level GitHub table). Default
      * `closeOnMerge` is true so PR bodies get `Closes owner/repo#n`.
      */
-    attachGitHubIssueToSession(args: {
-      chatSessionId: string;
-      issues: LaneGitHubIssue[];
-      role?: LaneLinearIssueLinkRole;
-      source?: LaneLinearIssueLinkSource;
-      includeInPr?: boolean;
-      closeOnMerge?: boolean;
-      evidence?: SessionGitHubIssueLink["evidence"];
-    }): SessionGitHubIssueLink[] {
-      const chatSessionId = args.chatSessionId.trim();
-      if (!chatSessionId) throw new Error("chatSessionId is required.");
-      const laneId = resolveSessionLaneId(chatSessionId);
-      const role = args.role ?? "worked";
-      const source = args.source ?? "chat_attach";
-      const includeInPr = args.includeInPr ?? true;
-      const closeOnMerge = args.closeOnMerge ?? true;
-      const evidence = args.evidence ?? { chatSessionId };
-      const links: SessionGitHubIssueLink[] = [];
-      const seen = new Set<string>();
-      for (const issue of args.issues) {
-        const normalized = parseLaneGitHubIssueValue(issue);
-        if (!normalized || seen.has(normalized.id)) continue;
-        seen.add(normalized.id);
-        links.push(upsertSessionGitHubIssueLink({
-          sessionId: chatSessionId,
-          laneId,
-          issue: normalized,
-          role,
-          source,
-          includeInPr,
-          closeOnMerge,
-          evidence,
-        }));
-      }
-      // The lane summary carries these links ("Linked in ADE", the PR's closes).
-      if (laneId && links.length > 0) invalidateLaneListCache();
-      return links;
+    attachGitHubIssueToSession(args: AttachSessionIssuesArgs<LaneGitHubIssue>): SessionGitHubIssueLink[] {
+      return githubIssueLinks.attach(args);
     },
 
     detachGitHubIssueFromSession(args: { chatSessionId: string; issueId?: string }): boolean {
-      const chatSessionId = args.chatSessionId.trim();
-      if (!chatSessionId) throw new Error("chatSessionId is required.");
-      const issueId = args.issueId?.trim() || null;
-      const before = getSessionGitHubIssueLinks(chatSessionId);
-      const target = issueId
-        ? before.filter((link) => link.issue.id === issueId || `${link.issue.owner}/${link.issue.repo}#${link.issue.number}` === issueId)
-        : before;
-      if (!target.length) return false;
-      db.run("begin");
-      try {
-        for (const link of target) {
-          db.run(
-            "delete from session_github_issues where project_id = ? and id = ?",
-            [projectId, link.id],
-          );
-          // The lane made for this issue carries its own link (`lane:<laneId>`).
-          // Taking the issue off the chat also takes it off the lane, or the
-          // lane's PR would still close an issue the user detached.
-          if (link.laneId && !chatSessionId.startsWith("lane:")) {
-            db.run(
-              "delete from session_github_issues where project_id = ? and session_id = ? and issue_id = ?",
-              [projectId, `lane:${link.laneId}`, link.issue.id],
-            );
-          }
-        }
-        db.run("commit");
-      } catch (err) {
-        try { db.run("rollback"); } catch { /* keep original detach error */ }
-        throw err;
-      }
-      if (target.some((link) => link.laneId)) invalidateLaneListCache();
-      return true;
+      return githubIssueLinks.detach(args);
     },
 
     listGitHubIssuesForSession(args: { chatSessionId: string }): SessionGitHubIssueLink[] {
-      return getSessionGitHubIssueLinks(args.chatSessionId);
+      return githubIssueLinks.listForSession(args.chatSessionId);
     },
 
     listGitHubIssuesForLaneSessions(args: { laneId: string }): SessionGitHubIssueLink[] {
-      const id = args.laneId.trim();
-      if (!id) return [];
-      return readIssueLinks("laneService.lane_sessions_github_issue_links_read_failed", { laneId: id }, () => db.all<SessionGitHubIssueLinkRow>(
-        `
-          select *
-          from session_github_issues
-          where project_id = ?
-            and lane_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, id],
-      ).map(parseSessionGitHubIssueLink).filter((link): link is SessionGitHubIssueLink => Boolean(link)));
+      return githubIssueLinks.listForLaneSessions(args.laneId);
     },
 
-    /** Attach Jira issues to a chat or CLI session, and mirror them onto its lane. */
-    attachJiraIssueToSession(args: {
-      chatSessionId: string;
-      issues: LaneJiraIssue[];
-      role?: LaneLinearIssueLinkRole;
-      source?: LaneLinearIssueLinkSource;
-      includeInPr?: boolean;
-      closeOnMerge?: boolean;
-      evidence?: SessionJiraIssueLink["evidence"];
-    }): SessionJiraIssueLink[] {
-      const chatSessionId = args.chatSessionId.trim();
-      if (!chatSessionId) throw new Error("chatSessionId is required.");
-      const laneId = resolveSessionLaneId(chatSessionId);
-      const role = args.role ?? "worked";
-      const source = args.source ?? "chat_attach";
-      const includeInPr = args.includeInPr ?? true;
-      const closeOnMerge = args.closeOnMerge ?? false;
-      const evidence = args.evidence ?? { chatSessionId };
-      const links: SessionJiraIssueLink[] = [];
-      const seen = new Set<string>();
-      for (const issue of args.issues) {
-        const normalized = parseLaneJiraIssueValue(issue);
-        if (!normalized || seen.has(normalized.id)) continue;
-        seen.add(normalized.id);
-        links.push(upsertSessionJiraIssueLink({
-          sessionId: chatSessionId,
-          laneId,
-          issue: normalized,
-          role,
-          source,
-          includeInPr,
-          closeOnMerge,
-          evidence,
-        }));
-      }
-      if (laneId && links.length > 0) invalidateLaneListCache();
-      return links;
+    /** Attach Jira issues to a chat or CLI session. Like GitHub links, they stay session-scoped. */
+    attachJiraIssueToSession(args: AttachSessionIssuesArgs<LaneJiraIssue>): SessionJiraIssueLink[] {
+      return jiraIssueLinks.attach(args);
     },
 
     detachJiraIssueFromSession(args: { chatSessionId: string; issueId?: string }): boolean {
-      const chatSessionId = args.chatSessionId.trim();
-      if (!chatSessionId) throw new Error("chatSessionId is required.");
-      const issueId = args.issueId?.trim() || null;
-      const before = getSessionJiraIssueLinks(chatSessionId);
-      const target = issueId
-        ? before.filter((link) => link.issue.id === issueId || link.issue.key === issueId)
-        : before;
-      if (!target.length) return false;
-      db.run("begin");
-      try {
-        for (const link of target) {
-          db.run(
-            "delete from session_jira_issues where project_id = ? and id = ?",
-            [projectId, link.id],
-          );
-          if (link.laneId && !chatSessionId.startsWith("lane:")) {
-            db.run(
-              "delete from session_jira_issues where project_id = ? and session_id = ? and issue_id = ?",
-              [projectId, `lane:${link.laneId}`, link.issue.id],
-            );
-          }
-        }
-        db.run("commit");
-      } catch (err) {
-        try { db.run("rollback"); } catch { /* keep original detach error */ }
-        throw err;
-      }
-      if (target.some((link) => link.laneId)) invalidateLaneListCache();
-      return true;
+      return jiraIssueLinks.detach(args);
     },
 
     listJiraIssuesForSession(args: { chatSessionId: string }): SessionJiraIssueLink[] {
-      return getSessionJiraIssueLinks(args.chatSessionId);
+      return jiraIssueLinks.listForSession(args.chatSessionId);
     },
 
     /** Read a bounded, rotating page of every tracker linked to one session. */
@@ -7927,20 +7655,7 @@ export function createLaneService({
     },
 
     listJiraIssuesForLaneSessions(args: { laneId: string }): SessionJiraIssueLink[] {
-      const id = args.laneId.trim();
-      if (!id) return [];
-      return readIssueLinks("laneService.lane_sessions_jira_issue_links_read_failed", { laneId: id }, () => db.all<SessionJiraIssueLinkRow>(
-        `
-          select *
-          from session_jira_issues
-          where project_id = ?
-            and lane_id = ?
-          order by
-            case role when 'primary' then 0 when 'worked' then 1 when 'referenced' then 2 else 3 end,
-            updated_at desc
-        `,
-        [projectId, id],
-      ).map(parseSessionJiraIssueLink).filter((link): link is SessionJiraIssueLink => Boolean(link)));
+      return jiraIssueLinks.listForLaneSessions(args.laneId);
     },
 
     /**

@@ -21,6 +21,7 @@ import type {
   CursorSdkPermissionPolicy,
 } from "./cursorSdkProtocol";
 import { ADE_DIR_NAMES, resolveProjectAdeDir, withCurrentAdeDirName } from "../../../shared/adeDirNames";
+import { readRecord } from "../../../shared/guards";
 
 type CursorSessionModeInput = Pick<AgentChatSession, "cursorModeId" | "opencodePermissionMode" | "permissionMode">
   & Partial<Pick<AgentChatSession, "interactionMode" | "strictMcpConfig">>;
@@ -245,12 +246,6 @@ export function cursorSdkSettingSources(
   return [...DEFAULT_CURSOR_SETTING_SOURCES];
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 function readString(value: unknown): string | null {
   const text = typeof value === "string" ? value.trim() : "";
   return text.length ? text : null;
@@ -262,7 +257,7 @@ function normalizeToolName(value: string): string {
 
 function extractNestedRecord(record: Record<string, unknown>, keys: string[]): Record<string, unknown> | null {
   for (const key of keys) {
-    const nested = asRecord(record[key]);
+    const nested = readRecord(record[key]);
     if (nested) return nested;
   }
   return null;
@@ -275,7 +270,7 @@ function extractNestedRecord(record: Record<string, unknown>, keys: string[]): R
  * DAEX-owned server name.
  */
 export function extractCursorHookMcpServerName(raw: unknown): string | null {
-  const record = asRecord(raw);
+  const record = readRecord(raw);
   if (!record) return null;
   const nestedTool = extractNestedRecord(record, ["tool", "toolCall", "tool_call"]);
   return readString(record.mcp_server_name)
@@ -306,7 +301,7 @@ function isCursorMcpResourceTool(toolName: string): boolean {
 export function extractCursorHookMcpToolName(
   request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
 ): string | null {
-  const record = asRecord(request.raw);
+  const record = readRecord(request.raw);
   const nestedTool = record ? extractNestedRecord(record, ["tool", "toolCall", "tool_call"]) : null;
   const explicit = readString(record?.mcp_tool_name)
     ?? readString(record?.mcpToolName)
@@ -341,7 +336,7 @@ function hostVerdictOnCursorMcp(policy: AgentChatPermissionPolicy, request: Curs
   const server = extractCursorHookMcpServerName(request.raw) ?? parseMcpToolName(request.toolName)?.server;
   if (isCursorMcpResourceTool(request.toolName)) {
     // Only the input names the server of a resource, and Cursor asks that one.
-    const asked = server ?? readString(asRecord(request.toolInput)?.server);
+    const asked = server ?? readString(readRecord(request.toolInput)?.server);
     const judge = (rules: Partial<AgentChatPermissionPolicy>, toolName: string) =>
       evaluatePermissionPolicy({ ...rules, fallback: "ask" }, { toolName, provider: "cursor" });
     // A rule can name Cursor's tool or the server, so `fallback` answers only when neither has one.
@@ -375,7 +370,7 @@ function daexOwnCursorMcpServer(
 }
 
 export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookRequest {
-  const record = asRecord(raw) ?? {};
+  const record = readRecord(raw) ?? {};
   const nestedTool = extractNestedRecord(record, ["tool", "toolCall", "tool_call"]);
   const toolInput =
     record.toolInput
@@ -394,7 +389,7 @@ export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookReq
     ?? readString(nestedTool?.toolName)
     ?? "unknown";
   const toolName = rawToolName.trim();
-  const inputRecord = asRecord(toolInput);
+  const inputRecord = readRecord(toolInput);
   const command = readString(inputRecord?.command) ?? readString(inputRecord?.cmd);
   const pathValue =
     readString(inputRecord?.path)
@@ -429,7 +424,7 @@ export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookReq
 }
 
 export function buildHookSummary(toolName: string, toolInput: unknown): string {
-  const inputRecord = asRecord(toolInput);
+  const inputRecord = readRecord(toolInput);
   const command = readString(inputRecord?.command) ?? readString(inputRecord?.cmd);
   if (command) return command;
   const pathValue =
@@ -1379,7 +1374,7 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   if (request.risk === "read") return true;
   if (request.risk === "network") return WEB_READ_TOOL_NAMES.has(normalizeToolName(request.toolName));
   if (request.risk !== "shell") return false;
-  const input = asRecord(request.toolInput);
+  const input = readRecord(request.toolInput);
   const command = readString(input?.command) ?? readString(input?.cmd);
   const folder = cursorShellFolder(request);
   return folder !== null && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder);
@@ -1396,7 +1391,7 @@ function isShellFolderKey(key: string): boolean {
  * cannot know which one Cursor takes.
  */
 function cursorShellFolder(request: CursorSdkHookRequest): ReadOnlyShellOptions | null {
-  const named = new Set(Object.entries(asRecord(request.toolInput) ?? {})
+  const named = new Set(Object.entries(readRecord(request.toolInput) ?? {})
     .filter(([key, value]) => isShellFolderKey(key) && value !== undefined && value !== null && value !== "")
     .map(([, value]) => value));
   const [folder = ""] = named;
@@ -1424,7 +1419,7 @@ export function allowCursorHook(): CursorSdkHookDecision {
 export function allowCursorCall(request: CursorSdkHookRequest, policy: Pick<CursorSdkPermissionPolicy, "approvalPolicy">): CursorSdkHookDecision {
   const folder = policy.approvalPolicy === "read-only" && request.risk === "shell" ? cursorShellFolder(request) : null;
   if (!folder) return allowCursorHook();
-  const rest = Object.entries(asRecord(request.toolInput) ?? {}).filter(([key]) => !isShellFolderKey(key));
+  const rest = Object.entries(readRecord(request.toolInput) ?? {}).filter(([key]) => !isShellFolderKey(key));
   return { permission: "allow", updated_input: { ...Object.fromEntries(rest), cwd: folder.cwd } };
 }
 

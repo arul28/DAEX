@@ -14,6 +14,7 @@ import { sendClaudeControlRequest } from "./claudeSdkCompat";
 import { mcpServerFingerprint } from "./mcpAppGrants";
 import type { McpAppProviderLink } from "./mcpAppHost";
 import type { CopilotSdkMcpAppsRequest, CopilotSdkMcpAppsTools } from "./copilotSdkProtocol";
+import { readRecord } from "../../../shared/guards";
 
 /**
  * A chat's live provider session as MCP Apps reach it (`shared/mcpApp.ts`,
@@ -35,12 +36,6 @@ type McpServerObservation = {
   success: boolean;
   error?: string;
 };
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 /**
  * Asks `check_permissions` raises for calls ADE's app gate already allowed.
@@ -208,7 +203,7 @@ export function copilotMcpAppLink(args: {
           const name = stringOrNull(tool.name);
           if (!name) continue;
           toolNames.push(name);
-          const annotations = asRecord(tool.annotations);
+          const annotations = readRecord(tool.annotations);
           const title = stringOrNull(tool.title) ?? stringOrNull(annotations?.title);
           const description = stringOrNull(tool.description);
           tools.push({
@@ -264,17 +259,17 @@ export function codexMcpAppLink(args: {
           options,
         );
         for (const entry of Array.isArray(listed?.data) ? listed.data : []) {
-          const server = asRecord(entry);
+          const server = readRecord(entry);
           const serverName = stringOrNull(server?.name);
           if (!serverName) continue;
-          const serverTools = asRecord(server?.tools);
+          const serverTools = readRecord(server?.tools);
           const toolNames: string[] = [];
           for (const raw of Object.values(serverTools ?? {})) {
-            const tool = asRecord(raw);
+            const tool = readRecord(raw);
             const name = stringOrNull(tool?.name);
             if (!tool || !name) continue;
             toolNames.push(name);
-            const annotations = asRecord(tool.annotations);
+            const annotations = readRecord(tool.annotations);
             const title = stringOrNull(tool.title) ?? stringOrNull(annotations?.title);
             const description = stringOrNull(tool.description);
             tools.push({
@@ -292,7 +287,7 @@ export function codexMcpAppLink(args: {
             });
           }
           const status = stringOrNull(server?.status ?? server?.state);
-          const errorRecord = asRecord(server?.error);
+          const errorRecord = readRecord(server?.error);
           const error = stringOrNull(errorRecord?.message ?? server?.error ?? server?.errorMessage ?? server?.message);
           const reportedError = error ?? (status && /(?:fail|error|closed|refused|timeout|unavailable)/i.test(status) ? status : null);
           args.onServerStatus?.({
