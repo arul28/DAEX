@@ -632,6 +632,10 @@ jobs:
       # verifies `apps/ade-cli/dist/cli.cjs`), so we don't rebuild ade-cli a
       # second time here.
       - run: cd apps/desktop && npm run build
+      # The mode that opens the app past the sign-in screen must not be in what
+      # that build made. The release checks its packages again.
+      - name: Check the build has no dev harness code
+        run: cd apps/desktop && node scripts/validate-packaged-tree.mjs
       # The desktop app ships the CLI help digest to agents. This job already
       # has the built CLI, so the check costs one script run rather than a
       # separate build.

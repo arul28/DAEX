@@ -5,6 +5,7 @@ import {
   fs,
   mockState,
   path,
+  readPersistedChatState,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
@@ -113,6 +114,50 @@ describe("copilot chat runtime", () => {
       readList.mockRestore();
       replaceDynamicAcpModelDescriptors("antigravity", []);
     }
+  });
+
+  it.each(["the chat's mode and name", "the access of the agent that asks"])("keeps a newer change of %s that comes while Copilot's card is open", async (changes) => {
+    replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }]));
+    const { harness: { service }, session: { id: sessionId } } = await openCopilotChat("ask");
+    const { setModel, setPermissionMode, disconnect } = mockState.copilotPooled;
+    const byAgent = changes.includes("agent");
+    const { id: agentId } = await service.createSession({ laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto", copilotPermissionMode: "full-auto" });
+    setModel.mockResolvedValueOnce({ needsConfirmation: true });
+    const older = service.updateSession({
+      sessionId, modelId: "github-copilot/other", copilotPermissionMode: "full-auto", title: "Old name",
+      ...(byAgent ? { runtimeActor: { kind: "agent", chatSessionId: agentId } } : {}),
+    }).then(() => null, (error: Error) => error.message);
+    const card = () => service.listPendingInputs({ sessionId }).requests[0];
+    await waitFor(() => Boolean(card()));
+    await service.updateSession(byAgent ? { sessionId: agentId, copilotPermissionMode: "plan" } : { sessionId, copilotPermissionMode: "plan", title: "New name" });
+    await service.respondToInput({ sessionId, itemId: card()!.itemId!, decision: "accept", answers: { conversion: ["convert"] } } as never);
+    expect(await older).toEqual(byAgent ? expect.stringContaining("more access") : null);
+    expect(setPermissionMode.mock.calls.map((call: unknown[]) => call[1])).not.toContain("full-auto");
+    expect(readPersistedChatState(sessionId)).toMatchObject(byAgent
+      ? { modelId: "github-copilot/auto", copilotPermissionMode: "ask" }
+      : { modelId: "github-copilot/other", copilotPermissionMode: "plan" });
+    if (!byAgent) expect((await service.getSessionSummary(sessionId))?.title).toBe("New name");
+    // Copilot took a model that the chat did not, so it does not go on with it.
+    else expect(disconnect).toHaveBeenCalledWith(sessionId);
+  });
+
+  it("starts no second Copilot switch before the chat has the model of the first one", async () => {
+    replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{ id: "other", name: "Other" }, { id: "third", name: "Third" }]));
+    const { harness: { service }, session: { id: sessionId } } = await openCopilotChat("ask");
+    const { setModel, setPermissionMode } = mockState.copilotPooled;
+    let modeIsSet = (): void => {};
+    setPermissionMode.mockImplementationOnce(() => new Promise((resolve) => { modeIsSet = () => resolve({ mode: "auto-edit", error: null }); }));
+    const first = service.updateSession({ sessionId, modelId: "github-copilot/other", copilotPermissionMode: "auto-edit" });
+    await waitFor(() => setPermissionMode.mock.calls.length > 0);
+    const second = service.updateSession({ sessionId, modelId: "github-copilot/third" }).then(() => null, (error: Error) => error.message);
+    expect(await second).toContain("pending Copilot switch");
+    modeIsSet();
+    await first;
+    expect(setModel.mock.calls.map((call: unknown[]) => call[1])).toEqual(["other"]);
+    expect(await service.getSessionSummary(sessionId)).toMatchObject({ modelId: "github-copilot/other", copilotPermissionMode: "auto-edit" });
+    // The next switch is free again.
+    await service.updateSession({ sessionId, modelId: "github-copilot/third" });
+    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("github-copilot/third");
   });
 
   it.each([

@@ -2437,11 +2437,16 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "waitForEvent", () => core({
     description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
-      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. Returns immediately. "
+      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. "
+      + "For a GitHub Actions workflow run use event github.workflow_run_completed with at least one of runId, workflow, branch, or sha. Returns immediately. "
       + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
     inputSchema: createEventWaitSchema.omit({ sessionId: true }).extend({
       event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),
       numbers: createEventWaitSchema.shape.numbers.describe("GitHub PR or issue numbers in this project."),
+      runId: createEventWaitSchema.shape.runId.describe("GitHub Actions workflow run ID (decimal string) for github.workflow_run_completed."),
+      workflow: createEventWaitSchema.shape.workflow.describe("Workflow display name, path, or filename (e.g. ci.yml) for github.workflow_run_completed."),
+      branch: createEventWaitSchema.shape.branch.describe("Exact branch name for github.workflow_run_completed."),
+      sha: createEventWaitSchema.shape.sha.describe("Commit SHA (7-40 hex chars) for github.workflow_run_completed."),
       issue: createEventWaitSchema.shape.issue.describe("Linear issue ID or identifier."),
       state: createEventWaitSchema.shape.state.describe("New Linear status."),
       prompt: createEventWaitSchema.shape.prompt.describe("What to do on waking."),

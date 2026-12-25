@@ -466,7 +466,9 @@ function buildCustomTools(
         }
       : undefined;
     const definition = (factory as Callable).call(null, init.cwd, options) as PiToolDefinitionLike;
-    tools.push(finish(init.readOnly === true ? withPiReadOnlyShell(definition, toolName === "bash" ? shellPath : null, init.cwd) : withPiApproval(definition, gate)));
+    tools.push(finish(init.readOnly === true
+      ? withPiReadOnlyShell(definition, toolName === "bash" ? shellPath : null, { cwd: init.cwd, refuseOwnStatus: init.refuseOwnStatus === true })
+      : withPiApproval(definition, gate)));
   }
   return { tools, ungateable };
 }

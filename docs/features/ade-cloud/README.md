@@ -3514,7 +3514,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   brain runs with that value too, because its terminals, agents and lane setup
   inherit it. `brainHeapGrowth.ts` keeps the brain's own heap small without
   lowering the limit or changing what they inherit.
-- **Native typechecking** in desktop and CLI uses TypeScript 7 via
+- **Native typechecking** in every app, Worker and package uses TypeScript 7 via
   `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
   swap within container limits. Set `GOMEMLIMIT` to override the target.
   Peak memory can exceed it. The desktop's `tsconfig.json` `paths` skip about

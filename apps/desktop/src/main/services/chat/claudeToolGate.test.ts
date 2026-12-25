@@ -8,6 +8,7 @@ import {
   CLAUDE_NO_APPROVAL_TOOLS,
   CLAUDE_READ_ONLY_TOOLS,
   claudeBuiltInIsReadOnly,
+  claudePlanModeFence,
   claudeToolAllowedInPlanMode,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
@@ -299,6 +300,53 @@ describe("claude tool CALL fences", () => {
     expect(claudeToolCallAllowedInPlanMode("Agent", {}, null)).toBe(true);
     expect(claudeToolCallAllowedInSideChat("Agent", {}, null)).toBe(false);
     expect(claudeToolCallAllowedInPlanMode("Bash", {}, { cwd: path.resolve("/repo") })).toBe(false);
+  });
+
+  it("lets a planning chat report its own status, and a side chat not", () => {
+    const folder = { cwd: path.resolve("/repo") };
+    expect(claudeToolCallAllowedInPlanMode("Bash", { command: "daex chat note planning" }, folder)).toBe(true);
+    expect(claudeToolCallAllowedInSideChat("Bash", { command: "daex chat note planning" }, folder)).toBe(false);
+  });
+});
+
+// What the hooks refuse before any of the user's allow rules can run a call.
+describe("claudePlanModeFence", () => {
+  type Call = Parameters<typeof claudePlanModeFence>[0];
+  const refuses = (toolName: string, call: Partial<Call> = {}) => claudePlanModeFence({
+    hook: "PreToolUse", toolName, input: {}, cliMode: "plan", fromSubagent: false, sessionInPlanMode: true, pinnedIdentity: false,
+    folder: { cwd: path.resolve("/repo") }, ...call,
+  }).refusal !== null;
+
+  it.each<[string, string, Partial<Call>, boolean]>([
+    // The CLI writes its own plan file only from the main agent, and only when it is in plan mode itself.
+    ["the main agent's plan file", "Write", {}, false],
+    ["the main agent's plan file, before the session says plan", "Edit", { sessionInPlanMode: false }, false],
+    ["a subagent's edit", "Write", { fromSubagent: true }, true],
+    ["an edit while the CLI is still in bypass", "Write", { cliMode: "bypassPermissions" }, true],
+    ["an edit when the CLI states no mode", "MultiEdit", { cliMode: undefined }, true],
+    ["a notebook edit", "NotebookEdit", {}, true],
+    // In bypass the CLI would answer both cards itself.
+    ["ExitPlanMode in bypass", "ExitPlanMode", { cliMode: "bypassPermissions" }, true],
+    ["AskUserQuestion in bypass", "AskUserQuestion", { cliMode: "bypassPermissions" }, true],
+    ["ExitPlanMode in plan", "ExitPlanMode", {}, false],
+    ["a subagent", "Agent", {}, false],
+    ["a subagent in plan mode", "Task", { input: { mode: "plan" } }, false],
+    ["a subagent that skips permissions", "Agent", { input: { mode: "bypassPermissions" } }, true],
+    ["a subagent that accepts edits", "Task", { input: { mode: "acceptEdits" } }, true],
+    ["a subagent that never asks", "Agent", { input: { mode: "dontAsk" } }, true],
+    ["code intelligence", "LSP", {}, false],
+    ["an MCP resource", "ReadMcpResourceTool", {}, false],
+    ["a wake-up", "ScheduleWakeup", {}, true],
+    ["a cron job", "CronCreate", {}, true],
+    ["another server's tool", "mcp__files__delete", {}, true],
+    ["a skill's reading command", "Bash", { hook: "PreSkillShellCommand", input: { command: "git status" } }, false],
+    ["a skill's writing command", "Bash", { hook: "PreSkillShellCommand", input: { command: "touch x" } }, true],
+    ["a writing command outside plan mode", "Bash", { sessionInPlanMode: false, cliMode: "bypassPermissions", input: { command: "touch x" } }, false],
+    // Under bypass the CLI enters plan mode without asking, and a scout would lose its own tools.
+    ["a pinned identity that enters plan mode", "EnterPlanMode", { pinnedIdentity: true, sessionInPlanMode: false, cliMode: "bypassPermissions" }, true],
+    ["any other chat that enters plan mode", "EnterPlanMode", { sessionInPlanMode: false, cliMode: "bypassPermissions" }, false],
+  ])("%s", (_name, toolName, call, refused) => {
+    expect(refuses(toolName, call)).toBe(refused);
   });
 });
 

@@ -15,6 +15,9 @@ import { projectAttachmentsDir, stageAttachmentBytes, unlinkStagedAttachmentQuie
  *
  * Only PNG, JPEG, WebP and GIF cross, and the bytes decide the type, never a
  * name or a caller's word. SVG stays text: it can carry script.
+ *
+ * A large PNG goes out as a JPEG copy of the same pixel size, so a place an
+ * agent points at is still the same place. The file on disk stays as it is.
  */
 
 /**
@@ -36,17 +39,38 @@ export const MAX_SEND_ATTACHMENTS = 10;
 /** The input the protocol fills with the pictures it saved; never taken from a caller. */
 export const STAGED_PICTURES_INPUT = "_daex_staged_pictures";
 
+/** A PNG larger than this goes out as a JPEG copy, when that is clearly smaller. */
+const COMPRESS_PNG_OVER_BYTES = 200_000;
+
+/** The largest picture file read to make a copy that fits `MAX_TOOL_IMAGE_BYTES`. */
+const MAX_IMAGE_READ_BYTES = 16_000_000;
+
 const kb = (bytes: number) => `${Math.round(bytes / 1000)} KB`;
 const mb = (bytes: number) => `${(bytes / 1_000_000).toFixed(1)} MB`;
 
 export type ImageBlock = { type: "image"; data: string; mimeType: string };
 
-/** Bytes as an MCP image block, or why they are not sent. */
-export function imageBlockFromBytes(bytes: Buffer): ImageBlock | { error: string } {
+/** A picture ready to send. `note` says what was sent when it is not the file's own bytes. */
+export type ToolImage = { image: ImageBlock; note: string | null };
+
+/** Bytes as an MCP image block, a large PNG as a JPEG copy of it, or why they are not sent. */
+export async function toolImageFromBytes(bytes: Buffer): Promise<ToolImage | { error: string }> {
   const mimeType = sniffWebPictureType(bytes);
   if (!mimeType) return { error: "The file is not a PNG, JPEG, WebP or GIF picture." };
+  if (mimeType === "image/png" && bytes.byteLength > COMPRESS_PNG_OVER_BYTES) {
+    // The codecs load on first use, not with the MCP server.
+    const { jpegCopyOfPng } = await import("../../../../desktop/src/main/services/chat/providerInlineImage");
+    const copy = await jpegCopyOfPng(bytes);
+    if (copy && copy.data.byteLength <= MAX_TOOL_IMAGE_BYTES) {
+      return {
+        image: { type: "image", data: copy.data.toString("base64"), mimeType: copy.mediaType },
+        note: `The picture is a JPEG copy (${copy.mediaType}, ${copy.data.byteLength} bytes) of the ${bytes.byteLength}-byte PNG, `
+          + `at the same ${copy.width}×${copy.height} pixels. The file itself is unchanged.`,
+      };
+    }
+  }
   if (bytes.byteLength > MAX_TOOL_IMAGE_BYTES) return { error: tooLargeToSend(bytes.byteLength) };
-  return { type: "image", data: bytes.toString("base64"), mimeType };
+  return { image: { type: "image", data: bytes.toString("base64"), mimeType }, note: null };
 }
 
 export function tooLargeToSend(size: number): string {
@@ -54,12 +78,12 @@ export function tooLargeToSend(size: number): string {
 }
 
 /**
- * A picture a command wrote, as an MCP image block, or a sentence saying why
- * it is not sent. Only a file under the project's `.ade/cache` or
+ * A picture a command wrote, ready to send, or a sentence saying why it is
+ * not sent. Only a file under the project's `.ade/cache` or
  * `.ade/artifacts` is read, after links are resolved: the path comes from the
  * command's output, and this must never become a way to read any file.
  */
-export async function readToolImage(filePath: string, projectRoot: string): Promise<ImageBlock | { error: string }> {
+export async function readToolImage(filePath: string, projectRoot: string): Promise<ToolImage | { error: string }> {
   let real: string;
   let root: string;
   try {
@@ -72,8 +96,8 @@ export async function readToolImage(filePath: string, projectRoot: string): Prom
   if (!allowed.some((dir) => pathIsWithinRoot(dir, real))) return { error: "The picture is outside the project's proof folders." };
   const stat = await fs.promises.stat(real).catch(() => null);
   if (!stat?.isFile()) return { error: "The picture is no longer on this machine." };
-  if (stat.size > MAX_TOOL_IMAGE_BYTES) return { error: tooLargeToSend(stat.size) };
-  return imageBlockFromBytes(await fs.promises.readFile(real));
+  if (stat.size > MAX_IMAGE_READ_BYTES) return { error: tooLargeToSend(stat.size) };
+  return toolImageFromBytes(await fs.promises.readFile(real));
 }
 
 // ── files_read ─────────────────────────────────────────────────────────────
@@ -143,11 +167,6 @@ export function fileReadNext(result: unknown): string | null {
   if (result.picture === true) return "To show it to a chat: chat_send with `attach`.";
   if (result.cutAtChars) return `Only the first ${result.cutAtChars} characters came back; files_search finds a part.`;
   return null;
-}
-
-/** Base64 bytes as an MCP image block, or why they are not sent. */
-export function imageBlockFromBase64(data: string): ImageBlock | { error: string } {
-  return imageBlockFromBytes(Buffer.from(data, "base64"));
 }
 
 // ── chat_send / chat_start ─────────────────────────────────────────────────

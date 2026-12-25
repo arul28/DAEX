@@ -132,7 +132,7 @@ registerAccountOwnedCache("cloud: saved chats sync state", () => {
   wakeHolds.clear();
   lastReadAtMs = 0;
   lastReadProjectKey = null;
-  readSucceeded();
+  forgetFailedReads();
 });
 
 const REFRESH_DEBOUNCE_MS = 500;
@@ -578,9 +578,16 @@ function cancelRetry(): void {
   retryTimer = null;
 }
 
-function readSucceeded(): void {
+function forgetFailedReads(): void {
   failedReads = 0;
   cancelRetry();
+}
+
+/** Nobody shows the list now: a try that still waits could run at the next attach before its first connection snapshot, with the old connections. That snapshot reads at once instead. */
+export function dropCloudSavedChatsRetry(): void {
+  if (!retryTimer) return;
+  cancelRetry();
+  lastReadAtMs = 0;
 }
 
 /**
@@ -1166,7 +1173,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     forgetChangesBefore(startTick);
     // The list shows what could be read. The rest (older chats, or the project's lanes) comes with the next try.
     if (overviewFailed || list.partMissing) readFailed(context);
-    else readSucceeded();
+    else forgetFailedReads();
   } catch (error) {
     // Keep what the list last showed.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
@@ -1175,7 +1182,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     inFlight = false;
     const next = queuedContext;
     queuedContext = null;
-    if (next) void refreshCloudSavedChats(next);
+    if (next) {
+      // The read that just failed took none of this one's tries.
+      forgetFailedReads();
+      void refreshCloudSavedChats(next);
+    }
   }
 }
 

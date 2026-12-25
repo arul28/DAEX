@@ -28,6 +28,8 @@ import { McpComputersGrid } from "./McpComputersGrid";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
 import { BRAND } from "../../../../shared/brand";
+// The dialog also opens from the Integrations home, which does not load this.
+import "./mcpServers.css";
 
 /**
  * Add or edit one MCP server.
@@ -130,11 +132,14 @@ export function McpServerDialog({
       ? normalizeWhereScope(editing.where)
       : scopes.defaultWhereForNewConnection(),
   );
-  const [projects, setProjects] = useState<ProjectsScope>(() =>
-    editing?.projects
-      ? normalizeProjectsScope(editing.projects)
-      : DEFAULT_PROJECTS_SCOPE,
+  // A new server goes to the open project until the person picks something
+  // else. Worked out on each render, not once at mount: the project list loads
+  // after the dialog opens. With no project open there is no safe guess, so
+  // it stays null and the person has to choose.
+  const [pickedProjects, setPickedProjects] = useState<ProjectsScope | null>(() =>
+    editing ? normalizeProjectsScope(editing.projects ?? DEFAULT_PROJECTS_SCOPE) : null,
   );
+  const projects = pickedProjects ?? (scopes.currentProject ? scopes.defaultProjectsForApp("current_project") : null);
   const [snippetOpen, setSnippetOpen] = useState(false);
   const [snippet, setSnippet] = useState("");
   const [snippetNote, setSnippetNote] = useState<string | null>(null);
@@ -171,8 +176,9 @@ export function McpServerDialog({
     const bad = names.find((entry) => !isValidMcpFieldName(entry));
     if (bad) return `${bad} can use letters, numbers, - and _ only.`;
     if (new Set(names).size !== names.length) return "Two values have the same name.";
+    if (!projects) return "Choose which projects get it.";
     return null;
-  }, [editing, existingNames, form.command, form.fields, form.url, isCommand, name]);
+  }, [editing, existingNames, form.command, form.fields, form.url, isCommand, name, projects]);
 
   const fillFromSnippet = () => {
     const servers = parseMcpServerSnippet(snippet);
@@ -188,7 +194,7 @@ export function McpServerDialog({
   };
 
   const save = async () => {
-    if (problem || saving) {
+    if (problem || saving || !projects) {
       setError(problem ? { message: problem, kind: "hint" } : null);
       return;
     }
@@ -458,7 +464,10 @@ export function McpServerDialog({
                 inDialog
                 hidePersonalChats
                 disabled={saving}
-                onChangeProjects={setProjects}
+                onChangeProjects={(next) => {
+                  setPickedProjects(next);
+                  setError(null);
+                }}
               />
             </ModernRows>
           </div>

@@ -4,6 +4,7 @@ import { CLOUD_INSTANCE_HEADER, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessio
 import { routeSessionCopies } from "../src/cloud/sessionCopies";
 import { finishOrphanedSessionEdits, routeSessionEdits } from "../src/cloud/sessionEdits";
 import type { CloudEnv } from "../src/cloud/store";
+import { normalizeSessionLeadConfig } from "../../desktop/src/shared/lead";
 import { sqliteD1 } from "./sqliteD1";
 
 const NOW = 1_700_000_000_000;
@@ -303,16 +304,26 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.save("peer", { workGroup: { id: "no spaces allowed", name: "x" } }, 4);
     expect(await peer()).toMatchObject({ workGroup: sleepy });
 
+    // A DAEX Lead stays one at rest too, through an older version's save, until its computer says it is none. The words are sealed.
+    const lead = normalizeSessionLeadConfig({ promotedAt: "2026-12-25T17:00:00.000Z", avatar: { color: "#336699", prompt: "a private fox" } })!;
+    expect(await peer()).not.toHaveProperty("lead");
+    await box.save("peer", { workGroup: sleepy, lead }, 5);
+    await box.save("peer", {}, 6);
+    expect(await peer()).toMatchObject({ workGroup: sleepy, lead });
+    expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
+    await box.save("peer", { lead: null }, 7);
+    expect(await peer()).toMatchObject({ workGroup: sleepy, lead: null });
+
     // Ungrouped at rest: a save from before the computer did it never brings the group back.
     await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: null } });
-    await box.save("peer", { workGroup: sleepy }, 5);
+    await box.save("peer", { workGroup: sleepy }, 8);
     expect(await peer()).toMatchObject({ workGroup: null });
     expect(await box.pending()).toMatchObject([{ sessionId: "peer", workGroup: null }]);
     const words = async () => (await box.env.DB.prepare("select title_sealed from cloud_session_edits").first<{ title_sealed: string }>())!.title_sealed;
     const ungrouped = await words();
     await answer({ workGroup: true });
     expect(await box.pending()).toEqual([]);
-    await box.save("peer", {}, 6);
+    await box.save("peer", {}, 9);
     expect(await peer()).toMatchObject({ workGroup: null });
 
     // A name and a group from two devices both stay. An older computer did only the name: the group waits for its update.
@@ -328,7 +339,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const [left] = await box.pending();
     expect(left).toMatchObject({ sessionId: "peer", workGroup: other });
     expect(left).not.toHaveProperty("title");
-    await box.save("peer", { title: "New name" }, 7);
+    await box.save("peer", { title: "New name" }, 10);
     expect(await peer()).toMatchObject({ title: "New name", workGroup: other });
     await answer({ workGroup: true });
     expect(await box.pending()).toEqual([]);

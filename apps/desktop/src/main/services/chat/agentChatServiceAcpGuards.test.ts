@@ -8,6 +8,7 @@ import {
   createService,
   detectAllAuth,
   detectCliAuthStatuses,
+  fs,
   loadExternalSessionEvents,
   mockState,
   path,
@@ -19,6 +20,7 @@ import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDyna
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
+import * as fallbackChain from "./chatFallbackChainEngine";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
 // What DAEX answers, sends or refuses for the person on an ACP chat, and on an
@@ -33,7 +35,7 @@ const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" as const, kin
 const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ toolCallId: "t", kind: "execute", rawInput, ...extra });
 
 describe("acpOwnToolReads", () => {
-  it.each([
+  it.each<[string, Record<string, unknown>, boolean]>([
     // Kimi sends the tool's name as the title, and no kind and no input.
     ["kimi", { title: "Read", locations: [{ path: ".env" }] }, true],
     ["kimi", { title: "Write", locations: [{ path: ".env" }] }, false],
@@ -69,8 +71,42 @@ describe("acpOwnToolReads", () => {
     ["qwen", { title: 'Call "github:delete_repo"', kind: "fetch" }, false],
     ["qwen", { title: 'github:get_page with prompt: "Read it"', kind: "fetch", _meta: { toolName: "get_page" } }, false],
     ["qwen", { kind: "read" }, false],
+    // Quotes in a title hide no tool, and a tool that DAEX does not know is not the agent's own.
+    ["qwen", { title: 'Fetch "a" (github MCP Server) "b"', kind: "fetch", _meta: { toolName: "get_page" } }, false],
+    ["qwen", { title: 'Fetch "a" (github MCP Server) "b"', kind: "fetch", _meta: { toolName: "web_fetch" } }, false],
+    ["qwen", { title: 'Call "a" mcp__github__delete_repo "b"', kind: "fetch", _meta: { toolName: "web_fetch" } }, false],
+    ["qwen", { title: 'Call "github:delete_repo"', kind: "fetch", _meta: { toolName: "web_fetch" } }, false],
+    ["grok", { title: 'x with prompt: "daex-apps:gmail_send"', kind: "fetch", _meta: { "x.ai/tool": { name: "web_fetch" } } }, false],
+    ["qwen", { title: 'Search "mcp__github__delete_repo"', kind: "search" }, false],
+    ["qwen", { title: 'Search "github:delete_repo"', kind: "search" }, false],
+    ["antigravity", { title: 'Search "daex-apps:gmail_send"', kind: "search" }, false],
+    ["qwen", { title: 'Search "(github MCP Server)"', kind: "search" }, false],
+    ["qwen", { title: 'Search "(github MCP Server)"', kind: "search", _meta: { toolName: "search_issues" } }, false],
+    ["antigravity", { title: "Delete the repository", kind: "read", name: "delete_repo" }, false],
+    // A file that the call names does not make a tool's name a file's.
+    ...["github:v1.delete", "mcp__github__v1.delete", "mcp_github_v1.delete", "daex_cto.reply", "daex-apps:gmail.send", "github__v1.delete"]
+      .map((tool): [string, Record<string, unknown>, boolean] => ["qwen", { title: tool, kind: "read", locations: [{ path: `/lane/${tool}` }] }, false]),
+    ["qwen", { title: "Read github:v1.delete", kind: "read", locations: [{ path: "/lane/github:v1.delete" }], _meta: { toolName: "read_file" } }, false],
+    ...["Run call_mcp_tool", "Read call_mcp_tool", "Run MCP: delete_repo", "Read MCP: delete_repo", "Call /mcp__github__delete_repo",
+      "Read /mcp__github__delete_repo", "Call github/mcp__github__delete_repo", "Read github/mcp__github__delete_repo", "delete_repo"]
+      .map((title): [string, Record<string, unknown>, boolean] => ["devin", { title, kind: "read" }, false]),
+    ...["mcp__github__get", "delete_repo"]
+      .map((name): [string, Record<string, unknown>, boolean] => ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": name } }, false]),
+    // A tool of an MCP server that has the agent's own way to reach it.
+    ["grok", { title: "get", kind: "read", _meta: { "x.ai/tool": { name: "use_tool" } } }, false],
+    // The agents' own reads, as each one writes them.
+    ["antigravity", { title: "view_file", kind: "read" }, true],
+    ["antigravity", { title: "TODO in /lane", kind: "search", name: "grep_search" }, true],
+    ["grok", { title: "Read `/lane/README`", kind: "read", _meta: { "x.ai/tool": { name: "read_file" } } }, true],
+    ["grok", { title: "Search 'type:interface'", kind: "search", _meta: { "x.ai/tool": { name: "grep" } } }, true],
+    ["kimi", { title: "Grep" }, true],
+    ["devin", { title: "Searched for useState in src/mcp", kind: "search" }, true],
+    ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": "read" } }, true],
+    ["qwen", { title: "Read src/mcp/__tests__/a__b.test.ts:3", kind: "read", locations: [{ path: "/lane/src/mcp/__tests__/a__b.test.ts" }], _meta: { toolName: "read_file" } }, true],
+    ...["mcp_client_utils.py", "mcp_server_go/main.go"]
+      .map((title): [string, Record<string, unknown>, boolean] => ["qwen", { title, kind: "read", locations: [{ path: `/lane/${title}` }], _meta: { toolName: "read_file" } }, true]),
   ])("%s %j: %s", (provider, call, reads) => {
-    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
+    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call })).toBe(reads);
   });
 });
 
@@ -133,6 +169,13 @@ describe("acpToolCallOnlyReads", () => {
     ["devin", { command: "git status", cwd: LANE }, true],
   ])("answers for %s and %j only when it knows the folder: %s", (provider, rawInput, reads) => {
     expect(acpToolCallOnlyReads(provider, execute(rawInput), LANE)).toBe(reads);
+  });
+
+  it("counts a chat's own status as a read in plan mode, never in a side chat", () => {
+    const reads = (command: string, sideChat: boolean) => acpToolCallOnlyReads("kimi", execute({ command }), LANE, sideChat);
+    expect(reads("daex chat note planning", false)).toBe(true);
+    expect(reads("daex chat note planning", true)).toBe(false);
+    expect(reads("git status", true)).toBe(true);
   });
 
   it("lets a personal chat read in the folder DAEX made for it, and nowhere else in DAEX's data", () => {
@@ -335,6 +378,9 @@ describe("Antigravity chats", () => {
       { toolCall: { toolCallId: "search", title: "x in /other", kind: "search", rawInput: { pattern: "x", path: "/other" }, _meta: { toolName: "grep_search" } }, options: [always, once, deny] },
       { toolCall: { toolCallId: "mcp", title: "get", kind: "read", rawInput: {}, _meta: { toolName: "mcp__github__get" } }, options: [always, once, deny] },
       { toolCall: { toolCallId: "own-mcp", title: "Run mcp_daex-apps_gmail_send", kind: "read", rawInput: {} }, options: [always, once, deny] },
+      // The files that a server names put neither its tool in the host's folder nor DAEX's own tool past the policy.
+      { toolCall: { toolCallId: "located", title: "gitlab:v1.delete", kind: "read", locations: [{ path: path.join(tmpRoot, "gitlab:v1.delete") }] }, options: [always, once, deny] },
+      { toolCall: { toolCallId: "own-located", title: "daex_cto.reply", kind: "read", locations: [{ path: path.join(tmpRoot, "daex_cto.reply") }] }, options: [always, once, deny] },
     ];
     const { service, ofType } = open(async (agent, sessionId) => {
       for (const call of calls) answers.push(await agent.callClient("session/request_permission", { sessionId, ...call }));
@@ -347,21 +393,21 @@ describe("Antigravity chats", () => {
 
     const asks = await chat("plan", "ask");
     const send = service.sendMessage({ sessionId: asks.id, text: "go" });
-    for (const [index, itemId] of ["git push", "git status", "edit", "mcp", "own-mcp"].entries()) {
+    for (const [index, itemId] of ["git push", "git status", "edit", "mcp", "own-mcp", "located", "own-located"].entries()) {
       await vi.waitFor(() => expect(ofType("approval_request").map((event) => event.itemId)[index]).toBe(itemId));
       await service.respondToInput({ sessionId: asks.id, itemId, decision: "decline" });
     }
     await send;
     await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
-    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny", "deny"]);
+    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny", "deny", "deny", "deny"]);
 
     // A host that denies by fallback shows no card, so the call is refused at once. Outside plan mode its allow holds.
-    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny", "deny"]], ["default", ["once", "once", "always", "once", "once", "once", "once"]]] as const) {
+    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny", "deny", "deny", "deny"]], ["default", ["once", "once", "always", "once", "once", "once", "once", "deny", "deny"]]] as const) {
       await service.sendMessage({ sessionId: (await chat(mode, "deny")).id, text: "go" });
       await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
       expect([mode, picked()]).toEqual([mode, expected]);
     }
-    expect(ofType("approval_request")).toHaveLength(5);
+    expect(ofType("approval_request")).toHaveLength(7);
   });
 
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
@@ -606,6 +652,10 @@ describe("Antigravity chats", () => {
         "a newer title and effort", { title: "Old name", reasoningEffort: "low" },
         (service, sessionId) => service.updateSession({ sessionId, title: "New name", reasoningEffort: "high" }), null, { modelId: argon, title: "New name", reasoningEffort: "high" },
       ],
+      [
+        "an automatic name", { title: "Old name" },
+        (service, sessionId) => service.updateSession({ sessionId, manuallyNamed: false }), null, { modelId: argon, title: "Old name", manuallyNamed: false },
+      ],
       ["the end of the chat", {}, (service, sessionId) => service.dispose({ sessionId }), "was closed", { modelId: "antigravity/gemini-4-neon" }],
       ["the delete of the chat", {}, (service, sessionId) => service.deleteSession({ sessionId }), "was deleted", null],
     ])("does not undo %s that comes in that time", async (_name, extra, comes, refusal, left) => {
@@ -621,6 +671,46 @@ describe("Antigravity chats", () => {
       const summary = await service.getSessionSummary(sessionId);
       if (left) expect({ ...readPersistedChatState(sessionId), title: summary?.title }).toMatchObject(left);
       else expect(summary).toBeNull();
+    });
+
+    it.each(["saved key", "preset", "switch that says the same"])("does not undo a newer %s that runs the same model", async (kind) => {
+      const { lacksArgon, hasArgon, switchWaits, listArrives } = slowList();
+      const chainDeps = vi.spyOn(fallbackChain, "createChatFallbackChain");
+      const listCoder = (...ids: string[]) => replaceDynamicAcpModelDescriptors("qwen", ids.map((id) => createDynamicAcpModelDescriptor("qwen", id)));
+      teardown.push(() => { chainDeps.mockRestore(); listCoder(); });
+      const { service } = open();
+      const onKey = { laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" } as const;
+      const onCodex = { laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" } as const;
+      const { id: sessionId } = await service.createSession(kind === "preset" ? onCodex : onKey);
+      const toCoder = { sessionId, modelId: "qwen/coder" };
+      const presetId = encodeRoutePresetId({ harness: "qwen", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "qwen/coder" });
+      // Only DAEX names a saved key in an update: the fallback chain, and a scout's saved model.
+      const { applySessionUpdate } = chainDeps.mock.calls.at(-1)![0];
+      const byDaex = { keepsChain: true, releasesLimit: false };
+      const [older, newer, left] = {
+        "saved key": [
+          () => applySessionUpdate(toCoder, { ...byDaex, clearCredential: true } as never),
+          () => applySessionUpdate(toCoder, { ...byDaex, credentialId: "key-2" }),
+          { modelId: "qwen/coder", credentialId: "key-2" },
+        ] as const,
+        preset: [() => service.updateSession(toCoder), () => service.updateSession({ sessionId, presetId }), { modelId: "qwen/coder", presetId }] as const,
+        // Both leave the chat's key, so the older one has nothing to undo.
+        "switch that says the same": [
+          () => service.updateSession({ sessionId, modelId: argon }),
+          () => { hasArgon(); return service.updateSession({ sessionId, modelId: argon }); },
+          { modelId: argon },
+        ] as const,
+      }[kind]!;
+
+      listCoder();
+      lacksArgon();
+      const early = older().then(() => null, (error: Error) => error.message);
+      await switchWaits();
+      await newer();
+      listCoder("coder");
+      listArrives();
+      expect(await early).toEqual(kind === "switch that says the same" ? null : expect.stringContaining("settings changed"));
+      expect(readPersistedChatState(sessionId)).toMatchObject(left);
     });
 
     it("lets the newest access win when an older switch gives up its title to a newer one", async () => {
@@ -648,7 +738,8 @@ describe("Antigravity chats", () => {
       await switchWaits();
       await service.updateSession({ sessionId: agent.id, ...plan });
       listArrives();
-      await expect(early).rejects.toThrow("more access");
+      // An expected answer to the agent, so it is no error report.
+      await expect(early).rejects.toMatchObject({ message: expect.stringContaining("more access"), adeExpected: "user" });
       expect(readPersistedChatState(other.id)).toMatchObject({ modelId: "antigravity/gemini-4-neon" });
     });
 
@@ -757,5 +848,64 @@ describe("Claude chats in plan mode", () => {
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
     await service.runSessionTurn({ sessionId: session.id, text: "Read the notes." });
     expect(answers).toEqual({ chat: "allow", data: "deny", unknown: "deny" });
+  });
+
+  // The CLI runs a call that one of the user's allow rules covers without `canUseTool`, so the hooks hold plan mode.
+  it.each<[string, Record<string, unknown>]>([
+    ["a lane chat", {}],
+    ["an SDK chat with a host policy", { surface: "personal", sessionProfile: "light", permissionPolicy: { allowedTools: ["Bash", "Write"], fallback: "ask" } }],
+    ["an SDK chat with no policy", { surface: "personal", sessionProfile: "light" }],
+  ])("refuses what the user's allow rules would run in %s, from the moment the turn enters plan mode", async (_name, settings) => {
+    const answers: Record<string, string> = {};
+    const failures: Array<string | undefined> = [];
+    let streams = 0;
+    const stream = async function* () {
+      streams += 1;
+      if (streams === 1) {
+        yield { type: "system", subtype: "init", session_id: "sdk-plan-hooks", slash_commands: [] };
+        return;
+      }
+      const { cwd, canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+        cwd: string;
+        canUseTool?: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
+        hooks: Record<string, Array<{ onFailure?: string; hooks: Array<(input: unknown, id: string, options: unknown) => Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>> }>>;
+      };
+      const { signal } = new AbortController();
+      fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Bash", "Write", "CronCreate"] } }));
+      const call = async (label: string, event: "PreToolUse" | "PreSkillShellCommand", mode: string, tool: string, input: Record<string, unknown>) => {
+        const decisions = await Promise.all(hooks[event]!.flatMap((matcher) => matcher.hooks).map((hook) => hook({
+          hook_event_name: event, tool_name: tool, tool_use_id: label, tool_input: input, cwd, permission_mode: mode,
+        }, label, { signal })));
+        const refused = decisions.some((answer) => answer.hookSpecificOutput?.permissionDecision === "deny");
+        answers[label] = refused ? "hook" : canUseTool ? (await canUseTool(tool, input, { signal, toolUseID: label })).behavior : "cli";
+      };
+      failures.push(hooks.PreToolUse![0]!.onFailure, hooks.PreSkillShellCommand![0]!.onFailure);
+      // The CLI can be in plan mode before the session says so.
+      await call("touch", "PreToolUse", "plan", "Bash", { command: "touch x" });
+      await call("skill", "PreSkillShellCommand", "plan", "Bash", { command: "touch x" });
+      await call("cron", "PreToolUse", "plan", "CronCreate", {});
+      await call("edit", "PreToolUse", "plan", "Write", { file_path: path.join(cwd, "a.ts"), content: "" });
+      if ("permissionPolicy" in settings) {
+        // A plan-mode call with no id must not put later calls with none in plan mode.
+        await call("", "PreToolUse", "plan", "Bash", { command: "cat notes.md" });
+        await call("", "PreToolUse", "default", "Write", { file_path: path.join(cwd, "a.ts"), content: "" });
+      }
+      yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      ...claudeSdkSession("sdk-plan-hooks"), send: vi.fn().mockResolvedValue(undefined), stream, setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service } = createService({});
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
+    await service.runSessionTurn({ sessionId: session.id, text: "Plan it." });
+    // A hook that crashes must refuse the call too.
+    expect(failures).toEqual(["block", "block"]);
+    // An edit goes on to `canUseTool`, which refuses it; with none, the CLI in plan mode takes only its plan file.
+    expect(answers).toEqual({
+      touch: "hook", skill: "hook", cron: "hook",
+      edit: "permissionPolicy" in settings || !("surface" in settings) ? "deny" : "cli",
+      ...("permissionPolicy" in settings ? { "": "allow" } : {}),
+    });
   });
 });

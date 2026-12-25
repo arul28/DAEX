@@ -585,15 +585,20 @@ const EVENT_WAIT_ACTIONS = new Map([
 const TOOL_SPECS: ToolSpec[] = [
   {
     name: "waitForEvent",
-    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
+    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. For a GitHub Actions workflow run, use github.workflow_run_completed with runId or workflow/branch/sha. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
     inputSchema: {
       type: "object", required: ["event"], additionalProperties: false,
       properties: {
         event: { type: "string", enum: CHAT_WAIT_EVENTS },
         numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
         match: { type: "string", enum: ["all", "any"], default: "all" },
-        targetBranch: { type: "string" }, issue: { type: "string" }, state: { type: "string" },
-        title: { type: "string" }, prompt: { type: "string" },
+        targetBranch: { type: "string", minLength: 1, maxLength: 255 },
+        runId: { type: "string", pattern: "^[1-9]\\d{0,15}$", description: "Decimal workflow run ID (positive safe integer <= 9007199254740991)." },
+        workflow: { type: "string", minLength: 1, maxLength: 255 },
+        branch: { type: "string", minLength: 1, maxLength: 255 },
+        sha: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" },
+        issue: { type: "string", minLength: 1, maxLength: 128 }, state: { type: "string", minLength: 1, maxLength: 128 },
+        title: { type: "string", minLength: 1, maxLength: 160 }, prompt: { type: "string", minLength: 1, maxLength: 4000 },
         timeoutSeconds: { type: "integer", minimum: 1, maximum: 604800 },
       },
     },

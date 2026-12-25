@@ -9,6 +9,7 @@ import {
   checkAppVersionReads,
   checkBrainServicesWithoutElectron,
   checkD1MigrationNumbers,
+  checkDevHarnessGuards,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
@@ -32,6 +33,47 @@ function makeTempDir() {
 }
 
 describe("check-repo-invariants", () => {
+  it("flags --harness code that a shipped build could keep", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, "apps/desktop", rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      const guard = 'typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__';
+      const mainWith = (body) => write("src/main/main.ts", [
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        "let devHarnessActive = false;",
+        body,
+        "",
+      ].join("\n"));
+      const turnsOn = `if (${guard} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1") {\n  delete process.env.ADE_DEV_HARNESS;\n  devHarnessActive = true;\n}`;
+      write("tsup.config.ts", "x = {\n  __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild),\n};\n");
+      mainWith(`${turnsOn}\nif (${guard} && devHarnessActive) skip();`);
+      const inShim = `if (${guard} && !app.isPackaged\n  && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")) check();`;
+      write("src/main/bootShimEntry.ts", `declare const __ADE_DEV_HARNESS__: boolean | undefined;\n${inShim}\n`);
+      assert.deepEqual(checkDevHarnessGuards(dir), []);
+
+      for (const broken of [
+        turnsOn.replace(" && !app.isPackaged", ""),
+        inShim.replace(" && !app.isPackaged", ""),
+        "if (devHarnessActive) skip();",
+        "if (__ADE_DEV_HARNESS__) skip();",
+        `const harness = ${guard};`,
+        `const isHarness = () => ${guard};`,
+      ]) {
+        mainWith(broken);
+        assert.ok(checkDevHarnessGuards(dir).length > 0, broken);
+      }
+      mainWith("");
+      write("tsup.config.ts", "x = {\n  __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker)),\n};\n");
+      assert.equal(checkDevHarnessGuards(dir).length, 1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("flags sub-app self-install dependency pointing to file:../..", () => {
     const dir = makeTempDir();
     try {

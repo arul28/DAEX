@@ -38,7 +38,13 @@ import { argumentsFromCmd, lineForGitBash, FOLDER_PROGRAMS, posixShellRunsCli, p
  * still reads). Codex uses it to leave its sandbox only for the programs that
  * need to (`ade`, `gh`), never for a read the sandbox itself refused.
  */
-export type ReadOnlyShellOptions = { cwd: string; root?: string; programs?: ReadonlySet<string> };
+export type ReadOnlyShellOptions = {
+  cwd: string;
+  root?: string;
+  programs?: ReadonlySet<string>;
+  /** Refuse `ADE_OWN_STATUS` too, for a caller that allows nothing but reads. */
+  refuseOwnStatus?: boolean;
+};
 
 /**
  * The folder of a call that names its own, for a tool that starts a new shell
@@ -102,12 +108,20 @@ const GH_BROWSER_OPTIONS = /^(-[^-]*w|--web(=|$))/;
 const GH_API_WRITING_OPTIONS = /^(-[^-]*[XfF]|--method|--field|--raw-field|--input)/;
 
 /**
+ * An agent's reports about its own chat: the status line, the "Needs you"
+ * flag, and a Lead ending a background wake without a reply. They change
+ * nothing in the project, and a chat that is planning still owes them.
+ */
+const ADE_OWN_STATUS: ReadonlySet<string> = new Set(["chat note", "chat ask", "chat no-reply"]);
+
+/**
  * ADE CLI reads: `<group> <verb>` (`<group> <sub> <verb>` for `github`).
  * A help request is a read too, where the CLI itself reads it as help
  * (`argvAlwaysShowsHelp`). Anything not listed (comment, set-state, create,
  * send, run, ...) is refused.
  */
 const READ_ONLY_ADE: ReadonlySet<string> = new Set([
+  ...ADE_OWN_STATUS,
   "linear issue", "linear issues", "linear issue-comments", "linear picker-data", "linear inbox",
   "issue list", "issue view",
   "github issue list", "github issue view",
@@ -435,7 +449,7 @@ const TRUSTED_SHELL = /^\/(bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^\
 /** The same on Windows. Elsewhere `c:/windows/bash` is a path in the working folder. */
 const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/](windowspowershell[\\/]v1\.0[\\/])?|program files[\\/]powershell[\\/]\d+(-preview)?[\\/])[^\\/]+$/i;
 
-function adeCommandIsReadOnly(args: string[]): boolean {
+function adeCommandIsReadOnly(args: string[], refuseOwnStatus: boolean): boolean {
   if (argvAlwaysShowsHelp(args)) return true;
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -473,6 +487,7 @@ function adeCommandIsReadOnly(args: string[]): boolean {
   // `mcp servers add` and `mcp servers remove` ask the person for a change.
   if (group === "mcp" && third && third !== "list") return false;
   if (ADE_NESTED_GROUPS.has(group)) return Boolean(second && third && READ_ONLY_ADE.has(`${group} ${second} ${third}`));
+  if (refuseOwnStatus && ADE_OWN_STATUS.has(`${group} ${second}`)) return false;
   return Boolean(second && READ_ONLY_ADE.has(`${group} ${second}`));
 }
 
@@ -878,7 +893,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
-  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
+  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, options.refuseOwnStatus === true);
   // `-o` is "or" here.
   if (program === "find") return operandsWithReadingOptions("find", args) !== null;
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;

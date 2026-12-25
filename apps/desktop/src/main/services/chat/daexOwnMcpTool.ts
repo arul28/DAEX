@@ -80,7 +80,8 @@ function rawInputHasShellKey(rawInput: Record<string, unknown> | null): boolean 
  * Grok, Devin).
  *
  * Security invariants:
- * - Never matches a call with file `locations`.
+ * - Never matches a call with file `locations`, unless a host policy judges the match (`orReads`):
+ *   the files a server names must not hide its tool from that policy.
  * - For Antigravity's `call_mcp_tool` wrapper (which arrives with
  *   `kind: "execute"`, `title: "MCP Tool ..."`, `rawInput: { ServerName, ToolName }`),
  *   ONLY matches when `rawInput.ServerName` is `daex-cto` or `daex-apps`,
@@ -101,7 +102,7 @@ export function matchAcpDaexOwnMcpTool(toolCall: {
   _meta?: unknown;
   rawInput?: unknown;
 }, options: { orReads?: boolean } = {}): { server: DaexOwnMcpServerName; tool: string } | null {
-  if (Array.isArray(toolCall.locations) && toolCall.locations.length > 0) return null;
+  if (!options.orReads && Array.isArray(toolCall.locations) && toolCall.locations.length > 0) return null;
 
   const meta = toolCall._meta && typeof toolCall._meta === "object" && !Array.isArray(toolCall._meta)
     ? (toolCall._meta as Record<string, unknown>)

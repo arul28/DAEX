@@ -422,6 +422,7 @@ import { repointMovedDataFolders } from "./services/projects/dataFolderRepoint";
 import { captureProblem } from "../../desktop/src/shared/sentry/capture";
 import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
+import { redactedSessionLead } from "../../desktop/src/shared/lead";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -1784,7 +1785,7 @@ export async function createAdeRuntime(args: {
     sessionService.onChanged((event) => {
       pushEvent("runtime", { type: "terminal_session_changed", event });
       const session = sessionService.get(event.sessionId);
-      if (session) cloudChatUploaderRef.current?.noteWorkGroup(session.id, session.workGroup ?? null);
+      if (session) cloudChatUploaderRef.current?.noteFiling(session.id, session);
       // Lane sharing: guests of the lane see a new or removed session at once,
       // other updates at most every few seconds; nothing runs with no guest.
       syncService?.getLaneShareService().noteLaneChanged(session?.laneId ?? null, event.reason !== "meta-updated");
@@ -3985,6 +3986,7 @@ export async function createAdeRuntime(args: {
               pinned: row.pinned === true,
               snoozedUntil: row.snoozedUntil ?? null,
               workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
+              lead: redactedSessionLead(row.lead, redactSecrets),
             };
           },
           // A settle a client made while this computer rested (ADE-325): the

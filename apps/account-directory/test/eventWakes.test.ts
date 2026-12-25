@@ -216,4 +216,52 @@ describe("account-directory event wakes number/targetBranch filtering", () => {
       { type: "github.pr_merged", repo: "acme/widgets", targetBranch: "main", numbers: [2, 9] },
     ]);
   });
+
+  it("registers github.workflow_run_completed waits with workflowRunWaits, preserves facts, and protects daily check budget", async () => {
+    const fullSha = "0123456789abcdef0123456789abcdef01234567";
+    const waitUntil = new Date(NOW + 86_400_000).toISOString();
+    // Selector-less workflow_run_completed wait is rejected with 400.
+    const bad = setupGithubRepoWake(undefined, [{ type: "github.workflow_run_completed", waitUntil }]);
+    expect((await bad.put()).status).toBe(400);
+
+    const { db, put, deliver, wokenIds } = setupGithubRepoWake(undefined, [{
+      type: "github.workflow_run_completed",
+      repo: "acme/widgets",
+      workflow: "ci.yml",
+      branch: "main",
+      sha: fullSha,
+      waitUntil,
+    }]);
+    const res = await put();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      topics: ["github-repo:acme/widgets"],
+      waitFilterVersion: 1,
+      workflowRunWaits: true,
+    });
+    // Leave only 1 daily event_filter_checks slot remaining; unrelated/skipped/fork runs must not consume it.
+    db.exec("insert into cloud_request_windows (user_id, bucket, window_start, count) values (?, 'event_filter_checks', ?, ?)",
+      OWNER, Math.floor(NOW / 86_400_000) * 86_400_000, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY - 1);
+
+    const baseFact = {
+      type: "github.workflow_run_completed",
+      repo: "Acme/Widgets",
+      headRepo: "Acme/Widgets",
+      runId: "51820141613",
+      runAttempt: 1,
+      workflowName: "CI",
+      workflowPath: ".github/workflows/ci.yml",
+      branch: "main",
+      sha: fullSha,
+      conclusion: "success",
+    };
+    expect(await deliver({ ...baseFact, workflowName: "Lint", workflowPath: ".github/workflows/lint.yml" })).toEqual({ subscribed: true, woken: 0 });
+    expect(await deliver({ ...baseFact, conclusion: "skipped" })).toEqual({ subscribed: true, woken: 0 });
+    expect(await deliver({ ...baseFact, headRepo: "fork/Widgets" })).toEqual({ subscribed: true, woken: 0 });
+    expect(await deliver({ ...baseFact, branch: "Main" })).toEqual({ subscribed: true, woken: 0 });
+    expect(wokenIds).toEqual([]);
+
+    expect(await deliver(baseFact)).toEqual({ subscribed: true, woken: 1 });
+    expect(wokenIds).toEqual([INSTANCE]);
+  });
 });

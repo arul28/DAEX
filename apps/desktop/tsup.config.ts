@@ -39,6 +39,8 @@ export default defineConfig({
   entry: {
     "main/bootShim": "src/main/bootShimEntry.ts",
     "main/main": "src/main/main.ts",
+    // The boot shim of a `dev:desktop --harness` build loads it by path. Built only there, so no package has it.
+    ...(devMainReadyMarker && !releaseBuild ? { "main/harnessIsolation": "src/main/harnessIsolation.ts" } : {}),
     "main/cursorSdkWorker": "src/main/services/chat/cursorSdkWorker.ts",
     "main/droidSdkWorker": "src/main/services/chat/droidSdkWorker.ts",
     "main/copilotSdkWorker": "src/main/services/chat/copilotSdkWorker.ts",
@@ -114,5 +116,7 @@ export default defineConfig({
     __ADE_POSTHOG_HOST__: JSON.stringify(process.env.ADE_POSTHOG_HOST?.trim() ?? ""),
     __ADE_RELEASE_BUILD__: JSON.stringify(releaseBuild),
     __ADE_IN_PROCESS_PROJECT_RUNTIME__: JSON.stringify(inProcessProjectRuntime),
+    // `dev:desktop --harness`: the dev launcher's build only, so every other bundle drops its code.
+    __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild),
   },
 });

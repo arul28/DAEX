@@ -145,6 +145,13 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
   presents local/remote lane and DAEX Cloud computer cleanup controls; **Save as Scout**
   graduates a Lead via `adoptChatAsBot` while re-parenting live children.
+- **At rest on DAEX Cloud:** The saved row of a cloud chat carries the role
+  (`CloudChatRowInput.lead`, sealed; `redactedSessionLead` takes secrets out and leaves out
+  "drawing"). So a Lead keeps its place, its avatar and its threads while its computer sleeps
+  (`savedChatSession`), and stays a Lead when its chat is restored on a new computer. The
+  computer saves a promotion, a new look or a demotion at once (`noteFiling`) and checks again
+  before it rests. A row from an older computer names no role, and the server then keeps the
+  one it has. The menu entries that change a Lead wait for a wake.
 - **Person-only creation:** Only person-initiated starts may create a Lead; local paths
   reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
   in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,
@@ -797,9 +804,10 @@ ignored and logged once.
 - **Plan mode and side chats:** an "allow" of the policy opens only a call that
   reads. On an ACP agent the answer is `allow_once`, never "always", and a read is a
   command that DAEX knows as one, or the agent's own tool for a file, a search or a web
-  page (`acpOwnToolReads`). Any other call
-  gets the `fallback` (`policyVerdictInPosture`). A Codex command that a person allowed
-  for the session is also accepted only once there.
+  page. `acpOwnToolReads` knows those tools by name, for each agent; a call that names an
+  MCP tool, or a tool that is not on the list, is not one of them. Any other call
+  gets the `fallback` (`policyVerdictInPosture`). A Codex command or MCP call that a person
+  allowed for the session is also accepted only once there.
 - `PERMISSION_POLICY_SUPPORT` in `shared/hostSessionConfig.ts` is the source of
   truth. See [DAEX SDK](../sdk/README.md#permission-policy-and-approvals).
 
