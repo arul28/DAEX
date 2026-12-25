@@ -5210,11 +5210,14 @@ export function registerIpc({
       // machine of the account opens there. Connected machines' project lists
       // first (their brains read the origin), then the recents this app kept.
       const copies: RepoProjectCopyOnMachine[] = [];
-      const listed = new Set<string>();
+      // Where a connected machine says each of its folders stands. The recents do not know.
+      const folderOf = new Map<string, Pick<RepoProjectCopyOnMachine, "exists" | "folderState" | "worktreeOf">>();
+      const copyKey = (targetId: string, projectId: string) => JSON.stringify([targetId, projectId]);
       for (const connection of runtimeBridge.snapshot().connections) {
         if (connection.state !== "connected") continue;
         for (const project of connection.projects ?? []) {
-          listed.add(JSON.stringify([connection.target.id, project.projectId]));
+          const folder = { ...folderPresenceOf(project), worktreeOf: project.worktreeOf };
+          folderOf.set(copyKey(connection.target.id, project.projectId), folder);
           copies.push({
             targetId: connection.target.id,
             machineName: connection.target.name,
@@ -5223,15 +5226,12 @@ export function registerIpc({
             displayName: project.displayName || path.basename(project.rootPath),
             gitOriginUrl: project.gitOriginUrl,
             ...(project.isMain ? { isMain: true } : {}),
-            ...folderPresenceOf(project),
-            worktreeOf: project.worktreeOf,
+            ...folder,
           });
         }
       }
       for (const recent of listRecentProjectSummaries()) {
         if (recent.kind !== "remote" || !recent.remote) continue;
-        // Its machine just said where this folder stands; a recent does not know.
-        if (listed.has(JSON.stringify([recent.remote.targetId, recent.remote.projectId]))) continue;
         copies.push({
           targetId: recent.remote.targetId,
           machineName: recent.remote.runtimeName,
@@ -5239,6 +5239,7 @@ export function registerIpc({
           rootPath: recent.rootPath,
           displayName: recent.displayName,
           gitOriginUrl: recent.remote.gitOriginUrl ?? recent.gitOriginUrl,
+          ...folderOf.get(copyKey(recent.remote.targetId, recent.remote.projectId)),
         });
       }
       return await findProjectCopyOnMachineForRepo(copies, { repoOwner, repoName });
