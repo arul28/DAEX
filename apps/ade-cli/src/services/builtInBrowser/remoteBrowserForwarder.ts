@@ -805,7 +805,9 @@ export function createRemoteBrowserForwarder(args: {
     const outsideApp = record.agentCaller === true && !stringOrNull(record.chatSessionId) && !stringOrNull(record.laneId);
     const wantsNewTab = method === "createTab"
       || ((record.background === true || outsideApp) && !stringOrNull(record.tabId));
-    let requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
+    const requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
+    // What the user's own desktop is asked: it may name a tab only that one has.
+    let targetInput = requestInput;
     let forwarded: BuiltInBrowserForwardedToDesktop | null = null;
     let isolatedStaysHere = false;
     if (ctx.toUserDesktop && remoteTargetId) {
@@ -817,9 +819,9 @@ export function createRemoteBrowserForwarder(args: {
         const host: BrowserHost = { kind: "desktop", clientId: remoteTargetId, label: outcome.taken ? outcome.desktopLabel : UNNAMED_USER_DESKTOP };
         if (outcome.taken && outcome.ok) return finish(ctx, host, outcome.result);
         if (outcome.taken && !outcome.needsPane) throw onMachine(new Error(outcome.error), host, ctx);
-        if (outcome.taken && record.background === true && wantsNewTab && !isolated && record.newTab !== true) {
+        if (outcome.taken && method === "navigate" && wantsNewTab && !isolated && record.reuseOwnedTab === true && record.newTab !== true) {
           const tabId = await untouchedTabOn(record, remoteTargetId);
-          if (tabId) requestInput = { ...record, tabId };
+          if (tabId) targetInput = { ...record, tabId };
         }
         if (isolated && (!outcome.taken || !outcome.requestCarriesSignIn)) isolatedStaysHere = true;
       } else if (isolated) {
@@ -831,7 +833,7 @@ export function createRemoteBrowserForwarder(args: {
         // has not said its request path keeps the sign-in.
         forwarded = showToUser && !isolated
           ? await forwardToUser(requestInput, remoteTargetId)
-          : await forward(requestInput, remoteTargetId, isolated);
+          : await forward(targetInput, remoteTargetId, isolated);
         if (forwarded.acknowledged) {
           rememberHost(ctx.chatSessionId, "user-desktop");
           return forwarded;

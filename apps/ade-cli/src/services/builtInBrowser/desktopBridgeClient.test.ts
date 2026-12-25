@@ -606,7 +606,7 @@ describe("remote browser forwarder", () => {
    * never a run in a browser that does not have the tab.
    */
   it("loads a background localhost page over the chat's own tab there, never one the person took", async () => {
-    const run = async (tab: Record<string, unknown>) => {
+    const run = async (tab: Record<string, unknown>, method: "navigate" | "createTab" = "navigate") => {
       const requests: Record<string, unknown>[] = [];
       const forwarder = createRemoteBrowserForwarder({
         emitEvent: (payload) => {
@@ -632,8 +632,8 @@ describe("remote browser forwarder", () => {
         callTakenTimeoutMs: 20,
         ackTimeoutMs: 20,
       });
-      await withRemoteBrowserForwarding(makeBridge(), forwarder).navigate({
-        url: "http://localhost:3000/", background: true, openPanel: false, reuseOwnedTab: true, laneId: "lane-1", chatSessionId: "chat-1",
+      await withRemoteBrowserForwarding(makeBridge(), forwarder)[method]({
+        url: "http://localhost:3000/", background: true, openPanel: false, reuseOwnedTab: method === "navigate", laneId: "lane-1", chatSessionId: "chat-1",
       } as never);
       expect(requests).toHaveLength(1);
       return { tabId: requests[0]!.tabId, newTab: requests[0]!.newTab };
@@ -641,6 +641,7 @@ describe("remote browser forwarder", () => {
     expect(await run({})).toEqual({ tabId: "tab-1", newTab: undefined });
     expect(await run({ keptByPerson: true })).toEqual({ tabId: undefined, newTab: true });
     expect(await run({ ownerChatSessionId: "chat-2" })).toEqual({ tabId: undefined, newTab: true });
+    expect(await run({}, "createTab")).toEqual({ tabId: undefined, newTab: true });
   });
 
   it("sends a tab's commands to the machine that holds it", async () => {

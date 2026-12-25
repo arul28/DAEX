@@ -3159,10 +3159,12 @@ function createBuiltInBrowserWindowService(args: {
   /** An AI app outside this one: an agent with no chat or lane to own a tab. */
   const isOutsideAppCall = (input: BrowserCaller): boolean => !isAgentCall(input) && input.agentCaller === true;
   const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && !isOutsideAppCall(input);
+  /** What outside apps opened, less what the person sent elsewhere since. */
   const outsideAppTabs = new WeakSet<BrowserTabState>();
-  /** An outside app opened it, and neither the person nor a chat has taken it since. */
-  const isOutsideAppTab = (tab: BrowserTabState): boolean =>
-    outsideAppTabs.has(tab) && !tab.keptByPerson && !tab.ownerChatSessionId && !tab.ownerLaneId;
+  const outsideAppWorksIn = (tab: BrowserTabState): boolean =>
+    outsideAppTabs.has(tab) && !tab.ownerChatSessionId && !tab.ownerLaneId;
+  /** One no person used either, so the app may load over it. */
+  const isOutsideAppTab = (tab: BrowserTabState): boolean => outsideAppWorksIn(tab) && !tab.keptByPerson;
   /** The tab an outside app last opened, loaded or switched to, until the person sends it elsewhere. */
   let outsideAppCurrentTabId: string | null = null;
   let outsideAppHadTab = false;
@@ -3816,6 +3818,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
+    outsideAppTabs.delete(tab);
     if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
@@ -4105,7 +4108,7 @@ function createBuiltInBrowserWindowService(args: {
     const named = outside ? tabs.find((entry) => entry.id === outsideAppCurrentTabId) : null;
     if (named && !named.ownerChatSessionId && !named.ownerLaneId && accept(named)) return named;
     const matches = (entry: BrowserTabState): boolean => accept(entry)
-      && (outside ? isOutsideAppTab(entry) : tabMatchesOwnerInput(entry, input));
+      && (outside ? outsideAppWorksIn(entry) : tabMatchesOwnerInput(entry, input));
     return tabs.filter(matches).reduce<BrowserTabState | null>(
       (best, tab) => (best && best.currentOrder > tab.currentOrder ? best : tab),
       null,
