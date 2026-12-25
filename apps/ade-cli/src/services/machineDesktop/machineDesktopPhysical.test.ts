@@ -142,15 +142,15 @@ describe("the permission", () => {
   });
 
   it("auto-enrolls personal Mac and Windows machines once, skips Linux/cloud/signed-out, and respects prior choices", () => {
-    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "linux" })).toBe(false);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "linux", isCloud: false })).toBe(false);
     expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin", isCloud: true })).toBe(false);
-    expect(enrollSignedInAccountScreens({ adeDir, userId: null, platform: "win32" })).toBe(false);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: null, platform: "win32", isCloud: false })).toBe(false);
     expect(readPhysicalConsent(adeDir)).toBeNull();
-    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "win32" })).toBe(true);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "win32", isCloud: false })).toBe(true);
     expect(readPhysicalConsent(adeDir)).toMatchObject({ accountOwnerUserId: "owner", control: true, systemAudio: true, expiresAtMs: null });
-    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin" })).toBe(false);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin", isCloud: false })).toBe(false);
     clearPhysicalConsent(adeDir);
-    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin" })).toBe(false);
+    expect(enrollSignedInAccountScreens({ adeDir, userId: "owner", platform: "darwin", isCloud: false })).toBe(false);
     expect(readPhysicalConsent(adeDir)).toBeNull();
   });
 

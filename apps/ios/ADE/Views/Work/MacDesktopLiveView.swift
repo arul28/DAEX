@@ -227,11 +227,6 @@ final class MacDesktopLiveSession: ObservableObject {
   var requestedFit: CGSize?
   var fitDeadline: TimeInterval = 0
 
-  // The fitted Mac mirror uses one encoded pixel per desktop point.
-  func hasPictureSize(_ size: CGSize) -> Bool {
-    pictureWidth == Int(size.width) && pictureHeight == Int(size.height)
-  }
-
   /// Both switching back and falling back to sharing are requested changes.
   /// Keep input suspended until status confirms the host's actual point bounds.
   func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
@@ -245,11 +240,11 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   func hasPictureForDisplay(_ size: CGSize) -> Bool {
-    // A shared Retina or ultrawide screen can be encoded at a different
-    // scale. Allow even-pixel rounding on the short edge in either orientation.
-    guard displayMode == "shared" else { return hasPictureSize(size) }
     guard size.width > 0, size.height > 0, let width = pictureWidth, let height = pictureHeight,
           width > 0, height > 0 else { return false }
+    // Virtual mode uses one encoded pixel per desktop point. A shared Retina or
+    // ultrawide screen can be encoded at a different scale; allow even-pixel rounding.
+    guard displayMode == "shared" else { return width == Int(size.width) && height == Int(size.height) }
     let error = abs(CGFloat(height) * size.width - CGFloat(width) * size.height)
     return error <= 2 * max(size.width, size.height)
   }

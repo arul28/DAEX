@@ -38078,21 +38078,17 @@ async function runServe(
     const status = brainAccountAuthService.getStatus();
     return status.signedIn ? status.userId ?? null : null;
   };
-  const enrollAccountScreens = () => {
-    if (embedded || !servesMachineEndpoint) return;
-    enrollSignedInAccountScreens({
-      adeDir: layout.adeDir,
-      userId: signedInMachineUserId(),
-      isCloud: isAdeCloudComputer(),
-      onError: (error) => {
-        headlessProjectLogger.warn("phone_screen.enrollment_failed", {
-          errorKind: error instanceof Error ? error.name : "unknown",
-        });
-      },
-    });
-  };
-  enrollAccountScreens();
-  brainAccountAuthService.onSignedIn(enrollAccountScreens);
+  if (!embedded && servesMachineEndpoint) {
+    const enrollAccountScreens = () => {
+      enrollSignedInAccountScreens({
+        adeDir: layout.adeDir,
+        userId: signedInMachineUserId(),
+        logger: headlessProjectLogger,
+      });
+    };
+    enrollAccountScreens();
+    brainAccountAuthService.onSignedIn(enrollAccountScreens);
+  }
   // A private desktop on this machine for the owner's own paired phone or
   // browser (`machineDesktop.*`), with no project; both sync ingresses read it.
   // Nothing starts (no helper, no display) until a device opens one.

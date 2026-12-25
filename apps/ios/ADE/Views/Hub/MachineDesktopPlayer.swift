@@ -899,10 +899,10 @@ private struct MachineDisplaySizing: View {
   private func apply(_ next: Request) async {
     let fit = CGSize(width: next.width, height: next.height)
     if next.virtual {
-      if session.displayMode == "virtual" && session.hasPictureSize(fit)
-          && session.requestedFit == nil { return }
-      if session.displayMode == "virtual" && session.requestedFit == fit
-          && session.fitDeadline > ProcessInfo.processInfo.systemUptime { return }
+      if session.displayMode == "virtual" {
+        if session.hasPictureForDisplay(fit) && session.requestedFit == nil { return }
+        if session.requestedFit == fit && session.fitDeadline > ProcessInfo.processInfo.systemUptime { return }
+      }
     } else if session.displayMode == "shared" {
       return
     }
@@ -918,11 +918,9 @@ private struct MachineDisplaySizing: View {
       guard session.displaySubscription == next.subscription else { return }
       let reply = try service.decode(raw, as: MacDesktopStreamSubscribeResult.self)
       session.confirmDisplayChange(reply)
-      if next.virtual && reply.displayMode != "virtual" {
-        if request == next {
-          session.wantsVirtualDisplay = false
-          notice("Virtual Display is unavailable on this monitor. Sharing the screen instead.")
-        }
+      if next.virtual && reply.displayMode != "virtual" && request == next {
+        session.wantsVirtualDisplay = false
+        notice("Virtual Display is unavailable on this monitor. Sharing the screen instead.")
       }
     } catch {
       guard session.displaySubscription == next.subscription else { return }

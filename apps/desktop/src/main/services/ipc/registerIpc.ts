@@ -1185,7 +1185,6 @@ import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { enrollSignedInAccountScreens } from "../shared/machineDesktopPhysicalConsent";
-import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -14654,12 +14653,7 @@ export function registerIpc({
     enrollSignedInAccountScreens({
       adeDir: resolveMachineAdeLayout().adeDir,
       userId: status.signedIn ? status.userId : null,
-      isCloud: isAdeCloudComputer(),
-      onError: (error) => {
-        getCtx().logger.warn("phone_screen.enrollment_failed", {
-          errorKind: error instanceof Error ? error.name : "unknown",
-        });
-      },
+      logger: getCtx().logger,
     });
   };
 

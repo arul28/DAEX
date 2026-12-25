@@ -433,7 +433,6 @@ import {
 } from "../../../ade-cli/src/services/projects/machineLayout";
 import { screenSharingStatus, showScreenSharing } from "./screenSharing";
 import { enrollSignedInAccountScreens } from "./services/shared/machineDesktopPhysicalConsent";
-import { isAdeCloudComputer } from "./services/adeCloud/cloudComputerRules";
 import { takeMachineResetReceipt } from "./services/runtime/machineResetLauncher";
 import { localIpcListenOptions } from "../../../ade-cli/src/services/runtime/localIpcListenOptions";
 import { readSavedUpdateTrack, writeSavedUpdateTrack } from "../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -12444,12 +12443,7 @@ app.whenReady().then(async () => {
     enrollSignedInAccountScreens({
       adeDir: resolveMachineAdeDir(),
       userId: screenSharingAccount(),
-      isCloud: isAdeCloudComputer(),
-      onError: (error) => {
-        updateLogger.warn("phone_screen.enrollment_failed", {
-          errorKind: error instanceof Error ? error.name : "unknown",
-        });
-      },
+      logger: updateLogger,
     });
   };
   enrollAccountScreens();

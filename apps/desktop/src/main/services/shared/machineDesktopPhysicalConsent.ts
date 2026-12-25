@@ -14,6 +14,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { writeFileAtomic } from "../state/durableFile";
 
 export type MachineDesktopPhysicalConsent = {
@@ -105,16 +106,20 @@ export function enrollSignedInAccountScreens(args: {
   userId: string | null | undefined;
   platform?: NodeJS.Platform;
   isCloud?: boolean;
-  onError?: (error: unknown) => void;
+  logger?: { warn: (event: string, meta?: Record<string, unknown>) => void };
 }): boolean {
   const platform = args.platform ?? process.platform;
-  if (args.isCloud || (platform !== "darwin" && platform !== "win32")) return false;
+  const isCloud = args.isCloud ?? isAdeCloudComputer();
+  if (isCloud || (platform !== "darwin" && platform !== "win32")) return false;
   const userId = args.userId?.trim();
   if (!userId) return false;
   try {
     return connectAccountScreens(args.adeDir, userId);
   } catch (error) {
-    args.onError?.(error);
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    args.logger?.warn("phone_screen.enrollment_failed", {
+      errorKind: typeof code === "string" && code ? code : error instanceof Error ? error.name : "unknown",
+    });
     return false;
   }
 }
