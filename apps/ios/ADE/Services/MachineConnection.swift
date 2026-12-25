@@ -1936,6 +1936,14 @@ final class MachineConnection {
       "truncated": String(decoded.truncated),
     ])
     registry.routeSnapshot(decoded, key: key)
+    if let snapshotComments = decoded.threadComments {
+      syncService?.applyHostThreadComments(snapshotComments, sessionId: sessionId)
+    }
+    if syncService?.hasPendingThreadCommentSync(sessionId: sessionId) == true {
+      Task { @MainActor [weak syncService] in
+        await syncService?.flushPendingThreadCommentSync(sessionId: sessionId)
+      }
+    }
     pendingSnapshotSessionIds.remove(sessionId)
     snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
     stalledChatSessionIds.remove(sessionId)
@@ -2040,6 +2048,14 @@ final class MachineConnection {
       "truncated": String(decoded.truncated),
     ])
     registry.routeSnapshot(decoded, key: key)
+    if let snapshotComments = decoded.threadComments {
+      syncService?.applyHostThreadComments(snapshotComments, sessionId: sessionId)
+    }
+    if syncService?.hasPendingThreadCommentSync(sessionId: sessionId) == true {
+      Task { @MainActor [weak syncService] in
+        await syncService?.flushPendingThreadCommentSync(sessionId: sessionId)
+      }
+    }
     pendingSnapshotSessionIds.remove(sessionId)
     snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
     stalledChatSessionIds.remove(sessionId)

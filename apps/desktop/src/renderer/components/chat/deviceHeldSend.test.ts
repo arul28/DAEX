@@ -13,7 +13,25 @@ import { SAVED_CHATS_MACHINE_PREFIX, type CloudSavedChatRow } from "../../../sha
 import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChatReads } from "../../state/cloudSavedChats";
 import { deleteHeldThreadComment } from "./threadCommentsHeldOnDevice";
 import { createThreadCommentService } from "../../../main/services/chat/threadCommentService";
-import { addLocalThreadComment, countThreadCommentsReadyToSend, currentThreadComments, holdThreadCommentOnDevice } from "./threadCommentsStore";
+import {
+  addLocalThreadComment,
+  beginSendingThreadComments,
+  countThreadCommentsReadyToSend,
+  currentThreadComments,
+  deleteThreadCommentOptimistic,
+  flushThreadCommentsForSend,
+  hasUnsyncedThreadCommentsForSend,
+  holdThreadCommentOnDevice,
+  resetThreadCommentsSessionForTests,
+  saveLocalThreadComment,
+  setThreadComments,
+  threadCommentIsSyncing,
+  threadCommentsIntendedForSend,
+  updateThreadCommentOptimistic,
+} from "./threadCommentsStore";
+import { outgoingMessageEnvelope } from "./outgoingMessages";
+import { resolveUserMessageBody } from "./userMessageBody";
+import { userMessageVisibleText } from "./chatRuntimeState";
 import { sendArrivedInEnvelopes } from "./chatUnconfirmedSends";
 import { buildOffChatNoticeToast, buildUnsentMessageToast, describeUnsentSendReason } from "./unsentMessageToast";
 import { formatThreadReviewBlock, threadReviewBatchSignature } from "../../../shared/threadComments";
@@ -348,5 +366,100 @@ describe("prepareDeviceHeldForSend", () => {
     });
     expect(offChatToast.replayMask).toEqual({ message: true });
     expect(offChatToast.actions?.map((a) => a.label)).toEqual(["Open chat"]);
+  });
+
+  it("keeps comment creates/edits/toggles instant across weak links, protects against stale snapshots, and imprints review cards immediately", async () => {
+    const sessionId = "chat-weak-link-comments";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-weak-link-"));
+    const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
+    const anchor = { kind: "text" as const, quote: "retry logic", prefix: "", suffix: "" };
+    let failCreates = true;
+    let failUpdates = false;
+    const prevAde = window.ade;
+    window.ade = {
+      agentChat: {
+        threadComments: {
+          list: async (args: { sessionId: string }) => host.list(args),
+          create: async (args: Parameters<typeof host.create>[0]) => {
+            if (failCreates) throw Object.assign(new Error("connection_lost_outcome_unknown"), { code: "connection_lost_outcome_unknown" });
+            return host.create(args);
+          },
+          update: async (args: Parameters<typeof host.update>[0]) => {
+            if (failUpdates) throw Object.assign(new Error("RPC timeout after 25000ms"), { code: "timeout" });
+            return host.update(args);
+          },
+          delete: async (args: Parameters<typeof host.delete>[0]) => host.delete(args),
+        },
+      },
+    } as unknown as typeof window.ade;
+
+    try {
+      resetThreadCommentsSessionForTests(sessionId);
+
+      // 1. Transient drop during create keeps comment visible, editable, and syncing (not lost/failed).
+      await saveLocalThreadComment(sessionId, { messageKey: "m1", messageExcerpt: "Reply", anchor, body: "Initial note" }, PIN);
+      const createdLocal = currentThreadComments(sessionId)[0]!;
+      expect(createdLocal.body).toBe("Initial note");
+      expect(threadCommentIsSyncing(sessionId, createdLocal.id)).toBe(true);
+
+      // 2. Editing a still-syncing local comment works at 0ms and survives stale empty host snapshots.
+      expect(updateThreadCommentOptimistic(sessionId, createdLocal.id, { body: "Refined note" }, PIN).ok).toBe(true);
+      setThreadComments(sessionId, []);
+      expect(currentThreadComments(sessionId).map((c) => c.body)).toEqual(["Refined note"]);
+
+      // 3. Before the link recovers, send guard detects unsynced intended comments instead of silently dropping them.
+      const intended = threadCommentsIntendedForSend(sessionId);
+      expect(intended).toHaveLength(1);
+      expect(hasUnsyncedThreadCommentsForSend(sessionId, intended)).toBe(true);
+
+      // 4. Optimistic send hide clears visible list at 0ms and imprints review card into outgoing bubble.
+      const reviewBlock = formatThreadReviewBlock(intended)!;
+      const sendHide = beginSendingThreadComments(sessionId, intended);
+      expect(currentThreadComments(sessionId)).toEqual([]);
+      const envelope = outgoingMessageEnvelope({
+        clientSendId: "send-1",
+        sessionId,
+        timestamp: "2026-12-25T00:00:00.000Z",
+        place: "conversation",
+        text: "1 comment",
+        reviewBlock,
+        typedDisplayText: "",
+        attachments: [],
+        contextAttachments: [],
+        turnId: null,
+        state: "sending",
+        steerId: null,
+        takenBackBy: null,
+      });
+      const userEvent = envelope.event as Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>;
+      expect(resolveUserMessageBody(userEvent)).toMatchObject({ kind: "review", typed: "" });
+      expect(userMessageVisibleText(userEvent)).toBe("1 comment");
+
+      // 5. Link recovers: pre-send flush delivers the edited comment cleanly, and hidden state never flashes back.
+      failCreates = false;
+      expect(await flushThreadCommentsForSend(sessionId, PIN, 5_000)).toBe(true);
+      expect(hasUnsyncedThreadCommentsForSend(sessionId, intended)).toBe(false);
+      expect(host.list({ sessionId }).map((c) => c.body)).toEqual(["Refined note"]);
+      expect(currentThreadComments(sessionId)).toEqual([]);
+      sendHide.restore();
+
+      // 6. Out-of-order host snapshots never snap back a newer in-flight toggle/delete on a host comment.
+      const hostComment = host.list({ sessionId })[0]!;
+      failUpdates = true;
+      updateThreadCommentOptimistic(sessionId, hostComment.id, { includeInNextSend: false }, PIN);
+      await flushThreadCommentsForSend(sessionId, PIN, 1_000);
+      setThreadComments(sessionId, [{ ...hostComment, includeInNextSend: true }]);
+      expect(currentThreadComments(sessionId)[0]?.includeInNextSend).toBe(false);
+
+      failUpdates = false;
+      deleteThreadCommentOptimistic(sessionId, hostComment.id, PIN);
+      await flushThreadCommentsForSend(sessionId, PIN, 5_000);
+      expect(host.list({ sessionId })).toEqual([]);
+      expect(currentThreadComments(sessionId)).toEqual([]);
+    } finally {
+      resetThreadCommentsSessionForTests(sessionId);
+      window.ade = prevAde;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

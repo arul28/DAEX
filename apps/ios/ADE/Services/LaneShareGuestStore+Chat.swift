@@ -79,36 +79,102 @@ extension LaneShareGuestStore {
     body: String
   ) async throws {
     let conn = try requireActiveConnection()
-    _ = try await conn.sendCommand(
-      action: "chat.createThreadComment",
-      args: [
-        "sessionId": sessionId,
-        "messageKey": messageKey,
-        "messageExcerpt": messageExcerpt,
-        "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
-        "body": body,
-      ]
+    let expectedGrantId = activeGrantId
+    let epoch = accountEpoch
+    let clientId = workThreadCommentClientId()
+    let localId = "local:\(clientId)"
+    let now = ISO8601DateFormatter().string(from: Date())
+    let optimistic = ChatThreadComment(
+      id: localId,
+      sessionId: sessionId,
+      messageKey: messageKey,
+      messageExcerpt: messageExcerpt,
+      anchor: .text(quote: quote, prefix: prefix, suffix: suffix),
+      body: body,
+      includeInNextSend: false,
+      createdAt: now,
+      updatedAt: now,
+      clientId: clientId
     )
-    await refreshComments(sessionId: sessionId)
+    var current = commentsBySession[sessionId] ?? []
+    current.append(optimistic)
+    commentsBySession[sessionId] = current
+    do {
+      let raw = try await conn.sendCommand(
+        action: "chat.createThreadComment",
+        args: [
+          "sessionId": sessionId,
+          "messageKey": messageKey,
+          "messageExcerpt": messageExcerpt,
+          "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
+          "body": body,
+          "clientId": clientId,
+        ]
+      )
+      guard activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn else { return }
+      if let created = try? LaneShareGuestConnection.decode(raw, as: ChatThreadComment.self) {
+        var list = commentsBySession[sessionId] ?? []
+        list.removeAll { $0.id == localId || $0.id == created.id }
+        list.append(created)
+        commentsBySession[sessionId] = list
+      } else {
+        await refreshComments(sessionId: sessionId)
+      }
+    } catch {
+      if activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn {
+        commentsBySession[sessionId]?.removeAll { $0.id == localId }
+      }
+      throw error
+    }
   }
 
   func updateComment(sessionId: String, commentId: String, body: String) async throws {
     let conn = try requireActiveConnection()
-    _ = try await conn.sendCommand(
-      action: "chat.updateThreadComment",
-      args: ["sessionId": sessionId, "commentId": commentId, "body": body]
-    )
-    await refreshComments(sessionId: sessionId)
+    let expectedGrantId = activeGrantId
+    let epoch = accountEpoch
+    let previous = commentsBySession[sessionId]
+    if var list = previous, let index = list.firstIndex(where: { $0.id == commentId }) {
+      list[index].body = body
+      commentsBySession[sessionId] = list
+    }
+    do {
+      let raw = try await conn.sendCommand(
+        action: "chat.updateThreadComment",
+        args: ["sessionId": sessionId, "commentId": commentId, "body": body]
+      )
+      guard activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn else { return }
+      if let updated = try? LaneShareGuestConnection.decode(raw, as: ChatThreadComment.self) {
+        var list = commentsBySession[sessionId] ?? []
+        if let index = list.firstIndex(where: { $0.id == updated.id }) {
+          list[index] = updated
+          commentsBySession[sessionId] = list
+        }
+      }
+    } catch {
+      if activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn, let previous {
+        commentsBySession[sessionId] = previous
+      }
+      throw error
+    }
   }
 
   func deleteComment(sessionId: String, commentId: String) async throws {
     let conn = try requireActiveConnection()
-    _ = try await conn.sendCommand(
-      action: "chat.deleteThreadComment",
-      args: ["sessionId": sessionId, "commentId": commentId]
-    )
+    let expectedGrantId = activeGrantId
+    let epoch = accountEpoch
+    let previous = commentsBySession[sessionId]
     commentsBySession[sessionId]?.removeAll { $0.id == commentId }
-    await refreshComments(sessionId: sessionId)
+    do {
+      _ = try await conn.sendCommand(
+        action: "chat.deleteThreadComment",
+        args: ["sessionId": sessionId, "commentId": commentId]
+      )
+    } catch {
+      if activeGrantId == expectedGrantId, accountEpoch == epoch, activeConnection === conn, let previous {
+        commentsBySession[sessionId] = previous
+      }
+      throw error
+    }
   }
 
   func refreshDrafts() async {

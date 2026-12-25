@@ -718,6 +718,13 @@ final class LaneShareGuestStore {
         self.chatTurnActiveBySession[snapshot.sessionId] = turnActive
       }
       self.chatTruncatedBySession[snapshot.sessionId] = snapshot.truncated
+      if let comments = snapshot.threadComments {
+        self.commentsBySession[snapshot.sessionId] = comments
+      }
+    }
+    conn.onThreadComments = { [weak self, weak conn] sessionId, comments in
+      guard let self, let conn, self.activeConnection === conn else { return }
+      self.commentsBySession[sessionId] = comments
     }
     conn.onChatEvent = { [weak self, weak conn] envelope in
       guard let self, let conn, self.activeConnection === conn else { return }

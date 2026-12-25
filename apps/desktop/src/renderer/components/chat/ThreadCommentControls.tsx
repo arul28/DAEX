@@ -13,21 +13,20 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
 import { ipcErrorMessage, isConnectionTroubleText } from "../../lib/format";
 import { shouldHoldThreadCommentOnDevice } from "../../state/cloudSavedChatsSync";
-import { requireChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import {
   countCommentsForNextSend,
   countFailedThreadComments,
+  deleteThreadCommentOptimistic,
   discardFailedThreadComment,
   holdThreadCommentChange,
   holdThreadCommentDelete,
-  patchThreadComment,
-  refreshThreadComments,
-  removeThreadCommentLocally,
+  resolveSettledThreadCommentId,
   retryFailedThreadComment,
   threadCommentDiscardFailed,
+  threadCommentIsSyncing,
   threadCommentSaveError,
-  threadCommentsApi,
+  updateThreadCommentOptimistic,
 } from "./threadCommentsStore";
 import {
   deleteHeldThreadComment,
@@ -95,31 +94,71 @@ export function useThreadCommentActions(
    */
   const holdsChange = (activeSessionId: string, commentId: string) =>
     shouldHoldThreadCommentOnDevice(machineRests, pin) || threadCommentChangeHeldOnDevice(activeSessionId, commentId);
-  const update = async (commentId: string, patch: { body?: string; includeInNextSend?: boolean }) => {
-    // A comment still being created has no host id yet.
-    if (!sessionId || isLocalThreadComment(commentId)) return null;
+  const update = (commentId: string, patch: { body?: string; includeInNextSend?: boolean }): boolean => {
+    if (!sessionId) return false;
+    const targetId = resolveSettledThreadCommentId(commentId);
     // Kept on this device while the chat's computer rests: changed here, nothing wakes it.
-    if (isDeviceHeldThreadComment(commentId)) return run(async () => updateHeldThreadComment(sessionId, commentId, patch));
-    if (holdsChange(sessionId, commentId)) return run(async () => holdThreadCommentChange(sessionId, commentId, patch));
-    // The change shows at once; if the host refuses it, show the host's list again.
-    patchThreadComment(sessionId, commentId, patch);
-    const result = await run(() => threadCommentsApi()?.update({ sessionId, commentId, ...patch }, requireChatPin(pin)));
-    if (!result) void refreshThreadComments(sessionId, pin);
-    return result;
+    if (isDeviceHeldThreadComment(targetId)) {
+      setError(null);
+      try {
+        updateHeldThreadComment(sessionId, targetId, patch);
+        return true;
+      } catch (cause) {
+        setError(threadCommentError(cause));
+        return false;
+      }
+    }
+    if (!isLocalThreadComment(targetId) && holdsChange(sessionId, targetId)) {
+      setError(null);
+      try {
+        holdThreadCommentChange(sessionId, targetId, patch);
+        return true;
+      } catch (cause) {
+        setError(threadCommentError(cause));
+        return false;
+      }
+    }
+    setError(null);
+    // Works on both host comments and still-saving `local:<clientId>` comments:
+    // updates immediately at 0ms, coalesces rapid changes, and retries on weak links.
+    const outcome = updateThreadCommentOptimistic(
+      sessionId,
+      targetId,
+      patch,
+      pin,
+      threadCommentErrorText,
+      (message) => setError({ text: message, connection: false }),
+    );
+    if (!outcome.ok) {
+      setError({ text: outcome.error ?? "Couldn't save comment.", connection: false });
+      return false;
+    }
+    return true;
   };
-  const remove = async (commentId: string) => {
-    if (!sessionId || isLocalThreadComment(commentId)) return null;
-    if (isDeviceHeldThreadComment(commentId)) return run(async () => deleteHeldThreadComment(sessionId, commentId));
-    if (holdsChange(sessionId, commentId)) return run(async () => holdThreadCommentDelete(sessionId, commentId));
-    removeThreadCommentLocally(sessionId, commentId);
-    const result = await run(() => threadCommentsApi()?.delete({ sessionId, commentId }, requireChatPin(pin)));
-    // The row went early; if the host kept it, show the host's list again.
-    if (!result) void refreshThreadComments(sessionId, pin);
-    return result;
+  const remove = (commentId: string): void => {
+    if (!sessionId) return;
+    const targetId = resolveSettledThreadCommentId(commentId);
+    if (isDeviceHeldThreadComment(targetId)) {
+      void run(async () => deleteHeldThreadComment(sessionId, targetId));
+      return;
+    }
+    if (!isLocalThreadComment(targetId) && holdsChange(sessionId, targetId)) {
+      void run(async () => holdThreadCommentDelete(sessionId, targetId));
+      return;
+    }
+    setError(null);
+    deleteThreadCommentOptimistic(
+      sessionId,
+      targetId,
+      pin,
+      threadCommentErrorText,
+      (message) => setError({ text: message, connection: false }),
+    );
   };
   return {
     error,
     editingId,
+    setEditingId,
     stopEditing,
     itemProps: (comment: ChatThreadComment) => ({
       comment,
@@ -131,12 +170,12 @@ export function useThreadCommentActions(
       },
       onCancelEdit: stopEditing,
       onSaveEdit: (body: string) => {
-        void update(comment.id, { body }).then((saved) => {
-          if (saved) setEditingId(null);
-        });
+        if (update(comment.id, { body })) setEditingId(null);
       },
-      onToggleSend: (next: boolean) => void update(comment.id, { includeInNextSend: next }),
-      onDelete: () => void remove(comment.id),
+      onToggleSend: (next: boolean) => {
+        update(comment.id, { includeInNextSend: next });
+      },
+      onDelete: () => remove(comment.id),
       onRetrySave: () => {
         if (sessionId) void retryFailedThreadComment(sessionId, comment.id, pin, threadCommentErrorText);
       },
@@ -288,6 +327,7 @@ export function ThreadCommentListItem({
   // A comment whose save failed: the note stays, with one quiet line and Retry / Discard.
   const saveError = threadCommentSaveError(comment.id);
   const discardFailed = saveError ? threadCommentDiscardFailed(comment.id) : false;
+  const syncing = !saveError && threadCommentIsSyncing(comment.sessionId, comment.id);
   const quote = threadCommentQuoteText(comment.anchor);
   // An image or video reads as its caption, not as the bracketed line the agent gets.
   const media = comment.anchor.kind === "media" ? comment.anchor : null;
@@ -340,6 +380,14 @@ export function ThreadCommentListItem({
         <HeldOnDeviceNote held="comment" />
       ) : threadCommentChangeHeldOnDevice(comment.sessionId, comment.id) ? (
         <HeldOnDeviceNote held="change" />
+      ) : syncing ? (
+        <div
+          className="truncate pl-[11px] font-sans text-[10.5px] text-fg/45"
+          data-testid="thread-comment-syncing"
+          title="Connection is slow or offline. This comment is saved on this device and will finish syncing automatically."
+        >
+          Syncing when connected…
+        </div>
       ) : null}
       {editing && !saveError ? (
         <ThreadCommentEditor initialBody={comment.body} saveLabel="Save" error={error} onSave={onSaveEdit} onCancel={onCancelEdit} />
@@ -411,6 +459,7 @@ export function ComposerThreadCommentsButton({
   children?: React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const [menuRect, setMenuRect] = useState<DOMRect | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const actions = useThreadCommentActions(sessionId, pin);
@@ -420,6 +469,21 @@ export function ComposerThreadCommentsButton({
   useEffect(() => {
     if (!comments.length) setOpen(false);
   }, [comments.length]);
+
+  // Measure the anchor button after commit instead of forcing layout during render.
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuRect(null);
+      return undefined;
+    }
+    const updateRect = () => {
+      const btn = buttonRef.current;
+      setMenuRect(btn ? btn.getBoundingClientRect() : null);
+    };
+    updateRect();
+    window.addEventListener("resize", updateRect);
+    return () => window.removeEventListener("resize", updateRect);
+  }, [open, comments.length, sendCount]);
 
   // The list belongs to one chat: switching chat, machine or tab closes it.
   const pinKey = pin?.key ?? null;
@@ -451,7 +515,6 @@ export function ComposerThreadCommentsButton({
   const label = sendCount === comments.length
     ? threadReviewCountLabel(comments.length)
     : `${sendCount} of ${comments.length} comments`;
-  const rect = open ? buttonRef.current?.getBoundingClientRect() : null;
 
   const commentsHalf = (
     <SmartTooltip
@@ -519,7 +582,7 @@ export function ComposerThreadCommentsButton({
           {children}
         </>
       )}
-      {open && rect
+      {open && menuRect
         ? (
           <ViewportOverlayPortal layer="popover">
             <div
@@ -528,7 +591,7 @@ export function ComposerThreadCommentsButton({
               aria-label="Thread comments"
               data-testid="composer-thread-comments-menu"
               className={cn("pointer-events-auto absolute flex max-h-[min(60vh,520px)] flex-col overflow-hidden", POPOVER_SURFACE_CLASS)}
-              style={menuStyleAbove(rect)}
+              style={menuStyleAbove(menuRect)}
             >
               <div className="flex items-center justify-between border-b border-fg/[0.06] px-3 py-2">
                 <span className="font-sans text-[12px] font-semibold text-fg/85">Comments</span>

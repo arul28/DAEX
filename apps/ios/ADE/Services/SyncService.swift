@@ -5776,13 +5776,40 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// in it, there are none, rather than none yet.
   private(set) var personalChatsWereRead = false
   /// Pending thread comments per chat session. Filled by
-  /// `chat.listThreadComments` when a chat opens and replaced whole by each
-  /// `session_meta_updated.threadComments` the host emits after a change.
-  /// Written only by `SyncService+ThreadComments.swift`.
+  /// `chat.listThreadComments`, `chat_subscribe.threadComments`, and
+  /// `session_meta_updated.threadComments`, layered with local optimistic edits
+  /// and retries (`SyncService+ThreadComments.swift`).
   @Published var threadCommentsBySession: [String: [ChatThreadComment]] = [:]
   /// Bumped on every change, so a list request that started before a live
   /// update cannot overwrite it with older data.
   var threadCommentsWriteVersion: [String: Int] = [:]
+  /// Authoritative host baseline per session (underneath local optimistic overlay).
+  var hostThreadCommentsBySession: [String: [ChatThreadComment]] = [:]
+  /// Optimistic local creates (`local:<clientId>`) waiting for host confirmation.
+  var localThreadCommentsBySession: [String: [ChatThreadComment]] = [:]
+  /// Pending host comment edits/toggles/deletes layered over host snapshots.
+  var pendingHostThreadCommentChangesBySession: [String: [String: PendingHostThreadCommentChange]] = [:]
+  /// Client ids of deleted local comments whose copy may have landed on host.
+  var pendingDeleteThreadCommentClientIdsBySession: [String: Set<String>] = [:]
+  /// Client ids whose `create` was dispatched at least once.
+  var attemptedLocalThreadCommentClientIds: Set<String> = []
+  /// Edits/toggles applied to a `local:<clientId>` while its `create` was in flight.
+  var dirtyLocalThreadCommentFields: [String: PendingLocalThreadCommentDirtyFields] = [:]
+  /// Local comments retrying after a transient link error.
+  var retryingLocalThreadCommentIds: Set<String> = []
+  /// Local comments permanently rejected by the host.
+  var failedLocalThreadCommentErrors: [String: String] = [:]
+  /// Maps settled `local:<clientId>` -> host `id`.
+  var settledLocalThreadCommentIds: [String: String] = [:]
+  /// Active optimistic send hides (clears composer chip at 0ms while send imprints).
+  var sendingHiddenThreadCommentsBySession: [String: [SendingHiddenThreadCommentsEntry]] = [:]
+  /// Tracked in-flight comment mutations per session for pre-send flush.
+  var threadCommentMutationTasksBySession: [String: [UUID: Task<Void, Never>]] = [:]
+  var activeHostThreadCommentWorkerKeys: Set<String> = []
+  var activeLocalThreadCommentWorkerIds: Set<String> = []
+  var threadCommentRetryTasksBySession: [String: Task<Void, Never>] = [:]
+  var threadCommentRetryAttemptsBySession: [String: Int] = [:]
+  var threadCommentsOutboxHydrated = false
   /// Chat launches (instant new-lane chats) this device knows about: host
   /// snapshots plus the per-launch local state (retry request, in-flight start,
   /// deferred messages). Its own observable so a transcript card re-renders on
@@ -6678,7 +6705,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// How long an accepted switch waits for `project_host_changed` before the
   /// phone reconnects instead.
   var projectHostChangeTimeoutNanoseconds: UInt64 = 8_000_000_000
-  private var connectionGeneration: UInt64 = 0
+  private(set) var connectionGeneration: UInt64 = 0
   private var connectAttemptGeneration: UInt64 = 0
   /// Counts the user's own connection changes (a pick, a pairing, a
   /// disconnect). Background retries do not move it, so a focus switch that
@@ -22866,6 +22893,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let compactFirst { args["compactFirst"] = compactFirst }
     if includeThreadComments {
       args["includeThreadComments"] = true
+      let guestPicks = guestCommentsForNextSend(sessionId: sessionId)
+      if !guestPicks.isEmpty {
+        args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
+      }
+      let excludedClientIds = threadCommentClientIdsToExclude(sessionId: sessionId)
+      if !excludedClientIds.isEmpty {
+        args["excludeThreadCommentClientIds"] = excludedClientIds
+      }
     }
     // A chat on an ADE Cloud computer with no live link (asleep, or deleted):
     // the server holds the message, wakes the lane's own computer (or makes
@@ -23504,6 +23539,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   ) async throws -> SyncChatMessageDelivery {
     let scope = chatCommandScope(for: sessionId)
     let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
+    let guestPicks = includeThreadComments ? guestCommentsForNextSend(sessionId: sessionId) : []
+    let excludedClientIds = includeThreadComments ? threadCommentClientIdsToExclude(sessionId: sessionId) : []
     let response = try await sendChatCommand(
       action: chatActionName("chat.steer", sessionId: sessionId),
       payload: AgentChatSteerRequest(
@@ -23511,7 +23548,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         text: text,
         attachments: attachments,
         dispatchMode: dispatchMode,
-        includeThreadComments: includeThreadComments ? true : nil
+        includeThreadComments: includeThreadComments ? true : nil,
+        includeGuestComments: guestPicks.isEmpty ? nil : guestPicks,
+        excludeThreadCommentClientIds: excludedClientIds.isEmpty ? nil : excludedClientIds
       ),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
@@ -31232,6 +31271,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         if let threadKey = chatThreadKey(for: snapshotSessionId) {
           chatThreadRegistry.routeSnapshot(threadSnapshot, key: threadKey)
         }
+        if let snapshotComments = threadSnapshot.threadComments {
+          applyHostThreadComments(snapshotComments, sessionId: snapshotSessionId)
+        }
+        if hasPendingThreadCommentSync(sessionId: snapshotSessionId) {
+          Task { @MainActor [weak self] in
+            await self?.flushPendingThreadCommentSync(sessionId: snapshotSessionId)
+          }
+        }
         recentFullChatSnapshotRequestBySession.removeValue(forKey: snapshotSessionId)
         clearChatSnapshotWatchdogState(sessionId: snapshotSessionId)
         let resumed = threadSnapshot.resumed
@@ -31282,6 +31329,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         )
         if let threadKey = chatThreadKey(for: snapshotSessionId) {
           chatThreadRegistry.routeSnapshot(threadSnapshot, key: threadKey)
+        }
+        if let snapshotComments = threadSnapshot.threadComments {
+          applyHostThreadComments(snapshotComments, sessionId: snapshotSessionId)
+        }
+        if hasPendingThreadCommentSync(sessionId: snapshotSessionId) {
+          Task { @MainActor [weak self] in
+            await self?.flushPendingThreadCommentSync(sessionId: snapshotSessionId)
+          }
         }
         recentFullChatSnapshotRequestBySession.removeValue(forKey: snapshotSessionId)
         clearChatSnapshotWatchdogState(sessionId: snapshotSessionId)
@@ -34459,7 +34514,7 @@ extension SyncService {
     // The full pending-comment list rides this event after every change.
     // Absent = the patch is about something else; empty = cleared.
     if let rawComments = eventDict?["threadComments"] as? [Any] {
-      setThreadComments(decodeThreadComments(rawComments), sessionId: envelope.sessionId)
+      applyHostThreadComments(decodeThreadComments(rawComments), sessionId: envelope.sessionId)
     }
     // The chat's side chat opened (its id) or ended (null). Absent = no change.
     if let eventDict, eventDict.keys.contains("sideChatSessionId") {

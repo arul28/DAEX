@@ -329,13 +329,18 @@ export function createThreadCommentService({
     // The owner ticked a guest's comment for the text it had: new text waits for a new tick.
     const bodyChanged = body !== previous.body;
     const guestTextChanged = previous.author?.kind === "guest" && bodyChanged;
+    const nextIncludeInNextSend = typeof args.includeInNextSend === "boolean"
+      ? args.includeInNextSend
+      : guestTextChanged ? false : previous.includeInNextSend;
+    // Idempotent retry: skip rewriting disk and fanning out a redundant meta event.
+    if (!bodyChanged && nextIncludeInNextSend === previous.includeInNextSend) {
+      return previous;
+    }
     const next: ChatThreadComment = {
       ...previous,
       body,
       ...(bodyChanged ? { revision: threadCommentRevision(previous) + 1 } : {}),
-      includeInNextSend: typeof args.includeInNextSend === "boolean"
-        ? args.includeInNextSend
-        : guestTextChanged ? false : previous.includeInNextSend,
+      includeInNextSend: nextIncludeInNextSend,
       updatedAt: now(),
     };
     const comments = [...current];

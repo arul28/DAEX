@@ -59,6 +59,8 @@ export function ThreadMediaActions({
   disabled?: boolean;
 }) {
   const [hovered, setHovered] = useState<Hovered | null>(null);
+  const hoveredRef = useRef<Hovered | null>(null);
+  hoveredRef.current = hovered;
   const [attachedElement, setAttachedElement] = useState<HTMLElement | null>(null);
   const attachedTimerRef = useRef<number | null>(null);
   const enabled = Boolean(onComment || onAttach);
@@ -73,24 +75,35 @@ export function ThreadMediaActions({
       const box = element ? threadMediaBox(element) : null;
       // Only the picture or player itself, not the caption under it.
       if (!element || !box || !box.contains(target)) {
-        setHovered((current) => (current ? null : current));
+        if (hoveredRef.current) {
+          hoveredRef.current = null;
+          setHovered(null);
+        }
         return;
       }
-      // Measure again when the picture swaps in for its placeholder or resizes.
-      const rect = box.getBoundingClientRect();
-      setHovered((current) => (
-        current?.element === element && current.box === box
-          && current.rect.top === rect.top && current.rect.right === rect.right
-          ? current
-          : { element, box, rect }
-      ));
+      // Avoid forcing a synchronous layout read on every pointermove pixel while
+      // staying on the same element/box; ResizeObserver & load listeners below
+      // re-measure if a placeholder swaps in or resizes.
+      const current = hoveredRef.current;
+      if (current && current.element === element && current.box === box) return;
+      const next: Hovered = { element, box, rect: box.getBoundingClientRect() };
+      hoveredRef.current = next;
+      setHovered(next);
     };
     // The buttons are portaled to <body>, so moving onto them leaves the root.
     const onLeave = (event: PointerEvent) => {
       if (isOnActions(event.relatedTarget)) return;
-      setHovered(null);
+      if (hoveredRef.current) {
+        hoveredRef.current = null;
+        setHovered(null);
+      }
     };
-    const onScroll = () => setHovered(null);
+    const onScroll = () => {
+      if (hoveredRef.current) {
+        hoveredRef.current = null;
+        setHovered(null);
+      }
+    };
     root.addEventListener("pointermove", onMove);
     root.addEventListener("pointerleave", onLeave);
     const scroll = scrollRef.current;
@@ -101,6 +114,44 @@ export function ThreadMediaActions({
       scroll?.removeEventListener("scroll", onScroll);
     };
   }, [enabled, rootRef, scrollRef]);
+
+  // Track late image loads or box resizes while hovered without polling layout in pointermove.
+  const hoveredElement = hovered?.element ?? null;
+  const hoveredBox = hovered?.box ?? null;
+  useEffect(() => {
+    if (!hoveredElement || !hoveredBox) return undefined;
+    const remeasure = () => {
+      if (!hoveredElement.isConnected) {
+        hoveredRef.current = null;
+        setHovered(null);
+        return;
+      }
+      const nextBox = threadMediaBox(hoveredElement);
+      const rect = nextBox.getBoundingClientRect();
+      setHovered((current) => {
+        if (
+          current?.element === hoveredElement
+          && current.box === nextBox
+          && current.rect.top === rect.top
+          && current.rect.right === rect.right
+          && current.rect.bottom === rect.bottom
+        ) {
+          return current;
+        }
+        const next: Hovered = { element: hoveredElement, box: nextBox, rect };
+        hoveredRef.current = next;
+        return next;
+      });
+    };
+    hoveredElement.addEventListener("load", remeasure, true);
+    const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(remeasure) : null;
+    resize?.observe(hoveredBox);
+    if (hoveredBox !== hoveredElement) resize?.observe(hoveredElement);
+    return () => {
+      hoveredElement.removeEventListener("load", remeasure, true);
+      resize?.disconnect();
+    };
+  }, [hoveredBox, hoveredElement]);
 
   useEffect(() => () => {
     if (attachedTimerRef.current != null) window.clearTimeout(attachedTimerRef.current);

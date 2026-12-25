@@ -1,4 +1,5 @@
 import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
+import type { ChatThreadComment } from "../../../../desktop/src/shared/threadComments";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
@@ -10450,7 +10451,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // a terminal chat_event could overtake a stale `turnActive: true`.
         // Foreign quick-looks have no live agent chat service here, so they
         // derive turn state from the streamed status events instead.
-        const resolveLiveStatusFields = async (): Promise<{ turnActive?: boolean }> => {
+        const resolveLiveStatusFields = async (): Promise<{
+          turnActive?: boolean;
+          threadComments?: ChatThreadComment[];
+        }> => {
           if (personalChatRequested) {
             const turnActive = await runWithAbortSignal(
               () => args.personalChatScope?.isTurnActive?.(sessionId).catch(() => false) ?? false,
@@ -10460,14 +10464,28 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             return typeof turnActive === "boolean" ? { turnActive } : {};
           }
           if (foreignScope.kind !== "local") return {};
-          const liveSummary = await runWithAbortSignal(
-            () => args.agentChatService?.getSessionSummary(sessionId).catch(() => null) ?? null,
-            signal,
-            "Sync operation aborted.",
-          );
-          return liveSummary
-            ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
-            : {};
+          const [liveSummary, threadComments] = await Promise.all([
+            runWithAbortSignal(
+              () => args.agentChatService?.getSessionSummary(sessionId).catch(() => null) ?? null,
+              signal,
+              "Sync operation aborted.",
+            ),
+            args.agentChatService?.listThreadComments
+              ? runWithAbortSignal(
+                  () => Promise.resolve()
+                    .then(() => args.agentChatService!.listThreadComments({ sessionId }))
+                    .catch(() => undefined),
+                  signal,
+                  "Sync operation aborted.",
+                )
+              : Promise.resolve(undefined),
+          ]);
+          return {
+            ...(liveSummary
+              ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
+              : {}),
+            ...(Array.isArray(threadComments) ? { threadComments } : {}),
+          };
         };
         // Replay buffers hold the ACTIVE project's live events — a foreign
         // quick-look whose session id collides with a local session must never

@@ -6268,6 +6268,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const includeAiStatus = payload.includeAiStatus === true;
     const includeProjectConfig = payload.includeProjectConfig === true;
     const includeSlashCommands = payload.includeSlashCommands === true;
+    const includeThreadComments = payload.includeThreadComments === true;
     const historyOptionsObj = {
       ...(maxEvents != null ? { maxEvents } : {}),
       ...(maxBytes != null ? { maxBytes } : {}),
@@ -6311,14 +6312,20 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
         .then(async () => (await agentChatService.getSlashCommands(parseAgentChatSlashCommandsArgs({ ...payload, sessionId }))).slice(0, 200))
         .catch(() => undefined)
       : Promise.resolve(undefined);
+    const threadCommentsPromise = includeThreadComments && typeof agentChatService.listThreadComments === "function"
+      ? Promise.resolve()
+        .then(() => agentChatService.listThreadComments({ sessionId }))
+        .catch(() => undefined)
+      : Promise.resolve(undefined);
 
-    const [history, summary, sessions, aiStatus, projectConfig, slashCommands] = await Promise.all([
+    const [history, summary, sessions, aiStatus, projectConfig, slashCommands, threadComments] = await Promise.all([
       historyPromise,
       summaryPromise,
       sessionsPromise,
       aiStatusPromise,
       projectConfigPromise,
       slashCommandsPromise,
+      threadCommentsPromise,
     ]);
     return {
       history,
@@ -6327,6 +6334,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(aiStatus !== undefined ? { aiStatus } : {}),
       ...(projectConfig !== undefined ? { projectConfig } : {}),
       ...(slashCommands !== undefined ? { slashCommands } : {}),
+      ...(threadComments !== undefined ? { threadComments } : {}),
     };
   });
   register("chat.getTranscript", { viewerAllowed: true, observesAbort: true }, async (payload, context) => {

@@ -108,8 +108,11 @@ extension WorkSessionDestinationContent {
     guard !sending || useSteer else { return false }
     // Pending thread comments marked for the next send ride this message. A
     // manual `/compact` is a command, not a reply, so it never takes them.
-    let includeThreadComments = !workChatIsManualCompactCommand(text)
-      && workThreadCommentsHaveSendable(sendableThreadComments)
+    let sendingThreadComments: [ChatThreadComment] = (
+      !workChatIsManualCompactCommand(text)
+      && syncService.supportsThreadComments(sessionId: sessionId)
+    ) ? syncService.threadCommentsIntendedForSend(sessionId: sessionId) : []
+    let includeThreadComments = !sendingThreadComments.isEmpty
     // With comments to carry, an empty field is a real send: the host builds
     // the message from the comments alone.
     guard !text.isEmpty || includeThreadComments else { return false }
@@ -163,23 +166,34 @@ extension WorkSessionDestinationContent {
     )
     let willStage = sendWillQueueChatMessage || (useSteer && atomicDispatchMode == nil)
     let initialDeliveryState = willStage ? "queued" : "sending"
+    // Imprint the sent comment card into the chat at 0ms (for both comments-only
+    // and text+comments sends) and clear the composer chip simultaneously.
+    let optimisticReviewBlock = includeThreadComments ? workFormatThreadReviewBlock(sendingThreadComments) : nil
+    let echoText = workPrependThreadReview(text, block: optimisticReviewBlock)
     let echo = WorkLocalEchoMessage(
-      text: text,
+      text: echoText,
       timestamp: workDateFormatter.string(from: Date()),
       deliveryState: initialDeliveryState,
       attachments: pendingUploadRefs.isEmpty ? nil : pendingUploadRefs
     )
     let echoId = echo.id
-    // A comments-only send has no typed text, so its echo would have no dedupe
-    // key and could never be retired by the host's row. Skip it; the host's
-    // own row (with the comment card) arrives instead. A send with typed text
-    // keeps its echo: the dedupe key ignores the leading review block.
-    let showsEcho = !text.isEmpty || !pendingUploadRefs.isEmpty
+    let showsEcho = !text.isEmpty || !pendingUploadRefs.isEmpty || optimisticReviewBlock != nil
     if showsEcho {
       localEchoMessages.append(echo)
     }
+    let sendingCommentsToken = includeThreadComments
+      ? syncService.beginSendingThreadComments(sessionId: sessionId, comments: sendingThreadComments)
+      : nil
+    var sendingCommentsCommitted = false
+    defer {
+      if !sendingCommentsCommitted, let token = sendingCommentsToken {
+        syncService.restoreSendingThreadComments(token)
+      }
+    }
     // The staged-steer chip needs some words even when the user typed none.
-    let pendingSteerText = text.isEmpty ? "Your comments" : text
+    let pendingSteerText = text.isEmpty
+      ? (includeThreadComments ? workThreadCommentCountLabel(sendingThreadComments.count) : "Your comments")
+      : text
     // Before the first await: the echo rides this turn's overlays, so the
     // bubble is in the frame that follows the tap.
     syncThreadOverlays()
@@ -231,6 +245,26 @@ extension WorkSessionDestinationContent {
     // in-memory image here would flash the generic placeholder while the fresh
     // chip fetched the copy we just uploaded.
     WorkPendingUploadPreviewStore.shared.promote(pendingUploadRefs, to: attachmentRefs)
+
+    // Ensure every pending comment create, edit, toggle, or delete reaches the
+    // host before sending so slow/weak links never silently drop or send stale comments.
+    if !workChatIsManualCompactCommand(text),
+       syncService.supportsThreadComments(sessionId: sessionId),
+       syncService.hasPendingThreadCommentSync(sessionId: sessionId) {
+      do {
+        try await syncService.flushThreadCommentsForSend(
+          sessionId: sessionId,
+          intended: sendingThreadComments
+        )
+      } catch {
+        sending = false
+        ADEHaptics.error()
+        localEchoMessages.removeAll { $0.id == echoId }
+        WorkPendingUploadPreviewStore.shared.release(pendingUploadRefs)
+        errorMessage = error.localizedDescription
+        return false
+      }
+    }
 
     defer { sending = false }
     do {
@@ -369,6 +403,10 @@ extension WorkSessionDestinationContent {
               // leaves a stale error banner over a send that worked.
               openingDeliveryWarning = nil
               errorMessage = nil
+              if let token = sendingCommentsToken {
+                sendingCommentsCommitted = true
+                syncService.commitSendingThreadComments(token)
+              }
               noteAdProofSent(echoId)
               return true
             }
@@ -386,6 +424,10 @@ extension WorkSessionDestinationContent {
             )
             schedulePostSendReconciliation(reconcileLocalEchoes: false)
             errorMessage = "Couldn’t send immediately. The message is still queued."
+            if let token = sendingCommentsToken {
+              sendingCommentsCommitted = true
+              syncService.commitSendingThreadComments(token)
+            }
             noteAdProofSent(echoId)
             return true
           }
@@ -419,6 +461,12 @@ extension WorkSessionDestinationContent {
         // draws the held message itself (`cloudHeldThread`), as a normal
         // sent message with the working line: one copy, so no echo as well.
         localEchoMessages.removeAll { $0.id == echoId }
+      }
+      if case .heldByServer = delivery {
+        // Server queue holds text only; leave any hidden comments to restore.
+      } else if let token = sendingCommentsToken {
+        sendingCommentsCommitted = true
+        syncService.commitSendingThreadComments(token)
       }
       openingDeliveryWarning = nil
       errorMessage = nil

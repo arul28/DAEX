@@ -224,18 +224,21 @@ import {
   type ParallelComposerControlSlot,
 } from "./AgentChatComposer";
 import {
+  beginSendingThreadComments,
   countCommentsForNextSend,
-  countThreadCommentsReadyToSend,
-  currentThreadComments,
+  flushThreadCommentsForSend,
   guestCommentsForNextSend,
+  hasPendingThreadCommentSync,
+  hasUnsyncedThreadCommentsForSend,
   refreshThreadComments,
   requestThreadCommentFocus,
   setThreadComments,
   threadCommentClientIdsToExclude,
-  threadCommentSavesInFlight,
+  threadCommentsForActiveSend,
+  threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
   useThreadComments,
-  waitForThreadCommentSaves,
+  type SendingThreadCommentsHandle,
 } from "./threadCommentsStore";
 const ClaudeModUi = lazy(() => import("./ClaudeModUi").then((m) => ({ default: m.ClaudeModUi })));
 const CopilotShellAuthCard = lazy(() =>
@@ -245,7 +248,7 @@ import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
-import { threadReviewBatchSignature, threadReviewCountLabel } from "../../../shared/threadComments";
+import { formatThreadReviewBlock, prependThreadReview, threadReviewBatchSignature, threadReviewCountLabel } from "../../../shared/threadComments";
 import {
   buildOffChatNoticeToast,
   buildUnsentMessageToast,
@@ -21401,7 +21404,7 @@ function AgentChatPaneContent({
     // setting still saving, an answer to a card, a command) stays in the box.
     const waitsForMore = isProviderSlashCommandInput(draft.trim())
       || (selectedSessionId != null && (
-        threadCommentSavesInFlight(selectedSessionId)
+        hasPendingThreadCommentSync(selectedSessionId)
         || pendingNativeControlUpdateRef.current?.sessionId === selectedSessionId
         || pendingFastModeUpdateRef.current?.sessionId === selectedSessionId
         || (resolvedPendingInputsBySession[selectedSessionId] ?? []).length > 0
@@ -21648,7 +21651,7 @@ function AgentChatPaneContent({
       ? chatAccountQueueRoute({
         laneJob: chatLaneJobRef.current,
         carriesFiles: attachments.length > 0 || contextAttachments.length > 0
-          || (threadCommentsSessionIdRef.current === selectedSessionId && countThreadCommentsReadyToSend(selectedSessionId) > 0),
+          || (threadCommentsSessionIdRef.current === selectedSessionId && threadCommentsIntendedForSend(selectedSessionId).length > 0),
         pendingInput: pendingToDecline.length > 0,
         savedLocation: queueSavedLocation,
         queueMachineKey: chatQueueMachineKey(chatRuntimePinRef.current, queueSavedLocation),
@@ -22104,21 +22107,48 @@ function AgentChatPaneContent({
       nextAttachments: typeof attachments,
       nextContextAttachments: typeof contextAttachmentsSnapshot,
       timestamp: string = new Date().toISOString(),
-    ): AgentChatEventEnvelope => ({
-      sessionId: targetSessionId,
-      timestamp,
-      event: {
-        type: "user_message",
-        text: displayText,
-        ...(nextAttachments.length ? { attachments: nextAttachments } : {}),
-        ...(nextContextAttachments.length ? { contextAttachments: nextContextAttachments } : {}),
-        deliveryState: "queued",
-        clientSendId: sendId,
-      },
-    });
+      reviewBlock?: string | null,
+      typedText?: string,
+    ): AgentChatEventEnvelope => {
+      const hasReview = Boolean(reviewBlock);
+      const trimmedTyped = (typedText ?? "").trim();
+      const envelopeText = hasReview ? prependThreadReview(trimmedTyped, reviewBlock!) : displayText;
+      return {
+        sessionId: targetSessionId,
+        timestamp,
+        event: {
+          type: "user_message",
+          text: envelopeText,
+          ...(hasReview && trimmedTyped ? { displayText: trimmedTyped } : {}),
+          ...(nextAttachments.length ? { attachments: nextAttachments } : {}),
+          ...(nextContextAttachments.length ? { contextAttachments: nextContextAttachments } : {}),
+          deliveryState: "queued",
+          clientSendId: sendId,
+        },
+      };
+    };
+    // Hides comments riding this send from highlights, margin cards, and the
+    // composer badge at 0ms while the message imprints in the chat; commits on
+    // delivery or restores cleanly on any failure/cancel/abort.
+    let sendingCommentsHandle: SendingThreadCommentsHandle | null = null;
+    let sendingCommentsSettled = false;
+    let keepSendingCommentsForInDoubt = false;
+    const commitSendingComments = () => {
+      if (sendingCommentsSettled) return;
+      sendingCommentsSettled = true;
+      sendingCommentsHandle?.commit();
+      sendingCommentsHandle = null;
+    };
+    const restoreSendingComments = () => {
+      if (sendingCommentsSettled) return;
+      sendingCommentsSettled = true;
+      sendingCommentsHandle?.restore();
+      sendingCommentsHandle = null;
+    };
     let waitedForThreadCommentSaves = false;
     let preWaitOptimistic: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null = null;
     const clearPreWaitOptimistic = () => {
+      restoreSendingComments();
       if (!preWaitOptimistic || !threadCommentsSessionAtSend) return;
       const target = preWaitOptimistic;
       preWaitOptimistic = null;
@@ -22129,24 +22159,44 @@ function AgentChatPaneContent({
         setOptimisticOutgoingMessageSynced(null);
       }
     };
-    if (
+    const canCarryThreadComments = Boolean(
       threadCommentsSessionAtSend
       && !isWorkCliLaunchDraft
       && !isProviderSlashCommandInput(text)
-      && threadCommentSavesInFlight(threadCommentsSessionAtSend)
+      && !chatSendGoingOut(selectedSessionId),
+    );
+    const intendedCommentsAtEnter = canCarryThreadComments && threadCommentsSessionAtSend
+      ? threadCommentsIntendedForSend(threadCommentsSessionAtSend)
+      : [];
+    if (
+      canCarryThreadComments
+      && threadCommentsSessionAtSend
+      && hasPendingThreadCommentSync(threadCommentsSessionAtSend)
     ) {
       waitedForThreadCommentSaves = true;
       setChatSending(threadCommentsSessionAtSend, true);
-      // Paint the outgoing bubble immediately before awaiting comment saves
-      // (which can wait on waking a sleeping cloud computer) so comment-only
-      // sends give instant visual confirmation instead of looking dropped.
+      if (intendedCommentsAtEnter.length > 0) {
+        sendingCommentsHandle = beginSendingThreadComments(threadCommentsSessionAtSend, intendedCommentsAtEnter);
+      }
+      // Imprint the sent comment card immediately before awaiting comment sync
+      // (which can wait on a slow link or waking cloud computer) so sending
+      // comments feels instant instead of hanging or looking dropped.
       if (!turnActiveBySession[threadCommentsSessionAtSend] && !(sessionProvider === "codex" && isCodexGoalSlashInput(text))) {
-        const pendingCommentCount = countCommentsForNextSend(currentThreadComments(threadCommentsSessionAtSend));
-        const preWaitDisplayText = resolveOptimisticDisplayText(attachments, contextAttachmentsSnapshot, pendingCommentCount);
-        if (preWaitDisplayText.length > 0 || attachments.length > 0 || contextAttachmentsSnapshot.length > 0) {
+        const preWaitTypedText = resolveOptimisticDisplayText(attachments, contextAttachmentsSnapshot, 0);
+        const preWaitDisplayText = resolveOptimisticDisplayText(attachments, contextAttachmentsSnapshot, intendedCommentsAtEnter.length);
+        const preWaitReviewBlock = intendedCommentsAtEnter.length > 0 ? formatThreadReviewBlock(intendedCommentsAtEnter) : null;
+        if (preWaitDisplayText.length > 0 || preWaitReviewBlock || attachments.length > 0 || contextAttachmentsSnapshot.length > 0) {
           preWaitOptimistic = {
             sessionId: threadCommentsSessionAtSend,
-            envelope: buildOptimisticUserEnvelope(threadCommentsSessionAtSend, preWaitDisplayText, attachments, contextAttachmentsSnapshot),
+            envelope: buildOptimisticUserEnvelope(
+              threadCommentsSessionAtSend,
+              preWaitDisplayText,
+              attachments,
+              contextAttachmentsSnapshot,
+              undefined,
+              preWaitReviewBlock,
+              preWaitTypedText,
+            ),
             preSend: true,
           };
           sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitOptimistic);
@@ -22158,8 +22208,9 @@ function AgentChatPaneContent({
       const commentWakeMark = isCloudSendTarget ? markCloudWakeForSend(threadCommentsSessionAtSend, chatPinAtSend) : null;
       let preWaitCompleted = false;
       try {
-        await waitForThreadCommentSaves(
+        await flushThreadCommentsForSend(
           threadCommentsSessionAtSend,
+          chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current),
           isCloudSendTarget
             ? wokenMachineConnectWaitMs(isCloudMacSendTarget) + CLOUD_THREAD_COMMENT_SAVE_SEND_MARGIN_MS
             : THREAD_COMMENT_SAVE_SEND_WAIT_MS,
@@ -22179,16 +22230,38 @@ function AgentChatPaneContent({
         return;
       }
     }
+    // Never silently drop intended comments (or send stale edited/unticked/deleted
+    // comments) when the connection couldn't finish syncing them before Send.
+    if (
+      canCarryThreadComments
+      && threadCommentsSessionAtSend
+      && (intendedCommentsAtEnter.length > 0 || waitedForThreadCommentSaves)
+      && hasUnsyncedThreadCommentsForSend(threadCommentsSessionAtSend, intendedCommentsAtEnter)
+    ) {
+      clearPreWaitOptimistic();
+      if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
+        setError({
+          message: "Your comments couldn't finish syncing to the chat's machine yet, so nothing was sent. Try Send again in a moment.",
+          kind: "failure",
+          sessionId: threadCommentsSessionAtSend,
+        });
+      } else {
+        noteUnsentElsewhere({
+          reason: "your comments didn't finish syncing",
+          commentCount: Math.max(intendedCommentsAtEnter.length, countCommentsForNextSend(threadCommentsForActiveSend(threadCommentsSessionAtSend))),
+        });
+      }
+      return;
+    }
     // Read from the store, not the last render: a save that settled during the
-    // wait above counts now, one that failed or is still saving does not.
+    // wait above counts now, one that failed permanently does not.
     const threadCommentsForSend = threadCommentsSessionAtSend
       ? threadCommentsReadyToSend(threadCommentsSessionAtSend)
       : [];
     const threadCommentCountForSend = threadCommentsForSend.length;
     // A slash command must reach the provider as typed, so comments wait.
     // An earlier message still going out carries them.
-    const includeThreadComments = threadCommentCountForSend > 0 && !isWorkCliLaunchDraft && !isProviderSlashCommandInput(text)
-      && !chatSendGoingOut(selectedSessionId);
+    const includeThreadComments = threadCommentCountForSend > 0 && canCarryThreadComments;
     const threadReviewSignatureForSend = includeThreadComments
       ? threadReviewBatchSignature(threadCommentsForSend)
       : null;
@@ -22212,7 +22285,7 @@ function AgentChatPaneContent({
         } else {
           noteUnsentElsewhere({
             reason: "your comment didn't finish saving",
-            commentCount: Math.max(1, countCommentsForNextSend(currentThreadComments(selectedSessionId))),
+            commentCount: Math.max(1, countCommentsForNextSend(threadCommentsForActiveSend(selectedSessionId))),
           });
         }
       }
@@ -22619,11 +22692,22 @@ function AgentChatPaneContent({
     // message does, so the two match and the bubble gives way to it.
     let selectedAttachmentsForOptimistic = attachmentsSnapshot;
     const selectedContextAttachmentsForOptimistic = contextAttachmentsSnapshot;
+    const optimisticTypedText = resolveOptimisticDisplayText(
+      attachmentsSnapshot,
+      contextAttachmentsSnapshot,
+      0,
+    );
     const optimisticDisplayText = resolveOptimisticDisplayText(
       attachmentsSnapshot,
       contextAttachmentsSnapshot,
       includeThreadComments ? threadCommentCountForSend : 0,
     );
+    const optimisticReviewBlock = includeThreadComments
+      ? formatThreadReviewBlock(threadCommentsForSend)
+      : null;
+    if (includeThreadComments && threadCommentsSessionAtSend && !sendingCommentsHandle) {
+      sendingCommentsHandle = beginSendingThreadComments(threadCommentsSessionAtSend, threadCommentsForSend);
+    }
     // Kept for the queued bubble that may take this bubble's place (`useCloudQueuedBubbles`).
     let optimisticTimestamp: string | null = null;
     const rowsBefore = selectedSessionId
@@ -22643,6 +22727,7 @@ function AgentChatPaneContent({
         computerResting: chatComputerRestingAtSend,
       }),
       text: optimisticDisplayText.trim(),
+      ...(optimisticReviewBlock ? { reviewBlock: optimisticReviewBlock, typedDisplayText: optimisticTypedText } : {}),
       attachments: selectedAttachmentsForOptimistic,
       contextAttachments: selectedContextAttachmentsForOptimistic,
       turnId: selectedSessionId && turnActiveBySession[selectedSessionId]
@@ -22656,7 +22741,17 @@ function AgentChatPaneContent({
     if (goesToBusyChat) {
       optimisticTimestamp = new Date().toISOString();
       addOutgoingMessage(outgoingMessage());
-      clearPreWaitOptimistic();
+      // Keep `sendingCommentsHandle` active (the outgoing bubble now owns it).
+      if (preWaitOptimistic && threadCommentsSessionAtSend) {
+        const target = preWaitOptimistic;
+        preWaitOptimistic = null;
+        if (sendingByChatRef.current.get(threadCommentsSessionAtSend) === target) {
+          sendingByChatRef.current.set(threadCommentsSessionAtSend, null);
+        }
+        if (optimisticOutgoingMessageRef.current?.sessionId === threadCommentsSessionAtSend) {
+          setOptimisticOutgoingMessageSynced(null);
+        }
+      }
     } else if (selectedSessionId && !suppressOptimisticOutgoing) {
       sendTiming.attach(selectedSessionId);
       sendTiming.markBubblePaintedAfterFrame();
@@ -22669,6 +22764,8 @@ function AgentChatPaneContent({
           selectedAttachmentsForOptimistic,
           selectedContextAttachmentsForOptimistic,
           optimisticTimestamp,
+          optimisticReviewBlock,
+          optimisticTypedText,
         ),
       });
       preWaitOptimistic = null;
@@ -22751,10 +22848,10 @@ function AgentChatPaneContent({
           : contextAttachmentsSnapshot.length || !includeThreadComments
             ? ISSUE_CONTEXT_ONLY_DISPLAY_TEXT
             : "");
-      // After a hand-over, the store's list: an edit applied there gave a guest's comment a new revision.
+      // After a hand-over, the store's effective list: an edit applied there gave a guest's comment a new revision.
       const guestCommentsForSend = includeThreadComments
         ? guestCommentsForNextSend(threadCommentsSessionAtSend
-          ? currentThreadComments(threadCommentsSessionAtSend)
+          ? threadCommentsForActiveSend(threadCommentsSessionAtSend)
           : threadCommentsRef.current)
         : [];
       const excludedThreadComments = includeThreadComments && threadCommentsSessionAtSend
@@ -22777,7 +22874,15 @@ function AgentChatPaneContent({
       const selectedAttachments = attachmentsSnapshot;
       const selectedContextAttachments = contextAttachmentsSnapshot;
       const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
-        buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments, optimisticTimestamp ?? undefined);
+        buildOptimisticUserEnvelope(
+          nextSessionId,
+          optimisticDisplayText,
+          selectedAttachmentsForOptimistic,
+          selectedContextAttachments,
+          optimisticTimestamp ?? undefined,
+          optimisticReviewBlock,
+          optimisticTypedText,
+        );
       const setOptimisticIfAllowed = (nextSessionId: string) => {
         if (suppressOptimisticOutgoing) return;
         sendTiming.attach(nextSessionId);
@@ -23110,6 +23215,7 @@ function AgentChatPaneContent({
       }
       if (!steerResult && !sentAsTurn) {
         // Taken back before the chat had it.
+        restoreSendingComments();
         showOutgoing(null);
         putBackInDraft();
         return null;
@@ -23131,14 +23237,21 @@ function AgentChatPaneContent({
         if (heldElsewhere) {
           // In the account's queue. A draft a shared lane keeps for its owner stays there.
           if (await cameOffQueue(sessionId, takeBackAdeCloudQueuedMessage(sendId), sendId)) {
+            restoreSendingComments();
             putBackInDraft();
             return null;
           }
         } else if (steerId && queued) {
-          if (await takeOffQueue(sessionId, steerId, takenBack)) return null;
+          if (await takeOffQueue(sessionId, steerId, takenBack)) {
+            restoreSendingComments();
+            return null;
+          }
         } else if (takenBack === "stop") {
           // The Stop ended the turn it would have started before that turn had it.
-          if (steerResult?.recorded === false) putBackInDraft();
+          if (steerResult?.recorded === false) {
+            restoreSendingComments();
+            putBackInDraft();
+          }
         } else if (steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) sayAgentHasIt(sessionId);
       } else if (!heldElsewhere && steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) {
         const answered: Partial<OutgoingMessage> = {
@@ -23163,6 +23276,7 @@ function AgentChatPaneContent({
         noteCloudAdsSent(proofTarget, sessionId, steerResult?.steerId ?? sendIdentity?.record.clientSendId ?? null);
       }
       if (steerResult?.reason === "queue_full") {
+        restoreSendingComments();
         if (takenBack === "cancel" || backInDraft) return null;
         // The steer queue is full — the backend dropped the message (and emitted
         // its own notice). Restore the composer rather than clearing it as if the
@@ -23186,6 +23300,7 @@ function AgentChatPaneContent({
         setError({ message: CHAT_QUEUE_FULL_MESSAGE, kind: "status" });
         return null;
       }
+      commitSendingComments();
       sentPromptHistory.record(text);
       clearSentAttachmentOriginals(attachmentDraftIdsAtSend, attachmentDraftIdsRef.current);
       // Skip refresh when we just created the session — createSession already triggered one.
@@ -23223,6 +23338,7 @@ function AgentChatPaneContent({
       const arrivedAnyway = handedOff != null && !notSent && sendArrived(handedOff);
       const mayStillArrive = handedOff != null && !notSent && outcomeUnknown;
       if (arrivedAnyway && handedOff) {
+        commitSendingComments();
         markSendDelivered({
           ...handedOff,
           draftText: draftSnapshot,
@@ -23259,6 +23375,7 @@ function AgentChatPaneContent({
       // A timeout, or a link that dropped after the message left: the chat's
       // machine may still have it. Wait for it rather than handing it back now.
       if (handedOff && mayStillArrive) {
+        keepSendingCommentsForInDoubt = true;
         // The call gave up, not the send: the chat's machine usually still
         // delivers it. Put the text back only if it never shows up.
         const pending = handedOff;
@@ -23327,7 +23444,10 @@ function AgentChatPaneContent({
           const timer = window.setTimeout(() => {
             sendRecoveryTimersRef.current.delete(timer);
             void (async () => {
-              if (checksEnded()) return;
+              if (checksEnded()) {
+                restoreSendingComments();
+                return;
+              }
               const final = index === checkDelays.length - 1;
               if (final && !arrived() && sendMachineTargetId && Date.now() < linkWaitUntil) {
                 const linkMark = remoteConnectionMarkNow(sendMachineTargetId);
@@ -23342,7 +23462,10 @@ function AgentChatPaneContent({
               let rows = arrived() ? residentRows(pending.sessionId) : null;
               if (!rows && (final || selectedSessionIdRef.current !== pending.sessionId)) {
                 rows = await arrivedInHistory();
-                if (checksEnded()) return;
+                if (checksEnded()) {
+                  restoreSendingComments();
+                  return;
+                }
               }
               const wasTakenBackBy = takenBackBy();
               if (final || rows) sendsInDoubtRef.current.delete(pending.clientSendId);
@@ -23350,6 +23473,7 @@ function AgentChatPaneContent({
               if (rows && !wasTakenBackBy && !arrived()) patchOutgoingMessage(pending.sessionId, sendId, { state: "sent" });
               else if (final || rows) dropOutgoing();
               if (rows) {
+                commitSendingComments();
                 // It did arrive after all: an identical message later today is a
                 // message of its own, not a repeat of this one.
                 markSendDelivered({
@@ -23369,6 +23493,7 @@ function AgentChatPaneContent({
                 return;
               }
               setError((current) => (current === waitingMessage ? null : current));
+              restoreSendingComments();
               if (wasTakenBackBy === "cancel") return;
               if (includeThreadComments && threadCommentsSessionAtSend) {
                 void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
@@ -23421,6 +23546,7 @@ function AgentChatPaneContent({
       const submittingChatOpen = draftStorageKeyAtSend === composerDraftStorageKeyRef.current
         || (handedOff != null && selectedSessionIdRef.current === handedOff.sessionId);
       if (includeThreadComments && threadCommentsSessionAtSend && !arrivedAnyway) {
+        restoreSendingComments();
         void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
       }
       if (!submittingChatOpen && !arrivedAnyway) {
@@ -23470,6 +23596,7 @@ function AgentChatPaneContent({
         void refreshAvailableModels().catch(() => {});
       }
     } finally {
+      if (!keepSendingCommentsForInDoubt) restoreSendingComments();
       cloudWake?.settle();
       sendTurn?.done();
       endWaitInWindow?.();

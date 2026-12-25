@@ -23,6 +23,7 @@ import { flushSync } from "react-dom";
 import { APP_WILL_QUIT_EVENT } from "../../../shared/appWillQuit";
 import { isSettledSteerDeliveryState, steerReachedModel } from "../../../shared/chatTranscript";
 import { OUTGOING_MESSAGE_METADATA_KEY } from "../../../shared/chatUserMessageStatus";
+import { prependThreadReview } from "../../../shared/threadComments";
 import { userMessageVisibleText } from "./chatRuntimeState";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
@@ -38,8 +39,12 @@ export type OutgoingMessage = {
    * turn's end). It shows there from the start, so it does not jump.
    */
   place: "conversation" | "queue";
-  /** The words the person sees on it. */
+  /** The words the person sees on it (used for matching & queued-strip previews). */
   text: string;
+  /** Formatted `<ade-review>` block when this outgoing send carries thread comments. */
+  reviewBlock?: string | null;
+  /** What the person typed beside the comments (empty for comments-only sends). */
+  typedDisplayText?: string;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
   /** The turn that ran at Enter. */
@@ -283,12 +288,16 @@ export function splitOutgoingBubbles(events: AgentChatEventEnvelope[]): {
 export function outgoingMessageEnvelope(message: OutgoingMessage): AgentChatEventEnvelope {
   // Offered to a running turn, not a turn of its own.
   const joinsTurn = message.turnId != null || message.steerId != null;
+  const hasReview = Boolean(message.reviewBlock);
+  const typed = (message.typedDisplayText ?? (hasReview ? "" : message.text)).trim();
+  const envelopeText = hasReview ? prependThreadReview(typed, message.reviewBlock!) : message.text;
   const envelope: AgentChatEventEnvelope = {
     sessionId: message.sessionId,
     timestamp: message.timestamp,
     event: {
       type: "user_message",
-      text: message.text,
+      text: envelopeText,
+      ...(hasReview && typed ? { displayText: typed } : {}),
       ...(message.attachments.length ? { attachments: message.attachments } : {}),
       ...(message.contextAttachments.length ? { contextAttachments: message.contextAttachments } : {}),
       ...(message.turnId ? { turnId: message.turnId } : {}),

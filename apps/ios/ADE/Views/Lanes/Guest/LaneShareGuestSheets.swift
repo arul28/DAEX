@@ -100,6 +100,10 @@ struct LaneShareGuestCommentsSheet: View {
     let targetEditing = editing
     saving = true
     errorText = nil
+    // Optimistically clear input right away so commenting feels instant on slow links.
+    note = ""
+    editing = nil
+    ADEHaptics.success()
     defer { saving = false }
     do {
       if let targetEditing {
@@ -113,15 +117,12 @@ struct LaneShareGuestCommentsSheet: View {
           body: body
         )
       }
-      ADEHaptics.success()
-      if note == submittedNote {
-        note = ""
-        if editing?.id == targetEditing?.id {
-          editing = nil
-        }
-      }
     } catch {
       ADEHaptics.error()
+      if note.isEmpty {
+        note = submittedNote
+        editing = targetEditing
+      }
       errorText = laneShareGuestProblemFromError(error).message
     }
   }

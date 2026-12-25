@@ -1813,10 +1813,11 @@ struct WorkSessionDestinationContent: View {
     return syncService.threadComments(sessionId: sessionId)
   }
 
-  /// Re-lists comments when the chat opens and whenever it comes back online,
-  /// so changes made on the desktop while the phone was away show up.
+  /// Re-lists comments when the chat opens and on every reconnect (including
+  /// brief link flaps where `isLiveAndReachable` didn't toggle), flushing any
+  /// pending comment mutations and converging host changes.
   var threadCommentsRefreshKey: String {
-    "\(sessionId)|\(isLiveAndReachable)|\(syncService.supportsThreadComments(sessionId: sessionId))"
+    "\(sessionId)|\(isLiveAndReachable)|\(syncService.supportsThreadComments(sessionId: sessionId))|\(syncService.connectionGeneration)"
   }
 
   var canComposeChatMessages: Bool {
@@ -3693,6 +3694,7 @@ struct WorkSessionDestinationContent: View {
         guard column.wrappedValue.isLiveAndReachable,
               column.wrappedValue.syncService.supportsThreadComments(sessionId: column.wrappedValue.sessionId)
         else { return }
+        await column.wrappedValue.syncService.flushPendingThreadCommentSync(sessionId: column.wrappedValue.sessionId)
         try? await column.wrappedValue.syncService.refreshThreadComments(sessionId: column.wrappedValue.sessionId)
       },
       onCursorCloudMirrorWatch: { await column.wrappedValue.watchCursorCloudMirror() },

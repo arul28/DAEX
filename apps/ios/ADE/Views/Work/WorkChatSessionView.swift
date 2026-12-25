@@ -4795,10 +4795,17 @@ struct WorkChatSessionView: View, Equatable {
           messageTextSelectionSheet(intent)
         }
         .sheet(isPresented: $threadCommentsSheetPresented) {
+          let commentSessionId = session.id
+          let service = syncServiceReference.service
           WorkThreadCommentsSheet(
             comments: threadComments,
             onUpdate: onUpdateThreadComment,
-            onDelete: onDeleteThreadComment
+            onDelete: onDeleteThreadComment,
+            isSyncing: { id in service?.threadCommentIsSyncing(sessionId: commentSessionId, commentId: id) ?? false },
+            saveError: { id in service?.threadCommentSaveError(commentId: id) },
+            resolveSettledId: { id in service?.resolveSettledThreadCommentId(id) ?? id },
+            onRetrySave: { id in service?.retryFailedThreadComment(sessionId: commentSessionId, commentId: id) },
+            onDiscardFailed: { id in service?.discardFailedThreadComment(sessionId: commentSessionId, commentId: id) }
           )
         }
         .sheet(isPresented: $accountSignInSheetPresented) {

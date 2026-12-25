@@ -106,61 +106,132 @@ export function resolveThreadMediaElement(root: HTMLElement, anchor: ChatThreadC
  * position of every character in it. Anchors are stored in collapsed form so a
  * re-render that changes line breaks or indentation still finds them.
  */
-type CollapsedText = {
+export type CollapsedText = {
   text: string;
-  /** For each char of `text`: the text node and offset it came from. */
-  positions: Array<{ node: Text; offset: number }>;
+  /** Parallel arrays for each char of `text`: its text node and offset (avoids per-char object churn). */
+  nodes: Text[];
+  offsets: number[];
+  /** Per-text-node slice `[start, end)` in `nodes`/`offsets` for O(log k) selection lookup. */
+  nodeRanges: Map<Text, { start: number; end: number }>;
 };
 
-function collapsedTextOf(root: HTMLElement): CollapsedText {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const parent = node.parentElement;
-      if (parent?.closest("[data-thread-comment-ignore]")) return NodeFilter.FILTER_REJECT;
-      return NodeFilter.FILTER_ACCEPT;
+const EMPTY_COLLAPSED_TEXT: CollapsedText = {
+  text: "",
+  nodes: [],
+  offsets: [],
+  nodeRanges: new Map(),
+};
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+  "TD", "TH", "LI", "P", "DIV", "PRE", "CODE",
+  "H1", "H2", "H3", "H4", "H5", "H6",
+]);
+
+function isWhitespaceChar(str: string, index: number): boolean {
+  const code = str.charCodeAt(index);
+  if (code <= 0x20) return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
+  return code > 0x7f && /\s/.test(str[index]!);
+}
+
+export function collapsedTextOf(root: HTMLElement): CollapsedText {
+  if (root.closest("[data-thread-comment-ignore]")) return EMPTY_COLLAPSED_TEXT;
+  // Prune ignored subtrees at the element boundary instead of calling `closest`
+  // on every text node in the reply.
+  const walker = document.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          return (node as Element).hasAttribute("data-thread-comment-ignore")
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
     },
-  });
-  let text = "";
-  const positions: CollapsedText["positions"] = [];
+  );
+  const chunks: string[] = [];
+  const nodes: Text[] = [];
+  const offsets: number[] = [];
+  const nodeRanges = new Map<Text, { start: number; end: number }>();
   let lastWasSpace = true;
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     const raw = node.data;
-    for (let index = 0; index < raw.length; index += 1) {
-      const char = raw[index]!;
-      if (/\s/.test(char)) {
+    const len = raw.length;
+    if (len === 0) continue;
+    const rangeStart = nodes.length;
+    let runStart = -1;
+    for (let index = 0; index < len; index += 1) {
+      if (isWhitespaceChar(raw, index)) {
+        if (runStart >= 0) {
+          chunks.push(raw.slice(runStart, index));
+          runStart = -1;
+        }
         if (lastWasSpace) continue;
-        text += " ";
+        chunks.push(" ");
+        nodes.push(node);
+        offsets.push(index);
         lastWasSpace = true;
       } else {
-        text += char;
+        if (runStart < 0) runStart = index;
+        nodes.push(node);
+        offsets.push(index);
         lastWasSpace = false;
       }
-      positions.push({ node, offset: index });
     }
+    if (runStart >= 0) chunks.push(raw.slice(runStart));
     // Block boundaries (cells, list items) often carry no whitespace text
     // node between them; treat each text node edge as a soft space so
     // "row1" + "row2" does not read as "row1row2".
-    if (!lastWasSpace && node.parentElement && /^(TD|TH|LI|P|DIV|H\d|PRE|CODE)$/.test(node.parentElement.tagName)) {
-      const last = positions[positions.length - 1];
-      if (last) {
-        text += " ";
-        positions.push({ node: last.node, offset: last.node.data.length });
+    if (!lastWasSpace && node.parentElement && BLOCK_BOUNDARY_TAGS.has(node.parentElement.tagName)) {
+      const lastIndex = nodes.length - 1;
+      if (lastIndex >= 0) {
+        const lastNode = nodes[lastIndex]!;
+        chunks.push(" ");
+        nodes.push(lastNode);
+        offsets.push(lastNode.data.length);
         lastWasSpace = true;
       }
     }
+    if (nodes.length > rangeStart) {
+      nodeRanges.set(node, { start: rangeStart, end: nodes.length });
+    }
   }
-  return { text, positions };
+  return { text: chunks.join(""), nodes, offsets, nodeRanges };
 }
 
 function collapsedIndexOf(collapsed: CollapsedText, node: Node, offset: number): number {
-  // Find the first collapsed char at or after (node, offset) in document order.
-  const probe = document.createRange();
-  for (let index = 0; index < collapsed.positions.length; index += 1) {
-    const position = collapsed.positions[index]!;
-    probe.setStart(position.node, Math.min(position.offset, position.node.data.length));
-    if (probe.comparePoint(node, offset) <= 0) return index;
+  const total = collapsed.nodes.length;
+  if (total === 0) return 0;
+  // Fast path: selection boundary sits directly inside a Text node (99% of selections).
+  if (node.nodeType === Node.TEXT_NODE) {
+    const span = collapsed.nodeRanges.get(node as Text);
+    if (span) {
+      let lo = span.start;
+      let hi = span.end;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (collapsed.offsets[mid]! < offset) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
   }
-  return collapsed.text.length;
+  // Fallback for Element boundaries or collapsed-whitespace-only Text nodes:
+  // `collapsed.nodes`/`offsets` are monotonic in document order, so binary
+  // search finds the first collapsed char at or after `(node, offset)` in O(log N).
+  const probe = document.createRange();
+  let lo = 0;
+  let hi = total;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const midNode = collapsed.nodes[mid]!;
+    probe.setStart(midNode, Math.min(collapsed.offsets[mid]!, midNode.data.length));
+    if (probe.comparePoint(node, offset) <= 0) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
 }
 
 /** Captures a text anchor for the current selection inside one reply. */
@@ -182,20 +253,30 @@ export function captureTextAnchor(root: HTMLElement, range: Range): ChatThreadCo
   };
 }
 
-function commonSuffixLength(a: string, b: string): number {
+function commonSuffixLengthAt(haystack: string, endIndex: number, target: string): number {
   let count = 0;
-  while (count < a.length && count < b.length && a[a.length - 1 - count] === b[b.length - 1 - count]) count += 1;
+  const max = Math.min(endIndex, target.length);
+  while (count < max && haystack.charCodeAt(endIndex - 1 - count) === target.charCodeAt(target.length - 1 - count)) {
+    count += 1;
+  }
   return count;
 }
 
-function commonPrefixLength(a: string, b: string): number {
+function commonPrefixLengthAt(haystack: string, startIndex: number, target: string): number {
   let count = 0;
-  while (count < a.length && count < b.length && a[count] === b[count]) count += 1;
+  const max = Math.min(haystack.length - startIndex, target.length);
+  while (count < max && haystack.charCodeAt(startIndex + count) === target.charCodeAt(count)) {
+    count += 1;
+  }
   return count;
 }
 
 /** Finds a stored anchor in a reply again. Null when the text is gone. */
-export function resolveThreadCommentRange(root: HTMLElement, anchor: ChatThreadCommentAnchor): Range | null {
+export function resolveThreadCommentRange(
+  root: HTMLElement,
+  anchor: ChatThreadCommentAnchor,
+  collapsedCache?: Map<HTMLElement, CollapsedText>,
+): Range | null {
   if (anchor.kind === "media") {
     const element = resolveThreadMediaElement(root, anchor);
     return element ? rangeAroundNode(threadMediaBox(element)) : null;
@@ -207,26 +288,31 @@ export function resolveThreadCommentRange(root: HTMLElement, anchor: ChatThreadC
     range.selectNodeContents(row);
     return range;
   }
-  const collapsed = collapsedTextOf(root);
+  let collapsed = collapsedCache?.get(root);
+  if (!collapsed) {
+    collapsed = collapsedTextOf(root);
+    collapsedCache?.set(root, collapsed);
+  }
   const quote = collapseWhitespace(anchor.quote);
   if (!quote) return null;
   let best = -1;
   let bestScore = -1;
   for (let at = collapsed.text.indexOf(quote); at >= 0; at = collapsed.text.indexOf(quote, at + 1)) {
-    const score = commonSuffixLength(collapsed.text.slice(0, at), anchor.prefix)
-      + commonPrefixLength(collapsed.text.slice(at + quote.length), anchor.suffix);
+    const score = commonSuffixLengthAt(collapsed.text, at, anchor.prefix)
+      + commonPrefixLengthAt(collapsed.text, at + quote.length, anchor.suffix);
     if (score > bestScore) {
       best = at;
       bestScore = score;
     }
   }
   if (best < 0) return null;
-  const first = collapsed.positions[best];
-  const last = collapsed.positions[best + quote.length - 1];
-  if (!first || !last) return null;
+  const firstNode = collapsed.nodes[best];
+  const lastIndex = best + quote.length - 1;
+  const lastNode = collapsed.nodes[lastIndex];
+  if (!firstNode || !lastNode) return null;
   const range = document.createRange();
-  range.setStart(first.node, first.offset);
-  range.setEnd(last.node, Math.min(last.offset + 1, last.node.data.length));
+  range.setStart(firstNode, collapsed.offsets[best]!);
+  range.setEnd(lastNode, Math.min(collapsed.offsets[lastIndex]! + 1, lastNode.data.length));
   return range;
 }
 
