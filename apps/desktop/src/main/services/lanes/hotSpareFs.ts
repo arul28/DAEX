@@ -465,6 +465,15 @@ export function readJsonFileSafe<T>(filePath: string): T | null {
   }
 }
 
+/**
+ * The lane that a manifest in the pool's `lane-manifests` is of, or null for another file. One from
+ * a spare has just the lane's name. Each later one has a part of its own too, so it never replaces
+ * the one that the lane's record still names.
+ */
+export function laneIdOfManifest(fileName: string): string | null {
+  return /^(.+?)(?:\.[0-9a-f]{8})?\.dep-manifest\.json$/.exec(fileName)?.[1] ?? null;
+}
+
 /** The name of a slot: the pool gives one to each spare. */
 export function isSpareSlotId(slotId: string): boolean {
   return /^spare-[0-9a-f]{8}$/.test(slotId);

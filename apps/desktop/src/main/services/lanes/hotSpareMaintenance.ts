@@ -7,6 +7,7 @@ import {
   isHotSparePoolInPlace,
   isPathInsideHotSparePool,
   isSpareSlotId,
+  laneIdOfManifest,
   quarantineAndRemoveDir,
   readSpareSlotMeta,
   removeGitAdminDirSafe,
@@ -246,9 +247,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       for (const name of fs.readdirSync(laneManifestsDir)) {
         const laneId = name.endsWith(".meta.json")
           ? name.slice(0, -".meta.json".length)
-          : name.endsWith(".dep-manifest.json")
-            ? name.slice(0, -".dep-manifest.json".length)
-            : null;
+          : laneIdOfManifest(name);
         if (laneId && !activeIds.has(laneId)) {
           fs.rmSync(path.join(laneManifestsDir, name), { force: true });
         }

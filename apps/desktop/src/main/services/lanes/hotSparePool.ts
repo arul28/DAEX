@@ -45,6 +45,7 @@ import {
   isAlreadyExistsBranchError,
   isHotSparePoolInPlace,
   isPathInsideHotSparePool,
+  laneIdOfManifest,
   lockfileHashesMatch,
   lockfilesDifferOnlyInLineEndings,
   NODE_MODULES_CACHE_NAMES,
@@ -1350,19 +1351,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   /**
    * Whether `norm` in the lane is still as the saved manifest says. "unreadable"
    * when that can't be told, as when a program holds the folder or the manifest,
-   * or when the manifest is gone or doesn't have `norm`.
+   * or when the manifest is gone or doesn't have `norm`. With `lockfileHashes`, the
+   * manifest must also be of the packages for those lockfiles.
    */
   const compareWithSavedManifest = async (
     worktreePath: string,
     provenance: LaneSpareProvenance,
     norm: string,
-    lockfileHashes: Record<string, string>,
+    lockfileHashes?: Record<string, string>,
   ): Promise<"same" | "changed" | "unreadable"> => {
     const savedManifest = readSavedManifest(provenance);
     if (typeof savedManifest === "string") return "unreadable";
     const picked = pickDepTreeRoots(savedManifest, [norm]);
     if (picked.roots.length === 0) return "unreadable";
-    const verified = await verifyDepTreeManifest(worktreePath, { ...picked, lockfileHashes });
+    if (lockfileHashes && !lockfileHashesMatch(lockfileHashes, picked.lockfileHashes)) return "changed";
+    const verified = await verifyDepTreeManifest(worktreePath, picked);
     if (verified.ok) return "same";
     return verified.reason === "root-missing" || verified.reason === "walk-error" ? "unreadable" : "changed";
   };
@@ -1379,15 +1382,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   ): Promise<boolean> => {
     const asked = normalizeDepRootRelPath(depRelPath);
     if (!asked) return false;
-    const provenance = getLaneProvenance(laneId);
-    if (!provenance || !provenance.claimedFromSpare) return false;
     // As the record spells it, and so also its lockfiles and the manifest.
-    const norm = provenance.depRoots.find((root) => pathsEqual(root, asked));
+    const norm = getLaneProvenance(laneId)?.depRoots.find((root) => pathsEqual(root, asked));
     if (!norm) return false;
-    if (consumer !== "copy-paths") {
-      const verified = readVerifiedInstalls(provenance.verifiedInstalls, provenance.depRoots).find((entry) => entry.path === norm);
-      if (!verified || (verified.ignoreScripts && !consumer.npmInstall.ignoreScripts)) return false;
-    }
 
     const fullDepPath = path.join(worktreePath, ...norm.split("/"));
     try {
@@ -1398,6 +1395,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
 
     const currentHashes = await computeLockfileHashes(worktreePath, [norm]);
+    // Read only here: nothing waits from now until the manifest that it names is read. A new record
+    // in between would take that one away.
+    const provenance = getLaneProvenance(laneId);
+    if (!provenance?.claimedFromSpare || !provenance.depRoots.includes(norm)) return false;
+    if (consumer !== "copy-paths") {
+      const verified = readVerifiedInstalls(provenance.verifiedInstalls, provenance.depRoots).find((entry) => entry.path === norm);
+      if (!verified || (verified.ignoreScripts && !consumer.npmInstall.ignoreScripts)) return false;
+    }
     // Also one that is gone since: then the install would not be the same either.
     const relevantExpected = lockfileHashesOf(provenance.lockfileHashes, norm);
     if (!lockfileHashesMatch(relevantExpected, currentHashes)) return false;
@@ -1458,7 +1463,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       return isMissingError(error) ? "not-the-copy" : "stuck";
     }
     if (!isFresh) {
-      const state = await compareWithSavedManifest(worktreePath, provenance, root, await computeLockfileHashes(worktreePath, [root]));
+      const state = await compareWithSavedManifest(worktreePath, provenance, root);
       if (state !== "same") return state === "changed" ? "not-the-copy" : "stuck";
     }
     return (await moveDepRootAside(worktreePath, root, "declined-dep")) ? "cleared" : "stuck";
@@ -1583,7 +1588,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
     // The record has one hash for a lockfile. So another copy only stays in use when the record and the manifest
     // both have it for the lockfiles that are there now: else the new hash would say that of packages for the old
-    // one. They differ when a crash came between the writes below.
+    // one.
     const keptDepRoots = existing && typeof saved !== "string"
       ? existing.depRoots.filter((root) => !isCopiedOver(root) && hasDepRoot(saved.roots, root)
         && [existing, saved].every(({ lockfileHashes }) => lockfileHashesMatch(lockfileHashesOf(lockfileHashes, root), hashesNow(root))))
@@ -1595,8 +1600,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       ...(typeof saved === "string" ? recorded : mergeDepTreeManifests(pickDepTreeRoots(saved, [...keptDepRoots, ...unusedInstalls]), recorded)),
       lockfileHashes: Object.assign({}, ...depRootsNow.map(hashesNow)),
     };
-    const manifestFile = `${laneId}.dep-manifest.json`;
-    writeFileAtomic(laneManifestPath(laneId), JSON.stringify(manifest));
+    // A new file, so the record always names the manifest it was written with, also after a crash between the two.
+    const manifestFile = `${laneId}.${randomBytes(4).toString("hex")}.dep-manifest.json`;
+    writeFileAtomic(path.join(laneManifestsDir, manifestFile), JSON.stringify(manifest));
 
     const provenance: LaneSpareProvenance = {
       version: 1,
@@ -1611,6 +1617,19 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       depManifestFile: manifestFile,
     };
     saveLaneProvenance(provenance);
+    try {
+      removeLaneManifests(laneId, manifestFile);
+    } catch {
+      // The next one removes it, or the lane's end.
+    }
+  };
+
+  /** Remove the lane's manifests, also those a crash left, but not `except`. */
+  const removeLaneManifests = (laneId: string, except?: string): void => {
+    if (!fs.existsSync(laneManifestsDir)) return;
+    for (const name of fs.readdirSync(laneManifestsDir)) {
+      if (name !== except && laneIdOfManifest(name) === laneId) fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+    }
   };
 
   const captureIndexForRecycle = (laneId: string, adminDir: string | null): void => {
@@ -1634,7 +1653,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const cleanupLaneRecycleArtifacts = (laneId: string): void => {
     freshClaimDepHandoffs.delete(laneId);
     fs.rmSync(laneMetaPath(laneId), { force: true });
-    fs.rmSync(laneManifestPath(laneId), { force: true });
+    removeLaneManifests(laneId);
     fs.rmSync(recycleIndexPath(laneId), { force: true });
   };
 
@@ -1744,8 +1763,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         const manifestFilePath = path.join(laneManifestsDir, provenance.depManifestFile);
         const saved = readJsonFileSafe<unknown>(manifestFilePath);
         if (!isDepTreeManifest(saved)) return reject("unreadable-dep-manifest");
-        // It can also hold a copy the lane doesn't use, which goes with the lane's other files.
-        const manifest = pickDepTreeRoots(saved, provenance.depRoots);
+        // What the lane doesn't use, or what was made for other lockfiles than the record says, goes with the
+        // lane's other files.
+        const manifest = pickDepTreeRoots(saved, provenance.depRoots.filter((root) =>
+          lockfileHashesMatch(lockfileHashesOf(provenance.lockfileHashes, root), lockfileHashesOf(saved.lockfileHashes, root))));
         const verify = await verifyDepTreeManifest(newSlotDir, manifest);
         if (!verify.ok) {
           return reject(`dep-integrity:${verify.reason}`, {
