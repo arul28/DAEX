@@ -9,6 +9,7 @@ import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macD
 import type { BotId } from "../../../../desktop/src/shared/types/bots";
 
 const SCOUT = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa" as BotId;
+const OTHER = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" as BotId;
 const CHAT = "chat-scout";
 const HOOK = "hook-1";
 
@@ -46,12 +47,14 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   /** What the account says, before this computer has heard it. */
   let news: Row = null;
   let run = 1;
+  /** The scouts whose home this computer is. */
+  const homes = new Set<BotId>([SCOUT]);
   const start = () => {
     const texting = createBotTexting({
       runId: `run-${run}`,
       texting: () => row,
       pull: async () => { if (news) row = news; return true; },
-      isHere: (botId) => botId === SCOUT,
+      isHere: (botId) => homes.has(botId),
       isDeleted: () => false,
       host: async () => {
         if (line.failHost) throw new Error("the project didn't open");
@@ -86,13 +89,13 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   let texting = start();
   let at = 1;
   return {
-    sent, open, chat, held, account, line,
+    sent, open, chat, held, account, line, homes,
     texting: () => texting,
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
     /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
       held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
-      row = { botId: SCOUT, at: String(at += 1) };
+      row = { botId: (event.botId ?? SCOUT) as BotId, at: String(at += 1) };
       texting.refresh();
       await vi.waitFor(() => expect(held.size).toBe(0));
     },
@@ -403,9 +406,32 @@ describe("texting a scout from its home computer", () => {
 
   it("leaves a text for the scout that has just moved to another computer on the relay", async () => {
     const scout = setup();
-    await scout.moved("bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" as BotId, { id: "t9", text: "hi, new scout" });
+    await scout.moved(OTHER, { id: "t9", text: "hi, new scout" });
     expect(scout.held.has("d-t9")).toBe(true);
     expect(scout.chat.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("never gives one scout's text to another when texting moves while the text is on its way", async () => {
+    const scout = setup();
+    scout.homes.add(OTHER);
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    // It waited behind a question, and the scout's chat refuses it after the move.
+    scout.open.push(question("q1"));
+    await scout.arrive({ id: "t1", text: "only for the first" });
+    let refuse = (_error: Error): void => {};
+    scout.chat.sendMessage.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
+    scout.open.splice(0);
+    scout.emit({ type: "pending_input_resolved", itemId: "q1" });
+    await vi.waitFor(() => expect(taken()).toEqual(["only for the first"]));
+    const said = scout.words();
+    const moved = scout.arrive({ id: "t2", botId: OTHER, text: "hi, other scout" });
+    refuse(new Error("busy"));
+    await moved;
+    expect(taken()).toEqual(["only for the first", "hi, other scout"]);
+    expect(scout.words()).toEqual(said);
+    scout.restart();
+    await scout.arrive({ id: "t3", botId: OTHER, text: "still there?" });
+    expect(taken().slice(2)).toEqual(["still there?"]);
   });
 
   it("never asks or answers a card that only the person may answer by text", async () => {
