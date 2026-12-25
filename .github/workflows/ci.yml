@@ -31,7 +31,38 @@ concurrency:
 
 jobs:
   # ── Stage 1: Install & cache ──────────────────────────────────────────
+  # Which jobs and which test files this change can affect. A pull request
+  # skips the rest; a push to main always runs everything, and so does any
+  # doubt (scripts/ci/ci-scope.mjs says when).
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.scope.outputs.skip }}
+      desktop_shards: ${{ steps.scope.outputs.desktop_shards }}
+      desktop_shard_count: ${{ steps.scope.outputs.desktop_shard_count }}
+      desktop_tests: ${{ steps.scope.outputs.desktop_tests }}
+      ade_cli_shards: ${{ steps.scope.outputs.ade_cli_shards }}
+      ade_cli_shard_count: ${{ steps.scope.outputs.ade_cli_shard_count }}
+      ade_cli_tests: ${{ steps.scope.outputs.ade_cli_tests }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The PR merge commit and its base parent.
+          fetch-depth: 2
+          persist-credentials: false
+      # The runner image's own Node: the script uses only node: built-ins.
+      - name: Pick the checks this change needs
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/ci-scope.mjs
+
   install:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'install') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Deletes main's cache entries that its save replaces
@@ -193,6 +224,8 @@ jobs:
   # to main and a dispatch restore nothing and run the full check; a push to
   # main saves a fresh build info.
   typecheck:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'typecheck') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Deletes main's cache entries that its save replaces
@@ -250,6 +283,8 @@ jobs:
   # ade-cli typecheck + the 32 release/packaging/repo-gate node --test scripts,
   # running in parallel with desktop's typecheck job.
   typecheck-cli:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'typecheck-cli') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -289,7 +324,15 @@ jobs:
           echo "TYPECHECK_CLI_PID=$!" >> "$GITHUB_ENV"
       - name: Test release runtime archive, packaging, cloud Mac update, and docs-validator guards
         if: ${{ !cancelled() }}
-        run: node --test infra/ade-cloud-mac/update.test.mjs apps/ade-cli/scripts/build-runtime-npm-packages.test.mjs apps/ade-cli/scripts/bundle-packages-gate.test.mjs apps/ade-cli/scripts/install-runtime-rollback.test.mjs apps/ade-cli/scripts/native-archive-verification.test.mjs apps/ade-cli/scripts/native-deps-entry-filter.test.mjs apps/ade-cli/scripts/notarize-static-runtime.test.mjs apps/ade-cli/scripts/package-native-deps.crsqlite.test.mjs apps/ade-cli/scripts/probe-runtime-crsqlite.test.mjs apps/ade-cli/scripts/verify-runtime-package-contents.test.mjs apps/desktop/scripts/mac-runtime-archive-mode.test.mjs apps/desktop/scripts/packaged-ade-cli-resources.test.mjs apps/desktop/scripts/runtime-fetched-tool-packages.test.mjs apps/desktop/scripts/runtime-resource-targets.test.mjs apps/desktop/scripts/windows-release-contract.test.mjs scripts/build/asciiBundleSource.test.mjs scripts/build/sharedNodeBuiltins.test.mjs scripts/ci/resolve-deploy-web-base.test.mjs scripts/ci/test-shards.test.mjs scripts/channelVersion.test.mjs scripts/channelSignIdentity.test.mjs scripts/check-package-licenses.test.mjs scripts/check-repo-invariants.test.mjs scripts/check-source-nul-bytes.test.mjs scripts/check-test-hygiene.test.mjs scripts/dev-shared.test.mjs scripts/lane-context.test.mjs scripts/release-pipeline.test.mjs scripts/release-tools/layers/build-signed-layers.test.mjs scripts/ship-poll.test.mjs scripts/validate-docs.test.mjs scripts/validate-platform-gates.test.mjs
+        run: node --test infra/ade-cloud-mac/update.test.mjs apps/ade-cli/scripts/build-runtime-npm-packages.test.mjs apps/ade-cli/scripts/bundle-packages-gate.test.mjs apps/ade-cli/scripts/install-runtime-rollback.test.mjs apps/ade-cli/scripts/native-archive-verification.test.mjs apps/ade-cli/scripts/native-deps-entry-filter.test.mjs apps/ade-cli/scripts/notarize-static-runtime.test.mjs apps/ade-cli/scripts/package-native-deps.crsqlite.test.mjs apps/ade-cli/scripts/probe-runtime-crsqlite.test.mjs apps/ade-cli/scripts/verify-runtime-package-contents.test.mjs apps/desktop/scripts/mac-runtime-archive-mode.test.mjs apps/desktop/scripts/packaged-ade-cli-resources.test.mjs apps/desktop/scripts/runtime-fetched-tool-packages.test.mjs apps/desktop/scripts/runtime-resource-targets.test.mjs apps/desktop/scripts/windows-release-contract.test.mjs scripts/build/asciiBundleSource.test.mjs scripts/build/sharedNodeBuiltins.test.mjs scripts/ci/ci-scope.test.mjs scripts/ci/resolve-deploy-web-base.test.mjs scripts/ci/test-shards.test.mjs scripts/channelVersion.test.mjs scripts/channelSignIdentity.test.mjs scripts/check-package-licenses.test.mjs scripts/check-repo-invariants.test.mjs scripts/check-source-nul-bytes.test.mjs scripts/check-test-hygiene.test.mjs scripts/dev-shared.test.mjs scripts/lane-context.test.mjs scripts/release-pipeline.test.mjs scripts/release-tools/layers/build-signed-layers.test.mjs scripts/ship-poll.test.mjs scripts/validate-docs.test.mjs scripts/validate-platform-gates.test.mjs
+      # Generated files the ade-cli tests do not check. Here, not beside the
+      # tests: this job runs for every ade-cli change, whichever tests it picks.
+      - name: "ade-cli: check tools manifest"
+        if: ${{ !cancelled() }}
+        run: cd apps/ade-cli && npm run tools:manifest:check
+      - name: "ade-cli: check remote MCP app"
+        if: ${{ !cancelled() }}
+        run: cd apps/ade-cli && npm run mcp-app:check
       - name: "ade-cli: typecheck"
         if: ${{ !cancelled() }}
         run: |
@@ -319,6 +362,8 @@ jobs:
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
 
   lint-desktop:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'lint-desktop') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -347,14 +392,17 @@ jobs:
   # by the durations in the package's vitest.durations.json, so the shards
   # take about the same time. Every shard computes the same split, so each
   # test file runs in exactly one shard. scripts/ci/update-test-durations.mjs
-  # refreshes the durations.
+  # refreshes the durations. On a pull request, scope picks the test files the
+  # change can reach and as many shards as they fill.
   test-desktop:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'test-desktop') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: ${{ fromJSON(needs.scope.outputs.desktop_shards) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -363,17 +411,28 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
-      - run: cd apps/desktop && npx vitest run --shard=${{ matrix.shard }}/6
+      - name: Run the tests this change can affect
+        env:
+          TESTS: ${{ needs.scope.outputs.desktop_tests }}
+          SHARD: ${{ matrix.shard }}/${{ needs.scope.outputs.desktop_shard_count }}
+        run: |
+          set -euo pipefail
+          # No list means the whole suite.
+          files=()
+          if [[ -n "$TESTS" ]]; then mapfile -t files <<< "$TESTS"; fi
+          cd apps/desktop && npx vitest run "${files[@]}" --shard="$SHARD"
 
   # ci-pass reads the matrix as one result, `test-ade-cli`; the checks are
-  # named `test-ade-cli (1)` and `test-ade-cli (2)`.
+  # named `test-ade-cli (<shard>)`.
   test-ade-cli:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'test-ade-cli') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: ${{ fromJSON(needs.scope.outputs.ade_cli_shards) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -382,16 +441,16 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
-      # Run generated-artifact checks once in shard 1 rather than via
-      # package.json pretest, so targeted local `npm --prefix apps/ade-cli run test -- <file>`
-      # invokes Vitest directly without spawning nested npm processes.
-      - name: "ade-cli: check tools manifest"
-        if: matrix.shard == 1
-        run: cd apps/ade-cli && npm run tools:manifest:check
-      - name: "ade-cli: check remote MCP app"
-        if: matrix.shard == 1
-        run: cd apps/ade-cli && npm run mcp-app:check
-      - run: cd apps/ade-cli && npm test -- --shard=${{ matrix.shard }}/2
+      - name: Run the tests this change can affect
+        env:
+          TESTS: ${{ needs.scope.outputs.ade_cli_tests }}
+          SHARD: ${{ matrix.shard }}/${{ needs.scope.outputs.ade_cli_shard_count }}
+        run: |
+          set -euo pipefail
+          # No list means the whole suite.
+          files=()
+          if [[ -n "$TESTS" ]]; then mapfile -t files <<< "$TESTS"; fi
+          cd apps/ade-cli && npm test -- "${files[@]}" --shard="$SHARD"
 
   # The five Cloudflare Workers in one job, with one step per check. Every
   # check runs even when an earlier step failed (`!cancelled()`), so one
@@ -399,6 +458,8 @@ jobs:
   # They are one npm workspace and restore its node_modules from the install
   # job; a miss runs the one root `npm ci` here.
   services:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'services') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -523,6 +584,8 @@ jobs:
   # Deliberately NOT folded into the desktop shards: these have their own
   # dependency trees and fail with their own step name.
   packages:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'packages') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -611,6 +674,8 @@ jobs:
         run: npm run test:posthog
 
   build:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'build') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -658,6 +723,8 @@ jobs:
   # deploy. The limit here is lower than the deploy's 1000 KB, so pull
   # requests that each pass are unlikely to add up to a blocked deploy.
   build-webclient:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'build-webclient') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -700,6 +767,8 @@ jobs:
   # cr-sqlite and native helpers; the bundle-source helper tsup imports; this
   # workflow, `runtime-binaries.yml`, and `scripts/ci/runtime-binaries-matrix.sh`.
   runtime-binaries-gate:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'runtime-binaries-gate') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -721,7 +790,8 @@ jobs:
         run: bash scripts/ci/runtime-binaries-matrix.sh
 
   build-runtime-binaries:
-    needs: runtime-binaries-gate
+    needs: [scope, runtime-binaries-gate]
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'build-runtime-binaries') }}
     permissions:
       contents: read
       actions: write
@@ -735,6 +805,8 @@ jobs:
   # never ahead of them. main always builds it, which keeps the cargo cache
   # the release's background build restores warm.
   linux-desktop-driver:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'linux-desktop-driver') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -813,6 +885,8 @@ jobs:
   # that nobody changed. Any other run pays one Ubuntu no-op (ci-pass treats
   # "skipped" as failure).
   native-helpers-gate:
+    needs: scope
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'native-helpers-gate') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -854,7 +928,8 @@ jobs:
           echo "matrix={\"include\":[$(IFS=,; echo "${entries[*]}")]}" | tee -a "$GITHUB_OUTPUT"
 
   native-helpers:
-    needs: native-helpers-gate
+    needs: [scope, native-helpers-gate]
+    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'native-helpers') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -917,6 +992,7 @@ jobs:
   ci-pass:
     if: always()
     needs:
+      - scope
       - install
       - secret-scan
       - typecheck
@@ -960,8 +1036,15 @@ jobs:
             echo "::error::ci-pass could not read any job results from needs"
             exit 1
           fi
+          # The jobs scope chose to skip. Empty when scope itself failed, so
+          # everything it would have started then counts as a failure.
+          scoped_out="$(printf '%s' "$NEEDS_JSON" | jq -r '(.scope.outputs.skip // "[]") | fromjson | .[]')"
           failed=0
           while IFS='=' read -r job result; do
+            if [[ "$result" == "skipped" ]] && grep -qxF -- "$job" <<< "$scoped_out"; then
+              echo "${job} skipped: this change cannot affect it"
+              continue
+            fi
             # windows-foundation is the one opt-in job: on a pull request it
             # runs only with the `windows` label, so skipped is its expected
             # result there. Every other event still requires it to succeed.
@@ -969,9 +1052,8 @@ jobs:
               echo "windows-foundation skipped: pull request has no windows label"
               continue
             fi
-            # 'skipped' means failure too: every job in needs is unconditional,
-            # so a conditional job added later cannot start passing green while
-            # dead. build-runtime-binaries is not an exception: its matrix
+            # Any other 'skipped' means failure too, so a conditional job added
+            # later cannot start passing green while dead. build-runtime-binaries is not an exception: its matrix
             # always holds linux-x64, so a PR that builds one target still
             # reports success or failure, and a broken gate skips it, which
             # fails here. Installers are NOT built here -- release-core.yml builds
