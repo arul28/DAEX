@@ -133,8 +133,11 @@ export function useAppleLaneDeviceList({
     ));
   }, []);
 
+  const runtimePinKey = runtimePinRef.current?.key ?? null;
+  const isBotsPin = isBotsScopePin(runtimePinRef.current);
+
   useEffect(() => {
-    if (isBotsScopePin(runtimePinRef.current)) {
+    if (isBotsPin) {
       setStatus(null);
       return undefined;
     }
@@ -156,11 +159,17 @@ export function useAppleLaneDeviceList({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hidden, listNonce, runtimePinRef]);
+  }, [hidden, isBotsPin, listNonce, runtimePinKey, runtimePinRef]);
 
   useEffect(() => {
-    if (isBotsScopePin(runtimePinRef.current)) {
+    if (isBotsPin) {
       setRefreshing(false);
+      setInstalled([]);
+      setRuntimes([]);
+      setDefaultNewDevice(null);
+      setLaneRead(null);
+      setOwners([]);
+      setListRead(null);
       return undefined;
     }
     let cancelled = false;

@@ -99,7 +99,7 @@ import { providerSupportsLiveRedirect } from "../../../../desktop/src/shared/typ
 import { assertSendTaken } from "../../../../desktop/src/shared/chatQueueFull";
 import { FINAL_QUEUE_REFUSAL_CODES } from "../../../../desktop/src/shared/adeCloud/chatQueue";
 import { projectAttachmentsDir } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
-import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachment";
+import { readScopedImageDataUrl, saveImageTempAttachment } from "../imageAttachment";
 import { declaresImage, saveFileTempAttachment } from "../personalChats/personalChatScope";
 import { CLOUD_BOT_COMPUTER_GONE_CODE } from "../../../../account-directory/src/cloud/contract";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
@@ -1074,35 +1074,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       }
       case "getImageDataUrl": {
         // The scout's attachments, its artifacts and its own workspace; nothing else on the machine.
-        const candidate = path.resolve(host.runtime.workspaceRoot, requiredArg(args, "path", name));
-        const missingPictureError = (cause: unknown): BotCallError | null => {
-          const errno = (cause as NodeJS.ErrnoException | null)?.code;
-          return errno === "ENOENT" || errno === "ENOTDIR"
-            ? new BotCallError("That picture is no longer on this computer.", "not_found")
-            : null;
-        };
-        let requested: string;
-        try {
-          requested = await fs.promises.realpath(candidate);
-        } catch (cause) {
-          const missing = missingPictureError(cause);
-          if (missing) throw missing;
-          throw cause;
-        }
-        const roots = await Promise.all([
-          projectAttachmentsDir(host.runtime.projectRoot),
-          resolveAdeLayout(host.runtime.projectRoot).artifactsDir,
-          host.runtime.workspaceRoot,
-        ].map((root) => fs.promises.realpath(root).catch(() => null)));
-        const inside = roots.some((root) => root !== null && (requested === root || requested.startsWith(`${root}${path.sep}`)));
-        if (!inside) throw new BotCallError(`That picture isn't in this ${BRAND.BOT_NOUN}'s attachments or workspace.`, "refused", "policy");
-        try {
-          return await readImageFileAsDataUrl(requested, { logger: host.runtime.logger });
-        } catch (cause) {
-          const missing = missingPictureError(cause);
-          if (missing) throw missing;
-          throw cause;
-        }
+        return await readScopedImageDataUrl({
+          baseDir: host.runtime.workspaceRoot,
+          inputPath: requiredArg(args, "path", name),
+          allowedRoots: [
+            projectAttachmentsDir(host.runtime.projectRoot),
+            resolveAdeLayout(host.runtime.projectRoot).artifactsDir,
+            host.runtime.workspaceRoot,
+          ],
+          onOutsideRoot: () => new BotCallError(`That picture isn't in this ${BRAND.BOT_NOUN}'s attachments or workspace.`, "refused", "policy"),
+          onMissing: () => new BotCallError("That picture is no longer on this computer.", "not_found"),
+          options: { logger: host.runtime.logger },
+        });
       }
       case "archive":
         await chat.archiveSession({ sessionId });

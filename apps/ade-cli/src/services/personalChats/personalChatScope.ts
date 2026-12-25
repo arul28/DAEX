@@ -36,7 +36,7 @@ import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { EmbeddedHostSettings } from "./embeddedHostSettings";
 import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { isProviderInstanceProvider } from "../../../../desktop/src/shared/types/providerInstances";
-import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachment";
+import { readScopedImageDataUrl, saveImageTempAttachment } from "../imageAttachment";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../../desktop/src/shared/types/chat";
 import {
   projectAttachmentsDir,
@@ -853,36 +853,18 @@ export class PersonalChatScope {
         // its agent saved and viewed in its own workspace or artifact store.
         // Nothing else on the machine.
         // A relative name is one the agent used in its own workspace.
-        const resolvedInput = path.resolve(runtime.workspaceRoot, requiredString(args.path, "path"));
-        let requestedPath: string;
-        try {
-          requestedPath = await fs.promises.realpath(resolvedInput);
-        } catch (error) {
-          const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-          if (code === "ENOENT" || code === "ENOTDIR") {
-            throw new AdeExpectedError("That picture is no longer on this computer.", "user");
-          }
-          throw error;
-        }
-        const roots = await Promise.all([
-          projectAttachmentsDir(runtime.projectRoot),
-          resolveAdeLayout(runtime.projectRoot).artifactsDir,
-          runtime.workspaceRoot,
-        ].map((root) => fs.promises.realpath(root).catch(() => null)));
-        const inside = roots.some((root) =>
-          root !== null && (requestedPath === root || requestedPath.startsWith(`${root}${path.sep}`)));
-        if (!inside) {
-          throw new Error("Personal chat image path is outside the attachment store and the chat's workspace.");
-        }
-        try {
-          result = await readImageFileAsDataUrl(requestedPath, { logger: runtime.logger });
-        } catch (error) {
-          const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-          if (code === "ENOENT" || code === "ENOTDIR") {
-            throw new AdeExpectedError("That picture is no longer on this computer.", "user");
-          }
-          throw error;
-        }
+        result = await readScopedImageDataUrl({
+          baseDir: runtime.workspaceRoot,
+          inputPath: requiredString(args.path, "path"),
+          allowedRoots: [
+            projectAttachmentsDir(runtime.projectRoot),
+            resolveAdeLayout(runtime.projectRoot).artifactsDir,
+            runtime.workspaceRoot,
+          ],
+          onOutsideRoot: () => new Error("Personal chat image path is outside the attachment store and the chat's workspace."),
+          onMissing: () => new AdeExpectedError("That picture is no longer on this computer.", "user"),
+          options: { logger: runtime.logger },
+        });
         break;
       }
       // The agent's own row reports. A personal chat's `ade chat activity`

@@ -250,7 +250,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // cover desktop IPC / older brains across RPC.
   new RegExp(String.raw`^Refusing to access ${PRODUCT_NAME_PATTERN} runtime paths$`),
   /(?:^|\bbots\.call(?: failed)?(?: \(code -?\d+\))?: )(?:no_session: )?This (?:scout|bot) has no chat yet\. Open it once to start one\.(?: Details: .*"code"\s*:\s*"no_session".*)?$/,
-  /(?:^|\bbots\.call(?: failed)?(?: \(code -?\d+\))?: )(?:not_found: )?That picture is no longer on this computer\.(?: Details: .*"code"\s*:\s*"not_found".*)?$/,
+  /(?:^|\b(?:bots|personalChats)\.call(?: failed)?(?: \(code -?\d+\))?: )(?:not_found: )?That picture is no longer on this computer\.(?: Details: .*"code"\s*:\s*"not_found".*)?$/,
 ];
 
 /**

@@ -538,7 +538,7 @@ export function ApplePlanComposer({
   error: string | null;
   onAnswer: (answers: Record<string, string>) => void;
   onDecline: () => void | Promise<boolean>;
-  /** Closes it with no answer, which is not a No. Absent: the X is the same as "Not now". */
+  /** Closes it with no answer, which is not a No. Absent: non-`where` cards fall back to "Not now", while `where` cards hide the X button rather than declining. */
   onClose?: () => void | Promise<boolean>;
   chatProvider?: string | null;
 }) {

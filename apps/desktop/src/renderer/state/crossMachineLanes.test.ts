@@ -679,7 +679,15 @@ describe("a chat after its ADE Cloud computer moved", () => {
     // Stale pre-mutation poll must not snap the ungrouped row back.
     expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toBeNull();
 
+    // Settled hold (`writing: false`) keeps the optimistic value over a stale poll
+    // and retires once an authoritative poll matches.
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), { writing: false });
+    expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toBeNull();
+    expect(reconcileCrossMachineOptimisticSessions(binding, [{ ...grouped, workGroup: null }])[0]?.workGroup).toBeNull();
+    expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toEqual(group);
+
     // Rollback on RPC failure restores confirmed group and releases pending hold.
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), { writing: true });
     patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", group]]), { clearPending: true });
     expect(useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions[0]?.workGroup).toEqual(group);
     expect(reconcileCrossMachineOptimisticSessions(binding, [{ ...grouped, workGroup: null }])[0]?.workGroup).toBeNull();

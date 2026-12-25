@@ -115,6 +115,34 @@ test("dashboard queries match the bounded instrumentation semantics", () => {
   assert.match(mauHogql, /distinct_id not like 'ade_user_%'/);
   assert.match(mauHogql, /'ade_work_session_completed'/);
   assert.match(mauHogql, /'ade_error'/);
+
+  // Internal PostHog events like `$anomaly_score` are allowed in HogQL filters
+  // (already validated above) but rejected as EventsNode series events.
+  assert.throws(
+    () => validateDashboardSpec({
+      version: 1,
+      tag: dashboardSpec.tag,
+      dashboards: [{
+        key: "bad",
+        name: "Bad",
+        description: "Bad",
+        insights: [{
+          key: "bad-series",
+          name: "Bad series",
+          description: "Bad",
+          query: {
+            kind: "InsightVizNode",
+            source: {
+              kind: "TrendsQuery",
+              filterTestAccounts: true,
+              series: [{ kind: "EventsNode", event: "$anomaly_score", name: "Anomaly" }],
+            },
+          },
+        }],
+      }],
+    }),
+    /\$anomaly_score/,
+  );
 });
 
 test("config requires HTTPS and a numeric project ID", () => {

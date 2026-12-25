@@ -11953,10 +11953,19 @@ const adeBridge = {
     deviceList: async (
       args: AppleDeviceListArgs = {},
       pin?: OpenProjectBinding | null,
-    ): Promise<AppleDeviceListResult> =>
-      callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
+    ): Promise<AppleDeviceListResult> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          installed: [],
+          lane: null,
+          owners: [],
+          laneId: args.laneId ?? null,
+        };
+      }
+      return callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
         ipcRenderer.invoke(IPC.iosSimulatorDeviceList, args),
-      ),
+      );
+    },
     deviceDelete: (
       args: AppleDeviceDeleteArgs = {},
       pin?: OpenProjectBinding | null,

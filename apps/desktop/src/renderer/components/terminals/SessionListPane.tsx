@@ -7,6 +7,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { BranchIcon, LaneIcon } from "../ui/vcsIcons";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { isTrackedAgentCliToolType, type LaneSummary, type OpenProjectBinding, type PrSummary, type TerminalSessionSummary } from "../../../shared/types";
+import { isHiddenFromWork } from "../../../shared/types/sessions";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { openLanePr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
 import { LanePrBadge } from "./LanePrBadge";
@@ -2406,7 +2407,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     let topLevelCount = 0;
     for (const session of fullList) {
       if (excluded.has(session.id)) {
-        if (sessionNeedsYou(canonicalInputFromSummary(session))) return false;
+        if (!isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session))) return false;
         continue;
       }
       topLevelCount += 1;
@@ -2964,7 +2965,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (workPinnedLaneIdSet.has(compositeLaneId) || workPinnedLaneIdSet.has(row.lane.id)) return null;
       if (row.sessions.length === 0) return null;
       const hasExcludedNeedsYou = fullRow.sessions.some(
-        (session) => excluded.has(session.id) && sessionNeedsYou(canonicalInputFromSummary(session)),
+        (session) => excluded.has(session.id) && !isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session)),
       );
       if (countUnexcluded(fullQuiet.active, excluded) > 0 || hasExcludedNeedsYou) {
         return foldBusyLanesActive && focus.folds && !hasExcludedNeedsYou ? "working" : null;
@@ -3951,8 +3952,15 @@ export const SessionListPane = React.memo(function SessionListPane({
           foreignRow.sessions,
           filingBucketsForForeignSessions(foreignRow.sessions),
         ).active.filter((session) => !foreignExcluded?.has(session.id));
+        const hasForeignExcludedNeedsYou = Boolean(
+          foreignExcluded?.size
+          && foreignRow.sessions.some(
+            (session) => foreignExcluded.has(session.id) && !isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session)),
+          ),
+        );
         if (
-          foreignRowHasLiveWork(
+          hasForeignExcludedNeedsYou
+          || foreignRowHasLiveWork(
             foreignRow,
             activeForeign,
             reconnectingMachineIds.includes(foreignRow.machineId),
@@ -4450,9 +4458,14 @@ export const SessionListPane = React.memo(function SessionListPane({
     // test (see `foreignLaneShelving`) — an offline machine's last-reported
     // running row collapses the group but keeps the lane in the inbox.
     const rowUpdating = updatingMachines.has(machineIdOfSlot(row.machineId));
+    const fullRow = foreignRowByCompositeId.get(compositeLaneId) ?? row;
     const fullExcluded = fullNesting.excludedTopLevelIds;
     const activeTopLevelForeign = fullQuiet.active.filter((session) => !fullExcluded.has(session.id));
-    const laneQuiet = !foreignRowHasLiveWork(row, activeTopLevelForeign, reconnectingMachineIds.includes(row.machineId) || rowUpdating);
+    const hasExcludedNeedsYou = fullRow.sessions.some(
+      (session) => fullExcluded.has(session.id) && !isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session)),
+    );
+    const laneQuiet = !hasExcludedNeedsYou
+      && !foreignRowHasLiveWork(row, activeTopLevelForeign, reconnectingMachineIds.includes(row.machineId) || rowUpdating);
     const laneOpenMarker = `lane-open:${compositeLaneId}`;
     const collapsed = laneQuiet
       ? !workCollapsedSectionIds.includes(laneOpenMarker)
@@ -6813,16 +6826,30 @@ export const SessionListPane = React.memo(function SessionListPane({
         onDissolve={(group) => {
           const allMatchingIds = new Set<string>([group.id]);
           const members: Array<{ sessionId: string; binding: OpenProjectBinding | null; currentGroup: SessionWorkGroup | null }> = [];
+          let unreachableCount = 0;
           for (const session of clockSessions) {
             if (!session.workGroup || !sameWorkGroup(session.workGroup, group)) continue;
             allMatchingIds.add(session.workGroup.id);
             const foreignRow = foreignRowBySessionId.get(session.id);
-            if (foreignRow && !foreignRow.binding) continue;
+            if (foreignRow && !foreignRow.binding) {
+              unreachableCount += 1;
+              continue;
+            }
             members.push({
               sessionId: session.id,
               binding: foreignRow ? foreignRow.binding ?? null : (allSessionBindingsById.get(session.id) ?? null),
               currentGroup: session.workGroup,
             });
+          }
+          if (unreachableCount > 0) {
+            showToast({
+              title: members.length === 0 ? "Could not ungroup workstream group" : "Some chats could not be ungrouped",
+              message: members.length === 0
+                ? "That computer is currently unreachable."
+                : "Chats on an unreachable computer were left in the group.",
+              tone: members.length === 0 ? "error" : "info",
+            });
+            if (members.length === 0) return;
           }
           const targets = bindingsOwningWorkGroup(group);
           void onDissolveWorkGroupSessions({
@@ -6842,16 +6869,30 @@ export const SessionListPane = React.memo(function SessionListPane({
           const matchTarget = previous ?? updated;
           const allMatchingIds = new Set<string>([updated.id]);
           const members: Array<{ sessionId: string; binding: OpenProjectBinding | null; currentGroup: SessionWorkGroup | null }> = [];
+          let unreachableCount = 0;
           for (const session of clockSessions) {
             if (!session.workGroup || !sameWorkGroup(session.workGroup, matchTarget)) continue;
             allMatchingIds.add(session.workGroup.id);
             const foreignRow = foreignRowBySessionId.get(session.id);
-            if (foreignRow && !foreignRow.binding) continue;
+            if (foreignRow && !foreignRow.binding) {
+              unreachableCount += 1;
+              continue;
+            }
             members.push({
               sessionId: session.id,
               binding: foreignRow ? foreignRow.binding ?? null : (allSessionBindingsById.get(session.id) ?? null),
               currentGroup: session.workGroup,
             });
+          }
+          if (unreachableCount > 0) {
+            showToast({
+              title: members.length === 0 ? "Could not update workstream group" : "Some chats could not be updated",
+              message: members.length === 0
+                ? "That computer is currently unreachable."
+                : "Chats on an unreachable computer were skipped.",
+              tone: members.length === 0 ? "error" : "info",
+            });
+            if (members.length === 0) return;
           }
           const targets = bindingsOwningWorkGroup(matchTarget);
           void onUpdateWorkGroupSessions({
