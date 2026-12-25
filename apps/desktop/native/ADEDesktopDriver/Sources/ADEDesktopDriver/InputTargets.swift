@@ -27,20 +27,21 @@ extension DriverRuntime {
     /// The element's window becomes its app's key window, unless another window
     /// must keep the keyboard.
     func makeKeyWindow(of record: ObservedElement, laneId: String) {
-        guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, laneId: laneId) else { return }
+        // One read: the window that loses the keyboard is the one that was asked about.
+        let key = accessibility.keyWindowId(pid: record.pid)
+        guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, from: key, laneId: laneId) else { return }
         backgroundInput.makeKeyWindow(
-            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame),
-            replacing: accessibility.keyWindowId(pid: record.pid)
+            BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame), replacing: key
         )
     }
 
-    /// Whether a lane can give the keyboard of an app to another window. In an
-    /// app that is in front, a person can be typing: in a window of their own, in
+    /// Whether a lane can move the keyboard of an app from its `key` window. In
+    /// an app that is in front, a person can be typing: in a window of their own, in
     /// a menu bar panel, on the desktop, or in the window of another lane. Nobody
     /// loses the keyboard when a window of this lane has it already.
-    func canMoveKeyboard(of pid: pid_t, laneId: String) -> Bool {
+    func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> CGWindowID?, laneId: String) -> Bool {
         guard isAppActive(pid) else { return true }
-        guard let key = accessibility.keyWindowId(pid: pid) else { return false }
+        guard let key = key() else { return false }
         return windows.listWindows(laneId: laneId).contains { $0.id == key }
     }
 

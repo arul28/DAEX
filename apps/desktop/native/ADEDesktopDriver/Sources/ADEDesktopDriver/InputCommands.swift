@@ -147,7 +147,8 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: canMoveKeyboard(of: record.pid, laneId: laneId) ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
+                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowId(pid: record.pid), laneId: laneId)
+                        ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
                     pointerWindow: { [self] in pointerWindow(laneId: laneId, at: $0) }
                 )
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
@@ -155,11 +156,16 @@ extension DriverRuntime {
                 // group: click where it is drawn instead. Its answer, or its
                 // refusal, is the truth about this click from here on.
                 // On a text field it would also take the keyboard that the
-                // click above left to a person. A lane that has the main
-                // display, as on a DAEX Cloud Mac, has no such person.
-                if ObservedElement.typedRoles.contains(record.role), !windows.isPrimaryDisplayLane(laneId),
-                   !canMoveKeyboard(of: record.pid, laneId: laneId) {
-                    throw Self.keyboardRefusal(pid: record.pid)
+                // click above left to another lane or to a person. When this
+                // lane has the main display, as on a DAEX Cloud Mac, only
+                // another lane can lose it.
+                if ObservedElement.typedRoles.contains(record.role) {
+                    let key = accessibility.keyWindowId(pid: record.pid)
+                    let owner = key.flatMap { windows.ownership.owner(ofWindow: Int($0)) }
+                    if owner.map({ $0 != laneId }) ?? !windows.isPrimaryDisplayLane(laneId),
+                       !canMoveKeyboard(of: record.pid, from: key, laneId: laneId) {
+                        throw Self.keyboardRefusal(pid: record.pid)
+                    }
                 }
                 return try backgroundCommand(laneId: laneId, command: "click", payload: payload)
             }
