@@ -3504,6 +3504,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     seedComputer(harness);
     provide(harness);
     const secret = Buffer.from("clerk-webhook-secret-for-this-test");
+    clock = dayStart + 11 * HOUR;
     for (let index = 0; index < signups; index += 1) {
       const body = JSON.stringify({ type: "user.created", data: { id: `user_burst_${index}`, created_at: dayStart + 10 * HOUR + index * 10 * 60_000 }, event_attributes: { http_request: { client_ip: "203.0.113.9", user_agent: "x" } } });
       const timestamp = String(Math.floor(Date.now() / 1000));

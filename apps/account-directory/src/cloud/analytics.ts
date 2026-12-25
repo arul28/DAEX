@@ -1,5 +1,6 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
 import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
 import { logCloud, type CloudEnv } from "./store";
@@ -579,8 +580,10 @@ export function captureCloudSafety(
 ): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
+  // A deleted account's key is no person: its event counts for nobody.
+  const person = userId && isDeletedAccountKey(userId) ? null : userId;
   hold(waitUntil, (async () => {
-    await sendAccountEvent(env, userId, {
+    await sendAccountEvent(env, person, {
       event: "ade_cloud_safety",
       uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
@@ -590,7 +593,7 @@ export function captureCloudSafety(
         ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
         ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
         ...(extra?.operation ? { operation: extra.operation } : {}),
-        ...(userId ? {} : { $process_person_profile: false }),
+        ...(person ? {} : { $process_person_profile: false }),
         $geoip_disable: true,
       },
     });

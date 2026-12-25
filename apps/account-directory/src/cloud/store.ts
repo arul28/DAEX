@@ -2576,10 +2576,11 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
     account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
   } else {
     const period = freePeriodFor(now);
+    // A sign-in token works for up to an hour after the account's deletion: a row first made then is a deleted account's.
     await env.DB.prepare(`
-      insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
-      values (?, 'free', ?, ?, ?, ?, ?)
-    `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now, now).run();
+      insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at, deleted_at)
+      values (?1, 'free', ?2, ?3, ?4, ?5, ?5, (select deleted_at from account_erasures where user_id = ?1))
+    `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now).run();
     const [retryAccountRes, retryUpstreamRes] = await env.DB.batch([
       env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
       env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
@@ -3283,8 +3284,9 @@ export async function applyCloudCompChange(
 }
 
 
-export function unverifiedSql() {
-  return `deleted_at is null and not ${PAID_RULES_SQL} and free_card_unlocked_at is null
+/** SQL that is true for a Free account with neither GitHub nor a card. `deletedToo`: a deleted one as well, for a limit on what its sign-in token may still do. */
+export function unverifiedSql(deletedToo = false) {
+  return `${deletedToo ? "" : "deleted_at is null and "}not ${PAID_RULES_SQL} and free_card_unlocked_at is null
     and stripe_subscription_id is null and free_github_exempt = 0
     and not exists (select 1 from cloud_free_github_claims g where g.user_id = cloud_accounts.user_id)`;
 }
