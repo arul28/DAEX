@@ -62,6 +62,7 @@ import {
   type CloudBotLaunchFacts,
   type CloudRunnerLaunchFacts,
   type CloudComputerOs,
+  type CloudInstance,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_HOME_ENV,
   CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING,
@@ -90,6 +91,7 @@ import { freePlanGithubOf } from "./freePlanGithub";
 import { FILE_ID, handleGetFile, handlePutFile, r2KeyOf, r2PrefixOf } from "./launchFiles";
 import { LAUNCH_AGENT_STAGE, launchComputerInUse } from "./launchComputerUse";
 import {
+  adoptedLaunchSnapshotSql,
   boughtPlanIdOf,
   LAUNCH_COMPUTER_DELETED,
   LEGACY_LAUNCH_COMPUTER_DELETED,
@@ -227,8 +229,8 @@ export type LaunchRouteDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: (userId: string, provider: CloudProvider, extras: CreateComputerExtras) => Promise<CreateComputerOutcome>;
-  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. Returns the adopted instance id, if any. */
-  adoptMakingLaunch?: (launchId: string) => Promise<string | null>;
+  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. Returns the adopted instance, if any. */
+  adoptMakingLaunch?: (launchId: string) => Promise<Pick<CloudInstance, "id" | "metadata" | "os"> | null>;
   /**
    * C4 on the server: refuses a start for a repository a new computer couldn't
    * clone (`serverGitCheck`). Left out, nothing is checked (an automation's run
@@ -1164,7 +1166,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   }
   const claim = () => env.DB.prepare(`
     update cloud_launches set state = 'retrying', join_expires_at = null, join_used_at = null, join_rejoins = 0,
-      join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, updated_at = ?, expires_at = ?
+      join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, snapshot_info_json = null, updated_at = ?, expires_at = ?
     where launch_id = ? and user_id = ? and updated_at = ? and state = ? and (? or computer_used_at is ?)
   `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state, keep ? 1 : 0, row.computer_used_at ?? null).run();
   let claimed: Awaited<ReturnType<typeof claim>>;
@@ -1538,11 +1540,15 @@ export async function startServerLaunch(
   });
   if (outcome.kind === "replayed") {
     // An earlier start made this computer, with the code worked out from the same salt.
+    const replaySnapshotInfo: CloudLaunchSnapshotInfo | null = snapshotsEligible
+      ? snapshotInfoFor(outcome.instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1")
+      : null;
     await env.DB.prepare(`
       update cloud_launches set instance_id = coalesce(instance_id, ?), join_expires_at = coalesce(join_expires_at, ?),
+        snapshot_info_json = coalesce(snapshot_info_json, ?),
         state = case when state = 'making' then 'joining' else state end, updated_at = ?
       where launch_id = ?
-    `).bind(outcome.instance.id, joinExpiresAt, now, launchId).run();
+    `).bind(outcome.instance.id, joinExpiresAt, replaySnapshotInfo ? JSON.stringify(replaySnapshotInfo) : null, now, launchId).run();
   } else if (outcome.kind !== "made") {
     // Refused (hours, computers, disk): nothing was made, and the launch goes
     // back to what it was (a draft keeps its files), so the same start can be
@@ -3200,10 +3206,11 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
     if (request.method === "GET") {
       let current = row;
       if (current.state === "making" && !current.instance_id && deps.now - current.updated_at >= 10_000 && deps.adoptMakingLaunch) {
-        const adoptedInstanceId = await deps.adoptMakingLaunch(current.launch_id);
-        if (adoptedInstanceId) {
+        const adoptedInstance = await deps.adoptMakingLaunch(current.launch_id);
+        if (adoptedInstance) {
           // `lostStartLinkStatement` links `chat`/`lane` launches inside the adoption batch;
-          // also link `machine`/`bot` launches that hit an upstream create timeout.
+          // also link `machine`/`bot` launches (and any previously adopted row) that hit an upstream create timeout.
+          const snapshot = adoptedLaunchSnapshotSql(env, adoptedInstance);
           await env.DB.prepare(`
             update cloud_launches
                set instance_id = coalesce(instance_id, ?),
@@ -3214,14 +3221,16 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
                        else ?
                      end
                    ),
+                   snapshot_info_json = ${snapshot.sql},
                    state = case when state = 'making' then 'joining' else state end,
                    updated_at = ?
              where launch_id = ? and state = 'making' and instance_id is null
           `).bind(
-            adoptedInstanceId,
-            adoptedInstanceId,
+            adoptedInstance.id,
+            adoptedInstance.id,
             deps.now + CLOUD_LAUNCH_JOIN_TTL_MS + MAC_QUEUE_JOIN_GRACE_MS,
             deps.now + CLOUD_LAUNCH_JOIN_TTL_MS,
+            ...snapshot.binds,
             deps.now,
             current.launch_id,
           ).run();

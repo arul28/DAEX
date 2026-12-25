@@ -6,6 +6,7 @@ import type { GravityEnv } from "./gravity";
 import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessages";
 import { runLinearRenewalCron } from "./linearRenewal";
 import { captureCloudDay, type CloudWaitUntil } from "./analytics";
+import { captureAdoptedComputerAction, type AdoptedComputerRow } from "./adoptedActionAnalytics";
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
@@ -191,6 +192,7 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
 
   const byId = new Map(instances.map((instance) => [instance.id, instance]));
   const pendingStatements: D1PreparedStatement[] = [];
+  const pendingAdoptions: Array<{ at: number; row: AdoptedComputerRow; instance: CloudInstance }> = [];
   const pendingDeletes: string[] = [];
   const live: TickComputer[] = [];
   // Accounts whose disk the provider just confirmed (a lost create or copy adopted, a lost grow settled): today's disk row follows.
@@ -198,13 +200,20 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   const taken = new Set(computers.filter((computer) => !isPendingId(computer.instance_id)).map((computer) => computer.instance_id));
   for (const computer of computers) {
     if (isPendingId(computer.instance_id)) {
-      adoptPending(env, computer, instances, taken, now, pendingStatements, pendingDeletes, live);
+      adoptPending(env, computer, instances, taken, now, pendingStatements, pendingAdoptions, pendingDeletes, live);
       if (!isPendingId(computer.instance_id)) diskConfirmed.set(computer.user_id, true);
     } else {
       live.push(computer);
     }
   }
-  if (pendingStatements.length) await env.DB.batch([...pendingStatements, ...await diskDayStatements(env, diskConfirmed, now)]);
+  if (pendingStatements.length) {
+    const pendingResults = await env.DB.batch([...pendingStatements, ...await diskDayStatements(env, diskConfirmed, now)]);
+    for (const adoption of pendingAdoptions) {
+      if (pendingResults[adoption.at]?.meta.changes === 1) {
+        await captureAdoptedComputerAction(env, waitUntil, { row: adoption.row, instance: adoption.instance, now });
+      }
+    }
+  }
   diskConfirmed.clear();
   if (pendingDeletes.length) {
     await env.DB.batch(pendingDeletes.flatMap((id) => [
@@ -320,6 +329,7 @@ function adoptPending(
   taken: Set<string>,
   now: number,
   statements: D1PreparedStatement[],
+  adoptions: Array<{ at: number; row: AdoptedComputerRow; instance: CloudInstance }>,
   deletes: string[],
   live: TickComputer[],
 ): void {
@@ -332,6 +342,19 @@ function adoptPending(
   if (instance) {
     taken.add(instance.id);
     const machineKey = instance.metadata.ade_machine_key ?? null;
+    adoptions.push({
+      at: statements.length,
+      row: {
+        user_id: computer.user_id,
+        request_id: computer.request_id,
+        type: computer.type,
+        cpu: computer.cpu,
+        memory_gb: computer.memory_gb,
+        moving_from: computer.moving_from,
+        created_at: computer.created_at,
+      },
+      instance,
+    });
     statements.push(...adoptionStatements(env, { pendingId: computer.instance_id, instance, machineKey, now, reason: "adopted_by_tick" }));
     computer.instance_id = instance.id;
     computer.machine_key = machineKey ?? computer.machine_key;

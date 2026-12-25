@@ -3696,6 +3696,11 @@ export type CloudLaunchSnapshotInfo = {
   buildQueued: boolean;
 };
 
+/** Pure launch snapshot status metadata for eligible Linux chat/lane launches. */
+export function snapshotInfoFor(used: boolean): CloudLaunchSnapshotInfo {
+  return { used, eligible: true, buildQueued: !used };
+}
+
 /** True ONLY on a cold eligible first launch (never on a warm snapshot-born launch). */
 export function shouldShowFirstLaunchSnapshotNotice(snapshot: CloudLaunchSnapshotInfo | null | undefined): boolean {
   return Boolean(snapshot && !snapshot.used && snapshot.eligible && snapshot.buildQueued);

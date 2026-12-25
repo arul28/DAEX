@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -1672,6 +1672,8 @@ export function adoptionStatements(
   const { pendingId, instance, machineKey, now, reason } = args;
   // A reservation made before the row kept lane facts gets them from the instance.
   const lane = laneFactsOf(instance.metadata);
+  const usedSnapshot = instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1";
+  const snapshotName = usedSnapshot ? instance.template?.split("@")[0]?.trim() || "" : "";
   return [
     env.DB.prepare(`
       update cloud_computers set instance_id = ?, machine_key = coalesce(?, machine_key), status = ?, status_changed_at = ?,
@@ -1719,8 +1721,54 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    lostStartLinkStatement(env, instance.id, now, instance.os === "mac"),
+    ...(snapshotName
+      ? [env.DB.prepare(`
+          update cloud_repo_snapshots set last_used_at = ?, updated_at = ?
+          where snapshot_name = ?
+            and user_id in (select user_id from cloud_computers where instance_id = ? and deleted_at is null)
+        `).bind(now, now, snapshotName, instance.id)]
+      : []),
+    lostStartLinkStatement(env, instance, now),
   ];
+}
+
+/**
+ * SQL fragment + binds computing `snapshot_info_json` when linking an adopted
+ * computer to its `cloud_launches` row. Matches `startServerLaunch`'s
+ * eligibility rule (`chat`/`lane`, non-Mac `default`/`vm`, snapshots enabled)
+ * so 524/replay/tick/list adoptions still queue warm snapshot builds when done.
+ */
+export function adoptedLaunchSnapshotSql(
+  env: Pick<CloudEnv, "CLOUD_REPO_SNAPSHOTS_DISABLED">,
+  instance: Pick<CloudInstance, "id" | "metadata" | "os">,
+): { sql: string; binds: unknown[] } {
+  const snapshotsEnvEnabled = env.CLOUD_REPO_SNAPSHOTS_DISABLED?.trim() !== "1" ? 1 : 0;
+  const isMac = instance.os === "mac" ? 1 : 0;
+  const usedSnapshot = instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1";
+  return {
+    sql: `coalesce(
+      snapshot_info_json,
+      case
+        when state = 'making'
+          and kind in ('chat', 'lane')
+          and ? = 1
+          and ? = 0
+          and exists (
+            select 1 from cloud_computers c
+            where c.instance_id = ? and c.deleted_at is null
+              and c.type in ('default', 'vm')
+              and coalesce(c.os, 'linux') <> 'mac'
+          )
+          and not exists (
+            select 1 from cloud_settings
+            where key = 'repo_snapshots' and lower(trim(value)) = 'off'
+          )
+        then ?
+        else null
+      end
+    )`,
+    binds: [snapshotsEnvEnabled, isMac, instance.id, JSON.stringify(snapshotInfoFor(usedSnapshot))],
+  };
 }
 
 /**
@@ -1737,9 +1785,11 @@ export function adoptionStatements(
  * (`failUnjoinedLaunches`). A create that answered links its own launch after
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
-function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, isMac = false): D1PreparedStatement {
+function lostStartLinkStatement(env: CloudEnv, instance: Pick<CloudInstance, "id" | "metadata" | "os">, now: number): D1PreparedStatement {
   const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
   const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
+  const isMac = instance.os === "mac";
+  const snapshot = adoptedLaunchSnapshotSql(env, instance);
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
       join_expires_at = case
@@ -1749,11 +1799,12 @@ function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, 
         end
         else join_expires_at
       end,
+      snapshot_info_json = ${snapshot.sql},
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
     where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner', 'bot')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
+  `).bind(instance.id, isMac ? 1 : 0, instance.id, macExpiresAt, linuxExpiresAt, ...snapshot.binds, now, instance.id);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {

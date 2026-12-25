@@ -5,6 +5,7 @@ import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,
   SNAPSHOT_REFRESH_COMMIT_DRIFT,
+  snapshotInfoFor,
   type CloudLaunchSnapshotInfo,
   type CloudRepoSnapshot,
   type CloudRepoSnapshotDeleteResult,
@@ -131,10 +132,7 @@ export async function repoSnapshotsEnabled(env: CloudEnv): Promise<boolean> {
   }
 }
 
-/** Pure launch snapshot status metadata for eligible Linux chat/lane launches. */
-export function snapshotInfoFor(used: boolean): CloudLaunchSnapshotInfo {
-  return { used, eligible: true, buildQueued: !used };
-}
+export { snapshotInfoFor };
 
 /**
  * Generates an opaque, valid Agent 37 workspace template name (`ade-rs-<24 hex>`).
