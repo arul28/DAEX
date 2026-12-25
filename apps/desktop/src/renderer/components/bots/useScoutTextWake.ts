@@ -21,11 +21,13 @@ const OPEN_GRACE_MS = 5_000;
 
 type TextWake = { botId: BotId; sinceMs: number };
 
-/** When the text that is new in `next` came, or null. The text that turned texting on is not one: the scout never gets it. */
+/** When the text that is new in `next` came, or null. */
 function newTextAt(before: CloudScoutTexts | null, next: CloudScoutTexts, botId: BotId, now: number): number | null {
   if (next.state !== "on" || next.botId !== botId || !next.lastTextAt) return null;
   if (!before) return now - next.lastTextAt < FRESH_TEXT_MS ? next.lastTextAt : null;
-  return before.state === "on" && next.lastTextAt > (before.lastTextAt ?? 0) ? next.lastTextAt : null;
+  // Texting that was just turned on, or moved here, brought no text to this scout.
+  if (before.state !== "on" || before.botId !== botId) return null;
+  return next.lastTextAt > (before.lastTextAt ?? 0) ? next.lastTextAt : null;
 }
 
 /**
@@ -34,9 +36,11 @@ function newTextAt(before: CloudScoutTexts | null, next: CloudScoutTexts, botId:
  * resting scout reads when it was last texted. Answers the chat's line meanwhile,
  * or null when no text is on its way in.
  */
-export function useScoutTextWake({ botId, home, chat, chatFailed, signedOut, turnActive }: {
+export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, signedOut, turnActive }: {
   botId: BotId;
   home: BotHomeView;
+  /** Its chat is on screen, not its settings or a folded window. */
+  chatShown: boolean;
   /** Its chat as its live home opened it, or null until then. */
   chat: AgentChatSessionSummary | null;
   chatFailed: boolean;
@@ -47,7 +51,7 @@ export function useScoutTextWake({ botId, home, chat, chatFailed, signedOut, tur
 }): ScoutStart | null {
   const pageShown = useProjectPageShown();
   const visible = useDocumentVisible();
-  const reads = pageShown && visible && home.resting && home.machineKey !== null && !signedOut;
+  const reads = pageShown && visible && chatShown && home.resting && home.machineKey !== null && !signedOut;
   const [wake, setWake] = useState<TextWake | null>(null);
   useEffect(() => {
     if (!reads) return undefined;
@@ -77,7 +81,7 @@ export function useScoutTextWake({ botId, home, chat, chatFailed, signedOut, tur
 
   // It can have answered before its chat opened here.
   const answered = wake !== null && chat !== null && chat.status !== "active" && Date.parse(chat.lastActivityAt) > wake.sinceMs;
-  const over = turnActive || answered;
+  const over = turnActive || answered || signedOut;
   const opened = chat !== null || chatFailed;
   useEffect(() => {
     if (!wake) return undefined;

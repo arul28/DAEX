@@ -225,12 +225,15 @@ function problemOf(row: Row, now: number): { problem?: CloudScoutTextsProblem } 
   return { problem: { kind: row.problem, at } };
 }
 
+/** When the person last texted this scout: not the text that turned texting on, nor one to the scout before a switch. */
+const lastTextTo = (row: Row): number | null => (row.last_text_at && row.last_text_at > Math.max(row.turned_on_at ?? 0, row.set_up_at ?? 0) ? row.last_text_at : null);
+
 async function stateOf(env: CloudEnv, userId: string, now: number, row: Row | null, waitUntil?: CloudWaitUntil): Promise<CloudScoutTexts> {
   if (!offeredTo(env, userId)) return { state: "hidden" };
   const problem = row ? problemOf(row, now) : {};
   if (row && row.bot_id && row.number && row.phone_last4) {
     if (row.state === "on") {
-      return { state: "on", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number), lastTextAt: row.last_text_at, ...problem };
+      return { state: "on", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number), lastTextAt: lastTextTo(row), ...problem };
     }
     if (row.state === "pending" && row.code && (row.code_expires_at ?? 0) > now) {
       return { state: "pending", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number, firstTextOf(row.code)), ...problem };

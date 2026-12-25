@@ -284,14 +284,11 @@ struct BotScreen: View {
           setPhase: { phase = $0 }
         )
       }
-      .activeSceneTask(id: textWakeKey(view)) {
-        guard fixture == nil, view.kind == .cloud, let fleetKey = view.fleetKey else { return }
-        guard view.live else {
-          await syncService.watchScoutTextWake(botId: bot.id, fleetKey: fleetKey)
-          return
-        }
-        if state.openedHome == fleetKey, case .chat(let summary) = phase {
-          syncService.scoutTextWakeOpened(fleetKey: fleetKey, chat: summary)
+      .activeTabTask(id: textWakeKey(view), inForegroundOnly: true) { key in
+        if !key.live {
+          await syncService.watchScoutTextWake(botId: key.botId, fleetKey: key.fleetKey)
+        } else if key.opened, case .chat(let summary) = phase {
+          syncService.scoutTextWakeOpened(botId: key.botId, chat: summary)
         }
       }
       .task(id: bot.status?.lastReplySeq ?? -1) {
@@ -306,7 +303,7 @@ struct BotScreen: View {
         if state.header != next { state.header = next }
       }
       .onChange(of: live.turnActive) { wasActive, active in
-        if active, view.live, let fleetKey = view.fleetKey { syncService.endScoutTextWake(fleetKey: fleetKey) }
+        if active, view.live { syncService.endScoutTextWake(of: bot.id) }
         // The header plays `done` or `failed` once when a turn ends.
         guard wasActive, !active else { return }
         headerClip = live.lastTurnFailed ? .failed : .done
@@ -314,8 +311,18 @@ struct BotScreen: View {
       }
   }
 
-  private func textWakeKey(_ view: BotHomeView) -> String {
-    "\(botId)|\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(state.openedHome ?? "")"
+  /// What the page follows a text's wake by (`watchScoutTextWake`).
+  private struct TextWakeKey: Equatable {
+    let botId: String
+    let fleetKey: String
+    let live: Bool
+    /// Its live home opened the chat.
+    let opened: Bool
+  }
+
+  private func textWakeKey(_ view: BotHomeView) -> TextWakeKey? {
+    guard fixture == nil, view.kind == .cloud, let fleetKey = syncService.botChatFleetKey(view) else { return nil }
+    return TextWakeKey(botId: botId, fleetKey: fleetKey, live: view.live, opened: state.openedHome == view.fleetKey)
   }
 
   // MARK: Tools
@@ -466,6 +473,8 @@ struct BotScreen: View {
         await ensure(bot, fleetKey: fleetKey)
         return
       }
+      // It works on without this phone (a text can wake it): opened again on the way back.
+      state.openedHome = nil
       let heldList = store.heldFirstMessages(for: bot.id)
       if !heldList.isEmpty {
         if heldList.first?.failureMessage != nil {
@@ -581,6 +590,7 @@ struct BotScreen: View {
       // A chat already on screen stays: it is readable, and a send says why it
       // can't go.
       guard !Task.isCancelled else { return }
+      syncService.endScoutTextWake(of: bot.id, after: SyncService.textWakeOpenGrace)
       if store.hasHeldFirstMessage(for: bot.id) {
         store.noteFirstMessageFailure(error.localizedDescription, for: bot.id)
         phase = .firstMessage

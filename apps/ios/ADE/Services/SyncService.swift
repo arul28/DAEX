@@ -6539,11 +6539,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Why the last wake of an ADE Cloud computer failed, by fleet key. The
   /// screen that opened its work says so; a new wake or a live link clears it.
   @Published private(set) var cloudWakeFailures: [String: String] = [:]
-  /// A scout's DAEX Cloud computer that a text from the person's phone wakes,
-  /// by fleet key, and when the text came (`watchScoutTextWake`).
-  @Published var scoutTextWakes: [String: Date] = [:]
-  /// Ends each of those marks when its wake never comes up.
-  var scoutTextWakeEnds: [String: Task<Void, Never>] = [:]
+  /// The scout whose DAEX Cloud computer a text from the person's phone wakes
+  /// now (`watchScoutTextWake`). One at most: a person texts one scout.
+  @Published var scoutTextWake: ScoutTextWake?
+  /// Ends that mark when the wake never comes up.
+  var scoutTextWakeEnd: Task<Void, Never>?
   /// Moves on each account change, so a wake answer that arrives after it is dropped.
   private var cloudWakeAccountEpoch: UInt64 = 0
   #if DEBUG
@@ -40332,7 +40332,7 @@ extension SyncService {
     // own wake and does not take the old mark for a wake on its way.
     wakingCloudMachineKeys = []
     cloudWakeWaiters = [:]
-    for fleetKey in Array(scoutTextWakes.keys) { endScoutTextWake(fleetKey: fleetKey) }
+    endScoutTextWake()
   }
 
   /// One open that waited on a waking ADE Cloud computer is done.

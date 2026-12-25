@@ -473,6 +473,7 @@ function BotPageBody({
   const textWake = useScoutTextWake({
     botId,
     home,
+    chatShown: !settings && frame?.size !== "bar",
     chat: home.live ? liveSummary : null,
     chatFailed: error !== null,
     signedOut: Boolean(signedOutId),
