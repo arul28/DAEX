@@ -937,6 +937,8 @@ describe("ProjectRegistry", () => {
       }) as typeof fs.readFileSync);
       try {
         new ProjectRegistry(layout).list();
+        // Opening the project writes the list; the old id has to outlive that.
+        new ProjectRegistry(layout).touch(deriveProjectId(project));
         // A move that can't store the old id leaves the list as it was, to be tried again.
         expect(() => new ProjectRegistry(layout).relocate([project], moved)).toThrow("EBUSY");
         expect(new ProjectRegistry(layout).list().map((record) => record.rootPath)).toEqual([project]);

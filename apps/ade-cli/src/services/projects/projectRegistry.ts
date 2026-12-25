@@ -1446,10 +1446,11 @@ export class ProjectRegistry {
    * the id every window and phone holds. Each finding is reported once per
    * process (`projectRegistryJournal.ts`), and a changed id only once its
    * alias is stored, so the report says whether the old id still works.
+   * Returns the changes whose alias could not be stored, for a write that follows.
    */
-  private noteReadFindings(read: { file: ProjectRegistryFile; changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): void {
+  private noteReadFindings(read: { file: ProjectRegistryFile; changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): readonly ChangedProjectId[] {
     if (read.dropped.length > 0) reportDroppedRecords(read.dropped, this.layout.projectsPath);
-    if (read.changedIds.length === 0) return;
+    if (read.changedIds.length === 0) return [];
     const failures = new Map<ChangedProjectId, string>();
     // Decided before anything is written: an id a listed project has now is
     // that project's, and one that two folders were stored under names neither.
@@ -1478,6 +1479,7 @@ export class ProjectRegistry {
     // Until the next write stores the new ids, every read finds the same
     // changes; skip the lock when the aliases already say so.
     let settled: readonly ChangedProjectId[] = read.changedIds;
+    let unsaved: readonly ChangedProjectId[] = [];
     const aliases = this.readAliases();
     if (!carried.every((change) => isAliased(aliases, change))) {
       try {
@@ -1485,6 +1487,7 @@ export class ProjectRegistry {
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? null;
         forwardLogToSentry("warn", "project_registry.alias_write_failed", { code, error });
+        unsaved = carried;
         // Another program has the file for a moment: the next read finds the
         // same changes and stores them, so there is no outcome to report yet.
         if (code === "EBUSY" || isWindowsTransientLockError(error)) {
@@ -1496,6 +1499,7 @@ export class ProjectRegistry {
       settled.map((change) => ({ ...change, failure: failures.get(change) ?? null })),
       this.layout.projectsPath,
     );
+    return unsaved;
   }
 
   /**
@@ -1572,10 +1576,16 @@ export class ProjectRegistry {
   ): T {
     return this.withRegistryLock(op, (lockWaitMs) => {
       const read = this.readFromDisk();
-      this.noteReadFindings(read);
+      const unsaved = this.noteReadFindings(read);
       const { file, result } = change(cloneRegistryFile(read.file));
       if (file) {
-        this.write(file);
+        // The stored id is all that is left to make a missing alias from, so
+        // it stays in the list until a later read has stored the alias.
+        const storedIds = new Map(unsaved.map((entry) => [entry.projectId, entry.storedId]));
+        this.write({
+          ...file,
+          projects: file.projects.map((record) => ({ ...record, projectId: storedIds.get(record.projectId) ?? record.projectId })),
+        });
         try {
           journalRegistryWrite({ journalPath: this.journalPath(), op, detail, before: read.file.projects, after: file.projects, lockWaitMs });
         } catch {
