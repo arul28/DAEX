@@ -139,7 +139,8 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
   const machineSources = useMemo<HistoryMachineSource[]>(
     () => routableMachines(allMachineLanes.machines).map((machine) => ({
       machineId: machine.machineId,
-      machineName: machine.machineName,
+      // Two checkouts of one computer are two sources: the folder tells them apart.
+      machineName: machine.checkoutLabel,
       pin: machine.pin,
       online: machine.online,
       isThisMachine: machine.isThisMachine,
@@ -207,7 +208,7 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
   const commitPin = active ? liveCommitPin : (parkedCommitPinRef.current ?? liveCommitPin);
   const focusLaneReadable = commitPin != null;
   const focusRemoteMachineName = focusLaneMachineId
-    ? laneRouter.machine(focusLaneMachineId)?.machineName ?? "another machine"
+    ? laneRouter.machine(focusLaneMachineId)?.checkoutLabel ?? "another machine"
     : null;
 
   // Opened with no lane in the URL (the footer History button), History shows

@@ -77,6 +77,12 @@ export type LaneMachine = {
   machineId: string;
   /** Absolute machine name; never the word "remote". */
   machineName: string;
+  /**
+   * `machineName`, and the folder too on a computer that holds more than one
+   * checkout (`This computer · sandbox/repo`). A list or a heading that names
+   * one checkout shows this; one that names computers shows `machineName`.
+   */
+  checkoutLabel: string;
   online: boolean;
   /** The physical Mac this app runs on. */
   isThisMachine: boolean;
@@ -209,6 +215,37 @@ export function personMachineId(machine: Pick<LaneMachine, "machineId" | "isAdeC
 /** How many machines a person sees among these (`personMachineId`): all of ADE Cloud counts once. */
 export function personMachineCount(machines: readonly Pick<LaneMachine, "machineId" | "isAdeCloud">[]): number {
   return new Set(machines.map(personMachineId)).size;
+}
+
+/**
+ * What a list grouped by checkout calls each group, by `machineId`: the
+ * computer's name, and for a computer that lists more than one checkout also
+ * the folder (`This computer · sandbox/repo`), with as many path parts as it
+ * takes to tell the folders apart. ADE Cloud computers are one group already.
+ */
+function checkoutGroupNames(
+  machines: readonly Pick<LaneMachine, "machineId" | "machineName" | "isAdeCloud" | "binding">[],
+): Map<string, string> {
+  const names = new Map(machines.map((machine) => [machine.machineId, machine.machineName]));
+  const byComputer = new Map<string, Array<{ machineId: string; machineName: string; parts: string[] }>>();
+  for (const { machineId, machineName, isAdeCloud, binding } of machines) {
+    if (isAdeCloud || !binding) continue;
+    const parts = binding.rootPath.split(/[\\/]+/).filter(Boolean);
+    const computer = machineIdOfSlot(machineId);
+    byComputer.set(computer, [...(byComputer.get(computer) ?? []), { machineId, machineName, parts }]);
+  }
+  for (const checkouts of byComputer.values()) {
+    if (checkouts.length < 2) continue;
+    const longest = Math.max(...checkouts.map(({ parts }) => parts.length));
+    const tails = (count: number) => checkouts.map(({ parts }) => parts.slice(-count).join("/"));
+    let count = 1;
+    while (count < longest && new Set(tails(count)).size < checkouts.length) count += 1;
+    tails(count).forEach((tail, index) => {
+      const { machineId, machineName } = checkouts[index]!;
+      if (tail) names.set(machineId, `${machineName} · ${tail}`);
+    });
+  }
+  return names;
 }
 
 /**
@@ -556,6 +593,7 @@ export function buildAllMachineLanes(input: {
   const activeMachine: LaneMachine = {
     machineId: active.machineId,
     machineName: activeIsCloud ? ADE_CLOUD_NAME : active.machineName,
+    checkoutLabel: "",
     // A local binding is reachable by definition. A remote one follows its
     // union slice; before the first read, the connection snapshot; before
     // that, reachable (the tab would not be bound to it otherwise).
@@ -610,6 +648,7 @@ export function buildAllMachineLanes(input: {
     const machine: LaneMachine = {
       machineId: entry.machineId,
       machineName: cloud ? ADE_CLOUD_NAME : fallbackName,
+      checkoutLabel: "",
       online: entry.online,
       isThisMachine,
       isActiveBinding: false,
@@ -643,9 +682,11 @@ export function buildAllMachineLanes(input: {
 
   const machinesWithoutRepo: LaneMachine[] = [];
   if (input.connections || input.thisMachineDeviceId !== undefined) {
-    const listed = new Set(machines.map((machine) => machine.machineId));
+    // A computer whose only listed checkout is a second one still holds the repository.
+    const listed = new Set(machines.map((machine) => machineIdOfSlot(machine.machineId)));
     const noRepo = (overrides: Pick<LaneMachine, "machineId" | "machineName" | "online" | "isThisMachine" | "deviceId" | "hostname" | "version" | "brainVersion" | "machineScope" | "machineScopeDomains" | "isAdeCloud">): LaneMachine => ({
       ...overrides,
+      checkoutLabel: "",
       isActiveBinding: false,
       binding: null,
       pin: null,
@@ -704,18 +745,19 @@ export function buildAllMachineLanes(input: {
     hostname: machine.hostname,
     deviceId: machine.deviceId,
   })));
-  const distinctLabelOf = (machine: LaneMachine) => shown.get(machineIdOfSlot(machine.machineId));
-  const renamed = (machine: LaneMachine) => {
-    const name = distinctLabelOf(machine);
-    return name != null && name !== machine.machineName;
+  // Every row gets its two names here: the computer's, and the checkout's.
+  const named = <T extends LaneMachine>(machine: T): T => ({
+    ...machine,
+    machineName: shown.get(machineIdOfSlot(machine.machineId)) ?? machine.machineName,
+  });
+  const checkoutLabels = checkoutGroupNames(machines.map(named));
+  const labelled = <T extends LaneMachine>(row: T): T => {
+    const machine = named(row);
+    return { ...machine, checkoutLabel: checkoutLabels.get(machine.machineId) ?? machine.machineName };
   };
-  const relabel = <T extends LaneMachine>(machine: T): T =>
-    renamed(machine) ? { ...machine, machineName: distinctLabelOf(machine)! } : machine;
-  if (machines.some(renamed) || machinesWithoutRepo.some(renamed)) {
-    machines.splice(0, machines.length, ...machines.map(relabel));
-    machinesWithoutRepo.splice(0, machinesWithoutRepo.length, ...machinesWithoutRepo.map(relabel));
-    lanes.splice(0, lanes.length, ...lanes.map(relabel));
-  }
+  machines.splice(0, machines.length, ...machines.map(labelled));
+  machinesWithoutRepo.splice(0, machinesWithoutRepo.length, ...machinesWithoutRepo.map(labelled));
+  lanes.splice(0, lanes.length, ...lanes.map(labelled));
 
   return {
     machines,

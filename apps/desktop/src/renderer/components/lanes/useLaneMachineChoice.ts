@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import type { LaneSummary, OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { captureError } from "../../../shared/sentry/capture";
+import { sameLocalPath } from "../../lib/pathUtils";
 import { useAppStore } from "../../state/appStore";
 import { buildAllMachineLanes } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
@@ -129,7 +130,9 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
         setLocalRecents(projects);
       })
       .catch((error: unknown) => {
-        // Origins then fall back to what the binding and snapshot carry.
+        // No recents: the brain's own folders still answer, and origins fall
+        // back to what the binding and snapshot carry.
+        if (!cancelled) setLocalRecents([]);
         captureError(error, { fingerprint: ["lane-machine-choice", "recent-projects-read"], level: "warning", handled: true });
       })
       .finally(() => {
@@ -156,7 +159,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
     }
     const rootPath = projectBinding?.rootPath ?? project?.rootPath ?? null;
     if (!rootPath) return null;
-    return localProjects?.find((candidate) => candidate.rootPath === rootPath)?.gitOriginUrl ?? null;
+    return localProjects?.find((candidate) => sameLocalPath(candidate.rootPath, rootPath))?.gitOriginUrl ?? null;
   }, [localProjects, originMemory, project, projectBinding, remoteSnapshot]);
 
   // A lane's own ADE Cloud computer is never a place for a new lane (one lane per computer).

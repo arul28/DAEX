@@ -6023,7 +6023,8 @@ export function createMultiProjectRpcRequestHandler(
         ? getMachineAccountStores(machineProjectLogger).accountUserId()
         : null;
       // Additive: older callers ignore `exists`, `worktreeOf`, `isMain`, `holdsCto`,
-      // `accountProjectId` and `githubRepoId`, and an unknown answer is left out.
+      // `accountProjectId` and `githubRepoId`, and an unknown answer is left out
+      // (`worktreeOf: null` is an answer: the folder is no worktree).
       return withMainFolders(decorated, accountUserId).map((record, index) => {
         const linked = publicProjectRecord(record, accountUserId);
         const sharedName = projectRecords?.name(record) ?? null;

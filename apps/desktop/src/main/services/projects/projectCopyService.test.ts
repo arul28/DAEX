@@ -65,6 +65,31 @@ it("copies a repository when the account's project list comes in after the plan"
   }
 });
 
+it("clones where the repository is only a registered Git worktree, and never uses the worktree", async () => {
+  const { service, input, registered, target, cleanup } = copyFixture("https://github.com/example/project.git");
+  try {
+    const [elsewhere, projects] = ["elsewhere", "projects"].map((name) => path.join(input.parentDir, name));
+    const main = path.join(elsewhere!, "main");
+    for (const dir of [main, projects!]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(input.parentDir, "default-projects-folder.json"), JSON.stringify({ dir: projects }));
+    for (const command of [
+      ["init", "-b", "main"],
+      ["remote", "add", "origin", input.url],
+      ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--no-gpg-sign", "--allow-empty", "-m", "start"],
+      ["worktree", "add", "-b", "side", target],
+    ]) await runGitOrThrow(command, { cwd: main, timeoutMs: 10_000 });
+    registered.push({ rootPath: target, gitOriginUrl: input.url });
+    const plan = () => service.command("projects.planCopy", { source: { explicitCloneUrl: input.url }, projectName: input.name });
+
+    expect(await plan()).toMatchObject({ placement: "clone", displayPath: path.join(projects!, "project"), reason: null });
+    // A folder that really is unavailable still stops a second copy.
+    registered.push({ rootPath: path.join(input.parentDir, "unplugged"), gitOriginUrl: input.url });
+    expect(await plan()).toMatchObject({ placement: "blocked", reason: expect.stringContaining("unavailable") });
+  } finally {
+    cleanup();
+  }
+});
+
 it("blocks an incomplete registered checkout with a matching origin but no commit", async () => {
   const { service, input, registered, target, cleanup } = copyFixture("git@github.com:example/project.git");
   try {

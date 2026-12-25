@@ -109,6 +109,15 @@ describe("cross-machine handoff boundaries", () => {
       checkouts: [{ id: "a", lastOpenedAt: 100 }, { id: "b", lastOpenedAt: 900 }],
       picked: "b",
     },
+    {
+      label: "a Git worktree of the project never beats a real checkout, however recent",
+      checkouts: [
+        { id: "worktree", lastOpenedAt: 900, exists: true, isMain: true, worktreeOf: { rootPath: "/repo", displayName: "repo" } },
+        { id: "roster-worktree", lastOpenedAt: 800, exists: true, isWorktree: true },
+        { id: "clone", lastOpenedAt: 100, exists: true },
+      ],
+      picked: "clone",
+    },
   ])("works on the live checkout of a project another machine has — $label", ({ checkouts, picked }) => {
     expect(pickLiveCheckout(checkouts)?.id).toBe(picked);
     expect(pickLiveCheckout([...checkouts].reverse())?.id).toBe(picked);

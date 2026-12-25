@@ -13,6 +13,7 @@ import {
   THIS_MACHINE_ID as LOCAL_MACHINE_ID,
   THIS_MACHINE_NAME as LOCAL_MACHINE_NAME,
 } from "../../../shared/machineIdentity";
+import { localPathKey } from "../../lib/pathUtils";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import type { AccountProjectView } from "../../../shared/accountProject";
 export { LOCAL_MACHINE_ID, LOCAL_MACHINE_NAME };
@@ -646,7 +647,7 @@ function connectionKeyOf(connection: RemoteRuntimeConnectionSnapshot["connection
  * lives on this disk. A recent row at such a path is not this computer's
  * copy when the account lists the path on another machine and lists this
  * computer's copies without it. Empty until the account list and this
- * computer's machine key are both known.
+ * computer's machine key are both known. Holds `localPathKey` keys.
  */
 export function foreignCopyPaths(args: {
   projects: readonly AccountProjectView[] | null;
@@ -660,7 +661,7 @@ export function foreignCopyPaths(args: {
   for (const project of projects) {
     for (const copy of project.copies) {
       if (copy.machineKey === thisMachineKey) {
-        mine.add(copy.rootPath);
+        mine.add(localPathKey(copy.rootPath));
         publishesHere = true;
       }
     }
@@ -668,7 +669,7 @@ export function foreignCopyPaths(args: {
   if (!publishesHere) return foreign;
   for (const project of projects) {
     for (const copy of project.copies) {
-      if (copy.machineKey !== thisMachineKey && !mine.has(copy.rootPath)) foreign.add(copy.rootPath);
+      if (copy.machineKey !== thisMachineKey && !mine.has(localPathKey(copy.rootPath))) foreign.add(localPathKey(copy.rootPath));
     }
   }
   return foreign;

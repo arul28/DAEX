@@ -104,6 +104,7 @@ export function CopyToResourceDialog() {
   const groupedByMachine = useMemo<MachineDestinationGroup[]>(() => {
     const groups: MachineDestinationGroup[] = [];
     for (const machine of allMachineLanes.machines) {
+      const machineName = machine.checkoutLabel;
       const binding = machine.binding ?? machine.pin ?? null;
       const disabledReason = disabledReasonForMachine(machine);
       const machineLanes = allMachineLanes.lanesByMachineId.get(machine.machineId) ?? [];
@@ -112,7 +113,7 @@ export function CopyToResourceDialog() {
         ? [{
             key: `${machine.machineId}::primary`,
             machineId: machine.machineId,
-            machineName: machine.machineName,
+            machineName,
             isThisMachine: machine.isThisMachine,
             isCloud: Boolean(machine.isAdeCloud),
             online: machine.online,
@@ -125,7 +126,7 @@ export function CopyToResourceDialog() {
         : machineLanes.map((lane) => ({
             key: `${machine.machineId}::${lane.id}`,
             machineId: machine.machineId,
-            machineName: machine.machineName,
+            machineName,
             isThisMachine: machine.isThisMachine,
             isCloud: Boolean(machine.isAdeCloud),
             online: machine.online,
@@ -138,7 +139,7 @@ export function CopyToResourceDialog() {
 
       groups.push({
         machineId: machine.machineId,
-        machineName: machine.machineName,
+        machineName,
         isThisMachine: machine.isThisMachine,
         isCloud: Boolean(machine.isAdeCloud),
         online: machine.online,

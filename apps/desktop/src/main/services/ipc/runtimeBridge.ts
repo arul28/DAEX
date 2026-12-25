@@ -9,6 +9,8 @@ import { normalizeUpdateTrack } from "../../../shared/updateTrack";
 import { failedCheckResult } from "../../../../../ade-cli/src/services/runtime/machineUpdateAndRestart";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { showRememberedOpenDialog } from "../shared/rememberedOpenDialog";
+import { pathKey } from "../shared/pathCompare";
+import { sameFolder } from "../shared/sameFolder";
 import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { thisMachineDisplayName } from "../../../../../ade-cli/src/services/sync/deviceRegistryService";
 import { accountProjectIdForCopy, localLinkOwnership } from "../../../../../ade-cli/src/services/projects/localLinkOwnership";
@@ -514,9 +516,9 @@ function normalizeLocalRuntimeRootPath(
   return path.resolve(trimmed);
 }
 
+/** The one comparison key for a local root here (`pathKey`): this computer's case rule, and no `\\?\` prefix. */
 function localRuntimeRootKey(rootPath: string): string {
-  const resolved = path.resolve(rootPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return pathKey(path.resolve(rootPath));
 }
 
 function collectAuthorizedLocalRuntimeRoots(
@@ -575,10 +577,9 @@ function resolveAuthorizedLocalRuntimeRootPath(
     }
     const additionallyAuthorized = authorizeLocalRuntimeRoot?.(session, requested);
     const normalizedAdditional = normalizeLocalRuntimeRootPath(additionallyAuthorized);
-    return normalizedAdditional &&
-      localRuntimeRootKey(normalizedAdditional) === localRuntimeRootKey(requested)
-      ? normalizedAdditional
-      : null;
+    // The answer is the registered root, which can be another spelling of the
+    // folder asked for (a link, another case), but never another folder.
+    return sameFolder(normalizedAdditional, requested) ? normalizedAdditional : null;
   }
 
   const fallbackRoot =
@@ -591,8 +592,6 @@ function resolveAuthorizedLocalRuntimeRootPath(
     : null;
 }
 
-// A window bound to the same local project shares that binding's key; any other
-// authorized root gets a root-scoped key of its own.
 /** The binding's kind for a log line; the key itself can hold a local path. */
 function runtimeEventBindingKind(bindingKey: string): "local" | "remote" {
   return bindingKey.startsWith("remote:") ? "remote" : "local";
@@ -605,14 +604,20 @@ function runtimeEventBindingLogMeta(bindingKey: string): { kind: "local" | "remo
   return { kind, ...(targetId ? { targetId } : {}) };
 }
 
+/**
+ * The key a local event stream is sent under: the key of the page's own binding
+ * for the folder, which the page matches as text (`preload.ts`). So it keeps
+ * the folder as the page spelled it, also when the authorized root is another
+ * spelling of it (a link, another case). A page that names no folder, or the
+ * window's own, listens on the window's binding.
+ */
 function localRuntimeEventBindingKey(
   binding: WindowRuntimeSession["binding"] | null | undefined,
-  rootPath: string,
-): string {
-  return binding?.kind === "local" &&
-    localRuntimeRootKey(binding.rootPath) === localRuntimeRootKey(rootPath)
-    ? binding.key
-    : `local:${rootPath}`;
+  requestedRootPath: string | null | undefined,
+): string | null {
+  const requested = typeof requestedRootPath === "string" ? requestedRootPath.trim() : "";
+  if (binding?.kind === "local" && (!requested || requested === binding.rootPath)) return binding.key;
+  return requested ? `local:${requested}` : null;
 }
 
 /**
@@ -2872,9 +2877,8 @@ export function registerRuntimeBridge({
         throw new Error(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
       }
       const request = normalizeRuntimeStreamEventsRequest(arg?.request);
-      const requestedRootPath = normalizeLocalRuntimeRootPath(arg?.rootPath);
-      if (binding?.kind === "local" || requestedRootPath) {
-        const bindingKey = localRuntimeEventBindingKey(binding, rootPath);
+      const bindingKey = localRuntimeEventBindingKey(binding, arg?.rootPath);
+      if (bindingKey) {
         const carriesPtyData = request.category === undefined || request.category === "pty";
         const subscribe = withRemoteEventFilters(
           event.sender,
@@ -3077,14 +3081,8 @@ export function registerRuntimeBridge({
       } else {
         const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
         const session = getWindowSession ? getWindowSession(windowId) : null;
-        const rootPath = resolveAuthorizedLocalRuntimeRootPath(
-          session,
-          rawRootPath,
-          authorizeLocalRuntimeRoot,
-        );
-        if (rootPath) {
-          bindingKey = localRuntimeEventBindingKey(session?.binding, rootPath);
-        }
+        // No authorization: it only drops this page's own streams.
+        bindingKey = localRuntimeEventBindingKey(session?.binding, rawRootPath);
       }
       if (!bindingKey) return { released: 0 };
       // A pump's replay flag flips from `live` to `replay` once it is caught up,

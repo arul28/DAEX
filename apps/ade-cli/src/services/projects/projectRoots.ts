@@ -296,30 +296,33 @@ export function linkedWorktreeParentRoot(worktreeRoot: string): string | null {
 
 /**
  * `linkedWorktreeParentRoot` without a synchronous read, for a caller on an
- * event loop that must not wait on a slow disk. Null when the folder is not a
- * linked worktree, its main checkout is gone, or the files can't be read.
+ * event loop that must not wait on a slow disk. Null when the folder is a
+ * checkout of its own; undefined when its files don't say: they can't be read,
+ * it holds no `.git`, or it is a worktree with no main checkout to name (gone,
+ * or a bare repository).
  */
-export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null> {
+export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null | undefined> {
   try {
     const gitPath = path.join(worktreeRoot, ".git");
     if (!(await fs.promises.stat(gitPath)).isFile()) return null;
     const adminDir = parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), worktreeRoot);
+    // A submodule, or a checkout with its Git data in another folder.
     if (!adminDir || !nameEquals(path.basename(path.dirname(adminDir)), "worktrees")) return null;
     const back = (await fs.promises.readFile(path.join(adminDir, "gitdir"), "utf8")).trim();
-    if (!back) return null;
+    if (!back) return undefined;
     const [named, own] = await Promise.all([
       fs.promises.realpath(path.resolve(adminDir, back)),
       fs.promises.realpath(gitPath),
     ]);
-    if (!pathsEqual(named, own)) return null;
+    if (!pathsEqual(named, own)) return undefined;
     // Older Git wrote no `commondir`: the admin directory sits in `<common>/worktrees/`.
     const common = (await fs.promises.readFile(path.join(adminDir, "commondir"), "utf8").catch(() => "")).trim();
     const commonGitDir = common ? path.resolve(adminDir, common) : path.dirname(path.dirname(adminDir));
-    if (!nameEquals(path.basename(commonGitDir), ".git")) return null;
+    if (!nameEquals(path.basename(commonGitDir), ".git")) return undefined;
     const parent = await fs.promises.realpath(path.dirname(commonGitDir));
-    return (await fs.promises.stat(parent)).isDirectory() ? parent : null;
+    return (await fs.promises.stat(parent)).isDirectory() ? parent : undefined;
   } catch {
-    return null;
+    return undefined;
   }
 }
 

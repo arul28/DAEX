@@ -2,7 +2,7 @@ import path from "node:path";
 // The Pi lease child loads this file through `pathCompare.ts` with Node's
 // strip-types loader, which needs the source extension.
 // @ts-expect-error TS5097: the strip-types child loader requires the source extension.
-import { foldsCase, type ContainmentPlatform } from "./pathCase.ts";
+import { foldsCase, withoutExtendedLengthPrefix, type ContainmentPlatform } from "./pathCase.ts";
 
 /**
  * The LEXICAL answer to "is this path inside that directory", and to "are these
@@ -55,10 +55,7 @@ export function stripExtendedLengthPrefix(
   platform: ContainmentPlatform = process.platform,
 ): string {
   if (!input) return input ?? "";
-  if (platform !== "win32") return input;
-  if (input.startsWith("\\\\?\\UNC\\")) return `\\\\${input.slice(8)}`;
-  if (input.startsWith("\\\\?\\")) return input.slice(4);
-  return input;
+  return platform === "win32" ? withoutExtendedLengthPrefix(input) : input;
 }
 
 /** Trailing separators removed, so `C:\` and `C:` name the same place. */

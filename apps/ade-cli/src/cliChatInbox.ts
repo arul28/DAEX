@@ -6,6 +6,7 @@ import { pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../desktop/src/shared/types/sessions";
 import { buildDeeplink, parseDeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
+import { isCommandId } from "../../desktop/src/shared/shell";
 import {
   actionStep,
   asString,
@@ -69,7 +70,10 @@ export type ChatInboxItem = {
   questions?: ChatInboxQuestion[];
   /** When it started waiting (ISO), when known. */
   since: string | null;
-  /** The exact commands that answer it; `<…>` marks a value to fill in. */
+  /**
+   * The exact commands that answer it; `<…>` marks a value to fill in. Empty
+   * when the chat's id is not one a command can hold (`isCommandId`).
+   */
   respond: string[];
   /**
    * The secure sign-in card: only the person answers it, in ADE (the login
@@ -151,6 +155,8 @@ function questionsOf(request: PendingInputRequest): ChatInboxQuestion[] {
 }
 
 function respondCommands(sessionId: string, itemId: string, kind: ChatInboxKind, questions: ChatInboxQuestion[]): string[] {
+  // The card's id goes no further into a shell; the chat still shows what it asks.
+  if (!isCommandId(itemId)) return [`daex chat pending ${sessionId} --text`];
   const base = `daex chat respond ${sessionId} --item ${itemId}`;
   if (kind !== "question") {
     return [`${base} --approve`, `${base} --approve-session`, `${base} --deny --text "<why>"`];
@@ -205,6 +211,8 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       lane: asString(row.laneName),
       model: asString(row.model),
     };
+    // Another computer sends its own ids, and a person or an agent runs these commands here.
+    const commands = (...suggested: string[]): string[] => (isCommandId(sessionId) ? suggested : []);
     const link = chatLink(sessionId, laneId, values);
     const since = asString(row.attentionRequestedAt) ?? asString(row.lastActivityAt);
     if (isAgentCliRow(row)) {
@@ -217,11 +225,11 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
         requestId: null,
         text: message ? clip(message) : "The CLI session is waiting for you.",
         since,
-        respond: [
+        respond: commands(
           `daex terminal read ${sessionId} --text`,
           `daex terminal write --terminal ${sessionId} --data "<keys, e.g. 1 or y>"`,
           `daex chat send ${sessionId} --text "<answer>"`,
-        ],
+        ),
         link,
       });
       continue;
@@ -275,7 +283,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
         ...(kind !== "question" && description && clip(description) !== clip(heading) ? { detail: clip(description) } : {}),
         ...(kind === "question" && questions.length ? { questions } : {}),
         since,
-        respond: respondCommands(sessionId, requestId, kind, questions),
+        respond: commands(...respondCommands(sessionId, requestId, kind, questions)),
         link,
       });
     }
@@ -292,7 +300,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
         requestId: itemId,
         text: message ? clip(message) : "Waiting on an answer.",
         since,
-        respond: [`daex chat pending ${sessionId} --text`],
+        respond: commands(`daex chat pending ${sessionId} --text`),
         link,
       });
       continue;
@@ -303,7 +311,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       requestId: null,
       text: message ? clip(message) : "The chat asked for you.",
       since,
-      respond: [`daex chat send ${sessionId} --text "<answer>"`],
+      respond: commands(`daex chat send ${sessionId} --text "<answer>"`),
       link,
     });
   }
