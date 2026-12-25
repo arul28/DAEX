@@ -504,15 +504,15 @@ describe("a wake update whose computer went to rest", () => {
     await setStatus("sleeping", newer + 70 * MINUTE, "user");
     await channelImage("ade@102");
 
-    // Two wakes at once, and the provider refuses all that the first one asks: the second starts the computer, and does not only say so.
+    // Two wakes at once, and the provider refuses all that the one that gets the update asks: the other one starts the computer, and does not only say so.
     refused = ["ade@102", "start"];
     starts = 0;
-    other = prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), newer + 80 * MINUTE).then((outcome) => {
-      refused = [];
-      return outcome;
-    });
-    expect(await realWake(newer + 80 * MINUTE)).toEqual(["ade@102"]);
-    expect([await other, starts, (await computer()).status]).toEqual(["failed", 2, "running"]);
+    updates = [];
+    const row = await computer();
+    const both = [0, 1].map(() => prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(row, newer + 80 * MINUTE));
+    other = Promise.race(both).then(() => { refused = []; });
+    expect((await Promise.all(both)).sort()).toEqual(["failed", "woken"]);
+    expect([updates, starts, (await computer()).status]).toEqual([["ade@102"], 2, "running"]);
     other = null;
     await setStatus("sleeping", newer + 90 * MINUTE, "user");
     expect(await realWake(newer + 150 * MINUTE)).toEqual(["ade@102"]);
