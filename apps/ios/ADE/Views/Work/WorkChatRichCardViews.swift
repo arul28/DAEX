@@ -1885,7 +1885,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
       ADEHaptics.light()
       action()
     }
-    .buttonStyle(ADEKitButtonStyle(prominent: prominent))
+    .buttonStyle(ADEKitButtonStyle(prominent: prominent, adaptive: dynamicTypeSize.isAccessibilitySize))
     .accessibilityIdentifier(identifier)
   }
 
@@ -2023,6 +2023,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
 private struct WorkTurnErrorConnectGitHubButton: View {
   var customAction: (() -> Void)? = nil
   @ObservedObject private var github = GitHubAccountConnection.shared
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     Button {
@@ -2051,7 +2052,7 @@ private struct WorkTurnErrorConnectGitHubButton: View {
         Text(github.connecting ? "Connecting…" : "Connect GitHub")
       }
     }
-    .buttonStyle(ADEKitButtonStyle(prominent: true))
+    .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))
     .disabled(github.connecting)
     .accessibilityIdentifier("Work.TurnError.ConnectGitHub")
   }

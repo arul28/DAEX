@@ -648,7 +648,7 @@ struct CloudIdleDeletingCard: View {
           HStack(spacing: 14) {
             if let machine {
               Button("Keep it") { ADEHaptics.light(); Task { await store.keep(machine) } }
-                .buttonStyle(ADEKitButtonStyle(prominent: true))
+                .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))
                 .disabled(store.busy.contains(instanceId))
             }
             if !factsOpen {
