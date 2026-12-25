@@ -37040,7 +37040,7 @@ async function runServe(
     const told = cloudDiskGrower.afterRestart();
     if (told && !told.cardId) cloudDiskGrower.noticesSent();
     if (told?.cardId) {
-      const card = buildCloudDiskGrowCard({ cardId: told.cardId, fromGb: told.fromGb, toGb: told.toGb, askedToGb: told.askedToGb, reason: told.reason, phase: told.grew === false ? "same" : "grew", freeGb: told.freeGb });
+      const card = buildCloudDiskGrowCard({ cardId: told.cardId, fromGb: told.fromGb, toGb: told.toGb, askedToGb: told.askedToGb, reason: told.reason, phase: told.grew === false ? "same" : "grew", freeGb: told.freeGb, idleNote: told.idleNote });
       let pending = told.chats;
       let sent = 0;
       const attempt = async (left: number): Promise<void> => {

@@ -206,21 +206,21 @@ async function withEmailTries(env: CloudEnv, computers: ComputerRow[]): Promise<
   for (const computer of warned) computer.idle_email_try = byId.get(computer.instance_id) ?? null;
 }
 
-/** A chat's wait for an event ends within this long; its topic row stays until the computer's next rest. */
-const EVENT_WAIT_MAX_MS = 7 * DAY + HOUR;
-
 /**
- * Marks the computers an event may still wake (`event_wakes`): a topic of a
- * saved rule, or one only a chat waits on (`{"waits": …}`, `eventWakes.ts`)
- * sent within the longest wait. Read only for big disks, whose days it changes.
+ * SQL: whether an event may still wake the computer `instanceCol` names: a
+ * topic of a saved rule, or one only chats wait on (`{"waits": …}`,
+ * `eventWakes.ts`) while one of those waits runs. A topic's row stays after its waits end.
  */
+const eventWakeSql = (instanceCol: string, now: number): string => `exists (select 1 from cloud_event_wakes ew where ew.instance_id = ${instanceCol}
+  and (coalesce(ew.filter_json, '') not like '{%' or exists (
+    select 1 from json_each(ew.filter_json, '$.waits') w where unixepoch(json_extract(w.value, '$.waitUntil')) > ${Math.trunc(now / 1000)})))`;
+
+/** Marks the computers an event may still wake (`event_wakes`). Read only for big disks, whose days it changes. */
 export async function withEventWakes(env: Pick<CloudEnv, "DB">, computers: ComputerRow[], now: number): Promise<ComputerRow[]> {
   const big = computers.filter((computer) => heldDiskGb(computer) > CLOUD_IDLE_BIG_DISK_OVER_GB);
   if (big.length === 0) return computers;
-  const rows = await env.DB.prepare(`
-    select distinct instance_id from cloud_event_wakes
-    where instance_id in (select value from json_each(?)) and (coalesce(filter_json, '') not like '{%' or updated_at >= ?)
-  `).bind(JSON.stringify(big.map((computer) => computer.instance_id)), now - EVENT_WAIT_MAX_MS).all<{ instance_id: string }>();
+  const rows = await env.DB.prepare(`select value as instance_id from json_each(?) ids where ${eventWakeSql("ids.value", now)}`)
+    .bind(JSON.stringify(big.map((computer) => computer.instance_id))).all<{ instance_id: string }>();
   const listening = new Set((rows.results ?? []).map((row) => row.instance_id));
   for (const computer of big) computer.event_wakes = listening.has(computer.instance_id);
   return computers;
@@ -881,6 +881,8 @@ async function cameBack(env: CloudEnv, fresh: Fresh, now: number): Promise<CameB
  * account still read as this run read them (not used, kept, given hours back,
  * or booked a timed wake since) and the run still holds the save. The same
  * facts `cameBack` reads, closed in one statement so nothing slips between.
+ * One due sooner for its disk also has no event that can wake it, which would
+ * give it back its plan's days.
  */
 async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<boolean> {
   const { computer, account } = fresh;
@@ -890,7 +892,7 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
       and last_awake_at is ? and idle_kept_at is ?
       and (last_active_at is null or last_active_at <= idle_claimed_at)
       and backup_rest_at is not null and backup_report_state = 'current'
-      and not ${bookedWakeOf("cloud_computers", now)}
+      and not ${bookedWakeOf("cloud_computers", now)}${fresh.state.rule.usualDays != null ? ` and not ${eventWakeSql("cloud_computers.instance_id", now)}` : ""}
       and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ? and a.plan = ? and a.comp_plan is ?)
   `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
   return (claimed.meta?.changes ?? 0) === 1;

@@ -1104,7 +1104,8 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   // The launch as this Retry found it, or made it above: a later Retry's restart moves its time.
   const taken = retry ? await ownLaunch(env, userId, parsed.launchId) : null;
-  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request }).catch(async (error: unknown) => {
+  const exactSize = body.shapeId != null || body.cpu != null || body.memoryGb != null;
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request, exactSize }).catch(async (error: unknown) => {
     // A provider's no (too many requests, say) is thrown, with the sentence that `providerCall` shows.
     if (taken) await endRefusedRetry(env, taken, error instanceof CloudProviderError ? error.message : undefined, deps.now);
     throw error;
@@ -1257,8 +1258,9 @@ export async function startServerLaunch(
    * `retry`: a Retry, whose refusal never deletes a launch that was there before it, nor its messages.
    * `restarted`: this start follows a Retry that deleted the launch's failed computer (`restartFailedLaunch`).
    * `request`: a person's own start (the route), whose first message is its new computer's ad-price proof.
+   * `exactSize`: the request named its size exactly, not only by a tier (`parsed` keeps no `shapeId` for one that has a tier).
    */
-  options: { retry?: boolean; restarted?: boolean; request?: Request } = {},
+  options: { retry?: boolean; restarted?: boolean; request?: Request; exactSize?: boolean } = {},
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
@@ -1280,7 +1282,7 @@ export async function startServerLaunch(
   if (existing && !parsed.shapeId) {
     // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
     const before = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId, column: "request_json" });
-    if (before?.shapeId && before.sizeId === parsed.sizeId) parsed = { ...parsed, shapeId: before.shapeId };
+    if (!options.exactSize && before?.shapeId && before.sizeId === parsed.sizeId) parsed = { ...parsed, shapeId: before.shapeId };
   }
   // The same launch again answers what it is now. A start whose create didn't
   // finish (`making` with no computer) goes on, and the create's own replay

@@ -580,15 +580,16 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
   }
   // The days before it: their phones' costs settle as the phones end, and Revyl's charges come in on later reads
   // (`recordRevylDayCosts` reads the last few days), so each saved day's iPhone part is brought up to date. Income stays.
+  // A deleted account's never goes down: a phone still being cleaned up is under the account ID, not the row's hash.
   await env.DB.batch(Array.from({ length: REVYL_COST_DAYS_BACK - 1 }, (_, index) => {
     const earlier = utcDay(dayStart - (index + 1) * 86_400_000);
     const from = Date.parse(`${earlier}T00:00:00Z`);
     return env.DB.prepare(`
       update cloud_account_days set cost_micros = cost_micros - phone_micros + new_phone, phone_micros = new_phone
       from (
-        select a.user_id as uid,
+        select a.user_id as uid, max(case when a.user_id like '${CLOUD_DELETED_ACCOUNT_PREFIX}%' then a.phone_micros else 0 end,
           (select coalesce(sum(p.cost_micros), 0) from cloud_phones p where p.user_id = a.user_id and p.created_at >= ? and p.created_at < ?)
-            + (select coalesce(sum(r.cost_micros), 0) from cloud_revyl_days r where r.user_id = a.user_id and r.day = ?) as new_phone
+            + (select coalesce(sum(r.cost_micros), 0) from cloud_revyl_days r where r.user_id = a.user_id and r.day = ?)) as new_phone
         from cloud_account_days a where a.day = ?
       ) fresh
       where cloud_account_days.day = ? and cloud_account_days.user_id = fresh.uid and cloud_account_days.phone_micros <> fresh.new_phone

@@ -26,6 +26,10 @@ update cloud_account_days set compute_cost_micros = cost_micros - phone_micros -
 -- `disk_micros`), beside its awake time in `cost_micros`. Null until its bill is read.
 alter table cloud_computer_days add column disk_cost_micros integer;
 
+-- The account's largest single disk that day, beside the sum of them all
+-- (`peak_gb`). Null for a day written before this.
+alter table cloud_disk_days add column largest_gb integer;
+
 -- What the provider stores for a repository's snapshots (`snapshotStorage.ts`):
 -- every revision's bytes (each bills until the template is deleted, a failed
 -- refresh's too), how many revisions have no size yet, and when it was read.

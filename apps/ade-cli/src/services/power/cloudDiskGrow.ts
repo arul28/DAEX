@@ -315,13 +315,14 @@ export function createCloudDiskGrower(deps: {
     if (signal?.aborted) return { state: "unavailable" };
     const { cpu, memory, disk: diskGb } = instance.resources;
     const toGb = ask.toGb ?? diskGb + catalog.diskStepGb;
+    const idleNote = account ? idleDaysAfterGrowSentence(account.plan, diskGb, toGb) : null;
     // The note is what holds the cooldown and the pending grow across the restart: no grow without it.
-    if (!writeState({ ...ask.note, v: 1, state: "growing", toGb, at: now(), instanceId: deps.instanceId, fromBytes: disk.space.totalBytes, fromGb: diskGb })) {
+    if (!writeState({ ...ask.note, ...(idleNote ? { idleNote } : {}), v: 1, state: "growing", toGb, at: now(), instanceId: deps.instanceId, fromBytes: disk.space.totalBytes, fromGb: diskGb })) {
       return { state: "unsaved" };
     }
     try {
       // Waited on (a few seconds at most): a chat's card is saved before the restart takes the computer down.
-      const said = onAsking?.(toGb, diskGb, account ? idleDaysAfterGrowSentence(account.plan, diskGb, toGb) : null);
+      const said = onAsking?.(toGb, diskGb, idleNote);
       if (said) await Promise.race([said, new Promise((resolve) => setTimeout(resolve, 5_000).unref?.())]);
     } catch (error) {
       // Only words on a card: never in the grow's way.
@@ -814,6 +815,7 @@ export function createCloudDiskGrower(deps: {
       askedToGb: number | null;
       reason: string | null;
       freeGb: number | null;
+      idleNote: string | null;
     } | null {
       if (!toldBeforeRestart || toldBeforeRestart.state !== "growing") return null;
       const chats = (toldBeforeRestart.chats ?? []).filter((chat) => typeof chat?.chatSessionId === "string" && chat.chatSessionId.trim());
@@ -829,6 +831,7 @@ export function createCloudDiskGrower(deps: {
         askedToGb: toldBeforeRestart.askedToGb ?? null,
         reason: toldBeforeRestart.reason ?? null,
         freeGb: space ? gbOneDecimal(space.freeBytes) : null,
+        idleNote: toldBeforeRestart.idleNote ?? null,
       };
     },
     /** Records after-restart notice delivery, retaining any undelivered recipients for a later boot. */
@@ -839,7 +842,7 @@ export function createCloudDiskGrower(deps: {
         writeState({ ...current, chats: [...remainingChats] });
         return;
       }
-      const { chats: _told, cardId: _card, ...rest } = current;
+      const { chats: _told, cardId: _card, idleNote: _idle, ...rest } = current;
       writeState(rest);
     },
     /**

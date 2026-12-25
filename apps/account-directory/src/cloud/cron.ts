@@ -880,37 +880,32 @@ async function writeDiskBaseline(env: CloudEnv, computers: TickComputer[], now: 
 /**
  * One `ade_cloud_day` per account with power changes on `day` (the power
  * log), a disk held that day (`cloud_disk_days`: a big one that slept all day
- * costs without one wake), or any cost (`cloud_account_days`: only a
- * repository's snapshots, or only the iPhone). What the day cost is the
- * report's, which ran just before.
+ * costs without one wake), any cost (`cloud_account_days`: only a
+ * repository's snapshots, or only the iPhone), or a snapshot whose size, so
+ * its cost, isn't known. What the day cost is the report's, which ran just before.
  */
 async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, computers: TickComputer[], day: string): Promise<void> {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const start = Date.parse(`${day}T00:00:00Z`);
   const end = start + 86_400_000;
-  const [rows, diskRows, largestRows, costRows] = await Promise.all([
+  const [rows, diskRows, costRows] = await Promise.all([
     env.DB.prepare(`
       select user_id, action, count(*) as n from cloud_power_log
       where created_at >= ? and created_at < ? group by user_id, action
     `).bind(start, end).all<{ user_id: string; action: string; n: number }>(),
-    env.DB.prepare("select user_id, peak_gb from cloud_disk_days where day = ? and peak_gb > 0").bind(day).all<{ user_id: string; peak_gb: number }>(),
-    // The computers of that day, one deleted since too. A Mac's drive is no disk DAEX pays for by the GB.
-    env.DB.prepare(`
-      select user_id, max(disk_gb) as gb from cloud_computers
-      where created_at < ? and (deleted_at is null or deleted_at >= ?) and type <> 'mac' and instance_id not like 'pending:%' group by user_id
-    `).bind(end, start).all<{ user_id: string; gb: number }>(),
+    // The largest as that day recorded it, never as it is now: a grow after midnight isn't in it.
+    env.DB.prepare("select user_id, coalesce(largest_gb, peak_gb) as largest_gb from cloud_disk_days where day = ? and peak_gb > 0")
+      .bind(day).all<{ user_id: string; largest_gb: number }>(),
     env.DB.prepare(`
       select user_id, cost_micros as costMicros, compute_cost_micros as computeMicros, disk_cost_micros as diskMicros, snapshot_cost_micros as snapshotMicros, phone_micros as phoneMicros,
         snapshot_unknown_count as unknownSnapshots, container_count as containers, vm_count as vms
       from cloud_account_days where day = ?
     `).bind(day).all<CloudDayCost & { user_id: string; costMicros: number }>(),
   ]);
-  const peaks = new Map((diskRows.results ?? []).map((row) => [row.user_id, row.peak_gb]));
-  // Never more than all the account's disks held that day, so a grow after midnight isn't counted in it.
-  const largest = new Map((largestRows.results ?? []).map((row) => [row.user_id, Math.min(row.gb, peaks.get(row.user_id) ?? row.gb)]));
+  const largest = new Map((diskRows.results ?? []).map((row) => [row.user_id, row.largest_gb]));
   const costs = new Map((costRows.results ?? []).map((row) => [row.user_id, row]));
   const counts = new Map<string, { wakes: number; sleeps: number; stops: number; starts: number }>(
-    [...(diskRows.results ?? []), ...(costRows.results ?? []).filter((row) => row.costMicros > 0)].map((row) => [row.user_id, { wakes: 0, sleeps: 0, stops: 0, starts: 0 }]),
+    [...(diskRows.results ?? []), ...(costRows.results ?? []).filter((row) => row.costMicros > 0 || row.unknownSnapshots > 0)].map((row) => [row.user_id, { wakes: 0, sleeps: 0, stops: 0, starts: 0 }]),
   );
   for (const row of rows.results ?? []) {
     const entry = counts.get(row.user_id) ?? { wakes: 0, sleeps: 0, stops: 0, starts: 0 };

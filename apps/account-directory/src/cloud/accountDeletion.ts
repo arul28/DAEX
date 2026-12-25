@@ -266,9 +266,10 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     // Keyed by account and day: a day the hash already has (written by a late computer after an
     // earlier run) takes the higher peak, then the account's own rows go.
     env.DB.prepare(`
-      insert into cloud_disk_days (user_id, day, peak_gb, plan_gb, billable, free)
-      select ?, day, peak_gb, plan_gb, billable, free from cloud_disk_days where user_id = ?
-      on conflict (user_id, day) do update set peak_gb = max(peak_gb, excluded.peak_gb), free = min(free, excluded.free)
+      insert into cloud_disk_days (user_id, day, peak_gb, largest_gb, plan_gb, billable, free)
+      select ?, day, peak_gb, largest_gb, plan_gb, billable, free from cloud_disk_days where user_id = ?
+      on conflict (user_id, day) do update set peak_gb = max(peak_gb, excluded.peak_gb),
+        largest_gb = max(coalesce(largest_gb, 0), coalesce(excluded.largest_gb, 0)), free = min(free, excluded.free)
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_disk_days where user_id = ?").bind(userId),
     // The daily report writes no row for a deleted account, so a day here never meets one under the hash;

@@ -538,9 +538,9 @@ export type CloudLaneWithoutComputer = {
    * app names none (`CloudChatMessageRequest.sizeId`), for an app that sends
    * `X-ADE-Pricing: 3`: the last computer's. `mac` only while the Mac switch
    * reaches the account (otherwise the plain lane it reads as, Medium). Null:
-   * a size with no tier, which `shapeId` names; the message makes that size
-   * again, never a Small. An older app gets Small or bigger, as before. Older
-   * servers leave it out.
+   * a size with no tier. The message makes that size again only when it sends
+   * the `shapeId` below, else a Small: what apps that can't name it show. An
+   * older app gets Small or bigger, as before. Older servers leave it out.
    */
   sizeId?: CloudLaneSizeId | null;
   /** The same size by its own id (`CloudCatalog.sizes[].id`), tier or not; null for a Mac. Older servers leave it out: use `type`, `cpu` and `memoryGb`. */
@@ -1865,10 +1865,11 @@ export const CLOUD_IDLE_OUTSIDE_LANE_SENTENCE = `${BRAND.NAME} saves the lane's 
 /**
  * What a disk grow changes about the idle cleanup, for the grow's own notice:
  * null when the days stay the same. The same steps as `cloudIdleCleanupDays`.
+ * Only the server knows which computers an event can wake, so the notice names them.
  */
 export function idleDaysAfterGrowSentence(plan: "free" | "paid", fromGb: number, toGb: number): string | null {
   const [before, after] = [cloudIdleCleanupDays(plan, fromGb), cloudIdleCleanupDays(plan, toGb)];
-  return after < before ? `With a ${toGb} GB disk, ${BRAND.CLOUD_NAME} deletes this computer after ${after} days unused, not ${before}.` : null;
+  return after < before ? `With a ${toGb} GB disk, ${BRAND.CLOUD_NAME} deletes this computer after ${after} days unused, not ${before}, unless an automation or a waiting chat can wake it.` : null;
 }
 
 /** What happens before the delete, in ADE and the emails. ADE never commits or pushes for the person: it saves the lane's work in ADE Cloud. */

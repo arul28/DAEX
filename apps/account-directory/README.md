@@ -1104,7 +1104,7 @@ least 30 days old, one free plan per GitHub account).
   standard and full computers it had), raises alarms (a paid account that costs more than it pays, a
   free one past $3 a month, a day at twice the week's mean), and emails the
   owner the daily report, with the same split on each total and alarm. The day
-  counts as done once that email went, so slow PostHog sends never repeat it.
+  counts as done once the report was tried, so slow PostHog sends never repeat its email.
   Compute and disk are Agent 37's own bill once the reconcile read it
   (`GET /v1/usage`: CPU plus memory, and disk), else estimates. Every revision
   of a snapshot template bills the disk's price until the template is deleted,

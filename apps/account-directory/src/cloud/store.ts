@@ -1357,6 +1357,23 @@ export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: nu
 }
 
 /**
+ * Undoes `takeFromDeletes` for a computer that never started: the provider
+ * refused the request, so the backups it rests with still stand. `computer` as
+ * read before it was taken; nothing is written once anything used it since.
+ */
+export async function giveBackToDeletes(env: CloudEnv, computer: ComputerRow): Promise<void> {
+  if (computer.backup_rest_at == null) return;
+  await env.DB.prepare(`
+    update cloud_computers set backup_rest_at = ?, backup_report_state = ?, backup_report_id = ?
+    where instance_id = ? and deleted_at is null and awake_since is null and status = ? and last_awake_at is ?
+      and backup_rest_at is null and backup_report_state is null and backup_report_id is null
+  `).bind(
+    computer.backup_rest_at, computer.backup_report_state ?? null, computer.backup_report_id ?? null,
+    computer.instance_id, computer.status, computer.last_awake_at ?? null,
+  ).run();
+}
+
+/**
  * The account's machine row for a cloud computer that just named its account
  * key takes the computer's name, unless a name was set on it already (the
  * person's, or a move's or copy's). A computer the server made (a launch from
@@ -2100,10 +2117,11 @@ export function freeShareSql(userIdSql: string, costSql: string): string {
  * about to change size). `billable` counts only disk the provider made: a
  * create or copy not yet adopted (`pending:`) counts nothing, and a computer
  * whose grow it hasn't confirmed (`disk_reserved_at`) counts its confirmed size.
+ * `largest`: the biggest of those disks, not their sum.
  */
-export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean } = {}): string {
+export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean } = {}): string {
   const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end" : "dc.disk_gb";
-  return `(select coalesce(sum(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
+  return `(select coalesce(${options.largest ? "max" : "sum"}(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
     // A Mac's drive comes with the Mac (its minute price); it is no disk of the plan.
     + " and dc.type <> 'mac'"
     + " and not exists (select 1 from cloud_computers dm where dm.moving_from = dc.instance_id and dm.deleted_at is null)"
@@ -2126,7 +2144,8 @@ export async function accountDiskGb(env: CloudDb, userId: string, except = ""): 
 export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "comp_plan">;
 
 /**
- * Raises today's peak disk for the account to what its computers hold now.
+ * Raises today's peak disk for the account to what its computers hold now,
+ * and its largest single disk (`largest_gb`, for the daily analytics).
  * Run once the provider has made every change that adds disk (a reservation
  * alone counts nothing), after every plan change, and when a move runs past
  * `MOVE_GRACE_MS`; the daily run writes each day's starting row. The rows
@@ -2138,13 +2157,14 @@ export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_statu
  */
 export function diskDayStatement(env: CloudDb, account: DiskDayAccount, now: number): D1PreparedStatement {
   return env.DB.prepare(`
-    insert into cloud_disk_days (user_id, day, peak_gb, plan_gb, billable, free)
-    values (?, ?, ${accountDiskSql("?", { billable: true })}, 0, 0, ?)
+    insert into cloud_disk_days (user_id, day, peak_gb, largest_gb, plan_gb, billable, free)
+    values (?, ?, ${accountDiskSql("?", { billable: true })}, ${accountDiskSql("?", { billable: true, largest: true })}, 0, 0, ?)
     on conflict (user_id, day) do update set
       peak_gb = max(peak_gb, excluded.peak_gb),
+      largest_gb = max(coalesce(largest_gb, 0), excluded.largest_gb),
       billable = 0,
       free = min(free, excluded.free)
-  `).bind(account.user_id, utcDay(now), account.user_id, accountRules(account) === "free" ? 1 : 0);
+  `).bind(account.user_id, utcDay(now), account.user_id, account.user_id, accountRules(account) === "free" ? 1 : 0);
 }
 
 /*

@@ -236,6 +236,36 @@ describe("DAEX Cloud big disks, asleep", () => {
     expect([deletes(), emails(), computer(harness).idle_deletes_at]).toEqual([0, 0, deletesAt]);
   });
 
+  // Its delete would end the automation, however late the computer names it; a wait that ended wakes nothing.
+  it.each<[string, Row, number]>([
+    ["an automation saved just before the delete's claim keeps it", { filter_json: null }, 0],
+    ["a chat's wait that already ended doesn't", { filter_json: JSON.stringify({ waits: [{ type: "github.pr_merged", waitUntil: new Date(NOW - HOUR).toISOString() }] }) }, 1],
+  ])("a big disk's shorter time is up, and %s", async (_label, listener, deleted) => {
+    seedAccount(harness, OWNER, PRO);
+    seedIdle(6 * DAY, { disk_gb: 100, idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR });
+    const listen = () => harness.insert("cloud_event_wakes", { instance_id: INSTANCE, user_id: OWNER, topic: "linear-org:acme", updated_at: NOW, ...listener });
+    if (deleted) listen();
+    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
+    let claims = 0;
+    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
+      if (sql.includes("set idle_deleting_at = ?") && (claims += 1) === 1 && !deleted) listen();
+      return prepare(sql);
+    });
+    await run();
+    expect([claims, deletes()]).toEqual([1, deleted]);
+  });
+
+  it("a resize the provider refuses leaves a stopped computer's saved work marked as saved", async () => {
+    seedAccount(harness, OWNER, PRO);
+    seedIdle(HOUR, { type: "vm", cpu: 4, memory_gb: 16, disk_gb: 20, status: "stopped" });
+    Object.assign(provide(harness, INSTANCE, "stopped"), { type: "vm", resources: { cpu: 4, memory: 16, disk: 20 } });
+    const saved = () => harness.row("select backup_rest_at, backup_report_state, backup_report_id, last_awake_at, disk_gb from cloud_computers where instance_id = ?", INSTANCE);
+    const before = saved();
+    harness.net.once.push({ match: /POST .*\/resize$/, reply: new Response(JSON.stringify({ error: { code: "quota_exceeded", message: "No room." } }), { status: 422 }) });
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { cpu: 4, memory: 16, disk: 24 })).ok).toBe(false);
+    expect(saved()).toEqual(before);
+  });
+
   it("an account whose big disk slept all day has its day in analytics, with its cost split as the provider billed it", async () => {
     const day = new Date(NOW).toISOString().slice(0, 10);
     Object.assign(harness.env, { POSTHOG_PROJECT_TOKEN: "phc_test" });
