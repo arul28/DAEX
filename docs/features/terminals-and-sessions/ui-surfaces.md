@@ -385,7 +385,7 @@ uses it too.
 
 Compact 8–10 top-level rows with at most two submenu levels.
 - **Lead:** **Customize Lead…**, **Name & status ▸** (Rename, Set tag, Generate…),
-  **Pin** (+ grid toggle), then **Lead ▸** (Save as Scout…, Demote to normal chat),
+  **Pin** (+ grid toggle), then **Lead ▸** (Save as Scout…, Demote to chat),
   **Lane ▸** (Go to lane + lane actions/Open in/Copy/Color), **Organize ▸**
   (Change status, Workstream group, Notifications), **Session ▸** (Hand off section,
   Fallback chain…, Pop out, Open in web, Copy ▸, Restart), then **Delete Lead…**.

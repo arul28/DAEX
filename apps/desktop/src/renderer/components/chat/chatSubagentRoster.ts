@@ -206,18 +206,18 @@ export function buildChatChildRoster(
   // inside Chat Actions -> Managing. Never re-scan the Lead's own machine
   // slice or sessions already present locally, or a pulled-up same-lane child
   // would be misclassified as cross-machine.
-  const localSessionIds = new Set<string>();
-  for (const session of safeSessions) {
-    localSessionIds.add(session.id);
-    const rawId = savedTerminalAddress(session.id)?.sessionId;
-    if (rawId) localSessionIds.add(rawId);
-  }
   const localBindingKey = options?.localBinding?.key ?? null;
   const isOwnSlice = (slice: LeadCrossMachineSlice): boolean => {
     if (localBindingKey && slice.binding?.key && slice.binding.key === localBindingKey) return true;
     return slice.sessions.some((session) => session.id === id || savedTerminalAddress(session.id)?.sessionId === id);
   };
-  if (options?.isLead && options.crossMachineSlices) {
+  if (hasCrossMachine && options?.crossMachineSlices) {
+    const localSessionIds = new Set<string>();
+    for (const session of safeSessions) {
+      localSessionIds.add(session.id);
+      const rawId = savedTerminalAddress(session.id)?.sessionId;
+      if (rawId) localSessionIds.add(rawId);
+    }
     const crossMatches: ChildChat[] = [];
     for (const slice of Object.values(options.crossMachineSlices)) {
       if (isOwnSlice(slice)) continue;

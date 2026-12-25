@@ -19628,7 +19628,7 @@ function AgentChatPaneContent({
     const lead = launchLeadOf(snapshot);
     if (!lead) return;
     endLeadDraft(workDraftProjectStateKey, lead);
-    void setSessionLead({ sessionId, lead }, pin).catch((leadError: unknown) => {
+    void setSessionLead({ sessionId, lead }, pin, null).catch((leadError: unknown) => {
       showToast({
         tone: "error",
         title: "The chat started, but not as a Lead",

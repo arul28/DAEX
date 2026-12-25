@@ -205,20 +205,20 @@ function sortNestedChildren<T extends SpawnNestingSession>(children: T[]): T[] {
 function immediateSubagentParentId<T extends SpawnNestingSession>(
   session: T,
   localById: ReadonlyMap<string, T>,
-  lookupById: ReadonlyMap<string, T>,
+  parentSessions: ReadonlyMap<string, T> | undefined,
   isLead: (session: T) => boolean,
 ): string | null {
   if (session.spawnKind !== "subagent") return null;
   const rawParentId = session.orchestrationParentSessionId?.trim() ?? "";
   if (!rawParentId) return null;
   const foreignCaller = parseForeignCallerSessionId(rawParentId);
+  const lookup = (id: string): T | undefined => localById.get(id) ?? parentSessions?.get(id);
   // Unwrap `remote:<deviceId>:<chatId>` so a Lead on one machine can tuck its
   // managed lanes even when they carry a cross-machine parent reference.
-  const parentId = lookupById.has(rawParentId)
-    ? rawParentId
-    : (foreignCaller?.chatSessionId ?? rawParentId);
+  const rawParent = lookup(rawParentId);
+  const parentId = rawParent ? rawParentId : (foreignCaller?.chatSessionId ?? "");
   if (!parentId || parentId === session.id) return null;
-  const parent = lookupById.get(parentId);
+  const parent = rawParent ?? lookup(parentId);
   if (!parent) return null;
   // Only a chat lists its subagents (its actions pane). A child of a tracked
   // CLI or a shell stays a top-level row, or nothing would show it.
@@ -274,7 +274,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
      * Lead parent for subagents in `sessions`. Ordinary non-Lead parents still
      * require a same-lane match within `sessions` itself.
      */
-    parentSessions?: readonly T[];
+    parentSessions?: ReadonlyMap<string, T>;
     /**
      * Optional override for checking whether a parent session is a Lead (for
      * example, to honor optimistic promote/demote state). Defaults to
@@ -286,22 +286,22 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   if (sessions.length === 0) return emptySpawnNestingIndex<T>();
   const nowMs = options?.nowMs ?? Date.now();
   const isLead = options?.isLead ?? isLeadSession;
+  const parentSessions = options?.parentSessions;
   const localById = new Map<string, T>();
-  const lookupById = new Map<string, T>();
-  if (options?.parentSessions) {
-    for (const session of options.parentSessions) lookupById.set(session.id, session);
-  }
-  for (const session of sessions) {
-    localById.set(session.id, session);
-    lookupById.set(session.id, session);
-  }
-  const visibleParentIds = options?.visibleParentIds ?? new Set(lookupById.keys());
+  for (const session of sessions) localById.set(session.id, session);
+  const lookupParent = (id: string): T | undefined => localById.get(id) ?? parentSessions?.get(id);
+  const visibleParentIds = options?.visibleParentIds;
+  const isParentVisible = (id: string): boolean => (
+    visibleParentIds
+      ? visibleParentIds.has(id)
+      : (localById.has(id) || Boolean(parentSessions?.has(id)))
+  );
 
   const nestUnderImmediate = new Map<string, string>();
   for (const session of sessions) {
-    const parentId = immediateSubagentParentId(session, localById, lookupById, isLead);
+    const parentId = immediateSubagentParentId(session, localById, parentSessions, isLead);
     if (!parentId) continue;
-    const parent = lookupById.get(parentId);
+    const parent = lookupParent(parentId);
     if (!parent) continue;
     if (isQuietParent(parent, nowMs) && isNotDone(session, nowMs)) continue;
     nestUnderImmediate.set(session.id, parentId);
@@ -333,7 +333,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   for (const sessionId of candidateIds) {
     const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate);
     if (!rootParentId) continue;
-    const rootParent = lookupById.get(rootParentId);
+    const rootParent = lookupParent(rootParentId);
     const child = localById.get(sessionId);
     if (rootParent && child && isQuietParent(rootParent, nowMs) && isNotDone(child, nowMs)) {
       nestUnderImmediate.delete(sessionId);
@@ -347,7 +347,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   for (const session of sessions) {
     const rootParentId = flattenToRootParentId(session.id, nestUnderImmediate);
     if (!rootParentId) continue;
-    if (!visibleParentIds.has(rootParentId)) continue;
+    if (!isParentVisible(rootParentId)) continue;
     nestedChildIds.add(session.id);
     nestedChildToRootParentId.set(session.id, rootParentId);
     const list = childrenByRootParentId.get(rootParentId) ?? [];
@@ -377,24 +377,25 @@ export function attachedShellNestParentId(
 export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
   sessions: readonly T[],
   nestedChildToRootParentId: ReadonlyMap<string, string>,
-  visibleParentIds: ReadonlySet<string>,
+  visibleParentIds?: ReadonlySet<string>,
   nowMs?: number,
-  parentSessions?: readonly T[],
+  parentSessions?: ReadonlyMap<string, T>,
 ): Map<string, T[]> {
-  let byId: Map<string, T> | null = null;
-  if (nowMs !== undefined) {
-    byId = new Map<string, T>();
-    if (parentSessions) {
-      for (const session of parentSessions) byId.set(session.id, session);
-    }
-    for (const session of sessions) byId.set(session.id, session);
-  }
   const map = new Map<string, T[]>();
+  if (sessions.length === 0) return map;
+  const localById = (nowMs !== undefined || !visibleParentIds)
+    ? new Map<string, T>(sessions.map((session) => [session.id, session] as const))
+    : null;
+  const isParentVisible = (id: string): boolean => (
+    visibleParentIds
+      ? visibleParentIds.has(id)
+      : Boolean(localById?.has(id) || parentSessions?.has(id))
+  );
   for (const session of sessions) {
     const parentId = attachedShellNestParentId(session, nestedChildToRootParentId);
-    if (!parentId || !visibleParentIds.has(parentId)) continue;
-    if (byId && nowMs !== undefined) {
-      const parent = byId.get(parentId);
+    if (!parentId || !isParentVisible(parentId)) continue;
+    if (localById && nowMs !== undefined) {
+      const parent = localById.get(parentId) ?? parentSessions?.get(parentId);
       if (parent && isQuietParent(parent, nowMs) && spawnNestingPhase(session, nowMs) === "needs_you") continue;
     }
     const list = map.get(parentId) ?? [];
@@ -410,7 +411,7 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   options?: {
     nowMs?: number;
     visibleParentIds?: ReadonlySet<string>;
-    parentSessions?: readonly T[];
+    parentSessions?: ReadonlyMap<string, T>;
     isLead?: (session: T) => boolean;
     nestSubagents?: boolean;
   },
@@ -420,19 +421,10 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   const index = nestSubagents
     ? indexNestedSubagents(sessions, { ...options, nowMs })
     : emptySpawnNestingIndex<T>();
-  let visibleParentIds = options?.visibleParentIds;
-  if (!visibleParentIds) {
-    const ids = new Set<string>();
-    if (options?.parentSessions) {
-      for (const session of options.parentSessions) ids.add(session.id);
-    }
-    for (const session of sessions) ids.add(session.id);
-    visibleParentIds = ids;
-  }
   const attachedShellsByParentId = groupAttachedShellsByParentId(
     sessions,
     index.nestedChildToRootParentId,
-    visibleParentIds,
+    options?.visibleParentIds,
     nowMs,
     options?.parentSessions,
   );

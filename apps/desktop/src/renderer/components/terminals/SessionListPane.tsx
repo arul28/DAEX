@@ -90,6 +90,7 @@ import {
   type WorkLaneFocusStatus,
 } from "./workLaneFocus";
 import {
+  filterRosterStable,
   lastActivityMsForSessions,
   parseIsoTimestampCached,
   summarizeLaneFocusCached,
@@ -2159,6 +2160,10 @@ export const SessionListPane = React.memo(function SessionListPane({
       : [...allSessionsUnfiltered, ...foreignRows.flatMap((row) => row.sessions)]),
     [allSessionsUnfiltered, foreignRows],
   );
+  const clockSessionById = useMemo(
+    () => new Map(clockSessions.map((session) => [session.id, session] as const)),
+    [clockSessions],
+  );
   // Foreign lanes worth a row: ones with chats, after the same search, lane, and
   // chip filters the local list applies. Lanes elsewhere with nothing running
   // stay out of the sidebar — the union is about work in flight, not an inventory.
@@ -2256,6 +2261,15 @@ export const SessionListPane = React.memo(function SessionListPane({
     return rootParentId != null && unfilteredActiveLeadIdSet.has(rootParentId);
   }, [unfilteredActiveLeadIdSet]);
 
+  const withActiveLeads = useCallback((
+    excluded: ReadonlySet<string>,
+    roster: readonly TerminalSessionSummary[],
+  ): ReadonlySet<string> => (
+    unfilteredActiveLeadIdSet.size > 0 && roster.some((session) => unfilteredActiveLeadIdSet.has(session.id))
+      ? new Set([...excluded, ...unfilteredActiveLeadIdSet])
+      : excluded
+  ), [unfilteredActiveLeadIdSet]);
+
   // Same-lane `spawnKind: "subagent"` chats (and Lead cross-lane / cross-machine
   // managed children) nest under the parent in by-lane list mode only. When a
   // search query is active, disable nesting so matching hidden managed children
@@ -2268,24 +2282,24 @@ export const SessionListPane = React.memo(function SessionListPane({
   // shells, and the ids that must not also render as top-level cards.
   const workNesting = useMemo(
     () => buildWorkNesting(allSessions, {
-      parentSessions: clockSessions,
+      parentSessions: clockSessionById,
       visibleParentIds: visibleAllSessionIdSet,
       nestSubagents,
       nowMs: foreignFilingNowMs,
       isLead: isEffectiveLead,
     }),
-    [allSessions, clockSessions, visibleAllSessionIdSet, nestSubagents, foreignFilingNowMs, isEffectiveLead],
+    [allSessions, clockSessionById, visibleAllSessionIdSet, nestSubagents, foreignFilingNowMs, isEffectiveLead],
   );
   // Shelves, Focus folding and sort anchors read this one, so it must not follow
   // the search box: typing would otherwise move lanes and groups between shelves.
   const unfilteredNesting = useMemo(
     () => buildWorkNesting(allSessionsUnfiltered, {
-      parentSessions: clockSessions,
+      parentSessions: clockSessionById,
       nestSubagents: nestSubagentsUnfiltered,
       nowMs: foreignFilingNowMs,
       isLead: isEffectiveLead,
     }),
-    [allSessionsUnfiltered, clockSessions, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead],
+    [allSessionsUnfiltered, clockSessionById, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead],
   );
   const unfilteredForeignNestingByCompositeId = useMemo(() => {
     const map = new Map<string, WorkNesting<TerminalSessionSummary>>();
@@ -2293,7 +2307,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       map.set(
         `${row.machineId}:${row.lane.id}`,
         buildWorkNesting(row.sessions, {
-          parentSessions: clockSessions,
+          parentSessions: clockSessionById,
           nestSubagents: nestSubagentsUnfiltered,
           nowMs: foreignFilingNowMs,
           isLead: isEffectiveLead,
@@ -2301,7 +2315,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       );
     }
     return map;
-  }, [clockSessions, foreignRows, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead]);
+  }, [clockSessionById, foreignRows, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead]);
   // Live-children badge: count, per spawner id, its still-running spawned chats.
   // Counts from the UNFILTERED session list (not `allSessions`, which is already
   // search/lane-filtered) so hiding a running child by filter does not undercount
@@ -2631,8 +2645,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       // the top Leads shelf; skip them here so a lane holding only an active
       // Lead + quiet chats does not falsely fold to Working or stay held out.
       const focusRoster = unfilteredActiveLeadIdSet.size > 0
-        && roster.some((session) => isOwnedByLeadShelf(session.id, unfilteredNesting))
-        ? roster.filter((session) => !isOwnedByLeadShelf(session.id, unfilteredNesting))
+        ? filterRosterStable(roster, (session) => !isOwnedByLeadShelf(session.id, unfilteredNesting))
         : roster;
       map.set(laneId, summarizeLaneFocusCached({
         sessions: focusRoster,
@@ -3192,7 +3205,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const nowMs = foreignFilingNowMs;
     const fullNesting = unfilteredForeignNestingByCompositeId.get(compositeLaneId)
       ?? buildWorkNesting(fullRow.sessions, {
-        parentSessions: clockSessions,
+        parentSessions: clockSessionById,
         nestSubagents: nestSubagentsUnfiltered,
         nowMs,
         isLead: isEffectiveLead,
@@ -3203,7 +3216,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const nesting = !anyListFilterActive && row.sessions === fullRow.sessions && nestSubagents === nestSubagentsUnfiltered
       ? fullNesting
       : buildWorkNesting(row.sessions, {
-          parentSessions: clockSessions,
+          parentSessions: clockSessionById,
           visibleParentIds: visibleAllSessionIdSet,
           nestSubagents,
           nowMs,
@@ -3213,13 +3226,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       ? fullQuiet
       : partitionQuietSessions(row.sessions, effectiveFilingBuckets);
     const excluded = fullNesting.excludedTopLevelIds;
-    const hasLeadShelfSession = unfilteredActiveLeadIdSet.size > 0
-      && fullRow.sessions.some((session) => isOwnedByLeadShelf(session.id, fullNesting));
-    const excludedOrActiveLead = hasLeadShelfSession
-      ? new Set([...excluded, ...unfilteredActiveLeadIdSet])
-      : excluded;
-    const focusSessions = hasLeadShelfSession
-      ? fullRow.sessions.filter((session) => !isOwnedByLeadShelf(session.id, fullNesting))
+    const excludedOrActiveLead = withActiveLeads(excluded, fullRow.sessions);
+    const focusSessions = unfilteredActiveLeadIdSet.size > 0
+      ? filterRosterStable(fullRow.sessions, (session) => !isOwnedByLeadShelf(session.id, fullNesting))
       : fullRow.sessions;
     // A foreign lane has no local PR snapshot, so its running rows read
     // Working rather than Waiting; both fold alike.
@@ -3252,7 +3261,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   }), [
     anyListFilterActive,
     busySubagentParentIds,
-    clockSessions,
+    clockSessionById,
     filingBucketsForForeignSessions,
     foldBusyLanesActive,
     foreignFilingNowMs,
@@ -3262,10 +3271,11 @@ export const SessionListPane = React.memo(function SessionListPane({
     nestSubagents,
     nestSubagentsUnfiltered,
     stallNowMs,
-    unfilteredActiveLeadIdSet,
+    unfilteredActiveLeadIdSet.size,
     unfilteredForeignNestingByCompositeId,
     visibleAllSessionIdSet,
     visibleForeignRows,
+    withActiveLeads,
     workPinnedLaneIdSet,
     workSeenAtBySessionId,
   ]);
@@ -3424,7 +3434,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           shelf: laneShelfFor(lane.id),
         })),
       ...foreignLaneShelving
-        .filter((entry) => entry.row.sessions.some(
+        .filter((entry) => (foreignRowByCompositeId.get(entry.compositeLaneId) ?? entry.row).sessions.some(
           (session) => !entry.fullNesting.excludedTopLevelIds.has(session.id) && !unfilteredActiveLeadIdSet.has(session.id),
         ))
         .map((entry) => ({
@@ -3443,6 +3453,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     return next;
   }, [
     foreignLaneShelving,
+    foreignRowByCompositeId,
     laneShelfFor,
     orderedLanes,
     unfilteredActiveLeadIdSet,
@@ -3492,10 +3503,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       excluded: ReadonlySet<string>,
       isQuiet: (sessionId: string) => boolean,
     ): boolean => {
-      const effectiveExcluded = unfilteredActiveLeadIdSet.size > 0
-        && roster.some((session) => unfilteredActiveLeadIdSet.has(session.id))
-        ? new Set([...excluded, ...unfilteredActiveLeadIdSet])
-        : excluded;
+      const effectiveExcluded = withActiveLeads(excluded, roster);
       if (countLaneOwnRows(roster, effectiveExcluded) !== 1) return false;
       // Its one own row is snoozed or settled while a grouped chat keeps the
       // lane live: only the header's quiet tail keeps that row put away.
@@ -3552,6 +3560,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     unfilteredNesting.excludedTopLevelIds,
     unfilteredForeignNestingByCompositeId,
     unfilteredActiveLeadIdSet,
+    withActiveLeads,
   ]);
 
   // Cheap order signature for the sink animation: without it `layout` would
@@ -6132,7 +6141,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                   >
                     {failedCount > 0 ? (
                       <span
-                        className="inline-flex items-center gap-0.5 text-[var(--color-danger)]"
+                        className="inline-flex items-center gap-0.5 text-[var(--color-error)]"
                         title={`${failedCount} failed`}
                       >
                         <X size={9} weight="bold" aria-hidden />
@@ -6517,7 +6526,8 @@ export const SessionListPane = React.memo(function SessionListPane({
         const laneHandoffJobs = handoffJobsByLaneId.get(laneId) ?? [];
         if (visibleCount + laneHandoffJobs.length === 0) return null;
         const collapsed = workCollapsedLaneIds.includes(laneId);
-        const trimmedLaneName = (ungrouped[0] ? sessionLaneDisplayName(ungrouped[0]) : list[0] ? sessionLaneDisplayName(list[0]) : "").trim();
+        const laneSample = ungrouped[0] ?? list[0];
+        const trimmedLaneName = laneSample ? sessionLaneDisplayName(laneSample).trim() : "";
         const label = trimmedLaneName.length > 0 ? trimmedLaneName : laneHandoffJobs[0]?.laneName ?? laneId;
         const canRefreshRecords = Boolean(onRefreshOrphanSessions);
         return (
@@ -6578,7 +6588,8 @@ export const SessionListPane = React.memo(function SessionListPane({
         const laneHandoffJobs = handoffJobsByLaneId.get(laneId) ?? [];
         if (visibleCount + laneHandoffJobs.length === 0) return null;
         const collapsed = workCollapsedLaneIds.includes(laneId);
-        const trimmedLaneName = (ungrouped[0] ? sessionLaneDisplayName(ungrouped[0]) : list[0] ? sessionLaneDisplayName(list[0]) : "").trim();
+        const laneSample = ungrouped[0] ?? list[0];
+        const trimmedLaneName = laneSample ? sessionLaneDisplayName(laneSample).trim() : "";
         const label = trimmedLaneName.length > 0 ? trimmedLaneName : laneHandoffJobs[0]?.laneName ?? laneId;
         return (
           <StickyGroupHeader

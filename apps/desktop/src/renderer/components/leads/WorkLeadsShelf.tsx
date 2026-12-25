@@ -73,6 +73,7 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
         type="button"
         data-session-row={item.session.id}
         data-session-id={item.session.id}
+        data-session-row-action=""
         data-lead-tile={item.session.id}
         data-selected={selected ? "true" : undefined}
         aria-pressed={selected}
@@ -237,7 +238,7 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
               ) : null}
               {hiddenFailedCount > 0 ? (
                 <span
-                  className="inline-flex items-center gap-1 text-[var(--color-danger)]"
+                  className="inline-flex items-center gap-1 text-[var(--color-error)]"
                   title={`${hiddenFailedCount} hidden Lead${hiddenFailedCount === 1 ? "" : "s"} failed`}
                 >
                   <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-rose-400" />

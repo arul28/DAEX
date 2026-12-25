@@ -2481,6 +2481,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
 
       {leadActions.customizeTarget ? (
         <LeadCustomizePopover
+          key={leadActions.customizeTarget.session.id}
           session={work.sessionsById.get(leadActions.customizeTarget.session.id) ?? leadActions.customizeTarget.session}
           anchor={leadActions.customizeTarget.anchor}
           binding={leadActions.customizeTarget.binding}

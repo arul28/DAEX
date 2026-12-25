@@ -268,19 +268,6 @@ export function LeadCustomizePopover({
       mountedRef.current = false;
     };
   }, []);
-  const prevSessionIdRef = useRef(session.id);
-  useEffect(() => {
-    if (prevSessionIdRef.current === session.id) return;
-    prevSessionIdRef.current = session.id;
-    generationSeqRef.current += 1;
-    setSubmitting(false);
-    const initial = lead?.avatar.color;
-    setCustomColor(
-      initial && !PRESET_COLOR_HEXES.has(initial.toLowerCase())
-        ? { hex: initial, eyeColor: lead?.avatar.eyeColor ?? null }
-        : null,
-    );
-  }, [lead?.avatar.color, lead?.avatar.eyeColor, session.id]);
   const leadColor = lead?.avatar.color ?? null;
   const leadEyeColor = lead?.avatar.eyeColor ?? null;
   useEffect(() => {
@@ -308,25 +295,21 @@ export function LeadCustomizePopover({
   /** Every pick is the person's own choice, which no automatic upgrade may replace. */
   const pick = useLatestCallback((patch: Partial<LeadAvatarConfig>) => {
     if (!lead) return;
-    const cancelsGeneration = patch.generating === false;
+    if (patch.generating === false) {
+      generationSeqRef.current += 1;
+      setSubmitting(false);
+    }
     void setSessionLead(
       { sessionId: session.id, lead: { ...lead, avatar: { ...lead.avatar, ...patch, manuallyCustomized: true } } },
       binding,
       session.lead ?? null,
-    )
-      .then((updated) => {
-        if ((cancelsGeneration || updated?.lead?.avatar.generating === false) && mountedRef.current) {
-          generationSeqRef.current += 1;
-          setSubmitting(false);
-        }
-      })
-      .catch((error: unknown) => {
-        showToast({
-          title: "Couldn't update Lead",
-          message: plainErrorText(error, "Please try again."),
-          tone: "error",
-        });
+    ).catch((error: unknown) => {
+      showToast({
+        title: "Couldn't update Lead",
+        message: plainErrorText(error, "Please try again."),
+        tone: "error",
       });
+    });
   });
 
   const pickShape = useCallback(
@@ -406,8 +389,8 @@ export function LeadCustomizePopover({
             <>
               <button
                 type="button"
-                title={`Current (${customColor.hex})`}
-                aria-label="Color Current"
+                title={`Custom (${customColor.hex})`}
+                aria-label="Color Custom"
                 aria-pressed={activeColor === customColor.hex.toLowerCase()}
                 data-testid="lead-color-current"
                 onClick={() => pick({ color: customColor.hex, eyeColor: customColor.eyeColor })}

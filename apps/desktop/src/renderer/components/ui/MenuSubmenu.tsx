@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import type { Icon } from "@phosphor-icons/react";
 
+import { isImeComposing } from "../../lib/imeComposition";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { Z_LAYERS } from "./zLayers";
 
@@ -147,32 +148,29 @@ export function MenuSubmenu({
 
   const scheduleOpen = useCallback(() => {
     if (disabled || open) return;
+    // Don't open a sibling submenu over an inline text field (e.g. Rename or
+    // Set tag) while the user is typing inside the same menu.
+    if (hasFocusedEditableFieldIn(triggerRef.current?.closest("[role='menu']") ?? null)) return;
     clearTimers();
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
+      if (hasFocusedEditableFieldIn(triggerRef.current?.closest("[role='menu']") ?? null)) return;
       openNow();
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);
-
-  const hasFocusedFieldInPanel = useCallback((): boolean => {
-    const panel = panelRef.current;
-    if (!panel || typeof document === "undefined") return false;
-    const active = document.activeElement;
-    return Boolean(active && panel.contains(active) && isEditableField(active));
-  }, []);
 
   const scheduleClose = useCallback(() => {
     // Keep the panel open while an inline text field inside it (e.g. Rename or
     // Set tag) has focus; moving the pointer away while typing would otherwise
     // blur the field, commit half-typed text, and close the menu.
-    if (hasFocusedFieldInPanel()) return;
+    if (hasFocusedEditableFieldIn(panelRef.current)) return;
     clearTimers();
     closeTimer.current = setTimeout(() => {
       closeTimer.current = null;
-      if (hasFocusedFieldInPanel()) return;
+      if (hasFocusedEditableFieldIn(panelRef.current)) return;
       closeNow();
     }, SUBMENU_CLOSE_DELAY_MS);
-  }, [clearTimers, closeNow, hasFocusedFieldInPanel]);
+  }, [clearTimers, closeNow]);
 
   // Place after the panel has a measurable size, then reveal it. Measuring in a
   // layout effect keeps the flip decision in the same frame as the paint, so a
@@ -281,16 +279,14 @@ export function MenuSubmenu({
             ...panelStyle,
           }}
           onPointerEnter={clearTimers}
-          onPointerLeave={() => {
-            if (!hasFocusedFieldInPanel()) scheduleClose();
-          }}
+          onPointerLeave={scheduleClose}
           onKeyDown={(event) => {
             // A nested submenu's panel sits inside this one and handles its
             // own keys; they bubble here but are not ours.
             if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
             const inField = isEditableField(event.target);
             if (event.key === "Escape") {
-              if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+              if (event.defaultPrevented || isImeComposing(event)) return;
               event.preventDefault();
               event.stopPropagation();
               returnFocusAndClose();
@@ -326,10 +322,14 @@ export function MenuSubmenu({
 }
 
 function isEditableField(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return true;
-  if (target instanceof HTMLElement && target.isContentEditable) return true;
-  return target.closest("[contenteditable]:not([contenteditable='false'])") !== null;
+  return target instanceof HTMLElement && target.isContentEditable;
+}
+
+function hasFocusedEditableFieldIn(container: Element | null): boolean {
+  if (!container || typeof document === "undefined") return false;
+  const active = document.activeElement;
+  return Boolean(active && container.contains(active) && isEditableField(active));
 }
 
 /** The panel's own enabled rows; a nested submenu's rows are its own. */

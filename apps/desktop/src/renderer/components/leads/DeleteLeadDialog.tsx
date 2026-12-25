@@ -178,8 +178,6 @@ export function DeleteLeadDialog({
   const executingRef = useRef(false);
   const [progressText, setProgressText] = useState<string | null>(null);
   const [failures, setFailures] = useState<readonly string[]>([]);
-  /** What an earlier try finished, as `row:action`: Retry never does it twice. */
-  const doneKeysRef = useRef(new Set<string>());
   /** Rows whose full action already succeeded: never re-added from a lagging live store. */
   const completedRowKeysRef = useRef(new Set<string>());
   /** Threads already released/deleted before a later step failed: Retry skips them. */
@@ -216,7 +214,7 @@ export function DeleteLeadDialog({
 
   const releaseThreads = async (row: LeadCleanupRow) => {
     for (const thread of row.threads) {
-      if (releasedThreadIdsRef.current.has(thread.id)) continue;
+      if (releasedThreadIdsRef.current.has(thread.id) || deletedThreadIdsRef.current.has(thread.id)) continue;
       // A sleeping computer of its own keeps its chats as they are, and nothing
       // here deletes them: waking it to say so could use credits.
       const rests = row.binding != null && cloudMachineKeyAtRest(row.binding) != null;
@@ -289,8 +287,8 @@ export function DeleteLeadDialog({
           ]
         : liveRows;
       const plan = mergedRows
-        .map((row) => ({ row, action: actionFor(row) }))
-        .filter(({ row, action }) => !doneKeysRef.current.has(`${row.key}:${action}`));
+        .filter((row) => !completedRowKeysRef.current.has(row.key))
+        .map((row) => ({ row, action: actionFor(row) }));
 
       const leadPin = binding ?? projectBinding ?? null;
       const gone = cloudComputerGone(leadPin);
@@ -314,7 +312,6 @@ export function DeleteLeadDialog({
         setProgressText(`${row.laneName} (${index + 1}/${plan.length})…`);
         try {
           await runRow(row, action);
-          doneKeysRef.current.add(`${row.key}:${action}`);
           completedRowKeysRef.current.add(row.key);
           succeededRowKeys.add(row.key);
         } catch (error) {

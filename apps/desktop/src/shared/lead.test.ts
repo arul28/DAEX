@@ -426,10 +426,16 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(index.nestedChildToRootParentId.get("child-done")).toBe("lead-quiet");
   });
 
-  it("tucks cross-machine and foreign cross-lane subagents under a Lead via parentSessions without tucking non-Lead cross-machine peers or colliding lane ids", () => {
+  it("tucks cross-machine and foreign cross-lane subagents under a Lead via parentSessions without tucking non-Lead cross-machine peers, colliding lane ids, or active children of a settled Lead", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "lead-mac", promotedAt: "2026-12-24T09:00:00.000Z" });
     const cloudLeadConfig = createDefaultLeadConfig({ seed: "lead-cloud", promotedAt: "2026-12-24T09:05:00.000Z" });
     const macLead = makeSession({ id: "lead-mac", laneId: "lane-main", lead: leadConfig });
+    const settledMacLead = makeSession({
+      id: "lead-settled-mac",
+      laneId: "lane-main",
+      lead: leadConfig,
+      settledAt: "2026-12-24T09:30:00.000Z",
+    });
     const cloudLead = makeSession({ id: "lead-cloud", laneId: "lane-cloud-a", lead: cloudLeadConfig });
     const macRegular = makeSession({ id: "reg-mac", laneId: "lane-main", lead: null });
 
@@ -488,25 +494,47 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
       spawnKind: "subagent",
       orchestrationParentSessionId: "reg-mac",
     });
+    const runningCloudChildOfSettledLead = makeSession({
+      id: "child-cloud-running",
+      laneId: "lane-cloud-1",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:dev-mac:lead-settled-mac",
+      status: "running",
+      runtimeState: "running",
+    });
+    const doneCloudChildOfSettledLead = makeSession({
+      id: "child-cloud-done",
+      laneId: "lane-cloud-1",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:dev-mac:lead-settled-mac",
+      status: "running",
+      runtimeState: "idle",
+      settledAt: "2026-12-24T09:20:00.000Z",
+    });
 
-    const combinedRoster = [
-      macLead,
-      cloudLead,
-      macRegular,
-      cloudChildOfMacLead,
-      cloudGrandchild,
-      cloudAttachedShell,
-      cloudPeerOfMacLead,
-      cloudCrossLaneChildOfCloudLead,
-      localChildOfCloudLead,
-      cloudChildSameLaneIdRemoteRef,
-      cloudChildSameLaneIdBareRef,
-    ];
+    const combinedRosterById = new Map(
+      [
+        macLead,
+        settledMacLead,
+        cloudLead,
+        macRegular,
+        cloudChildOfMacLead,
+        cloudGrandchild,
+        cloudAttachedShell,
+        cloudPeerOfMacLead,
+        cloudCrossLaneChildOfCloudLead,
+        localChildOfCloudLead,
+        cloudChildSameLaneIdRemoteRef,
+        cloudChildSameLaneIdBareRef,
+        runningCloudChildOfSettledLead,
+        doneCloudChildOfSettledLead,
+      ].map((session) => [session.id, session] as const),
+    );
 
     // 1. Foreign fan-out lane (only contains children of Mac Lead + a peer)
     const cloudFanoutSlice = [cloudChildOfMacLead, cloudGrandchild, cloudAttachedShell, cloudPeerOfMacLead];
     const fanoutNesting = buildWorkNesting(cloudFanoutSlice, {
-      parentSessions: combinedRoster,
+      parentSessions: combinedRosterById,
       nowMs,
     });
     expect(fanoutNesting.nestedChildToRootParentId.get("child-cloud-1")).toBe("lead-mac");
@@ -518,7 +546,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
 
     // 2. Foreign cross-lane child of a Cloud Lead (different lane on same foreign machine)
     const foreignCrossLaneNesting = buildWorkNesting([cloudCrossLaneChildOfCloudLead], {
-      parentSessions: combinedRoster,
+      parentSessions: combinedRosterById,
       nowMs,
     });
     expect(foreignCrossLaneNesting.nestedChildToRootParentId.get("child-cloud-b")).toBe("lead-cloud");
@@ -526,7 +554,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
 
     // 3. Local child of a foreign Cloud Lead
     const localNesting = buildWorkNesting([macLead, macRegular, localChildOfCloudLead], {
-      parentSessions: combinedRoster,
+      parentSessions: combinedRosterById,
       nowMs,
     });
     expect(localNesting.nestedChildToRootParentId.get("child-local-of-cloud")).toBe("lead-cloud");
@@ -534,7 +562,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
 
     // 4. Non-Lead parent in parentSessions never tucks across machines even if laneId collides
     const collidingLaneNesting = buildWorkNesting([cloudChildSameLaneIdRemoteRef, cloudChildSameLaneIdBareRef], {
-      parentSessions: combinedRoster,
+      parentSessions: combinedRosterById,
       nowMs,
     });
     expect(collidingLaneNesting.nestedChildIds.size).toBe(0);
@@ -543,47 +571,21 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     // 5. Machine filter hiding Mac Lead keeps its Cloud child visible (and shell attached to child)
     const cloudOnlyVisibleIds = new Set(cloudFanoutSlice.map((s) => s.id));
     const filteredFanoutNesting = buildWorkNesting(cloudFanoutSlice, {
-      parentSessions: combinedRoster,
+      parentSessions: combinedRosterById,
       visibleParentIds: cloudOnlyVisibleIds,
       nowMs,
     });
     expect(filteredFanoutNesting.excludedTopLevelIds.has("child-cloud-1")).toBe(false);
     expect(filteredFanoutNesting.excludedTopLevelIds.has("shell-cloud-1")).toBe(true);
     expect(filteredFanoutNesting.attachedShellsByParentId.get("child-cloud-1")?.map((s) => s.id)).toEqual(["shell-cloud-1"]);
-  });
 
-  it("pulls up running cross-machine children when their Lead parent in parentSessions is settled", () => {
-    const leadConfig = createDefaultLeadConfig({ seed: "lead-settled", promotedAt: "2026-12-24T09:00:00.000Z" });
-    const settledMacLead = makeSession({
-      id: "lead-settled-mac",
-      laneId: "lane-main",
-      lead: leadConfig,
-      settledAt: "2026-12-24T09:30:00.000Z",
-    });
-    const runningCloudChild = makeSession({
-      id: "child-cloud-running",
-      laneId: "lane-cloud-1",
-      spawnKind: "subagent",
-      orchestrationParentSessionId: "remote:dev-mac:lead-settled-mac",
-      status: "running",
-      runtimeState: "running",
-    });
-    const doneCloudChild = makeSession({
-      id: "child-cloud-done",
-      laneId: "lane-cloud-1",
-      spawnKind: "subagent",
-      orchestrationParentSessionId: "remote:dev-mac:lead-settled-mac",
-      status: "running",
-      runtimeState: "idle",
-      settledAt: "2026-12-24T09:20:00.000Z",
-    });
-
-    const nesting = buildWorkNesting([runningCloudChild, doneCloudChild], {
-      parentSessions: [settledMacLead, runningCloudChild, doneCloudChild],
+    // 6. Settled cross-machine Lead pulls up running Cloud children while keeping done children tucked
+    const settledLeadNesting = buildWorkNesting([runningCloudChildOfSettledLead, doneCloudChildOfSettledLead], {
+      parentSessions: combinedRosterById,
       nowMs,
     });
-    expect(nesting.excludedTopLevelIds.has("child-cloud-running")).toBe(false);
-    expect(nesting.excludedTopLevelIds.has("child-cloud-done")).toBe(true);
-    expect(nesting.nestedChildToRootParentId.get("child-cloud-done")).toBe("lead-settled-mac");
+    expect(settledLeadNesting.excludedTopLevelIds.has("child-cloud-running")).toBe(false);
+    expect(settledLeadNesting.excludedTopLevelIds.has("child-cloud-done")).toBe(true);
+    expect(settledLeadNesting.nestedChildToRootParentId.get("child-cloud-done")).toBe("lead-settled-mac");
   });
 });
