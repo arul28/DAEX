@@ -364,6 +364,22 @@ describe("Cursor runs what the user picked", () => {
     expect((await service.getSessionSummary(session.id))?.fastMode).toBe(true);
   });
 
+  it("keeps a turn that starts while a switch to Cursor waits for its list", async () => {
+    let listArrives = (): void => {};
+    cursorModelsListMock.mockImplementation(() => new Promise((resolve) => { listArrives = () => resolve([composer2]); }));
+    const { service } = createService();
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+    cursorModelsListMock.mockClear();
+    const change = service.updateSession({ sessionId, modelId: "cursor/composer-2" });
+    await vi.waitFor(() => expect(cursorModelsListMock).toHaveBeenCalled());
+    void service.sendMessage({ sessionId, text: "Go on." }).catch(() => undefined);
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.some(({ method }) => method === "turn/start")).toBe(true));
+    listArrives();
+    await expect(change).rejects.toThrow("started to work");
+    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("openai/gpt-5.4");
+    service.forceDisposeAll();
+  });
+
   it("keeps Fast across a Cursor switch when the catalog cannot say", async () => {
     cursorModelsListMock.mockRejectedValue(new Error("network down"));
     vi.mocked(globalThis.fetch).mockImplementation(async () => { throw new Error("network down"); });

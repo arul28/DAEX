@@ -106098,10 +106098,13 @@ export function createAgentChatService(args: {
         if (policy.expectedChain !== undefined) throw new FallbackChainMoveSupersededError();
         throw new AdeExpectedError(`This chat's settings changed while ${BRAND.NAME} checked the model. Pick the model again if you still want it.`, "user");
       }
-      // The switch would stop a turn or a compaction that started. The fallback chain still moves, as it does with no wait.
+      // The switch would stop a turn or a compaction that started. Between two Cursor models the turn goes on, and
+      // the fallback chain still moves, as it does with no wait.
+      const stopsWork = isAcpChatProvider(requestedModel.nextProvider)
+        || (requestedModel.nextProvider === "cursor" && managed.session.provider !== "cursor");
       const turnStarted = (managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore)
         || (!busyBefore && runtimeMidTurn(managed));
-      if (turnStarted && isAcpChatProvider(requestedModel.nextProvider) && policy.expectedChain === undefined) {
+      if (turnStarted && stopsWork && policy.expectedChain === undefined) {
         throw turnInFlightError(`This chat started to work while ${BRAND.NAME} checked the model. Change the model when it is done.`);
       }
     }
