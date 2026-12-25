@@ -9,6 +9,7 @@
 import {
   CLOUD_MAC_DRIVE_GB_BYTES,
   CLOUD_MAC_STATE_SENTENCES,
+  CLOUD_MAC_UNSUPPORTED_SENTENCES,
   type CloudAccountState,
   type CloudComputerAction,
   type CloudComputerOs,
@@ -18,6 +19,7 @@ import {
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
 import { cloudRateText, type CloudAdsView, type CloudRatePair } from "./cloudAdPriceWords";
+import { cloudTierKindOf } from "./cloudTiers";
 import type { CloudUnitWords } from "./cloudUnitWords";
 
 export type { CloudComputerAction, CloudComputerOs, CloudMacOffer, CloudMacState };
@@ -72,6 +74,20 @@ export function isCloudMacMachine(machine: { os?: CloudComputerOs | null } | nul
  */
 export function cloudMachineAllows(machine: { unsupported?: readonly CloudComputerAction[] | null } | null | undefined, action: CloudComputerAction): boolean {
   return !machine?.unsupported?.includes(action);
+}
+
+/**
+ * Why this computer can't change its size, in one sentence, or null when it
+ * can. Asked before any card, question or save, so nobody says yes to a change
+ * the server then refuses. A Mac has one size; a kind this app doesn't know (a
+ * newer server's) has none here, and is never taken for a standard one.
+ */
+export function cloudResizeRefusal(
+  computer: { os?: CloudComputerOs | null; type?: string | null; unsupported?: readonly CloudComputerAction[] | null },
+): string | null {
+  if (computer.os === "mac" || computer.type === "mac") return CLOUD_MAC_UNSUPPORTED_SENTENCES.resize;
+  if (cloudMachineAllows(computer, "resize") && cloudTierKindOf(computer.type)) return null;
+  return `${BRAND.NAME} can't change the size of this kind of computer.`;
 }
 
 /** "6 CPU · 8 GB · 20 GB drive". */

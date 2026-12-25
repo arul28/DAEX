@@ -2199,7 +2199,7 @@ brain (same `launchId` and `laneId`).
 - **Lane:** Auto-create, then this project's DAEX Cloud lanes from computer
   metadata (nothing wakes). DAEX Cloud has no main checkout.
 - **Size** (new lane only): tiers from the account catalog; the default is the
-  account preference `cloudDefaultTier`.
+  account preference `cloudDefaultTier`, saved when the size popover closes.
 - Send: a new lane calls `chatLaunch.start` with `cloud`; an existing DAEX Cloud
   lane sends through its computer's pin (`adeCloudLaneBinding.ts`), waking it.
 - **Before Send**, a label holds Send off (text stays) when DAEX Cloud cannot take

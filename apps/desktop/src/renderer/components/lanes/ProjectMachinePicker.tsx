@@ -6,7 +6,7 @@ import type { LaneMachine } from "../../state/laneMachineRouting";
 import { adeCloudEnabled } from "../../state/cloudAccess";
 import { machineIdOfSlot } from "../../../shared/machineIdentity";
 import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
-import type { CloudSizeId } from "../../../shared/cloudTiers";
+import { cloudSizeShortLabel, type CloudSizeId } from "../../../shared/cloudTiers";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudLaneTarget } from "./useAdeCloudLaneTarget";
 import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachine";
@@ -153,6 +153,7 @@ function ProjectMachinePickerDialog({
   const offerCloud = request.adeCloudOriginUrl !== undefined;
   const adeCloud = useAdeCloudLaneTarget(offerCloud, request.adeCloudOriginUrl ?? null);
   const cloudPicked = offerCloud && selectedMachineId === ADE_CLOUD_MACHINE_ID;
+  const cloudTier = adeCloud.tiers.find((tier) => tier.id === adeCloud.tierId) ?? null;
   const cloudProblem = cloudPicked ? cloudLaneStartBlock(adeCloud.account, { newLane: true, sizeId: adeCloud.tierId, os: adeCloud.os })?.message ?? null : null;
   // An ADE Cloud computer reads "ADE Cloud".
   const labelOf = useMachineLabelForMachine();
@@ -216,7 +217,7 @@ function ProjectMachinePickerDialog({
           <span className={cloudProblem ? "text-[color:var(--kit-warn)]" : undefined}>
             {cloudProblem ?? (adeCloud.os === "mac"
               ? "A new Mac for this lane."
-              : `A new ${adeCloud.tiers.find((tier) => tier.id === adeCloud.tierId)?.label ?? "Small"} computer for this lane.`)}
+              : `A new ${cloudTier ? cloudSizeShortLabel(cloudTier) : "Small"} computer for this lane.`)}
           </span>
         </div>
       ) : null}

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight } from "@phosphor-icons/react";
 import { cloudCatalogOf, cloudHoursLeftMilli, idleDaysAfterGrowSentence, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneTierTiming } from "../../../shared/cloudLaneLife";
@@ -12,8 +12,10 @@ import {
   cloudSizeKinds,
   cloudSizeRank,
   cloudSizeShortLabel,
+  cloudSizeWithArticle,
   cloudTierChangeRateText,
   cloudTierHoursOnText,
+  cloudTierKindOf,
   type CloudSizeId,
   type CloudTier,
   type CloudTierShape,
@@ -27,11 +29,21 @@ import { useCrossMachineSessionById, useRetainedCrossMachineSlices, useSessionsF
 import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
+import { confirmDialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
 import { noticeTone } from "../ui/notice/noticeTones";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, changeCloudLaneTier, cloudLaneChangesAvailable } from "./cloudLaneActions";
 import { CloudSizeStepper } from "./CloudSizeStepper";
-import { tierChangeAndroidNote, tierChangeDiskChoices, tierChangeDiskLine, tierChangeDiskOnlyWait, tierChangeRefusal, tierChangeWaitText, type TierChangeComputer } from "./cloudTierChangeFacts";
+import {
+  tierChangeAndroidNote,
+  tierChangeDiskChoices,
+  tierChangeDiskLine,
+  tierChangeDiskOnlyWait,
+  tierChangeMoveLoses,
+  tierChangeRefusal,
+  tierChangeWaitText,
+  type TierChangeComputer,
+} from "./cloudTierChangeFacts";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -39,7 +51,9 @@ import { BRAND } from "../../../shared/brand";
  * The one tier-change card: what changes, why, the new rate, what the hours
  * left mean at that size, and the wait. "Change size" starts once the
  * agent finishes its turn, or at once with "Stop the running turn and do it
- * now" ticked; "Not now" leaves the size as it is.
+ * now" ticked; "Not now" leaves the size as it is. A size of the other kind
+ * is a move, which deletes the computer: its button says so in the warning
+ * colour, and an agent's request asks once more before it starts.
  *
  * The same card serves a person's change (Settings › ADE Cloud, the chat's
  * ADE Cloud chip), with the size picker, and an agent's request
@@ -197,6 +211,7 @@ export function CloudTierChangeCard({
   computer = null,
   diskOnly = false,
   onShowSizes,
+  onMoveChange,
 }: {
   facts: CloudTierChangeFacts;
   account: CloudAccountState | null;
@@ -228,6 +243,8 @@ export function CloudTierChangeCard({
   diskOnly?: boolean;
   /** Disk only: "Pick a bigger size" turns the card into the size change (the owner sets `diskOnly` false). */
   onShowSizes?: (() => void) | null;
+  /** The size shown is of the other kind, so the change is a move: the dialog around the card says it in its title. */
+  onMoveChange?: (move: boolean) => void;
 }) {
   // What it may change to, and the size it has now even where new computers can't pick that one: it is where the picker
   // starts, and a disk can still grow at it.
@@ -284,7 +301,7 @@ export function CloudTierChangeCard({
   const fromShape: CloudTierShape | null = computer?.type != null && computer.memoryGb != null
     ? { type: computer.type, cpu: computer.cpu ?? null, memoryGb: computer.memoryGb }
     : from;
-  const fromType = computer?.type ? (computer.type === "vm" ? "vm" : "default") : from?.type ?? null;
+  const fromType = computer?.type ? cloudTierKindOf(computer.type) : from?.type ?? null;
   // Until the person steps, the picker shows the size it has; at one the catalog doesn't list, the nearest of its kind.
   const startSize = useMemo(() => {
     if (from || !computer) return from;
@@ -296,11 +313,15 @@ export function CloudTierChangeCard({
   const to = diskMode ? from : sizes.find((tier) => tier.id === picked) ?? (pickable ? startSize : null);
   const move = Boolean(fromType && to && fromType !== to.type);
   const changed = to != null && to.id !== facts.fromSizeId;
+  useEffect(() => { onMoveChange?.(move); }, [move, onMoveChange]);
   const lessMemory = to && changed ? cloudMemoryDownText(fromShape?.memoryGb, to) : null;
   const available = cloudLaneChangesAvailable();
   const leftMilli = hoursLeftOf(account);
   // A borrowed computer pays the full price, ads or not.
   const adsView = cloudPricingOf(account) && !computer?.cloudChatRunner ? cloudAdsViewOf(account) : null;
+  // The price paid now, like the picker's and the time left: with ads while they are on.
+  const atNow = <T extends CloudTier>(tier: T): T => ({ ...tier, multiplierMilli: cloudTierRateNowMilli(tier, adsView) });
+  const withAds = [from, to].some((tier) => tier != null && atNow(tier).multiplierMilli !== tier.multiplierMilli);
   const hours = hoursText(leftMilli, to, words, adsView);
   const currentDiskGb = computer?.diskGb ?? null;
   // A size this computer's disk or files don't fit is refused, so it can't be started.
@@ -318,14 +339,32 @@ export function CloudTierChangeCard({
   const growDiskGb = growTo != null && diskGrow.choices.includes(growTo) ? growTo : diskMode ? diskGrow.choices[0] ?? null : null;
   // A bigger disk can shorten how long the computer may go unused: said before the grow, not after.
   const idleNote = account && currentDiskGb != null && growDiskGb != null ? idleDaysAfterGrowSentence(account.plan, currentDiskGb, growDiskGb) : null;
+  // An agent's request can show before the computer is read: until then nobody knows whether the size fits it.
+  const reading = !pickable && !diskMode && computer == null;
   // Something to start: a new size, or (disk only) a bigger disk at this size.
-  const startable = diskMode ? growDiskGb != null : changed;
+  const startable = diskMode ? growDiskGb != null : changed && !reading;
   const android = to && changed && fromType !== to.type
     ? tierChangeAndroidNote({ account, to, computer: computer ?? { diskGb: null, usedGb: null } })
     : null;
 
+  // The question before a move leaves with the card (another window answered the request).
+  const mounted = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    mounted.current = controller;
+    return () => controller.abort();
+  }, []);
+
   const start = async (timing: CloudLaneTierTiming) => {
     if (!to || !startable || !diskFits || notNowBusy) return;
+    if (move && !pickable && !(await confirmDialog({
+      title: `Delete this computer and move ${facts.laneName}?`,
+      message: tierChangeMoveLoses(to),
+      confirmLabel: "Move and delete it",
+      cancelLabel: "Go back",
+      destructive: true,
+      signal: mounted.current?.signal,
+    }))) return;
     setBusy(timing);
     onStartingChange?.(true);
     setError(null);
@@ -352,7 +391,7 @@ export function CloudTierChangeCard({
     ? `Grow the disk of ${facts.laneName}`
     : !to || !changed
     ? `Change the size of ${facts.laneName}`
-    : move ? `Move ${facts.laneName} to a ${cloudSizeShortLabel(to)} computer?` : `Change ${facts.laneName} to ${cloudSizeShortLabel(to)}?`;
+    : move ? `Move ${facts.laneName} to ${cloudSizeWithArticle(cloudSizeShortLabel(to))} computer?` : `Change ${facts.laneName} to ${cloudSizeShortLabel(to)}?`;
   const startLabel = diskMode
     ? (growDiskGb ? `Grow to ${growDiskGb} GB` : "Grow disk")
     : turnState === "idle"
@@ -392,7 +431,8 @@ export function CloudTierChangeCard({
             onPick={setPicked}
             leftMilli={leftMilli}
             words={words}
-            priced={adsView ? { view: adsView } : null}
+            // A borrowed computer's prices too are the account's: only the ads don't lower them.
+            priced={cloudPricingOf(account) ? { view: adsView } : null}
             markId={facts.fromSizeId}
             refusalOf={refusalOf}
             // Not before the list says what the computer is now.
@@ -412,8 +452,10 @@ export function CloudTierChangeCard({
             <CloudSizeIcon tier={to.id} size={16} />
             {cloudSizeShortLabel(to)}
           </span>
+          {/* The picker above says the new rate; here only what it is now. */}
           <span className="adecl-tier-rate kit-num">
-            {cloudTierChangeRateText(from, to, words)}
+            {!pickable ? `${cloudTierChangeRateText(from && atNow(from), atNow(to), words)}${withAds ? ", with ads" : ""}`
+              : from ? `${words.hourly(atNow(from).multiplierMilli / 1000)} now` : null}
           </span>
         </div>
       ) : null}
@@ -422,7 +464,7 @@ export function CloudTierChangeCard({
         <dl className="adecl-tier-facts">
           {facts.reason ? (<><dt>Why</dt><dd>{facts.reason}</dd></>) : null}
           {lessMemory ? (<><dt>Memory</dt><dd style={{ color: noticeTone("warning").text }}>{lessMemory}</dd></>) : null}
-          {hours ? (<><dt>{words.Noun}</dt><dd>{hours}</dd></>) : null}
+          {hours && !pickable ? (<><dt>{words.Noun}</dt><dd>{hours}</dd></>) : null}
           {diskLine || diskGrow.choices.length || diskGrow.why ? (
             <>
               <dt>Disk</dt>
@@ -452,7 +494,7 @@ export function CloudTierChangeCard({
           ) : null}
           {android ? (<><dt>Android</dt><dd style={android.fits ? undefined : { color: noticeTone("warning").text }}>{android.sentence}</dd></>) : null}
           {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
-          <dt>{move ? "Move" : "Wait"}</dt><dd>{to ? tierChangeWaitText({ to, move }) : null}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
+          <dt>{move ? "Move" : "Wait"}</dt><dd style={move ? { color: noticeTone("warning").text } : undefined}>{to ? tierChangeWaitText({ to, move }) : null}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
         </dl>
       ) : null}
 
@@ -469,6 +511,7 @@ export function CloudTierChangeCard({
           }}
         />
       ) : null}
+      {reading ? <p className="adecl-muted" role="status">{BRAND.NAME} is reading this computer first.</p> : null}
       {!available ? <p className="adecl-muted">{CLOUD_LANE_LIFE_UNAVAILABLE}</p> : null}
 
       <div className="adecl-tier-actions">
@@ -479,7 +522,7 @@ export function CloudTierChangeCard({
           </label>
         ) : <span />}
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={busy != null || notNowBusy} onClick={onNotNow}>{notNowLabel}</button>
-        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!startable || !available || !diskFits || busy != null || notNowBusy} onClick={() => void start(effectiveTiming)}>
+        <button type="button" className={cn("kit-btn", move ? "adecl-btn-move" : "adecl-btn-sky")} data-size="sm" disabled={!startable || !available || !diskFits || busy != null || notNowBusy} onClick={() => void start(effectiveTiming)}>
           {busy ? "Starting…" : startLabel}
         </button>
       </div>

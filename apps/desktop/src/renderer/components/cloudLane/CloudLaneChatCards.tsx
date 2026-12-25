@@ -7,6 +7,7 @@ import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
   cloudTierRequestOfCard,
+  cloudTierRequestTitle,
   isCloudTierRequestClosed,
   isCloudTierRequestCurrent,
   type CloudTierRequest,
@@ -21,6 +22,7 @@ import { CHAT_CARD_WIDTH_CLASS } from "../chat/chatCardPrimitives";
 import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { CloudLaneJobBar, CloudLaneJobCard } from "./CloudLaneJobCard";
@@ -317,11 +319,19 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
   const asking = Boolean(request) && !answered && !dismissed && !job;
   const { account, computer, computerSize } = useRequestFacts(request, asking && !pinned);
   const answer = useTierRequestAnswer({ request, binding });
+  // The change's card names sizes and rates too, once nothing here asks any more.
+  const jobAccount = useCloudAccount(job != null);
 
   if (!request) {
     return <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-muted px-3.5 py-2.5")}>{card.fallbackText}</p>;
   }
-  if (job) return <CloudLaneJobCard job={job} account={account} />;
+  if (job) {
+    // The chat's card is the last word: the lane is on the new computer, so there is no move to try again.
+    const ended = job.phase === "failed" && !job.keptTarget && answered?.keptTarget === true
+      ? { ...job, keptTarget: { instanceId: job.instanceId, machineKey: null } }
+      : job;
+    return <CloudLaneJobCard job={ended} account={account ?? jobAccount} />;
+  }
   if (answered || dismissed) {
     return (
       <p className={cn(CHAT_CARD_WIDTH_CLASS, "adecl-answered")}>
@@ -426,7 +436,7 @@ function PinnedTierRequest({
       <div className="adecl-tier-pinned-head">
         <span className="adecl-tier-mark" aria-hidden><CloudMark size={13} bold /></span>
         <span className="adecl-tier-pinned-title">
-          <b>{card.title || `Change ${request.computerName} to ${request.toLabel}?`}</b>
+          <b>{cloudTierRequestTitle(request, request.fromSizeId ?? computerSize)}</b>
           {folded && request.reason ? <span className="adecl-tier-pinned-reason">{request.reason}</span> : null}
         </span>
         <span className="adecl-tier-pinned-who">The agent asks</span>

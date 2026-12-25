@@ -10,7 +10,7 @@ import type { AdeCardPayload, AdeCardRow } from "./adeCard";
 import { isAccountAnsweredPin, isAdeCloudTargetId } from "./adeCloud/binding";
 import type { CloudLaneJobSnapshot } from "./cloudLaneLife";
 import { savedChatsMachineKey } from "./cloudSavedChats";
-import { cloudSizeIdOf, type CloudSizeId } from "./cloudTiers";
+import { cloudShapeOfSizeId, cloudSizeIdOf, cloudSizeWithArticle, type CloudSizeId } from "./cloudTiers";
 import { sameMachineKey } from "./machineAddress";
 import type { MachineProjectRef } from "./projectIdentity";
 import type { OpenProjectBinding, RemoteOpenProjectBinding } from "./types/core";
@@ -89,6 +89,18 @@ export function cloudTierRequestCardId(requestId: string): string {
 }
 
 /**
+ * The request as a question. A size of the other kind is a move to a new
+ * computer, and says so; `fromSizeId` is the size it has where the request
+ * itself names none.
+ */
+export function cloudTierRequestTitle(request: CloudTierRequest, fromSizeId: CloudSizeId | null = request.fromSizeId): string {
+  const move = fromSizeId != null && cloudShapeOfSizeId(fromSizeId).type !== cloudShapeOfSizeId(request.toSizeId).type;
+  return move
+    ? `Move ${request.computerName} to ${cloudSizeWithArticle(request.toLabel)} computer?`
+    : `Change ${request.computerName} to ${request.toLabel}?`;
+}
+
+/**
  * `labels.rate` is the size row's words, rates now and after
  * (`cloudTierRequestRateText`: "1 credit an hour on Medium (4 now)"), and
  * `lessMemory` what follows it when the memory goes down (`cloudMemoryDownText`).
@@ -112,7 +124,7 @@ export function buildCloudTierRequestCard(
     cardId: cloudTierRequestCardId(request.requestId),
     variant: CLOUD_TIER_REQUEST_CARD_VARIANT,
     state: "live",
-    title: `Change ${request.computerName} to ${to}?`,
+    title: cloudTierRequestTitle(request),
     subtitle: "The agent asks. It changes nothing until you confirm.",
     rows,
     actions: [
@@ -358,17 +370,35 @@ export function createTierRequestTelling<End extends string = string>(options: {
  * what ADE told the agent of it (so the chat's machine tells it once, from
  * the card itself, however often and from wherever it is reported).
  * `closed` marks one the person never answered (`buildCloudTierRequestClosedCard`).
+ * `keptTarget` marks a move that failed with its old computer gone: the lane
+ * is on the new one, so no client offers a Retry (the phone reads this key too).
  */
-const ANSWER_ROW = { answer: "tier_request_answer", outcome: "tier_request_outcome", told: "tier_request_told", closed: "tier_request_closed" } as const;
+const ANSWER_ROW = {
+  answer: "tier_request_answer",
+  outcome: "tier_request_outcome",
+  told: "tier_request_told",
+  closed: "tier_request_closed",
+  keptTarget: "tier_request_kept_target",
+} as const;
 const ANSWER_ROW_KEYS: ReadonlySet<string> = new Set(Object.values(ANSWER_ROW));
 
-/** What the card says the person answered, and how the change ended; null while it still asks. */
-export function cloudTierRequestAnswerOfCard(card: AdeCardPayload): { answer: CloudTierRequestAnswer; outcome: CloudTierRequestOutcome | null } | null {
+/**
+ * What the card says the person answered, and how the change ended; null while
+ * it still asks. `keptTarget`: the change failed, but the lane is on its new
+ * computer and the old one is gone, so there is nothing to retry.
+ */
+export function cloudTierRequestAnswerOfCard(
+  card: AdeCardPayload,
+): { answer: CloudTierRequestAnswer; outcome: CloudTierRequestOutcome | null; keptTarget: boolean } | null {
   if (card.variant !== CLOUD_TIER_REQUEST_CARD_VARIANT) return null;
   const answer = card.rows?.find((entry) => entry.key === ANSWER_ROW.answer)?.detail;
   if (!isCloudTierRequestAnswer(answer)) return null;
   const outcome = card.rows?.find((entry) => entry.key === ANSWER_ROW.outcome)?.detail;
-  return { answer, outcome: isCloudTierRequestOutcome(outcome) ? outcome : null };
+  return {
+    answer,
+    outcome: isCloudTierRequestOutcome(outcome) ? outcome : null,
+    keptTarget: outcome === "failed" && (card.rows?.some((entry) => entry.key === ANSWER_ROW.keptTarget) ?? false),
+  };
 }
 
 /** Whether another request or answer closed this card, not the person's own answer to it. */
@@ -376,9 +406,19 @@ export function isCloudTierRequestClosed(card: AdeCardPayload): boolean {
   return card.rows?.some((entry) => entry.key === ANSWER_ROW.closed) ?? false;
 }
 
-/** The key of one thing ADE tells the agent: an answer, or an answer and how its change ended. */
-export function cloudTierRequestToldKey(answer: CloudTierRequestAnswer, outcome: CloudTierRequestOutcome | null | undefined): string {
-  return `${answer}:${answer === "dismiss" ? "" : outcome ?? ""}`;
+/**
+ * The key of one thing ADE tells the agent: an answer, or an answer and how its
+ * change ended. A failure that kept the new computer has a key of its own: a
+ * plain "failed" told first (an older client, while the server still undid the
+ * move) must not keep the agent from hearing that the lane moved after all.
+ */
+export function cloudTierRequestToldKey(
+  answer: CloudTierRequestAnswer,
+  outcome: CloudTierRequestOutcome | null | undefined,
+  keptTarget = false,
+): string {
+  const ended = answer === "dismiss" ? "" : outcome ?? "";
+  return `${answer}:${ended}${ended === "failed" && keptTarget ? ":kept" : ""}`;
 }
 
 /** What ADE last told the card's agent (`cloudTierRequestToldKey`), or null. */
@@ -485,10 +525,11 @@ export function buildCloudTierRequestAnsweredCard(
   input: AnswerInput & { told: string | null },
 ): AdeCardPayload {
   const ended = answerInput(input);
-  const { answer, outcome } = ended;
+  const { answer, outcome, keptTarget } = ended;
   const { sentence } = tierRequestWords(request, ended);
   const rows: AdeCardRow[] = [{ key: ANSWER_ROW.answer, icon: "info", text: sentence, detail: answer }];
   if (outcome) rows.push({ key: ANSWER_ROW.outcome, icon: outcome === "online" ? "pass" : outcome === "failed" ? "fail" : "skipped", text: sentence, detail: outcome });
+  if (outcome === "failed" && keptTarget) rows.push({ key: ANSWER_ROW.keptTarget, icon: "info", text: "The lane is on the new computer", detail: "true" });
   if (input.told) rows.push({ key: ANSWER_ROW.told, icon: "info", text: "Told the agent", detail: input.told });
   return endedCard(card, request, sentence, rows);
 }

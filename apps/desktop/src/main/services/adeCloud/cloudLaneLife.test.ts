@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
+import type { AdeCardRead } from "../../../shared/adeCard";
 import { CLOUD_LANE_BRANCH_METADATA, CLOUD_LANE_ID_METADATA, CLOUD_LANE_NAME_METADATA } from "../../../shared/cloudLaneLaunch";
 import { CLOUD_LINUX_AT_REST_WORK_MESSAGE, CLOUD_MAC_AT_REST_WORK_MESSAGE, CLOUD_WORK_UNREAD_MESSAGE, type CloudLaneWorkLane } from "../../../shared/cloudLaneLife";
 import { createCloudLaneLife, type CloudLaneLifeDeps } from "./cloudLaneLife";
@@ -425,6 +427,8 @@ describe("cloud lane life: the work check", () => {
     /** The server's moves, newest last, as `POST …/move` and `GET /cloud/moves/:id` answer them. */
     let moves: Array<Record<string, unknown>>;
     let alive: Set<string>;
+    /** The server can't be reached: every read of a move fails. */
+    let offline: boolean;
     const at = (patch: Record<string, unknown>) => Object.assign(moves.at(-1)!, patch);
 
     function app() {
@@ -442,10 +446,15 @@ describe("cloud lane life: the work check", () => {
           moves.push({
             moveId: input.moveId, sourceInstanceId: OLD, sourceName: "Lane one", sourceMachineKey: "mk_1", targetInstanceId: NEW, targetMachineKey: "mk_2",
             to: "full", state: "making", step: "make", message: "Making it", error: null, approvalUrl: null, sourceDeleted: null, createdAt: 1, updatedAt: 1,
+            cancellable: true,
           });
           return { ...moves.at(-1)! };
         }),
-        readMove: vi.fn(async (moveId: string) => ({ ...moves.find((move) => move.moveId === moveId)! })),
+        readMove: vi.fn(async (moveId: string) => {
+          if (offline) throw new Error("No connection.");
+          return { ...moves.find((move) => move.moveId === moveId)! };
+        }),
+        cancelMove: vi.fn(async () => ({ ...at({ state: "cancelled", step: "end", cancellable: false, message: "The move was cancelled." }) })),
       };
       const answered: string[] = [];
       const deps = {
@@ -471,6 +480,7 @@ describe("cloud lane life: the work check", () => {
     beforeEach(() => {
       moves = [];
       alive = new Set([OLD, NEW]);
+      offline = false;
     });
 
     it.each([
@@ -513,6 +523,59 @@ describe("cloud lane life: the work check", () => {
       expect(run.mock.calls.filter(([call]) => call.action === "delete")).toEqual([]);
     });
 
+    it("goes on when the app quits, and stops only for the person's Cancel", async () => {
+      const first = app();
+      await first.lane.changeTier(change as unknown as Parameters<typeof first.lane.changeTier>[0]);
+      await first.until(() => first.client.readMove.mock.calls.length > 0);
+      first.lane.dispose();
+      for (let i = 0; i < 6; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(first.client.cancelMove).not.toHaveBeenCalled();
+
+      const next = app();
+      next.lane.load();
+      await next.until(() => next.client.readMove.mock.calls.length > 1);
+      expect(moves).toHaveLength(1);
+      await next.lane.cancelJob({ jobId: next.job().jobId });
+      await next.until(() => next.job().phase === "cancelled");
+      expect(next.client.cancelMove).toHaveBeenCalledTimes(1);
+    });
+
+    // The chats went on where they were since the first save: a copy without a new one would lose what they did.
+    it("waits for the agent and saves again when a Retry finds the move it lost sight of undone", async () => {
+      let busy = false;
+      exec.mockImplementation(async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return { ...IDLE_STATE, stdout: JSON.stringify({ busy, reasons: busy ? ["turn"] : [] }) };
+      });
+      const { lane, client, job, until } = app();
+      const statusOf = (id: string) => job().stages.find((stage) => stage.id === id)?.status;
+      await lane.changeTier({ ...change, timing: "idle" } as unknown as Parameters<typeof lane.changeTier>[0]);
+      await until(() => moves.length === 1);
+      at({ state: "finishing", step: "register", saveState: "done", cancellable: false });
+      await until(() => statusOf("copy") === "done" && statusOf("save") === "done");
+      offline = true;
+      await until(() => job().phase === "failed");
+
+      // Undone meanwhile, and the agent works on the old computer again.
+      at({ ...stopped, step: "end" });
+      offline = false;
+      busy = true;
+      await lane.retryJob({ jobId: job().jobId });
+      await until(() => job().phase === "waiting");
+      expect(moves).toHaveLength(1);
+      expect(job()).toMatchObject({ instanceId: OLD, machineKey: "mk_1" });
+      expect([statusOf("computer"), statusOf("copy")]).toEqual(["pending", "pending"]);
+
+      busy = false;
+      await until(() => moves.length === 2 && job().phase === "running");
+      expect(client.startMove.mock.calls.at(-1)).toEqual([OLD, expect.not.objectContaining({ save: false })]);
+      expect([statusOf("save"), statusOf("computer"), statusOf("copy")]).toEqual(["running", "running", "pending"]);
+      // Nothing is copied yet, so it can still be cancelled.
+      await lane.cancelJob({ jobId: job().jobId });
+      await until(() => job().phase === "cancelled");
+      expect(client.cancelMove).toHaveBeenCalledTimes(1);
+    });
+
     it("goes on from the new computer when the move ended well while the app was closed", async () => {
       const before = app();
       await before.lane.changeTier(change as unknown as Parameters<typeof before.lane.changeTier>[0]);
@@ -528,5 +591,69 @@ describe("cloud lane life: the work check", () => {
       expect(after.job()).toMatchObject({ instanceId: NEW, machineKey: "mk_2" });
       expect(moves).toHaveLength(1);
     });
+  });
+});
+
+describe("a size an agent asks for", () => {
+  // What the person says yes to is what is made and paid for, also in an app that knows only the four tiers.
+  it("asks for a size with no tier by its own id, and never offers a retry once the old computer is gone", async () => {
+    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
+    const { cloudTierRequestAnswerOfCard, cloudTierRequestEndArgs, cloudTierRequestOfCard } = await import("../../../shared/cloudTierRequest");
+    const transcript = new Map<string, AdeCardRead>();
+    const told: string[] = [];
+    const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
+    const offered = cloudCatalog({ pro: true, max: true });
+    const catalog = { ...offered, sizes: offered.sizes.map((size) => ({ ...size, offered: size.id !== "vm-2x4" && size.id !== "vm-4x32" })) };
+    const { actions } = buildCloudTierRequestActions({
+      resolveMachine: async () => ({
+        box,
+        all: { state: "ok", machines: [box], account: { hours: { state: "none" }, catalog } },
+      }) as unknown as Awaited<ReturnType<Parameters<typeof buildCloudTierRequestActions>[0]["resolveMachine"]>>,
+      logger: {},
+      approvals: {
+        requestChatInput: async () => ({ decision: "decline", answers: {} }),
+        permissionLevel: () => null,
+        isAutomationRun: async () => false,
+        notice: () => undefined,
+        readCards: async () => [...transcript.values()],
+        postCard: async (_chatId, card) => { transcript.set(card.cardId, { card, personWroteSince: false }); },
+        tellAgent: async (_chatId, message) => { told.push(message); },
+      },
+    });
+    const ask = (size: string) => actions.tier_request({ size, reason: "Ran out of memory", approval: { by: "agent", chatSessionId: "chat_1" } });
+    const cards = () => [...transcript.values()].map(({ card }) => card);
+
+    const small = await ask("full-8gb");
+    expect(cloudTierRequestOfCard(cards()[0]!, "chat_1")?.toSizeId).toBe("vm-2x8");
+    // An older app reads the size from this row alone: a tier here would be the size it makes.
+    expect(cards()[0]!.rows?.find((row) => row.key === "tier_request_size")?.detail).toBe("vm-2x8");
+
+    // Large is the tier nearest to it, and another request all the same.
+    const large = await ask("large");
+    expect(large.requestId).not.toBe(small.requestId);
+    expect(cards().filter((card) => !cloudTierRequestAnswerOfCard(card)).map((card) => cloudTierRequestOfCard(card, "chat_1")?.toSizeId)).toEqual(["large"]);
+
+    const ended = { phase: "failed", timing: "now", error: "The copy stopped." } as const;
+    const request = { requestId: large.requestId, chatSessionId: "chat_1" };
+    await actions.tier_request_answer(cloudTierRequestEndArgs(ended, request));
+    expect(told.at(-1)).toContain("can retry it");
+    const again = await ask("xlarge");
+    const end = (job: Parameters<typeof cloudTierRequestEndArgs>[0]) => actions.tier_request_answer(cloudTierRequestEndArgs(job, { ...request, requestId: again.requestId }));
+    // An older app calls it failed while the server still undoes it. That holds back nothing, and undoes nothing said later.
+    await end(ended);
+    await end({ ...ended, keptTarget: { instanceId: "inst_2", machineKey: null } });
+    expect(told.at(-1)).toContain("nothing to retry");
+    expect(told.at(-1)).not.toContain("can retry it");
+    expect(told).toHaveLength(3);
+    await end(ended);
+    expect(told).toHaveLength(3);
+    expect(cards().at(-1)!.rows?.map((row) => row.key)).toContain("tier_request_kept_target"); // The iPhone app reads this key.
+    expect(cloudTierRequestAnswerOfCard(cards().at(-1)!)).toMatchObject({ outcome: "failed", keptTarget: true });
+
+    // An older command's word: Large was 4 CPU and 16 GB of the computer's own kind. And a Mac has no Linux size to ask for.
+    await actions.tier_request({ shape: "large", reason: "Ran out of memory", approval: { by: "agent", chatSessionId: "chat_1" } });
+    expect(cloudTierRequestOfCard(cards().at(-1)!, "chat_1")?.toSizeId).toBe("c-4x16");
+    Object.assign(box, { type: "mac", os: "mac" });
+    await expect(ask("large")).rejects.toThrow(/Mac/);
   });
 });

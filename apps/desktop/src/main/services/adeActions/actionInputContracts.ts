@@ -365,7 +365,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tier_request: {
       description: "Ask the person to change a lane computer's size (for example Android needs Large): posts a card in your chat with the size, its credits rate and your reason. It changes nothing; the person confirms on the card (when you are idle, or now). An agent never changes a size itself.",
-      input: `object { size: string (${CLOUD_SIZE_WORDS}), reason: string, machine?: string (default: the cloud computer this runs on) }`,
+      input: `object { size: string (${CLOUD_SIZE_WORDS}) or shape: string (as resize reads it), reason: string, machine?: string (default: the cloud computer this runs on) }`,
       example: "daex cloud resize --request --size large --reason \"Android needs a full computer\"",
     },
     tier_request_answer: {

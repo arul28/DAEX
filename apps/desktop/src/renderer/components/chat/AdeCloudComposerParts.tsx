@@ -14,6 +14,7 @@ import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
 import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
+import { useCloudSizePreview } from "../cloudLane/useCloudSizePreview";
 import { CloudTierChangeDialog } from "../cloudLane/CloudTierChangeDialog";
 import { cloudLaneChangesAvailable, cloudLaneLifeAvailable, cloudLaneMovesAvailable } from "../cloudLane/cloudLaneActions";
 import { cloudLaneWithoutComputerForBinding, useCloudLanesWithoutComputer } from "../cloudLane/cloudLaneStores";
@@ -48,9 +49,10 @@ import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacRateText, cloudMacShapeText
  * picker: the size icon (the cloud mark filled a quarter to full) and its
  * name, in the same chip as the machine picker. It opens the size picker
  * (`CloudSizeStepper`): Standard or Full (or a Mac, where one is offered),
- * then ◀ ▶ through that kind's sizes. Every step is a pick; outside batch work
- * it is also the saved size (`useAdeCloudDraft`), so the next new lane starts
- * on it. Enter or Escape closes it.
+ * then ◀ ▶ through that kind's sizes. A step only shows a size; closing the
+ * picker (Enter, a click outside) picks the one it shows, and Escape goes back
+ * to the one before. Outside batch work a pick is also the saved size
+ * (`useAdeCloudDraft`), so the next new lane starts on it.
  *
  * The trigger keeps one element across sizes, so the fill moves in place.
  */
@@ -77,7 +79,7 @@ export function CloudSizeButton({
   words?: CloudUnitWords;
   /** Pricing v3 (the account has `pricing`): each size's two prices under its row. Null shows today's menu. */
   priced?: { view: CloudAdsView | null } | null;
-  /** The start pays the full price whatever the ads (a CLI session): time left counts at it. */
+  /** The start pays the full price whatever the ads (a CLI session): every price and the time left are at it. */
   fullPrice?: boolean;
   /** The DAEX Cloud Mac offer: with it, the picker has a third kind and the button says which computer. */
   macOffer?: CloudMacOffer | null;
@@ -87,22 +89,34 @@ export function CloudSizeButton({
   const [open, setOpen] = useState(false);
   const [byKind] = useState<CloudSizesByKind>(() => new Map());
   const macShown = Boolean(macOffer && onChooseOs);
-  const mac = macShown && os === "mac" && macOffer ? macOffer : null;
+  const onMac = macShown && os === "mac";
+  const preview = useCloudSizePreview({ sizeId: tierId, mac: onMac }, (pick) => {
+    if (pick.mac !== onMac) onChooseOs?.(pick.mac ? "mac" : "linux");
+    // From the Mac, also the size that was picked before it: the pick is that size, not only Linux.
+    if (!pick.mac && pick.sizeId) onChoose(pick.sizeId);
+  });
+  const mac = preview.shown.mac && macOffer ? macOffer : null;
+  // The prices this start pays: a CLI session never shows the ones with ads.
+  const view = fullPrice ? null : priced?.view ?? null;
   const portalContainer = usePortalContainer();
-  const current = tiers.find((tier) => tier.id === tierId) ?? null;
+  const current = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
   const label = current ? cloudSizeShortLabel(current) : "Small";
   const currentFacts = current ? cloudTierFacts(current, words) : null;
+  const openChange = (next: boolean) => {
+    if (!next) preview.commit();
+    setOpen(next);
+  };
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root open={open} onOpenChange={openChange}>
       <SmartTooltip
         forceEnabled
         content={mac ? {
           label: "Computer: Mac",
-          description: `${cloudMacShapeText(mac)}. ${capitalizeCloudPhrase(cloudMacRateText(mac, words, priced?.view ?? null))}. ${mac.keeps}`,
+          description: `${cloudMacShapeText(mac)}. ${capitalizeCloudPhrase(cloudMacRateText(mac, words, view))}. ${mac.keeps}`,
         } : {
           label: macShown ? `Computer: Linux · ${label}` : `Computer size: ${label}`,
           description: current && currentFacts
-            ? `${currentFacts.specs.join(", ")}. ${priced ? cloudRateText(cloudTierRatePair(current), priced.view, words) : currentFacts.rateLine}.`
+            ? `${currentFacts.specs.join(", ")}. ${priced ? cloudRateText(cloudTierRatePair(current), view, words) : currentFacts.rateLine}.`
             : `The size of the new ${BRAND.CLOUD_NAME} computer.`,
         }}
       >
@@ -121,7 +135,7 @@ export function CloudSizeButton({
               disabled && "cursor-not-allowed opacity-45",
             )}
           >
-            {mac ? <AppleLogo size={14} weight="fill" aria-hidden /> : <CloudSizeIcon tier={tierId} size={15} />}
+            {mac ? <AppleLogo size={14} weight="fill" aria-hidden /> : <CloudSizeIcon tier={current?.id ?? "small"} size={15} />}
             {/* While a Mac is offered the button says what the computer is, not only its size. */}
             <span className="whitespace-nowrap">{mac ? "Mac" : macShown ? `Linux · ${label}` : label}</span>
             <CaretDown size={9} weight="bold" className={cn("shrink-0 transition-transform duration-150", open && "rotate-180")} aria-hidden />
@@ -137,22 +151,21 @@ export function CloudSizeButton({
           align="start"
           sideOffset={4}
           collisionPadding={8}
+          // Before the close it causes: the size picked before stays.
+          onEscapeKeyDown={preview.discard}
           onKeyDown={(event) => {
             if (event.key !== "Enter") return;
-            // Never the prompt box's send; on the size itself, the pick is made and Enter closes.
+            // Never the prompt box's send; on the size itself, Enter picks it and closes.
             event.stopPropagation();
-            if ((event.target as HTMLElement).getAttribute("role") === "spinbutton") setOpen(false);
+            if ((event.target as HTMLElement).getAttribute("role") === "spinbutton") openChange(false);
           }}
         >
           <CloudSizeStepper
             tiers={tiers}
-            value={tierId}
+            value={preview.shown.sizeId}
             byKind={byKind}
             disabled={disabled}
-            onPick={(id) => {
-              if (mac) onChooseOs?.("linux");
-              if (id !== tierId) onChoose(id);
-            }}
+            onPick={(id) => preview.show({ sizeId: id, mac: false })}
             leftMilli={hoursLeftMilli}
             words={words}
             priced={priced}
@@ -160,7 +173,7 @@ export function CloudSizeButton({
             extraKind={macShown && macOffer ? cloudMacKind({
               offer: macOffer,
               on: mac != null,
-              onPick: () => onChooseOs?.("mac"),
+              onPick: () => preview.show({ ...preview.shown, mac: true }),
               leftMilli: hoursLeftMilli,
               words,
               view: priced?.view ?? null,
@@ -168,7 +181,7 @@ export function CloudSizeButton({
             }) : null}
           />
           {mac ? null : (
-            <p className="m-0 mt-1.5 border-t border-fg/[0.06] px-1 pt-1.5 text-center text-[10.5px] leading-snug text-muted-fg/60">
+            <p className="m-0 mt-1.5 border-t border-fg/[0.06] px-1 pt-1.5 text-center text-[10.5px] leading-snug text-muted-fg">
               {words.Noun} count only while the computer is awake.
             </p>
           )}

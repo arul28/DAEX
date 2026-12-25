@@ -102,7 +102,7 @@ import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost
 import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
 import { isAdeCloudMac } from "./cloudComputerRules";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
@@ -1225,6 +1225,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async resize(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
+      const refusal = cloudResizeRefusal(box);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
       const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
       const shape = cloudShapeFor(target);
       if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");

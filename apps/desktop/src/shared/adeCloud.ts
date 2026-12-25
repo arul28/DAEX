@@ -56,7 +56,7 @@ import type {
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
-import { cloudSizeNoun, cloudTiers, type CloudTier } from "./cloudTiers";
+import { cloudSizeNoun, cloudTierKindOf, cloudTiers, type CloudTier } from "./cloudTiers";
 import { promoRewardWords, type PromoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
@@ -656,13 +656,12 @@ export function cloudMachineSettling(state: CloudMachineState): boolean {
   return state === "starting" || state === "stopping" || state === "deleting";
 }
 
-/** What the person calls the instance type. */
+/** What the person calls the instance type. `performance` is every kind with no sizes of ours: a Mac (its `os` says so), one a newer server has. */
 export type CloudMachineType = "box" | "vm" | "performance";
 
 export function cloudMachineType(type: string | null): CloudMachineType {
-  if (type === "vm") return "vm";
-  if (type === "performance") return "performance";
-  return "box";
+  const kind = cloudTierKindOf(type);
+  return kind === "vm" ? "vm" : kind ? "box" : "performance";
 }
 
 /** One cloud box that ADE made (or that is signed in to the account), for the machine list. */

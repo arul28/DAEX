@@ -31,7 +31,8 @@ import {
   type CloudTierRequestAnswer,
   type CloudTierRequestOutcome,
 } from "../../../shared/cloudTierRequest";
-import { cloudAllSizes, cloudMemoryDownText, cloudSizeOfWord, cloudTierOfMachine, cloudTierRequestRateText } from "../../../shared/cloudTiers";
+import { cloudResizeRefusal } from "../../../shared/cloudMac";
+import { cloudAllSizes, cloudMemoryDownText, cloudOlderShapeId, cloudSizeOfWord, cloudTierKindOf, cloudTierOfMachine, cloudTierRequestRateText } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { getErrorMessage } from "../shared/utils";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
@@ -117,7 +118,7 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
     /**
      * An agent asks the person for a size change (Android on a Small computer
      * needs Large; `size` is a `cloudSizeWordOf` word, so a kind and memory
-     * too): a card in its chat with the size, the rate and its
+     * too, or `shape` the older way, as `resize` takes both): a card in its chat with the size, the rate and its
      * reason. It changes nothing: the person confirms on the card, and the
      * app's main process runs the change. An agent never changes a tier
      * itself, attended or not.
@@ -140,16 +141,23 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       // On a cloud computer the agent asks for its own computer by default.
       const selector = text(args, "machine") ?? process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? null;
       const { box, all } = await resolveMachine(selector);
+      // A Mac, or a kind DAEX has no sizes for: no card asks the person for a change that can't be made.
+      const refusal = cloudResizeRefusal(box);
+      if (refusal) throw new Error(refusal);
+      const kind = cloudTierKindOf(box.type) ?? "default";
       const catalog = cloudCatalogOf(all.account);
       // The size it has may be one no longer offered (or not yet).
       const from = cloudTierOfMachine(box, cloudAllSizes(catalog));
-      const wanted = cloudSizeOfWord(catalog, text(args, "size"), from ?? { type: box.type, memoryGb: box.resources?.memoryGb });
+      // `shape`: the older way to name one, as `resize` takes it (`large` was 4 CPU, 16 GB of the computer's own kind).
+      const shape = text(args, "shape");
+      const word = text(args, "size") ?? cloudOlderShapeId(shape, kind) ?? shape;
+      const wanted = cloudSizeOfWord(catalog, word, from ?? { type: box.type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
       if (!wanted.size) throw new Error(wanted.error);
       const to = wanted.size;
       if (from?.id === to.id) throw new Error(`It's already ${to.label}.`);
       const computerName = (box as CloudLaneMachine).lane?.laneName ?? box.name ?? box.instanceId;
       // Standard to Full: the agent weighs it for the person, who sees the rate on the card.
-      const full = to.type === "vm" && box.type === "box"
+      const full = to.type === "vm" && kind === "default"
         ? " This size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it."
         : "";
       const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, to);
@@ -232,7 +240,9 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           if (!outcome && answer !== "dismiss" && answeredBefore?.outcome) return null;
           // Nor does a "keep the size" from a screen that still shows the card after a yes: that change is on its way.
           if (answer === "dismiss" && answeredBefore && answeredBefore.answer !== "dismiss") return null;
-          const told = cloudTierRequestToldKey(answer, outcome);
+          // Nor does an older client's plain "failed" of a move whose new computer stayed: a Retry would have nothing to move.
+          if (answeredBefore?.keptTarget && outcome === "failed" && !keptTarget) return null;
+          const told = cloudTierRequestToldKey(answer, outcome, keptTarget);
           const toldBefore = cloudTierRequestToldOfCard(card);
           if (toldBefore === told) return null;
           const message = cloudTierRequestAgentMessage(request, { answer, outcome, error, keptTarget });
