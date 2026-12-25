@@ -1,4 +1,4 @@
-// The name and folder a file row shows and ranks by in the composer's `@` menu.
+// The name and folder a file row shows in the composer's `@` menu.
 
 export function composerAtFileRankFields(path: string): { title: string; subtitle: string } {
   const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));

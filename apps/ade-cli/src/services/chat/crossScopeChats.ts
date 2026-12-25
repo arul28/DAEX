@@ -3097,8 +3097,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * waking remote outbox entries to the account's message queue so they wake
    * and arrive on their target cloud computer without this computer staying
    * awake or dropping them after 24 h asleep. Entries for non-cloud targets
-   * (`not_cloud`) or transient failures stay in the local outbox so the
-   * computer schedules a rest wake (`nextRemoteRetryAt`) to retry them.
+   * (`not_cloud`) or transient failures stay in the local outbox, and
+   * the computer retries them the next time it is awake.
    * Quiet peer notices (`spawnKind === "peer"` or `routeQuietly`) never wake
    * a sleeping computer through the account queue.
    *

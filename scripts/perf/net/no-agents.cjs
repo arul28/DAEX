@@ -36,8 +36,8 @@ if (!String(process.env.NODE_OPTIONS || "").includes(self)) {
   process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : ""}${requireFlag}`;
 }
 
-// `LAUNCH_PROFILE_TOOL_TYPE` (apps/desktop/src/shared/cliLaunch.ts): every
-// provider's program name. Cursor's CLI answers to both names; Antigravity's is `agy`.
+// Every provider's program name, for the providers of `LAUNCH_PROFILE_TOOL_TYPE`
+// (apps/desktop/src/shared/cliLaunch.ts). Cursor's CLI answers to both names; Antigravity's is `agy`.
 const PROVIDER_PROGRAMS = new Set([
   "claude", "codex", "cursor-agent", "agent", "droid", "opencode", "pi", "muse", "qwen", "kimi", "grok", "copilot",
   "devin", "agy", "antigravity",

@@ -19,7 +19,8 @@
  *
  * Results are cached per `{provider, cwd}` in four beats: TTL short-circuit
  * that still republishes health, in-flight dedupe unless forced, cache written
- * on every exit path, in-flight entry cleared in `finally`.
+ * on every exit path (never for a probe with a shorter timeout), in-flight
+ * entry cleared in `finally`.
  */
 
 import { boundedAgentReason, qwenExecutionSandboxRefusal } from "../../../shared/chatErrorPresentation";

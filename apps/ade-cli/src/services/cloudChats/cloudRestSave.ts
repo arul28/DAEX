@@ -175,8 +175,8 @@ export type CloudRestSaveDeps = {
   /**
    * After each save's PR wake step: whether the server watches this
    * computer's PRs while it rests. False (no GitHub App sign-in, an older
-   * server, a failed send, or a watch list that could not be read) leaves the
-   * computer to wake itself for them.
+   * server, a failed send, or a watch list that could not be read) means no
+   * news of them wakes it: a computer at rest never wakes itself on a timer.
    */
   onPrWakesSynced?: (serverWatched: boolean) => void;
   /**
@@ -1116,20 +1116,20 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     let outcome: WakesOutcome = part ? "unconfirmed" : "confirmed";
     if (part && state.wholeListOf.prs === instanceId) {
       // A part of the list is unknown: sending the rest would drop the server's rows
-      // for the PRs that could not be read. The server keeps its last list; the
-      // computer wakes itself for what it can read until the next rest sends a whole one.
+      // for the PRs that could not be read. The server keeps its last list
+      // until the next rest sends a whole one.
       logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "read_failed" });
     } else if ((watches.length > 0 || state.prWakes !== 0) && timeLeft() <= 0) {
-      // Out of time: the server keeps its last list and the computer wakes itself.
+      // Out of time: the server keeps its last list.
       outcome = "unconfirmed";
       logger.warn("cloud.rest_save_pr_wakes_skipped", { watches: watches.length, reason: "out_of_time" });
     } else if (watches.length > 0 || state.prWakes !== 0) {
       try {
-        // An older server (null) has no PR wakes: the computer keeps its own timed wake.
+        // An older server (null) has no PR wakes.
         const answer = await api.setPrWakes(instanceId, watches, { timeoutMs: timeLeft() });
         state.prWakes = watches.length;
         if (!part) state.wholeListOf = { ...state.wholeListOf, prs: instanceId };
-        // Past the server's limit, or not read here, some PRs went unsent: the computer keeps its own wake for them.
+        // Past the server's limit, or not read here, some PRs went unsent, and nothing watches them during the rest.
         serverWatched = watches.length > 0 && !capped && !part && answer?.serverWatched === true;
       } catch (error) {
         state.prWakes = null;
