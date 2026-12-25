@@ -277,8 +277,10 @@ open the PR with `--label trex` so TREX runs sandbox QA (only triggers on PRs
 authored by `arul28`; costs extra credits and ~25 min). Skip `--label trex` for
 small fixes, docs, dependency pins, iOS-only changes, or flows that require live
 external APIs (Clerk, Stripe, GitHub, cloud VMs, macOS/Windows native helpers).
-If adding `--label trex` after open does not trigger the `On PR opened` hook,
-comment `@greptileai trex` once on the PR.
+If adding `--label trex` after open does not trigger the `On PR opened` hook
+(including via `daex prs create --label trex`, which applies labels right after
+creating the PR), check whether TREX started and comment `@greptileai trex` once
+if it did not.
 
 Skip this step only when the branch is `main`, the tree holds changes that do
 not belong to this lane, or the user asked for no PR. Say which one applied.
