@@ -430,6 +430,7 @@ struct WorkThreadCommentsSheet: View {
               Text(workThreadCommentsHeaderText(comments, states: saveStates))
             }
           }
+          .scrollIndicators(.hidden)
         }
       }
       .navigationTitle("Comments")

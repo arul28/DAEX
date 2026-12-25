@@ -326,6 +326,7 @@ struct CtoLookPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .adeAtmosphericBackground(.subtle, accent: ctoBot?.look.tintColor ?? accent)
     .ctoSettingsPage(title: "Look", store: store)
@@ -581,6 +582,7 @@ struct CtoMemoryPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Memory", store: store)
@@ -935,6 +937,7 @@ struct CtoRoutinesPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Routines", store: store)
     .refreshable { await store.loadRoutines(includeTerminal: true) }
@@ -976,6 +979,7 @@ struct CtoInstructionsPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Instructions", store: store)

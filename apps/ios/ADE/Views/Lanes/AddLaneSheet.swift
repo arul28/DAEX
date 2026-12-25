@@ -157,6 +157,7 @@ struct AddLaneSheet: View {
         .padding(.top, 12)
         .padding(.bottom, 24)
       }
+      .scrollIndicators(.hidden)
       .adeScreenBackground()
       .adeNavigationGlass()
       .navigationTitle("Add lane")

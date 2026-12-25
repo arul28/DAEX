@@ -54,6 +54,7 @@ struct CloudMachineScreen: View {
           .padding(16)
       }
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
     .refreshable { await store.reload() }
     .navigationTitle(store.machine(shownId)?.displayName ?? "Computer")

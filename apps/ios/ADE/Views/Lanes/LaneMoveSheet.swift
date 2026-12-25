@@ -155,6 +155,7 @@ struct LaneMoveSheet: View {
       }
       .listStyle(.insetGrouped)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Move lane")
       .navigationBarTitleDisplayMode(.inline)

@@ -434,6 +434,7 @@ private struct WorkTeamBoardFeed: View {
         }
       }
       .listStyle(.plain)
+      .scrollIndicators(.hidden)
       .onScrollGeometryChange(for: Bool.self) { geometry in
         geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 80
       } action: { _, isNearBottom in
@@ -516,6 +517,7 @@ private struct WorkTeamBoardMembers: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
   }
 
   @ViewBuilder
@@ -590,6 +592,7 @@ private struct WorkTeamMemberTranscript: View {
               .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
+            .scrollIndicators(.hidden)
           }
         } else {
           ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -675,6 +678,7 @@ private struct WorkTeamBoardPlan: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
   }
 
   private func taskRow(_ task: TeamBoardTask) -> some View {
