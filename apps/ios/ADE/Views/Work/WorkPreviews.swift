@@ -2352,6 +2352,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case devicePickClosed = "device-pick-closed"
   /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
   case turnErrorReconnecting = "turn-error-reconnecting"
+  /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
+  case turnErrorFreeModels = "turn-error-free-models"
+  /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
+  case sponsoredWhyFreeModels = "sponsored-why-free-models"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
   case importSession = "import-session"
   case endedShellSessions = "ended-shell-sessions"
@@ -3029,6 +3033,8 @@ struct ADEPreviewScreenHost: View {
     case .devicePickChange: WorkDevicePickPreview(change: true)
     case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
+    case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
+    case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
     }
   }
 }
@@ -6113,6 +6119,62 @@ private struct CloudIphoneIdlePreviewHost: View {
   }
 }
 
+/// A free model that can't answer, as the transcript draws it: held for this
+/// connection, held without GitHub, and every one of them used up for the day.
+struct WorkFreeModelErrorPreviewHarness: View {
+  private func card(_ title: String, code: String, body: String) -> WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "preview-\(code)",
+      kind: "error",
+      title: title,
+      icon: "hourglass",
+      tint: .warning,
+      timestamp: "2026-12-18T18:02:00Z",
+      turnId: "turn-3",
+      body: body,
+      bullets: [],
+      metadata: [],
+      technicalDetail: code,
+      nextAction: nil
+    )
+    card.offersModelSwitch = true
+    card.errorCategory = "rate_limit"
+    card.turnModelLabel = "GPT-6.2 Sol"
+    card.turnDurationLabel = "1.2s"
+    return card
+  }
+
+  private var cards: [WorkEventCardModel] {
+    let noAds = card(
+      WorkAdeFreeHeldRefusal.noAds.title, code: WorkAdeFreeHeldRefusal.noAds.rawValue,
+      body: "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."
+    )
+    var github = card(
+      WorkAdeFreeHeldRefusal.connectGitHub.title, code: WorkAdeFreeHeldRefusal.connectGitHub.rawValue,
+      body: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."
+    )
+    github.offersGitHubConnect = true
+    var usedUp = card(
+      "You've used today's \(Brand.name) Free Models", code: "free_models_used_up",
+      body: "They reset at 7:00 PM. Switch to another model to keep going in this chat."
+    )
+    usedUp.stopsEveryFreeModel = true
+    return [noAds, github, usedUp]
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 18) {
+        ForEach(cards, id: \.id) { card in
+          WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+
 /// Standalone preview harness showcasing BOTH the flush top-nav
 /// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
 /// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
@@ -6160,27 +6222,6 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
     card.errorCategory = "auth"
     card.turnModelLabel = "Claude Sonnet 4.5"
     card.turnDurationLabel = "1.4s"
-    return card
-  }
-
-  private func freeModelHeldCard(_ refusal: WorkAdeFreeHeldRefusal, body: String) -> WorkEventCardModel {
-    var card = WorkEventCardModel(
-      id: "preview-\(refusal.rawValue)",
-      kind: "error",
-      title: refusal.title,
-      icon: "hourglass",
-      tint: .warning,
-      timestamp: "2026-12-18T18:02:00Z",
-      turnId: "turn-3",
-      body: body,
-      bullets: [],
-      metadata: [],
-      technicalDetail: refusal.rawValue,
-      nextAction: nil
-    )
-    card.offersModelSwitch = true
-    card.offersGitHubConnect = refusal == .connectGitHub
-    card.errorCategory = "rate_limit"
     return card
   }
 
@@ -6284,27 +6325,6 @@ struct WorkChatErrorAndReconnectingPreviewHarness: View {
             .foregroundStyle(ADEColor.textMuted)
           WorkTurnErrorBlockView(
             card: githubAuthErrorCard,
-            detailsExpanded: false,
-            onRetry: {},
-            onSwitchModel: {},
-            onConnectGitHub: {}
-          )
-
-          Text("4 · Free model held: no ads on this connection")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-          WorkTurnErrorBlockView(
-            card: freeModelHeldCard(.noAds, body: "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
-            detailsExpanded: false,
-            onRetry: {},
-            onSwitchModel: {}
-          )
-
-          Text("5 · Free model held: the day without GitHub")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-          WorkTurnErrorBlockView(
-            card: freeModelHeldCard(.connectGitHub, body: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
             detailsExpanded: false,
             onRetry: {},
             onSwitchModel: {},

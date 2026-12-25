@@ -1857,7 +1857,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var cardButtons: some View {
-    WorkPillWrapLayout(spacing: 8, lineSpacing: 4, wrapsBeforeCutting: true) {
+    WorkPillWrapLayout(spacing: 12, lineSpacing: 4, wrapsBeforeCutting: true) {
       switch authAction {
       case .connectGitHub:
         WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
@@ -1877,7 +1877,6 @@ struct WorkTurnErrorBlockView: View, Equatable {
         }
         if !details.isEmpty { detailsLink }
       }
-      .padding(.leading, 6)
     }
   }
 
