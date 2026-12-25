@@ -289,6 +289,13 @@ describe("webhook relay", () => {
       env,
     );
 
+    // Past the newest row: from before the table's numbers started again.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.example.com/projects/project-1/github/events?after=seq:900", { headers: await projectAuthHeaders() }),
+      env,
+    );
+    expect(await pastNewest.json()).toMatchObject({ events: [{ eventId: "delivery-2" }, { eventId: "delivery-1" }], nextCursor: "seq:2" });
+
     const response = await handleRequest(
       new Request("https://relay.example.com/projects/project-1/github/events?after=delivery-1", {
         headers: await projectAuthHeaders(),
@@ -345,6 +352,14 @@ describe("webhook relay", () => {
     expect(payload.events.map((event) => event.eventId)).toEqual(["delivery-2"]);
     expect(payload).toMatchObject({ retentionDays: 1, cursorExpired: false });
     expect(payload.nextCursor).toBe("seq:3");
+
+    // Past the newest row: from before the table's numbers started again, so read from the start.
+    const pastNewest = async (relay: RelayEnv) => (await handleRequest(
+      new Request("https://relay.example.com/github/repos/owner/repo/events?order=asc&after=seq:900", { headers: githubAuthHeaders() }),
+      relay,
+    )).json();
+    expect(await pastNewest(env)).toMatchObject({ events: [{ eventId: "delivery-1" }, { eventId: "delivery-2" }], nextCursor: "seq:3" });
+    expect(await pastNewest(makeEnv())).toMatchObject({ events: [], nextCursor: "seq:0" });
   });
 
   it("drains a 150-event repo burst in ascending cursor pages without gaps", async () => {
