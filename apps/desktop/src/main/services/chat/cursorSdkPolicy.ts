@@ -6,7 +6,7 @@ import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
-import { evaluateMcpToolApprovalPolicy, parseMcpToolName, type PermissionPolicyDecision } from "../../../shared/permissionPolicy";
+import { evaluateMcpToolApprovalPolicy, evaluatePermissionPolicy, parseMcpToolName, type PermissionPolicyDecision } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
@@ -293,7 +293,7 @@ function isCursorMcpToolName(toolName: string): boolean {
 
 /** Cursor's own tools for the resources of an MCP server (`ListMcpResources`, `FetchMcpResource`, which can also save a file). */
 function isCursorMcpResourceTool(toolName: string): boolean {
-  return /mcp_?resource/.test(normalizeToolName(toolName));
+  return !isCursorMcpToolName(toolName) && /mcp_?resource/.test(normalizeToolName(toolName));
 }
 
 /**
@@ -333,6 +333,28 @@ export function hostDecidesCursorHook(
   const isMcpName = isCursorMcpToolName(request.toolName);
   if (hasHostPolicy && (server || isMcpName || isCursorMcpResourceTool(request.toolName))) return true;
   return Boolean(isMcpName && server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+}
+
+/** The host policy's answer to a call that goes to an MCP server, or null for any other call. */
+function hostVerdictOnCursorMcp(policy: AgentChatPermissionPolicy, request: CursorSdkHookRequest): PermissionPolicyDecision | null {
+  const server = extractCursorHookMcpServerName(request.raw) ?? parseMcpToolName(request.toolName)?.server;
+  if (isCursorMcpResourceTool(request.toolName)) {
+    // Only the input names the server of a resource, and Cursor asks that one.
+    const asked = server ?? readString(asRecord(request.toolInput)?.server);
+    // A rule can name Cursor's tool or the server, so `fallback` answers only when neither has one.
+    const verdicts = [request.toolName, ...(asked ? [`mcp:${asked}:${request.toolName}`] : [])]
+      .map((toolName) => evaluatePermissionPolicy({ ...policy, fallback: "ask" }, { toolName, provider: "cursor" }));
+    if (verdicts.includes("deny")) return "deny";
+    // Without a server the call reads them all, a denied one included.
+    const readsDenied = !asked && policy.deniedTools?.some((rule) => /^\s*mcp/i.test(rule));
+    if (verdicts.includes("allow") && !readsDenied) return "allow";
+  } else if (server) {
+    return evaluateMcpToolApprovalPolicy(policy, server, extractCursorHookMcpToolName(request));
+  } else if (!isCursorMcpToolName(request.toolName)) {
+    return null;
+  }
+  // No rule can be read against a server that nobody named, a `deniedTools` one included.
+  return policy.fallback === "deny" ? "deny" : "ask";
 }
 
 function daexOwnCursorMcpServer(
@@ -1057,19 +1079,9 @@ export function evaluateCursorSdkHook(args: {
    */
   hostPermissionPolicy?: AgentChatPermissionPolicy | null;
 }): "allow" | "deny" | "ask" {
-  const readsMcpResource = isCursorMcpResourceTool(args.request.toolName);
-  const mcpServer = extractCursorHookMcpServerName(args.request.raw)
-    ?? parseMcpToolName(args.request.toolName)?.server
-    // Only the input names the server of a resource, and Cursor asks that one.
-    ?? (readsMcpResource ? readString(asRecord(args.request.toolInput)?.server) : null);
-  let hostMcpVerdict: PermissionPolicyDecision | null = null;
-  if (args.hostPermissionPolicy && mcpServer) {
-    hostMcpVerdict = evaluateMcpToolApprovalPolicy(args.hostPermissionPolicy, mcpServer, extractCursorHookMcpToolName(args.request));
-  } else if (args.hostPermissionPolicy && (readsMcpResource || isCursorMcpToolName(args.request.toolName))) {
-    // No rule can be read against a server that nobody named, a `deniedTools` one included.
-    hostMcpVerdict = args.hostPermissionPolicy.fallback === "deny" ? "deny" : "ask";
-  }
+  const hostMcpVerdict = args.hostPermissionPolicy ? hostVerdictOnCursorMcp(args.hostPermissionPolicy, args.request) : null;
   if (hostMcpVerdict === "deny") {
+    const mcpServer = extractCursorHookMcpServerName(args.request.raw) ?? parseMcpToolName(args.request.toolName)?.server;
     args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer ?? "MCP"} tool call.`;
     return "deny";
   }

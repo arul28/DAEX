@@ -15,7 +15,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
+import { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
@@ -29,6 +29,25 @@ const LANE = "/repo/.ade/worktrees/lane-1";
 const ALLOW_ONCE = { optionId: "allow", name: "Allow", kind: "allow_once" as const, kindFromWire: true };
 const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" as const, kindFromWire: true };
 const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ toolCallId: "t", kind: "execute", rawInput, ...extra });
+
+describe("acpOwnToolReads", () => {
+  it.each([
+    // Kimi sends the tool's name as the title, and no kind and no input.
+    ["kimi", { title: "Read", locations: [{ path: ".env" }] }, true],
+    ["kimi", { title: "Write", locations: [{ path: ".env" }] }, false],
+    ["kimi", { title: "mcp__github__get" }, false],
+    ["qwen", { title: "Read" }, false],
+    // A title can name a file whose own name looks like an MCP tool.
+    ["qwen", { title: "Read `/lane/pkg/__init__.py`", kind: "read" }, true],
+    ["qwen", { title: "Read docs/mcp.md", kind: "read" }, true],
+    ["qwen", { title: "get_issue (github MCP Server)", kind: "read" }, false],
+    ["qwen", { title: "github__get_issue /lane/a.ts", kind: "read" }, false],
+    ["qwen", { title: "Read /lane/a.ts", kind: "read", _meta: { toolName: "mcp__github__get" } }, false],
+    ["qwen", { kind: "read" }, false],
+  ])("%s %j: %s", (provider, call, reads) => {
+    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
+  });
+});
 
 describe("acpToolCallOnlyReads", () => {
   it.each<[string, unknown, Record<string, unknown>?]>([

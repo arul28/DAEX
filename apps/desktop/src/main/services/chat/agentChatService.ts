@@ -48590,7 +48590,7 @@ export function createAgentChatService(args: {
         });
       const verdict = policyVerdictInPosture(managed, hostPolicy, policyVerdict, {
         planMode: readOnlyPosture,
-        reads: () => acpOwnToolReads(pending.toolCall) || acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
+        reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
       });
       if (answeredByPolicy(hostPolicy, verdict)) return;
       hostPolicyRequiresAsk = true;

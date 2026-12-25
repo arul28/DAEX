@@ -774,9 +774,9 @@ ignored and logged once.
 - **Cursor:** the worker does not hold the policy, so it sends every MCP call of
   such a chat to the host (`hostDecidesCursorHook`), also with full access. A tool
   that the policy allows runs without a card, but the path guard and plan mode still
-  refuse it. The resource tools (`FetchMcpResource`) are judged by their server. With
-  `fallback: "deny"` no call gets a card: a tool of Cursor itself runs when `allowedTools`
-  names it, or when the mode does not ask about it.
+  refuse it. A resource tool (`FetchMcpResource`) follows the rules for its own name and
+  for its server, and a refusal wins. With `fallback: "deny"` no call gets a card: a tool
+  of Cursor itself runs when `allowedTools` names it, or when the mode does not ask about it.
 - **Copilot:** with `fallback: "deny"` no permission request gets a card. A sandbox bypass, a
   request that the organization wants a person to approve, and a plan-mode call that does
   not only read are refused there, also when the policy allows the tool.

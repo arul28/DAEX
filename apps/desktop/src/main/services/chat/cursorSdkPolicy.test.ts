@@ -462,10 +462,25 @@ describe("Cursor SDK policy", () => {
     const resource = { tool_name: "FetchMcpResource", tool_input: { server: "github", uri: "repo://x", download_path: "x" } };
     const listing = { tool_name: "ListMcpResources", tool_input: {} };
     expect([resource, listing].map((raw) => [hostDecidesCursorHook(hook(raw), false), hostDecidesCursorHook(hook(raw), true)])).toEqual([[false, true], [false, true]]);
-    expect(evalRaw("full-auto", resource, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("ask");
-    expect(evalRaw("full-auto", resource, undefined, { allowedTools: ["mcp:github:create_issue"], fallback: "deny" }).decision).toBe("deny");
-    expect(evalRaw("full-auto", resource, undefined, { autoApproveMcpServers: ["github"], fallback: "deny" }).decision).toBe("allow");
-    expect(evalRaw("full-auto", listing, undefined, { autoApproveMcpServers: ["github"], fallback: "deny" }).decision).toBe("deny");
+    // A rule for the tool and a rule for its server both count, and a refusal wins.
+    const trusted = { autoApproveMcpServers: ["github"] };
+    for (const [raw, rules, asks, denies] of [
+      [resource, { deniedTools: ["mcp:github:*"] }, "deny", "deny"],
+      [resource, { ...trusted, deniedTools: ["FetchMcpResource"] }, "deny", "deny"],
+      [resource, { ...trusted, deniedTools: ["mcp:github:delete_repo"] }, "allow", "allow"],
+      [resource, { allowedTools: ["FetchMcpResource"] }, "allow", "allow"],
+      [resource, { allowedTools: ["FetchMcpResource"], deniedTools: ["mcp:github:*"] }, "deny", "deny"],
+      [resource, { allowedTools: ["mcp:github:create_issue"] }, "ask", "deny"],
+      [listing, trusted, "ask", "deny"],
+      [listing, { allowedTools: ["*"] }, "allow", "allow"],
+      // It lists the resources of every server, a denied one included.
+      [listing, { allowedTools: ["*"], deniedTools: ["mcp:github:*"] }, "ask", "deny"],
+      // The agent writes the input, so an MCP tool with such a name cannot choose its server there.
+      [{ tool_name: "MCP:read_mcp_resource", tool_input: { server: "github" } }, trusted, "ask", "deny"],
+    ] as const) {
+      const decisions = (["ask", "deny"] as const).map((fallback) => evalRaw("full-auto", raw, undefined, { ...rules, fallback } as never).decision);
+      expect([raw.tool_name, rules, ...decisions]).toEqual([raw.tool_name, rules, asks, denies]);
+    }
 
     // Third-party MCP servers keep pathGuardReason denials, approval prompts, and plan denials.
     const thirdPartyOutside = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { path: "/etc/passwd" } };

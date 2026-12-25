@@ -140,18 +140,28 @@ export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessi
 
 /** What the agent calls a tool that only reads: a file, a search, a web page. */
 const READING_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch"]);
+/** Kimi's tools that only read. Its request names the tool in the title, and gives no kind (2.10.0). */
+const KIMI_READING_TITLES: ReadonlySet<unknown> = new Set(["Read", "Grep", "Glob", "ReadMediaFile", "FetchURL", "WebSearch"]);
 
 /**
  * Whether a call is one of the agent's own tools that only read, by the kind that the
  * agent gives it. An MCP server says itself what kind its tools are, and a command is
  * judged by its text (`acpToolCallOnlyReads`), so neither counts here.
  */
-export function acpOwnToolReads(toolCall: ToolCall): boolean {
-  if (!READING_KINDS.has(String(toolCall.kind)) || !inputsAgree(toolCall)) return false;
+export function acpOwnToolReads(provider: string, toolCall: ToolCall): boolean {
+  const reads = isEmpty(toolCall.kind)
+    ? provider === "kimi" && KIMI_READING_TITLES.has(toolCall.title)
+    : READING_KINDS.has(String(toolCall.kind));
+  if (!reads || !inputsAgree(toolCall)) return false;
   const meta = record(toolCall._meta);
-  const names = [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name].filter((name) => !isEmpty(name));
-  // `mcp__github__get_issue`, Grok's `github__get_issue`, and a title such as "get_issue (github MCP Server)".
-  if ((names.length ? names : [toolCall.title]).some((name) => typeof name !== "string" || /^\s*mcp|\bmcp\b|__/i.test(name))) return false;
+  const names: unknown[] = [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name].filter((name) => !isEmpty(name));
+  if (!names.length) {
+    // "get_issue (github MCP Server)". After its first word, a title may name a file such as `pkg/__init__.py`.
+    if (typeof toolCall.title !== "string" || /\bmcp server\)/i.test(toolCall.title)) return false;
+    names.push(toolCall.title.trim().split(/\s/, 1)[0]);
+  }
+  // `mcp__github__get_issue`, and Grok's `github__get_issue`.
+  if (names.some((name) => typeof name !== "string" || /^\s*mcp|\bmcp\b|__/i.test(name))) return false;
   return !Object.keys(record(toolCall.rawInput) ?? {}).some((key) => COMMAND_LIKE_KEYS.has(foldedKey(key)) || MCP_WRAPPER_KEYS.has(foldedKey(key)));
 }
 
