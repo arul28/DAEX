@@ -102,13 +102,40 @@ func workTurnIsStalled(
   return now >= deadline
 }
 
+/// Live scheduled-wake timestamp for a row, preferring a fresh chat summary
+/// over the session projection.
+func workEffectiveNextWakeAt(
+  session: TerminalSessionSummary?,
+  summary: AgentChatSessionSummary?
+) -> String? {
+  summary?.nextWakeAt ?? session?.nextWakeAt
+}
+
+/// Live turn open-work count for a row, preferring a fresh chat summary over
+/// the session projection.
+func workEffectiveTurnOpenWorkCount(
+  session: TerminalSessionSummary?,
+  summary: AgentChatSessionSummary?
+) -> Int? {
+  summary?.turnOpenWorkCount ?? session?.turnOpenWorkCount
+}
+
+/// Whether a resting chat carries a live Jev `awaitingOwnWorkAt` verdict,
+/// preferring a fresh chat summary over the session projection.
+func workEffectiveAwaitingOwnWork(
+  session: TerminalSessionSummary?,
+  summary: AgentChatSessionSummary?
+) -> Bool {
+  let raw = summary?.awaitingOwnWorkAt ?? session?.awaitingOwnWorkAt
+  return !(raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+}
+
 /// One row's place in its lane's focus, or nil for a snoozed, settled or
 /// archived row (those have their own shelves).
 func workRowFocus(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
   archived: Bool,
-  laneWaiting: Bool,
   seen: Bool,
   now: Date
 ) -> WorkRowFocus? {
@@ -116,7 +143,7 @@ func workRowFocus(
   if session.isFiledAsSnoozed(summary: summary, now: now) { return nil }
   let state = workCanonicalSessionState(session: session, summary: summary, now: now)
   let phase = state.phase
-  let effectiveNextWakeAt = summary?.nextWakeAt ?? session.nextWakeAt
+  let effectiveNextWakeAt = workEffectiveNextWakeAt(session: session, summary: summary)
   switch phase {
   case .needsYou:
     return WorkRowFocus(status: .needsYou, holdsOut: true, missedWake: false)
@@ -135,7 +162,7 @@ func workRowFocus(
       currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
       // Same clock as the stale check: the chat summary moves on every event.
       lastActivityAt: summary?.lastActivityAt ?? session.lastActivityAt,
-      turnOpenWorkCount: summary?.turnOpenWorkCount ?? session.turnOpenWorkCount,
+      turnOpenWorkCount: workEffectiveTurnOpenWorkCount(session: session, summary: summary),
       now: now
     ) {
       return WorkRowFocus(status: .working, holdsOut: true, missedWake: false)
@@ -196,7 +223,6 @@ func workCountedRowFocus(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
   archived: Bool,
-  laneWaiting: Bool,
   seen: Bool,
   busySubagentParent: Bool,
   nestedChild: Bool,
@@ -206,7 +232,6 @@ func workCountedRowFocus(
     session: session,
     summary: summary,
     archived: archived,
-    laneWaiting: laneWaiting,
     seen: seen,
     now: now
   ) else { return nil }
@@ -240,13 +265,12 @@ struct WorkLaneRosterRow {
 /// (`awaitingOwnWorkAt`, read by Jev at turn end) is Waiting, but only while a
 /// chat it launched is busy in this lane; the verdict alone never folds a lane.
 /// Mirrors desktop `laneFocusRows`.
-func workLaneCountedFocus(_ roster: [WorkLaneRosterRow], laneWaiting: Bool, now: Date) -> [WorkRowFocus?] {
+func workLaneCountedFocus(_ roster: [WorkLaneRosterRow], now: Date) -> [WorkRowFocus?] {
   var rows: [WorkRowFocus?] = roster.map { row in
     workCountedRowFocus(
       session: row.session,
       summary: row.summary,
       archived: row.archived,
-      laneWaiting: laneWaiting,
       seen: row.seen,
       busySubagentParent: row.busySubagentParent,
       nestedChild: row.nestedChild,
@@ -269,8 +293,7 @@ func workLaneCountedFocus(_ roster: [WorkLaneRosterRow], laneWaiting: Bool, now:
   }
   for index in roster.indices {
     let row = roster[index]
-    let awaitingOwnWork = row.summary?.awaitingOwnWorkAt ?? row.session.awaitingOwnWorkAt
-    guard !(awaitingOwnWork?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+    guard workEffectiveAwaitingOwnWork(session: row.session, summary: row.summary),
       busyLauncherIds.contains(row.session.id),
       let focus = rows[index], focus.resting
     else { continue }

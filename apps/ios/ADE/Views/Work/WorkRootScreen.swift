@@ -364,9 +364,6 @@ struct WorkRootSessionPresentationTaskKey: Equatable {
   /// Bumped when the soonest snooze, wake-grace, or 5-minute turn-stall
   /// deadline lapses so the cached groups re-derive.
   let snoozeEpoch: Int
-  /// Bumped on periodic foreground clock refreshes so time-derived stall/wake
-  /// presentation stays current.
-  let clockTick: Int
   let pinnedLaneIdsStorage: String
   let foldBusyLanes: Bool
 }
@@ -1401,19 +1398,18 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   var hasActiveFilters: Bool {
-    !workAutoExpandFilterKey.isEmpty
+    selectedStatus != .all
+      || selectedLaneId != "all"
+      || !machineFilterStorage.isEmpty
+      || (!searchText.isEmpty && workSearchIsActive)
   }
 
   /// Key identifying the active search or filter combination for transient
   /// auto-expansion of matching shelves, lanes, groups, and quiet tails.
   /// Empty when no search or filter is active.
   private var workAutoExpandFilterKey: String {
+    guard hasActiveFilters else { return "" }
     let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard selectedStatus != .all
-      || selectedLaneId != "all"
-      || !machineFilterStorage.isEmpty
-      || !query.isEmpty
-    else { return "" }
     return "\(query)\0\(selectedStatus.rawValue)\0\(selectedLaneId)\0\(machineFilterStorage)"
   }
 
@@ -1710,7 +1706,6 @@ struct WorkRootListScreen: View, Equatable {
       sync: inputs,
       loadedProjectionProjectId: loadedProjectionProjectId,
       snoozeEpoch: snoozeEpoch,
-      clockTick: clockTick,
       pinnedLaneIdsStorage: pinnedLaneIdsStorage,
       foldBusyLanes: foldBusyLanes
     )
@@ -4150,7 +4145,7 @@ struct WorkRootListScreen: View, Equatable {
       ForEach(shelfBuckets) { bucket in
         workStreamGroupSection(bucket, notePlaces: notePlaces)
       }
-      if !rows.isEmpty || showsOlderSettled {
+      if !rows.isEmpty {
         Section {
           workShelfUngroupedRows(
             rows,
@@ -4164,6 +4159,11 @@ struct WorkRootListScreen: View, Equatable {
             .listRowInsets(workGroupedRowInsets)
         }
         .id("\(group.listId):ungrouped")
+      } else if showsOlderSettled {
+        Section {
+          workLoadMoreSessionsRow(allHistory: false)
+        }
+        .id("\(group.listId):older")
       }
     }
   }

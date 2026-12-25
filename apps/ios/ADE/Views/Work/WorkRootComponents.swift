@@ -273,27 +273,6 @@ struct WorkFiltersSection: View {
     if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
     machineFilter.wrappedValue = workSerializeMachineFilter(ids)
   }
-
-  /// The chip accents, mapped one-for-one onto the desktop board's column
-  /// accents (`WorkKanbanBoard.tsx`): amber for Needs you — your move and
-  /// nothing else, blue for Working — something is happening and nothing is
-  /// asked, a plain foreground neutral for Waiting — true, but not actionable,
-  /// and emerald for Done. Every value is an existing text or semantic token,
-  /// so both appearances are already covered; no chip carries a literal colour.
-  ///
-  /// Archived moves off amber, which it used to share with Needs you: with the
-  /// chips now reading as the board's columns, a second amber would claim
-  /// attention for a shelf nobody is being asked to look at.
-  private func statusFilterTint(_ status: WorkSessionStatusFilter) -> Color {
-    switch status {
-    case .needsYou: return ADEColor.warning
-    case .working: return ADEColor.info
-    case .waiting: return ADEColor.textMuted
-    case .done: return ADEColor.success
-    case .archived: return ADEColor.textSecondary
-    case .all: return ADEColor.accent
-    }
-  }
 }
 
 private extension View {
@@ -600,7 +579,7 @@ struct WorkSidebarSectionHeader: View {
     if group.id == workWorkingSectionId {
       let chatNoun = "chat\(count == 1 ? "" : "s")"
       let detail = group.shelfDetail.map { ", \($0)" } ?? ""
-      return "Working, \(count) \(chatNoun)\(detail) with nothing waiting on you. Tap to \(action)."
+      return "Working, \(count) \(chatNoun) with nothing waiting on you\(detail). Tap to \(action)."
     }
     if group.id == workSnoozedSectionId {
       let detail = group.shelfDetail.map { ", next \($0)" } ?? ""
@@ -3086,8 +3065,8 @@ struct WorkFilterMenu: View {
   }
 }
 
-/// A lane's rolled-up status as one dot in the board column's accent — the same
-/// accents as the status chips (`statusFilterTint`) and the desktop board.
+/// A lane's rolled-up status as one dot in the board column's accent — matching
+/// the desktop board's column accents.
 struct WorkLaneFocusDot: View {
   let status: WorkLaneFocusStatus
 

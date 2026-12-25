@@ -18109,7 +18109,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
-    let baselineLocal = database.fetchSession(id: trimmedId)?.lead
+    let baselineLocalRow = database.fetchSession(id: trimmedId)
+    let hadBaselineLocalRow = baselineLocalRow != nil
+    let baselineLocal = baselineLocalRow?.lead
     let baselineRosterRow = remoteMachineRosterChat(sessionId: trimmedId)
     let hadBaselineRosterRow = baselineRosterRow != nil
     let baselineRoster = baselineRosterRow?.lead
@@ -18149,42 +18151,59 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         ? nil
         : (decodeSessionLead(fromCommandResult: raw, action: "work.setLead") ?? effectiveLead)
       if authoritative != effectiveLead {
+        var dbChanged = false
+        var dbFailed = false
         do {
           // Guard with `ifStill: effectiveLead` (same CAS semantics as rollback)
           // so an out-of-order `work.setLead` reply can never clobber a newer
           // `generateLeadAvatar` result or resurrect a demoted Lead.
-          try database.restoreSessionLead(
+          dbChanged = try database.restoreSessionLead(
             sessionId: trimmedId,
             to: authoritative,
             ifStill: effectiveLead
           )
         } catch {
+          dbFailed = true
           syncChatLog.error("lead_persist_authoritative_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
           CrashReporting.capture(error, context: ["area": "lead.persist_authoritative"])
         }
-        applyLocalSessionLeadToRosters(
+        let rosterChanged = applyLocalSessionLeadToRosters(
           sessionId: trimmedId,
           lead: authoritative,
           ifStill: .some(effectiveLead)
         )
-        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+        if !dbFailed, (hadBaselineLocalRow && !dbChanged) || (!hadBaselineLocalRow && !rosterChanged) {
+          syncChatLog.info("lead_persist_cas_skipped session=\(trimmedId, privacy: .public)")
+        }
+        if dbChanged || rosterChanged {
+          scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+        }
       }
       return authoritative
     } catch {
+      var dbChanged = false
+      var dbFailed = false
       do {
-        try database.restoreSessionLead(sessionId: trimmedId, to: baselineLocal, ifStill: effectiveLead)
+        dbChanged = try database.restoreSessionLead(sessionId: trimmedId, to: baselineLocal, ifStill: effectiveLead)
       } catch let restoreError {
+        dbFailed = true
         syncChatLog.error("lead_restore_local_failed session=\(trimmedId, privacy: .public) error=\(restoreError.localizedDescription, privacy: .public)")
         CrashReporting.capture(restoreError, context: ["area": "lead.rollback"])
       }
+      var rosterChanged = false
       if hadBaselineRosterRow {
-        applyLocalSessionLeadToRosters(
+        rosterChanged = applyLocalSessionLeadToRosters(
           sessionId: trimmedId,
           lead: baselineRoster,
           ifStill: .some(effectiveLead)
         )
       }
-      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      if !dbFailed, (hadBaselineLocalRow && !dbChanged) || (!hadBaselineLocalRow && hadBaselineRosterRow && !rosterChanged) {
+        syncChatLog.info("lead_persist_cas_skipped session=\(trimmedId, privacy: .public)")
+      }
+      if dbChanged || rosterChanged {
+        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      }
       throw error
     }
   }
@@ -18259,20 +18278,23 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
   }
 
+  @discardableResult
   private func applyLocalSessionLeadToRosters(
     sessionId: String,
     lead: SessionLeadConfig?,
     ifStill expectedLead: SessionLeadConfig?? = nil
-  ) {
-    applyLocalSessionLeadToFocusedRoster(sessionId: sessionId, lead: lead, ifStill: expectedLead)
-    machineFleet?.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead, ifStill: expectedLead)
+  ) -> Bool {
+    let focusedChanged = applyLocalSessionLeadToFocusedRoster(sessionId: sessionId, lead: lead, ifStill: expectedLead)
+    let fleetChanged = machineFleet?.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead, ifStill: expectedLead) ?? false
+    return focusedChanged || fleetChanged
   }
 
+  @discardableResult
   func applyLocalSessionLeadToFocusedRoster(
     sessionId: String,
     lead: SessionLeadConfig?,
     ifStill expectedLead: SessionLeadConfig?? = nil
-  ) {
+  ) -> Bool {
     var next = rosterProjects
     var changedProjectIds = Set<String>()
     for pIndex in next.indices {
@@ -18298,13 +18320,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         }
       }
     }
-    guard !changedProjectIds.isEmpty || !changedOlder.isEmpty else { return }
+    guard !changedProjectIds.isEmpty || !changedOlder.isEmpty else { return false }
     if !changedProjectIds.isEmpty {
       rosterProjects = next
     }
     rosterRevision &+= 1
     markRosterProjectsChanged(changedProjectIds.union(changedOlder))
     schedulePersistRoster()
+    return true
   }
 
   private func leadCommandPayload(_ lead: SessionLeadConfig?) -> Any {
@@ -37504,7 +37527,7 @@ extension SyncService {
     let chats: [RemoteRosterChat] = visibleSessions.map { session in
       let status = rosterStatus(forSession: session)
       let summary = chatSummaryCache[session.id]
-      let liveTurn = status == .running || status == .awaiting
+      let liveTurn = status == .running
       return RemoteRosterChat(
         id: session.id,
         laneId: session.laneId,

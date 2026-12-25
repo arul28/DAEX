@@ -109,8 +109,8 @@ enum ADEColor {
   static let statusFailedText = adaptiveColor(light: hex(0xb91c1c), darkSystem: ADESharedTheme.statusFailed)
 
   /// Accessible foreground color for small status labels and capsules in the
-  /// main app: exact `ADESharedTheme` tones in dark mode, high-contrast tokens
-  /// on light surfaces.
+  /// main app: exact `ADESharedTheme` hues in dark mode, WCAG AA tokens on
+  /// light surfaces, and `textSecondary` for `.neutral`.
   static func activityText(for tone: ActivityTone) -> Color {
     switch tone {
     case .blue: return workingText

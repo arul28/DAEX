@@ -198,14 +198,19 @@ extension WorkRootListScreen {
         guard !Task.isCancelled else { return }
       }
       bookkeeping.rebuildsAgain = false
-      let input = sessionPresentationBuildInput()
+      let (input, remoteRowsAreCurrent) = sessionPresentationBuildInput()
       let built = await Task.detached(priority: priority) {
         workPrepareAndBuildRootSessionPresentation(input: input)
       }.value
       guard !Task.isCancelled, generation == sessionPresentationRebuildGeneration else { return }
       sessionPresentationRebuildTask = nil
       guard syncService.screenScope == scope else { return }
-      installSessionPresentation(built, scope: scope, choicesChanged: choicesChanged)
+      installSessionPresentation(
+        built,
+        scope: scope,
+        choicesChanged: choicesChanged,
+        remoteRowsAreCurrent: remoteRowsAreCurrent
+      )
       if bookkeeping.rebuildsAgain {
         bookkeeping.rebuildsAgain = false
         scheduleSessionPresentationRebuild()
@@ -214,7 +219,7 @@ extension WorkRootListScreen {
   }
 
   @MainActor
-  private func sessionPresentationBuildInput() -> WorkRootPresentationBuildInput {
+  private func sessionPresentationBuildInput() -> (WorkRootPresentationBuildInput, Bool) {
     let inputs = bookkeeping.inputs ?? self.inputs
     let activeProjectId = syncService.activeProjectId
     let localProjectionIsCurrent = activeProjectId != nil
@@ -224,7 +229,7 @@ extension WorkRootListScreen {
     let remoteRowsAreCurrent = (localProjectionIsCurrent || syncService.isAccountProjectScope)
       && inputs.remoteMachineReposProjectId == syncService.activeProject?.id
     let searchTextSnapshot = searchText
-    return WorkRootPresentationBuildInput(
+    let input = WorkRootPresentationBuildInput(
       localSessions: localProjectionIsCurrent ? sessions : [],
       localLanes: localProjectionIsCurrent ? lanes : [],
       localArchivedLanes: localProjectionIsCurrent ? archivedLanes : [],
@@ -259,13 +264,15 @@ extension WorkRootListScreen {
       rosterStartedAtBySessionId: bookkeeping.rosterStartedAtBySessionId,
       hiddenSessionIds: syncService.cloudDeletesToHide()
     )
+    return (input, remoteRowsAreCurrent)
   }
 
   @MainActor
   private func installSessionPresentation(
     _ built: WorkRootPreparedPresentationResult,
     scope: String,
-    choicesChanged: Bool
+    choicesChanged: Bool,
+    remoteRowsAreCurrent: Bool
   ) {
     let next = built.presentation
     let isFirst = presented.scope != scope
@@ -282,7 +289,14 @@ extension WorkRootListScreen {
     }
     bookkeeping.laneReturnState = next.laneReturnState
     bookkeeping.workGroupReturnState = next.workGroupReturnState
-    bookkeeping.rosterStartedAtBySessionId = built.rosterStartedAtBySessionId
+    for (sessionId, startedAt) in built.rosterStartedAtBySessionId {
+      bookkeeping.rosterStartedAtBySessionId[sessionId] = startedAt
+    }
+    if remoteRowsAreCurrent {
+      bookkeeping.rosterStartedAtBySessionId = bookkeeping.rosterStartedAtBySessionId.filter {
+        next.rowById[$0.key] != nil
+      }
+    }
     show(next, movesRows: !isFirst && !choicesChanged)
     let nowPresented = WorkListPresented(
       scope: scope,
@@ -2308,11 +2322,11 @@ func workPrepareAndBuildRootSessionPresentation(
       chatSummariesSnapshot[sessionId] = nil
     }
   }
-  // Preserve cross-machine / roster-projected chat metadata (`startedAt`,
-  // `launchedBySessionId`, `nextWakeAt`, `awaitingOwnWorkAt`, `turnOpenWorkCount`,
-  // `currentTurnStartedAt`) even when `chatSummaries[id]` is nil for a remote
-  // machine, while reconciling live roster state onto any cached summary so
-  // stale cache entries never mask live updates.
+  // Index live roster rows so `sessionsSnapshot` can backfill live roster
+  // metadata (`startedAt`, `launchedBySessionId`, `nextWakeAt`,
+  // `awaitingOwnWorkAt`, `turnOpenWorkCount`, `currentTurnStartedAt`) directly
+  // onto `TerminalSessionSummary` without injecting stale `syncChatSummaryCache`
+  // entries into `chatSummariesSnapshot`.
   var rosterChatsById: [String: RemoteRosterChat] = [:]
   for chat in input.activeRoster?.chats ?? [] where rosterChatsById[chat.id] == nil {
     rosterChatsById[chat.id] = chat
@@ -2321,55 +2335,6 @@ func workPrepareAndBuildRootSessionPresentation(
     for chat in repo.chats where rosterChatsById[chat.id] == nil {
       rosterChatsById[chat.id] = chat
     }
-  }
-  for (chatId, chat) in rosterChatsById where chatSummariesSnapshot[chatId] == nil {
-    guard var cached = input.syncChatSummaryCache[chatId] else { continue }
-    let liveTurn = chat.status == .running || chat.status == .awaiting
-    switch chat.status {
-    case .running, .awaiting: cached.status = "active"
-    case .idle: cached.status = "idle"
-    case .ended, .failed: cached.status = "ended"
-    }
-    if let started = nonEmptyTrimmed(chat.startedAt) {
-      cached.startedAt = started
-    }
-    if let launcher = nonEmptyTrimmed(chat.launchedBySessionId) {
-      cached.launchedBySessionId = launcher
-    }
-    if let activity = nonEmptyTrimmed(chat.lastActivityAt) {
-      if let newDate = workParsedDate(activity),
-         let oldDate = workParsedDate(cached.lastActivityAt) {
-        if newDate > oldDate { cached.lastActivityAt = activity }
-      } else if cached.lastActivityAt.isEmpty {
-        cached.lastActivityAt = activity
-      }
-    }
-    if let wake = nonEmptyTrimmed(chat.nextWakeAt) {
-      cached.nextWakeAt = wake
-    } else if chat.status == .ended {
-      cached.nextWakeAt = nil
-    }
-    if let awaiting = nonEmptyTrimmed(chat.awaitingOwnWorkAt) {
-      cached.awaitingOwnWorkAt = awaiting
-    } else if chat.status != .idle {
-      cached.awaitingOwnWorkAt = nil
-    }
-    if liveTurn {
-      if let turnStart = nonEmptyTrimmed(chat.currentTurnStartedAt) {
-        if cached.currentTurnStartedAt != turnStart {
-          cached.currentTurnStartedAt = turnStart
-          cached.turnOpenWorkCount = chat.turnOpenWorkCount
-        } else if let openWork = chat.turnOpenWorkCount {
-          cached.turnOpenWorkCount = openWork
-        }
-      } else if let openWork = chat.turnOpenWorkCount {
-        cached.turnOpenWorkCount = openWork
-      }
-    } else {
-      cached.currentTurnStartedAt = nil
-      cached.turnOpenWorkCount = nil
-    }
-    chatSummariesSnapshot[chatId] = cached
   }
   let launchProjection = workOverlayChatLaunches(
     sessions: remoteMerge.sessions,
@@ -2395,24 +2360,71 @@ func workPrepareAndBuildRootSessionPresentation(
   let sessionsSnapshot: [TerminalSessionSummary] = laneFiling.sessions.compactMap { rawSession in
     guard !input.hiddenSessionIds.contains(rawSession.id) else { return nil }
     var session = rawSession
-    let summary = chatSummariesSnapshot[session.id] ?? knownChatSummaries[session.id]
+    let liveSummary = chatSummariesSnapshot[session.id]
+    let knownSummary = liveSummary ?? knownChatSummaries[session.id]
+    let rosterChat = rosterChatsById[session.id]
     if session.isRosterProjected {
       // Keep `startedAt` stable across messages for Created-mode sort order:
       // prefer authoritative host `startedAt`, then cached summary, then the
       // latched first-seen timestamp for older hosts; preserve `""` when empty.
-      let stableStartedAt = nonEmptyTrimmed(rosterChatsById[session.id]?.startedAt)
-        ?? nonEmptyTrimmed(summary?.startedAt)
+      let stableStartedAt = nonEmptyTrimmed(rosterChat?.startedAt)
+        ?? nonEmptyTrimmed(knownSummary?.startedAt)
         ?? nonEmptyTrimmed(input.rosterStartedAtBySessionId[session.id])
         ?? nonEmptyTrimmed(session.startedAt)
       if let stableStartedAt {
         session.startedAt = stableStartedAt
         nextRosterStartedAtBySessionId[session.id] = stableStartedAt
       }
+    } else if session.startedAt.isEmpty,
+              let stableStartedAt = nonEmptyTrimmed(rosterChat?.startedAt)
+                ?? nonEmptyTrimmed(knownSummary?.startedAt) {
+      session.startedAt = stableStartedAt
     }
-    if let liveSummary = chatSummariesSnapshot[session.id] {
-      if session.launchedBySessionId == nil, let value = nonEmptyTrimmed(liveSummary.launchedBySessionId) {
-        session.launchedBySessionId = value
+    if session.launchedBySessionId == nil,
+       let value = nonEmptyTrimmed(rosterChat?.launchedBySessionId)
+         ?? nonEmptyTrimmed(knownSummary?.launchedBySessionId) {
+      session.launchedBySessionId = value
+    }
+    if let rosterChat {
+      // Live turn state applies only while running (never `.awaiting`).
+      // Prefer live roster fields and fall back only to a fresh `liveSummary`
+      // — never stale `syncChatSummaryCache` — so omitted live fields cannot
+      // revive cleared wakes, coordinator verdicts, or stale turn counts.
+      let liveTurn = rosterChat.status == .running
+      if let value = nonEmptyTrimmed(rosterChat.nextWakeAt) {
+        session.nextWakeAt = value
+      } else if rosterChat.status == .ended {
+        session.nextWakeAt = nil
+      } else if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary?.nextWakeAt) {
+        session.nextWakeAt = value
       }
+      if let value = nonEmptyTrimmed(rosterChat.awaitingOwnWorkAt) {
+        session.awaitingOwnWorkAt = value
+      } else if rosterChat.status != .idle {
+        session.awaitingOwnWorkAt = nil
+      } else if session.awaitingOwnWorkAt == nil, let value = nonEmptyTrimmed(liveSummary?.awaitingOwnWorkAt) {
+        session.awaitingOwnWorkAt = value
+      }
+      let rosterTurnStart = nonEmptyTrimmed(rosterChat.currentTurnStartedAt)
+      let liveSummaryTurnStart = nonEmptyTrimmed(liveSummary?.currentTurnStartedAt)
+      if let rosterTurnStart {
+        session.currentTurnStartedAt = rosterTurnStart
+      } else if !liveTurn {
+        session.currentTurnStartedAt = nil
+      } else if session.currentTurnStartedAt == nil, let liveSummaryTurnStart {
+        session.currentTurnStartedAt = liveSummaryTurnStart
+      }
+      let liveSummarySameTurn = rosterTurnStart == nil
+        || liveSummaryTurnStart == nil
+        || rosterTurnStart == liveSummaryTurnStart
+      if let value = rosterChat.turnOpenWorkCount {
+        session.turnOpenWorkCount = value
+      } else if !liveTurn {
+        session.turnOpenWorkCount = nil
+      } else if session.turnOpenWorkCount == nil, liveSummarySameTurn, let value = liveSummary?.turnOpenWorkCount {
+        session.turnOpenWorkCount = value
+      }
+    } else if let liveSummary {
       if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary.nextWakeAt) {
         session.nextWakeAt = value
       }

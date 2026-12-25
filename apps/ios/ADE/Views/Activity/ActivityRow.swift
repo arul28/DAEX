@@ -101,7 +101,7 @@ struct ActivityRow: View {
                 case .unreachable(let machine):
                     ActivityRowConnectLine(
                         text: "Could not reach \(machine). Tap to retry.",
-                        tint: activityToneColor(.amber),
+                        tint: ADEColor.activityText(for: .amber),
                         showsSpinner: false
                     )
                 case .gone:
@@ -284,7 +284,7 @@ struct ActivityRow: View {
             case .unreachable(let machine):
                 ActivityRowConnectLine(
                     text: "Could not reach \(machine). Tap to retry.",
-                    tint: activityToneColor(.amber),
+                    tint: ADEColor.activityText(for: .amber),
                     showsSpinner: false
                 )
             case .gone:
@@ -358,7 +358,7 @@ struct ActivityPlanProgressBar: View {
     }
 
     var body: some View {
-        let tint = activityToneColor(tone)
+        let tint = ADEColor.activityText(for: tone)
         VStack(alignment: .leading, spacing: 3) {
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {

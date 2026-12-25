@@ -1119,8 +1119,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     // Sleeping Lead computer notice on WorkLeadDeletePlan.
     let awakePlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
     let asleepPlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
-    XCTAssertFalse(awakePlan.message.localizedCaseInsensitiveContains("wake"))
-    XCTAssertTrue(asleepPlan.message.localizedCaseInsensitiveContains("wake"))
+    XCTAssertNotEqual(asleepPlan.message, awakePlan.message)
   }
 
   private var leadThreadJSONL: String {

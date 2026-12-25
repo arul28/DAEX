@@ -968,7 +968,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertFalse(archivedPres.sessionGroups.contains { $0.id == workSettledSectionId })
   }
 
-  func testWorkSidebarAuditFocusStallCrossMachineAndReturnFloatContracts() {
+  func testWorkSidebarAuditFocusStallCrossMachineAndReturnFloatContracts() throws {
     let now = workParsedDate("2026-12-09T12:00:00.000Z")!
     let laneFold = makeLane(id: "lane-fold", name: "Folded")
     let laneQuiet = makeLane(id: "lane-quiet", name: "QuietLane")
@@ -1042,22 +1042,22 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertTrue(busyParents.contains(parentOpenWork.id))
     XCTAssertTrue(busyParents.contains(parentWake.id))
 
-    // 2. P2 #11d + M2: running + laneWaiting stays .working; unseen clean finish does not hold out; unseen failure does.
+    // 2. P2 #11d + M2: running stays .working; unseen clean finish does not hold out; unseen failure does.
     let runningRow = chat("r-live", runtimeState: "running")
     let runningFocus = workRowFocus(
-      session: runningRow, summary: nil, archived: false, laneWaiting: true, seen: false, now: now
+      session: runningRow, summary: nil, archived: false, seen: false, now: now
     )
     XCTAssertEqual(runningFocus?.status, .working)
     XCTAssertEqual(runningFocus?.holdsOut, false)
 
     let cleanDoneRow = chat("r-done", runtimeState: "idle")
     XCTAssertEqual(
-      workRowFocus(session: cleanDoneRow, summary: nil, archived: false, laneWaiting: false, seen: false, now: now)?.holdsOut,
+      workRowFocus(session: cleanDoneRow, summary: nil, archived: false, seen: false, now: now)?.holdsOut,
       false
     )
     let failedRow = chat("r-fail", status: "failed", runtimeState: "failed")
     XCTAssertEqual(
-      workRowFocus(session: failedRow, summary: nil, archived: false, laneWaiting: false, seen: false, now: now)?.holdsOut,
+      workRowFocus(session: failedRow, summary: nil, archived: false, seen: false, now: now)?.holdsOut,
       true
     )
 
@@ -1233,15 +1233,50 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       ["Beta Returning", "Alpha Active"]
     )
 
-    // 8. M1: WorkTransientAutoExpandState auto-expands on active filter and resets cleanly on clear/re-apply.
-    var autoExpand = WorkTransientAutoExpandState()
-    XCTAssertNil(autoExpand.isCollapsed(workSettledSectionId, filterKey: ""))
-    XCTAssertEqual(autoExpand.isCollapsed(workSettledSectionId, filterKey: "\0done\0all\0"), false)
-    autoExpand.toggle(workSettledSectionId, filterKey: "\0done\0all\0")
-    XCTAssertEqual(autoExpand.isCollapsed(workSettledSectionId, filterKey: "\0done\0all\0"), true)
-    autoExpand.sync(filterKey: "")
-    XCTAssertNil(autoExpand.isCollapsed(workSettledSectionId, filterKey: ""))
-    XCTAssertEqual(autoExpand.isCollapsed(workSettledSectionId, filterKey: "\0done\0all\0"), false)
+    // 8. Stale syncChatSummaryCache entries must never leak pendingInputItemId,
+    // nextWakeAt, or awaitingOwnWorkAt into presentation when a live roster row omits them.
+    let staleSummaryJson = Data(#"""
+    {
+      "sessionId": "rm-stale",
+      "laneId": "rm-lane",
+      "provider": "claude",
+      "model": "claude-opus",
+      "status": "idle",
+      "startedAt": "2026-12-09T08:00:00.000Z",
+      "lastActivityAt": "2026-12-09T11:50:00.000Z",
+      "awaitingInput": true,
+      "pendingInputItemId": "ask-stale",
+      "nextWakeAt": "2026-12-09T12:45:00.000Z",
+      "awaitingOwnWorkAt": "2026-12-09T11:45:00.000Z",
+      "launchedBySessionId": "rm-parent",
+      "turnOpenWorkCount": 0,
+      "currentTurnStartedAt": "2026-12-09T11:40:00.000Z"
+    }
+    """#.utf8)
+    let staleCachedSummary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: staleSummaryJson)
+    let liveOmittedRosterChat = RemoteRosterChat(
+      id: "rm-stale", laneId: "rm-lane", title: "Live Idle Remote", provider: "claude", model: "claude-opus",
+      toolType: "claude-chat", status: .idle, lastActivityAt: "2026-12-09T11:59:00.000Z"
+    )
+    var inputStale = input1
+    inputStale.remoteMachineRepos = [WorkRemoteMachineRepo(
+      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
+      lanes: remoteRepo.lanes, chats: [liveOmittedRosterChat]
+    )]
+    inputStale.syncChatSummaryCache = ["rm-stale": staleCachedSummary]
+    let builtStale = workPrepareAndBuildRootSessionPresentation(input: inputStale)
+    let staleProjected = builtStale.presentation.rowById["rm-stale"]
+    XCTAssertNil(
+      builtStale.effectiveChatSummaries["rm-stale"],
+      "Stale syncChatSummaryCache must not be injected into effectiveChatSummaries"
+    )
+    XCTAssertNil(staleProjected?.pendingInputItemId)
+    XCTAssertNil(staleProjected?.nextWakeAt)
+    XCTAssertNil(staleProjected?.awaitingOwnWorkAt)
+    XCTAssertNil(staleProjected?.turnOpenWorkCount)
+    XCTAssertNil(staleProjected?.currentTurnStartedAt)
+    XCTAssertEqual(staleProjected?.startedAt, "2026-12-09T08:00:00.000Z")
+    XCTAssertEqual(staleProjected?.launchedBySessionId, "rm-parent")
   }
 }
 

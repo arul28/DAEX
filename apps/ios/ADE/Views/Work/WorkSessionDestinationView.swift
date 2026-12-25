@@ -2576,7 +2576,7 @@ struct WorkSessionDestinationContent: View {
       managedLaneNamesById: managedLaneNamesById,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
-      nextWakeAt: composerChatSummary?.nextWakeAt,
+      nextWakeAt: workEffectiveNextWakeAt(session: session, summary: composerChatSummary),
       provider: subagentProvider,
       expandedTaskIds: $expandedSubagentDetailIds,
       sessionModel: composerChatSummary?.model,
@@ -5128,9 +5128,49 @@ struct WorkSessionDestinationContent: View {
 
   /// Non-nil only for non-personal remote/foreign chats so local and personal
   /// chats skip fleet/roster Lead watching completely on every render.
+  /// Includes fleet attachment so the watcher restarts if `machineFleet`
+  /// attaches after the chat opens.
   private var remoteRosterLeadWatchKey: String? {
     guard isRemoteOnlyChat, !personalChat else { return nil }
-    return "\(sessionId)|\(syncService.focusedMachineKey ?? "")"
+    return "\(sessionId)|\(syncService.focusedMachineKey ?? "")|\(syncService.machineFleet == nil)"
+  }
+
+  /// Evaluates this chat's Lead snapshot routed-first: checks the routed
+  /// machine/foreign-project lookup before falling back to an unrouted fleet
+  /// scan, so a stale copy on another machine can never replace the routed Lead.
+  @MainActor
+  private func resolvedRemoteRosterLeadSnapshot(
+    fleetMachines: [MachineFleet.Machine]? = nil
+  ) -> WorkRemoteRosterLeadSnapshot {
+    if let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId) {
+      return workRemoteRosterLeadSnapshot(
+        rosterLead: lookup.chat.lead,
+        fromSavedCloudCopy: lookup.usesSavedProjects || syncService.cloudSessionRest(sessionId) != nil
+      )
+    }
+    guard let machines = fleetMachines ?? syncService.machineFleet?.machines else {
+      return .unlisted
+    }
+    let snapshot = workFleetRemoteRosterLeadSnapshot(
+      sessionId: sessionId,
+      focusedMachineKey: syncService.focusedMachineKey,
+      machines: machines
+    )
+    guard case .listed(let lead) = snapshot else { return .unlisted }
+    return workRemoteRosterLeadSnapshot(
+      rosterLead: lead,
+      fromSavedCloudCopy: syncService.cloudSessionRest(sessionId) != nil
+    )
+  }
+
+  @MainActor
+  private func emitRemoteRosterLeadSnapshot(
+    _ snapshot: WorkRemoteRosterLeadSnapshot,
+    dedup: WorkLastValueBox<WorkRemoteRosterLeadSnapshot>
+  ) {
+    guard snapshot != dedup.value else { return }
+    dedup.value = snapshot
+    followRemoteRosterLead(snapshot)
   }
 
   /// Watches this chat's Lead config in its live remote or foreign-project
@@ -5143,49 +5183,22 @@ struct WorkSessionDestinationContent: View {
   @MainActor
   private func watchRemoteRosterLead() async {
     guard isRemoteOnlyChat, !personalChat else { return }
-    let sessionId = sessionId
     let syncService = syncService
     let dedup = WorkLastValueBox<WorkRemoteRosterLeadSnapshot>()
-
-    @MainActor func emit(_ snapshot: WorkRemoteRosterLeadSnapshot) {
-      guard snapshot != dedup.value else { return }
-      dedup.value = snapshot
-      followRemoteRosterLead(snapshot)
-    }
-
-    @MainActor func focusedSnapshot() -> WorkRemoteRosterLeadSnapshot {
-      guard let lookup = syncService.remoteMachineRosterChatLookup(sessionId: sessionId) else {
-        return .unlisted
-      }
-      return workRemoteRosterLeadSnapshot(
-        rosterLead: lookup.chat.lead,
-        fromSavedCloudCopy: lookup.usesSavedProjects || syncService.cloudSessionRest(sessionId) != nil
-      )
-    }
-
-    @MainActor func fleetSnapshot(_ machines: [MachineFleet.Machine]) -> WorkRemoteRosterLeadSnapshot {
-      let snapshot = workFleetRemoteRosterLeadSnapshot(
-        sessionId: sessionId,
-        focusedMachineKey: syncService.focusedMachineKey,
-        machines: machines
-      )
-      guard case .listed(let lead) = snapshot else { return .unlisted }
-      return workRemoteRosterLeadSnapshot(
-        rosterLead: lead,
-        fromSavedCloudCopy: syncService.cloudSessionRest(sessionId) != nil
-      )
-    }
 
     await withTaskGroup(of: Void.self) { group in
       group.addTask { @MainActor in
         for await _ in syncService.$rosterRevision.values {
-          emit(focusedSnapshot())
+          emitRemoteRosterLeadSnapshot(resolvedRemoteRosterLeadSnapshot(), dedup: dedup)
         }
       }
       if let fleet = syncService.machineFleet {
         group.addTask { @MainActor in
           for await machines in fleet.$machines.values {
-            emit(fleetSnapshot(machines))
+            emitRemoteRosterLeadSnapshot(
+              resolvedRemoteRosterLeadSnapshot(fleetMachines: machines),
+              dedup: dedup
+            )
           }
         }
       }

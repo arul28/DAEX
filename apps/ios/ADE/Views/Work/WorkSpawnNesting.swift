@@ -40,13 +40,13 @@ private func workSubagentKeepsParentBusy(
     summary: summary,
     now: now
   ).phase
-  let effectiveNextWakeAt = summary?.nextWakeAt ?? child.nextWakeAt
+  let effectiveNextWakeAt = workEffectiveNextWakeAt(session: child, summary: summary)
   switch phase {
   case .starting, .running:
     let stalled = workTurnIsStalled(
       currentTurnStartedAt: summary?.currentTurnStartedAt ?? child.currentTurnStartedAt,
       lastActivityAt: summary?.lastActivityAt ?? child.lastActivityAt,
-      turnOpenWorkCount: summary?.turnOpenWorkCount ?? child.turnOpenWorkCount,
+      turnOpenWorkCount: workEffectiveTurnOpenWorkCount(session: child, summary: summary),
       now: now
     )
     return !stalled || workScheduledWakeIsPending(effectiveNextWakeAt, now: now)
@@ -76,38 +76,6 @@ func workUnwrappedLauncherSessionId(
     }
   }
   return nil
-}
-
-/// Root parents whose same-lane nested subagents still keep them busy.
-/// Mirrors desktop `parentsWithBusySubagents`; the nesting index owns lineage
-/// validation and grandchild flattening, while this predicate owns liveness.
-func workBusySubagentParentIds(
-  sessions: [TerminalSessionSummary],
-  chatSummaries: [String: AgentChatSessionSummary],
-  archivedSessionIds: Set<String> = [],
-  nesting: WorkSpawnNestingIndex? = nil,
-  now: Date
-) -> Set<String> {
-  let resolvedNesting = nesting ?? workIndexNestedSubagents(
-    sessions: sessions,
-    chatSummaries: chatSummaries,
-    now: now,
-    visibleParentIds: Set(sessions.map(\.id))
-  )
-  var parents: Set<String> = []
-  for (rootParentId, children) in resolvedNesting.childrenByRootParentId {
-    for child in children {
-      if workSubagentKeepsParentBusy(
-        child,
-        summary: chatSummaries[child.id],
-        archivedSessionIds: archivedSessionIds,
-        now: now
-      ) {
-        parents.insert(rootParentId)
-      }
-    }
-  }
-  return parents
 }
 
 /// Chats kept busy by at least one live `spawnKind == .subagent` across
@@ -155,8 +123,7 @@ func workParentsWithAnyBusySubagents(
     if let launcherId, launcherId != session.id,
        let launcher = byId[launcherId],
        isWorkChatToolType(launcher.toolType) {
-      let awaitingOwnWork = chatSummaries[launcherId]?.awaitingOwnWorkAt ?? launcher.awaitingOwnWorkAt
-      if !(awaitingOwnWork?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+      if workEffectiveAwaitingOwnWork(session: launcher, summary: chatSummaries[launcherId]) {
         parents.insert(launcher.id)
       }
     }

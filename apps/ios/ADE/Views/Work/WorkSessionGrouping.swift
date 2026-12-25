@@ -1208,11 +1208,7 @@ func workSessionGroups(
     }
     var focusRowsByLaneId: [String: [WorkRowFocus?]] = [:]
     for (laneId, roster) in rosterByLaneId {
-      focusRowsByLaneId[laneId] = workLaneCountedFocus(
-        roster,
-        laneWaiting: laneWaitingReasonByLaneId[laneId] != nil,
-        now: now
-      )
+      focusRowsByLaneId[laneId] = workLaneCountedFocus(roster, now: now)
     }
     let laneGroups = workSessionGroupsByLane(
       sessions: awake,
@@ -1587,7 +1583,7 @@ func workSessionGroupsByStatus(
       session: session,
       phase: canonical.phase,
       laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
-      nextWakeAt: chatSummaries[session.id]?.nextWakeAt ?? session.nextWakeAt,
+      nextWakeAt: workEffectiveNextWakeAt(session: session, summary: chatSummaries[session.id]),
       busySubagentParentIds: busySubagentParentIds,
       now: now
     ) != nil {

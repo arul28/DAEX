@@ -542,7 +542,10 @@ func workSessionRowPresentation(
     phase: phase,
     resolved: resolved,
     now: now,
-    scheduledWakePending: workScheduledWakeIsPending(summary?.nextWakeAt ?? session.nextWakeAt, now: now),
+    scheduledWakePending: workScheduledWakeIsPending(
+      workEffectiveNextWakeAt(session: session, summary: summary),
+      now: now
+    ),
     waitingOnSubagent: waitingOnSubagent,
     usageLimitStatus: usageLimitStatus,
     currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
@@ -1004,15 +1007,17 @@ func workSnoozeRegroupDelay(
   }
   for session in sessions {
     let summary = chatSummaries[session.id]
-    if let wakeAt = workParsedDate(summary?.nextWakeAt ?? session.nextWakeAt) {
+    if let wakeAt = workParsedDate(workEffectiveNextWakeAt(session: session, summary: summary)) {
       consider(wakeAt.addingTimeInterval(120))
     }
+    let openWorkCount = workEffectiveTurnOpenWorkCount(session: session, summary: summary)
+    guard openWorkCount == 0 else { continue }
     let phase = workCanonicalSessionState(session: session, summary: summary, now: now).phase
     if phase == .starting || phase == .running {
       consider(workTurnStallDeadline(
         currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
         lastActivityAt: summary?.lastActivityAt ?? session.lastActivityAt,
-        turnOpenWorkCount: summary?.turnOpenWorkCount ?? session.turnOpenWorkCount
+        turnOpenWorkCount: openWorkCount
       ))
     }
   }

@@ -294,6 +294,7 @@ func buildWorkStreamGroupBucketsWithFocus(
   guard unfiltered.contains(where: { $0.workGroup != nil }) else { return .empty }
 
   struct SessionFocusEval {
+    let focus: WorkRowFocus?
     let rowHoldsOut: Bool
     let isRunning: Bool
     var isWaiting: Bool
@@ -374,7 +375,6 @@ func buildWorkStreamGroupBucketsWithFocus(
       session: child,
       summary: chatSummaries[child.id],
       archived: isArchived(child),
-      laneWaiting: false,
       seen: true,
       now: now
     )?.holdsOut == true
@@ -409,7 +409,6 @@ func buildWorkStreamGroupBucketsWithFocus(
       session: session,
       summary: summary,
       archived: false,
-      laneWaiting: false,
       seen: workIsRowSeen(session: session, seenAt: seenAtBySessionId[session.id]),
       now: now
     ) {
@@ -425,6 +424,7 @@ func buildWorkStreamGroupBucketsWithFocus(
         && (focus.status == .waiting
           || (focus.resting && effectiveBusySubagentParentIds.contains(session.id)))
       eval = SessionFocusEval(
+        focus: focus,
         rowHoldsOut: rowHoldsOut,
         isRunning: isRunning,
         isWaiting: isWaiting,
@@ -435,6 +435,7 @@ func buildWorkStreamGroupBucketsWithFocus(
       // A pinned `.settled` chat stays live (`keepsSettledInLane: session.pinned`),
       // keeping its group out of the Settled shelf without counting as busy.
       eval = SessionFocusEval(
+        focus: nil,
         rowHoldsOut: anyNestedHoldsOut,
         isRunning: false,
         isWaiting: false,
@@ -463,11 +464,10 @@ func buildWorkStreamGroupBucketsWithFocus(
     while liftedAny {
       liftedAny = false
       for session in unfiltered {
-        let awaitingOwnWork = chatSummaries[session.id]?.awaitingOwnWorkAt ?? session.awaitingOwnWorkAt
         guard var eval = evalBySessionId[session.id],
               !eval.rowHoldsOut, !eval.isRunning, !eval.isWaiting,
               eval.isAgent, eval.isResting,
-              !(awaitingOwnWork?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+              workEffectiveAwaitingOwnWork(session: session, summary: chatSummaries[session.id]),
               busyLauncherIds.contains(session.id)
         else { continue }
         eval.isWaiting = true
@@ -597,17 +597,11 @@ func buildWorkStreamGroupBucketsWithFocus(
           if isWorkingByPrWatch {
             builder.workingCount += 1
           } else if isWorkAgentToolType(session.toolType),
-                    evalBySessionId[session.id]?.isWaiting != true,
+                    let eval = evalBySessionId[session.id],
+                    !eval.isWaiting,
                     !(workUnwrappedLauncherSessionId(session, summary: summary)
                       .map { $0 != session.id && busySessionIds.contains($0) } ?? false),
-                    let focus = workRowFocus(
-                      session: session,
-                      summary: summary,
-                      archived: false,
-                      laneWaiting: false,
-                      seen: true,
-                      now: now
-                    ),
+                    let focus = eval.focus,
                     focus.status == .done,
                     !focus.failed,
                     !focus.missedWake,

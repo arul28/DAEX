@@ -761,7 +761,8 @@ struct WorkLeadCustomizeSheet: View {
     syncService.currentLead(sessionId: session.id)
   }
 
-  private func save() {
+  @MainActor
+  private func save(clearingError: Bool = true) {
     // Never race an in-flight `regenerate()` (which draws a fresh `definition`
     // on the host) or `demote()`: any picks made while `regenerate()` is
     // running stay in `draft` and flush cleanly once `adoptGenerated` lands.
@@ -780,7 +781,9 @@ struct WorkLeadCustomizeSheet: View {
           let saved = try await syncService.setSessionLead(sessionId: session.id, lead: config) ?? config
           lastSyncedLead = saved
           draft.markSaved(edits, saved: saved)
-          errorMessage = nil
+          if clearingError {
+            errorMessage = nil
+          }
         } catch {
           ADEHaptics.error()
           errorMessage = error.localizedDescription
@@ -796,6 +799,7 @@ struct WorkLeadCustomizeSheet: View {
     }
   }
 
+  @MainActor
   private func regenerate() {
     guard !requesting, !saving, !demoting else { return }
     requesting = true
@@ -815,16 +819,18 @@ struct WorkLeadCustomizeSheet: View {
         errorMessage = error.localizedDescription
       }
       requesting = false
-      if didSucceed && draft.hasPicks && !demoting {
+      if draft.hasPicks && !demoting {
         // Flush any color/finish picks tapped while the host was drawing,
-        // layered cleanly over the freshly generated avatar.
-        save()
+        // even if generation failed, so user edits are never stranded.
+        // Preserve a generation failure banner when flushing picks succeeds.
+        save(clearingError: didSucceed)
       } else {
         await onChanged()
       }
     }
   }
 
+  @MainActor
   private func demote() {
     guard !demoting, !saving, !requesting else { return }
     demoting = true
@@ -857,12 +863,12 @@ struct WorkLeadCustomizeSheet: View {
               // Also while a drawing asked for before this sheet opened runs.
               isGenerating: requesting || effectiveLead?.avatar.generating == true,
               canRegenerate: !saving && !demoting,
-              onPick: save,
-              onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? regenerate : nil
+              onPick: { save() },
+              onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? { regenerate() } : nil
             )
           }
 
-          Button(role: .destructive, action: demote) {
+          Button(role: .destructive, action: { demote() }) {
             Label(demoting ? "Demoting…" : "Demote to chat", systemImage: "arrow.down.circle")
               .frame(maxWidth: .infinity)
               .padding(.vertical, 10)
@@ -931,8 +937,9 @@ struct WorkLeadCustomizeSheet: View {
       }
       // Observe remote fleet updates via `.task(id:)` instead of constructing a
       // Combine publisher inside `init` so parent `.sheet` re-evaluations never
-      // tear down and rebuild subscriptions or reset deduplication.
-      .task(id: session.id) {
+      // tear down and rebuild subscriptions or reset deduplication. Include
+      // fleet attachment so watching starts if `machineFleet` attaches after open.
+      .task(id: "\(session.id)|\(syncService.machineFleet == nil)") {
         guard let fleet = syncService.machineFleet else { return }
         let sessionId = session.id
         var lastObserved: SessionLeadConfig?

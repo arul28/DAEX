@@ -1276,7 +1276,7 @@ struct WorkSessionRow: View, Equatable {
   var rowTint: Color {
     if isPendingSyncCreation { return ADEColor.textMuted }
     if isArchived { return ADEColor.warning }
-    return activityToneColor(renderSignature.rowTone)
+    return ADEColor.activityText(for: renderSignature.rowTone)
   }
 
   /// Built from the raw session, never from what was rendered.
