@@ -151,17 +151,20 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
 
   const loadFromDisk = (): void => {
     if (loaded) return;
-    loaded = true;
-    if (!deps.filePath) return;
+    if (!deps.filePath) {
+      loaded = true;
+      return;
+    }
     let raw: string;
     try {
       raw = fs.readFileSync(deps.filePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        logger.warn?.("cloud.runner_release_read_failed", { error: getErrorMessage(error) });
-      }
+      // Any other failure is read again next time: the file still holds deletes to do.
+      loaded = (error as NodeJS.ErrnoException)?.code === "ENOENT";
+      if (!loaded) logger.warn?.("cloud.runner_release_read_failed", { error: getErrorMessage(error) });
       return;
     }
+    loaded = true;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -197,6 +200,9 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
 
   const persistToDisk = (): void => {
     if (!deps.filePath) return;
+    loadFromDisk();
+    // Never written over deletes that could not be read.
+    if (!loaded) return;
     capPending();
     if (pending.size === 0) {
       try {

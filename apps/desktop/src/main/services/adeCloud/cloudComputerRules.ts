@@ -28,15 +28,17 @@ export function isCloudMacId(id: string): boolean {
   return isCloudMacInstanceId(id);
 }
 
+const cloudInstanceIdOf = (env: NodeJS.ProcessEnv): string => (env.DAEX_CLOUD_INSTANCE_ID || env.ADE_CLOUD_INSTANCE_ID)?.trim() ?? "";
+
 /** Whether this ADE runs on an ADE Cloud computer (the machine template sets the variable): a Linux one or a Mac. */
 export function isAdeCloudComputer(env: NodeJS.ProcessEnv = process.env): boolean {
-  const id = env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
+  const id = cloudInstanceIdOf(env);
   return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id);
 }
 
 /** Whether this ADE runs on a DAEX Cloud Mac (its drive's `boot.sh` sets the id). */
 export function isAdeCloudMac(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isCloudMacInstanceId(env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "");
+  return isCloudMacInstanceId(cloudInstanceIdOf(env));
 }
 
 /** Which OS this DAEX Cloud computer runs, or null on the person's own machine. */

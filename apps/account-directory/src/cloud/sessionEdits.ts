@@ -14,7 +14,7 @@ import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./ch
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
-import { releaseBorrowedComputersForChats } from "./runnerComputers";
+import { SAVED_RUNNER_OWNERS_SQL, releaseBorrowedComputersForChats } from "./runnerComputers";
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
@@ -161,15 +161,15 @@ async function markDeleted(env: CloudEnv, userId: string, machineKey: string, se
 }
 
 /**
- * Subset of `chatIds` that are known cloud chats (saved in `cloud_chat_copies`
- * or started by a non-runner launch on `instanceId`). Keeps a malformed edit
+ * Subset of `chatIds` that are known cloud chats or agent CLI sessions (saved
+ * here, or started by a non-runner launch on `instanceId`). Keeps a malformed edit
  * request naming a purely local chat id from touching that local chat's runner.
  */
 async function knownCloudChatIds(env: CloudEnv, userId: string, chatIds: readonly string[], instanceId: string | null): Promise<string[]> {
   if (chatIds.length === 0) return [];
   const idsJson = JSON.stringify(chatIds);
   const rows = (await env.DB.prepare(`
-    select chat_id from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+    select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ?1 and chat_id in (select value from json_each(?2))
     union
     select session_id as chat_id from cloud_launches
     where user_id = ?1 and ?3 is not null and instance_id = ?3 and coalesce(kind, '') <> 'runner'
@@ -247,6 +247,24 @@ async function handleEdit(
   return json({ ok: true, sessionIds: changed } satisfies CloudSessionEditResponse);
 }
 
+/** Deletes the computers these deleted sessions borrowed. False when that could not be read or marked. */
+async function releaseBorrowed(
+  env: CloudEnv,
+  userId: string,
+  sessionIds: readonly string[],
+  own: { instanceId: string | null; machineKey: string },
+  now: number,
+  runnerDeps: { provider?: CloudProvider | null; waitUntil?: CloudWaitUntil },
+): Promise<boolean> {
+  try {
+    const cloudIds = await knownCloudChatIds(env, userId, sessionIds, own.instanceId);
+    return await releaseBorrowedComputersForChats(env, userId, cloudIds, { exclude: own, now, ...runnerDeps });
+  } catch (error) {
+    reportCloudFailure("cloud.runner_release_failed", { userId, instanceId: own.instanceId, message: error instanceof Error ? error.message : "unknown" });
+    return false;
+  }
+}
+
 /** Deletes, or takes back the delete of, sessions of one computer; null when it is gone and only their copies are left. */
 async function editDelete(
   env: CloudEnv,
@@ -260,19 +278,9 @@ async function editDelete(
 ): Promise<string[]> {
   if (deleted && computer) {
     const deletedIds = await markDeleted(env, userId, machineKey, sessionIds, now);
-    // The computer may sleep until its next wake: delete borrowed computers right now on the server.
-    const cloudIds = await knownCloudChatIds(env, userId, deletedIds, computer.instance_id).catch((error: unknown) => {
-      reportCloudFailure("cloud.runner_release_failed", { userId, instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-      return [] as string[];
-    });
-    if (cloudIds.length > 0) {
-      await releaseBorrowedComputersForChats(env, userId, cloudIds, {
-        exclude: { instanceId: computer.instance_id, machineKey },
-        provider: runnerDeps.provider,
-        now,
-        waitUntil: runnerDeps.waitUntil,
-      });
-    }
+    // The computer may sleep until its next wake: borrowed computers go right now. When this
+    // fails, the computer deletes them itself with the chat, or they go when it is deleted.
+    await releaseBorrowed(env, userId, deletedIds, { instanceId: computer.instance_id, machineKey }, now, runnerDeps);
     return sessionIds;
   }
   const changed: string[] = [];
@@ -284,18 +292,8 @@ async function editDelete(
     // The chat last: one that fails part way is still listed, and can be deleted again.
     let gone = false;
     const members = await withSubagents(env, userId, id, now);
-    const cloudIds = await knownCloudChatIds(env, userId, members, null).catch((error: unknown) => {
-      reportCloudFailure("cloud.runner_release_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-      return [] as string[];
-    });
-    if (cloudIds.length > 0) {
-      await releaseBorrowedComputersForChats(env, userId, cloudIds, {
-        exclude: { machineKey },
-        provider: runnerDeps.provider,
-        now,
-        waitUntil: runnerDeps.waitUntil,
-      });
-    }
+    // No computer is left to do it later, and these copies are how a next try finds what was borrowed.
+    if (!await releaseBorrowed(env, userId, members, { instanceId: null, machineKey }, now, runnerDeps)) continue;
     for (const member of [...members].reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;

@@ -440,6 +440,20 @@ export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">
   return lanes.filter((lane) => lane.laneType !== "primary" && (force || lanes.length === 1 || !lane.status.dirty));
 }
 
+/** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. */
+function BorrowedRunnersNote({ laneIds }: { laneIds: string[] }) {
+  const { runners } = useAdeCloudLaneComputers();
+  const warning = borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", null, runners);
+  if (!warning) return null;
+  return (
+    <Banner
+      model={{ id: "lane-delete-borrowed-runners", tone: "warning", title: warning, report: false }}
+      layout="inline"
+      style={{ marginBottom: 10 }}
+    />
+  );
+}
+
 export function ManageLaneDialog({
   open,
   onOpenChange,
@@ -514,7 +528,6 @@ export function ManageLaneDialog({
   const deleteCount = localDeleteCount + cloudLanes.length;
   const singleLane = !isBatch ? lanes[0] ?? null : null;
   const singleCloud = singleLane != null && cloudLanes.length === 1;
-  const { runners: cloudRunners } = useAdeCloudLaneComputers();
 
   const singleLaneId = singleLane?.id ?? null;
   const singleLaneType = singleLane?.laneType ?? null;
@@ -962,31 +975,14 @@ export function ManageLaneDialog({
             </ManageLaneTabPanel>
           ) : null}
 
-          {activeTab === "delete" ? (() => {
-            const deletingLaneIds = [
-              ...localLanes.filter((lane) => lane.laneType !== "primary").map((lane) => lane.id),
-              ...(!keepCloudChats ? cloudLanes.map((lane) => lane.id) : []),
-            ];
-            const borrowedRunnerWarning = borrowedRunnersWarningForLanes(
-              deletingLaneIds,
-              deletingLaneIds.length === 1 ? "lane" : "lanes",
-              null,
-              cloudRunners,
-            );
-            return (
+          {activeTab === "delete" ? (
             <ManageLaneTabPanel tone="delete">
-              {borrowedRunnerWarning ? (
-                <Banner
-                  model={{
-                    id: "lane-delete-borrowed-runners",
-                    tone: "warning",
-                    title: borrowedRunnerWarning,
-                    report: false,
-                  }}
-                  layout="inline"
-                  style={{ marginBottom: 10 }}
-                />
-              ) : null}
+              <BorrowedRunnersNote
+                laneIds={[
+                  ...localLanes.filter((lane) => lane.laneType !== "primary").map((lane) => lane.id),
+                  ...(keepCloudChats ? [] : cloudLanes.map((lane) => lane.id)),
+                ]}
+              />
               {onlyCloud ? (
                 <>
                   <CloudLaneDeleteNote count={cloudLanes.length} />
@@ -1093,8 +1089,7 @@ export function ManageLaneDialog({
                 ) : null}
               </div>
             </ManageLaneTabPanel>
-            );
-          })() : null}
+          ) : null}
         </div>
       )}
     </LaneDialogShell>

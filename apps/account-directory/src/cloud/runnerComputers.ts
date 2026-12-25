@@ -140,6 +140,16 @@ export function isActiveRunnerStatus(status: string | null | undefined): boolean
 }
 
 /**
+ * What can own a borrowed computer, as the server saved it: chats, and agent
+ * CLI sessions (a shell never borrows one).
+ */
+export const SAVED_RUNNER_OWNERS_SQL = `(
+  select user_id, chat_id, instance_id, machine_key, lane_id from cloud_chat_copies
+  union all
+  select user_id, session_id as chat_id, instance_id, machine_key, lane_id from cloud_session_copies where kind = 'cli'
+)`;
+
+/**
  * Subset of `chatIds` that live on one of the account's live cloud computers
  * other than `exceptInstanceId`: a copy it saved, or a launch still standing
  * for a chat not saved yet. A borrowed computer never saves its chat.
@@ -151,7 +161,7 @@ async function chatsOnLiveComputers(
   exceptInstanceId: string,
 ): Promise<Set<string>> {
   const rows = (await env.DB.prepare(`
-    select k.chat_id from cloud_chat_copies k
+    select k.chat_id from ${SAVED_RUNNER_OWNERS_SQL} k
     join cloud_computers o
       on o.user_id = k.user_id
      and o.deleted_at is null
@@ -258,7 +268,7 @@ export async function chatIdsForDeletedComputer(
   personDeletedLane: boolean,
 ): Promise<string[]> {
   const parts: string[] = [
-    "select chat_id from cloud_chat_copies where user_id = ? and instance_id = ?",
+    `select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and instance_id = ?`,
     "select session_id as chat_id from cloud_launches where user_id = ? and instance_id = ? and coalesce(kind, '') <> 'runner' and session_id is not null",
     "select continue_chat_id as chat_id from cloud_launches where user_id = ? and instance_id = ? and coalesce(kind, '') <> 'runner' and continue_chat_id is not null",
   ];
@@ -272,7 +282,7 @@ export async function chatIdsForDeletedComputer(
       "select 1 from cloud_computers where user_id = ? and lower(machine_key) = lower(?) and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1",
     ).bind(computer.user_id, computer.machine_key, computer.instance_id).first();
     if (!liveOtherMachine) {
-      parts.push("select chat_id from cloud_chat_copies where user_id = ? and lower(machine_key) = lower(?)");
+      parts.push(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lower(machine_key) = lower(?)`);
       binds.push(computer.user_id, computer.machine_key);
     }
   }
@@ -286,7 +296,7 @@ export async function chatIdsForDeletedComputer(
       ).bind(computer.user_id, computer.lane_id).first(),
     ]);
     if (!liveLane && !keptLane) {
-      parts.push("select chat_id from cloud_chat_copies where user_id = ? and lane_id = ?");
+      parts.push(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lane_id = ?`);
       binds.push(computer.user_id, computer.lane_id);
     }
   }
@@ -308,7 +318,7 @@ async function chatsLivingElsewhere(
   const [onComputers, moved] = await Promise.all([
     chatsOnLiveComputers(env, userId, chatIds, exclude.instanceId ?? ""),
     env.DB.prepare(`
-      select k.chat_id from cloud_chat_copies k
+      select k.chat_id from ${SAVED_RUNNER_OWNERS_SQL} k
       where k.user_id = ?1 and k.chat_id in (select value from json_each(?2))
         and k.instance_id is null
         and (?3 is null or lower(k.machine_key) <> lower(?3))
@@ -543,7 +553,12 @@ export async function releaseBorrowedComputersForDeletedComputer(
   }
 }
 
-/** Releases borrowed computers of chats belonging to a forgotten kept lane (call BEFORE deleting its saved chats). */
+/**
+ * Releases borrowed computers of chats belonging to a forgotten kept lane (call
+ * BEFORE deleting its saved chats): the saved ones, and one a launch started
+ * that was never saved. On false, keep the saved chats: they are how the next
+ * try finds the borrowed computers.
+ */
 export async function releaseBorrowedComputersForLane(
   env: CloudEnv,
   userId: string,
@@ -551,10 +566,12 @@ export async function releaseBorrowedComputersForLane(
   runtime: { provider?: CloudProvider | null; now?: number; waitUntil?: CloudWaitUntil } = {},
 ): Promise<boolean> {
   try {
-    const rows = (await env.DB.prepare(
-      "select distinct chat_id from cloud_chat_copies where user_id = ? and lane_id = ?",
-    ).bind(userId, laneId).all<{ chat_id: string }>()).results ?? [];
-    const chatIds = rows.map((row) => row.chat_id).filter(Boolean);
+    const rows = (await env.DB.prepare(`
+      select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ?1 and lane_id = ?2
+      union select session_id as chat_id from cloud_launches where user_id = ?1 and lane_id = ?2 and coalesce(kind, '') <> 'runner'
+      union select continue_chat_id as chat_id from cloud_launches where user_id = ?1 and lane_id = ?2 and coalesce(kind, '') <> 'runner'
+    `).bind(userId, laneId).all<{ chat_id: string | null }>()).results ?? [];
+    const chatIds = rows.map((row) => row.chat_id).filter((id): id is string => Boolean(id));
     if (chatIds.length === 0) return true;
     return await releaseBorrowedComputersForChats(env, userId, chatIds, {
       provider: runtime.provider,

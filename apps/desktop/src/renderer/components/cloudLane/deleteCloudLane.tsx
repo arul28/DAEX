@@ -155,7 +155,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
         icon: <CloudMark size={16} brand />,
         confirmLabel: "Delete lane",
         destructive: true,
-        children: () => <KeepChatsChoice initial={keepChats} onChange={(value) => { keepChats = value; }} />,
+        children: () => <KeepChatsChoice initial={keepChats} borrowed={runnerWarning !== null} onChange={(value) => { keepChats = value; }} />,
       });
       if (!confirmed) return false;
     }
@@ -397,8 +397,8 @@ export function useCloudLaneDelete() {
   }, [computers]);
 }
 
-/** "Keep its chats": off by default, so a deleted lane leaves nothing behind. */
-export function KeepChatsCheckbox({ checked, disabled, onChange }: { checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
+/** "Keep its chats": off by default, so a deleted lane leaves nothing behind. `borrowed`: its chats borrowed a computer, which stays with them. */
+export function KeepChatsCheckbox({ checked, disabled, borrowed, onChange }: { checked: boolean; disabled?: boolean; borrowed?: boolean; onChange: (value: boolean) => void }) {
   return (
     <label className="adecl-keep-chats">
       <input
@@ -409,16 +409,16 @@ export function KeepChatsCheckbox({ checked, disabled, onChange }: { checked: bo
       />
       <span>
         Keep its chats to read later
-        <span className="adecl-muted">They stay in Work under the lanes without a computer.</span>
+        <span className="adecl-muted">They stay in Work under the lanes without a computer.{borrowed ? " What they borrowed isn't deleted then." : ""}</span>
       </span>
     </label>
   );
 }
 
 /** The box in a confirm dialog: it holds its own tick and reports each change. */
-function KeepChatsChoice({ initial, onChange }: { initial: boolean; onChange: (value: boolean) => void }) {
+function KeepChatsChoice({ initial, borrowed, onChange }: { initial: boolean; borrowed: boolean; onChange: (value: boolean) => void }) {
   const [checked, setChecked] = useState(initial);
-  return <KeepChatsCheckbox checked={checked} onChange={(value) => { setChecked(value); onChange(value); }} />;
+  return <KeepChatsCheckbox checked={checked} borrowed={borrowed} onChange={(value) => { setChecked(value); onChange(value); }} />;
 }
 
 /** A computer can hold many branches that no lane names, so the list says how many there are and names the first. */

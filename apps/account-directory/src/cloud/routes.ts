@@ -3993,7 +3993,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // A forgotten lane's saved work and its chats under every computer go with it.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
-      if (!keep) await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil });
+      if (!keep && !await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil })) {
+        throw new Error("The computers this lane's chats borrowed could not be released.");
+      }
       // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
       if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
