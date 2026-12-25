@@ -12,6 +12,7 @@ export function WebSignInGate({
   linkWaiting = false,
   clerk,
   subtitle,
+  callbackFailure,
   invite = false,
   promoCode,
 }: {
@@ -19,6 +20,8 @@ export function WebSignInGate({
   /** ADE's own Clerk sign-in; without it the card shows one button that opens Clerk's page. */
   clerk?: ClerkSignInSetup;
   subtitle?: string;
+  /** Why the sign-in that just came back failed. */
+  callbackFailure?: string | null;
   /** The invite box, for an account sign-up. Off on the page a desktop sign-in opens (the code belongs on the desktop). */
   invite?: boolean;
   promoCode?: string | null;
@@ -42,6 +45,7 @@ export function WebSignInGate({
             onSignedIn={() => undefined}
             sessionState={accountSessionState(status)}
             subtitle={subtitle ?? (linkWaiting ? "Your link opens after you sign in." : undefined)}
+            callbackFailure={callbackFailure}
             clerk={clerk}
             invite={invite}
             promoCode={promoCode}
@@ -61,18 +65,20 @@ export function WebSignInScreen({
   linkWaiting = false,
   clerk,
   subtitle,
+  callbackFailure,
   invite = false,
   promoCode,
 }: {
   linkWaiting?: boolean;
   clerk?: ClerkSignInSetup;
   subtitle?: string;
+  callbackFailure?: string | null;
   invite?: boolean;
   promoCode?: string | null;
 } = {}) {
   return (
     <AppearanceRoot>
-      <WebSignInGate linkWaiting={linkWaiting} clerk={clerk} subtitle={subtitle} invite={invite} promoCode={promoCode} />
+      <WebSignInGate linkWaiting={linkWaiting} clerk={clerk} subtitle={subtitle} callbackFailure={callbackFailure} invite={invite} promoCode={promoCode} />
     </AppearanceRoot>
   );
 }
