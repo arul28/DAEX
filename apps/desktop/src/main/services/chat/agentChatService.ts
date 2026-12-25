@@ -5,7 +5,7 @@ import {
   mirroredChildCardItemId,
   parseMirroredChildCardItemId,
 } from "./scoutMirroredChildCards";
-import { createSessionWorkGroupId, normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
+import { createSessionWorkGroupId, normalizeSessionWorkGroup, readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { createCodexPlanDecisions, readCodexPlanHandoffs, type CodexPlanHandoffRecord, type PlanPresence } from "./codexPlanHandoff";
 import { sliceUtf8 } from "../../../shared/utf8Text";
 import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
@@ -69551,7 +69551,11 @@ export function createAgentChatService(args: {
     opts: { allowCreateForCrossLane: boolean; childLaneId: string | null },
   ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null => {
     const parentSession = managedSessions.get(parentId)?.session ?? readPersistedState(parentId);
-    if (parentSession?.identityKey || parentSession?.surface === "automation") {
+    if (
+      parentSession?.identityKey
+      || parentSession?.surface === "automation"
+      || parentSession?.surface === "personal"
+    ) {
       return null;
     }
     const parentRow = sessionService.get(parentId);
@@ -70374,7 +70378,7 @@ export function createAgentChatService(args: {
       const explicitGroup = normalizeSessionWorkGroup(requestedWorkGroup);
       if (explicitGroup) {
         sessionService.setWorkGroup(sessionId, explicitGroup);
-      } else {
+      } else if (requestedWorkGroup !== null) {
         const lineageParentId =
           requestedOrchestrationParentSessionId?.trim() || requestedLaunchedBySessionId?.trim() || "";
         if (lineageParentId) {
@@ -70873,6 +70877,7 @@ export function createAgentChatService(args: {
       importedLastActivityAt?: unknown;
       preservedImportedActivityAt?: unknown;
     };
+    publicArgs.workGroup = readRequestedWorkGroup(publicArgs.workGroup);
     // A cloud computer's chats go in the lane it holds; the CTO and scouts keep their own home.
     if (!internal.anyLane && !publicArgs.identityKey && publicArgs.surface !== "personal") {
       publicArgs.laneId = laneForNewWork(laneService, publicArgs.laneId);
@@ -71597,7 +71602,8 @@ export function createAgentChatService(args: {
     const inheritedAccess = ended && args.permissionMode ? undefined : managed.session;
     const created = await createSessionInternal({
       laneId: targetLaneId,
-      workGroup: current.workGroup,
+      // An ungrouped source is not a choice to stay ungrouped: a replacement child can join its parent's group.
+      workGroup: current.workGroup ?? undefined,
       ...(parent ? { orchestrationParentSessionId: parent, spawnKind: managed.session.spawnKind, refuseFreeModelUnderParent: true } : {}),
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
       provider: targetProvider,
@@ -74932,7 +74938,8 @@ export function createAgentChatService(args: {
         provider: targetProvider,
         model: targetModel,
         modelId: targetDescriptor.id,
-        workGroup: normalizeSessionWorkGroup(capsule.source.workGroup),
+        // As for a handoff here: an ungrouped source can still join its parent's group.
+        workGroup: normalizeSessionWorkGroup(capsule.source.workGroup) ?? undefined,
         title: capsule.source.title ? `Handoff · ${capsule.source.title}` : `Handoff · ${capsule.source.laneName}`,
         sessionProfile: "workflow",
         reasoningEffort: pickHandoffReasoningEffort(targetDescriptor, capsule.target.reasoningEffort),

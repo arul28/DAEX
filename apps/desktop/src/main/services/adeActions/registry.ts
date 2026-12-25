@@ -6233,27 +6233,17 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
     },
     planWorkGroup: async (chatSessionId, { originUrl }) => {
       const holder = await chatHolding(chatSessionId);
-      // Skip scopes with no project root; personal chat runtimes use a non-git
-      // state root and are excluded by the origin / same-project check below.
+      // A cloud lane always has a repository, so a chat in a folder without one
+      // (a personal chat's state root, a plain folder) never shares its group.
       if (!holder?.projectRoot) return null;
       const launchOrigin = originUrl ? normalizeGitRemoteIdentity(originUrl) : null;
-      const holderOriginRaw = readGitOriginUrl(holder.projectRoot);
-      const holderOrigin = holderOriginRaw ? normalizeGitRemoteIdentity(holderOriginRaw) : null;
-      if (launchOrigin && holderOrigin) {
-        if (holderOrigin !== launchOrigin) {
-          const userId = runtime.accountAuthService?.getStatus().userId ?? null;
-          const aliases = repositoryKeysOnThisComputer(`repo:${launchOrigin}`, userId)
-            .read.map((key) => key.replace(/^repo:/, ""));
-          if (!aliases.includes(holderOrigin)) return null;
-        }
-      } else if (launchOrigin && !holderOrigin) {
-        const sameId = Boolean(holder.projectId && runtime.projectId && holder.projectId === runtime.projectId);
-        const sameRoot = Boolean(runtime.projectRoot && (
-          process.platform === "win32"
-            ? path.resolve(holder.projectRoot).toLowerCase() === path.resolve(runtime.projectRoot).toLowerCase()
-            : path.resolve(holder.projectRoot) === path.resolve(runtime.projectRoot)
-        ));
-        if (!sameId && !sameRoot) return null;
+      const holderOrigin = normalizeGitRemoteIdentity(readGitOriginUrl(holder.projectRoot));
+      if (launchOrigin && !holderOrigin) return null;
+      if (launchOrigin && holderOrigin && holderOrigin !== launchOrigin) {
+        const userId = runtime.accountAuthService?.getStatus().userId ?? null;
+        const aliases = repositoryKeysOnThisComputer(`repo:${launchOrigin}`, userId)
+          .read.map((key) => key.replace(/^repo:/, ""));
+        if (!aliases.includes(holderOrigin)) return null;
       }
       if (typeof holder.chat.planWorkGroupForRemoteChild === "function") {
         return holder.chat.planWorkGroupForRemoteChild(chatSessionId);

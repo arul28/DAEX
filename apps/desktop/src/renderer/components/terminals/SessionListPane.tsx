@@ -5764,6 +5764,19 @@ export const SessionListPane = React.memo(function SessionListPane({
       bucket.latestMs = maxFiniteMs(bucket.latestMs, member.lastActivityMs);
     };
 
+    // A quiet chat goes in the group's quiet tail and shows no live status.
+    const localFiling = (session: TerminalSessionSummary) => {
+      const tier: "active" | "snoozed" | "settled" = unfilteredQuietBuckets.settled.has(session.id)
+        ? "settled"
+        : unfilteredQuietBuckets.snoozed.has(session.id)
+          ? "snoozed"
+          : "active";
+      const status = tier === "active"
+        ? classifyHeaderStatus(session, sessionStatusBucket(session), localEffectiveFilingBuckets.get(session.id))
+        : { isRunning: false, isFailed: false, isNeedsYou: false, isDone: false };
+      return { tier, status };
+    };
+
     const collectLocalLanes = (lanesToScan: LaneSummary[]) => {
       for (const lane of lanesToScan) {
         const list = sessionsGroupedByLane?.get(lane.id) ?? [];
@@ -5773,15 +5786,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         const lanePinned = workPinnedLaneIdSet.has(lane.id);
         for (const session of list) {
           if (!session.workGroup) continue;
-          const tier: "active" | "snoozed" | "settled" = unfilteredQuietBuckets.settled.has(session.id)
-            ? "settled"
-            : unfilteredQuietBuckets.snoozed.has(session.id)
-              ? "snoozed"
-              : "active";
-          const bucket = sessionStatusBucket(session);
-          const status = tier === "active"
-            ? classifyHeaderStatus(session, bucket, localEffectiveFilingBuckets.get(session.id))
-            : { isRunning: false, isFailed: false, isNeedsYou: false, isDone: false };
+          const { tier, status } = localFiling(session);
           const startedAtMs = parseFiniteMs(session.startedAt);
           const lastActivityMs = parseFiniteMs(session.lastActivityAt) ?? startedAtMs;
           addMember({
@@ -5860,11 +5865,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       const laneName = (list[0] ? sessionLaneDisplayName(list[0]).trim() : "") || laneId;
       for (const session of list) {
         if (!session.workGroup) continue;
-        const status = classifyHeaderStatus(
-          session,
-          sessionStatusBucket(session),
-          localEffectiveFilingBuckets.get(session.id),
-        );
+        const { tier, status } = localFiling(session);
         const startedAtMs = parseFiniteMs(session.startedAt);
         const lastActivityMs = parseFiniteMs(session.lastActivityAt) ?? startedAtMs;
         addMember({
@@ -5882,7 +5883,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           nesting: workNesting,
           markNesting: unfilteredNesting,
           ...status,
-        }, "active");
+        }, tier);
       }
     }
     collectForeignRows(mainForeignRows);

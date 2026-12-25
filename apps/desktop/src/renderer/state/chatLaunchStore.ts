@@ -18,6 +18,7 @@ import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunc
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
 import type { StartCopyJobInput } from "../components/projects/projectCopyJobs";
 import type { CopyOpenTarget } from "../components/projects/projectCopies";
+import { sameSessionWorkGroupValue } from "../lib/sessionListCache";
 import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
@@ -542,6 +543,68 @@ export function getChatLaunchPendingWorkGroup(launchId: string): { workGroup: Se
   return Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId)
     ? { workGroup: state.pendingWorkGroups[launchId]! }
     : undefined;
+}
+
+/** One send of a launch's deferred group edit to the host (`claimChatLaunchWorkGroupFlush`). */
+export type ChatLaunchWorkGroupFlush = { launchId: string; workGroup: SessionWorkGroup | null };
+
+/**
+ * The newest send of each launch's deferred group edit that has no answer yet.
+ * Shared by every Work page of this window: two project tabs can show the same
+ * launch, and only one of them may send its edit. It also outlives a page that
+ * closes before the answer.
+ */
+const workGroupFlushes = new Map<string, ChatLaunchWorkGroupFlush>();
+
+/**
+ * Takes a launch's deferred group edit to send it, once its real row is known.
+ * Null when there is nothing to send: no edit waits, a page already sends this
+ * one, or the host's row (`hostGroup`) has the group already, which ends the edit.
+ */
+export function claimChatLaunchWorkGroupFlush(
+  launchId: string,
+  hostGroup: SessionWorkGroup | null,
+): ChatLaunchWorkGroupFlush | null {
+  const pending = getChatLaunchPendingWorkGroup(launchId);
+  if (!pending) return null;
+  const { workGroup } = pending;
+  const sending = workGroupFlushes.get(launchId);
+  // While an older edit is on its way, the host's row can still show the group
+  // from before it. Then a return to that group must be sent too.
+  if (sending ? sameSessionWorkGroupValue(sending.workGroup, workGroup) : sameSessionWorkGroupValue(hostGroup, workGroup)) {
+    if (!sending) clearChatLaunchPendingWorkGroup(launchId);
+    return null;
+  }
+  const flush = { launchId, workGroup };
+  workGroupFlushes.set(launchId, flush);
+  return flush;
+}
+
+/**
+ * Ends a send. A landed one goes into the row kept from the by-id lookup, so
+ * the edit no longer has to cover that row: an edit that stays would hide the
+ * next change from another client, and overwrite it. A failed one shows the
+ * last group the host confirmed. An edit made meanwhile stays.
+ */
+export function settleChatLaunchWorkGroupFlush(flush: ChatLaunchWorkGroupFlush, landed: boolean): void {
+  const { launchId, workGroup } = flush;
+  const newest = workGroupFlushes.get(launchId) === flush;
+  if (newest) workGroupFlushes.delete(launchId);
+  chatLaunchStore.setState((state) => {
+    const entry = state.entries[launchId];
+    const check = entry && currentUnlistedCheck(entry);
+    const next: Partial<ChatLaunchState> = {};
+    if (landed && entry && check?.row) {
+      // A new check object: a lookup already on its way can predate this write, so its answer is dropped.
+      next.entries = { ...state.entries, [launchId]: { ...entry, unlistedCheck: { ...check, row: { ...check.row, workGroup } } } };
+    }
+    const waits = Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId);
+    if (newest && waits && sameSessionWorkGroupValue(state.pendingWorkGroups[launchId], workGroup)) {
+      next.pendingWorkGroups = { ...state.pendingWorkGroups };
+      delete next.pendingWorkGroups[launchId];
+    }
+    return next.entries || next.pendingWorkGroups ? next : state;
+  });
 }
 
 /**
@@ -1262,6 +1325,7 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
 
 export function resetChatLaunchStoreForTests(): void {
   chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, pendingWorkGroups: {}, watched: {} });
+  workGroupFlushes.clear();
   localRecords.clear();
   launchOwnedHeldPaths.clear();
   launchPromptRestored.clear();

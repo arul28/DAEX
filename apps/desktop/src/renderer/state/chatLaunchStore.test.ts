@@ -10,6 +10,7 @@ import {
   chatLaunchAckMark,
   chatLaunchRowSourcesNow,
   chatLaunchStore,
+  claimChatLaunchWorkGroupFlush,
   clearChatLaunchPendingWorkGroup,
   getChatLaunchEntry,
   getChatLaunchOriginClientId,
@@ -23,6 +24,7 @@ import {
   resetChatLaunchStartFailure,
   resetChatLaunchStoreForTests,
   setChatLaunchPendingWorkGroup,
+  settleChatLaunchWorkGroupFlush,
   useChatLaunchForPane,
   useChatLaunchRowSources,
   useChatLaunchRowState,
@@ -291,6 +293,58 @@ describe("chat launch stand-ins", () => {
       expect(mergeChatLaunchRows([], roster())).toEqual([finished]);
       await noteChatLaunchSourceRead(BINDING_A.key, at + 62_000, new Set());
       expect(mergeChatLaunchRows([], roster())).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("sends an off-page chat's group edit once, then lets the host's own group show and win", async () => {
+    const [a, b, c] = ["A", "B", "C"].map((name) => ({ id: `grp_${name}`, name }));
+    applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, sequence: 1 }));
+    applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, agentStarted: true, phase: "completed", sequence: 2 }));
+    const at = getChatLaunchEntry("launch-1")?.pendingEndedAtMs ?? Number.NaN;
+    let host: typeof a | null = a!;
+    vi.stubGlobal("ade", { sessions: { get: vi.fn(async () => ({ ...realRow, workGroup: host })) } });
+    const hostGroup = () => chatLaunchRowSourcesNow()[0]?.hostRow?.workGroup ?? null;
+    const shown = () => mergeChatLaunchRows([], chatLaunchRowSourcesNow())[0]?.workGroup ?? null;
+    const claim = () => claimChatLaunchWorkGroupFlush("launch-1", hostGroup());
+    try {
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set());
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 2, new Set());
+      expect(shown()).toEqual(a);
+
+      // Two tabs of the project see the edit; one sends it.
+      setChatLaunchPendingWorkGroup("launch-1", b!);
+      const toB = claim()!;
+      expect(toB.workGroup).toEqual(b);
+      expect(claim()).toBeNull();
+      host = b!;
+      settleChatLaunchWorkGroupFlush(toB, true);
+      expect(getChatLaunchPendingWorkGroup("launch-1")).toBeUndefined();
+      expect(shown()).toEqual(b);
+
+      // A failed next edit goes back to the confirmed group, not the one from before it.
+      setChatLaunchPendingWorkGroup("launch-1", c!);
+      settleChatLaunchWorkGroupFlush(claim()!, false);
+      expect(shown()).toEqual(b);
+
+      // Another client ungroups the chat: the next lookup shows it, and nothing is sent over it.
+      host = null;
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 31_000, new Set());
+      expect(shown()).toBeNull();
+      expect(claim()).toBeNull();
+
+      // Changed and changed back before the host answered: the way back is sent too.
+      setChatLaunchPendingWorkGroup("launch-1", a!);
+      const there = claim()!;
+      setChatLaunchPendingWorkGroup("launch-1", null);
+      const back = claim()!;
+      expect(back.workGroup).toBeNull();
+      settleChatLaunchWorkGroupFlush(there, true);
+      expect(shown()).toBeNull();
+      settleChatLaunchWorkGroupFlush(back, true);
+      expect(hostGroup()).toBeNull();
+      expect(getChatLaunchPendingWorkGroup("launch-1")).toBeUndefined();
     } finally {
       vi.unstubAllGlobals();
     }

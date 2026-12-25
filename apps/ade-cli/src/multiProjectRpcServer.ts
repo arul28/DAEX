@@ -5675,7 +5675,7 @@ export function createMultiProjectRpcRequestHandler(
       // group id instead of splitting into duplicate groups.
       const workGroupSlot = startsOwnChild ? childWorkGroupSlot(forwardMethod, forwardParams) : null;
       const callerRuntimeForWorkGroup =
-        startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.read()
+        startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.asked
           ? (located?.runtime ?? await locateSessionRuntime(callerChat).catch((error: unknown) => {
               captureError(error, {
                 level: "warning",
