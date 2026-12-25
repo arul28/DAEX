@@ -242,3 +242,32 @@ export const computer = (data: Harness, id = INSTANCE): Row => {
 };
 
 export const providerCalls = (data: Harness, pattern: RegExp) => data.net.calls.filter((call) => pattern.test(`${call.method} ${call.url}`));
+
+/** The race, written down: `run` (the other request) lands just before the first statement matching `match`. */
+export function landBeforeIn(data: Harness, match: RegExp, run: () => Promise<unknown>): void {
+  const db = data.env.DB;
+  let armed = true;
+  const hold = async () => {
+    if (!armed) return;
+    armed = false;
+    await run();
+  };
+  const wrap = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const hit = () => (match.test(sql) ? hold() : Promise.resolve());
+    return {
+      ...statement,
+      sql,
+      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
+      run: async () => { await hit(); return statement.run(); },
+      first: async (...args: []) => { await hit(); return statement.first(...args); },
+      all: async () => { await hit(); return statement.all(); },
+    } as unknown as D1PreparedStatement;
+  };
+  data.env.DB = {
+    prepare: (sql: string) => wrap(db.prepare(sql), sql),
+    batch: async (statements: Array<D1PreparedStatement & { sql?: string }>) => {
+      if (statements.some((statement) => match.test(statement.sql ?? ""))) await hold();
+      return db.batch(statements);
+    },
+  } as unknown as D1Database;
+}

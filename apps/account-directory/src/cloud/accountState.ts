@@ -267,7 +267,7 @@ export async function buildAccountState(
     freePlan: { ...freePlanOf(account, growth?.has_claim === 1, creditScale), ...(freeGithub ? { github: freeGithub } : {}) },
     ...(referral ? { referral } : {}),
     phone,
-    // No account-wide disk since Pricing v2: each size has its own maximum.
+    // Null on every plan: an older app would show it as the plan's shared disk. Free's own limit is in its refusal (`planDiskRefusal`).
     disk: { usedGb: diskUsed, limitGb: null },
     computers: {
       // What the computer limit counts (`accountComputerCountSql`), so the count and a refusal agree.

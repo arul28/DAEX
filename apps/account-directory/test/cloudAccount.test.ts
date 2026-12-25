@@ -78,7 +78,7 @@ import {
   OWNER,
   provide,
   PROVIDER,
-  providerCalls,
+  landBeforeIn, providerCalls,
   RESEND,
   SANDBOX,
   SECOND,
@@ -107,34 +107,8 @@ const originalFetch = globalThis.fetch;
 
 const openFreeGate = () => harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
 
-/** The race, written down: `run` (the other request) lands just before the first statement matching `match`. */
-function landBefore(match: RegExp, run: () => Promise<unknown>): void {
-  const db = harness.env.DB;
-  let armed = true;
-  const hold = async () => {
-    if (!armed) return;
-    armed = false;
-    await run();
-  };
-  const wrap = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
-    const hit = () => (match.test(sql) ? hold() : Promise.resolve());
-    return {
-      ...statement,
-      sql,
-      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
-      run: async () => { await hit(); return statement.run(); },
-      first: async (...args: []) => { await hit(); return statement.first(...args); },
-      all: async () => { await hit(); return statement.all(); },
-    } as unknown as D1PreparedStatement;
-  };
-  harness.env.DB = {
-    prepare: (sql: string) => wrap(db.prepare(sql), sql),
-    batch: async (statements: Array<D1PreparedStatement & { sql?: string }>) => {
-      if (statements.some((statement) => match.test(statement.sql ?? ""))) await hold();
-      return db.batch(statements);
-    },
-  } as unknown as D1Database;
-}
+/** `landBeforeIn` on this test's harness. */
+const landBefore = (match: RegExp, run: () => Promise<unknown>): void => landBeforeIn(harness, match, run);
 
 /**
  * One repository renamed on GitHub (acme/widgets → acme/gadgets, id 42) on the account's project list, beside a
@@ -1415,7 +1389,7 @@ describe("ADE Cloud account", () => {
   }
 
   const XLARGE = { type: "vm", cpu: 4, memory: 16 };
-  // No account-wide disk (Pricing v2): a grow passes inside its size's own disk, whatever the
+  // No disk shared by a paid account (Pricing v2): a grow passes inside its size's own disk, whatever the
   // account's other computers hold, and is refused past it.
   it.each<[string, Row, { type: string; cpu: number; memory: number }, number, number, number, string | null]>([
     ["a grow inside the size's disk passes beside another computer's disk", plusAccount, XLARGE, 28, 60, 200, null],
@@ -4428,11 +4402,11 @@ describe("ADE Cloud server launcher", () => {
 
   // A big repository's install fills the 4 GB every computer starts with: the setup grows it,
   // the computer restarts and setup runs again. The next launch starts at that disk instead,
-  // inside the size's own disk (Pricing v2 has no account-wide disk).
+  // inside the size's own disk (and Free's room, `freeTierGuardrails.test.ts`).
   // `before`: a disk an earlier setup needed, and how long ago. `later`: one more launch that much later, and its disk.
   it.each<[string, { paid: boolean; agentStarted: boolean; growAfterMs?: number; before?: { diskGb: number; agoMs: number }; later?: { afterMs: number; diskGb: number } }, number | null, number]>([
     ["a paid account's next launch starts at the disk its setup grew to", { paid: true, agentStarted: false }, 8, 8],
-    ["a free account's next launch starts at that disk too: there is no shared disk to leave room in", { paid: false, agentStarted: false }, 8, 8],
+    ["a free account's next launch starts at that disk too", { paid: false, agentStarted: false }, 8, 8],
     ["an early post-launch auto-grow (within 2h of create) is remembered so undersized repos start roomy next time", { paid: true, agentStarted: true, growAfterMs: 10 * 60_000 }, 8, 8],
     ["a late post-launch auto-grow (past 2h) records nothing so long-running scratch growth doesn't bloat fresh lanes", { paid: true, agentStarted: true, growAfterMs: 3 * HOUR }, null, 4],
     // A launch that grew only partway keeps the most the setup needed; a Small starts at its own limit, never past it.
@@ -4813,20 +4787,25 @@ describe("ADE Cloud server launcher", () => {
       return [answer.status, answer.status === 200 ? null : ((await answer.json()) as { error: { code: string } }).error.code];
     };
 
-    it("a Retry of a used computer keeps it and makes the new one beside it; at the computer limit it is refused and nothing changes", async () => {
+    it("a Retry of a used computer keeps it and makes the new one beside it; at the plan's computer or disk limit it is refused and nothing changes", async () => {
       await startWaiting();
       at(12);
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
       at(13);
       expect((await stages({ state: "failed", error: "The clone failed." })).status).toBe(200);
       const retry = () => harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, sizeId: "medium", retry: true });
-      // A limit of one computer: the kept one fills it.
-      harness.exec("update cloud_accounts set test_computers = 1 where user_id = ?", OWNER);
-      const refused = await retry();
-      expect(refused.status).toBe(403);
-      expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("computer_limit");
-      expect(harness.row("select state, instance_id from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", instance_id: MADE });
-      harness.exec("update cloud_accounts set test_computers = null where user_id = ?", OWNER);
+      // The kept one fills a limit of one computer, then the Free plan's 60 GB.
+      const { disk_gb: disk, request_id: requestId } = computer(harness, MADE);
+      for (const [computers, plan, diskGb, code] of [[1, null, disk, "computer_limit"], [null, "free", 60, "disk_limit"]] as const) {
+        harness.exec("update cloud_accounts set test_computers = ?, test_plan = ?, test_until = ? where user_id = ?", computers, plan, clock + HOUR, OWNER);
+        harness.exec("update cloud_computers set disk_gb = ? where instance_id = ?", diskGb, MADE);
+        const refused = await retry();
+        expect([refused.status, ((await refused.json()) as { error: { code: string } }).error.code]).toEqual([403, code]);
+        expect(harness.row("select state, instance_id from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", instance_id: MADE });
+        expect(computer(harness, MADE).request_id).toBe(requestId);
+      }
+      harness.exec("update cloud_accounts set test_plan = null, test_until = null where user_id = ?", OWNER);
+      harness.exec("update cloud_computers set disk_gb = ? where instance_id = ?", disk, MADE);
       const retried = await retry();
       expect(retried.status).toBe(201);
       expect(((await retried.json()) as { instanceId: string }).instanceId).toBe("madenew67890");

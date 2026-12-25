@@ -251,10 +251,11 @@ export type LaunchRouteDeps = {
    */
   refuseNewLaunch?: () => Promise<Response | null>;
   /**
-   * The plan's computer limit, asked before a Retry that keeps its used
-   * computer and makes a new one beside it. Left out: the create's own check refuses.
+   * The plan's limits on computers and on Free's disk, asked before a Retry
+   * that keeps its used computer and makes a new one beside it. Left out: the
+   * create's own check refuses.
    */
-  computerLimitRefusal?: () => Promise<Response | null>;
+  planLimitRefusal?: (isMac: boolean) => Promise<Response | null>;
   /** Told after the computer wrote progress or the launch was cancelled (an automation's run follows its launch). */
   onProgress?: (record: CloudLaunchRecord) => Promise<void>;
   /**
@@ -1211,10 +1212,10 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   // A Retry makes a new computer: refused before the failed one is deleted.
   const refusal = await deps.refuseNewLaunch?.();
   if (refusal) return refusal;
-  // A computer the person used stays theirs: the Retry makes a new one beside it, so the computer limit counts both.
+  // A computer the person used stays theirs: the Retry makes a new one beside it, so the plan's limits count both.
   const keep = row.instance_id != null && await ownedComputer(env, userId, row.instance_id) != null && await launchComputerInUse(env, row, deps.now);
   if (keep) {
-    const atLimit = await deps.computerLimitRefusal?.();
+    const atLimit = await deps.planLimitRefusal?.(isMacLaunch(row));
     if (atLimit) return atLimit;
   }
   if (row.instance_id && !keep && !deps.provider) return fail("unavailable", "DAEX Cloud can't delete the failed computer right now. Try again soon.", 503);
