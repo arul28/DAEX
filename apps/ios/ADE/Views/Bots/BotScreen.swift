@@ -284,6 +284,14 @@ struct BotScreen: View {
           setPhase: { phase = $0 }
         )
       }
+      .activeSceneTask(id: textWakeKey(view)) {
+        guard fixture == nil, view.kind == .cloud, let fleetKey = view.fleetKey else { return }
+        if view.live {
+          syncService.scoutTextWakeIsLive(fleetKey: fleetKey)
+        } else {
+          await syncService.watchScoutTextWake(botId: bot.id, fleetKey: fleetKey)
+        }
+      }
       .task(id: bot.status?.lastReplySeq ?? -1) {
         // Opening a scout marks its replies read (`bots.read.<id>`).
         guard fixture == nil else { return }
@@ -301,6 +309,10 @@ struct BotScreen: View {
         headerClip = live.lastTurnFailed ? .failed : .done
         headerPlayKey += 1
       }
+  }
+
+  private func textWakeKey(_ view: BotHomeView) -> String {
+    "\(botId)|\(view.kind)|\(view.fleetKey ?? "")|\(view.live)"
   }
 
   // MARK: Tools

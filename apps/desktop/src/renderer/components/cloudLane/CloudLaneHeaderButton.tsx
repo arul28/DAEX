@@ -65,7 +65,7 @@ const ownerWord = (runningKind: CloudSleepRunning) => (runningKind === "session"
 
 type OwnCloudPillSubject =
   | { kind: "lane"; computer: AdeCloudLaneComputer; displayName: string }
-  | { kind: "scout"; computer: ScoutCloudComputer; displayName: string; live: boolean };
+  | { kind: "scout"; computer: ScoutCloudComputer; displayName: string; live: boolean; waking: boolean };
 
 type CloudPillSubject =
   | OwnCloudPillSubject
@@ -163,12 +163,14 @@ export function CloudLaneHeaderButton({
  * The same pill and card for a scout that lives on its own DAEX Cloud
  * computer, plus any borrowed DAEX Cloud computer its chat started.
  */
-export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, turnRunning, runnerChatId = null }: {
+export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, waking = false, turnRunning, runnerChatId = null }: {
   name: string;
   instanceId: string | null;
   machineKey: string | null;
   /** This window is connected to the computer. */
   live: boolean;
+  /** Something outside this window (a text) is waking it. */
+  waking?: boolean;
   turnRunning: boolean;
   /** Optional scout chat session id so any borrowed computer shows beside the scout's own. */
   runnerChatId?: string | null;
@@ -189,6 +191,7 @@ export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, tur
         computer: { ...facts, instanceId: id, machineKey: listed?.machineKey ?? machineKey },
         displayName: name,
         live,
+        waking,
       }
     : null;
   return (
@@ -224,7 +227,7 @@ function CloudComputerHeaderPill({
   const scope = useChatRuntimeScope();
   // A scout's page has no chat scope around its header: its home says whether it is connected.
   const online = scout ? scout.live : !isRunner && scope.isRemote && scope.online;
-  const scoutWaking = useCloudMachineWakeInFlight(scout && !scout.live ? computer.machineKey : null);
+  const scoutWaking = useCloudMachineWakeInFlight(scout && !scout.live ? computer.machineKey : null) || scout?.waking === true;
   const menu = useAnchoredActionMenu();
   const [sizing, setSizing] = useState<CloudSizeDialogMode | null>(null);
   const [deletingRunner, setDeletingRunner] = useState(false);

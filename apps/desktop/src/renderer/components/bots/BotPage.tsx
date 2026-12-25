@@ -31,6 +31,7 @@ import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
 import { useBotCloudLaunch } from "./useBotCloudLaunch";
+import { useScoutTextWake } from "./useScoutTextWake";
 import { CloudLaneHeaderButton, ScoutCloudHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotReadFailed } from "./BotReadFailed";
@@ -469,7 +470,9 @@ function BotPageBody({
     turnActive: live.turnActive,
     signedOut: Boolean(signedOutId),
   });
-  useJoinBusyCloudHome(home, { busy: queued || working, waiting: needsYou, statusAt: bot.status?.updatedAt ?? null });
+  const textWake = useScoutTextWake({ botId, home, signedOut: Boolean(signedOutId), turnActive: live.turnActive });
+  const textWaking = textWake !== null && !home.live;
+  useJoinBusyCloudHome(home, { busy: queued || working || textWaking, waiting: needsYou, statusAt: bot.status?.updatedAt ?? null });
   // A home this window is not connected to can still be on: the account's list says so.
   const { machines: accountMachines } = useAccountMachines(home.offline);
   const homeAwake = awakeHomeMachine(bot, home, accountMachines);
@@ -642,6 +645,7 @@ function BotPageBody({
       instanceId={home.target?.cloudInstanceId ?? (bot.home?.kind === "cloud" ? bot.home.instanceId : null) ?? startingInstanceId}
       machineKey={home.machineKey}
       live={home.live}
+      waking={textWaking}
       turnRunning={working}
       runnerChatId={sessionId}
     />
@@ -729,7 +733,7 @@ function BotPageBody({
             <div className="ade-cto-stage" hidden={settings}>
               <ToolHoldPinContext.Provider value={chatPin}>
                 <ChatHostContext.Provider value={scoutWindow.host}>
-                  <ScoutStartContext.Provider value={cloudStart}>{stage}</ScoutStartContext.Provider>
+                  <ScoutStartContext.Provider value={cloudStart ?? textWake}>{stage}</ScoutStartContext.Provider>
                 </ChatHostContext.Provider>
               </ToolHoldPinContext.Provider>
             </div>

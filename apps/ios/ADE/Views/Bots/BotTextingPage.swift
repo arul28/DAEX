@@ -17,6 +17,8 @@ enum ScoutTexts: Equatable, Decodable {
     /// Opens the chat in Messages; before the first text, with that text typed.
     var link: URL?
     var problem: Problem?
+    /// The person's last text, once texting is on.
+    var lastTextAt: Date? = nil
   }
 
   /// Why the first text (or the last one) didn't count. Desktop twin:
@@ -47,7 +49,7 @@ enum ScoutTexts: Equatable, Decodable {
   case pending(Line)
   case on(Line)
 
-  private enum CodingKeys: String, CodingKey { case state, botId, number, phoneLast4, link, problem }
+  private enum CodingKeys: String, CodingKey { case state, botId, number, phoneLast4, link, problem, lastTextAt }
   private struct RawProblem: Decodable { var kind: String }
 
   /// A state this app doesn't know shows nothing.
@@ -60,7 +62,8 @@ enum ScoutTexts: Equatable, Decodable {
         number: try c.decode(String.self, forKey: .number),
         phoneLast4: try c.decode(String.self, forKey: .phoneLast4),
         link: URL(string: try c.decode(String.self, forKey: .link)),
-        problem: problem
+        problem: problem,
+        lastTextAt: (try? c.decodeIfPresent(Double.self, forKey: .lastTextAt)).flatMap { $0 }.map { Date(timeIntervalSince1970: $0 / 1000) }
       )
     }
     switch try c.decode(String.self, forKey: .state) {
@@ -112,6 +115,75 @@ extension CloudServerClient {
 
   func turnOffScoutTexts() async throws -> ScoutTexts {
     try decode(ScoutTexts.self, from: try await send("DELETE", "cloud/scout-texts", timeout: 30))
+  }
+}
+
+// MARK: - A text that wakes its computer
+
+extension SyncService {
+  /// A computer wakes in about 7 s, so a text has to be seen sooner than that.
+  private static let textRead: Duration = .seconds(3)
+  /// The same read while another scout is the one texted, or none is.
+  private static let textReadIdle: Duration = .seconds(60)
+  /// A page opened this soon after a text still says so.
+  private static let freshText: TimeInterval = 60
+  /// A wake that takes longer was refused or failed: the line ends without a word.
+  private static let textWakeLimit: Duration = .seconds(90)
+  /// From connected to the scout's turn, which says the rest itself.
+  private static let textWakeLiveGrace: Duration = .seconds(3)
+
+  /// The account server wakes a DAEX Cloud scout for a text, and no app is
+  /// told: the open page of a resting scout reads when it was last texted,
+  /// says it wakes, and follows its computer until it is up. Reading wakes nothing.
+  /// Desktop twin: `useScoutTextWake`.
+  func watchScoutTextWake(botId: String, fleetKey: String) async {
+    var before: ScoutTexts?
+    while !Task.isCancelled {
+      if let client = await cloudServerClient(), let texts = try? await client.scoutTexts() {
+        guard !Task.isCancelled else { return }
+        // A computer that lost its sign-in doesn't answer a text; its own banner says so.
+        if let textedAt = Self.newText(before: before, now: texts, botId: botId), cloudServerInstance(fleetKey: fleetKey)?.signedOut != true {
+          noteScoutTextWake(fleetKey: fleetKey, textedAt: textedAt)
+        }
+        before = texts
+      }
+      // The chat joins its computer as soon as the account's list says it is up (`CloudLaneAutoConnect`).
+      if scoutTextWakes[fleetKey] != nil { await refreshCloudServerInstances() }
+      try? await Task.sleep(for: before?.line?.botId == botId ? Self.textRead : Self.textReadIdle)
+    }
+  }
+
+  /// When the text that is new in `now` came. The one that turned texting on is not one: the scout never gets it.
+  private static func newText(before: ScoutTexts?, now texts: ScoutTexts, botId: String) -> Date? {
+    guard case .on(let line) = texts, line.botId == botId, let textedAt = line.lastTextAt else { return nil }
+    guard let before else { return -textedAt.timeIntervalSinceNow < freshText ? textedAt : nil }
+    guard case .on(let last) = before else { return nil }
+    return textedAt > last.lastTextAt ?? .distantPast ? textedAt : nil
+  }
+
+  private func noteScoutTextWake(fleetKey: String, textedAt: Date) {
+    // This phone's clock can be off from the server's.
+    scoutTextWakes[fleetKey] = min(.now, max(textedAt, .now - Self.freshText))
+    endScoutTextWake(fleetKey: fleetKey, after: Self.textWakeLimit)
+  }
+
+  /// Its computer is up and connected: the scout's own turn says the rest.
+  func scoutTextWakeIsLive(fleetKey: String) {
+    guard scoutTextWakes[fleetKey] != nil else { return }
+    endScoutTextWake(fleetKey: fleetKey, after: Self.textWakeLiveGrace)
+  }
+
+  func endScoutTextWake(fleetKey: String, after wait: Duration? = nil) {
+    scoutTextWakeEnds.removeValue(forKey: fleetKey)?.cancel()
+    guard let wait else {
+      scoutTextWakes[fleetKey] = nil
+      return
+    }
+    scoutTextWakeEnds[fleetKey] = Task { [weak self] in
+      try? await Task.sleep(for: wait)
+      guard !Task.isCancelled else { return }
+      self?.endScoutTextWake(fleetKey: fleetKey)
+    }
   }
 }
 
