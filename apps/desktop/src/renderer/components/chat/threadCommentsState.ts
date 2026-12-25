@@ -17,6 +17,8 @@ import { outboxChat, outboxComment, subscribeOutbox } from "./threadCommentsOutb
 const EMPTY: ChatThreadComment[] = [];
 
 const hostBySession = new Map<string, ChatThreadComment[]>();
+/** Sessions that have received at least one full list from the host (`setThreadComments`). */
+const hydratedHostSessions = new Set<string>();
 /** Everything a chat holds, comments a send is taking included. */
 const shownBySession = new Map<string, ChatThreadComment[]>();
 /** What the UI draws: the above without the comments a send is taking. */
@@ -130,15 +132,23 @@ export function hostThreadComments(sessionId: string): ChatThreadComment[] | und
   return hostBySession.get(sessionId);
 }
 
+/** The host's list only after a full host list has arrived (`setThreadComments`). */
+export function hydratedHostThreadComments(sessionId: string): ChatThreadComment[] | undefined {
+  return hydratedHostSessions.has(sessionId) ? hostBySession.get(sessionId) : undefined;
+}
+
 // ── The host's list ──
 
 /** A full list from the host. It supersedes any read already in flight. */
 export function setThreadComments(sessionId: string, comments: ChatThreadComment[]): void {
   pendingReads.delete(sessionId);
-  changeHostThreadComments(sessionId, () => comments);
+  hydratedHostSessions.add(sessionId);
+  hostBySession.set(sessionId, comments);
+  onHostList(sessionId, comments);
+  publishThreadComments([sessionId]);
 }
 
-/** One write's own effect on the host's list; a read in flight asks again. */
+/** One write's own effect on the host's list; a read in flight asks again. Never runs full-list settlement. */
 export function changeHostThreadComments(
   sessionId: string,
   change: (comments: ChatThreadComment[]) => ChatThreadComment[],
@@ -147,7 +157,15 @@ export function changeHostThreadComments(
   hostBySession.set(sessionId, comments);
   const pending = pendingReads.get(sessionId);
   if (pending) pending.changed = true;
-  onHostList(sessionId, comments);
+  publishThreadComments([sessionId]);
+}
+
+/** Drops in-memory host state for one session, as a reload does (tests). */
+export function clearHostThreadCommentsForTests(sessionId: string): void {
+  pendingReads.delete(sessionId);
+  hydratedHostSessions.delete(sessionId);
+  hostBySession.delete(sessionId);
+  sendingBySession.delete(sessionId);
   publishThreadComments([sessionId]);
 }
 

@@ -6041,7 +6041,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       messageExcerpt: typeof payload.messageExcerpt === "string" ? payload.messageExcerpt : "",
       anchor,
       body: typeof payload.body === "string" ? payload.body : "",
-      // The host cleans it (`normalizeThreadCommentClientId`); a lane-share guest's is dropped by its policy.
+      // The host cleans it (`normalizeThreadCommentClientId`) and scopes idempotency by author.
       ...(typeof payload.clientId === "string" ? { clientId: payload.clientId } : {}),
     }, { author: context.author ?? null });
   });
@@ -6051,6 +6051,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       commentId: requireString(payload.commentId, "chat.updateThreadComment requires commentId."),
       ...(typeof payload.body === "string" ? { body: payload.body } : {}),
       ...(typeof payload.includeInNextSend === "boolean" ? { includeInNextSend: payload.includeInNextSend } : {}),
+      ...(typeof payload.expectedRevision === "number" ? { expectedRevision: payload.expectedRevision } : {}),
     }));
   register("chat.deleteThreadComment", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").deleteThreadComment({
