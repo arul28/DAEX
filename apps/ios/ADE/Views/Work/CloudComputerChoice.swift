@@ -78,6 +78,7 @@ struct CloudSizeChips: View {
 
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Namespace private var selection
 
   private var shown: [CloudPhoneTier] { Array(choice.tiers.filter(\.isTier).prefix(3)) }
@@ -89,7 +90,9 @@ struct CloudSizeChips: View {
   }
 
   var body: some View {
-    HStack(spacing: 0) {
+    // One size to a line at the largest text sizes: side by side, the words clip.
+    let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+    layout {
       if shown.isEmpty {
         ForEach(["Small", "Medium", "Large"], id: \.self) { word in
           chip(word, on: false, dimmed: true) {}
@@ -113,14 +116,14 @@ struct CloudSizeChips: View {
             Text(otherPick)
               .font(.footnote.weight(.semibold))
               .lineLimit(1)
-              .fixedSize()
+              .minimumScaleFactor(0.7)
           }
           Image(systemName: "chevron.right")
             .font(.system(size: 11, weight: .semibold))
         }
         .foregroundStyle(otherPick == nil ? ADEColor.textSecondary : ADEColor.textPrimary)
         .padding(.horizontal, 12)
-        .frame(minHeight: 34)
+        .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 34)
         .background { plane(on: otherPick != nil) }
         .contentShape(Rectangle())
       }
@@ -305,8 +308,7 @@ struct CloudComputerPage: View {
         if needsCredits {
           Text("Needs credits")
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.warning)
-            .fixedSize()
+            .foregroundStyle(ADEColor.warningText)
         }
         Image(systemName: "checkmark.circle.fill")
           .font(.system(size: 17, weight: .semibold))
@@ -314,17 +316,17 @@ struct CloudComputerPage: View {
           .accessibilityHidden(true)
       }
       VStack(alignment: .leading, spacing: 6) {
-        Text("macOS with Xcode and the Simulator.")
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
         // Why the picked model can't run on a Mac (the server's sentence).
         if let refused = choice.refusal {
-          Text(refused)
-            .font(.footnote)
-            .foregroundStyle(ADEColor.warning)
-            .fixedSize(horizontal: false, vertical: true)
+          CloudSizeFact(symbol: "exclamationmark.triangle", text: refused, tint: ADEColor.warningText)
         }
+        // The same lines, in the same order, as a Linux size beside it.
+        CloudSizeFact(symbol: "cpu", text: CloudMacWords.shapeText(offer))
+        if let left = choice.leftMilli {
+          CloudSizeFact(symbol: "clock", text: "Your \(choice.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: choice.ad)) on it")
+        }
+        CloudSizeFact(symbol: "creditcard", text: "\(choice.ad == nil ? "Uses " : "")\(CloudMacWords.rateText(offer, words: choice.words, ad: choice.ad))")
+        CloudSizeFact(symbol: "hammer", text: "macOS with Xcode and the Simulator.")
         if let keeps = offer.keeps {
           Button {
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { macStopOpen.toggle() }
