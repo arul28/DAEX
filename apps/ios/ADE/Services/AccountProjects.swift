@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import os
+import UIKit
 
 private let accountProjectsLog = Logger(subsystem: "com.ade.ios", category: "account-projects")
 
@@ -575,13 +576,20 @@ struct AccountProjectsClient {
 
 // MARK: - Retry
 
-/// When the wait for changes asks again after a failure, and when it stops.
+/// When the wait for changes asks again after a failure, when it stops, and
+/// when a list read may start it again.
 ///
 /// One 401 does not stop it, even with a new token: iOS sends a wait that a
 /// suspend cut off again on resume, and by then its one-minute token expired.
 /// `refusalsToStop` refused waits with no answer from the account between them
 /// mean that the sign-in is gone.
 struct AccountChangesRetry {
+  /// What a wait asked, and as whom.
+  struct Wait: Equatable {
+    let authorization: AccountPairingAuthorization
+    let cursor: Int
+  }
+
   struct Step: Equatable {
     /// Nil: the wait stops.
     let pause: TimeInterval?
@@ -597,17 +605,27 @@ struct AccountChangesRetry {
   /// Waits that ended in a 401, also when no new token came. Other failures do
   /// not start the count again, so a refused sign-in on a bad connection stops.
   private var refusals = 0
+  /// The wait that would fail the same way again. Never a refused one: the next
+  /// list read that succeeds proves the sign-in.
+  private var stopped: Wait?
 
-  /// The account answered a list read, so it accepts the sign-in.
-  mutating func listAnswered() {
+  /// A list read succeeded, so the account accepts the sign-in. False when
+  /// `wait` would only fail again.
+  mutating func mayStart(_ wait: Wait) -> Bool {
     refusals = 0
+    guard stopped != wait else { return false }
+    stopped = nil
+    return true
   }
 
-  mutating func step(after error: Error) -> Step {
+  /// `inBackground`: short wakes and suspends take turns there, so refusals say
+  /// nothing. The first one ends the wait, and the list read on return starts it.
+  mutating func step(after error: Error, of wait: Wait?, inBackground: Bool) -> Step {
     let failure = error as? AccountProjectsClient.ListError
     let stops: Bool
     switch failure {
     case .unauthorized:
+      if inBackground { return Step(pause: nil, isReported: false) }
       refusals += 1
       let stops = refusals >= Self.refusalsToStop
       return Step(pause: stops ? nil : Self.backoff[refusals - 1], isReported: stops)
@@ -618,6 +636,7 @@ struct AccountChangesRetry {
     case .transport, nil: stops = false
     }
     failures += 1
+    if stops { stopped = wait }
     let isExpected = failure == .unsupported || failure == .transport
     return Step(
       pause: stops ? nil : Self.backoff[min(failures, Self.backoff.count) - 1],
@@ -693,9 +712,6 @@ final class AccountProjectStore: ObservableObject {
   /// The wait sleeps after a failure. A list read that succeeds ends the sleep.
   private var changesBackingOff = false
   private var changesRetry = AccountChangesRetry()
-  /// The sign-in and cursor of a wait that failed for good. Not set for a
-  /// refused sign-in: a list read that succeeds proves it good again.
-  private var changesStoppedAt: (authorization: AccountPairingAuthorization, cursor: Int)?
   /// Rows this phone added or removed, with the list cursor after each
   /// change. A read that answers an older cursor started before the change,
   /// so the row stays as the change left it until a read includes it.
@@ -876,20 +892,18 @@ final class AccountProjectStore: ObservableObject {
     changesGeneration &+= 1
     changesBackingOff = false
     changesRetry = AccountChangesRetry()
-    changesStoppedAt = nil
   }
 
   // A cursor notification contains no project data. Fetch the authenticated
   // delta, just as on foreground, and stop on an account change. Every list
   // read that succeeds calls this, so a wait that ended starts again there.
   private func watchChanges(baseURL: URL, authorization: AccountPairingAuthorization) {
-    changesRetry.listAnswered()
-    if let stopped = changesStoppedAt, stopped.authorization == authorization, stopped.cursor == state.cursor { return }
+    guard let listed = state.cursor,
+          changesRetry.mayStart(.init(authorization: authorization, cursor: listed)) else { return }
     if changes != nil {
       guard changesBackingOff else { return }
       changes?.cancel()
     }
-    changesStoppedAt = nil
     changesBackingOff = false
     changesGeneration &+= 1
     let generation = changesGeneration
@@ -897,12 +911,12 @@ final class AccountProjectStore: ObservableObject {
     changes = Task {
       defer { if changesGeneration == generation { changes = nil } }
       while !Task.isCancelled, changesGeneration == generation, userId == owner, let cursor = state.cursor {
-        var asked: AccountPairingAuthorization?
+        var asked: AccountChangesRetry.Wait?
         do {
           let account = AccountService.shared
           guard let session = await account.pairingSession() else { throw AccountProjectsClient.ListError.transport }
           guard changesGeneration == generation, session.authorization.ownerId == owner else { return }
-          asked = session.authorization
+          asked = .init(authorization: session.authorization, cursor: cursor)
           let startedAt = Date()
           let next = try await client.changes(baseURL: baseURL, token: session.token, since: cursor) {
             try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
@@ -918,17 +932,15 @@ final class AccountProjectStore: ObservableObject {
           changesRetry = AccountChangesRetry()
         } catch {
           guard !Task.isCancelled, changesGeneration == generation, userId == owner else { return }
-          let failure = error as? AccountProjectsClient.ListError
-          let step = changesRetry.step(after: error)
+          let step = changesRetry.step(
+            after: error, of: asked, inBackground: UIApplication.shared.applicationState == .background
+          )
           if step.isReported {
             var context = ["area": "account-projects-watch", "category": step.pause == nil ? "stopped" : "retrying"]
-            if case .server(let status)? = failure { context["status"] = String(status) }
+            if case .server(let status)? = error as? AccountProjectsClient.ListError { context["status"] = String(status) }
             CrashReporting.capture(error, context: context, withText: false)
           }
-          guard let pause = step.pause else {
-            if failure != .unauthorized { changesStoppedAt = asked.map { ($0, cursor) } }
-            return
-          }
+          guard let pause = step.pause else { return }
           changesBackingOff = true
           try? await Task.sleep(for: .seconds(pause))
           guard changesGeneration == generation else { return }

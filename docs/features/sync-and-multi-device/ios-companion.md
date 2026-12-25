@@ -356,8 +356,9 @@ the desktop and web coverage.
   project.
 - Between reads it holds one `GET /account/projects/changes` request open. iOS
   sends that request again after a suspend, with an expired token, so one 401
-  proves nothing: `AccountChangesRetry` stops after three refused rounds, and
-  the next list read that succeeds starts the wait again.
+  proves nothing: `AccountChangesRetry` stops after three refused rounds (after
+  one in the background), and the next list read that succeeds starts the wait
+  again.
 - **Hide** is phone-only; **Remove…** mirrors the desktop dialog and sends each
   `project_forget_request` on the link of the computer holding the folder
   (`hubRemoveCopy`), never another machine.

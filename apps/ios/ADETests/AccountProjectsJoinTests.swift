@@ -427,7 +427,12 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(AccountProjectsStub.tokens, ["Bearer expired", "Bearer new"])
 
     AccountProjectsStub.answer = refusal
+    let signIn = AccountPairingAuthorization(ownerId: "user", generation: 1)
+    let wait = AccountChangesRetry.Wait(authorization: signIn, cursor: 8)
     var retry = AccountChangesRetry()
+    func step(_ error: Error, inBackground: Bool = false) -> Step {
+      retry.step(after: error, of: wait, inBackground: inBackground)
+    }
     // With a new token each time, and with none (the session ended).
     for (token, requests) in [("new", 6), (nil, 3)] as [(String?, Int)] {
       AccountProjectsStub.tokens = []
@@ -439,22 +444,33 @@ final class AccountProjectsJoinTests: XCTestCase {
           XCTFail("A refused sign-in was accepted.")
           break
         } catch {
-          steps.append(retry.step(after: error))
+          steps.append(step(error))
         }
       } while steps.last?.pause != nil && steps.count < 10
       XCTAssertEqual(steps, [Step(pause: 15, isReported: false), Step(pause: 30, isReported: false), Step(pause: nil, isReported: true)])
       XCTAssertEqual(AccountProjectsStub.tokens.count, requests)
     }
 
-    // A phone that sleeps in every wait, with a list read on each return.
+    // The list read that succeeds next proves the sign-in, so the wait starts
+    // again, also on a phone that sleeps in every wait.
+    let refused = AccountProjectsClient.ListError.unauthorized
     for _ in 0..<5 {
-      retry.listAnswered()
-      XCTAssertEqual(retry.step(after: AccountProjectsClient.ListError.unauthorized), Step(pause: 15, isReported: false))
+      XCTAssertTrue(retry.mayStart(wait))
+      XCTAssertEqual(step(refused), Step(pause: 15, isReported: false))
     }
+    // In the background the first refusal ends the wait, with no count or report.
+    for _ in 0..<3 { XCTAssertEqual(step(refused, inBackground: true), Step(pause: nil, isReported: false)) }
+    XCTAssertEqual(step(refused), Step(pause: 30, isReported: false))
+
     // A bad connection between the refusals does not keep a refused wait alive.
     retry = AccountChangesRetry()
-    let mixed: [AccountProjectsClient.ListError] = [.unauthorized, .transport, .unauthorized, .transport, .unauthorized]
-    XCTAssertEqual(mixed.map { retry.step(after: $0).pause }, [15, 15, 30, 30, nil])
+    let mixed: [AccountProjectsClient.ListError] = [refused, .transport, refused, .transport, refused]
+    XCTAssertEqual(mixed.map { step($0).pause }, [15, 15, 30, 30, nil])
+
+    // An answer that would repeat stops the wait until the list or the sign-in changes.
+    XCTAssertNil(step(AccountProjectsClient.ListError.unreadable).pause)
+    XCTAssertFalse(retry.mayStart(wait))
+    XCTAssertTrue(retry.mayStart(.init(authorization: signIn, cursor: 9)))
   }
 
   // MARK: - Upgrade

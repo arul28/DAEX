@@ -11597,8 +11597,8 @@ struct WorkToolsMacDesktopRecording: Codable, Equatable {
 
 /// The newest frame captured on the lane's screen. `screenshotPath` is opaque
 /// and goes straight back to `workTools.readObservationPreview`, exactly like a
-/// `WorkToolsObservation.path`. Nil when the host read the screen's elements and
-/// captured no picture.
+/// `WorkToolsObservation.path`. Optional for safety only: a host leaves out an
+/// observation with no picture, and one null must not fail the whole state.
 struct WorkToolsMacDesktopObservation: Codable, Equatable {
   var screenshotPath: String?
   var caption: String?
