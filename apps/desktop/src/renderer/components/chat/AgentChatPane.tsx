@@ -9008,7 +9008,8 @@ function AgentChatPaneContent({
       if (timerId !== null) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [subagentView, subagentViewSnapshot?.status, selectedSessionId]);
+    // Read again on another machine, and once a computer that was away is back.
+  }, [chatActionsAway, chatRuntimePinKey, subagentView, subagentViewSnapshot?.status, selectedSessionId]);
 
   useEffect(() => {
     if (subagentView && !chatActionsOpen && !subagentView.teamMember) {
@@ -21462,14 +21463,26 @@ function AgentChatPaneContent({
   const openSideChatFromActions = useCallback(() => {
     const mainSessionId = selectedSessionId;
     if (!mainSessionId) return;
-    void runActionOnChatComputer("side-chat", ({ livePin }) => {
+    void runActionOnChatComputer("side-chat", async ({ livePin, woke, isCurrent }) => {
       const view = resolveSideChatView(mainSessionId, effectiveSelectedSession?.sideChatSessionId ?? null);
-      workSidebar.setTool("side-chat");
-      if (view.kind === "starting" && !view.error) return;
+      if (view.kind === "starting" && !view.error) {
+        workSidebar.setTool("side-chat");
+        return;
+      }
       const shownSideSessionId = view.kind === "open" ? view.sideSessionId : null;
+      const openSideChat = () => requestSideChat({ mainSessionId, prompt: "", runtimePin: livePin, reuse: "ask", shownSideSessionId });
+      if (shownSideSessionId && (woke || summaryNotReadRef.current)) {
+        // A saved id: the computer says which side chat there is now. The tool
+        // needs that answer, because a saved Work row names no side chat.
+        await openSideChat();
+        if (isCurrent()) workSidebar.setTool("side-chat");
+        return;
+      }
+      workSidebar.setTool("side-chat");
       const { turnsBehind } = sideChatStatusNow(mainSessionId, { turnsBehind: effectiveSelectedSession?.sideChatTurnsBehind });
       if (shownSideSessionId && turnsBehind <= 0) return;
-      void requestSideChat({ mainSessionId, prompt: "", runtimePin: livePin, reuse: "ask", shownSideSessionId }).catch((openError: unknown) => {
+      void openSideChat().catch((openError: unknown) => {
+        // A new side chat's failure shows in the Side chat tool.
         if (!shownSideSessionId) return;
         showToast({ tone: "error", title: "Couldn't open the side chat", message: errorMessage(openError) });
       });
