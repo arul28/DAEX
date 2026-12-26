@@ -1,4 +1,5 @@
-/* The dots after a Lead's working line. Only `opacity` moves, so the line never shifts and nothing repaints. */
+/* The dots after a Lead's working line. Only `opacity` moves, so the line never shifts and nothing repaints. The
+   steps are held (`step-end`): a smooth loop would draw at the display's rate for as long as a Lead works. */
 .ade-lead-dots {
   display: inline-flex;
   flex-shrink: 0;
@@ -7,7 +8,7 @@
 
 .ade-lead-dots > span {
   opacity: 0.25;
-  animation: ade-lead-dot 1.4s ease-in-out infinite;
+  animation: ade-lead-dot 1.4s step-end infinite;
 }
 
 .ade-lead-dots > span:nth-child(2) {
@@ -19,15 +20,13 @@
 }
 
 @keyframes ade-lead-dot {
-  0%,
-  60%,
-  100% {
-    opacity: 0.25;
-  }
-
-  30% {
-    opacity: 1;
-  }
+  0% { opacity: 0.25; }
+  10% { opacity: 0.5; }
+  20% { opacity: 0.8; }
+  30% { opacity: 1; }
+  40% { opacity: 0.8; }
+  50% { opacity: 0.5; }
+  60%, 100% { opacity: 0.25; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -5,7 +5,8 @@ import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 /** "Working on the login bug": a status line that claims work goes on right now. "Waiting for review" doesn't. */
 const WORK_CLAIM_NOTE = /^(?:(?:still|now|currently)\s+)?(?!(?:waiting|awaiting|pending|standing|nothing|everything|anything|something|missing|during|remaining|holding|pausing)\b)[a-z]{2,}ing\b/i;
 
-const FINISHED_NOTE = /\b(?:done|completed?|finished|merged|passed)\b/i;
+/** "Testing done" ends on its result; "Working on the merged branch" only names one. */
+const FINISHED_NOTE = /\b(?:done|completed?|finished|merged|passed)\W*$/i;
 
 /** A Lead's status line while no turn of it runs: null when it claims work that is over. */
 export function leadNoteAtRest(note: string | null | undefined): string | null {
