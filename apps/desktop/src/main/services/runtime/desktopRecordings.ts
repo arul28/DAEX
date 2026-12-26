@@ -1,4 +1,4 @@
-import type { BuiltInBrowserEventPayload, QuitPromptRecording } from "../../../shared/types";
+import type { QuitPromptRecording } from "../../../shared/types";
 import type { DemoEngine } from "../../../shared/demoVideo/demoContract";
 import type { AppControlScreencastRecorderBackend } from "../appControl/appControlRecording";
 
@@ -13,14 +13,11 @@ export type DesktopRecordings = ReturnType<typeof createDesktopRecordings>;
  * of them drops a recording without the person saying so.
  */
 export function createDesktopRecordings(deps: {
-  /** Any browser tab recording or starting to, in any window. */
-  hasBrowserRecording: () => boolean;
+  browserRecording: (windowId?: number) => QuitPromptRecording | null;
   /** App Control recordings of project runtimes inside this process. */
   hasInProcessRecording: () => boolean;
 }) {
   const recorderKeys = new Set<string>();
-  /** Recording tab id to the window that hosts it. */
-  const windowByTab = new Map<string, number>();
   let demoJobs = 0;
 
   const whileMakingVideo = async <T>(job: () => Promise<T>): Promise<T> => {
@@ -34,31 +31,13 @@ export function createDesktopRecordings(deps: {
 
   return {
     state(): QuitPromptRecording | null {
-      if (deps.hasBrowserRecording() || recorderKeys.size > 0 || deps.hasInProcessRecording()) return "recording";
-      return demoJobs > 0 ? "saving" : null;
+      if (recorderKeys.size > 0 || deps.hasInProcessRecording()) return "recording";
+      return deps.browserRecording() ?? (demoJobs > 0 ? "saving" : null);
     },
 
     /** Whether closing this window ends a browser recording. Other recordings outlive a window. */
     windowHasRecording(windowId: number): boolean {
-      if (!deps.hasBrowserRecording()) {
-        // A tab closed mid-recording sends no ending of its own.
-        windowByTab.clear();
-        return false;
-      }
-      // Recording with no tab named yet: one is starting, and it could be here.
-      return windowByTab.size === 0 || [...windowByTab.values()].includes(windowId);
-    },
-
-    noteBrowserEvent(payload: BuiltInBrowserEventPayload, windowId: number | null): void {
-      if (payload.type !== "recording") return;
-      if (payload.recording && windowId != null) windowByTab.set(payload.tabId, windowId);
-      else windowByTab.delete(payload.tabId);
-    },
-
-    forgetWindow(windowId: number): void {
-      for (const [tabId, host] of windowByTab) {
-        if (host === windowId) windowByTab.delete(tabId);
-      }
+      return deps.browserRecording(windowId) !== null;
     },
 
     trackRecorder<T extends AppControlScreencastRecorderBackend>(recorder: T): T {

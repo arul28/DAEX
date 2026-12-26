@@ -62,7 +62,7 @@ type NativeLocalSaveApi = {
 type DownloadSink = {
   readonly isNative: boolean;
   write: (bytes: Uint8Array) => Promise<void>;
-  finish: () => Promise<Extract<DownloadResult, { canceled: false }>>;
+  finish: (clipboardFileName?: string) => Promise<Extract<DownloadResult, { canceled: false }>>;
   abort: () => Promise<void>;
 };
 
@@ -201,9 +201,12 @@ async function openDownloadSink(args: {
           });
         }
       },
-      finish: async () => {
+      finish: async (clipboardFileName) => {
         settled = true;
-        const result = await native.finishLocalSave({ saveId: begun.saveId });
+        const result = await native.finishLocalSave({
+          saveId: begun.saveId,
+          ...(args.clipboard && clipboardFileName ? { clipboardFileName } : {}),
+        });
         return {
           canceled: false,
           fileName: basenameOfPath(result.path, args.defaultFileName),
@@ -277,6 +280,12 @@ export async function runFileCopy(source: CopyFileSource | ((signal: AbortSignal
   };
   signal.addEventListener("abort", onAbort);
   try {
+    // Main orders copies across windows. Reserve the slot before a slow
+    // lookup, then supply the resolved name only when publishing the file.
+    const target = await openDownloadSink({ defaultFileName: "download", dialogTitle: "Copy file", clipboard: true, signal });
+    if (!target) return;
+    sink = target;
+    throwIfAborted(signal);
     const file = typeof source === "function" ? await source(signal) : source;
     if (!file) return;
     if ("stream" in file) reader = file.stream.getReader();
@@ -284,10 +293,6 @@ export async function runFileCopy(source: CopyFileSource | ((signal: AbortSignal
     if ("files" in file && file.isDirectory) throw new Error("Choose a file, or use Download as zip for a folder.");
     const name = basenameOfPath(file.fileName || ("files" in file ? file.path : "download"));
     updateToast(id, { title: `Copying ${name}…`, replayMask: { title: true } });
-    const target = await openDownloadSink({ defaultFileName: name, dialogTitle: "Copy file", clipboard: true, signal });
-    if (!target) return;
-    sink = target;
-    throwIfAborted(signal);
     let written = 0;
     let lastProgress = 0;
     const write = async (bytes: Uint8Array, total?: number) => {
@@ -312,7 +317,7 @@ export async function runFileCopy(source: CopyFileSource | ((signal: AbortSignal
     }
     throwIfAborted(signal);
     updateToast(id, { actions: [], title: "Finishing copy…" });
-    await target.finish();
+    await target.finish(name);
     sink = null;
     if (!signal.aborted) showToast({ tone: "success", title: `Copied ${name}`, message: "Ready to paste.", replayMask: { title: true } });
   } catch (error) {
@@ -734,8 +739,20 @@ async function destinationPathExists(
   const name = slash >= 0 ? normalized.slice(slash + 1) : normalized;
   try {
     const children = await listAllChildrenInFolder(files, workspaceId, parentPath, signal);
-    return children.some((child) => child.name === name);
+    if (children.some((child) => child.name === name)) return true;
   } catch (error) {
+    if (isNotFoundError(error)) return false;
+    throw error;
+  }
+  // No exact name, but the disk may still open this path as another spelling
+  // (`Reports` for `reports`). Only that computer knows, so ask it.
+  throwIfAborted(signal);
+  try {
+    await files.listTreeChildren({ workspaceId, parentPath: normalized, offset: 0, limit: 1, includeIgnored: true });
+    return true;
+  } catch (error) {
+    // The parent listed fine, so this means the path itself is a file.
+    if (/ENOTDIR|not a directory/i.test(error instanceof Error ? error.message : String(error))) return true;
     if (isNotFoundError(error)) return false;
     throw error;
   }

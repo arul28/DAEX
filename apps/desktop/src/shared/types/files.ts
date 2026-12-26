@@ -265,6 +265,8 @@ export type FilesWriteLocalSaveChunkArgs = {
 
 export type FilesFinishLocalSaveArgs = {
   saveId: string;
+  /** A copy can start before its name is known. Ignored for a native Save As. */
+  clipboardFileName?: string;
 };
 
 export type FilesFinishLocalSaveResult = {

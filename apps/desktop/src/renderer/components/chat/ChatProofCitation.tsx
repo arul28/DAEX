@@ -1,4 +1,4 @@
-import { Files, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { Clipboard, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { SlowLinkHeldPicture } from "./SlowLinkHeldPicture";
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ComputerUseArtifactView } from "../../../shared/types";
@@ -241,7 +241,7 @@ function CitedProofMedia({
           onClick={() => void runFileCopy(copySource)}
           className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-fg/70 opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/45 group-hover/proof:opacity-100"
         >
-          <Files size={12} aria-hidden />
+          <Clipboard size={12} aria-hidden />
         </button>
       ) : null}
     </span>

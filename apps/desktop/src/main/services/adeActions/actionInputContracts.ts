@@ -590,8 +590,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex secrets exec -- ./scripts/deploy.sh",
     },
     set: {
-      description: "Create or replace one of this project's secrets in Passwords & Secrets. `storage: \"device\"` keeps it on this computer only.",
-      input: "object { name: string, value: string, storage?: \"account\" | \"device\" }",
+      description: "Create or replace a project secret in Passwords & Secrets. Use createOnly with secretValue to refuse an existing or unverifiable name. Device storage keeps the secret on this computer only.",
+      input: "object { name: string, value: string, storage?: \"account\" | \"device\" } or { name: string, createOnly: true, secretValue: string, storage?: \"account\" | \"device\" }",
       example: "daex secrets set STRIPE_API_KEY --value sk_test_...",
     },
     copy: {

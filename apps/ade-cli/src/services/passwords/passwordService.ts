@@ -561,6 +561,51 @@ export function createPasswordService(args: {
     });
   }
 
+  /**
+   * Send one new item to the relay now, only while it holds none under `id`.
+   * Never queued: a create the relay did not take must not be sent later. The
+   * caller reads the account again to see what the relay kept.
+   */
+  async function createItem(accountId: string, id: string, secret: PasswordItemSecret): Promise<(() => Promise<void>) | undefined> {
+    const startedAt = purgeCount;
+    const { key, epoch } = await vaultKey(accountId, startedAt);
+    const envelope = JSON.stringify(sealPasswordItem(key, { accountId, itemId: id, epoch }, secret));
+    const before = await withCache(() => readCache(accountId));
+    const known = before.items.find((item) => item.id === id);
+    if ((known && !known.deleted) || before.pending.some((item) => item.id === id)) return;
+    if (!args.relay || purgedSince(startedAt, accountId)) throw purgedError();
+    const answers = await args.relay.putPasswordItems([{ id, ciphertext: envelope, ifRevision: known?.revision ?? "absent" }], args.getDeviceId());
+    const answer = answers?.[0];
+    if (answer?.status !== "ok") return;
+    await withCache(async () => {
+      if (purgedSince(startedAt, accountId)) return;
+      const cache = await readCache(accountId);
+      // A sync or another local writer may have advanced this item while the
+      // relay answered. Never discard its pending edit or regress its revision.
+      if (cache.items.find((item) => item.id === id)?.revision !== known?.revision) return;
+      cache.items = [...cache.items.filter((item) => item.id !== id), { id, revision: answer.revision, deleted: false, envelope }];
+      await writeCache(cache);
+    });
+    // Withdraw only our exact write. A normal delete would take the latest
+    // revision, which can be a later edit made after the conflict check.
+    return async () => {
+      const withdrawn = await withCache(async () => {
+        if (purgedSince(startedAt, accountId)) return false;
+        const cache = await readCache(accountId);
+        const current = cache.items.find((item) => item.id === id);
+        if (current?.revision !== answer.revision || current?.envelope !== envelope || cache.pending.some((write) => write.id === id)) return false;
+        cache.pending.push({ id, envelope: null, deleted: true, ifRevision: answer.revision });
+        await writeCache(cache);
+        return true;
+      });
+      if (!withdrawn) return;
+      if (openedFor === accountId) opened.delete(id);
+      void sync().catch((error: unknown) => {
+        logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
+      });
+    };
+  }
+
   async function purgeLocal(): Promise<void> {
     await withCache(async () => {
       purgeCount += 1;
@@ -642,6 +687,7 @@ export function createPasswordService(args: {
     },
     writeItem,
     writeItems,
+    createItem,
     vaultKey,
     cacheView: (accountId) => withCache(() => readCache(accountId)),
   });

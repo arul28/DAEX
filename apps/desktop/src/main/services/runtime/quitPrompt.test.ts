@@ -256,9 +256,9 @@ describe("recordings that end with the desktop", () => {
   });
 
   function setup() {
-    let browserRecording = false;
+    let browserRecording: "recording" | "saving" | null = null;
     const recordings = createDesktopRecordings({
-      hasBrowserRecording: () => browserRecording,
+      browserRecording: (id) => id == null || id === 1 ? browserRecording : null,
       hasInProcessRecording: () => false,
     });
     const prompt = createQuitPrompt({
@@ -284,7 +284,7 @@ describe("recordings that end with the desktop", () => {
     return {
       recordings, prompt, requests, answer,
       confirm: () => prompt.confirm(win as never, false),
-      setBrowserRecording: (on: boolean) => { browserRecording = on; },
+      setBrowserRecording: (state: typeof browserRecording) => { browserRecording = state; },
     };
   }
 
@@ -335,7 +335,7 @@ describe("recordings that end with the desktop", () => {
     void finish.render({} as never);
     const confirming = confirm();
     await settle();
-    setBrowserRecording(true);
+    setBrowserRecording("recording");
     await answer("quit", true);
     expect(requests().map((request) => request.recording)).toEqual(["saving", "recording"]);
     await answer("quit", true);
@@ -344,19 +344,18 @@ describe("recordings that end with the desktop", () => {
     expect(fs.existsSync(statePath)).toBe(false);
   });
 
-  it("holds only the window whose tab records, and any window while a start has no tab yet", () => {
-    const { recordings, setBrowserRecording } = setup();
-    const event = (tabId: string, on: boolean) => ({
-      type: "recording" as const, tabId, recording: on ? { startedAt: "t", fps: 30 } : null, frameCount: 0, updatedAt: "t",
-    });
-    expect(recordings.windowHasRecording(1)).toBe(false);
-    setBrowserRecording(true);
-    expect(recordings.windowHasRecording(1)).toBe(true);
-    recordings.noteBrowserEvent(event("a", true), 1);
-    recordings.noteBrowserEvent(event("b", true), 2);
-    expect([1, 2, 3].map((id) => recordings.windowHasRecording(id))).toEqual([true, true, false]);
-    recordings.noteBrowserEvent(event("a", false), 1);
-    expect([1, 2].map((id) => recordings.windowHasRecording(id))).toEqual([false, true]);
+  it("keeps the recording window open while its encoder finishes, even with quit warnings disabled", async () => {
+    const { recordings, setBrowserRecording, prompt, confirm, answer, requests } = setup();
+    prompt.setAskBeforeQuit(false);
+    setBrowserRecording("saving");
+    expect([1, 2].map((id) => recordings.windowHasRecording(id))).toEqual([true, false]);
+    const quitting = confirm();
+    await settle();
+    expect(requests().at(-1)).toMatchObject({ recording: "saving" });
+    await answer("keep");
+    expect(await quitting).toBe(false);
+    setBrowserRecording(null);
+    expect(await confirm()).toBe(true);
   });
 });
 

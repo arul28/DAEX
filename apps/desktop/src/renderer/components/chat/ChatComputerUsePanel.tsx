@@ -1,7 +1,7 @@
 import {
   ArrowClockwise,
   ArrowSquareOut,
-  Files,
+  Clipboard,
   FileText,
   Funnel,
   ImageSquare,
@@ -313,7 +313,7 @@ function DrawerProofTile({
               onClick={() => void runFileCopy(copySource)}
               className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
             >
-              <Files size={10} weight="bold" />
+              <Clipboard size={10} weight="bold" />
             </button>
           ) : null}
           {storedFileMissing && recoverable && isAdeAvailable(window.ade.computerUse.recoverArtifact) ? (

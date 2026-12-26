@@ -852,7 +852,7 @@ import { createGeminiVoiceSessions } from "./geminiVoiceSession";
 import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import type { VoiceActionServicesMap } from "./geminiVoiceTools";
 import { createVoiceLiveTraceStore, scrubVoiceFileContent, scrubVoiceUserMessage } from "./voiceLiveTrace";
-import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
+import type { CopilotSessionRecoveryOutcome, FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { reportCtoLearning } from "../analytics/ctoLearningProductAnalytics";
 import { parseStructuredOutput, withTimeout } from "../ai/utils";
 import {
@@ -15525,6 +15525,8 @@ export function createAgentChatService(args: {
    * `onTurnResumed` instead.
    */
   onTurnRecovered?: (event: { provider: AgentChatProvider; action: TurnHealthCardAction; outcome: "completed" | "failed" }) => void;
+  /** Content-free hook: Copilot lost a chat's conversation and the person chose how to go on. */
+  onCopilotSessionRecovery?: (event: { outcome: CopilotSessionRecoveryOutcome }) => void;
   onUsageLimitAutoResumed?: (args: { sessionId: string; title?: string | null }) => void;
   /** A chat's goal finished (`reached`) or got stuck (`blocked`); the host may alert the user. */
   onGoalEnded?: (args: {
@@ -15659,6 +15661,7 @@ export function createAgentChatService(args: {
     onModelFallback,
     onTurnRecovered,
     onUsageLimitAutoResumed,
+    onCopilotSessionRecovery,
     onGoalEnded,
     onSessionEnded,
     onLinearIssueChatLinked,
@@ -85829,6 +85832,14 @@ export function createAgentChatService(args: {
     args.onBackendDispatched?.();
   };
 
+  const noteCopilotSessionRecovery = (outcome: CopilotSessionRecoveryOutcome): void => {
+    try {
+      onCopilotSessionRecovery?.({ outcome });
+    } catch (error) {
+      logger.warn("agent_chat.copilot_session_recovery_analytics_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
   /**
    * The runtime for a turn. When Copilot lost the chat's session, the person
    * chooses first: a new session with a recap they can read, a new one with
@@ -85873,12 +85884,16 @@ export function createAgentChatService(args: {
       const accepted = response.decision === "accept" || response.decision === "accept_for_session";
       choice = accepted && response.answers.recovery?.length === 1 ? response.answers.recovery[0] : undefined;
       logger.info("agent_chat.copilot_session_recovery", { sessionId, choice: choice ?? "none", recapTurns: recap.keptTurnCount });
-      if (
-        (choice !== "recap" && choice !== "fresh")
-        || managed.closed || managed.deleted || serviceDisposed
+      const ended = managed.closed || managed.deleted || serviceDisposed
         || managed.session.provider !== "copilot"
-        || turnsShownBeforeRuntime.get(sessionId)?.stopped
-      ) return null;
+        || turnsShownBeforeRuntime.get(sessionId)?.stopped;
+      if (ended || (choice !== "recap" && choice !== "fresh")) {
+        // A Stop or a closing chat also settles the card as cancelled, but
+        // nobody chose that: only the Cancel option or a dismissal counts.
+        const dismissed = response.byPerson === true && (response.decision === "cancel" || response.decision === "decline");
+        if (!ended && (choice === "cancel" || dismissed)) noteCopilotSessionRecovery("cancelled");
+        return null;
+      }
     }
     const staged = {
       pendingTranscriptReplay: managed.pendingTranscriptReplay,
@@ -85919,6 +85934,8 @@ export function createAgentChatService(args: {
       managed.conversationTail = { threadKey: providerThreadContinuityKey(managed), contentKey: null, pending: false };
       refreshReconstructionContext(managed);
     }
+    // Counted once the new session is open: a failed start asks again.
+    if (asks) noteCopilotSessionRecovery(choice === "recap" ? "continued" : "refreshed");
     emitChatEvent(managed, {
       type: "system_notice",
       noticeKind: "info",
@@ -85952,9 +85969,10 @@ export function createAgentChatService(args: {
     const goalCommand = rawGoalCommand?.trim().match(/^\/goal(?:\s+(.*))?$/is);
     const goalNeedsAccess = "Copilot goals need Auto-edit or higher. Change the permission mode before setting a goal.";
     const goalBefore = managed.session.claudeGoal;
+    let stagedGoal: typeof managed.session.claudeGoal;
     /** The goal this message set never started: the chat has the one it had before. */
     const undoGoal = (): void => {
-      if (agentMode !== "autopilot") return;
+      if (!stagedGoal || managed.session.claudeGoal !== stagedGoal) return;
       managed.session.claudeGoal = goalBefore;
       emitChatEvent(managed, goalBefore ? { type: "claude_goal_updated", goal: goalBefore } : { type: "claude_goal_cleared" });
       persistChatState(managed);
@@ -85991,6 +86009,7 @@ export function createAgentChatService(args: {
           tokensAtStart: 0,
           updatedAt: Date.now(),
         };
+        stagedGoal = managed.session.claudeGoal;
         emitChatEvent(managed, { type: "claude_goal_updated", goal: managed.session.claudeGoal });
         persistChatState(managed);
         emitSessionModeMeta(managed);
@@ -86059,9 +86078,10 @@ export function createAgentChatService(args: {
         if (resolved) nativeCommand = { name: resolved.name, input: typedCommand.input };
       }
     } catch (error) {
+      undoGoal();
       if (!shownEarly) throw error;
       // A Stop during the start already ended the shown turn.
-      if (settleTurnShownBeforeRuntime(managed, turnId)) return;
+      if (settleTurnShownBeforeRuntime(managed, turnId)) return "not_sent";
       // The shown turn ends here with the error, and the send still fails:
       // the marker keeps the send path from reporting the turn a second time.
       emitManagedSendFailure(managed, error, turnId);
@@ -86069,7 +86089,10 @@ export function createAgentChatService(args: {
       throw error;
     }
     // Stopped during the start: the Stop ended the turn, so nothing is sent.
-    if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return "not_sent";
+    if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) {
+      undoGoal();
+      return "not_sent";
+    }
     // Another send's turn took the runtime while this one waited for it. Its
     // turn id is never overwritten and no second prompt runs alongside it:
     // this message goes on Copilot's own queue, as one sent during a turn does.

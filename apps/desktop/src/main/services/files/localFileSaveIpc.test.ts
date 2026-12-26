@@ -207,18 +207,18 @@ describe("registerLocalFileSaveIpc security & atomic save contract", () => {
 
     it("never lets an older, slower copy replace a newer one", async () => {
       const older = await beginCopy("older.txt", "older");
-      const newer = await beginCopy("newer.txt", "newer");
+      const newer = await beginCopy("download", "newer");
       // The older copy finishes while the newer one is still being written to the clipboard.
       let landNewer = () => {};
       clipboardWriteMock.mockImplementationOnce(() => new Promise<void>((resolve) => { landNewer = resolve; }));
-      const newerDone = call(IPC.filesFinishLocalSave, { saveId: newer.saveId });
+      const newerDone = call(IPC.filesFinishLocalSave, { saveId: newer.saveId, clipboardFileName: "../newer.txt" });
       await vi.waitFor(() => expect(clipboardWriteMock).toHaveBeenCalledTimes(1));
       const olderDone = expect(call(IPC.filesFinishLocalSave, { saveId: older.saveId })).rejects.toThrow(/newer copy/);
       landNewer();
       await newerDone;
       await olderDone;
 
-      expect(copiedPaths()).toEqual([newer.filePath]);
+      expect(copiedPaths()).toEqual([path.join(path.dirname(newer.filePath), "newer.txt")]);
       expect(fs.readdirSync(tmpDir)).toEqual([path.basename(path.dirname(newer.filePath))]);
     });
 

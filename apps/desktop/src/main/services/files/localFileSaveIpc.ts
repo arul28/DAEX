@@ -4,6 +4,8 @@ import path from "node:path";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { app, BrowserWindow, dialog, shell } from "electron";
 import { IPC } from "../../../shared/ipc";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import type {
   FilesAbortLocalSaveArgs,
@@ -90,22 +92,22 @@ function clipboardFileName(raw: unknown): string {
   return `${stem}${ext}`.replace(/[. ]+$/g, "") || "download";
 }
 
-async function removeClipboardDir(dir: string): Promise<void> {
+async function removeClipboardDir(dir: string, onFailure?: (error: unknown) => void): Promise<void> {
   // A paste still reading the file can hold it open on Windows; the age sweep gets it later.
-  await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  await fs.promises.rm(dir, { recursive: true, force: true }).catch((error) => onFailure?.(error));
 }
 
 /** Remove copied files past their age, whichever run of the app left them, except the ones in `keep`. */
-async function sweepClipboardDirs(keep: ReadonlySet<string>): Promise<void> {
+async function sweepClipboardDirs(keep: ReadonlySet<string>, onFailure: (error: unknown) => void): Promise<void> {
   const root = app.getPath("temp");
   const uid = process.getuid?.();
   for (const entry of await fs.promises.readdir(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || !CLIPBOARD_DIR_RE.test(entry.name)) continue;
     const dir = path.join(root, entry.name);
     if (keep.has(dir)) continue;
-    const stat = await fs.promises.lstat(dir).catch(() => null);
+    const stat = await fs.promises.lstat(dir).catch(onFailure);
     if (!stat?.isDirectory() || (uid !== undefined && stat.uid !== uid)) continue;
-    if (Date.now() - stat.mtimeMs > CLIPBOARD_DIR_TTL_MS) await removeClipboardDir(dir);
+    if (Date.now() - stat.mtimeMs > CLIPBOARD_DIR_TTL_MS) await removeClipboardDir(dir, onFailure);
   }
 }
 
@@ -126,7 +128,8 @@ async function discardSave(save: ActiveLocalSave): Promise<void> {
   if (save.clipboardCopy) await removeClipboardDir(save.clipboardCopy.dir);
 }
 
-function waitForDrain(stream: fs.WriteStream): Promise<void> {
+function waitForDrain(save: ActiveLocalSave): Promise<void> {
+  const { stream } = save;
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       stream.off("drain", onDrain);
@@ -143,7 +146,9 @@ function waitForDrain(stream: fs.WriteStream): Promise<void> {
     };
     const onClose = () => {
       cleanup();
-      reject(new Error("The download stream closed before finishing."));
+      reject(save.closed && save.clipboardCopy
+        ? new AdeExpectedError("Copy canceled.", "user")
+        : new Error("The download stream closed before finishing."));
     };
     stream.once("drain", onDrain);
     stream.once("error", onError);
@@ -170,20 +175,29 @@ export function registerLocalFileSaveIpc(deps: {
   let copiedFile: { dir: string; order: number } | null = null;
   let clipboardWrites: Promise<void> = Promise.resolve();
 
+  let reportedCleanupError = false;
+  const reportCleanupError = (error: unknown): void => {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (reportedCleanupError || code === "ENOENT") return;
+    reportedCleanupError = true;
+    captureProblem("Could not remove expired clipboard files", {
+      level: "warning", tags: { code }, fingerprint: ["clipboard-copy-cleanup"],
+    });
+  };
   const sweepOldCopies = (): void => {
     const keep = new Set<string>();
     if (copiedFile) keep.add(copiedFile.dir);
     for (const save of activeSaves.values()) {
       if (save.clipboardCopy) keep.add(save.clipboardCopy.dir);
     }
-    void sweepClipboardDirs(keep).catch(() => undefined);
+    void sweepClipboardDirs(keep, reportCleanupError).catch(reportCleanupError);
   };
   sweepOldCopies();
 
   /** A slow copy must not take the clipboard back from one the person asked for later. */
   const assertNewestCopy = (save: ActiveLocalSave): void => {
     if (save.clipboardCopy && copiedFile && save.clipboardCopy.order < copiedFile.order) {
-      throw new Error("A newer copy is already on the clipboard, so this one was dropped.");
+      throw new AdeExpectedError("A newer copy is already on the clipboard, so this one was dropped.", "user");
     }
   };
 
@@ -350,7 +364,7 @@ export function registerLocalFileSaveIpc(deps: {
       if (!buf.length) return;
       save.bytesWritten += buf.length;
       if (!save.stream.write(buf)) {
-        await waitForDrain(save.stream);
+        await waitForDrain(save);
       }
       if (save.streamError) throw save.streamError;
     },
@@ -391,6 +405,9 @@ export function registerLocalFileSaveIpc(deps: {
           });
         } else {
           save.closed = true;
+        }
+        if (save.clipboardCopy && arg.clipboardFileName) {
+          save.targetPath = path.join(save.clipboardCopy.dir, clipboardFileName(arg.clipboardFileName));
         }
         await fs.promises.rename(save.tempPath, save.targetPath);
         if (save.clipboardCopy) await putOnClipboard(save);

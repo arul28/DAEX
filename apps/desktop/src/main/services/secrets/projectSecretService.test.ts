@@ -407,6 +407,38 @@ describe("a project's secrets in Passwords & Secrets", () => {
     expect(secrets.list().secrets.map((secret) => secret.name)).toEqual(["KEY"]);
   });
 
+  it("a create never hides a value still in the account's old rows, and saves nothing while they can't be read", async () => {
+    const row = (key: string, updatedAt: string, deleted = false): AccountVaultItem =>
+      ({ scope: SCOPE, kind: "project_secret", key, value: deleted ? null : "kept", updatedAt, ...(deleted ? { deleted } : {}) });
+    const vault = legacyVault([row("OLD_ROW", "2026-11-02T00:00:00.000Z"), row("GONE", "2026-11-02T00:00:00.000Z", true)]);
+    let pull: () => Promise<{ ok: true; value: string }> = async () => ({ ok: true, value: "ready" });
+    vault.sync = () => pull();
+    let signedIn = true;
+    const mac = computer({ signedIn: () => signedIn });
+    const secrets = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => mac.passwords, getAccountVault: () => vault });
+    const create = (name: string) => secrets.set({ name, createOnly: true, secretValue: "typed" })
+      .then(() => "saved", (error: Error) => projectSecretCreateRefusal(error.message, name));
+
+    expect(await create("OLD_ROW")).toBe("exists");
+    expect(await create("GONE")).toBe("saved");
+    pull = async () => ({ ok: true, value: "failed" });
+    expect(await create("NEW_NAME")).toBe("unconfirmed");
+    // An account that never answers holds the save only so long.
+    pull = () => new Promise(() => {});
+    vi.useFakeTimers();
+    try {
+      const waiting = create("NEW_NAME");
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await waiting).toBe("unconfirmed");
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(secrets.list().secrets.map((secret) => secret.name)).toEqual(["GONE"]);
+    // Signed out there are no account rows to wait for.
+    signedIn = false;
+    expect(await create("NEW_NAME")).toBe("saved");
+  });
+
   it("another process on this computer sees a this-computer-only save at once", async () => {
     const brain = computer();
     const cli = computer({ adeDir: brain.adeDir, relay: brain.relay });
@@ -622,6 +654,32 @@ describe("a project's secrets across its repository's addresses", () => {
 
     expect(await renamedCheckout.valuesForProcessFresh()).toEqual({ DEPLOY_TOKEN: "renamed-value" });
     expect((await mac.passwords.allSecretEntries()).filter((entry) => entry.name === "DEPLOY_TOKEN").map((entry) => entry.projectScope)).toEqual([NEW]);
+  });
+
+  it.each<{ label: string; lookups: Record<string, Lookup>; refreshed?: Record<string, Lookup>; savedAt: string; taken: string; other: string }>([
+    { label: "proves the old address when asked", lookups: { [NEW]: 42 }, refreshed: { [NEW]: 42, [OLD]: 42 }, savedAt: OLD, taken: "exists", other: "saved" },
+    { label: "can't prove the old address", lookups: { [NEW]: 42 }, savedAt: OLD, taken: "unconfirmed", other: "unconfirmed" },
+    { label: "never looked up its own address", lookups: {}, savedAt: OLD, taken: "unconfirmed", other: "unconfirmed" },
+    { label: "knows another repository holds the old address", lookups: { [NEW]: 42, [OLD]: 77 }, savedAt: OLD, taken: "saved", other: "saved" },
+    { label: "can't prove an old address that holds nothing", lookups: { [NEW]: 42 }, savedAt: OTHER, taken: "saved", other: "saved" },
+  ])("a create after a rename, on a computer that $label", async ({ lookups, refreshed, savedAt, taken, other }) => {
+    const home = accountProjectList(renamed, { lookups });
+    vi.stubEnv("ADE_HOME", home);
+    const mac = computer({ now: sharedClock() });
+    await mac.passwords.saveSecret({ name: "DEPLOY_TOKEN", value: "kept", projectScope: savedAt });
+    const secrets = createProjectSecretService(makeProjectRoot("git@github.com:acme/renamed.git"), { getPasswordService: () => mac.passwords });
+    const create = (name: string) => secrets.set({ name, createOnly: true, secretValue: "typed" })
+      .then(() => "saved", (error: Error) => projectSecretCreateRefusal(error.message, name));
+    provideAccountProjectPublishNow(async () => {
+      if (!refreshed) return;
+      fs.renameSync(path.join(accountProjectList(renamed, { lookups: refreshed }), "account-projects.json"), path.join(home, "account-projects.json"));
+    });
+    try {
+      // The same answer for a name the old address lacks: a refusal never tells what is there.
+      expect([await create("DEPLOY_TOKEN"), await create("NEVER_SAVED")]).toEqual([taken, other]);
+    } finally {
+      provideAccountProjectPublishNow(null);
+    }
   });
 
   it("a computer on the old address and one on the new see one set: each write and delete reaches the other", async () => {

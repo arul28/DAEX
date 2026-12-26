@@ -23,7 +23,7 @@ function makeBinding(key: string, kind: "local" | "remote" = "remote"): OpenProj
 function makeMemoryFilesApi(
   pin: OpenProjectBinding,
   initialFiles: Record<string, Uint8Array>,
-  opts: { text?: boolean; extraDirs?: string[]; readChunkSize?: number; failAtOffset?: number } = {},
+  opts: { text?: boolean; extraDirs?: string[]; readChunkSize?: number; failAtOffset?: number; ignoreCase?: boolean } = {},
 ): { api: PinnedFilesApi; store: Map<string, Uint8Array>; createdDirs: string[] } {
   const store = new Map<string, Uint8Array>(Object.entries(initialFiles));
   const createdDirs: string[] = [...(opts.extraDirs ?? [])];
@@ -55,12 +55,26 @@ function makeMemoryFilesApi(
     return [...seen.values()];
   };
 
+  const resolveDir = (requested: string): string => {
+    if (!requested) return "";
+    const same = (a: string) => a === requested || (opts.ignoreCase === true && a.toLowerCase() === requested.toLowerCase());
+    for (const entry of [...createdDirs.map((dir) => `${dir}/`), ...store.keys()]) {
+      const parts = entry.split("/");
+      for (let depth = 1; depth < parts.length; depth += 1) {
+        const dir = parts.slice(0, depth).join("/");
+        if (same(dir)) return dir;
+      }
+    }
+    if ([...store.keys()].some(same)) throw new Error(`ENOTDIR: not a directory, scandir '${requested}'`);
+    throw new Error(`Path does not exist: ${requested}`);
+  };
+
   const api = {
     pin,
     listWorkspaces: async () => [],
     listTree: async () => [],
     listTreeChildren: async ({ parentPath, offset = 0, limit = 2000 }) => {
-      const all = listChildrenOf(parentPath);
+      const all = listChildrenOf(resolveDir(parentPath));
       const children = all.slice(offset, offset + limit);
       const nextOffset = offset + limit < all.length ? offset + limit : null;
       return { parentPath, children, offset, limit, total: all.length, nextOffset };
@@ -161,9 +175,9 @@ function installNativeSaveHarness() {
         writeLocalSaveChunk: async ({ chunkBase64 }: { chunkBase64: string }) => {
           chunks.push(Buffer.from(chunkBase64, "base64"));
         },
-        finishLocalSave: async () => {
+        finishLocalSave: async ({ clipboardFileName }: { clipboardFileName?: string }) => {
           const buf = Buffer.concat(chunks);
-          saved.push({ path: "/downloads/out", bytes: buf });
+          saved.push({ path: clipboardFileName ?? "/downloads/out", bytes: buf });
           return { path: "/downloads/out", bytesWritten: buf.length };
         },
         abortLocalSave: async ({ saveId }: { saveId: string }) => {
@@ -283,15 +297,20 @@ describe("fileTransfer download & folder zip contracts", () => {
     const { api } = makeMemoryFilesApi(makeBinding("remote:mac"), { "out/new.bin": bytes });
     let release!: () => void;
     const wait = new Promise<void>((resolve) => { release = resolve; });
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
     const old = runFileCopy(async () => {
+      start();
       await wait;
       return { fileName: "old.bin", bytes: new Uint8Array([1]) };
     });
+    await started;
+    expect(harness.clipboardFiles).toHaveLength(1);
     await runFileCopy({ files: api, workspaceId: "ws-1", path: "out/new.bin" });
     release();
     await old;
-    expect(harness.clipboardFiles).toEqual(["new.bin"]);
-    expect(harness.saved.map((file) => file.bytes)).toEqual([Buffer.from(bytes)]);
+    expect(harness.clipboardFiles).toHaveLength(2);
+    expect(harness.saved).toEqual([{ path: "new.bin", bytes: Buffer.from(bytes) }]);
   });
 
   it("aborts clipboard staging without publishing a truncated remote stream", async () => {
@@ -418,6 +437,36 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
       bytesCopied: sourceBytes.byteLength,
     });
     expect(dst.store.get("out/spec (2).pdf")).toEqual(sourceBytes);
+  });
+
+  it("asks before merging into a folder the destination disk treats as the same name", async () => {
+    const copy = (ignoreCase: boolean, conflictMode: "ask" | "rename", existing: Record<string, Uint8Array>) => {
+      const src = makeMemoryFilesApi(makeBinding("remote:linux"), { "reports/totals.csv": new Uint8Array([1]) });
+      const dst = makeMemoryFilesApi(makeBinding("local:pc", "local"), existing, { ignoreCase });
+      const result = copyBetweenWorkspaces({
+        source: { files: src.api, workspaceId: "ws-1", path: "reports" },
+        destination: { files: dst.api, workspaceId: "ws-2", path: "reports" },
+        isDirectory: true,
+        conflictMode,
+      });
+      return result.then((value) => ({ value, dst }));
+    };
+    const original = new Uint8Array([9]);
+
+    const asked = await copy(true, "ask", { "Reports/totals.csv": original });
+    expect(asked.value).toEqual({ status: "conflict", existingPath: "reports" });
+    expect([...asked.dst.store]).toEqual([["Reports/totals.csv", original]]);
+    expect(asked.dst.createdDirs).toEqual([]);
+
+    // A file in the way counts too, and so does an already numbered copy.
+    expect((await copy(true, "ask", { Reports: original })).value).toMatchObject({ status: "conflict" });
+    const kept = await copy(true, "rename", { "Reports/totals.csv": original, "Reports (2)/totals.csv": original });
+    expect(kept.value).toMatchObject({ status: "copied", destinationPath: "reports (3)" });
+
+    // Case-sensitive disks keep the two names as separate folders.
+    const separate = await copy(false, "ask", { "Reports/totals.csv": original });
+    expect(separate.value).toMatchObject({ status: "copied", destinationPath: "reports" });
+    expect(separate.dst.store.get("Reports/totals.csv")).toEqual(original);
   });
 
   it("rejects unsafe paths, incomplete folder copies, sleeping cloud destinations and files over 64 MB before writing", async () => {

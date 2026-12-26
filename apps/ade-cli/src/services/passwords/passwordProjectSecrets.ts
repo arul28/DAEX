@@ -60,6 +60,19 @@ function derivedItemId(key: Buffer, purpose: string, projectScope: string, name:
 }
 
 /**
+ * The first id a create of this name may use that `accepts` takes, or null
+ * after `limit`. A renamed or moved secret keeps its id, so the name's next
+ * create takes the next one, the same one on every computer.
+ */
+function findCreateId(key: Buffer, projectScope: string, name: string, limit: number, accepts: (id: string) => boolean): string | null {
+  for (let slot = 0; slot < limit; slot += 1) {
+    const id = derivedItemId(key, "secret", projectScope, slot === 0 ? name : `${name}\0${slot}`);
+    if (accepts(id)) return id;
+  }
+  return null;
+}
+
+/**
  * The keys one project's own secrets sit under: one key, a list of keys of
  * equal standing, or `ordered` keys, the first winning (its repository's
  * current address, then the folder's own, then other proved addresses; see
@@ -114,9 +127,11 @@ export type ProjectSecretsContext = {
   writeItem: (id: string, secret: PasswordItemSecret | null) => Promise<void>;
   /** Several of them as one step: all or none. */
   writeItems: (writes: ReadonlyArray<readonly [id: string, secret: PasswordItemSecret | null]>) => Promise<void>;
+  /** Send a new item now if the relay has none under its id; never queued, so read the account again for what it kept. */
+  createItem: (accountId: string, id: string, secret: PasswordItemSecret) => Promise<(() => Promise<void>) | undefined>;
   vaultKey: (accountId: string) => Promise<{ key: Buffer }>;
   /** Which items this computer knows the relay holds, and which writes it has not sent yet. */
-  cacheView: (accountId: string) => Promise<{ items: ReadonlyArray<{ id: string; deleted: boolean }>; pending: ReadonlyArray<{ id: string; deleted: boolean }> }>;
+  cacheView: (accountId: string) => Promise<{ items: ReadonlyArray<{ id: string; deleted: boolean; revision: string | null }>; pending: ReadonlyArray<{ id: string; deleted: boolean }> }>;
 };
 
 export type ProjectSecretSaveInput = {
@@ -319,9 +334,10 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
    * with nothing changed. The account is asked first, and one that can't
    * answer refuses the create. Saves in this process wait their turn, the
    * device store's lock covers other processes, and the relay keeps the first
-   * of two computers' writes (`derivedItemId`). A name another computer saved
-   * some other way at the same moment is seen after the write, and this one
-   * is taken back.
+   * of two computers' creates (`derivedItemId`). An account create goes
+   * straight to the relay, never into the unsent writes. The account is read
+   * again after the write, and this one is taken back when it lost
+   * (`losesTo`) or that read fails.
    */
   async function createSecret(input: ProjectSecretCreateInput): Promise<PasswordItemSummary> {
     const name = input.name.trim();
@@ -363,6 +379,24 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
       return current.opened;
     };
 
+    /**
+     * Whether this create gives way to `other`. A save that is not a create
+     * never takes itself back, so this one does. Of two creates (one name
+     * under two addresses of the repository) the one the relay took first
+     * stays: the later one always sees it.
+     */
+    const losesTo = async (other: ProjectSecretEntry, ownId: string): Promise<boolean> => {
+      const { key } = await ctx.vaultKey(accountId!);
+      const { items, pending } = await ctx.cacheView(accountId!);
+      const isCreate = other.projectScope !== null && other.createdAt === other.updatedAt
+        && findCreateId(key, other.projectScope, name, items.length + pending.length + 1, (candidate) => candidate === other.id) !== null;
+      const revisionOf = (itemId: string) => items.find((item) => item.id === itemId)?.revision ?? null;
+      const theirs = revisionOf(other.id);
+      const own = revisionOf(ownId);
+      if (!isCreate || theirs === null || own === null) return true;
+      return theirs === own ? other.id < ownId : theirs < own;
+    };
+
     // The network waits stay outside the queue, so a slow relay never holds another save.
     if (accountId && !(await askAccount())) throw unconfirmed();
     const updatedAt = ctx.now().toISOString();
@@ -388,33 +422,51 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
       }
       if ((await device.read()).some(taken)) throw exists();
       const { key } = await ctx.vaultKey(accountId!);
-      const derived = derivedItemId(key, "secret", input.projectScope, name);
       const cache = await ctx.cacheView(accountId!);
       // A secret renamed or moved since it was made keeps its id: never write over it.
-      const inUse = [...cache.items, ...cache.pending].some((item) => item.id === derived && !item.deleted);
-      const itemId = inUse ? newPasswordItemId() : derived;
-      if (ctx.accountUserId() !== accountId) throw unconfirmed();
-      await ctx.writeItem(itemId, secret);
-      return itemId;
+      const inUse = new Set([...cache.items, ...cache.pending].filter((item) => !item.deleted).map((item) => item.id));
+      return findCreateId(key, input.projectScope, name, inUse.size + 1, (candidate) => !inUse.has(candidate))!;
     });
     if (deviceOnly) {
+      // An account secret saved since the check would be hidden by this one here.
+      if (accountId) {
+        const asked = await askAccount();
+        await oneAtATime(async () => {
+          const opened = await openCurrent().catch(() => null);
+          const other = accountEntries(opened).some(taken);
+          if (asked && opened && !other) return;
+          await device.update((items) => {
+            const kept = items.filter((item) => !(item.id === id && item.value === secret.value && item.updatedAt === updatedAt));
+            return kept.length === items.length ? undefined : kept;
+          });
+          logger.info("passwords.create_lost", { itemId: id, deviceOnly: true });
+          throw other ? exists() : unconfirmed();
+        });
+      }
       logger.info("passwords.item_saved", { itemId: id, kind: "secret", deviceOnly: true, created: true });
       return summarizePasswordItem(id, secret, true);
     }
 
-    // Send it, then read what else arrived by then. Offline since the check,
-    // it waits here as any save does, and still never replaces another.
-    if (await askAccount()) await askAccount();
+    // Only what the relay holds counts as saved, so what it kept is read back.
+    const withdraw = await ctx.createItem(accountId!, id, secret).catch((error: unknown) => {
+      couldNotCheck(error);
+      return undefined;
+    });
+    const asked = await askAccount();
     await oneAtATime(async () => {
       const opened = await openCurrent();
       const mine = opened.get(id);
       const isNamed = mine?.kind === "secret" && mine.name === name;
       const kept = isNamed && mine.value === secret.value;
-      const other = accountEntries(opened).some((entry) => entry.id !== id && taken(entry));
-      if (kept && !other) return;
-      if (kept && mine.updatedAt === secret.updatedAt) await ctx.writeItem(id, null);
+      let lost = false;
+      for (const entry of accountEntries(opened)) {
+        if (entry.id !== id && taken(entry) && (!kept || await losesTo(entry, id))) lost = true;
+      }
+      if (asked && kept && !lost && withdraw) return;
+      // Deletes only the revision the relay took, so a later edit of it stays.
+      if (kept && mine.updatedAt === secret.updatedAt) await withdraw?.();
       logger.info("passwords.create_lost", { itemId: id });
-      throw other || isNamed ? exists() : unconfirmed();
+      throw lost || (isNamed && (!kept || !withdraw)) ? exists() : unconfirmed();
     });
     logger.info("passwords.item_saved", { itemId: id, kind: "secret", created: true });
     return summarizePasswordItem(id, secret);

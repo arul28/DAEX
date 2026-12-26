@@ -1,4 +1,4 @@
-import { Check, CircleNotch, Copy, DownloadSimple, Files, X } from "@phosphor-icons/react";
+import { Check, CircleNotch, Copy, DownloadSimple, Clipboard, X } from "@phosphor-icons/react";
 import React, { useCallback, useRef, useState } from "react";
 import { formatProofDuration } from "../../../shared/proofProvenance";
 import { showToast } from "../app/toast/toastStore";
@@ -288,7 +288,7 @@ export function MediaLightbox({
           ) : null}
           {canCopyAsFile && !failureText ? (
             <LightboxTool label="Copy file" disabled={busy !== null} onClick={copyAsFile}>
-              <Files size={14} />
+              <Clipboard size={14} />
             </LightboxTool>
           ) : null}
           {canDownload && !failureText ? (

@@ -62,7 +62,7 @@ export function projectSecretExistsMessage(name: string): string {
 }
 
 export function projectSecretUnconfirmedMessage(name: string): string {
-  return `Couldn't check whether ${name} already exists, so it was not saved.`;
+  return `Couldn't confirm the save for ${name}. Check again before replacing it.`;
 }
 
 /**
@@ -71,7 +71,7 @@ export function projectSecretUnconfirmedMessage(name: string): string {
  */
 export function projectSecretCreateRefusal(message: string, name: string): ProjectSecretCreateRefusal | null {
   if (message.includes(projectSecretExistsMessage(name))) return "exists";
-  if (message.includes(projectSecretUnconfirmedMessage(name))) return "unconfirmed";
+  if (message.includes(projectSecretUnconfirmedMessage(name)) || message.includes(`Couldn't check whether ${name} already exists, so it was not saved.`)) return "unconfirmed";
   // What older hosts say to a `set` with no `value`.
   if (message.includes(`${name} needs a value.`) || message.includes("Secret value is required")) return "unsupported";
   return null;

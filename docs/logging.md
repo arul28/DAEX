@@ -554,6 +554,18 @@ coarse provider family only, never the chat, the turn or the message; Resume
 reports as `turn_resumed` instead. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
 
+**Copilot session recovery.** A person answering the card shown when Copilot
+lost a chat's conversation is `ade_feature_used` with `feature: "chat"`,
+`action: "copilot_session_recovery"` and `outcome` `continued` (a new
+conversation with the recap), `refreshed` (a new one without it) or
+`cancelled` (the Cancel option, or the card dismissed). The first two are
+captured once the new conversation is open, so a start that fails is not
+counted; a Stop, a chat that closes and an unattended run are not either.
+Captured in the chat service (`openCopilotRuntimeForTurn`, through
+`onCopilotSessionRecovery`), never the chat, the recap, its size or the
+message. One event per answered card (a local-only per-attempt dedupe key),
+under the existing `ade_feature_used` daily budget.
+
 **Compaction.** A chat's compaction ending is `ade_feature_used` with
 `feature: "chat"`, `action` `compaction` (or `compact_first`, the Compact
 first button), `mode` `manual` or `automatic`, the coarse provider, and

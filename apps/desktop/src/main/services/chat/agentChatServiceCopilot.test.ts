@@ -37,10 +37,13 @@ const openCopilotPool = vi.mocked(acquireCopilotSdkConnection).getMockImplementa
 
 async function openCopilotChat(
   level: CopilotLevel,
-  options: { permissionPolicy?: Record<string, unknown> } = {},
+  options: { permissionPolicy?: Record<string, unknown>; onCopilotSessionRecovery?: (event: { outcome: string }) => void } = {},
 ) {
   const events: AgentChatEventEnvelope[] = [];
-  const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+  const harness = createService({
+    onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    ...(options.onCopilotSessionRecovery ? { onCopilotSessionRecovery: options.onCopilotSessionRecovery } : {}),
+  });
   const session = await harness.service.createSession({
     laneId: "lane-1",
     provider: "copilot",
@@ -513,14 +516,18 @@ describe("copilot chat runtime", () => {
     expect(cards()).toEqual([]);
   });
 
-  it.each(["recap", "fresh", "cancel", "stop"])("asks before a message reaches a new session when Copilot lost the old one (%s)", async (choice) => {
+  it.each(["recap", "fresh", "cancel", "dismiss", "stop"])("asks before a message reaches a new session when Copilot lost the old one (%s)", async (choice) => {
     mockState.copilotSendEvents = [
       { type: "assistant.reasoning", data: { reasoningId: "r1", content: "private-thought" } },
       { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "bash", arguments: { command: "echo private-command" } } },
       { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "private-output" } } },
       { type: "assistant.message", data: { messageId: "m1", content: "The port is 4310." } },
     ];
-    const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask");
+    // Each deliberate choice is reported once; a Stop settles the card but is not one.
+    const outcomes: string[] = [];
+    const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask", {
+      onCopilotSessionRecovery: ({ outcome }) => outcomes.push(outcome),
+    });
     const savedId = () => readPersistedChatState(sessionId).copilotSdkSessionId;
     const lostId = savedId();
     mockState.copilotSendEvents = [];
@@ -554,6 +561,8 @@ describe("copilot chat runtime", () => {
 
       if (choice === "stop") {
         await service.interrupt({ sessionId });
+      } else if (choice === "dismiss") {
+        await service.respondToInput({ sessionId, itemId: card()!.itemId!, decision: "decline" });
       } else {
         // A second message sent meanwhile waits for the choice.
         const second = choice === "cancel" ? null : service.sendMessage({ sessionId, text: "and then test it", sentByUser: true });
@@ -570,6 +579,7 @@ describe("copilot chat runtime", () => {
         expect(second).toContain("and then test it");
         expect(second).not.toMatch(/The port is 4310|use that port/);
         expect(savedId()).toBe("copilot-sdk-session-2");
+        expect(outcomes).toEqual([choice === "recap" ? "continued" : "refreshed"]);
         return;
       }
       await waitFor(() => dones().length === 2);
@@ -583,6 +593,7 @@ describe("copilot chat runtime", () => {
       expect(savedId()).toBe(lostId);
       expect(prompts()).toHaveLength(1);
       expect(prompts()[0]).not.toContain("The port is 4310.");
+      expect(outcomes).toEqual(choice === "stop" ? [] : ["cancelled"]);
     } finally {
       vi.mocked(acquireCopilotSdkConnection).mockImplementation(openCopilotPool);
     }

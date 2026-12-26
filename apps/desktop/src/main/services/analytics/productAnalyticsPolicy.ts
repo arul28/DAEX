@@ -688,6 +688,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "turn_kept_waiting",
   "turn_nudged",
   "turn_retried",
+  // A person chose how to go on when Copilot lost a chat's conversation
+  // (outcome continued: with a recap | refreshed: started fresh | cancelled).
+  // Never the chat, the recap, or the message.
+  "copilot_session_recovery",
   "new_lane_launch",
   // One event after Codex realtime or DAEX Voice (Gemini Live 1) starts/ends a
   // chat voice call. Scoped to a chat session locally; closed enums and counts

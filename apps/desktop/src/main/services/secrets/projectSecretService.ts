@@ -28,7 +28,7 @@ import type {
 import { readGitConfigOriginUrl, readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BRAND } from "../../../shared/brand";
 import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefresh";
-import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { errorMessage } from "../../../shared/runtimeErrors";
 
@@ -141,6 +141,8 @@ const LEGACY_ABSENT_RECHECK_MS = 60_000;
 const FRESH_READ_WAIT_MS = 3_000;
 /** Reads within this long of the last account check answer from this computer's copy (a burst of reads asks once). */
 const FRESH_READ_MAX_AGE_MS = 10_000;
+/** How long a create waits to learn whether its name is taken somewhere it can't see yet; past it, nothing is saved. */
+const CREATE_CHECK_WAIT_MS = 8_000;
 
 /** One secret the old store held, from its file or the account's old rows. */
 type LegacyEntry = { name: string; value: string; deviceOnly: boolean; updatedAt: string };
@@ -155,6 +157,18 @@ type LegacyVaultRead = {
   /** When each deleted name was deleted, newest across both keys. */
   deletedAt: Map<string, string>;
 };
+
+/** The answer of `work`, or null when it takes longer than `ms` (it keeps going). */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+    timer.unref?.();
+  });
+  return await Promise.race([work, timedOut]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
@@ -238,6 +252,12 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return atOwn && !atWrite ? keys.own : keys.write;
   };
 
+  /** Ask the brain to prove this repository's addresses again when `keys` is not settled; undefined when there is nothing to ask. */
+  const refreshProofs = (account: string | null, keys: ProjectSecretScopes): Promise<void> | undefined =>
+    account && (!keys.aliasesKnown || keys.unproven.length)
+      ? refreshAccountProjectProofs(account)?.catch(() => logger?.warn?.("project_secret.alias_refresh_failed", {}))
+      : undefined;
+
   let lastAccountCheckAt = 0;
   /**
    * The project's secrets after asking the account what changed, so a secret
@@ -248,9 +268,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
     const service = passwords();
     const account = service.accountUserId();
     const initial = keys ? null : scopes();
-    const refresh = account && initial && (!initial.aliasesKnown || initial.unproven.length)
-      ? refreshAccountProjectProofs(account)?.catch(() => logger?.warn?.("project_secret.alias_refresh_failed", {}))
-      : undefined;
+    const refresh = initial ? refreshProofs(account, initial) : undefined;
     // A heartbeat is only a hint to re-read the local account and GitHub
     // facts. Never use its response or an unproved address as a read key.
     const scope = () => ({ ordered: keys ?? scopes().read });
@@ -270,14 +288,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       if (account !== service.accountUserId()) return new Map<string, ProjectSecretEntry>();
       return await service.secretsForProject(scope());
     })();
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const timedOut = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), FRESH_READ_WAIT_MS);
-      timer.unref?.();
-    });
-    const settled = await Promise.race([read, timedOut]).finally(() => {
-      if (timer) clearTimeout(timer);
-    });
+    const settled = await within(read, FRESH_READ_WAIT_MS);
     if (account !== passwords().accountUserId()) return new Map();
     if (settled) return settled;
     // The read keeps going for the next call; a late failure is only logged.
@@ -408,37 +419,54 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return scopes;
   };
 
-  /**
-   * The account's old rows for this repository (and the SSH-alias key older
-   * ADE wrote), deleted ones included. Null while they cannot be read, or
-   * when the account's rows could not be pulled just now: a stale copy could
-   * miss a deletion another computer made.
-   */
-  const readLegacyVault = async (vault: LegacySecretVault, canonical: string | null): Promise<LegacyVaultRead | null> => {
-    if (vault.sync) {
-      const synced = await vault.sync({ maxAgeMs: LEGACY_VAULT_PULL_MAX_AGE_MS });
-      if (!synced.ok || synced.value !== "ready") return null;
-    }
-    const scopes = legacyVaultScopes(canonical);
-    const read: LegacyVaultRead = { live: [], deletedAt: new Map() };
+  /** Whether the account's rows were pulled within `maxAgeMs`: a stale copy could miss what another computer changed. */
+  const pullLegacyVault = async (vault: LegacySecretVault, maxAgeMs: number): Promise<boolean> => {
+    if (!vault.sync) return true;
+    const synced = await vault.sync({ maxAgeMs });
+    return synced.ok && synced.value === "ready";
+  };
+
+  /** The old rows under `scopes`, without values, and when each deleted name was deleted. Null while they cannot be read. */
+  const listLegacyVault = async (
+    vault: LegacySecretVault,
+    scopes: Iterable<string>,
+  ): Promise<{ live: AccountVaultItem[]; deletedAt: Map<string, string> } | null> => {
+    const live: AccountVaultItem[] = [];
+    const deletedAt = new Map<string, string>();
     for (const scope of scopes) {
       const listed = await vault.list(scope);
       if (!listed.ok) return null;
       for (const item of listed.value) {
         if (item.scope !== scope || item.kind !== LEGACY_VAULT_KIND || !SECRET_NAME_PATTERN.test(item.key)) continue;
-        if (item.deleted) {
-          const known = read.deletedAt.get(item.key);
-          if (!known || item.updatedAt > known) read.deletedAt.set(item.key, item.updatedAt);
+        if (!item.deleted) {
+          live.push(item);
           continue;
         }
-        let value = item.value;
-        if (typeof value !== "string") {
-          const fetched = await vault.get(scope, LEGACY_VAULT_KIND, item.key);
-          if (!fetched.ok) return null;
-          value = fetched.value;
-        }
-        if (value) read.live.push({ scope, name: item.key, value, deviceOnly: false, updatedAt: item.updatedAt, revision: item.revision });
+        const known = deletedAt.get(item.key);
+        if (!known || item.updatedAt > known) deletedAt.set(item.key, item.updatedAt);
       }
+    }
+    return { live, deletedAt };
+  };
+
+  /**
+   * The account's old rows for this repository (and the SSH-alias key older
+   * ADE wrote), deleted ones included. Null while they cannot be read, or
+   * when the account's rows could not be pulled just now.
+   */
+  const readLegacyVault = async (vault: LegacySecretVault, canonical: string | null): Promise<LegacyVaultRead | null> => {
+    if (!(await pullLegacyVault(vault, LEGACY_VAULT_PULL_MAX_AGE_MS))) return null;
+    const rows = await listLegacyVault(vault, legacyVaultScopes(canonical));
+    if (!rows) return null;
+    const read: LegacyVaultRead = { live: [], deletedAt: rows.deletedAt };
+    for (const item of rows.live) {
+      let value = item.value;
+      if (typeof value !== "string") {
+        const fetched = await vault.get(item.scope, LEGACY_VAULT_KIND, item.key);
+        if (!fetched.ok) return null;
+        value = fetched.value;
+      }
+      if (value) read.live.push({ scope: item.scope, name: item.key, value, deviceOnly: false, updatedAt: item.updatedAt, revision: item.revision });
     }
     return read;
   };
@@ -690,8 +718,74 @@ export function createProjectSecretService(projectRoot: string, options: Project
   };
 
   /**
+   * The addresses that may be this repository's but that this computer can't
+   * confirm, so their secrets are hidden here. An address it knows another
+   * repository holds now is not one. Null when the account's list is unread.
+   */
+  const hiddenAddresses = (keys: ProjectSecretScopes, account: string): string[] | null => {
+    let listed = keys.unproven;
+    if (!keys.aliasesKnown && !listed.length) {
+      const projects = accountProjectsOnThisComputer(account);
+      if (!projects) return null;
+      listed = projects
+        .filter((project) => project.repoId != null && project.mergedInto === null && project.removedAt === null && project.aliases.includes(keys.own))
+        .flatMap((project) => project.aliases.filter((alias) => alias !== keys.own));
+    }
+    return listed.filter((address) => {
+      const theirs = projectSecretScopes(address, account);
+      return !theirs.aliasesKnown || theirs.read.includes(keys.own) || theirs.unproven.includes(keys.own);
+    });
+  };
+
+  /**
+   * Whether a create of `name` may go on, by what `createSecret` can't see:
+   * the account's old rows that have not moved in, and secrets under an
+   * earlier address of the repository. The second answer is the same whatever
+   * the name is (`unconfirmedNote`): it never tells what a hidden address holds.
+   */
+  const createCheck = async (service: PasswordService, account: string, name: string): Promise<"free" | "exists" | "unconfirmed"> => {
+    const vault = options.getAccountVault?.() ?? null;
+    const oldScopes = legacyVaultScopes(repoScopeForRoot(projectRoot));
+    const before = scopes();
+    const refresh = refreshProofs(account, before);
+    const [pulled] = await Promise.all([
+      vault && oldScopes.size ? pullLegacyVault(vault, 0) : true,
+      refresh && within(refresh, FRESH_READ_WAIT_MS),
+    ]);
+    if (!pulled) return "unconfirmed";
+    const keys = refresh ? scopes() : before;
+    if (vault && oldScopes.size) {
+      const own = await listLegacyVault(vault, oldScopes);
+      const proved = await listLegacyVault(vault, keys.read.filter((key) => !oldScopes.has(key)));
+      if (!own || !proved) return "unconfirmed";
+      // A row a newer deletion replaced never moves in (`migrateLegacy`).
+      const deletedAt = own.deletedAt.get(name);
+      if (own.live.some((item) => item.key === name && !(deletedAt && deletedAt > item.updatedAt))) return "exists";
+      if (proved.live.some((item) => item.key === name)) return "exists";
+    }
+    const hidden = hiddenAddresses(keys, account);
+    // No list, and no brain here to read one: this folder's own key only, as every read does.
+    if (hidden ? !hidden.length : !refresh) return "free";
+    // What other computers saved there. A sync that fails refuses the create in `createSecret`.
+    await service.sync();
+    const entries = await service.allSecretEntries();
+    const isHidden = (scope: string | null): boolean =>
+      scope !== null && (hidden ? hidden.includes(scope) : scope.startsWith("repo:") && !keys.read.includes(scope));
+    let holdsSecrets = entries.some((entry) => isHidden(entry.projectScope));
+    if (!holdsSecrets && vault && hidden) {
+      const rows = await listLegacyVault(vault, hidden);
+      if (!rows) return "unconfirmed";
+      holdsSecrets = rows.live.length > 0;
+    }
+    if (!holdsSecrets) return "free";
+    const visible = entries.some((entry) => entry.name === name && (entry.projectScope === null || keys.read.includes(entry.projectScope)));
+    return visible ? "exists" : "unconfirmed";
+  };
+
+  /**
    * `set` with `createOnly`: saves a name the project does not have, under any
-   * address, for every project or in the old store, and never replaces one.
+   * address, for every project or in the old store (its file or the account's
+   * old rows), and never replaces one. What can't be checked is not saved.
    */
   const create = async (args: Partial<ProjectSecretCreateArgs>): Promise<ProjectSecretSummary> => {
     const name = normalizeSecretName(args.name);
@@ -709,6 +803,15 @@ export function createProjectSecretService(projectRoot: string, options: Project
       throw new AdeExpectedError(projectSecretUnconfirmedMessage(name), "environment");
     }
     if (legacy?.some((entry) => entry.name === name)) throw new AdeExpectedError(projectSecretExistsMessage(name), "user");
+    const account = service.accountUserId();
+    if (account) {
+      const answer = await within(createCheck(service, account, name), CREATE_CHECK_WAIT_MS).catch((error: unknown) => {
+        logger?.warn?.("project_secret.create_check_failed", { error: errorMessage(error) });
+        return null;
+      });
+      if (answer === "exists") throw new AdeExpectedError(projectSecretExistsMessage(name), "user");
+      if (answer !== "free" || service.accountUserId() !== account) throw new AdeExpectedError(projectSecretUnconfirmedMessage(name), "network");
+    }
     const keys = scopes();
     await service.createSecret({
       name,

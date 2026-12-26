@@ -1,4 +1,4 @@
-import { Files } from "@phosphor-icons/react";
+import { Clipboard } from "@phosphor-icons/react";
 import type { PrFile } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
 import { githubDirectStateCopy } from "../../../../shared/github/githubDirectStateCopy";
@@ -65,7 +65,7 @@ function PrHeadFileCopyBar({ path, head }: { path: string; head: PrHeadCommit })
           fontFamily: SANS_FONT, fontSize: 11, fontWeight: 600, cursor: "pointer",
         }}
       >
-        <Files size={12} weight="bold" aria-hidden />
+        <Clipboard size={12} weight="bold" aria-hidden />
         Copy file
       </button>
     </div>

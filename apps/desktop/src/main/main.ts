@@ -236,7 +236,7 @@ import {
 } from "./services/analytics/agentTurnProductAnalytics";
 import { createFirstAgentRunReporter } from "./services/account/firstAgentRunReport";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics, captureCopilotSessionRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -2992,7 +2992,7 @@ app.whenReady().then(async () => {
   );
   // Recordings that end with this process; every close, quit and update reads it.
   const desktopRecordings: DesktopRecordings = createDesktopRecordings({
-    hasBrowserRecording: () => builtInBrowserService.hasActiveRecording(),
+    browserRecording: (windowId) => builtInBrowserService.recordingState(windowId),
     hasInProcessRecording: () => hasActiveAppControlRecording(),
   });
   // The Chromium demo engine (renders `.aderaw` captures on any OS). One per
@@ -3117,7 +3117,6 @@ app.whenReady().then(async () => {
         ?? null;
     },
     onEvent: (payload, targetWindow) => {
-      desktopRecordings.noteBrowserEvent(payload, targetWindow && !targetWindow.isDestroyed() ? targetWindow.id : null);
       if (targetWindow && !targetWindow.isDestroyed()) {
         try {
           targetWindow.webContents.send(IPC.builtInBrowserEvent, payload);
@@ -5297,7 +5296,9 @@ app.whenReady().then(async () => {
     // Without the stamped contract no layer can be trusted: full updates only.
     updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: runningShellVersion });
   }
-  const prepareFastLayerRelaunch = async ({ resumeChats, automatic }: { resumeChats: boolean; automatic?: boolean }) => {
+  const prepareFastLayerRelaunch = async ({ resumeChats, automatic, requestedRemotely }: {
+    resumeChats: boolean; automatic?: boolean; requestedRemotely?: boolean;
+  }) => {
     await saveWindowDraftsBeforeQuit(
       [...adeWindows(), ...BrowserWindow.getAllWindows().filter((win) => isQuickPromptWindow(win) || isPopoutWindow(win))],
       (event, meta) => logMachineEvent("warn", event, meta),
@@ -5310,7 +5311,7 @@ app.whenReady().then(async () => {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    holdUpdateForRecording({ explain: !automatic });
+    holdUpdateForRecording({ explain: !automatic && !requestedRemotely });
     // Multi-window + SSH tabs come back after the relaunch (Wave 1).
     persistUpdateWorkspace();
     return resumeChats
@@ -5558,6 +5559,7 @@ app.whenReady().then(async () => {
   const startUpdateInstall = autoUpdateService.quitAndInstall;
   autoUpdateService.quitAndInstall = async (resumeChats, options) => {
     if (!options?.closeAfterInstall && !options?.automaticInstall && !options?.requestedRemotely && desktopRecordings.state()) {
+      updateLogger.info("autoUpdate.prepare_deferred_for_recording", { recording: desktopRecordings.state() });
       explainUpdateHeldForRecording();
       return false;
     }
@@ -7627,6 +7629,11 @@ app.whenReady().then(async () => {
         surface: "api",
         outcome,
         provider,
+      }),
+      onCopilotSessionRecovery: ({ outcome }) => captureCopilotSessionRecoveryAnalytics({
+        analytics: productAnalyticsService,
+        surface: "api",
+        outcome,
       }),
       onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
         analytics: productAnalyticsService,
@@ -12389,7 +12396,8 @@ app.whenReady().then(async () => {
         if (!(await confirmNoRunningLaneDeleteForQuit(ownerWindow))) return false;
         const plannedInstall = reason === "relaunch" ? null : await installOnQuit.plan();
         if (!(await confirmQuitWarning(ownerWindow, reason === "relaunch", plannedInstall))) return false;
-        quitAgreedOverRecordings = true;
+        quitAgreedOverRecordings = desktopRecordings.state() !== null;
+        if (quitAgreedOverRecordings) logMachineEvent("info", "quit.recording_discard_confirmed", { reason });
         // Registered only once the user has agreed, so a cancelled restart
         // cannot turn a later plain quit into a relaunch. app.exit honors it.
         if (reason === "relaunch") app.relaunch();
@@ -12786,7 +12794,6 @@ app.whenReady().then(async () => {
     });
     win.on("closed", () => {
       forgetRendererActivityState(windowWebContentsId);
-      desktopRecordings.forgetWindow(win.id);
       const previousRoot = windowProjectRoots.get(win.id) ?? null;
       windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);

@@ -40,9 +40,12 @@ renderer or iOS.
 ## Gotchas
 
 - **Old chats resume by id.** `copilotSdkSessionId`, or an older chat's
-  `acpSessionId`, is the SDK session id. If Copilot lost the session, DAEX opens
-  a new one and says so; earlier messages stay visible but Copilot cannot see
-  them.
+  `acpSessionId`, is the SDK session id. If Copilot has lost a conversation
+  with earlier messages, DAEX holds the next message while you choose.
+  Read the recap and continue with it, start fresh with only the new message,
+  or cancel to keep the old session and send nothing. The recap fits the most
+  recent visible messages into 12 KB and leaves out tool output and thinking.
+  Unattended runs stop when there is no one to choose.
 - **Background tasks never start user MCP servers** (below); they fail closed.
 - **The CTO's MCP header must be a plain record** (`leaseHeaderRecord`); an
   array made Copilot drop the whole config and the turn silently.

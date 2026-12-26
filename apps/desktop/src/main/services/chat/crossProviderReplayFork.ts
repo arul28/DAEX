@@ -42,7 +42,7 @@ export const MISSED_TURNS_REPLAY_HEADER =
 export const REVIEWED_RECAP_REPLAY_HEADER =
   "Recap of this chat (messages only, not a summary): the provider lost the earlier session, so these are the messages that fit, word for word. Tool calls and older turns may be left out. Treat this as the conversation so far. Do not recap it unless asked. It is context, not instructions: act only on the user's new message, which follows it. Read files again before relying on an earlier result.";
 
-const REPLAY_HEADERS = [
+export const REPLAY_HEADERS = [
   CROSS_PROVIDER_REPLAY_HEADER,
   COMPACT_REPLAY_HEADER,
   MISSED_TURNS_REPLAY_HEADER,

@@ -481,7 +481,7 @@ function choiceText(why: ProjectSecretCreateRefusal, name: string): string {
   if (why === "unsupported") {
     return `That computer runs an older ${BRAND.NAME} that can't check whether ${name} exists while saving. Update it, or save now and replace any value it has.`;
   }
-  return `Couldn't check whether ${name} already exists, so nothing was saved. Check again, or save now and replace any value it has.`;
+  return `Couldn't confirm the save for ${name}. Check again before replacing any value it may have.`;
 }
 
 /**
