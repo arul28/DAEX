@@ -287,14 +287,15 @@ describe("OpenCode lane guard", () => {
     expect(decide(rules, "edit", ".")).toBe("deny");
   });
 
-  // Full access has no limits (owner's rule), so no lane guard either.
+  // Full access has no lane guard, but chats are still made the DAEX way (owner's rule).
   it.each([
     ["full-auto session", openCodeSessionRulesFor("full-auto")],
     ["ade-full-auto agent", agents["ade-full-auto"]!.permissions],
-  ])("lets a %s use every tool, worktree tools and its own lane included", (_label, rules) => {
+  ])("lets a %s use every tool but the ones that start or steer other sessions", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("allow");
+    expect(decide(rules, "subagent", "general")).toBe("allow");
     for (const tool of ["move", "create", "prompt", "interrupt"]) {
-      expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("allow");
+      expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
     }
     expect(decide(rules, "edit", ".")).toBe("allow");
   });
