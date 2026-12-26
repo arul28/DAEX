@@ -48,6 +48,8 @@ export type AccountProjectCredentialKeys = {
   proved: readonly string[];
   /** The project's other addresses on the account's list: never read, written or removed here. */
   unproved: readonly string[];
+  /** The default branch as the account's list has it. */
+  defaultBranch: string | null;
 };
 
 /**
@@ -67,7 +69,12 @@ export function accountProjectCredentialKeys(project: string, accountUserId: str
   // A project keeps its address after GitHub gave that one to another repository, but no longer lists it.
   if (!row || !row.aliases.includes(row.repoKey) || !isSharedRepositoryKey(row.repoKey)) return null;
   const proved = repositoryKeysOnThisComputer(row.repoKey, accountUserId).read;
-  return { accountUserId, proved, unproved: row.aliases.filter((alias) => !proved.includes(alias)) };
+  return {
+    accountUserId,
+    proved,
+    unproved: row.aliases.filter((alias) => !proved.includes(alias)),
+    defaultBranch: row.defaultBranch ?? null,
+  };
 }
 
 export function describeIntegrationCredentialStorage(args: {
@@ -81,7 +88,8 @@ export function describeIntegrationCredentialStorage(args: {
     return {
       storage: "device",
       reason: "no_remote",
-      message: "This project has no Git remote, so this connection stays on this computer.",
+      // Read on this computer, on another one and on a phone: name no "this computer".
+      message: "This project has no Git remote, so this connection stays on one computer.",
     };
   }
   if (!args.signedIn) {
@@ -95,7 +103,7 @@ export function describeIntegrationCredentialStorage(args: {
     return {
       storage: "device",
       reason: "vault_unavailable",
-      message: `${BRAND.NAME}'s account vault isn't reachable here, so this connection stays on this computer for now.`,
+      message: `${BRAND.NAME} can't reach your account there, so this connection stays on one computer for now.`,
     };
   }
   return { storage: "account", reason: null, message: null };

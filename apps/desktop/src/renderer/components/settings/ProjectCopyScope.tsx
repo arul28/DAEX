@@ -15,7 +15,7 @@ import {
   type CopyPick,
 } from "../../state/repositoryScope";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
-import { Banner } from "../ui/notice";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
 import { MachinePicker } from "./ProvidersMachinePicker";
 import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope } from "./SettingsMachineScope";
 import { MachineUnavailableNotice, settingsMachinePageFor, type SettingsMachinePage } from "./SettingsMachinesNav";
@@ -34,6 +34,7 @@ import "./machines/machinesPage.css";
  */
 
 export { useThisComputerCopyPin } from "../../state/repositoryScope";
+export { NoProjectCopyNotice };
 
 /**
  * The pin for a read on the machine a Settings page is about. A pinned page
@@ -190,9 +191,6 @@ export function useProjectCopyPage(scope: string, active = true): ProjectCopyPag
   return { pick, page, choices, thisMachineName };
 }
 
-/** Why a control that a computer does is off while DAEX Cloud answers the page. */
-export const NEEDS_PROJECT_COMPUTER = "Needs a computer with this project online.";
-
 /**
  * The project as the account holds it, as a page scope: DAEX Cloud answers the
  * calls on its pin. For the parts of a project page that need no computer,
@@ -253,25 +251,6 @@ export function ProjectCopyBar({ copy, subject = "settings" }: {
   );
 }
 
-/**
- * What a project page shows when no computer with a copy of the project is
- * online. `what` names what is missing, for a page that still shows the rest.
- */
-export function NoProjectCopyNotice({ what = "These settings" }: { what?: string }) {
-  return (
-    <Banner
-      layout="inline"
-      testId="settings-no-project-copy"
-      model={{
-        id: "settings-no-project-copy",
-        tone: "neutral",
-        title: "No computer with this project is online",
-        detail: `${what} live in a copy of the project. They come back when a computer with a copy connects.`,
-      }}
-    />
-  );
-}
-
 /** The pin a project block calls through: the picked copy, only while its computer is online. */
 export function onlineCopyPin(copy: ProjectCopyPage): OpenProjectBinding | null {
   return copy.page?.online ? copy.page.pin : null;
@@ -293,18 +272,34 @@ export function ProjectCopyUnavailable({ copy }: { copy: ProjectCopyPage }) {
 }
 
 /**
+ * A name for the open project that stays while its computers come and go: its
+ * repository's address. A project with no Git remote is one folder on one
+ * computer, so there it is that copy's key. Null with no project open.
+ */
+export function useOpenProjectKey(): string | null {
+  const tab = useActiveRepositoryTab();
+  const bindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
+  if (tab?.kind === "account") return tab.repoKeys[0] ?? tab.id;
+  return bindingKey ?? tab?.id ?? null;
+}
+
+/**
  * Hands a project page the picked copy as its machine scope. Keyed by the
  * copy, so nothing one copy loaded lingers into, or is saved onto, another.
+ * `project` keys it by the project instead (`useOpenProjectKey`), for a page
+ * whose settings are the project's on every copy.
  */
 export function ProjectCopyScopeProvider({
   page,
+  project,
   children,
 }: {
   page: SettingsMachinePage;
+  project?: string | null;
   children: React.ReactNode;
 }) {
   return (
-    <SettingsMachineScopeProvider key={page.pin?.key ?? page.machineId} scope={page}>
+    <SettingsMachineScopeProvider key={project ?? page.pin?.key ?? page.machineId} scope={page}>
       {children}
     </SettingsMachineScopeProvider>
   );

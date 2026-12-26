@@ -80,8 +80,12 @@ echo $! > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"
 Wait for `ready` in the log, then open `http://localhost:<port>/work` (the port
 is in `.ade/cache/ade-web-vite.port`). Mock
 switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`,
-and `browserMockProjectFlows.ts` for project copies, Publish to GitHub and
-account projects). `mockTheme` applies from the second load.
+`browserMockProjectFlows.ts` for project copies, Publish to GitHub and
+account projects, `browserMockOpenCodeSignIn.ts` and
+`browserMockAntigravitySignIn.ts` for sign-ins, and `browserMockConnectCard.ts`
+for the connect card). `mockCard=<kind>` raises a chat card
+(`browserMockCards.ts`). `mockTheme` and `mockScene` (a bundled picture, or
+`plain`) apply from the second load.
 
 To open straight on one chat, add its id: `/work?sessionId=<id>`. Take the id from
 the snapshot of step 3 (its `sessions`). Without a snapshot, the built-in fallback

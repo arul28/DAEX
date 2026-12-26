@@ -116,12 +116,13 @@ export function SettleOnMergeRow({ lifecycle }: { lifecycle: SessionLifecycle })
 }
 
 export function ReleaseOnSettleRow({ lifecycle }: { lifecycle: SessionLifecycle }) {
+  const { isThisMachine, machineName } = useSettingsMachineScope();
   const label = "Turn off what settled chats used";
   return (
     <ModernRow
       anchor="release-settled-chats"
       title={label}
-      hint="Five minutes after a lane's last chat settles: the simulators, dev servers and screen its chats started. What you started, pinned or are viewing stays on. For every project on this computer."
+      hint={`Five minutes after a lane's last chat settles: the simulators, dev servers and screen its chats started. What you started, pinned or are viewing stays on. For every project on ${isThisMachine ? "this computer" : machineName}.`}
       control={(
         <LifecycleControl
           lifecycle={lifecycle}

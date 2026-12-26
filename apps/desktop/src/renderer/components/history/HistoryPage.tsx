@@ -31,6 +31,7 @@ import {
   useAllMachineLanes,
   useStableBinding,
 } from "../../state/laneMachineRouting";
+import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { pinKey } from "../../state/pinKey";
 import { machineScopedId, type MachineReadLoad } from "../../state/foreignMachineReads";
 import type { HistoryMachineSource } from "./useTimelineStore";
@@ -194,10 +195,8 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
     requestLaneStatusRead(moved ? { maxAgeMs: 0 } : undefined);
   }, [laneMovedToken, requestLaneStatusRead], active, true);
 
-  // Every lane is read through its own machine's pin, the tab's lanes too.
-  // Writes (lane git actions, commit actions) stay with lanes on this tab's
-  // machine: `laneHasWorktree` is false for the others, which is what gates
-  // them. A lane with no routable machine is not read at all.
+  // Every lane is read and changed through its own machine's pin, the tab's
+  // lanes too. A lane with no routable machine is not read at all.
   const laneRouter = useMemo(() => createLaneMachineRouter(allMachineLanes), [allMachineLanes]);
   const focusRoute = focusLaneId ? laneRouter.route(focusLaneId, focusLaneMachineId) : null;
   const liveCommitPin = useStableBinding(focusRoute?.kind === "pinned" ? focusRoute.pin : null);
@@ -691,18 +690,18 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
     return [...byId.values()].sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
   }, [focusLaneMachineId, laneOperations, laneOperationsKey, rawEvents, selectedCommitSha]);
 
-  const focusLane = focusLaneMachineId
-    ? (focusLaneId ? allMachineLanes.lanesByKey.get(foreignLaneKey(focusLaneMachineId, focusLaneId))?.lane ?? null : null)
-    : lanes.find((l) => l.id === focusLaneId) ?? null;
-  const focusLaneHasWorktree = !focusLaneMachineId && Boolean(focusLane?.worktreePath?.trim());
-  const actionLane = actionLaneId === focusLaneId ? focusLane : lanes.find((l) => l.id === actionLaneId) ?? null;
-  const actionLaneHasWorktree = !focusLaneMachineId && Boolean(actionLane?.worktreePath?.trim());
   const machineLanes = useMemo(
     () => (focusLaneMachineId
       ? allMachineLanes.lanes.filter((row) => row.machineId === focusLaneMachineId).map((row) => row.lane)
       : lanes),
     [allMachineLanes.lanes, focusLaneMachineId, lanes],
   );
+  const focusLane = focusLaneMachineId
+    ? (focusLaneId ? allMachineLanes.lanesByKey.get(foreignLaneKey(focusLaneMachineId, focusLaneId))?.lane ?? null : null)
+    : lanes.find((l) => l.id === focusLaneId) ?? null;
+  const focusLaneHasWorktree = Boolean(focusLane?.worktreePath?.trim());
+  const actionLane = actionLaneId === focusLaneId ? focusLane : machineLanes.find((l) => l.id === actionLaneId) ?? null;
+  const actionLaneHasWorktree = Boolean(actionLane?.worktreePath?.trim());
 
   const laneData = useMemo(
     () =>
@@ -750,7 +749,7 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
         key={pinKey(commitPin)}
         laneId={focusLaneReadable ? focusLaneId : null}
         pin={commitPin}
-        remoteMachineName={focusRemoteMachineName}
+        laneMachineId={focusLaneMachineId}
         laneName={focusLane ? laneDisplayName(focusLane) : null}
         laneHasWorktree={focusLaneHasWorktree}
         lanes={machineLanes}
@@ -834,7 +833,6 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
         <CommitDetailPanel
           laneId={focusLaneReadable ? actionLaneId : null}
           pin={commitPin}
-          remoteMachineName={focusRemoteMachineName}
           laneMachineId={focusLaneMachineId}
           laneHasWorktree={actionLaneHasWorktree}
           commit={selectedCommit}
@@ -868,7 +866,11 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
       <TimelineToolbar
         commitListControls={!diffTarget}
         lanePin={commitPin}
-        onCommitGitActionComplete={() => setCommitRefreshToken((value) => value + 1)}
+        onCommitGitActionComplete={() => {
+          setCommitRefreshToken((value) => value + 1);
+          // The tab's own lanes are re-measured by the token above.
+          if (focusLaneMachineId) requestCrossMachineLanesForMachine(focusLaneMachineId);
+        }}
       />
       {surface === "commits" && diffTarget && focusLaneReadable && actionLaneId ? (
         <CommitChangesPage

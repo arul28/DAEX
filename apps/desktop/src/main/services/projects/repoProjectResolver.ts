@@ -1,4 +1,4 @@
-import { sameProvedRepositoryHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { provedRepositoryKeysHere, sameProvedRepositoryHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -18,6 +18,8 @@ import type {
   RecentProjectSummary,
   RemoteRuntimeConnectionStatus,
 } from "../../../shared/types";
+
+export { provedRepositoryKeysHere };
 
 type OriginCacheEntry = {
   configPath: string;

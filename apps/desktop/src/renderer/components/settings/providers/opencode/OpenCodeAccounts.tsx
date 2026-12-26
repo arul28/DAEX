@@ -1,39 +1,39 @@
 /**
- * Settings → Providers → an OpenCode provider → Accounts.
+ * Settings, Providers, a provider inside OpenCode: its accounts.
  *
  * OpenCode keeps several logins per provider and uses one of them, the one in
- * use, for every chat on the machine. This shows that set for the machine the
- * Settings page is on: which login is in use, a one-click switch to another,
- * rename and sign out, and how to add one more — a browser sign-in, or a cloud
- * login that rides on the machine's own gcloud or AWS login.
+ * use, for every chat on the computer. This shows that set for the computer
+ * the Settings page is on: which login is in use, a one-click switch to
+ * another, rename and sign out, and a cloud login that rides on the computer's
+ * own gcloud or AWS login.
  *
- * A cloud login is saved to the ADE account, so each of the user's machines
- * sets it up; whether that machine actually has the gcloud or AWS login behind
- * it is the machine's own answer, shown on the row with the command that fixes
- * it.
+ * A cloud login is saved to the account, so each of the person's computers
+ * sets it up; whether one has the gcloud or AWS login behind it is its own
+ * answer, shown on the row with the command that fixes it.
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowsClockwise,
   CloudCheck,
   Copy,
-  Globe,
+  Key,
   PencilSimple,
   Plus,
   SignOut,
+  UserCircle,
+  WarningCircle,
 } from "@phosphor-icons/react";
-import type {
-  OpenCodeAccount,
-  OpenCodeCloudConnectResult,
-  OpenCodeProviderAuthMethod,
-  OpenCodeProviderAuthPrompt,
-} from "../../../../../shared/types/config";
+import type { OpenCodeAccount, OpenCodeProviderAuthMethod } from "../../../../../shared/types/config";
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import { Dialog, confirmDialog, promptDialog } from "../../../ui/dialog";
+import { confirmDialog, promptDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { showToast } from "../../../app/toast/toastStore";
 import { copyTextToClipboard } from "../../../../lib/launchPromptClipboard";
-import { useOpenCodeHostSignIn } from "./openCodeHostSignIn";
+import { isImeComposing } from "../../../../lib/imeComposition";
+import { OpenCodePromptFields, promptDefaults, promptsMissing, visiblePrompts } from "./OpenCodePromptFields";
+import { cloudMethodName } from "./openCodeMethods";
+import "../signInSheet.css";
+import "../signInMethods.css";
 import "./openCodeAccounts.css";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
@@ -41,19 +41,10 @@ import { BRAND } from "../../../../../shared/brand";
 /** Labels OpenCode gives a login when nobody named it; they say nothing about which login it is. */
 const GENERIC_LABELS = new Set(["oauth", "api key", "manually enter api key", "credential"]);
 
-const CLOUD_METHOD_NAMES: Record<string, string> = {
-  "google-adc": "Google Cloud login",
-  "aws-profile": "AWS profile",
-};
-
-function cloudMethodName(methodId: string): string {
-  return CLOUD_METHOD_NAMES[methodId] ?? "Cloud login";
-}
-
-/** What a login is, in words: "Subscription", "API key", "Google Cloud login · my-project · global". */
+/** What a login is, in words: "Subscription", "API key", "Google Cloud login, my-project, global". */
 export function openCodeAccountDetail(account: OpenCodeAccount): string {
   if (account.cloud) {
-    return [cloudMethodName(account.cloud.methodId), ...Object.values(account.cloud.details)].join(" · ");
+    return [cloudMethodName(account.cloud.methodId), ...Object.values(account.cloud.details)].join(", ");
   }
   if (account.kind === "subscription") return "Subscription";
   if (account.kind === "api_key") return "API key";
@@ -127,17 +118,17 @@ function ReadinessLine({ account, machineName }: { account: OpenCodeAccount; mac
   if (!readiness || readiness.state === "unknown") return null;
   if (readiness.state === "ready") {
     return (
-      <div className="ade-oc-acct-readiness" title={readiness.detail}>
+      <div className="ade-ways-line ade-oc-acct-readiness" title={readiness.detail}>
         <span className="kit-dot" data-state="ok" aria-hidden />
         <span>Ready on {machineName}</span>
       </div>
     );
   }
   return (
-    <div className="ade-oc-acct-readiness" data-state="warn">
+    <div className="ade-ways-line ade-oc-acct-readiness" data-state="warn">
       <span className="kit-dot" data-state="warn" aria-hidden />
-      <span>{readiness.detail.replace("this computer", machineName)} Run</span>
-      <code className="ade-oc-acct-command">{readiness.command}</code>
+      <span>{readiness.detail.replace(/this computer/iu, (words) => (words.startsWith("T") ? machineName.replace(/^./u, (first) => first.toUpperCase()) : machineName))} Run</span>
+      <code>{readiness.command}</code>
       <button
         type="button"
         className="kit-icon-btn ade-oc-acct-copy"
@@ -174,26 +165,26 @@ function AccountRow({
 }) {
   const name = openCodeAccountName(account, providerName);
   return (
-    <li className="ade-oc-acct-row" data-active={account.active ? "true" : undefined}>
-      <span className="ade-oc-acct-icon" aria-hidden>
-        {account.cloud ? <CloudCheck size={14} /> : <Globe size={14} />}
+    <li className="ade-ways-row ade-oc-acct-row">
+      <span className="ade-ways-well" data-tone={account.active ? "ok" : "plain"} aria-hidden>
+        {account.cloud ? <CloudCheck size={17} /> : account.kind === "api_key" ? <Key size={17} /> : <UserCircle size={18} />}
       </span>
-      <div className="ade-oc-acct-main">
-        <div className="ade-oc-acct-name" title={name}>{name}</div>
-        <div className="ade-oc-acct-detail">
+      <div className="ade-ways-text">
+        <div className="ade-ways-name">
+          <span className="ade-oc-acct-name" title={name} data-streamer-private="">{name}</span>
+          {account.active ? <span className="ade-ways-tag">In use</span> : null}
+        </div>
+        <div className="ade-ways-line">
           {openCodeAccountDetail(account)}
-          {account.cloud?.synced ? <span className="ade-oc-acct-sync"> · On all your computers</span> : null}
+          {account.cloud?.synced ? ". On all your computers." : null}
         </div>
         <ReadinessLine account={account} machineName={machineName} />
       </div>
       <div className="ade-oc-acct-actions">
-        {account.active ? (
-          <span className="kit-tag" data-tone="ok">In use</span>
-        ) : (
+        {account.active ? null : (
           <button
             type="button"
-            className="kit-btn kit-btn-ghost"
-            data-size="sm"
+            className="ade-sis-button ade-oc-acct-use"
             disabled={busy}
             aria-label={`Use ${name}`}
             onClick={() => onActivate(account)}
@@ -209,7 +200,7 @@ function AccountRow({
           title="Rename"
           onClick={() => onRename(account)}
         >
-          <PencilSimple size={13} />
+          <PencilSimple size={14} />
         </button>
         <button
           type="button"
@@ -219,7 +210,7 @@ function AccountRow({
           title="Sign out"
           onClick={() => onRemove(account)}
         >
-          <SignOut size={13} />
+          <SignOut size={14} />
         </button>
       </div>
     </li>
@@ -227,8 +218,9 @@ function AccountRow({
 }
 
 /**
- * The accounts list with its add button. Renders nothing until the machine
- * has a login for the provider: the dialog's sign-in section covers that case.
+ * The accounts list and its "Add account". Renders nothing
+ * until the computer has a login for the provider: the sheet's ways to sign in
+ * cover that case.
  */
 export function OpenCodeAccountsSection({
   providerId,
@@ -251,7 +243,8 @@ export function OpenCodeAccountsSection({
   loading: boolean;
   error: string | null;
   reload: () => Promise<void>;
-  onAddAccount: () => void;
+  /** Null when this computer has no way to add one more. */
+  onAddAccount: (() => void) | null;
   /** After a switch, rename or sign-out, so the page re-reads provider status. */
   onChanged: () => void;
 }) {
@@ -331,12 +324,14 @@ export function OpenCodeAccountsSection({
   return (
     <section className="ade-oc-acct" aria-label={`${providerName} accounts`}>
       <header className="ade-oc-acct-head">
-        <span className="kit-eyebrow">Accounts</span>
-        {accounts.length ? <span className="kit-num ade-oc-acct-count">{accounts.length}</span> : null}
-        {loading ? <ArrowsClockwise size={11} className="animate-spin motion-reduce:animate-none ade-oc-acct-spin" aria-label="Refreshing" /> : null}
-        <button type="button" className="kit-btn" data-size="sm" onClick={onAddAccount} style={{ marginLeft: "auto" }}>
-          <Plus size={11} weight="bold" /> Add account
-        </button>
+        <h3 className="ade-oc-label">Accounts</h3>
+        <span className="ade-oc-acct-count">{accounts.length}</span>
+        {loading ? <ArrowsClockwise size={12} className="animate-spin motion-reduce:animate-none ade-oc-acct-spin" aria-label="Refreshing" /> : null}
+        {onAddAccount ? (
+          <button type="button" className="ade-sis-button ade-oc-add" onClick={onAddAccount}>
+            <Plus size={12} weight="bold" aria-hidden /> Add account
+          </button>
+        ) : null}
       </header>
       {shownError ? (
         <Banner
@@ -349,82 +344,72 @@ export function OpenCodeAccountsSection({
           }}
         />
       ) : null}
-      {accounts.length ? (
-        <ul className="ade-oc-acct-list">
-          {accounts.map((account) => (
-            <AccountRow
-              key={account.id}
-              account={account}
-              providerName={providerName}
-              machineName={machineName}
-              busy={busyId !== null}
-              onActivate={activate}
-              onRename={rename}
-              onRemove={remove}
-            />
-          ))}
-        </ul>
-      ) : null}
-      {accounts.length > 1 ? (
-        <div className="ade-oc-acct-hint">Every chat on {machineName} uses the account in use.</div>
-      ) : null}
+      <ul className="ade-ways-list">
+        {accounts.map((account) => (
+          <AccountRow
+            key={account.id}
+            account={account}
+            providerName={providerName}
+            machineName={machineName}
+            busy={busyId !== null}
+            onActivate={activate}
+            onRename={rename}
+            onRemove={remove}
+          />
+        ))}
+      </ul>
+      {accounts.length > 1 ? <span className="ade-sif-hint">Every chat on {machineName} uses the one marked In use.</span> : null}
     </section>
   );
 }
 
-function promptVisible(prompt: OpenCodeProviderAuthPrompt, inputs: Record<string, string>): boolean {
-  if (!prompt.when) return true;
-  const current = inputs[prompt.when.key] ?? "";
-  return prompt.when.op === "eq" ? current === prompt.when.value : current !== prompt.when.value;
-}
-
-function CloudLoginForm({
+/** A cloud login being set up: OpenCode's questions, a name, and the save. */
+export function useOpenCodeCloudLogin({
   providerId,
   providerName,
-  method,
-  methodIndex,
+  methods,
   pin,
-  onBack,
   onAdded,
 }: {
   providerId: string;
   providerName: string;
-  method: OpenCodeProviderAuthMethod;
-  methodIndex: number;
+  /** The provider's full method list; indexes are OpenCode's. */
+  methods: readonly OpenCodeProviderAuthMethod[];
   pin: OpenProjectBinding | null;
-  onBack: (() => void) | null;
-  onAdded: (result: OpenCodeCloudConnectResult) => void;
+  onAdded: () => void;
 }) {
-  const prompts = method.prompts ?? [];
-  const [inputs, setInputs] = useState<Record<string, string>>(() =>
-    Object.fromEntries(prompts.map((prompt) => [
-      prompt.key,
-      prompt.defaultValue ?? (prompt.type === "select" ? prompt.options?.[0]?.value ?? "" : ""),
-    ])),
-  );
-  const [label, setLabel] = useState("");
+  const [index, setIndex] = useState<number | null>(null);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const visible = prompts.filter((prompt) => promptVisible(prompt, inputs));
-  const missing = visible.some((prompt) => prompt.required && !inputs[prompt.key]?.trim());
+  const method = index === null ? null : methods[index] ?? null;
+  const prompts = method?.prompts ?? [];
+  const canSubmit = method !== null && !busy && !promptsMissing(prompts, answers);
+
+  const open = (next: number) => {
+    setIndex(next);
+    setAnswers(promptDefaults(methods[next]?.prompts ?? []));
+    setName("");
+    setError(null);
+  };
 
   const submit = async () => {
-    if (missing || busy) return;
+    if (!canSubmit || index === null) return;
     setBusy(true);
     setError(null);
     try {
-      const answers = Object.fromEntries(visible.map((prompt) => [prompt.key, inputs[prompt.key]?.trim() ?? ""]));
       const result = await window.ade.ai.opencodeCloudConnect({
         providerId,
-        methodIndex,
-        inputs: answers,
-        ...(label.trim() ? { label: label.trim() } : {}),
+        methodIndex: index,
+        inputs: Object.fromEntries(visiblePrompts(prompts, answers).map((prompt) => [prompt.key, answers[prompt.key]?.trim() ?? ""])),
+        ...(name.trim() ? { label: name.trim() } : {}),
       }, pin);
       if (!result.ok) {
         setError(result.error ?? `OpenCode could not add the ${providerName} login.`);
         return;
       }
-      onAdded(result);
+      onAdded();
     } catch (err) {
       setError(plainErrorText(err, `${BRAND.NAME} couldn't add that login.`));
     } finally {
@@ -432,167 +417,59 @@ function CloudLoginForm({
     }
   };
 
-  return (
-    <form
-      className="ade-oc-cloud-form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void submit();
-      }}
-    >
-      {error ? <Banner layout="inline" model={{ id: "opencode-cloud-error", tone: "error", title: error }} /> : null}
-      {visible.map((prompt) => {
-        const id = `opencode-cloud-${providerId}-${prompt.key}`;
-        const listId = `${id}-options`;
-        return (
-          <label key={prompt.key} className="ade-oc-cloud-field" htmlFor={id}>
-            <span className="ade-oc-cloud-label">{prompt.message}</span>
-            {prompt.type === "select" ? (
-              <select
-                id={id}
-                className="kit-input"
-                value={inputs[prompt.key] ?? ""}
-                onChange={(event) => setInputs((prev) => ({ ...prev, [prompt.key]: event.target.value }))}
-              >
-                {(prompt.options ?? []).map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
-            ) : (
-              <>
-                <input
-                  id={id}
-                  className="kit-input"
-                  value={inputs[prompt.key] ?? ""}
-                  placeholder={prompt.placeholder}
-                  list={prompt.options?.length ? listId : undefined}
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(event) => setInputs((prev) => ({ ...prev, [prompt.key]: event.target.value }))}
-                />
-                {prompt.options?.length ? (
-                  <datalist id={listId}>
-                    {prompt.options.map((option) => (
-                      <option key={option.value} value={option.value}>{option.label}</option>
-                    ))}
-                  </datalist>
-                ) : null}
-              </>
-            )}
-            {prompt.description ? <span className="ade-oc-cloud-hint">{prompt.description}</span> : null}
-          </label>
-        );
-      })}
-      <label className="ade-oc-cloud-field" htmlFor={`opencode-cloud-${providerId}-label`}>
-        <span className="ade-oc-cloud-label">Name <span className="ade-oc-cloud-optional">optional</span></span>
-        <input
-          id={`opencode-cloud-${providerId}-label`}
-          className="kit-input"
-          value={label}
-          maxLength={80}
-          placeholder={visible[0] ? inputs[visible[0].key] || method.label : method.label}
-          onChange={(event) => setLabel(event.target.value)}
-        />
-      </label>
-      <div className="ade-oc-cloud-note">
-        <CloudCheck size={13} aria-hidden />
-        Saved to your {BRAND.NAME} account. Each of your computers uses its own {cloudMethodName(method.methodId ?? "")}.
-      </div>
-      <div className="ade-oc-cloud-actions">
-        {onBack ? (
-          <button type="button" className="kit-btn kit-btn-ghost" onClick={onBack} disabled={busy}>Back</button>
-        ) : null}
-        <button type="submit" className="kit-btn kit-btn-primary" disabled={missing || busy}>
-          {busy ? "Adding…" : "Add login"}
-        </button>
-      </div>
-    </form>
-  );
+  return {
+    method,
+    prompts,
+    answers,
+    answer: (key: string, value: string) => setAnswers((prev) => ({ ...prev, [key]: value })),
+    name,
+    setName,
+    busy,
+    error,
+    canSubmit,
+    open,
+    submit: () => void submit(),
+  };
 }
 
-/**
- * Add another login: pick a way in (a browser sign-in or a cloud login), then
- * either hand off to the browser sign-in dialog or fill the cloud login's form
- * here. With one way in, the picker is skipped.
- */
-export function OpenCodeAddAccountDialog({
-  providerId,
-  providerName,
-  methods,
-  pin,
-  onClose,
-  onStartOAuth,
-  onAdded,
-}: {
-  providerId: string;
-  providerName: string;
-  /** The provider's full method list; indexes are the backend's. */
-  methods: OpenCodeProviderAuthMethod[];
-  pin: OpenProjectBinding | null;
-  onClose: () => void;
-  onStartOAuth: (methodIndex: number) => void;
-  onAdded: (result: OpenCodeCloudConnectResult) => void;
+export function OpenCodeCloudLoginForm({ login, machineName }: {
+  login: ReturnType<typeof useOpenCodeCloudLogin>;
+  /** The computer inside a sentence. */
+  machineName: string;
 }) {
-  const choices = useMemo(
-    () => methods
-      .map((method, index) => ({ method, index }))
-      .filter((entry) => entry.method.type === "oauth" || entry.method.type === "cloud"),
-    [methods],
-  );
-  const hostSignIn = useOpenCodeHostSignIn(providerId, methods);
-  const onlyCloud = choices.length === 1 && choices[0]!.method.type === "cloud" ? choices[0]! : null;
-  const [cloudChoice, setCloudChoice] = useState<{ method: OpenCodeProviderAuthMethod; index: number } | null>(onlyCloud);
-
+  const kind = cloudMethodName(login.method?.methodId);
   return (
-    <Dialog
-      open
-      onOpenChange={(next) => {
-        if (!next) onClose();
+    <form
+      className="ade-sif"
+      onSubmit={(event) => {
+        event.preventDefault();
+        login.submit();
       }}
-      title={cloudChoice ? cloudMethodName(cloudChoice.method.methodId ?? "") : "Add an account"}
-      description={cloudChoice
-        ? `${providerName} · uses a login the computer already has. No key is stored.`
-        : `${providerName} · OpenCode uses one account at a time.`}
-      width={420}
+      onKeyDown={(event) => {
+        // Enter that ends an IME word is not a submit.
+        if (event.key === "Enter" && isImeComposing(event)) event.preventDefault();
+      }}
     >
-      {cloudChoice ? (
-        <CloudLoginForm
-          providerId={providerId}
-          providerName={providerName}
-          method={cloudChoice.method}
-          methodIndex={cloudChoice.index}
-          pin={pin}
-          onBack={onlyCloud ? null : () => setCloudChoice(null)}
-          onAdded={onAdded}
+      <p className="ade-oc-intro">
+        {`OpenCode uses the ${kind} already on ${machineName}, and ${BRAND.NAME} stores no key. These answers are saved to your account, for all your computers.`}
+      </p>
+      <OpenCodePromptFields prompts={login.prompts} answers={login.answers} disabled={login.busy} onAnswer={login.answer} />
+      <label className="ade-sif-field">
+        <span className="ade-sif-label">Name<span className="ade-sif-optional">optional</span></span>
+        <input
+          className="ade-sif-input"
+          value={login.name}
+          maxLength={80}
+          disabled={login.busy}
+          autoComplete="off"
+          placeholder={(login.prompts[0] && login.answers[login.prompts[0].key]) || kind}
+          onChange={(event) => login.setName(event.target.value)}
         />
-      ) : (
-        <ul className="ade-oc-add-list">
-          {choices.map(({ method, index }) => (
-            <li key={index}>
-              <button
-                type="button"
-                className="kit-row ade-oc-add-row"
-                disabled={hostSignIn.isBlocked(method)}
-                onClick={() => (method.type === "cloud" ? setCloudChoice({ method, index }) : onStartOAuth(index))}
-              >
-                <span className="ade-oc-acct-icon" aria-hidden>
-                  {method.type === "cloud" ? <CloudCheck size={14} /> : <Globe size={14} />}
-                </span>
-                <span className="ade-oc-add-text">
-                  <span className="ade-oc-add-title">{method.label}</span>
-                  <span className="ade-oc-add-sub">
-                    {method.type === "cloud"
-                      ? "Uses the computer's own cloud login"
-                      : hostSignIn.isBlocked(method)
-                        ? `Needs a browser on ${hostSignIn.browserOn}`
-                        : "Sign in through your browser"}
-                  </span>
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Dialog>
+      </label>
+      {login.error ? (
+        <div className="ade-sif-error" role="alert"><WarningCircle size={14} weight="fill" aria-hidden />{login.error}</div>
+      ) : null}
+      <button type="submit" className="ade-sis-sr-only" tabIndex={-1} aria-hidden disabled={!login.canSubmit}>Add login</button>
+    </form>
   );
 }

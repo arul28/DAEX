@@ -75,6 +75,30 @@ describe("createJiraService credential changes", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it("the newest connect or disconnect wins, also when an earlier check answers after it", async () => {
+    const credentials = createJiraCredentialService({ credentialStore: new MemoryCredentialStore() });
+    const oldCheck = deferred<Response>();
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Headers(init?.headers).get("Authorization") === authorization(oldCredentials)
+        ? (await oldCheck.promise).clone()
+        : response(myself("new-account", "New account")));
+    const service = createJiraService({ credentials, fetchImpl });
+
+    const beforeConnect = service.connect(oldCredentials);
+    await service.connect(newCredentials);
+    const newest = service.connect(oldCredentials);
+    oldCheck.resolve(response(myself("old-account", "Old account")));
+    await expect(beforeConnect).rejects.toThrow("later change stays");
+    // This one was asked for last, so it replaces the new account.
+    await expect(newest).resolves.toMatchObject({ connected: true, email: oldCredentials.email });
+
+    const late = service.connect(newCredentials);
+    expect(service.disconnect()).toMatchObject({ connected: false });
+    await expect(late).rejects.toThrow("later change stays");
+    expect(credentials.getCredentials()).toBeNull();
+    await expect(service.getConnectionStatus()).resolves.toMatchObject({ connected: false });
+  });
+
   it("ignores an old credential probe that resolves after a new account connects", async () => {
     const store = new MemoryCredentialStore();
     const credentials = createJiraCredentialService({ credentialStore: store });

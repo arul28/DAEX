@@ -649,7 +649,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
                 id: "jira-create-not-connected",
                 tone: "warning",
                 title: "Jira is not connected",
-                detail: jiraConnection.status?.error?.message ?? "Connect Jira on this machine before creating issues.",
+                detail: jiraConnection.status?.error?.message ?? "Connect Jira before creating issues.",
                 actions: [
                   { label: "Jira settings", onClick: () => { window.location.hash = `#${settingsRouteFor("integrations.jira")}`; } },
                   { label: "Retry", onClick: () => { void jiraConnection.refresh(); } },

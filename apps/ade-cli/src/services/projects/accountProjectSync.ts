@@ -382,7 +382,19 @@ function lookupDue(entry: RepoLookupEntry | undefined, now: number): boolean {
   return !entry || entry.nextAt <= now;
 }
 
-function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRepoLookupResult, now: number): RepoLookupEntry {
+/** The live account project with a GitHub id that lists this address, or null. */
+function projectNaming(projects: Record<string, AccountProjectView>, repoKey: string): AccountProjectView | null {
+  return Object.values(projects).find((row) => row.repoId != null && row.removedAt === null && row.mergedInto === null
+    && (row.repoKey === repoKey || row.aliases.includes(repoKey))) ?? null;
+}
+
+/**
+ * `onAccount`: the account lists a repository with a GitHub id at this
+ * address, so "not found" most likely means that this computer can't read it
+ * yet (its GitHub sign-in is still on the way). It is asked again soon, less
+ * and less often, not a day later.
+ */
+function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRepoLookupResult, now: number, onAccount = false): RepoLookupEntry {
   switch (result.kind) {
     case "found":
       return {
@@ -396,10 +408,13 @@ function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRe
         failures: 0,
         nextAt: now + LOOKUP_REFRESH_MS,
       };
-    case "not_found":
+    case "not_found": {
       // Keep an id found before: a repository that turned private for this
       // credential is still the same repository.
-      return { ...previous, status: previous?.repoId ? "found" : "not_found", checkedAt: now, failures: 0, nextAt: now + LOOKUP_NOT_FOUND_RETRY_MS };
+      const failures = onAccount && !previous?.repoId ? (previous?.failures ?? 0) + 1 : 0;
+      const wait = failures > 0 ? backoff(LOOKUP_BACKOFF_BASE_MS, LOOKUP_NOT_FOUND_RETRY_MS, failures) : LOOKUP_NOT_FOUND_RETRY_MS;
+      return { ...previous, status: previous?.repoId ? "found" : "not_found", checkedAt: now, failures, nextAt: now + wait };
+    }
     case "unsupported":
       return { status: "unsupported", checkedAt: now, failures: 0, nextAt: now + LOOKUP_UNSUPPORTED_RETRY_MS };
     case "unavailable": {
@@ -746,6 +761,15 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         if (identity?.repoKey === alias) proofKeys.set(alias, identity);
       }
     }
+    // A checkout still on the DAEX address of a published project (its origin
+    // could not be moved) needs GitHub's id at the current address, or it
+    // never reads what the other computers save there (`repositoryKeys`).
+    for (const candidate of candidates) {
+      if (candidate.identity.kind !== "daex") continue;
+      const project = projectNaming(state.projects, candidate.identity.repoKey);
+      const identity = project ? githubRepoIdentityFromOrigin(`https://${project.repoKey.slice("repo:".length)}`) : null;
+      if (identity && identity.repoKey === project?.repoKey) proofKeys.set(identity.repoKey, identity);
+    }
     const candidateKeys = new Set([...githubCandidates.map((candidate) => candidate.identity.repoKey), ...proofKeys.keys()]);
     for (const [repoKey, entry] of Object.entries(state.repoLookups)) {
       if (!candidateKeys.has(repoKey) && entry.nextAt <= at) state.repoLookups[repoKey] = { ...entry, nextAt: at + LOOKUP_NOT_FOUND_RETRY_MS };
@@ -764,7 +788,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     for (let index = 0; index < due.length; index += LOOKUP_CONCURRENCY) {
       await Promise.all(due.slice(index, index + LOOKUP_CONCURRENCY).map(async (identity) => {
         const result = await lookUp(identity);
-        const next = nextLookupEntry(state.repoLookups[identity.repoKey], result, now());
+        const onAccount = projectNaming(state.projects, identity.repoKey) !== null;
+        const next = nextLookupEntry(state.repoLookups[identity.repoKey], result, now(), onAccount);
         // An old address is asked again when its found answer goes stale.
         if (oldAddresses.has(identity.repoKey) && result.kind === "found") next.nextAt = Math.min(next.nextAt, next.checkedAt + ACCOUNT_PROJECT_FRESH_PROOF_MS);
         state.repoLookups[identity.repoKey] = next;
@@ -831,10 +856,10 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
 
   /**
    * Moves the checkouts of projects that were published on another computer
-   * from their DAEX address to GitHub. Returns the addresses they moved to.
+   * from their DAEX address to GitHub. Returns whether one moved.
    */
-  const migrateOrigins = async (candidates: Candidate[], state: AccountProjectSyncState, userId: string): Promise<GithubRepoIdentity[]> => {
-    const moved = new Map<string, GithubRepoIdentity>();
+  const migrateOrigins = async (candidates: Candidate[], state: AccountProjectSyncState, userId: string): Promise<boolean> => {
+    let moved = false;
     for (const candidate of candidates) {
       if (candidate.identity.kind !== "daex") continue;
       if (stopped || options.getAccountUserId() !== userId) break;
@@ -845,24 +870,33 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
       options.registry.invalidateOriginCache?.(candidate.record.rootPath);
       candidate.record = { ...candidate.record, gitOriginUrl: migrated.url };
       candidate.identity = { kind: "github", ...migrated.identity };
-      delete state.repoLookups[migrated.identity.repoKey];
-      moved.set(migrated.identity.repoKey, migrated.identity);
+      // An answer from before the move is asked again, except this project's own id.
+      const id = projectNaming(state.projects, migrated.identity.repoKey)?.repoId;
+      if (state.repoLookups[migrated.identity.repoKey]?.repoId !== id) delete state.repoLookups[migrated.identity.repoKey];
+      moved = true;
     }
-    if (moved.size > 0) options.onOriginMigrated?.();
-    return [...moved.values()];
+    if (moved) options.onOriginMigrated?.();
+    return moved;
   };
 
   /**
-   * Asks GitHub at once for the addresses that checkouts just moved to: until
-   * this computer has the repository's id, it can't read what the account
-   * keeps under the DAEX address (`repositoryKeys`). Only a found answer is
-   * kept. A cloud computer can still be reading the account's GitHub sign-in
-   * (`onOriginMigrated`), and a private repository is not found without it, so
-   * the next heartbeat asks again. Returns whether one was found.
+   * Asks GitHub at once for the checkouts here whose address the account lists
+   * and whose id this computer lacks: a checkout that just moved from its DAEX
+   * address, by this brain or by the app or the Publish that ran here. Until
+   * then it can't read what the account keeps under the DAEX address
+   * (`repositoryKeys`). Only a found answer is kept. A cloud computer can
+   * still be reading the account's GitHub sign-in (`onOriginMigrated`), and a
+   * private repository is not found without it, so the next heartbeat asks
+   * again. Returns whether one was found.
    */
-  const lookUpMoved = async (moved: GithubRepoIdentity[], state: AccountProjectSyncState): Promise<boolean> => {
+  const lookUpUnproved = async (candidates: Candidate[], state: AccountProjectSyncState): Promise<boolean> => {
     let found = 0;
-    const asked = moved.slice(0, LOOKUPS_PER_RUN);
+    const unproved = new Map<string, GithubRepoIdentity>();
+    for (const { identity } of candidates) {
+      if (identity.kind !== "github" || !lookupDue(state.repoLookups[identity.repoKey], now())) continue;
+      if (!state.repoLookups[identity.repoKey]?.repoId && projectNaming(state.projects, identity.repoKey)) unproved.set(identity.repoKey, identity);
+    }
+    const asked = [...unproved.values()].slice(0, LOOKUPS_PER_RUN);
     for (let index = 0; index < asked.length; index += LOOKUP_CONCURRENCY) {
       await Promise.all(asked.slice(index, index + LOOKUP_CONCURRENCY).map(async (identity) => {
         const result = await lookUp(identity);
@@ -871,7 +905,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         found += 1;
       }));
     }
-    if (asked.length > 0) logger.info?.("account_projects.moved_repo_lookups", { count: asked.length, found });
+    if (asked.length > 0) logger.info?.("account_projects.unproved_repo_lookups", { count: asked.length, found });
     return found > 0;
   };
 
@@ -900,13 +934,14 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         if (!await pull(latest, state)) throw new Error("Project refresh failed");
         if (stopped || options.getAccountUserId() !== userId) return;
         // Now, not at the next heartbeat: until then a push here goes to the frozen DAEX copy.
-        const moved = await migrateOrigins(await eligibleCandidates(latest.machineKey, userId), state, userId);
+        const candidates = await eligibleCandidates(latest.machineKey, userId);
+        await migrateOrigins(candidates, state, userId);
         if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
         writeState(options.adeDir, state);
         lastGate = null;
         options.onListChanged?.();
         // After the list is saved: a slow GitHub must not hold it back.
-        if (!await lookUpMoved(moved, state)) return;
+        if (!await lookUpUnproved(candidates, state)) return;
         if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
         writeState(options.adeDir, state);
         options.onListChanged?.();
@@ -956,7 +991,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     if (options.getAccountUserId() !== userId) return;
 
     const candidates = await eligibleCandidates(event.machineKey, userId);
-    if ((await migrateOrigins(candidates, state, userId)).length > 0) dirty = true;
+    if (await migrateOrigins(candidates, state, userId)) dirty = true;
     if (stopped || options.getAccountUserId() !== userId) return;
     const lookupsBefore = JSON.stringify(state.repoLookups);
     await runLookups(candidates, state, state.firstFill ? LOOKUPS_PER_RUN : LOOKUPS_PER_FIRST_FILL);

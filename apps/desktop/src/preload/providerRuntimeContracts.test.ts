@@ -165,49 +165,36 @@ describe("preload provider runtime contracts", () => {
     expect(invoke).not.toHaveBeenCalledWith(IPC.localRuntimeCallAction, expect.anything());
   });
 
-  it("takes a Linear sign-in's callback here only for a project on another machine", async () => {
+  it("sends every sign-in call to the pinned machine as its runtime action, where main takes the callback", async () => {
     const localBinding = { kind: "local", key: "local:/repo", rootPath: "/repo", displayName: "repo" } as const;
-    const session = { sessionId: "oauth-1", authUrl: "https://linear.app/oauth", redirectUri: "" };
-    const invoke = vi.fn(async (channel: string, payload?: any): Promise<unknown> => {
+    const invoke = vi.fn(async (channel: string, _payload?: any): Promise<unknown> => {
       if (channel === IPC.appGetWindowSession) return { binding: localBinding };
       if (channel === IPC.remoteRuntimeGetConnectionSnapshot) return { updatedAt: 1, connections: [] };
-      if (channel === IPC.remoteRuntimeStartLinearSignIn) return session;
-      if (channel === IPC.remoteRuntimeEndLinearSignIn) return undefined;
-      const action = payload?.request?.action;
-      if (channel === IPC.remoteRuntimeCallAction && action === "cancelSession") throw new Error("Unsupported action.");
-      if (channel === IPC.remoteRuntimeCallAction || channel === IPC.localRuntimeCallAction) {
-        return { result: action.startsWith("start") ? session : { status: action === "getSession" ? "pending" : "completed" } };
-      }
+      if (channel === IPC.remoteRuntimeCallAction || channel === IPC.localRuntimeCallAction) return { result: {} };
       throw new Error(`unexpected IPC: ${channel}`);
     });
     const { bridge } = await mountPreloadBridge(invoke);
-    const sent = (channel: string) => invoke.mock.calls.filter(([name]) => name === channel).map(([, payload]) => payload);
-    const { targetId: id, projectId, rootPath: projectRootPath } = remoteBinding;
-
-    await expect(bridge.cto.startLinearOAuth(remoteBinding)).resolves.toEqual(session);
-    await bridge.cto.startLinearAgentInstall(remoteBinding);
-    expect(sent(IPC.remoteRuntimeStartLinearSignIn)).toEqual([
-      { id, projectId, projectRootPath, purpose: "user" },
-      { id, projectId, projectRootPath, purpose: "agent-install" },
-    ]);
-    await bridge.cto.getLinearOAuthSession({ sessionId: "oauth-1" }, remoteBinding);
-    expect(sent(IPC.remoteRuntimeEndLinearSignIn)).toEqual([]);
-    await bridge.cto.getLinearAgentInstallSession("oauth-1", remoteBinding);
-    // A machine too old to cancel still gets no callback from here.
-    await expect(bridge.cto.cancelLinearOAuth({ sessionId: "oauth-2" }, remoteBinding)).rejects.toThrow("Unsupported");
-    expect(sent(IPC.remoteRuntimeEndLinearSignIn)).toEqual([{ sessionId: "oauth-1" }, { sessionId: "oauth-2" }]);
-
-    invoke.mockClear();
-    await bridge.cto.startLinearOAuth(localBinding);
-    await bridge.cto.startLinearAgentInstall(localBinding);
-    await bridge.cto.getLinearAgentInstallSession("oauth-1", localBinding);
-    await bridge.cto.cancelLinearOAuth({ sessionId: "oauth-1" }, localBinding);
-    expect(invoke.mock.calls.map(([channel, payload]) => [channel, payload.request.action])).toEqual([
-      [IPC.localRuntimeCallAction, "startSession"],
-      [IPC.localRuntimeCallAction, "startInstall"],
-      [IPC.localRuntimeCallAction, "getInstallSession"],
-      [IPC.localRuntimeCallAction, "cancelSession"],
-    ]);
+    for (const [pin, channel] of [[remoteBinding, IPC.remoteRuntimeCallAction], [localBinding, IPC.localRuntimeCallAction]] as const) {
+      invoke.mockClear();
+      await bridge.cto.startLinearOAuth(pin);
+      await bridge.cto.startLinearAgentInstall(pin);
+      await bridge.cto.getLinearOAuthSession({ sessionId: "oauth-1" }, pin);
+      await bridge.cto.getLinearAgentInstallSession("oauth-1", pin);
+      await bridge.cto.cancelLinearOAuth({ sessionId: "oauth-1" }, pin);
+      await bridge.ai.opencodeOAuthStart({ providerId: "gitlab", methodIndex: 0 }, pin);
+      await bridge.ai.opencodeOAuthCancel({ providerId: "gitlab" }, pin);
+      const calls = invoke.mock.calls.filter(([name]) => name === channel).map(([, payload]) => payload.request);
+      // `remoteSignIns.ts` reads these names and arguments.
+      expect(calls).toEqual([
+        expect.objectContaining({ domain: "linear_oauth", action: "startSession" }),
+        expect.objectContaining({ domain: "linear_agent", action: "startInstall" }),
+        expect.objectContaining({ domain: "linear_oauth", action: "getSession", arg: "oauth-1" }),
+        expect.objectContaining({ domain: "linear_agent", action: "getInstallSession", args: { sessionId: "oauth-1" } }),
+        expect.objectContaining({ domain: "linear_oauth", action: "cancelSession", args: { sessionId: "oauth-1" } }),
+        expect.objectContaining({ domain: "ai", action: "opencodeOAuthStart", args: { providerId: "gitlab", methodIndex: 0 } }),
+        expect.objectContaining({ domain: "ai", action: "opencodeOAuthCancel", args: { providerId: "gitlab" } }),
+      ]);
+    }
   });
 
   it("changes a DAEX Cloud tab's own connections in the account, and refuses every other write", async () => {
@@ -217,7 +204,6 @@ describe("preload provider runtime contracts", () => {
     const invoke = vi.fn(async (channel: string, payload?: any): Promise<unknown> => {
       if (channel === IPC.appGetWindowSession) return { binding: pin };
       if (channel === IPC.adeCloudAccountCall) return identity;
-      if (channel === IPC.remoteRuntimeEndLinearSignIn) return undefined;
       if (channel !== IPC.adeCloudProjectConnection) throw new Error(`unexpected IPC: ${channel}`);
       if (payload.action === "getConnectionStatus") return { handled: false };
       return { handled: true, result: payload.domain === "linear_oauth" ? { ...session, status: "pending" } : null };
@@ -231,6 +217,7 @@ describe("preload provider runtime contracts", () => {
     await expect(bridge.cto.startLinearOAuth(pin)).resolves.toMatchObject(session);
     await bridge.cto.getLinearOAuthSession({ sessionId: "oauth-1" }, pin);
     await bridge.cto.cancelLinearOAuth({ sessionId: "oauth-1" }, pin);
+    await bridge.cto.startLinearAgentInstall(pin);
     await bridge.jira.connect(jira, pin);
     await bridge.jira.disconnect(pin);
     expect(invoke.mock.calls.filter(([channel]) => channel === IPC.adeCloudProjectConnection).map(([, payload]) => payload)).toEqual([
@@ -239,12 +226,12 @@ describe("preload provider runtime contracts", () => {
       expect.objectContaining({ projectId: "ap_1", domain: "linear_oauth", action: "startSession" }),
       expect.objectContaining({ projectId: "ap_1", domain: "linear_oauth", action: "getSession", arg: "oauth-1" }),
       expect.objectContaining({ projectId: "ap_1", domain: "linear_oauth", action: "cancelSession", args: { sessionId: "oauth-1" } }),
+      expect.objectContaining({ projectId: "ap_1", domain: "linear_agent", action: "startInstall" }),
       expect.objectContaining({ projectId: "ap_1", domain: "jira", action: "connect", args: jira }),
       expect.objectContaining({ projectId: "ap_1", domain: "jira", action: "disconnect" }),
     ]);
 
     invoke.mockClear();
-    await expect(bridge.cto.startLinearAgentInstall(pin)).rejects.toThrow("lane's own computer");
     await expect(bridge.jira.addComment({ key: "A-1", body: "Hi" }, pin)).rejects.toThrow("lane's own computer");
     expect(invoke.mock.calls.filter(([channel]) => channel !== IPC.appGetWindowSession)).toEqual([]);
   });

@@ -1,9 +1,15 @@
 /**
- * The Linear and Jira calls that change a project's connection, for a tab
- * bound to DAEX Cloud (`shared/adeCloud/binding.ts`): no computer that has the
- * project is on. The desktop app makes the change in the account vault itself
- * (`main/services/integrations/accountProjectConnections.ts`). The panes send
- * what they send to a computer, in the runtime vocabulary.
+ * The calls about a project that this computer answers for the account, for a
+ * tab bound to DAEX Cloud (`shared/adeCloud/binding.ts`): no computer that has
+ * the project is on. The desktop app answers them itself:
+ * - the project's Linear and Jira connection, the Linear agent and the
+ *   repository's GitHub links (`main/services/integrations/accountProjectConnections.ts`);
+ * - the settings that the account keeps for the repository
+ *   (`main/services/account/accountProjectSettings.ts`).
+ *
+ * The panes send what they send to a computer, in the runtime vocabulary.
+ * `account_project_settings` is the one domain that no computer has: on a
+ * computer those values are part of the project config.
  *
  * DAEX Web has no vault of its own, so it still refuses them.
  */
@@ -28,6 +34,25 @@ const CALLS: ReadonlySet<string> = new Set([
   "jira.getConnectionStatus",
   "jira.connect",
   "jira.disconnect",
+  "jira.listProjects",
+  "linear_agent.getOverview",
+  "linear_agent.startInstall",
+  "linear_agent.getInstallSession",
+  "linear_agent.registerMember",
+  "linear_agent.unregisterMember",
+  "linear_agent.updateSettings",
+  "linear_agent.uninstall",
+  "github.detectRepo",
+  "github.listRepoAutolinks",
+  "github.createRepoAutolink",
+  "lane.getNewLaneDefaults",
+  "lane.setNewLaneDefaults",
+  "lane.setComputerBranchNames",
+  "lane.listTemplates",
+  "lane.getDefaultTemplate",
+  "lane.setDefaultTemplate",
+  "account_project_settings.get",
+  "account_project_settings.set",
 ]);
 
 export function isAccountProjectConnectionCall(domain: unknown, action: unknown): boolean {

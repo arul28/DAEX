@@ -30,6 +30,7 @@ import { randomUUID } from "node:crypto";
 import type { McpOAuthToken } from "../../../shared/mcpRegistry";
 import { createPkcePair } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
+import { SIGN_IN_RETURN_HEADERS, signInReturnPage } from "../shared/signInReturnPage";
 import { isRecord } from "../../../shared/guards";
 
 const CALLBACK_PATH = "/callback";
@@ -388,30 +389,6 @@ export async function refreshMcpOAuthToken(token: McpOAuthToken, fetchImpl: McpF
   }, base, token.refreshToken, fetchImpl);
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-const CALLBACK_HTML_HEADERS = {
-  "content-type": "text/html; charset=utf-8",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
-  "x-content-type-options": "nosniff",
-  "cache-control": "no-store",
-} as const;
-
-function page(title: string, body: string): string {
-  const safeTitle = escapeHtml(title);
-  const safeBody = escapeHtml(body);
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title></head>`
-    + `<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:32px;line-height:1.5">`
-    + `<h2 style="margin:0 0 8px">${safeTitle}</h2><p style="margin:0;color:#555">${safeBody}</p></body></html>`;
-}
-
 const CANCELLED: McpOAuthOutcome = { ok: false, cancelled: true, message: "Sign-in was cancelled." };
 
 /**
@@ -481,16 +458,16 @@ export function createMcpOAuthSignIns(options: {
           return;
         }
         if (requestUrl.searchParams.get("state") !== state || callbackClaimed || done || !client) {
-          res.writeHead(400, CALLBACK_HTML_HEADERS)
-            .end(page("This sign-in is no longer active", `Go back to ${BRAND.NAME} and press Sign in again.`));
+          res.writeHead(400, SIGN_IN_RETURN_HEADERS)
+            .end(signInReturnPage({ title: "This sign-in is no longer active", detail: `Go back to ${BRAND.NAME} and press Sign in again.` }));
           return;
         }
         callbackClaimed = true;
         const error = requestUrl.searchParams.get("error");
         const code = requestUrl.searchParams.get("code");
         if (error || !code) {
-          res.writeHead(400, CALLBACK_HTML_HEADERS)
-            .end(page("Sign-in was not completed", `You can close this tab and go back to ${BRAND.NAME}.`));
+          res.writeHead(400, SIGN_IN_RETURN_HEADERS)
+            .end(signInReturnPage({ title: "Sign-in was not completed", detail: `You can close this tab and go back to ${BRAND.NAME}.` }));
           finish({ ok: false, message: requestUrl.searchParams.get("error_description") ?? (error ? `The server said: ${error}` : "The server sent no code.") });
           return;
         }
@@ -513,9 +490,9 @@ export function createMcpOAuthSignIns(options: {
         }, null, fetchImpl, signal).then((token) => {
           // Cancelled while the exchange ran: the token is dropped, not saved.
           const ok = typeof token !== "string" && !signal.aborted;
-          res.writeHead(ok ? 200 : 502, CALLBACK_HTML_HEADERS).end(ok
-            ? page(`Signed in to ${server.name}`, `Every ${BRAND.NAME} agent can use it now. You can close this tab.`)
-            : page("Sign-in did not finish", `Go back to ${BRAND.NAME} to see why.`));
+          res.writeHead(ok ? 200 : 502, SIGN_IN_RETURN_HEADERS).end(ok
+            ? signInReturnPage({ title: `Signed in to ${server.name}`, detail: `Every ${BRAND.NAME} agent can use it now. You can close this tab.` })
+            : signInReturnPage({ title: "Sign-in did not finish", detail: `Go back to ${BRAND.NAME} to see why.` }));
           finish(typeof token === "string" ? { ok: false, message: token } : { ok: true, token });
         });
       });

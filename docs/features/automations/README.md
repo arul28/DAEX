@@ -128,7 +128,7 @@ account sync runs `migrateAutomationRulesToAccount` and
 - **Stale writers.** Only `saveAutomationRule` / `deleteAutomationRule` edit or delete an account rule; a generic `projectConfigService.save` may only add one, and a tombstoned rule does not come back.
 - **Signed out**, the state file's copy keeps rules showing and running; edits wait in `local.yaml` and move on sign-in under the same account only.
 - **Newer DAEX.** A rule this build cannot read back exactly is shown paused with `needsNewerAde`, never run, and refuses edits.
-- **Machine-local gaps** (a lane, suite, folder, webhook URL or secret only another computer has) are listed in `homeGaps`. Secrets never move.
+- **Machine-local gaps** (a lane, suite, folder, webhook URL or `secretRef` secret only another computer has) are listed in `homeGaps`. A webhook's signing secret is a project secret, so it follows the account; a `secretRef` secret stays in the `local.secret.yaml` of its computer. The lines name no computer: the banner title does, because a rule can be read from any computer.
 
 ### Availability
 

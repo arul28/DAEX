@@ -747,7 +747,7 @@ export function RecentlyDeletedSection() {
           ))}
 
           {noCopy ? (
-            <NoProjectCopyNotice />
+            <NoProjectCopyNotice what="Deleted lanes and chats" />
           ) : !anyDone ? (
             <p className="ade-modern-muted">Looking for deleted lanes and chats…</p>
           ) : counts.all === 0 && allDone ? (

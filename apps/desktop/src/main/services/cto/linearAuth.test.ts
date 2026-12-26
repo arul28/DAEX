@@ -908,7 +908,7 @@ describe("linearOAuthService", () => {
     expect(authUrl.searchParams.get("code_challenge")).toBeNull();
   });
 
-  it("coalesces concurrent external OAuth completions onto one code exchange", async () => {
+  it("exchanges an external OAuth code once, also when a client that lost the answer asks again", async () => {
     const credentials = createCredentialsMock({ clientSecret: null, clientSource: "ade-app" });
     let resolveExchange!: (response: {
       ok: boolean;
@@ -927,8 +927,10 @@ describe("linearOAuthService", () => {
 
     const started = await service.startExternalSession({
       redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
+      stateMark: "web-ade",
     });
     const state = new URL(started.authorizeUrl).searchParams.get("state")!;
+    expect(state).toMatch(/^web-ade\.[0-9a-f-]{36}$/);
     const firstCompletion = service.completeExternalSession({
       sessionId: started.sessionId,
       code: "mobile-authorization-code",
@@ -953,8 +955,38 @@ describe("linearOAuthService", () => {
 
     expect(firstResult).toEqual({ ok: true });
     expect(duplicateResult).toEqual({ ok: true });
+    const again = { sessionId: started.sessionId, code: "mobile-authorization-code" };
+    await expect(service.completeExternalSession({ ...again, state })).resolves.toEqual({ ok: true });
+    await expect(service.completeExternalSession({ ...again, state: "another-state" })).resolves.toMatchObject({ ok: false });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(credentials.setOAuthToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("a disconnect ends the sign-ins before it, also one whose code Linear exchanges now", async () => {
+    let disconnects = 0;
+    let duringExchange = () => {};
+    const credentials = { ...createCredentialsMock({ clientSecret: null, clientSource: "ade-app" }), getDisconnects: () => disconnects };
+    const mockFetch = vi.fn(async () => {
+      duringExchange();
+      return { ok: true, status: 200, json: async () => ({ access_token: "late-token" }) };
+    });
+    const service = createLinearOAuthService({ credentials: credentials as any, logger: createLogger(), fetchImpl: mockFetch as any });
+    activeServices.push(service);
+    const start = async () => {
+      const { sessionId, authorizeUrl } = await service.startExternalSession({ redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI });
+      return { sessionId, code: "code", state: new URL(authorizeUrl).searchParams.get("state")! };
+    };
+    const ended = { ok: false, message: expect.stringContaining("Linear was disconnected") };
+
+    const waiting = await start();
+    disconnects += 1;
+    await expect(service.completeExternalSession(waiting)).resolves.toEqual(ended);
+    expect(mockFetch).not.toHaveBeenCalled();
+    duringExchange = () => { disconnects += 1; };
+    await expect(service.completeExternalSession(await start())).resolves.toEqual(ended);
+    expect(credentials.setOAuthToken).not.toHaveBeenCalled();
+    duringExchange = () => {};
+    await expect(service.completeExternalSession(await start())).resolves.toEqual({ ok: true });
   });
 
 });

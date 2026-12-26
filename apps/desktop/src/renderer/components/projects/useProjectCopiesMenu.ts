@@ -15,6 +15,7 @@ import { hostedPublishTargetFor } from "./hostedPublishTarget";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { buildRepositoryCopies, copyComputers, repositoryTabFromAccountProject, type RepositoryCopy } from "../../../shared/repositoryTab";
 import { useAccountProjectList, useRepositoryCopySources, useThisMachineKey } from "../../state/useRepositoryCopies";
+import { isOnlineOwnCopy } from "../../state/repositoryScope";
 import { useThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { REQUEST_COPIES_MENU_EVENT, type CopiesMenuRequest } from "./removeProjectRequest";
 
@@ -89,8 +90,8 @@ export function useProjectCopiesMenu(args: {
   remoteSnapshot: RemoteRuntimeConnectionSnapshot | null;
   webMode: boolean;
   recordNameFor: (group: ProjectTabGroup) => string | null;
-  workspaceProjectOpen: boolean;
-  projectRootPath: string | null;
+  /** The open tab's copy when its computer can publish it (`bindingKey`), else null. */
+  publishCopyKey: string | null;
   hasOrigin: boolean | null | undefined;
   recentProjects: RecentProjectSummary[];
   handleClonedLocally: (rootPath: string, remoteKey: string) => Promise<unknown> | unknown;
@@ -100,8 +101,7 @@ export function useProjectCopiesMenu(args: {
     remoteSnapshot,
     webMode,
     recordNameFor,
-    workspaceProjectOpen,
-    projectRootPath,
+    publishCopyKey,
     hasOrigin,
     recentProjects,
     handleClonedLocally,
@@ -155,11 +155,6 @@ export function useProjectCopiesMenu(args: {
   );
 
   const accountProjectList = useAccountProjectList();
-  /** On the web the account publishes a DAEX-hosted project itself, with every computer off. */
-  const accountCanPublish = useCallback(
-    (projectId: string) => webMode && hostedPublishTargetFor(projectId, accountProjectList.projects) != null,
-    [accountProjectList, webMode],
-  );
 
   const localCatalog = useThisComputerCatalog(!webMode);
   const localProjects = useMemo(() => withCatalogFolders(recentProjects, localCatalog), [localCatalog, recentProjects]);
@@ -181,12 +176,9 @@ export function useProjectCopiesMenu(args: {
       const machine = active.isLocal
         ? (machines.find((entry) => entry.isLocal) ?? machineFor(active.machineId, active.machineName))
         : machineFor(active.machineId, active.machineName);
-      const canPublish = accountCanPublish(group.id) || (
-        active.isLocal
-        && workspaceProjectOpen
-        && projectRootPath === active.rootPath
-        && hasOrigin === false
-      );
+      const canPublish = publishCopyKey != null
+        && publishCopyKey === active.bindingKey
+        && hasOrigin === false;
       return {
         group,
         projectName,
@@ -222,17 +214,15 @@ export function useProjectCopiesMenu(args: {
         inUse: true,
       });
     }
-    return { group, projectName, repoKey, rows, onlyOneMachine: null, canPublish: accountCanPublish(group.id) };
+    return { group, projectName, repoKey, rows, onlyOneMachine: null, canPublish: false };
   }, [
-    accountCanPublish,
     hasOrigin,
-    projectRootPath,
+    publishCopyKey,
     localProjects,
     recordNameFor,
     remoteSnapshot,
     tabGroups,
     webMode,
-    workspaceProjectOpen,
   ]);
   const copiesMenuModel = useMemo(
     () => (copiesMenu ? copiesModelFor(copiesMenu.groupId) : null),
@@ -343,13 +333,18 @@ export function useProjectCopiesMenu(args: {
       repoKey: accountProject.repoKey.startsWith("repo:") ? accountProject.repoKey.slice("repo:".length) : accountProject.repoKey,
       rows: machines.map((machine): CopiesMenuRow => ({ machine, copy: null, inUse: false })),
       onlyOneMachine: null,
-      canPublish: accountCanPublish(accountProject.id),
+      canPublish: false,
     };
-  }, [accountCanPublish, accountProjectList, copiesMenu, copiesMenuModel, remoteSnapshot, webMode]);
+  }, [accountProjectList, copiesMenu, copiesMenuModel, remoteSnapshot, webMode]);
   const copiesMenuCopies = useMemo(
     () => (copiesMenu ? sharedCopiesFor(copiesMenu.groupId) : null),
     [copiesMenu, sharedCopiesFor],
   );
+  /** The listed project when the account publishes it: on the web always, here while no own computer with a copy is online. */
+  const copiesMenuHosted = useMemo(() => {
+    if (!copiesMenu || (!webMode && copiesMenuCopies?.some(isOnlineOwnCopy))) return null;
+    return hostedPublishTargetFor(copiesMenu.groupId, accountProjectList.projects);
+  }, [accountProjectList, copiesMenu, copiesMenuCopies, webMode]);
   const copiesMenuComputers = useMemo(
     () => (copiesMenuCopies ? copyComputers(copiesMenuCopies) : null),
     [copiesMenuCopies],
@@ -387,5 +382,6 @@ export function useProjectCopiesMenu(args: {
     copiesMenuView,
     copiesMenuRows,
     copiesMenuComputers,
+    copiesMenuHosted,
   };
 }

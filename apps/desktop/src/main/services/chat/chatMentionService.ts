@@ -1135,7 +1135,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
       unresolvedReasons.set(
         `person:${id}`,
         roster.reason === "disconnected"
-          ? `${label} is not connected on this machine, so this person cannot be looked up.`
+          ? `${label} is not connected, so this person cannot be looked up.`
           : `${label} could not be reached, so this person cannot be looked up.`,
       );
       return null;

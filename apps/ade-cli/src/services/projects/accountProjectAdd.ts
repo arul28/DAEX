@@ -1,4 +1,3 @@
-import path from "node:path";
 import { publishAccountProjectsNow } from "../../../../desktop/src/shared/accountProjectRefresh";
 import {
   ACCOUNT_PROJECT_PATHS,
@@ -9,6 +8,7 @@ import {
   type AccountProjectView,
 } from "../../../../desktop/src/shared/accountProject";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { parseCodeHostRemote } from "../../../../desktop/src/shared/codeHost";
 import {
   LaneShareGrantError,
   resolveLaneShareDirectoryBase,
@@ -54,8 +54,6 @@ export type AccountProjectAddAnswer =
 export async function addProjectToAccount(args: {
   record: ProjectRecord;
   access: LaneShareDirectoryAccess;
-  /** Optional machine key for registering a strictly local-only project on this computer. */
-  machineKey?: string | null;
   /** The registry as it is after a publish, to read the copy's link. */
   reread: (projectId: string) => ProjectRecord | null;
   warn: (event: string, data?: Record<string, unknown>) => void;
@@ -71,24 +69,20 @@ export async function addProjectToAccount(args: {
         name: record.displayName?.trim() || daex.slug,
         repoKey: daex.repoKey,
       };
-    } else {
-      const machineKey = args.machineKey?.trim() || process.env.ADE_MACHINE_KEY?.trim() || null;
-      if (machineKey) {
-        request = {
-          host: "local",
-          owner: "local",
-          name: record.displayName?.trim() || path.basename(record.rootPath) || record.projectId,
-          repoKey: `local:${machineKey}:${record.projectId}`,
-        };
-      }
     }
   }
   if (!request) {
-    return {
-      ok: false,
-      code: "not_github",
-      message: `${record.displayName} has no remote origin and this computer has no machine key yet. Wait for sync or publish it to GitHub.`,
-    };
+    // A project is on the account by the address of its repository, the same on
+    // every computer. A folder without one has nothing that another computer
+    // could open, so it never gets a row that names this computer.
+    const remote = parseCodeHostRemote(record.gitOriginUrl);
+    return remote
+      ? { ok: false, code: "not_github", message: `${BRAND.NAME} can't add ${remote.host} projects to your account yet.` }
+      : {
+        ok: false,
+        code: "no_remote",
+        message: `${record.displayName} is only on this computer. Publish it to GitHub to use it on your other computers.`,
+      };
   }
   let answer: { status: number; body: unknown };
   try {

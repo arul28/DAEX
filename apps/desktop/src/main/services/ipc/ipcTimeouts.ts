@@ -3,6 +3,7 @@ import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCal
 import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
+import { ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS } from "../../../shared/accountProjectPublish";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import {
   localRuntimeActionIpcTimeoutMs,
@@ -63,6 +64,11 @@ export function readRuntimeActionRequest(
   return { domain, ...(action ? { action } : {}) };
 }
 
+/**
+ * A publish through the account server: the request, once more after a
+ * refused token, then the project list that says what an unanswered one came to.
+ */
+const ACCOUNT_PUBLISH_IPC_TIMEOUT_MS = 2 * ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS + 60_000;
 /** The longest provider call (a backup) plus a minute for the reads around it. */
 const CLOUD_MACHINE_ACTION_IPC_TIMEOUT_MS = 16 * 60_000;
 /** The machine list: the access check, then the machines and the usage together. Two request budgets. */
@@ -335,6 +341,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // a Windows cold start takes longer than the 30 s default (ADE-DESKTOP-E0).
     case IPC.projectAccountList:
       return localRuntimeCallIpcTimeoutMs(PROJECT_ACCOUNT_LIST_TIMEOUT_MS);
+    // The account server copies the whole repository to GitHub.
+    case IPC.projectAccountPublish:
+      return ACCOUNT_PUBLISH_IPC_TIMEOUT_MS;
     // Awaits the user finishing Pi's own sign-in in a browser.
     case IPC.aiPiLoginStart:
       return PI_LOGIN_IPC_TIMEOUT_MS;
@@ -384,7 +393,6 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.remoteRuntimeOpenProject:
     case IPC.remoteRuntimeListActionRegistry:
     case IPC.remoteRuntimeEnsurePortForward:
-    case IPC.remoteRuntimeStartLinearSignIn:
       return REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS;
     // Short `sync.*` and `modelPicker.*` calls. The call has its own deadline
     // (REMOTE_RUNTIME_SYNC_DEADLINE_MS) that names the method and the step,

@@ -127,7 +127,6 @@ export function TimelineToolbar({
 } = {}) {
   const lanes = useAppStore((s) => s.lanes ?? EMPTY_TIMELINE_TOOLBAR_LANES);
   const laneStatusStale = useAppStore((s) => s.laneStatusStale);
-  // Export reads the tab machine's history.
   const tabPin = useTabCopyPin();
   const [exportNotice, setExportNotice] = useAutoDismiss<string | null>(null, 5000);
   /* ── Store ─────────────────────────────────────────────────── */
@@ -135,6 +134,8 @@ export function TimelineToolbar({
   const setSurface = useTimelineStore((s) => s.setSurface);
   const focusLaneId = useTimelineStore((s) => s.focusLaneId);
   const focusLaneMachineId = useTimelineStore((s) => s.focusLaneMachineId);
+  // Export reads the history of the focused lane's machine.
+  const exportPin = focusLaneMachineId ? lanePin : tabPin;
   const setFocusLane = useTimelineStore((s) => s.setFocusLane);
   const viewMode = useTimelineStore((s) => s.viewMode);
   const setViewMode = useTimelineStore((s) => s.setViewMode);
@@ -200,8 +201,8 @@ export function TimelineToolbar({
       setExportNotice("Export unavailable (headless)");
       return;
     }
-    if (!tabPin) {
-      setExportNotice("No computer with this project is online.");
+    if (!exportPin) {
+      setExportNotice(focusLaneMachineId ? "The lane's computer is unavailable." : "No computer with this project is online.");
       return;
     }
     let chosenLimit = 500;
@@ -225,10 +226,9 @@ export function TimelineToolbar({
       const result = await exportFn({
         format: "json",
         limit: chosenLimit,
-        // Export reads this machine's history; a lane on another machine is not in it.
-        ...(focusLaneId && !focusLaneMachineId ? { laneId: focusLaneId } : {}),
+        ...(focusLaneId ? { laneId: focusLaneId } : {}),
         ...(filters.statuses.length === 1 ? { status: filters.statuses[0] } : {}),
-      }, tabPin);
+      }, exportPin);
       if (!isHistoryExportResult(result)) {
         setExportNotice("Export unavailable (headless)");
         return;
@@ -240,21 +240,20 @@ export function TimelineToolbar({
         `Export failed: ${extractError(err)}`,
       );
     }
-  }, [focusLaneId, focusLaneMachineId, filters.statuses, setExportNotice, tabPin]);
+  }, [exportPin, focusLaneId, focusLaneMachineId, filters.statuses, setExportNotice]);
 
   /* ── Render ────────────────────────────────────────────────── */
   const showActivityControls = surface === "activity";
-  // A lane on another machine is named by machine + id; its git actions are
-  // not offered here (they would reach this machine's runtime).
-  const focusLane = focusLaneMachineId
-    ? null
-    : lanes.find((lane) => lane.id === focusLaneId) ?? null;
-  const focusLaneHasWorktree = Boolean(focusLane?.worktreePath?.trim());
-
   // Same lane dropdown as Files: every lane, under a heading per machine once
   // the project spans more than one. Option values are lane row keys — the
   // bare id on the tab's machine, `machineId:laneId` elsewhere.
   const allMachineLanes = useAllMachineLanes(surface === "commits");
+  // A lane on another machine is named by machine + id; its git actions go
+  // there through `lanePin`.
+  const focusLane = focusLaneMachineId
+    ? (focusLaneId ? allMachineLanes.lanesByKey.get(foreignLaneKey(focusLaneMachineId, focusLaneId))?.lane ?? null : null)
+    : lanes.find((lane) => lane.id === focusLaneId) ?? null;
+  const focusLaneHasWorktree = Boolean(focusLane?.worktreePath?.trim());
   const multiMachine = shouldShowMachineChips(personMachineCount(allMachineLanes.machines));
   const hasMultipleUnderlyingMachines = allMachineLanes.machines.length > 1;
   const machineLabelFor = useMachineLabelForMachine();
@@ -352,7 +351,7 @@ export function TimelineToolbar({
         {surface === "commits" ? (
           <>
             <HistoryLanePicker value={laneSelectValue} groups={laneGroups} onChange={pickLane} />
-            {commitScope === "lane" ? <LaneDriftPill lane={focusLane} stale={laneStatusStale} /> : null}
+            {commitScope === "lane" ? <LaneDriftPill lane={focusLaneMachineId ? null : focusLane} stale={laneStatusStale} /> : null}
             <span className="min-w-0 flex-1" />
             {commitListControls ? (
               <>
@@ -363,18 +362,19 @@ export function TimelineToolbar({
               </>
             ) : null}
             <CommitFetchButton
-              laneId={focusLaneMachineId ? null : focusLaneId}
-              pin={lanePin}
-              disabledReason={focusLaneMachineId ? "Fetch runs on the lane's own machine" : focusLane && !focusLaneHasWorktree ? "Lane worktree is missing" : null}
-              onFetched={() => onCommitGitActionComplete?.()}
-            />
-            {focusLaneMachineId ? null : <LaneGitActionsMenu
               laneId={focusLaneId}
               pin={lanePin}
+              disabledReason={focusLaneMachineId && !lanePin ? "The lane's computer is unavailable" : focusLane && !focusLaneHasWorktree ? "Lane worktree is missing" : null}
+              onFetched={() => onCommitGitActionComplete?.()}
+            />
+            <LaneGitActionsMenu
+              laneId={focusLaneMachineId && !lanePin ? null : focusLaneId}
+              pin={lanePin}
+              machineId={focusLaneMachineId}
               laneName={focusLane ? laneDisplayName(focusLane) : null}
               laneHasWorktree={focusLaneHasWorktree}
               onComplete={onCommitGitActionComplete}
-            />}
+            />
           </>
         ) : null}
       </div>
@@ -647,12 +647,15 @@ export function TimelineToolbar({
 function LaneGitActionsMenu({
   laneId,
   pin,
+  machineId,
   laneName,
   laneHasWorktree,
   onComplete,
 }: {
   laneId: string | null;
   pin: OpenProjectBinding | null;
+  /** The lane's machine when it is not the tab's own. */
+  machineId: string | null;
   laneName: string | null;
   laneHasWorktree: boolean;
   onComplete?: () => void;
@@ -695,6 +698,7 @@ function LaneGitActionsMenu({
           actionId,
           laneId,
           pin,
+          machineId,
           laneName,
           onNotice: (message) => {
             setNotice(message);
@@ -712,7 +716,7 @@ function LaneGitActionsMenu({
         setRunningAction(null);
       }
     },
-    [handleComplete, laneId, laneName, navigate, pin, setError, setNotice],
+    [handleComplete, laneId, laneName, machineId, navigate, pin, setError, setNotice],
   );
   const actionGroups = groupHistoryLaneActions(actions);
 

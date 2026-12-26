@@ -35,6 +35,17 @@ export function startSourceBranch(start: LaneStart, snapshot: NewLaneDefaultsSna
   });
 }
 
+/**
+ * True when a start has no branch to begin at: a named branch that was not
+ * picked, or a main checkout on no branch. An empty name in the snapshot is
+ * one that nobody knows yet (the account answered, with no computer on), and
+ * the lane's own computer finds it.
+ */
+export function startHasNoBranch(start: LaneStart, snapshot: NewLaneDefaultsSnapshot | null): boolean {
+  if (start.from === "branch") return !plainLaneStartBranch(start.branch);
+  return start.from === "primary" && snapshot !== null && snapshot.primaryBranch === null;
+}
+
 /** The lane that has the start's branch checked out: the folder uncommitted changes are copied from. */
 export function laneHoldingBranch(branch: string, lanes: LaneSummary[]): LaneSummary | null {
   if (!branch) return null;
@@ -87,8 +98,8 @@ export function startBranchItems(args: {
     {
       ref: START_PRIMARY_REF,
       label: "Main checkout's branch",
-      // "detached" only once the defaults have loaded; before that the branch is unknown.
-      tag: primaryBranch || (args.snapshot ? "detached" : undefined),
+      // "detached" only when a computer said so; an unread or empty name is unknown.
+      tag: primaryBranch || (args.snapshot?.primaryBranch === null ? "detached" : undefined),
       branch: pinnedBranch(byName.get(primaryBranch)),
       pinned: true,
     },

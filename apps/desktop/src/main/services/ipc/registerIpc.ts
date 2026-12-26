@@ -254,7 +254,7 @@ import {
   brainActionFailureFrame,
   createMachineRegisterRefusalObserver,
 } from "../analytics/reliabilityTelemetry";
-import { projectSecretScopesForRoot, type createProjectSecretService } from "../secrets/projectSecretService";
+import { projectSecretScopes, projectSecretScopesForRoot, type createProjectSecretService } from "../secrets/projectSecretService";
 import { purgeAccountApiKeys } from "../ai/apiKeyStore";
 import { parseProjectSecretEnv, PROJECT_SECRET_ENV_MAX_BYTES } from "../secrets/projectSecretEnv";
 import { PASSWORDS_PERSON_CHECK_DECLINED, type PasswordEnvFile, type PasswordsProject } from "../../../shared/types/passwords";
@@ -1050,6 +1050,7 @@ import { cloudAccountChanged, registerCloudIpc } from "../adeCloud/registerCloud
 import { cloudMachineAsleep } from "../adeCloud/cloudWakeHook";
 import { registerAdeCloudReadIpc } from "../adeCloud/adeCloudReadIpc";
 import { createAccountProjectConnections } from "../integrations/accountProjectConnections";
+import { createAccountProjectSettings } from "../account/accountProjectSettings";
 import type { AccountProjectConnectionAnswer, AccountProjectConnectionCall } from "../../../shared/adeCloud/projectConnections";
 import { registerCloudLaneLifeIpc } from "../adeCloud/registerCloudLaneLifeIpc";
 import { registerMachineConnectIpc } from "../machines/registerMachineConnectIpc";
@@ -1106,7 +1107,7 @@ import { accountProjectStatePath, createAccountProjectMetadata } from "../projec
 import { resolveMobileProjectIconDataUrl } from "../projects/projectIconThumbnail";
 import { createDesktopProjectRecords } from "../projects/desktopProjectRecords";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
-import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
@@ -1122,6 +1123,7 @@ import {
   FAST_MODE_SETTING_SCOPE,
 } from "../../../shared/fastModePolicy";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import type { AccountProjectPublishAnswer } from "../../../shared/accountProjectPublish";
 import { coerceAccountProjectListResult, type AccountProjectMetadata, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import { PROVIDER_LOGINS_CLOUD_SETTING } from "../../../shared/providerLoginsCloudSetting";
 import type { createPrService } from "../prs/prService";
@@ -6721,6 +6723,7 @@ export function registerIpc({
       _event,
       arg: { providerId: string; methodIndex: number; inputs?: Record<string, string> },
     ): Promise<OpenCodeOAuthStartResult> => {
+      await runtimeBridge.makeRoomForSignIn({ domain: "ai", action: "opencodeOAuthStart", args: arg });
       return await startOpenCodeOAuth(buildOpenCodeAuthDeps(), arg);
     },
   );
@@ -6929,10 +6932,11 @@ export function registerIpc({
     return { lastFetchedAt: getModelsDevLastFetchedAt() };
   });
 
-  // Passwords & Secrets: the projects on this computer a secret can be for,
-  // each by the key its secrets are saved under (its repository, so every
-  // clone on every computer shares them), with the earlier addresses of that
-  // repository its secrets are also read from.
+  // Passwords & Secrets: the projects a secret can be for, each by the key its
+  // secrets are saved under (its repository, so every clone on every computer
+  // shares them), with the earlier addresses of that repository its secrets
+  // are also read from: this computer's folders, then the account's other
+  // repositories, which have a copy on another computer or none.
   handle(IPC.passwordsProjects, async (): Promise<PasswordsProject[]> => {
     const out = new Map<string, PasswordsProject>();
     const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
@@ -6944,6 +6948,15 @@ export function registerIpc({
       const { write: scope, read } = projectSecretScopesForRoot(root, accountUserId);
       const aliases = read.filter((key) => key !== scope);
       if (!out.has(scope)) out.set(scope, { scope, name: path.basename(root), rootPath: root, ...(aliases.length ? { aliases } : {}) });
+    }
+    const listed = new Set([...out.values()].flatMap((project) => [project.scope, ...(project.aliases ?? [])]));
+    for (const project of accountProjectsOnThisComputer(accountUserId) ?? []) {
+      if (project.removedAt !== null || project.mergedInto !== null || !project.repoKey.startsWith("repo:")) continue;
+      if ([project.repoKey, ...project.aliases].some((key) => listed.has(key))) continue;
+      const { write: scope, read } = projectSecretScopes(project.repoKey, accountUserId);
+      if (out.has(scope)) continue;
+      const aliases = read.filter((key) => key !== scope);
+      out.set(scope, { scope, name: project.displayName ?? project.name, rootPath: "", ...(aliases.length ? { aliases } : {}) });
     }
     return [...out.values()];
   });
@@ -13976,12 +13989,23 @@ export function registerIpc({
   const accountProjectConnections = createAccountProjectConnections({
     vault: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
     accountUserId: signedInAccountUserId,
+    accountAccessToken: async () => (accountBridge.status().signedIn ? await accountBridge.getAccessToken().catch(() => null) : null),
+    settings: accountSettingsSyncService,
+    github: () => getCtx().githubService,
     freeLinearCallbackPort: () => runtimeBridge.cancelLinearSignIn(),
+    logger: getMachineMainLogger(),
+  });
+  const accountProjectSettings = createAccountProjectSettings({
+    settings: accountSettingsSyncService,
+    accountUserId: signedInAccountUserId,
     logger: getMachineMainLogger(),
   });
   handle(
     IPC.adeCloudProjectConnection,
-    (_event, call: AccountProjectConnectionCall): Promise<AccountProjectConnectionAnswer> => accountProjectConnections.answer(call),
+    async (_event, call: AccountProjectConnectionCall): Promise<AccountProjectConnectionAnswer> => {
+      const answer = await accountProjectConnections.answer(call);
+      return answer.handled ? answer : await accountProjectSettings.answer(call);
+    },
   );
 
   /**
@@ -14830,6 +14854,8 @@ export function registerIpc({
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
   handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : ""));
+  handle(IPC.projectAccountPublish, async (_event, arg: { projectId?: unknown; input?: unknown } = {}): Promise<AccountProjectPublishAnswer> =>
+    accountBridge.publishAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.input));
 
   // Lane sharing, the guest's side: account calls from this computer to the
   // account directory, with this computer's own token (it stays in main). No

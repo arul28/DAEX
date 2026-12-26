@@ -3253,7 +3253,6 @@ function AgentChatComposerImpl({
     laneId: string | null;
     laneName: string | null;
     lanes: Array<{ id: string; name: string }>;
-    machineName: string | null;
   } | null;
   parallelChatMode?: boolean;
   /**
@@ -9272,9 +9271,12 @@ function AgentChatComposerImpl({
     // which is right for the machine the composer is already bound to. Only a
     // surface that knows a real account machine key (the phone) targets one.
     machineKey: null,
-    machineName: scheduledSendContext?.machineName ?? composerMachineBinding?.displayName ?? null,
+    // The computer's name: a binding's `displayName` is the project's.
+    machineName: composerMachineBinding?.kind === "remote"
+      ? adeCloudLane ? ADE_CLOUD_NAME : composerMachineLabel ?? composerMachineBinding.runtimeName
+      : null,
     runsHere: composerMachineBinding?.kind !== "remote",
-  }), [composerMachineBinding?.displayName, composerMachineBinding?.kind, scheduledSendContext, sessionId]);
+  }), [adeCloudLane, composerMachineBinding, composerMachineLabel, scheduledSendContext, sessionId]);
 
   const scheduleConfig = useMemo((): DraftScheduleConfig => ({
     // Not `sp`: that carries the composer's display default ("opencode") when

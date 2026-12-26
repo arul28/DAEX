@@ -21,7 +21,8 @@ import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/cr
 import type { JiraConnectArgs } from "../../../shared/types/jira";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { readAccountVaultItem, readAccountVaultItemAcross, safeVault } from "../account/accountVaultRead";
-import { decodeSharedConnectionState, newerConnection, savedConnection, type SharedConnection } from "../account/sharedConnection";
+import { decodeSharedConnectionState, newerConnection, savedConnection, syncOwnChange, type SharedConnection } from "../account/sharedConnection";
+import { isAccountVaultItemUploaded } from "../../../shared/types/accountVault";
 import { describeVaultFailure, fireAndForgetVaultWrite } from "../account/vaultWrite";
 import {
   describeIntegrationCredentialStorage,
@@ -172,6 +173,12 @@ export function createJiraCredentialService(args: {
     }
   };
 
+  /** It was made here for another account. It works on this computer, and never goes to the account that is here now. */
+  const isOfAnotherAccount = (userId: string): boolean => {
+    const shared = readShared();
+    return shared !== null && shared.userId !== userId;
+  };
+
   /** The project's connection, adopting the machine's old one the first time a project has none. */
   const readLocal = (): JiraConnectArgs | null => {
     const own = readFrom(store);
@@ -202,10 +209,10 @@ export function createJiraCredentialService(args: {
   const owedRemoval = args.projectRoot ? createJiraOwedRemoval({ projectRoot: args.projectRoot, onFailure: logFailure }) : null;
 
   /** Saves the connection under every proved address, so no computer reads an older one under another address. */
-  const publish = (credentials: JiraConnectArgs): void => {
+  const publish = (credentials: JiraConnectArgs): Promise<void> => {
     const userId = accountUserId();
     const scopes = userId ? keys(userId)?.read : null;
-    if (!userId || !scopes) return;
+    if (!userId || !scopes) return Promise.resolve();
     const turn = connectionTurn;
     const owed = owedRemoval?.read(userId) ?? null;
     const before = readShared();
@@ -217,17 +224,20 @@ export function createJiraCredentialService(args: {
       if (written.ok && turn === connectionTurn) saveShared({ userId, scopes, at, state: "sent" });
       return written;
     }));
-    // It replaced what the disconnect before it still had to remove.
-    if (owed) void Promise.all(writes).then((saved) => { if (saved.every(Boolean)) owedRemoval?.clear(owed); });
+    return Promise.all(writes).then((saved) => {
+      // It replaced what the disconnect before it still had to remove.
+      if (owed && saved.every(Boolean)) owedRemoval?.clear(owed);
+    });
   };
 
   /**
    * Removes the connection from the account under every proved address, or an
-   * older copy would come back. It stays owed, also over a restart, until the
-   * account took all of it. Only the try at the disconnect itself removes
-   * what is there; a later one names the revision that it saw (`seen`).
+   * older copy would come back. It stays owed, also over a restart and a
+   * sign-out, until a sync saw that the account has all of it. Only the try at
+   * the disconnect itself removes what is there; a later one names the
+   * revision that it saw (`seen`).
    */
-  const remove = (owed: JiraOwedRemoval, seen?: ReadonlyMap<string, string | undefined>): void => {
+  const remove = (owed: JiraOwedRemoval, seen?: ReadonlyMap<string, string | undefined>): Promise<unknown> => {
     owedRemoval?.save(owed);
     // One try: the next sync looks at the account again before another one.
     const removals = (seen ? [...seen.keys()] : owed.scopes).map((address) => {
@@ -239,7 +249,7 @@ export function createJiraCredentialService(args: {
         { expectedAccountUserId: owed.userId, ...(expectedRevision ? { expectedRevision } : {}) },
       ));
     });
-    void Promise.all(removals).then((removed) => { if (removed.every(Boolean)) owedRemoval?.clear(owed); });
+    return Promise.all(removals);
   };
 
   /**
@@ -252,12 +262,13 @@ export function createJiraCredentialService(args: {
     if (!owed) return true;
     const local = readLocal();
     const isFromAccount = local !== null && readSource() === "account";
-    const connectedAgain = local && !isFromAccount && owed.connectedAt !== undefined ? { local, at: owed.connectedAt } : null;
+    const connectedAgain = local && !isFromAccount && !isOfAnotherAccount(userId) && owed.connectedAt !== undefined ? { local, at: owed.connectedAt } : null;
     const current = keys(userId)?.read ?? [];
     // The folder can have another repository now, and nobody disconnected that one.
     const isSameRepository = current.some((address) => owed.scopes.includes(address));
     const revisions = new Map<string, string | undefined>();
     let isReplaced = false;
+    let isWaiting = false;
     let othersAt = 0;
     for (const address of new Set([...owed.scopes, ...(isSameRepository ? current : [])])) {
       const read = await readAccountVaultItem(
@@ -267,6 +278,7 @@ export function createJiraCredentialService(args: {
         logFailure,
       );
       if (!read) return false;
+      if (read.item?.deleted === true && !isAccountVaultItemUploaded(read.item)) isWaiting = true;
       if (!read.item || read.item.deleted === true) continue;
       const updatedAt = Date.parse(read.item.updatedAt);
       if (!connectedAgain || !read.value || !sameJiraCredential(connectedAgain.local, read.value)) othersAt = Math.max(othersAt, updatedAt);
@@ -275,9 +287,11 @@ export function createJiraCredentialService(args: {
     }
     if (!isCurrent() || owedRemoval?.read(userId)?.askedAt !== owed.askedAt) return false;
     if (connectedAgain && othersAt <= connectedAgain.at) {
-      publish(connectedAgain.local);
+      void publish(connectedAgain.local);
       return false;
     }
+    // Only this computer has the removal so far, and a sign-out deletes what waits for its upload.
+    if (isWaiting && !isReplaced && revisions.size === 0) return false;
     // An item saved after the disconnect is a new connection of another computer. An older copy at another
     // address stays then too: its removal would be the newest entry, and would hide the new connection.
     if (isReplaced || revisions.size === 0) {
@@ -286,7 +300,7 @@ export function createJiraCredentialService(args: {
     }
     // Another process can have adopted it while this one disconnected.
     if (isFromAccount) writeLocal(null, "device");
-    remove(owed, revisions);
+    void remove(owed, revisions);
     return false;
   };
 
@@ -296,6 +310,8 @@ export function createJiraCredentialService(args: {
    * - The newest change wins, a disconnect included, for a connection from the
    *   account and for one made here that the account took (`newerConnection`).
    * - A connect made here that is newer than the account's item goes to the account.
+   * - A connection made here goes to an account that has none, but not when it
+   *   was made for another account.
    * - A connection made here that this account never had stays on this
    *   computer. The collision is logged, without values.
    *
@@ -341,13 +357,13 @@ export function createJiraCredentialService(args: {
       };
       if (item?.deleted === true) {
         if (local && newer === "account") follow(null);
-        else if (local && newer === "here") publish(local);
+        else if (local && newer === "here") void publish(local);
         return;
       }
       if (!remote) {
         // An item ADE cannot read may be a newer format; never write over it.
         if (item && remoteRaw !== null) return;
-        if (local && source !== "account") publish(local);
+        if (local && source !== "account" && !isOfAnotherAccount(userId)) void publish(local);
         return;
       }
       if (local && sameJiraCredential(local, remote)) {
@@ -357,11 +373,18 @@ export function createJiraCredentialService(args: {
         return;
       }
       if (!local || source === "legacy" || newer === "account") follow(remote);
-      else if (newer === "here") publish(local);
+      else if (newer === "here") void publish(local);
       else args.logger?.warn?.("jira.account_vault_collision", {});
     } catch (error) {
       logFailure("hydrate", error);
     }
+  };
+
+  /** After a connect or a disconnect here. */
+  const syncChange = (change: Promise<unknown>): void => {
+    void change
+      .then(() => syncOwnChange(resolveVault(), hydrateFromVault))
+      .catch((error: unknown) => logFailure("sync_change", error));
   };
 
   return {
@@ -376,14 +399,14 @@ export function createJiraCredentialService(args: {
       connectionTurn += 1;
       const owed = userId ? owedRemoval?.read(userId) : null;
       if (owed) owedRemoval?.save({ ...owed, connectedAt: at });
-      publish(credentials);
+      syncChange(publish(credentials));
     },
     clearCredentials(): void {
       writeLocal(null, "device");
       connectionTurn += 1;
       const userId = ownerUserId();
       const scopes = userId ? keys(userId)?.read : null;
-      if (userId && scopes) remove({ userId, scopes, askedAt: Date.now() });
+      if (userId && scopes) syncChange(remove({ userId, scopes, askedAt: Date.now() }));
     },
     hydrateFromVault,
     /** Drop a connection that came from the account, at sign-out; keep this machine's own. */

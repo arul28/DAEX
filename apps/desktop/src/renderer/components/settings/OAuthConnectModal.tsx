@@ -1,124 +1,23 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import type {
-  OpenCodeProviderAuthMethod,
-  OpenCodeProviderAuthPrompt,
-  OpenCodeOAuthStartResult,
-  OpenCodeOAuthStatusEvent,
-} from "../../../shared/types/config";
-import { isAllowedOpenCodeOAuthUrl, openCodeOAuthUrlReturnsToLocalhost } from "../../../shared/opencodeOAuth";
-import { openExternalUrl, openUrlInAdeBrowser } from "../../lib/openExternal";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { ProviderLogo } from "../shared/ProviderLogos";
-import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../lanes/laneDesignTokens";
-import { Dialog, type DialogAction } from "../ui/dialog";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import type { OpenCodeProviderAuthMethod } from "../../../shared/types/config";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
-import { providerBrand, providerThemeVars } from "./providers/providerBrand";
-import { formatSignInFailureReport } from "./providers/providerDiagnosticsReport";
-import {
-  SignInAccountNote,
-  SignInCodePanel,
-  SignInFailure,
-  SignInSteps,
-  useEnterOpensSignInPage,
-} from "./providers/signInSheetParts";
-import { useActiveSignInLock } from "./providers/signInTransport";
+import { SignInMethodRows } from "./providers/SignInMethodRows";
+import { openCodeMethodRows } from "./providers/opencode/openCodeMethods";
 import { useOpenCodeHostSignIn } from "./providers/opencode/openCodeHostSignIn";
-import { plainErrorText } from "../../lib/plainError";
-import { BRAND } from "../../../shared/brand";
+import {
+  OpenCodeSheet,
+  OpenCodeSignInBody,
+  openCodeSignInFooter,
+  useOpenCodePlace,
+} from "./providers/opencode/OpenCodeSignInSheet";
+import { useOpenCodeSignIn } from "./providers/opencode/useOpenCodeSignIn";
+import { signInMachineWords } from "./providers/signInSheetParts";
+import { useSuccessHold } from "./providers/signInSheetFrame";
 
-const CODE_PATTERN = /[A-Z0-9]{4,}-[A-Z0-9]{4,}/;
-const OPEN_TARGET_STORAGE_KEY = "ade.opencode.oauthOpenTarget";
-
-/** How the OAuth URL should be delivered to the user. */
-export type OAuthOpenTarget = "ade-browser" | "system" | "copy" | "view";
-
-const OPEN_TARGET_OPTIONS: Array<{ id: OAuthOpenTarget; label: string }> = [
-  { id: "system", label: "System browser" },
-  { id: "ade-browser", label: `${BRAND.NAME} browser` },
-  { id: "copy", label: "Copy link" },
-  { id: "view", label: "View full link" },
-];
-
-function isOAuthOpenTarget(value: string | null): value is OAuthOpenTarget {
-  return OPEN_TARGET_OPTIONS.some((option) => option.id === value);
-}
-
-function readStoredOpenTarget(): OAuthOpenTarget {
-  try {
-    const raw = localStorage.getItem(OPEN_TARGET_STORAGE_KEY);
-    if (isOAuthOpenTarget(raw)) return raw;
-  } catch {
-    // ignore
-  }
-  return "system";
-}
-
-function writeStoredOpenTarget(target: OAuthOpenTarget): void {
-  try {
-    localStorage.setItem(OPEN_TARGET_STORAGE_KEY, target);
-  } catch {
-    // ignore
-  }
-}
-
-/** Pull a human-typeable device code out of the CLI instructions blob. */
-function extractDeviceCode(instructions: string | undefined): string | null {
-  if (!instructions) return null;
-  const match = instructions.match(CODE_PATTERN);
-  return match?.[0] ?? null;
-}
-
-function extractHost(url: string | undefined): string | null {
-  if (!url) return null;
-  try {
-    return new URL(url).host;
-  } catch {
-    return null;
-  }
-}
-
-function promptVisible(
-  prompt: OpenCodeProviderAuthPrompt,
-  inputs: Record<string, string>,
-): boolean {
-  if (!prompt.when) return true;
-  const current = inputs[prompt.when.key] ?? "";
-  return prompt.when.op === "eq"
-    ? current === prompt.when.value
-    : current !== prompt.when.value;
-}
-
-function buildPromptDefaults(prompts: OpenCodeProviderAuthPrompt[]): Record<string, string> {
-  const defaults: Record<string, string> = {};
-  for (const prompt of prompts) {
-    defaults[prompt.key] = prompt.defaultValue ?? (prompt.type === "select" ? prompt.options?.[0]?.value ?? "" : "");
-  }
-  return defaults;
-}
-
-function applyOpenTarget(
-  url: string,
-  target: OAuthOpenTarget,
-  onCopy: (url: string) => void,
-): void {
-  if (!url) return;
-  switch (target) {
-    case "ade-browser":
-      openUrlInAdeBrowser(url);
-      return;
-    case "system":
-      openExternalUrl(url);
-      return;
-    case "copy":
-      onCopy(url);
-      return;
-    case "view":
-      return;
-  }
-}
-
-type Phase = "form" | "starting" | "waiting" | "error";
-
+/**
+ * Sign in to one provider inside OpenCode, in a sheet of its own: the ways to
+ * sign in, then the sign-in. With one way and no questions it starts at once.
+ */
 export function OAuthConnectModal({
   providerId,
   providerName,
@@ -131,419 +30,85 @@ export function OAuthConnectModal({
   providerName: string;
   /** The provider's full auth-method list (index is meaningful to the backend). */
   methods: OpenCodeProviderAuthMethod[];
-  /** The OAuth method to open on, when the user already picked one. */
+  /** The way to start with, when the person already picked one. */
   initialMethodIndex?: number;
   onClose: () => void;
+  /** Runs once "Signed in" has been seen, or when the sheet closes before that. */
   onConnected: () => void;
 }) {
-  // The OAuth flow runs in the page's machine's runtime; start, cancel and the
-  // status feed must all name that machine.
-  const { pin } = useSettingsMachineScope();
-  // The parent's callbacks are read through refs so the effects below re-run
-  // only when the machine or provider changes: a re-run mid-flow cancels the
-  // sign-in (unmount cleanup) or re-anchors a pinned status feed past its
-  // "connected" event. `pin` itself is stable per machine (SettingsMachineScope).
-  const onConnectedRef = useRef(onConnected);
-  onConnectedRef.current = onConnected;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const oauthMethods = useMemo(
-    () => methods.map((method, index) => ({ method, index })).filter((entry) => entry.method.type === "oauth"),
-    [methods],
-  );
+  const { isThisMachine, machineName } = useSettingsMachineScope();
+  const target = useMemo(() => ({ providerId, providerName, methods }), [methods, providerId, providerName]);
+  const connectedRef = useRef(false);
+  const latest = useRef({ onClose, onConnected });
+  latest.current = { onClose, onConnected };
+  const finish = useCallback(() => {
+    if (connectedRef.current) {
+      connectedRef.current = false;
+      latest.current.onConnected();
+    }
+    latest.current.onClose();
+  }, []);
+  // The caller must hear of a saved login also when the page takes the sheet away.
+  useEffect(() => () => {
+    if (connectedRef.current) latest.current.onConnected();
+  }, []);
+
+  const signIn = useOpenCodeSignIn({ target, onConnected: () => { connectedRef.current = true; } });
   const hostSignIn = useOpenCodeHostSignIn(providerId, methods);
-  const [methodIndex, setMethodIndex] = useState(() => {
-    const usable = oauthMethods.filter((entry) => !hostSignIn.isBlocked(entry.method));
-    return usable.find((entry) => entry.index === initialMethodIndex)?.index
-      ?? usable[0]?.index
-      ?? oauthMethods[0]?.index
-      ?? 0;
+  const { rows, more } = openCodeMethodRows({
+    providerId,
+    providerName,
+    methods,
+    hostSignIn,
+    machineLabel: signInMachineWords(isThisMachine, machineName),
+    disabled: false,
+    onPick: signIn.pick,
   });
-  const method = methods[methodIndex];
-  const blocked = method !== undefined && hostSignIn.isBlocked(method);
-  const prompts = method?.prompts ?? [];
+  const oauthRows = rows.filter((row) => methods[Number(row.id)]?.type === "oauth");
+  const oauthMore = more.filter((row) => methods[Number(row.id)]?.type === "oauth");
+  const [lead, ...rest] = oauthRows;
 
-  const [inputs, setInputs] = useState<Record<string, string>>(() => buildPromptDefaults(prompts));
-  const [openTarget, setOpenTarget] = useState<OAuthOpenTarget>(() => readStoredOpenTarget());
-  const [phase, setPhase] = useState<Phase>("form");
-  useActiveSignInLock(phase === "starting" || phase === "waiting");
-  const [startResult, setStartResult] = useState<OpenCodeOAuthStartResult | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [showFullUrl, setShowFullUrl] = useState(false);
-  const { copy, isCopied } = useCopyToClipboard();
-
-  const copyText = async (text: string, kind: "url" | "code") => {
-    if (!text) return;
-    await copy(text, kind);
-  };
-
-  const visiblePrompts = prompts.filter((prompt) => promptVisible(prompt, inputs));
-  const deviceCode = extractDeviceCode(startResult?.instructions);
-  const host = extractHost(startResult?.url);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  // Enter opens the sign-in page (and copies the code) while ADE waits.
-  useEnterOpensSignInPage(rootRef, phase === "waiting" ? startResult?.url ?? null : null, deviceCode, openExternalUrl);
-
-  // Tracks whether a backend flow is in flight so unmount can cancel it —
-  // in-modal close paths cancel explicitly, but a parent unmount (nav away,
-  // settings close) would otherwise leave the poller running to its timeout.
-  const flowActiveRef = useRef(false);
-  const startPendingRef = useRef(false);
-  const cancelRequestedRef = useRef(false);
-  const pinKey = pin?.key ?? null;
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const providerIdRef = useRef(providerId);
-  providerIdRef.current = providerId;
-  useEffect(
-    () => () => {
-      cancelRequestedRef.current = true;
-      if (startPendingRef.current || flowActiveRef.current) {
-        void window.ade.ai.opencodeOAuthCancel({ providerId: providerIdRef.current }, pinRef.current).catch(() => undefined);
-      }
-    },
-    [],
-  );
-
-  // Subscribe to backend OAuth status pushes for this provider.
+  // Nothing to choose: go straight to the one way there is.
+  const only = initialMethodIndex ?? (oauthRows.length === 1 && oauthMore.length === 0 && !lead?.blocked ? Number(lead!.id) : null);
+  const startedRef = useRef(false);
+  const { pick } = signIn;
   useEffect(() => {
-    const unsubscribe = window.ade.ai.onOpencodeOAuthStatus((event: OpenCodeOAuthStatusEvent) => {
-      if (event.providerId !== providerId) return;
-      if (event.state !== "pending") flowActiveRef.current = false;
-      // This dialog cancelled it, and already shows why.
-      if (event.state === "cancelled" && cancelRequestedRef.current) return;
-      if (event.state === "connected") {
-        onConnectedRef.current();
-        onCloseRef.current();
-      } else if (event.state === "failed" || event.state === "timeout" || event.state === "cancelled") {
-        setPhase("error");
-        setErrorMessage(
-          event.error
-            ?? (event.state === "timeout"
-              ? "Timed out waiting for approval."
-              : event.state === "cancelled"
-                ? "Sign-in was cancelled."
-                : "Sign-in failed."),
-        );
-      }
-    }, pinRef.current);
-    return () => {
-      unsubscribe();
-    };
-  }, [pinKey, providerId]);
+    if (startedRef.current || only === null) return;
+    startedRef.current = true;
+    pick(only);
+  }, [only, pick]);
 
-  const startFlow = async () => {
-    cancelRequestedRef.current = false;
-    startPendingRef.current = true;
-    writeStoredOpenTarget(openTarget);
-    setPhase("starting");
-    setErrorMessage(null);
-    setShowFullUrl(openTarget === "view");
-    try {
-      const filteredInputs: Record<string, string> = {};
-      for (const prompt of visiblePrompts) {
-        filteredInputs[prompt.key] = inputs[prompt.key] ?? "";
-      }
-      const result = await window.ade.ai.opencodeOAuthStart({
-        providerId,
-        methodIndex,
-        inputs: Object.keys(filteredInputs).length ? filteredInputs : undefined,
-      }, pin);
-      startPendingRef.current = false;
-      if (cancelRequestedRef.current) {
-        void window.ade.ai.opencodeOAuthCancel({ providerId }, pin).catch(() => undefined);
-        return;
-      }
-      const refusal = !result.url
-        ? null
-        : !isAllowedOpenCodeOAuthUrl(result.url)
-          ? "OpenCode returned an unsafe OAuth URL."
-          : hostSignIn.browserOn && openCodeOAuthUrlReturnsToLocalhost(result.url)
-            ? `This sign-in needs a browser on ${hostSignIn.browserOn}. Use another method, or sign in there.`
-            : null;
-      if (refusal) {
-        cancelRequestedRef.current = true;
-        void window.ade.ai.opencodeOAuthCancel({ providerId }, pin).catch(() => undefined);
-        setPhase("error");
-        setErrorMessage(refusal);
-        return;
-      }
-      if (result.url) {
-        applyOpenTarget(result.url, openTarget, (url) => {
-          void copyText(url, "url");
-        });
-      }
-      setStartResult(result);
-      flowActiveRef.current = true;
-      setPhase("waiting");
-    } catch (err) {
-      startPendingRef.current = false;
-      if (cancelRequestedRef.current) return;
-      setPhase("error");
-      setErrorMessage(plainErrorText(err, `${BRAND.NAME} couldn't start that sign-in.`));
-    }
+  useSuccessHold(signIn.stage === "done" ? "done" : "form", finish);
+  const choosing = signIn.stage === "idle";
+  // Closing takes the sheet away, and that stops a sign-in that runs.
+  const toList = () => {
+    if (signIn.stage === "done" || only !== null) finish();
+    else signIn.leave();
   };
+  const footer = choosing
+    ? { status: null, actions: [{ label: "Close", onClick: finish, variant: "secondary" as const }] }
+    : openCodeSignInFooter(signIn, { back: only === null ? "Back" : "Close", onBack: toList });
+  const place = useOpenCodePlace();
 
-  const handleCancel = async () => {
-    cancelRequestedRef.current = true;
-    flowActiveRef.current = false;
-    try {
-      await window.ade.ai.opencodeOAuthCancel({ providerId }, pin);
-    } catch {
-      // Best-effort — closing regardless.
-    }
-    onClose();
-  };
-
-  const labelStyle: React.CSSProperties = {
-    fontSize: 10,
-    fontFamily: MONO_FONT,
-    textTransform: "uppercase",
-    letterSpacing: "1px",
-    color: COLORS.textMuted,
-  };
-  const fieldStyle: React.CSSProperties = {
-    width: "100%",
-    background: COLORS.cardBgSolid,
-    border: `1px solid ${COLORS.border}`,
-    color: COLORS.textPrimary,
-    padding: "8px 10px",
-    fontSize: 12,
-    fontFamily: SANS_FONT,
-    outline: "none",
-  };
-
-  const waitingHint =
-    openTarget === "ade-browser"
-      ? host
-        ? `We opened ${host} in ${BRAND.NAME}’s browser.`
-        : `We opened ${BRAND.NAME}’s browser.`
-      : openTarget === "system"
-        ? host
-          ? `We opened ${host} in your system browser.`
-          : "We opened your system browser."
-      : openTarget === "copy"
-        ? isCopied("url")
-          ? "Sign-in link copied — paste it where you can complete login."
-          : "Use the full link below to finish signing in."
-          : "Use the full link below to finish signing in.";
-
-  const resetToForm = () => {
-    setPhase("form");
-    setErrorMessage(null);
-    setStartResult(null);
-  };
-  const cancelAction: DialogAction = { label: "Cancel", onClick: () => void handleCancel(), variant: "secondary" };
-  const footerActions: DialogAction[] =
-    phase === "form" || phase === "starting"
-      ? [
-          cancelAction,
-          {
-            label: phase === "starting" ? "Starting…" : "Connect",
-            onClick: () => void startFlow(),
-            disabled: phase === "starting" || blocked,
-            variant: "solid",
-          },
-        ]
-      : phase === "waiting"
-        ? [cancelAction]
-        : [
-            { label: "Close", onClick: () => void handleCancel(), variant: "secondary" },
-            { label: "Try again", onClick: resetToForm, variant: "solid" },
-          ];
-
-  // Raised from inside the provider detail dialog, so it sits one layer up.
   return (
-    <Dialog
-      open
-      onOpenChange={(next) => {
-        if (!next) void handleCancel();
-      }}
-      layer="nestedDialog"
-      // JSX title keeps the close button's plain "Close" label.
-      title={<>Connect {providerName}</>}
-      icon={<ProviderLogo family={providerId} size={18} />}
-      tone="accent"
-      width={448}
-      maxHeight="85vh"
-      preventAutoFocus
-      bodyStyle={{ display: "flex", flexDirection: "column", gap: 14 }}
-      panelStyle={providerThemeVars(providerBrand("opencode"))}
-      actions={footerActions}
+    <OpenCodeSheet
+      providerId={providerId}
+      providerName={providerName}
+      title={`Sign in to ${providerName}`}
+      place={place}
+      viewKey={signIn.stage}
+      turn={signIn.stage === "done"}
+      status={footer.status}
+      actions={footer.actions}
+      onClose={finish}
     >
-      <div className="ade-sis" data-compact="true" ref={rootRef} style={{ gap: 14 }}>
-      {phase === "error" ? (
-        <SignInFailure
-          title={errorMessage ?? "Sign-in failed."}
-          report={formatSignInFailureReport({
-            provider: `opencode/${providerId}`,
-            providerLabel: `OpenCode: ${providerName}`,
-            place: "the computer this page shows",
-            stage: startResult?.url ? "after the sign-in page opened" : "before the sign-in page opened",
-            title: errorMessage ?? "Sign-in failed.",
-            detail: null,
-            output: startResult?.instructions ?? null,
-            secrets: [deviceCode, startResult?.url],
-          })}
+      {choosing ? (
+        <SignInMethodRows
+          label={`Ways to sign in to ${providerName}`}
+          rows={lead ? [{ ...lead, action: lead.blocked ? null : "Sign in" }, ...rest] : []}
+          more={oauthMore}
         />
-      ) : null}
-
-      {phase === "form" || phase === "starting" ? (
-        <>
-          {oauthMethods.length > 1 ? (
-            <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <span style={labelStyle}>Method</span>
-              <select
-                value={methodIndex}
-                onChange={(event) => {
-                  const nextMethodIndex = Number(event.target.value);
-                  setMethodIndex(nextMethodIndex);
-                  setInputs(buildPromptDefaults(methods[nextMethodIndex]?.prompts ?? []));
-                }}
-                style={fieldStyle}
-              >
-                {oauthMethods.map((entry) => (
-                  <option
-                    key={entry.index}
-                    value={entry.index}
-                    disabled={hostSignIn.isBlocked(entry.method) && entry.index !== methodIndex}
-                  >
-                    {hostSignIn.isBlocked(entry.method)
-                      ? `${entry.method.label} — needs a browser on ${hostSignIn.browserOn}`
-                      : entry.method.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-
-          {blocked ? (
-            <div style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.warning, lineHeight: 1.5 }}>{hostSignIn.reason}</div>
-          ) : null}
-
-          {visiblePrompts.map((prompt) =>
-            prompt.type === "select" ? (
-              <label key={prompt.key} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={labelStyle}>{prompt.message}</span>
-                <select
-                  value={inputs[prompt.key] ?? ""}
-                  onChange={(event) => setInputs((prev) => ({ ...prev, [prompt.key]: event.target.value }))}
-                  style={fieldStyle}
-                >
-                  {(prompt.options ?? []).map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                      {option.hint ? ` — ${option.hint}` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              <label key={prompt.key} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={labelStyle}>{prompt.message}</span>
-                <input
-                  value={inputs[prompt.key] ?? ""}
-                  placeholder={prompt.placeholder}
-                  onChange={(event) => setInputs((prev) => ({ ...prev, [prompt.key]: event.target.value }))}
-                  style={fieldStyle}
-                />
-              </label>
-            ),
-          )}
-
-          <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={labelStyle}>Open sign-in link in</span>
-            <select
-              aria-label="Open sign-in link in"
-              value={openTarget}
-              onChange={(event) => setOpenTarget(event.target.value as OAuthOpenTarget)}
-              style={fieldStyle}
-            >
-              {OPEN_TARGET_OPTIONS.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <SignInAccountNote providerLabel={providerName} expectedAccount={null} />
-          <div style={{ fontSize: 11, fontFamily: MONO_FONT, color: COLORS.textMuted, lineHeight: 1.5 }}>
-            OpenCode completes sign-in on the machine running the runtime. This dialog closes automatically after approval.
-          </div>
-        </>
-      ) : null}
-
-      {phase === "waiting" ? (
-        <>
-          <SignInAccountNote providerLabel={providerName} expectedAccount={null} />
-          <SignInSteps stage="waiting">
-            <div style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textPrimary, lineHeight: 1.5 }}>
-              {waitingHint}
-            </div>
-
-            <SignInCodePanel
-              url={startResult?.url ?? null}
-              deviceCode={deviceCode}
-              open={openExternalUrl}
-              hint={deviceCode ? "Check that the page shows this code, then approve." : null}
-            />
-
-            {!deviceCode && startResult?.instructions ? (
-              <code
-                style={{
-                  display: "block",
-                  fontSize: 11,
-                  fontFamily: MONO_FONT,
-                  color: COLORS.textSecondary,
-                  background: "color-mix(in srgb, var(--color-muted-fg) 12%, transparent)",
-                  border: `1px solid ${COLORS.border}`,
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                  overflowWrap: "anywhere",
-                  whiteSpace: "pre-wrap",
-                }}
-              >
-                {startResult.instructions}
-              </code>
-            ) : null}
-
-            {startResult?.url ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={labelStyle}>Sign-in link</span>
-                  <button
-                    type="button"
-                    style={{ ...outlineButton({ height: 24, padding: "0 8px", fontSize: 12 }), border: "none" }}
-                    onClick={() => setShowFullUrl((v) => !v)}
-                  >
-                    {showFullUrl ? "Hide" : "View full link"}
-                  </button>
-                </div>
-                {showFullUrl ? (
-                  <code
-                    style={{
-                      display: "block",
-                      fontSize: 11,
-                      fontFamily: MONO_FONT,
-                      color: COLORS.textSecondary,
-                      background: "color-mix(in srgb, var(--color-muted-fg) 12%, transparent)",
-                      border: `1px solid ${COLORS.border}`,
-                      borderRadius: 8,
-                      padding: "10px 12px",
-                      overflowWrap: "anywhere",
-                      wordBreak: "break-all",
-                    }}
-                  >
-                    {startResult.url}
-                  </code>
-                ) : null}
-              </div>
-            ) : null}
-          </SignInSteps>
-        </>
-      ) : null}
-      </div>
-    </Dialog>
+      ) : <OpenCodeSignInBody signIn={signIn} />}
+    </OpenCodeSheet>
   );
 }

@@ -264,14 +264,6 @@ export type RemoteRuntimePortForward = {
   lastUsedAt: number;
 };
 
-/** Linear's browser sign-in on another machine: the person's own, or the install of the DAEX agent. */
-export type RemoteRuntimeLinearSignInArgs = {
-  id: string;
-  projectId: string;
-  projectRootPath?: string | null;
-  purpose: "user" | "agent-install";
-};
-
 export type RemoteRuntimeSshHostKeyIdentity = {
   targetId: string;
   host: string;

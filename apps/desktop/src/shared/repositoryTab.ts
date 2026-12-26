@@ -4,7 +4,7 @@ import { isDaexHostedRemote } from "./codeHost";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
 import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
 import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "./projectFolderState";
-import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "./machineIdentity";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME, UNNAMED_MACHINE_NAME } from "./machineIdentity";
 import type { ContainmentPlatform } from "./pathCase";
 import { normalizePathForComparison } from "./pathNormalize";
 import { remoteProjectBindingKey } from "./projectIdentity";
@@ -375,7 +375,7 @@ export function buildRepositoryCopies(
         : inputs.adeCloudMachineLabel?.({ hostname: null, machineKey: fields.machineKey }))
         ?? (connection
           ? machineName(connection)
-          : inputs.machineNames?.[fields.machineKey]?.trim() || "Another computer"),
+          : inputs.machineNames?.[fields.machineKey]?.trim() || UNNAMED_MACHINE_NAME),
       isThisMachine: false,
       isMain: fields.isMain,
       online: connection?.state === "connected",

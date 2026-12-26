@@ -19,9 +19,8 @@ import { Dialog, DialogTitle, type DialogAction } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { isImeComposing } from "../../../lib/imeComposition";
-import { providerBrand, providerThemeVars } from "./providerBrand";
+import { providerBrand, providerThemeVars, type ProviderBrand } from "./providerBrand";
 import { SolidLogo } from "./ProviderHero";
-import { CopyReportButton } from "./providerUi";
 import "./signInSheet.css";
 import { BRAND } from "../../../../shared/brand";
 
@@ -74,8 +73,13 @@ export function signInMachineWords(isThisMachine: boolean, machineName: string):
 // ── Logo and banner ──
 
 /** The provider's logo as it stands on its banner; `turn` spins it once (the success moment). */
-export function SignInBrandLogo({ providerId, size, turn = false }: { providerId: string; size: number; turn?: boolean }) {
-  const brand = providerBrand(providerId);
+export function SignInBrandLogo({ providerId, size, turn = false, brand = providerBrand(providerId) }: {
+  providerId: string;
+  size: number;
+  turn?: boolean;
+  /** A provider inside OpenCode brings its own (`openCodeProviderBrand`). */
+  brand?: ProviderBrand;
+}) {
   return (
     <span className="ade-sis-logo" data-turn={turn ? "true" : undefined} style={{ width: size + 14, height: size + 14 }}>
       {brand.logo.kind === "solid" ? (
@@ -96,6 +100,8 @@ export function SignInBrandLogo({ providerId, size, turn = false }: { providerId
  */
 function SignInSheetHeader({
   providerId,
+  brand,
+  art,
   title,
   place,
   turn,
@@ -103,6 +109,9 @@ function SignInSheetHeader({
   closeLabel,
 }: {
   providerId: string;
+  brand: ProviderBrand;
+  /** Drawn art, in place of the brand's banner image. */
+  art?: React.ReactNode;
   title: React.ReactNode;
   /** "on Mac Studio", or null on this computer. */
   place: string | null;
@@ -110,7 +119,6 @@ function SignInSheetHeader({
   onClose: () => void;
   closeLabel: string;
 }) {
-  const brand = providerBrand(providerId);
   return (
     <div className="ade-sis-banner" data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
       {brand.bannerArt ? (
@@ -121,9 +129,9 @@ function SignInSheetHeader({
           draggable={false}
           style={{ opacity: brand.bannerArt.opacity ?? 1 }}
         />
-      ) : null}
+      ) : art ?? null}
       <div className="ade-sis-banner-shade" aria-hidden />
-      <SignInBrandLogo providerId={providerId} size={34} turn={turn} />
+      <SignInBrandLogo providerId={providerId} brand={brand} size={34} turn={turn} />
       <div className="ade-sis-heading">
         <DialogTitle asChild>
           <h2 className="ade-sis-title">{title}</h2>
@@ -145,6 +153,8 @@ function SignInSheetHeader({
  */
 export function SignInSheetDialog({
   providerId,
+  brand = providerBrand(providerId),
+  art,
   title,
   place,
   turn,
@@ -160,6 +170,9 @@ export function SignInSheetDialog({
   children,
 }: {
   providerId: string;
+  /** The look of a provider with no page of its own (`openCodeProviderBrand`). */
+  brand?: ProviderBrand;
+  art?: React.ReactNode;
   title: string;
   place: string | null;
   /** The logo turns once (the success moment). */
@@ -176,7 +189,6 @@ export function SignInSheetDialog({
   testId?: string;
   children: React.ReactNode;
 }) {
-  const brand = providerBrand(providerId);
   return (
     <Dialog
       open
@@ -209,7 +221,7 @@ export function SignInSheetDialog({
     >
       {/* The header stays put; only the part under it scrolls (`data-sheet`). */}
       <div className="ade-sis" data-sheet="true" ref={rootRef} data-testid={testId}>
-        <SignInSheetHeader providerId={providerId} title={title} place={place} turn={turn} onClose={onClose} closeLabel={closeLabel} />
+        <SignInSheetHeader providerId={providerId} brand={brand} art={art} title={title} place={place} turn={turn} onClose={onClose} closeLabel={closeLabel} />
         <div className="ade-sis-body">{children}</div>
       </div>
     </Dialog>
@@ -381,6 +393,8 @@ export function SignInCodePanel({
   deviceCode,
   hint,
   open = openWithApp,
+  openLabel = "Open sign-in page",
+  moreActions,
   focusOpen = false,
   codeTestId,
 }: {
@@ -389,6 +403,10 @@ export function SignInCodePanel({
   /** One line under the buttons: what to do on the page. */
   hint?: React.ReactNode;
   open?: OpenUrl;
+  /** "Open again" for a page that opened by itself. */
+  openLabel?: string;
+  /** More buttons in the row (another browser). */
+  moreActions?: React.ReactNode;
   /** Put focus on "Open sign-in page" when it appears, so Enter opens it. */
   focusOpen?: boolean;
   /** `data-testid` of the code row. */
@@ -435,7 +453,7 @@ export function SignInCodePanel({
             data-primary="true"
             onClick={() => void openSignInPage(url, deviceCode, open).then(setCodeCopiedByOpen)}
           >
-            <ArrowSquareOut size={13} /> Open sign-in page
+            <ArrowSquareOut size={13} /> {openLabel}
           </button>
           <button type="button" className="ade-sis-button" onClick={() => void copy(url, "link")}>
             {isCopied("link") ? <Check size={13} /> : <Copy size={13} />} {isCopied("link") ? "Copied" : "Copy link"}
@@ -445,6 +463,7 @@ export function SignInCodePanel({
               <QrCode size={13} /> {showQr ? "Hide QR" : "QR"}
             </button>
           ) : null}
+          {moreActions}
         </div>
       ) : null}
       {url && deviceCode && showQr && !streamerMode ? (
@@ -604,7 +623,7 @@ function CopyReportLine({ report }: { report: string }) {
   return (
     <button
       type="button"
-      className="mt-[4px] inline-flex items-center gap-[5px] rounded-[4px] text-muted-fg underline-offset-2 hover:text-fg hover:underline"
+      className="mt-[4px] inline-flex items-center gap-[5px] self-start rounded-[4px] text-[12px] text-muted-fg underline-offset-2 hover:text-fg hover:underline"
       onClick={() => void copy(report)}
     >
       {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
@@ -688,11 +707,7 @@ export function SignInFailure({
   const extra = children || report ? (
     <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
       {children}
-      {report ? (
-        <span style={{ marginTop: 2, maxWidth: 240 }}>
-          <CopyReportButton report={report} label="Copy details for support" />
-        </span>
-      ) : null}
+      {report ? <CopyReportLine report={report} /> : null}
     </span>
   ) : undefined;
   return (

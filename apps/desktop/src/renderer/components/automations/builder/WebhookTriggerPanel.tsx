@@ -49,6 +49,7 @@ import { confirmDialog } from "../../ui/dialog";
 import { showToast } from "../../app/toast/toastStore";
 import { SettingsToggle } from "../../settings/settingsSectionUi";
 import { LinearMark } from "../../lanes/linearBrand";
+import { useAutomationFeatureGate } from "../automationFeatureGate";
 import { inputCls, labelCls, selectCls } from "../designTokens";
 import { choiceCls, eyebrowCls, panelCls, tagCls, toneTextCls } from "../webhookSurface";
 import { WebhookDeliveries } from "./WebhookDeliveries";
@@ -168,10 +169,10 @@ function HowItWorks({ presetLabel, onDismiss }: { presetLabel: string; onDismiss
   );
 }
 
-function RouteBadge({ endpoint }: { endpoint: AutomationWebhookEndpoint }) {
+function RouteBadge({ endpoint, machineName }: { endpoint: AutomationWebhookEndpoint; machineName: string | null }) {
   if (endpoint.route === "relay") return <span className={tagCls("ok")}>PUBLIC · {BRAND.NAME} RELAY</span>;
   if (endpoint.route === "gateway") return <span className={tagCls("ok")}>PUBLIC · YOUR ADDRESS</span>;
-  return <span className={tagCls("warn")}>This computer only</span>;
+  return <span className={tagCls("warn")}>{machineName ? `${machineName} only` : "This computer only"}</span>;
 }
 
 function FilterRow({
@@ -242,6 +243,8 @@ export function WebhookTriggerPanel({
   onUsePrompt?: (prompt: string) => void;
 }) {
   const api = webhooksApi();
+  // Set when the rule runs on another computer, so the panel names that one.
+  const { machineName } = useAutomationFeatureGate();
   const config = trigger.webhook ?? null;
   const hookId = config?.hookId ?? null;
   const preset = webhookPresetDef(config?.preset ?? "generic");
@@ -478,7 +481,7 @@ export function WebhookTriggerPanel({
   const promptIsEmpty = !agentPrompt?.trim();
 
   if (!api) {
-    return <p className="text-[11px] text-muted-fg/70">Webhooks need a newer {BRAND.NAME} runtime on this machine.</p>;
+    return <p className="text-[11px] text-muted-fg/70">Webhooks need a newer {BRAND.NAME} runtime on {machineName ?? "this computer"}.</p>;
   }
 
   return (
@@ -550,8 +553,8 @@ export function WebhookTriggerPanel({
                 </Button>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-fg">
-                <RouteBadge endpoint={endpoint} />
-                {endpoint.route === "relay" ? <span>If this computer is asleep, {BRAND.NAME} keeps requests for up to 3 days and runs them when it wakes.</span> : null}
+                <RouteBadge endpoint={endpoint} machineName={machineName} />
+                {endpoint.route === "relay" ? <span>If {machineName ?? "this computer"} is asleep, {BRAND.NAME} keeps requests for up to 3 days and runs them when it wakes.</span> : null}
               </div>
               {endpoint.route === "local" && endpoint.setupError ? (
                 <Banner layout="inline" model={{ id: "webhook-local-only", tone: "warning", title: endpoint.setupError }} />
@@ -563,8 +566,8 @@ export function WebhookTriggerPanel({
               model={{
                 id: "webhook-other-machine",
                 tone: "info",
-                title: endpoint.setupError ?? "This URL lives on another machine.",
-                actions: [{ label: "Make a URL here", onClick: () => void recreateHere(), disabled: creating }],
+                title: endpoint.setupError ?? "This URL was made on another computer.",
+                actions: [{ label: machineName ? `Make a URL on ${machineName}` : "Make a URL here", onClick: () => void recreateHere(), disabled: creating }],
               }}
             />
           ) : endpointError ? (
@@ -822,6 +825,7 @@ export function WebhookTriggerPanel({
                 hookId={hookId}
                 deliveries={deliveries}
                 runtimePin={runtimePin}
+                machineName={machineName}
                 onChanged={() => void refreshDeliveries()}
               />
             ) : null}

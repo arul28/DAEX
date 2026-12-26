@@ -19,7 +19,10 @@ import { buildLinearAgentRuleDraft } from "../automations/templates/templateData
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { IntegrationCard } from "./integrations/IntegrationChrome";
 import { linearBrowserSignInAvailable, useLinearSignIn } from "./integrations/linearSignIn";
-import { NEEDS_PROJECT_COMPUTER, useThisComputerCopyPin } from "./ProjectCopyScope";
+import { useRereadOnReturn } from "./integrations/useRereadOnReturn";
+import { useThisComputerCopyPin } from "./ProjectCopyScope";
+import { useProjectComputers } from "./ProjectComputersNotice";
+import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { requirePin } from "../../state/repositoryScope";
 import { showToast } from "../app/toast/toastStore";
 import { useProjectPageShown } from "../../lib/projectPageShown";
@@ -52,28 +55,35 @@ function Field({ label, children, wide = false }: { label: string; children: Rea
 
 /**
  * The "ADE agent" card on Settings › Integrations › Linear. Installs
- * the agent in the workspace, makes this machine's delegation rules, and says
+ * the agent in the workspace, makes the project's delegation rules, and says
  * where delegations from teammates go.
  *
- * `pin` is the Settings page's machine: membership, rules and the install all
- * belong to that machine's runtime. Null follows the tab's binding. A DAEX
- * Cloud pin has no runtime, so the card then only says that it needs a computer.
+ * The agent belongs to the Linear workspace and the DAEX account, so `pin` is
+ * only the way to ask: a computer that has the project, or the account (a DAEX
+ * Cloud pin) while none is online. A rule is different: it names a model and
+ * works in a copy of the project, so a new one is made on a computer.
  *
  * `viewerIsAdmin` comes from the same machine's Linear connection. Linear lets
  * only workspace admins approve the agent, so a member is offered a note for
  * an admin instead of an Add that Linear would refuse. Null (unknown) keeps Add.
  */
-export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null }: {
+export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null, project = null }: {
   connected: boolean;
   viewerIsAdmin?: boolean | null;
   pin?: OpenProjectBinding | null;
+  /** The project the page is about, for an approval that outlives a change of computer. */
+  project?: string | null;
 }) {
   const navigate = useNavigate();
+  const { isThisMachine, machineName } = useSettingsMachineScope();
   // The rules live in a copy of the project: the page machine's copy, or this
   // computer's copy when the page is about this computer.
   const thisComputerCopyPin = useThisComputerCopyPin();
-  const rulePin = pin ?? thisComputerCopyPin;
-  const noComputer = isAdeCloudBinding(pin);
+  const rulePin = isAdeCloudBinding(pin) ? null : pin ?? thisComputerCopyPin;
+  const computers = useProjectComputers(!rulePin);
+  // The latest pin, read by key: a pin rebuilt for the same computer must not restart a load.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const [overview, setOverview] = useState<LinearAgentOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -93,12 +103,16 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   const descriptor = effectiveModelId ? getModelById(effectiveModelId) : undefined;
   const hasReasoning = (descriptor?.reasoningTiers?.length ?? 0) > 0;
 
+  // The page stays while the way to ask changes, so an answer from the one before is late.
+  const readRef = useRef(0);
   const load = useCallback(async () => {
     const cto = window.ade?.cto;
     if (!cto?.getLinearAgentOverview) {
       setError(`This version of ${BRAND.NAME} can't set up the agent.`);
       return;
     }
+    const pin = pinRef.current;
+    const read = ++readRef.current;
     setLoading(true);
     try {
       let next = await cto.getLinearAgentOverview(requirePin(pin));
@@ -106,29 +120,35 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
         registeredOnceRef.current = true;
         next = await cto.registerLinearAgentMember(undefined, requirePin(pin)).catch(() => next);
       }
+      if (readRef.current !== read) return;
       setOverview(next);
       setError(null);
     } catch (err) {
-      setError(plainErrorText(err, `Could not load the ${BRAND.NAME} agent.`));
+      if (readRef.current === read) setError(plainErrorText(err, `Could not load the ${BRAND.NAME} agent.`));
     } finally {
-      setLoading(false);
+      if (readRef.current === read) setLoading(false);
     }
-  }, [pin]);
+  }, []);
 
   useEffect(() => {
-    if (connected && !noComputer) void load();
-  }, [connected, load, noComputer]);
+    if (connected) void load();
+  }, [connected, load, pin?.key]);
+  // An admin adds the agent from their own computer, and a teammate starts to use it from theirs.
+  useRereadOnReturn(() => {
+    if (connected) void load();
+  });
 
   const pageShown = useProjectPageShown();
   const install = useLinearSignIn({
     purpose: "agent-install",
     pin,
+    project,
     paused: !pageShown,
     onDone: () => void load(),
     onFailed: setError,
   });
   const installing = install.phase === "starting" || install.phase === "waiting";
-  const canInstall = linearBrowserSignInAvailable();
+  const canInstall = linearBrowserSignInAvailable("agent-install");
 
   // Linear sends the approval back to the computer whose browser opened it, so
   // an admin cannot finish this install from a link; they add ADE from their
@@ -153,8 +173,12 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
     setError(null);
     try {
       const next = await work();
-      if (next) setOverview(next);
-      else await load();
+      if (next) {
+        // A read that still runs would put the old answer back.
+        readRef.current += 1;
+        setLoading(false);
+        setOverview(next);
+      } else await load();
     } catch (err) {
       setError(plainErrorText(err, "That did not work."));
     } finally {
@@ -206,17 +230,21 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   const rules = live?.rules ?? [];
   const otherMembers = status ? status.members.filter((member) => !member.isMe) : [];
   const unreachable = live != null && !live.available;
+  const needsAccount = unreachable && /^Sign in to /.test(live.message ?? "");
+  // The computer that answered is the one with no account: this one, or the one that has the project.
+  const signInHere = isThisMachine || isAdeCloudBinding(pin);
   const checking = connected && loading && !overview;
   const rulesDone = installed && rules.length > 0;
 
   const badge = !connected ? null
     : checking ? <span className="kit-tag">Checking…</span>
       : rulesDone ? <span className="kit-tag" data-tone="ok">On</span>
-        : installed ? <span className="kit-tag" data-tone="warn">Pick a model</span>
+        : installed ? rulePin ? <span className="kit-tag" data-tone="warn">Pick a model</span> : <span className="kit-tag">Not on yet</span>
           : status ? <span className="kit-tag">Not added</span> : null;
 
   return (
     <IntegrationCard
+      span="full"
       icon={<Robot size={16} weight="duotone" />}
       title={`${BRAND.NAME} agent`}
       hint={`Your team assigns Linear issues to ${BRAND.NAME}, or mentions @${BRAND.NAME} in a comment. Each one runs on the ${BRAND.NAME} of the person who asked.`}
@@ -237,8 +265,15 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             id: "linear-agent-unreachable",
             tone: "warning",
             icon: <LinearMark size={14} />,
-            title: `Can't reach the ${BRAND.NAME} agent service`,
-            detail: `${overview?.message ?? "No answer from the relay."} Sign in to ${BRAND.NAME} at the top of Settings.`,
+            title: needsAccount
+              ? `Sign in to ${BRAND.NAME}${signInHere ? "" : ` on ${machineName}`} to use the agent`
+              : `Can't reach the ${BRAND.NAME} agent service`,
+            detail: needsAccount
+              ? `Linear sends each issue to a ${BRAND.NAME} account, and that account's computer works on it.`
+              : "Nothing is changed. Try again in a moment.",
+            actions: needsAccount && signInHere
+              ? [{ label: "Sign in", onClick: () => navigate("/account") }]
+              : [{ label: "Try again", busy: loading, onClick: () => void load() }],
           }}
         />
       ) : null}
@@ -250,7 +285,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             tone: "warning",
             icon: <LinearMark size={14} />,
             title: `Issues you assign to ${BRAND.NAME} go to another ${BRAND.NAME} account`,
-            detail: `Linear sends them to a different ${BRAND.NAME} sign-in. Route them here to run them on this account's machines.`,
+            detail: `Linear sends them to a different ${BRAND.NAME} sign-in. Route them here to run them on this account's computers.`,
             actions: [{
               label: busy === "member" ? "Routing…" : "Route to this account",
               variant: "secondary",
@@ -260,8 +295,8 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
         />
       ) : null}
 
-      <ol className="ade-ig-steps">
-        <li className="ade-ig-step" data-done={installed ? "true" : undefined} data-waiting={!connected || noComputer ? "true" : undefined}>
+      <ol className="ade-ig-steps" data-across="true">
+        <li className="ade-ig-step" data-done={installed ? "true" : undefined} data-waiting={!connected ? "true" : undefined}>
           <span className="ade-ig-step-num" aria-hidden>{installed ? <Check size={11} weight="bold" /> : 1}</span>
           <div className="ade-ig-step-main">
             <div className="ade-ig-step-head">
@@ -271,13 +306,28 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             <p className="ade-ig-note">
               {!connected
                 ? "Connect Linear first."
-                : noComputer ? NEEDS_PROJECT_COMPUTER : installed
+                : installed
                   ? `Added to ${status?.orgName ?? "this workspace"}.`
                   : needsAdmin
                     ? `Only an admin of your Linear workspace can add ${BRAND.NAME}, and you are not one. Once an admin adds it from their ${BRAND.NAME}, this step is done for you too.`
-                    : `A workspace admin approves it once. After that, teammates only connect Linear in their own ${BRAND.NAME}.`}
+                    : canInstall
+                      ? `A workspace admin approves it once. After that, teammates only connect Linear in their own ${BRAND.NAME}.`
+                      : `A workspace admin approves it once. Linear sends the approval back to a computer, so add it in the desktop app.`}
             </p>
-            {needsAdmin && status ? (
+            {installed && status?.installedByMe ? (
+              <div className="ade-ig-step-actions">
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-size="sm"
+                  disabled={busy === "uninstall"}
+                  onClick={() => void handleRemove()}
+                >
+                  {busy === "uninstall" ? <CircleNotch size={12} className="animate-spin" /> : null}
+                  Remove from workspace
+                </button>
+              </div>
+            ) : needsAdmin && status ? (
               <div className="ade-ig-step-actions" style={{ flexDirection: "column", alignItems: "flex-start" }}>
                 <button type="button" className="ade-modern-btn" onClick={() => void copyNoteForAdmin(status.orgName ?? "this workspace")}>
                   <Copy size={12} />
@@ -292,7 +342,6 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
                   className="ade-modern-btn"
                   data-tone="primary"
                   disabled={installing || !canInstall}
-                  title={canInstall ? undefined : `Open ${BRAND.NAME} on a computer to add the agent.`}
                   onClick={() => {
                     setError(null);
                     install.start();
@@ -317,6 +366,27 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             <div className="ade-ig-step-head"><b>Choose the model that works your issues</b></div>
             {!installed ? (
               <p className="ade-ig-note">{BRAND.NAME} won&rsquo;t pick one for you. Each assigned issue gets its own lane.</p>
+            ) : rules.length === 0 && !rulePin ? (
+              <>
+                <p className="ade-ig-note">{BRAND.NAME} works each issue in a copy of the project. {computers.title}.</p>
+                <div className="ade-ig-step-actions">
+                  {computers.actions.map((action, index) => (
+                    <button
+                      key={action.label}
+                      type="button"
+                      className="ade-modern-btn"
+                      data-tone={index === 0 ? "primary" : undefined}
+                      disabled={action.disabled || action.busy}
+                      onClick={action.onClick}
+                    >
+                      {action.busy ? <CircleNotch size={12} className="animate-spin" /> : action.icon}
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
+                {computers.error ? <p className="ade-ig-note" data-tone="crit" role="alert">{computers.error}</p> : null}
+                {computers.dialog}
+              </>
             ) : rules.length === 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>
                 <div
@@ -369,9 +439,11 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
                   return (
                     <div key={rule.id} className="ade-ig-mini-row">
                       <span className="kit-dot" data-state={rule.enabled ? "ok" : undefined} />
-                      <span className="ade-ig-mini-title">{kind}</span>
-                      <span className="ade-ig-mini-detail">
-                        {model ?? <span className="kit-tag" data-tone="crit">No model</span>} · {laneModeLabel(rule.laneMode)}{rule.enabled ? "" : " · off"}
+                      <span className="ade-ig-mini-stack">
+                        <span className="ade-ig-mini-title">{kind}</span>
+                        <span className="ade-ig-mini-detail">
+                          {model ?? <span className="kit-tag" data-tone="crit">No model</span>} · {laneModeLabel(rule.laneMode)}{rule.enabled ? "" : " · off"}
+                        </span>
                       </span>
                       <button
                         type="button"
@@ -411,7 +483,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             ) : (
               <p className="ade-ig-note">
                 {installed && status
-                  ? `You're the only one using ${BRAND.NAME} in this workspace so far.`
+                  ? `Or write @${BRAND.NAME} in a comment. You're the only one using ${BRAND.NAME} in this workspace so far.`
                   : `Or write @${BRAND.NAME} in a comment. ${BRAND.NAME} replies in Linear as it works.`}
               </p>
             )}
@@ -454,21 +526,6 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
           </div>
         </li>
       </ol>
-
-      {installed && status?.installedByMe ? (
-        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "auto" }}>
-          <button
-            type="button"
-            className="ade-modern-btn ade-linear-remove"
-            data-variant="ghost"
-            data-size="sm"
-            disabled={busy === "uninstall"}
-            onClick={() => void handleRemove()}
-          >
-            Remove from workspace
-          </button>
-        </div>
-      ) : null}
     </IntegrationCard>
   );
 }

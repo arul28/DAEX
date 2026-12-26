@@ -77,7 +77,7 @@ export function LocationPage() {
       ? `Checking files, git links and dependencies on ${isThisMachine ? "this computer" : machineName}.`
       : available
         ? `What is wrong with this project, and a fix for what ${BRAND.NAME} can fix.`
-        : `Project checks need a newer ${BRAND.NAME} on this computer.`;
+        : `Project checks need a newer ${BRAND.NAME} on ${isThisMachine ? "this computer" : machineName}.`;
 
   const ignoredEntries = report && pin ? ignore.entriesFor(report, "location") : [];
   const showMore = hasProjectFiles || (report != null && passed.length > 0);

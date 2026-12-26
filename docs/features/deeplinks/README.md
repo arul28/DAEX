@@ -78,7 +78,8 @@ Lane, session, commit and artifact links also carry a portable **envelope**
   `project.findForRepo` (git origin from `.git/config`, cached by mtime).
 - `apps/desktop/src/renderer/components/app/App.tsx`
   (`AppNavigationBridge.dispatchTarget`), `InboundDeeplinkModal.tsx`,
-  `renderer/lib/otherMachineNavigation.ts`, `renderer/lib/linkOwnership.ts`,
+  `renderer/lib/otherMachineNavigation.ts`, `renderer/lib/accountProjectForRepo.ts`,
+  `renderer/lib/linkOwnership.ts`,
   `renderer/components/terminals/pendingSessionAnchors.ts`.
 - `apps/ade-cli/src/commands/deeplinks.ts` — `daex open`, `daex link`,
   `daex linear install`; `apps/ade-cli/src/cliChatLocate.ts`
@@ -224,11 +225,29 @@ and the default DAEX preview image.
    repo (`otherMachineNavigation.ts`): open it there, no card. It waits up to 3 s
    for the union. An explicit `machineId` beats a local lane with the same id.
 3. **Another known project** — the envelope repo matches another project
-   (`project.findForRepo`): "Switch project and open".
-4. **Foreign** — a card offering only what the envelope carries (create a lane
+   (`project.findForRepo`): a card that opens that project and goes on there.
+4. **An account project with no copy in reach** — the account's project list has
+   the envelope repo, at its address now or at one from before a rename
+   (`renderer/lib/accountProjectForRepo.ts`; joined by GitHub's repository id,
+   so a fork never matches). Its DAEX Cloud tab opens, and the link goes on
+   there with what the account keeps. A chat with a saved copy opens on that
+   tab too, not in the project in front.
+5. **Foreign** — a card that says what was checked (`InboundLinkMiss`: not in the
+   open project, not on the account, signed out, or the account's projects
+   could not be read), the step that helps (Add project with the repository
+   filled in, Sign in, Try again), and what the envelope carries (create a lane
    from the branch, open the PR or commit on GitHub, open the Linear issue).
+   The lane from a branch is offered only when the open project is the link's
+   repository.
+
+A branch link takes steps 3 to 5 too, so its lane is never made in another
+repository that happens to be in front.
 
 All cards are `InboundDeeplinkModal`. Envelope parsing is lenient.
+
+A newer navigation ends a link that still waits. A tab switch that the link made
+itself does not, nor does the route that this switch brings back
+(`isTabSwitchRestore` in `useProjectRouteOwnership.ts`).
 
 **Session anchors** (`event`, `offset`) cross IPC and are handed one-shot to the
 content surface through `pendingSessionAnchors.ts` (chat scroll and highlight,

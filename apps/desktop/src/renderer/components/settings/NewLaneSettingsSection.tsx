@@ -30,7 +30,7 @@ import { useBranchVarsAutosave } from "./useBranchVarsAutosave";
 import { BranchPreviewBar, BranchVarsEditor } from "./BranchVarsEditor";
 import { WhereButton, useWhereComputers } from "./where/WhereButton";
 import { useCurrentProject } from "../../lib/useCurrentProject";
-import { startSourceBranch } from "../lanes/laneStartOptions";
+import { startHasNoBranch, startSourceBranch } from "../lanes/laneStartOptions";
 import { LaneStartBranchField, LaneStartOnSwitch } from "../lanes/LaneStartPicker";
 import { ComposerPopover, PopItem } from "../lanes/createLaneComposerChips";
 import { useLaneStartMenuData } from "../lanes/useLaneStartMenuData";
@@ -39,6 +39,7 @@ import "./machineSettings.css";
 import "./newLanes.css";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 
 /** Which kind of pattern a project chose, for analytics: never its text. */
 function patternKind(pattern: string): "pattern_daex" | "pattern_ade" | "pattern_user" | "pattern_none" | "pattern_custom" {
@@ -98,7 +99,7 @@ function insertBranchVar(pattern: string, name: string, separator: string): stri
  * says so).
  */
 export function NewLaneRows() {
-  const { pin } = useSettingsMachineScope();
+  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const machine = useStableBinding(pin);
   const projectRoot = useAppStore(selectActiveProjectRoot);
   const { snapshot, failed, retry } = useNewLaneDefaultsState({ projectRoot, pin, revalidate: true });
@@ -135,15 +136,12 @@ export function NewLaneRows() {
 
   if (failed && !snapshot) {
     return (
-      <Banner
-        layout="inline"
-        model={{
-          id: "new-lane-defaults-error",
-          tone: "error",
-          title: `${BRAND.NAME} couldn't read this project's new-lane settings`,
-          detail: `The machine that owns this project may need a newer ${BRAND.NAME}.`,
-          actions: [{ label: "Try again", onClick: retry }],
-        }}
+      <ModernRow
+        title="Couldn't read the new lane settings"
+        hint={isAdeCloudBinding(pin)
+          ? "They are in your account. Check this computer's connection, then try again."
+          : `${isThisMachine ? "This computer" : machineName} may need a newer ${BRAND.NAME}.`}
+        control={<button type="button" className="ade-modern-btn" data-size="sm" onClick={retry}>Try again</button>}
       />
     );
   }
@@ -157,6 +155,7 @@ export function NewLaneRows() {
   }
 
   const sourceBranch = startSourceBranch(start, snapshot);
+  const noBranch = startHasNoBranch(start, snapshot);
 
   return (
     <>
@@ -181,7 +180,12 @@ export function NewLaneRows() {
             <SavedFlash state={saveState} />
           </RowTitle>
         )}
-        hint={sourceBranch ? laneStartSentence(start, sourceBranch, "New lanes") : undefined}
+        hint={sourceBranch
+          ? laneStartSentence(start, sourceBranch, "New lanes")
+          // The account answered and no computer is on, so the branch has no name here.
+          : noBranch ? undefined
+            : start.from === "primary" ? "New lanes will be created from the branch that the main checkout is on."
+              : laneStartSentence(start, "default branch", "New lanes")}
         control={(
           <div className="ade-nl-start">
             <LaneStartBranchField
@@ -201,7 +205,7 @@ export function NewLaneRows() {
           </div>
         )}
       >
-        {sourceBranch ? null : (
+        {noBranch ? (
           <Banner
             layout="inline"
             model={{
@@ -211,7 +215,7 @@ export function NewLaneRows() {
               detail: "New lanes can't start from it until it's on a branch.",
             }}
           />
-        )}
+        ) : null}
       </ModernRow>
       <BranchNameRows snapshot={snapshot} projectName={projectName} flash={flash} fail={fail} />
     </>
@@ -362,7 +366,7 @@ function BranchNameRows({
         <BranchPatternRow
           key={ids[0]}
           anchor={!showShared && index === 0 ? "new-lane-branch-pattern" : undefined}
-          where={(flush) => computers.length < 2 && (showShared || !project) ? <span className="kit-tag">{machineName}</span> : (
+          where={(flush) => computers.length < 2 && (showShared || !project) ? <span className="kit-tag">{computers.find((computer) => ids.includes(computer.id))?.name ?? machineName}</span> : (
             <WhereButton
               setting="Branch names"
               computers={computers}
@@ -424,6 +428,7 @@ function BranchPatternRow({
   flash: () => void;
   fail: (message: string) => void;
 }) {
+  const { isThisMachine, machineName } = useSettingsMachineScope();
   // A brain from before patterns sends none; it names branches `ade/`.
   const saved = naming.branchPattern ?? LEGACY_LANE_BRANCH_PATTERN;
   const presets = patternPresets(user);
@@ -545,7 +550,7 @@ function BranchPatternRow({
   const insertable = INSERTABLE_BRANCH_VARS.filter((entry) => !draft.includes(`{${entry.name}}`));
 
   const hint = !supported
-        ? `The machine that owns this project needs a newer ${BRAND.NAME} to change branch names.`
+        ? `${isThisMachine ? "This computer" : machineName} needs a newer ${BRAND.NAME} to change branch names.`
         : error || (custom && problem)
         ? <span className="ade-nl-warn">{error ?? problem}</span>
         : <>
@@ -723,18 +728,19 @@ function BranchPatternRow({
   );
 }
 
-/** Who the setting follows: the account (per repository) or only this computer. */
+/** Who the setting follows: the account (per repository) or only the computer that has the project. */
 function ScopeChip({ scope }: { scope: NewLaneSettingsScope }) {
+  const { isThisMachine, machineName } = useSettingsMachineScope();
   const account = scope.kind === "account-repo";
   return (
     <span
       className="kit-tag gap-[5px]"
       title={account
         ? `Saved to your ${BRAND.NAME} account for ${scope.repo}. Every computer and phone that opens this repository uses it.`
-        : "These settings are saved on this computer. Sign in, and give the project a Git remote, to use them on your other computers."}
+        : `These settings are saved on ${isThisMachine ? "this computer" : machineName}. Sign in, and give the project a Git remote, to use them on your other computers.`}
     >
       {account ? <UserCircle size={12} weight="duotone" /> : <Desktop size={12} weight="duotone" />}
-      {account ? "Your account" : "This computer"}
+      {account ? "Your account" : isThisMachine ? "This computer" : machineName}
       {account && scope.repo ? <span className="ade-nl-scope-repo">{scope.repo.replace(/^github\.com\//, "")}</span> : null}
     </span>
   );

@@ -34,7 +34,9 @@ import {
   type BorrowableAccount,
   type BorrowedLoginOutcome,
 } from "./borrowedLogins";
+import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
+import { openExternalUrl } from "../../lib/externalLinks";
 import { isHarnessPresetAccountProvider, type HarnessPresetAccountProvider } from "../../../../desktop/src/shared/harnessPresets";
 import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import {
@@ -87,7 +89,6 @@ export type ProxyServiceOptions = {
   supervisor?: ProxySupervisor;
   managementClientFactory?: (status: CliProxyApiSupervisorStatus) => ProxyManagementClient;
   openExternal?: (url: string) => Promise<void> | void;
-  print?: (message: string) => void;
   now?: () => number;
   sleep?: (milliseconds: number) => Promise<void>;
   authTimeoutMs?: number;
@@ -192,20 +193,6 @@ function errorMessage(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : fallback;
 }
 
-async function defaultOpenExternal(url: string, print: (message: string) => void): Promise<void> {
-  if (process.versions.electron) {
-    try {
-      const electron = await import("electron");
-      await electron.shell.openExternal(url);
-      return;
-    } catch {
-      // A headless or partially initialized Electron host falls through to
-      // the same explicit URL output used by the CLI.
-    }
-  }
-  print(url);
-}
-
 function defaultBorrowableAccounts(): BorrowableAccount[] {
   return [...providerInstanceAccounts(), ...cliLoginBorrowableAccounts()];
 }
@@ -258,7 +245,8 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       managementKey: status.managementKey,
     });
   });
-  const print = options.print ?? ((message: string) => console.log(message));
+  /** The link comes back to a localhost port here, so only a browser on this computer can finish it. */
+  const openExternal = options.openExternal ?? openExternalUrl;
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? defaultSleep;
   const authTimeoutMs = options.authTimeoutMs ?? PROXY_AUTH_TIMEOUT_MS;
@@ -480,8 +468,15 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       if (!url || !state) {
         return { status: "error", error: "Proxy sign-in did not return an authorization URL." };
       }
-      if (options.openExternal) await options.openExternal(url);
-      else await defaultOpenExternal(url, print);
+      try {
+        await openExternal(url);
+      } catch {
+        return {
+          status: "error",
+          error: `${BRAND.NAME} could not open a browser on the computer that runs the proxy, and this sign-in finishes only there. `
+            + `The proxy already uses the sign-ins you have in ${BRAND.NAME}, so it needs no login of its own.`,
+        };
+      }
 
       const deadline = now() + Math.max(0, authTimeoutMs);
       let lastStatus: CliProxyApiAuthStatusResponse | null = null;

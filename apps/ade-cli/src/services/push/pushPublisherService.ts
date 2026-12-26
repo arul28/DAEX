@@ -66,7 +66,9 @@ import type {
 } from "./attentionItemBuilder";
 import { deriveProjectId } from "../projects/projectRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { createProjectSettingsKeyReader } from "./projectSettingsKey";
+import { repositoryKeysOnThisComputer } from "../projects/accountProjectAliases";
+import { createProjectSettingsCarry } from "./projectSettingsCarry";
+import { createOriginIdentityReader, createProjectSettingsKeyReader } from "./projectSettingsKey";
 
 /** The subagent that raised a card, from the card's own request record. */
 function approvalRequestSubagentName(event: { detail?: unknown }): string | null {
@@ -1143,7 +1145,14 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     }
   };
 
-  const readProjectSettingsKey = createProjectSettingsKeyReader();
+  const readOriginIdentity = createOriginIdentityReader();
+  const readProjectSettingsKey = createProjectSettingsKeyReader(readOriginIdentity);
+  const carryProjectSettings = createProjectSettingsCarry({
+    relayClient: deps.relayClient,
+    repositoryKeys: repositoryKeysOnThisComputer,
+    now,
+    logger: deps.logger,
+  });
   const projectSettingsKey = (rootPath: string | null | undefined): string | null => {
     const trimmed = rootPath?.trim();
     if (!trimmed) return null;
@@ -2093,6 +2102,11 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     const metaChanged = await refreshChatRunMeta(nowMs) || workChanged;
     const attentionPublishResult = await publishActivity(nowMs, presenceOnly && !metaChanged);
     const accountAttentionPublished = attentionPublishResult === "published";
+    const accountOwnerId = deps.getAccountOwnerId?.()?.trim() || null;
+    if (accountOwnerId && attentionPublishResult !== "unavailable") {
+      void carryProjectSettings(accountOwnerId, [...scopes.values()].map(({ projectRoot }) => projectRoot && readOriginIdentity(projectRoot)))
+        .catch((error: unknown) => logWarn("attention.project_settings_carry_failed", error));
+    }
     // Before the phone gate: the desktop is told even when no phone is paired.
     // Best effort, and never allowed to stop the phone delivery below.
     if (!isMachineRevoked()) {

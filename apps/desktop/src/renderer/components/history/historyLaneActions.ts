@@ -375,13 +375,15 @@ export async function runHistoryLaneAction(args: {
   laneId: string;
   /** The lane's machine: every git call of the action goes there. */
   pin: OpenProjectBinding;
+  /** That machine in a lane link, when it is not the tab's own. */
+  machineId?: string | null;
   laneName?: string | null;
   onNotice?: (message: string) => void;
   onError?: (message: string) => void;
   onComplete?: () => void;
   navigate?: (path: string) => void;
 }): Promise<void> {
-  const { actionId, laneId, pin, laneName, onNotice, onError, onComplete, navigate } =
+  const { actionId, laneId, pin, machineId = null, laneName, onNotice, onError, onComplete, navigate } =
     args;
   const target = laneName ? ` for ${laneName}` : "";
   const laneLabel = laneName?.trim() || laneId;
@@ -656,7 +658,7 @@ export async function runHistoryLaneAction(args: {
         onComplete?.();
         return;
       case "open_lane_git":
-        navigate?.(`/lanes?laneId=${encodeURIComponent(laneId)}`);
+        navigate?.(`/lanes?${new URLSearchParams({ laneId, ...(machineId ? { machineId } : {}) }).toString()}`);
         return;
     }
   } catch (err) {

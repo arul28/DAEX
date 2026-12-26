@@ -220,6 +220,24 @@ export function useOnlineCopyPins(active = true): readonly MachineAddress[] {
   return held.current;
 }
 
+/** A copy whose own computer is online. DAEX Cloud and a lane's cloud computer are nobody's own. */
+export function isOnlineOwnCopy(copy: RepositoryCopy): boolean {
+  return copy.online && copy.address != null && !copy.isAdeCloud && !isAdeCloudBinding(copy.address);
+}
+
+/**
+ * The copy that does a repository-wide job which needs a folder (Publish to
+ * GitHub): the tab's, else the first online one on an own computer. Never
+ * DAEX Cloud, which holds no folder, or a lane's own cloud computer. Null when
+ * no such computer is online.
+ */
+export function useOwnCopyPin(active = true): MachineAddress | null {
+  const tabPin = useTabCopyPin();
+  const tabCopy = isAdeCloudBinding(tabPin) ? null : tabPin;
+  const copies = useActiveRepositoryCopies(active && tabCopy == null);
+  return useStableBinding(active ? tabCopy ?? copies.find(isOnlineOwnCopy)?.address ?? null : null);
+}
+
 /**
  * This computer's copy of the open project, for a setting that only matters
  * where this desktop runs (how it opens links). Null when this computer has

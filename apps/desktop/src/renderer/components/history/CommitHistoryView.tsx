@@ -132,7 +132,8 @@ type CommitHistoryViewProps = {
   laneId: string | null;
   /** The lane's machine when it is not this tab's (null: the tab's machine). */
   pin?: OpenProjectBinding | null;
-  remoteMachineName?: string | null;
+  /** That machine in a lane link, when it is not the tab's own. */
+  laneMachineId?: string | null;
   laneName: string | null;
   laneHasWorktree?: boolean;
   /** Lanes of the machine the focused lane lives on, for ownership and colours. */
@@ -156,7 +157,7 @@ type CommitHistoryViewProps = {
 export function CommitHistoryView({
   laneId,
   pin = null,
-  remoteMachineName = null,
+  laneMachineId = null,
   laneName,
   laneHasWorktree = false,
   lanes,
@@ -748,8 +749,8 @@ export function CommitHistoryView({
     return map;
   }, [branchTip, headSha, laneId, liveLanes]);
   const laneHasOwnWorktree = useCallback(
-    (id: string) => pinTargetsTab && Boolean(liveLanes.find((lane) => lane.id === id)?.worktreePath?.trim()),
-    [liveLanes, pinTargetsTab],
+    (id: string) => Boolean(liveLanes.find((lane) => lane.id === id)?.worktreePath?.trim()),
+    [liveLanes],
   );
 
   const worktreeMissing = error != null && /worktree is missing/i.test(error);
@@ -761,11 +762,11 @@ export function CommitHistoryView({
   const onRowError = useCallback((message: string) => notify(message, true), [notify]);
   const rowMenu: RowMenuContext = useMemo(() => ({
     pin,
-    remoteMachineName,
+    machineId: laneMachineId,
     onNotice: onRowNotice,
     onError: onRowError,
     navigate: (path: string) => navigate(path),
-  }), [navigate, onRowError, onRowNotice, pin, remoteMachineName]);
+  }), [laneMachineId, navigate, onRowError, onRowNotice, pin]);
 
   /* ── Render ── */
 

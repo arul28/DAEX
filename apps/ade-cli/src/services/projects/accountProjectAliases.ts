@@ -158,6 +158,11 @@ function repositoryKeysHere(own: string): { keys: RepositoryKeys; projects: Acco
   return { keys, projects: facts?.projects ?? null };
 }
 
+/** The keys of the repository at `own` this computer proved, the current address first (`repositoryKeys`), for the account this computer's project list belongs to. */
+export function provedRepositoryKeysHere(own: string): readonly string[] {
+  return repositoryKeysHere(own).keys.read;
+}
+
 function canonicalCasingForKey(
   key: string,
   projects: readonly AccountProjectView[] | null,

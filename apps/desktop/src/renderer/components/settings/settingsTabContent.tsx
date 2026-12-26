@@ -59,6 +59,7 @@ const PasswordsSection = React.lazy(() => import("./passwords/PasswordsSection")
 const MachinesPage = React.lazy(() => import("./machines/MachinesPage").then((m) => ({ default: m.MachinesPage })));
 const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage").then((m) => ({ default: m.DeletedArchivedPage })));
 const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
+const LanesAccountPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesAccountPage })));
 const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
 const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
@@ -407,7 +408,7 @@ function IntegrationsTabContent({
       : builtInSection.entryIds;
     return (
       <IntegrationRoute onBack={onBack}>
-        <WebSettingsSection entryIds={entryIds}>
+        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
           {builtInSection.render({
             standalone,
             mcp: { registry, scopes, onOpenServer: open },
@@ -484,7 +485,7 @@ type TabSection = {
   title?: string;
   /** The Integrations page it is (`?integration=`). */
   page?: IntegrationsPageId;
-  /** A page where each part saves somewhere else: no single scope line fits. */
+  /** A page where each part saves somewhere else, or that says itself where it saves: no scope line. */
   noWebScope?: true;
 };
 
@@ -555,8 +556,8 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // kept in `TAB_SECTIONS` so `STANDALONE_TAB_IDS` and search entries resolve.
   integrations: [
     { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", page: "github" },
-    { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", page: "linear" },
-    { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", page: "jira" },
+    { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", page: "linear", noWebScope: true },
+    { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", page: "jira", noWebScope: true },
     // Account-wide: always this computer's brain, with or without a project.
     { entryIds: ["integrations.appstore"], render: () => <AppStoreConnectSection />, title: "App Store Connect", page: "appstore" },
     {
@@ -661,9 +662,24 @@ export function TabContent({
  */
 function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
   const copy = useProjectCopyPage(settingsCopyScope(tab));
-  const accountPage = useAccountProjectPage(tab === "location" && !copy.page);
+  // On the web the account answers the project's reads, not its settings.
+  const accountRows = tab === "location" || (tab === "lanes-git" && !isWebClientMode());
+  const accountPage = useAccountProjectPage(accountRows && !copy.page);
   if (!copy.page) {
-    if (tab !== "location") return <SettingsColumn wide><NoProjectCopyNotice /></SettingsColumn>;
+    if (tab === "lanes-git" && accountPage) {
+      return (
+        <ProjectCopyScopeProvider page={accountPage}>
+          <SettingsColumn wide><LanesAccountPage /></SettingsColumn>
+        </ProjectCopyScopeProvider>
+      );
+    }
+    if (tab !== "location") {
+      return (
+        <SettingsColumn wide>
+          <NoProjectCopyNotice what={tab === "storage" ? "The sizes of its lanes, chats and files" : undefined} />
+        </SettingsColumn>
+      );
+    }
     return (
       <SettingsColumn wide>
         <div className="ade-settings-stack">

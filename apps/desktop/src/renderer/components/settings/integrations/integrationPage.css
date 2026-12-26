@@ -108,7 +108,7 @@
   text-shadow: 0 1px 12px rgba(0, 0, 0, 0.25);
 }
 .ade-ig-hero-banner[data-light="true"] .ade-ig-hero-name { text-shadow: none; }
-.ade-ig-hero-tagline { margin: 0; font-size: 13px; line-height: 1.45; opacity: 0.9; max-width: 52ch; }
+.ade-ig-hero-tagline { margin: 0; font-size: 13px; line-height: 1.45; opacity: 0.9; max-width: 52ch; text-wrap: balance; }
 .ade-ig-hero-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 
 .ade-ig-chip {
@@ -149,10 +149,7 @@
 .ade-ig-hero-panel .ade-ig-account { flex: 1 1 260px; }
 .ade-ig-hero-panel-label,
 .ade-ig-hero-fact > span {
-  font-size: 10px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 11.5px;
   color: var(--kit-text-3, var(--color-muted-fg));
 }
 .ade-ig-hero-panel-empty { margin: 0; flex: 1 1 260px; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-2, var(--color-muted-fg)); }
@@ -200,9 +197,12 @@
   scroll-margin-top: 16px;
 }
 .ade-ig-hero-panel .ade-ig-hero-toggle { padding: 0; }
+/* Alone in the strip (nothing connected yet), it reads as a row: its name at the left, the switch at the right. */
+.ade-ig-hero-strip > .ade-ig-hero-toggle:only-child { flex: 1; margin-left: 0; }
+.ade-ig-hero-strip > .ade-ig-hero-toggle:only-child > span { margin-right: auto; }
 .ade-ig-hero-toggle > span { display: flex; flex-direction: column; gap: 2px; }
-.ade-ig-hero-toggle b { font-size: 10px; font-family: var(--font-mono, ui-monospace, monospace); letter-spacing: 0.08em; text-transform: uppercase; font-weight: 500; color: var(--kit-text-3, var(--color-muted-fg)); }
-.ade-ig-hero-toggle small { font-size: 12.5px; font-weight: 600; }
+.ade-ig-hero-toggle b { font-size: 11.5px; font-weight: 400; color: var(--kit-text-3, var(--color-muted-fg)); }
+.ade-ig-hero-toggle small { font-size: 13px; font-weight: 600; }
 .ade-ig-hero-foot {
   padding: 10px 18px;
   border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent));
@@ -261,13 +261,7 @@
   background: var(--kit-rule);
 }
 .ade-ig-details-rows > div { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; background: var(--color-bg); min-width: 0; }
-.ade-ig-details-rows dt {
-  font-size: 10px;
-  font-family: var(--font-mono);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--kit-text-3);
-}
+.ade-ig-details-rows dt { font-size: 11.5px; color: var(--kit-text-3); }
 .ade-ig-details-rows dd { margin: 0; font-size: 12.5px; font-weight: 550; color: var(--color-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-ig-details-rows dd[data-mono="true"] { font-family: var(--font-mono); font-size: 12px; font-weight: 500; }
 .ade-ig-details-rows dd[data-tone="warn"] { color: var(--kit-warn); }
@@ -346,7 +340,7 @@
 .ade-ig-card-title { flex: 1 1 150px; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding-top: 1px; }
 .ade-ig-card-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ade-ig-card-title h2 { margin: 0; font-size: 14px; font-weight: 600; color: var(--color-fg); letter-spacing: -0.005em; }
-.ade-ig-card-title p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-3, var(--color-muted-fg)); }
+.ade-ig-card-title p { margin: 0; font-size: 12px; line-height: 1.45; text-wrap: pretty; color: var(--kit-text-3, var(--color-muted-fg)); }
 .ade-ig-card-actions { flex: none; display: flex; align-items: center; gap: 6px; }
 .ade-ig-card-body {
   display: flex;
@@ -398,6 +392,15 @@
 .ade-ig-step-head > b { font-size: 13px; font-weight: 600; color: var(--color-fg); }
 .ade-ig-step-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 
+/* Three steps across the page, joined by their line: the card stays low, and
+   what is next sits beside what is done. */
+@container integrationpage (min-width: 761px) {
+  .ade-ig-steps[data-across="true"] { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr) minmax(0, 6fr); gap: 28px; }
+  .ade-ig-steps[data-across="true"] > .ade-ig-step { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 10px; padding-bottom: 0; }
+  .ade-ig-steps[data-across="true"] > .ade-ig-step:not(:last-child)::before { left: 34px; right: -18px; top: 11.5px; bottom: auto; width: auto; height: 1px; }
+  .ade-ig-steps[data-across="true"] .ade-ig-step-main { padding-top: 0; }
+}
+
 /* Small rows inside a step (rules, recent issues). */
 .ade-ig-mini-rows {
   display: flex;
@@ -411,6 +414,15 @@
 .ade-ig-mini-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; min-width: 0; font-size: 12px; }
 .ade-ig-mini-title { font-weight: 500; color: var(--color-fg); flex: none; }
 .ade-ig-mini-detail { flex: 1 1 auto; min-width: 0; color: var(--kit-text-3, var(--color-muted-fg)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The name over its detail, where a step is too narrow for both on one line. */
+.ade-ig-mini-stack { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+/* The same rows side by side, each its own tile (Linear's GitHub links). */
+.ade-ig-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+.ade-ig-tiles > .ade-ig-mini-row {
+  min-height: 42px;
+  border-radius: 10px;
+  border: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 9%, transparent));
+}
 .ade-ig-mini-link { width: 100%; border: 0; background: transparent; font: inherit; font-size: 12px; text-align: left; cursor: pointer; color: var(--color-fg); }
 .ade-ig-mini-link:hover { background: color-mix(in srgb, var(--color-fg) 4%, transparent); }
 .ade-ig-inline-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: var(--kit-text-2, var(--color-secondary-fg)); }
@@ -457,6 +469,16 @@
   border-color: color-mix(in srgb, var(--ig-accent) 40%, transparent);
   background: linear-gradient(180deg, color-mix(in srgb, var(--ig-accent) 9%, transparent), transparent 80%);
 }
+/* Not possible here: the words keep their contrast, the way in does not invite. */
+.ade-ig-choice[data-off="true"] { border-style: dashed; background: transparent; }
+.ade-ig-choice[data-off="true"] .ade-ig-choice-head > b { color: var(--kit-text-2, var(--color-muted-fg)); }
+.ade-ig-choices { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 14px; align-items: stretch; }
+.ade-ig-choices > .ade-ig-or::before, .ade-ig-choices > .ade-ig-or::after { display: none; }
+.ade-ig-choice-foot { margin-top: auto; }
+@container integrationpage (max-width: 760px) {
+  .ade-ig-choices { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .ade-ig-choices > .ade-ig-or::before, .ade-ig-choices > .ade-ig-or::after { display: block; }
+}
 .ade-ig-choice-head { display: flex; align-items: center; gap: 10px; }
 .ade-ig-choice-head > b { font-size: 13px; font-weight: 600; color: var(--color-fg); flex: 1 1 auto; }
 .ade-ig-choice p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-3, var(--color-muted-fg)); }
@@ -468,6 +490,8 @@
 
 .ade-ig-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .ade-ig-note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-3, var(--color-muted-fg)); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ade-ig-note[data-tone="crit"] { color: var(--kit-crit); }
+.ade-ig-card-title p > b { font-weight: 500; color: var(--color-fg); overflow-wrap: anywhere; }
 .ade-ig-note code, .ade-ig-mono { font-family: var(--font-mono); font-size: 11.5px; }
 .ade-ig-link {
   display: inline-flex;
@@ -578,7 +602,8 @@
 .ade-ig-check-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--kit-text-2, var(--color-secondary-fg)); }
 
 /* Linear's GitHub links: each row folds open to show its `gh` command. */
-.ade-linear-link > summary { list-style: none; cursor: pointer; }
+.ade-linear-link > summary { display: block; list-style: none; cursor: pointer; }
+.ade-linear-link > summary > svg { display: inline; vertical-align: -1px; }
 .ade-linear-link > summary::-webkit-details-marker { display: none; }
 .ade-linear-link > summary:focus-visible { outline: 2px solid var(--ig-accent); outline-offset: 2px; border-radius: 6px; }
 .ade-linear-link .ade-linear-links-caret { color: var(--kit-text-3, var(--color-muted-fg)); transition: transform 120ms ease; }

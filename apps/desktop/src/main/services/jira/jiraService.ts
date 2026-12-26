@@ -115,6 +115,10 @@ export function createJiraService(args: {
   // Bumped whenever the saved credentials change, so a request or status probe
   // that started under the old ones cannot write its outcome over the new ones.
   let credentialGeneration = 0;
+  // Every connect and disconnect, in the order they were asked for. The newest
+  // one wins, also when the check of an earlier connect answers after it.
+  let lastChangeAsked = 0;
+  let lastChangeSaved = 0;
 
   async function run<T>(callback: () => Promise<T>): Promise<T> {
     const generation = credentialGeneration;
@@ -183,12 +187,15 @@ export function createJiraService(args: {
       apiToken: input.apiToken.trim(),
     };
     if (!credentials.email || !credentials.apiToken) throw createJiraError("invalid", "Enter your Atlassian account email and API token.");
+    const change = ++lastChangeAsked;
     // Candidate credentials are isolated from the saved connection diagnostics:
     // `run` records auth failures against whichever connection status is live.
     const myself = await client.get<unknown>("rest/api/3/myself", credentials);
     const candidateAccount = mapUser(myself);
     if (!candidateAccount) throw createJiraError("failed", "Jira did not return an account for these credentials.");
+    if (change < lastChangeSaved) throw createJiraError("failed", "Jira was connected or disconnected again during this check. That later change stays.");
     args.credentials.setCredentials(credentials);
+    lastChangeSaved = change;
     markFeatureFound("issues");
     credentialGeneration += 1;
     connectionProbe = null;
@@ -202,6 +209,7 @@ export function createJiraService(args: {
 
   function disconnect(): JiraConnectionStatus {
     args.credentials.clearCredentials();
+    lastChangeSaved = ++lastChangeAsked;
     credentialGeneration += 1;
     connectionProbe = null;
     account = null;

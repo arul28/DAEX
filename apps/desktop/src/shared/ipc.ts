@@ -227,6 +227,7 @@ export const IPC = {
   projectAccountMetadata: "ade.project.accountMetadata",
   projectAccountAdd: "ade.project.accountAdd",
   projectAccountRemove: "ade.project.accountRemove",
+  projectAccountPublish: "ade.project.accountPublish",
   projectFindForRepo: "ade.project.findForRepo",
   projectCreateLocal: "ade.project.createLocal",
   projectsCopyOperation: "ade.projects.copyOperation",
@@ -380,10 +381,6 @@ export const IPC = {
    */
   remoteRuntimePortForwardsInvalidated:
     "ade.remoteRuntime.portForwardsInvalidated",
-  /** Starts Linear's browser sign-in on another machine and takes its callback on this computer. */
-  remoteRuntimeStartLinearSignIn: "ade.remoteRuntime.startLinearSignIn",
-  /** That sign-in ended on its machine: this computer stops listening. */
-  remoteRuntimeEndLinearSignIn: "ade.remoteRuntime.endLinearSignIn",
   remoteRuntimeAttachmentUploadCapability: "ade.remoteRuntime.attachmentUploadCapability",
   remoteRuntimeUploadChatAttachment: "ade.remoteRuntime.uploadChatAttachment",
   remoteRuntimeStreamEvents: "ade.remoteRuntime.streamEvents",

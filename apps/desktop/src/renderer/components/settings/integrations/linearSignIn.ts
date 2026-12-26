@@ -1,34 +1,65 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CtoGetLinearOAuthSessionResult, OpenProjectBinding } from "../../../../shared/types";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { plainErrorText } from "../../../lib/plainError";
 import { requirePin } from "../../../lib/requirePin";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { useSignInPoll } from "../providers/signInTransport";
 
 const POLL_MS = 1_500;
-/** The machine itself ends a sign-in after ten minutes, which is the limit for an agent install. */
-const USER_TIMEOUT_MS = 5 * 60_000;
+/**
+ * The machine itself ends a sign-in after ten minutes. An agent install waits
+ * for that; its own limit is only for a machine that never answers again.
+ */
+const TIMEOUT_MS = { user: 5 * 60_000, "agent-install": 11 * 60_000 } as const;
 
 /**
- * Whether this window can finish Linear's browser sign-in. Linear sends the
- * browser back to a port on the computer in front of the person. The desktop
- * app takes that callback, also for a project on another computer
- * (`linearSignInBridge.ts`). The web client has nothing that listens there.
+ * Whether this window can finish Linear's browser sign-in. In the desktop app
+ * Linear sends the browser back to a port on the computer in front of the
+ * person, also for a project on another computer (`signInCallbackBridge.ts`).
+ * DAEX Web cannot listen on a port, so the person's own sign-in comes back to
+ * its `/linear-return` page (`webclient/adapter/linearSignIn.ts`). The approval
+ * that adds the agent to a workspace has no such way back.
  */
-export function linearBrowserSignInAvailable(): boolean {
-  return !isWebClientMode()
+export function linearBrowserSignInAvailable(purpose: "user" | "agent-install" = "user"): boolean {
+  return !(isWebClientMode() && purpose === "agent-install")
     && isAdeAvailable(window.ade?.cto?.startLinearOAuth)
     && isAdeAvailable(window.ade?.app?.openExternal);
 }
 
-type SignIn =
-  | { phase: "idle" }
+/** One sign-in that runs. The object itself names it: a call that finds another one is late. */
+type Attempt =
   | { phase: "starting" }
-  | { phase: "waiting"; sessionId: string; pin: OpenProjectBinding }
-  | { phase: "done" };
+  | { phase: "waiting"; sessionId: string; authUrl: string; pin: OpenProjectBinding; startedAt: number };
 
-const IDLE: SignIn = { phase: "idle" };
+/**
+ * The sign-ins of this window, by purpose and owner. They live outside the
+ * component: the browser can be open while the person looks at another page,
+ * and a project's page changes its computer when a copy comes online or goes
+ * offline.
+ */
+const attempts = new Map<string, Attempt>();
+const listeners = new Set<() => void>();
+
+function setAttempt(key: string, next: Attempt | null): void {
+  if (next) attempts.set(key, next);
+  else if (!attempts.delete(key)) return;
+  for (const listener of [...listeners]) listener();
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+// Another account must not finish this one's sign-in.
+registerAccountOwnedCache("linearSignIns", () => {
+  for (const [key, attempt] of [...attempts]) {
+    setAttempt(key, null);
+    if (attempt.phase === "waiting") void cancelOnMachine(attempt.sessionId, attempt.pin);
+  }
+});
 
 export type LinearSignInFailure = "start" | "timeout" | "failed";
 
@@ -41,28 +72,36 @@ function cancelOnMachine(sessionId: string, pin: OpenProjectBinding): Promise<Ct
 
 /**
  * One Linear browser sign-in: the person's own (`user`), or the approval that
- * adds the agent to a workspace (`agent-install`). The session lives on `pin`'s
- * machine, and every call about it goes to the machine it started on.
+ * adds the agent to a workspace (`agent-install`). The session lives on the
+ * machine of the pin it started on, and every call about it goes there.
  *
- * A cancel, a timeout and an error all end the session on that machine, so a
- * late approval saves nothing. An unmount does not: the person can leave the
- * page while the browser is open.
+ * `project` names the project the sign-in is for. With it, the sign-in outlives
+ * the component: the page can be left, or can change its computer, and the next
+ * one finds the sign-in still waiting. Without it, it goes with the component.
+ *
+ * A cancel, a timeout and an error all end the session on its machine, so a
+ * late approval saves nothing. An unmount does not.
  */
-export function useLinearSignIn({ purpose, pin, paused = false, onDone, onFailed }: {
+export function useLinearSignIn({ purpose, pin, project, paused = false, onDone, onFailed }: {
   purpose: "user" | "agent-install";
   pin: OpenProjectBinding | null;
+  project?: string | null;
   /** No reads while the page around it is parked. */
   paused?: boolean;
   onDone: (session: CtoGetLinearOAuthSessionResult) => void;
   onFailed: (message: string, failure: LinearSignInFailure) => void;
-}): { phase: SignIn["phase"]; start: () => void; cancel: () => void } {
-  const [signIn, setSignInState] = useState<SignIn>(IDLE);
-  // The value itself names the attempt: a call that finds another one here is late.
-  const signInRef = useRef<SignIn>(IDLE);
-  const setSignIn = useCallback((next: SignIn) => {
-    signInRef.current = next;
-    setSignInState(next);
-  }, []);
+}): {
+  phase: "idle" | "starting" | "waiting" | "done";
+  /** Linear's page while it waits, to open it again. */
+  url: string | null;
+  start: () => void;
+  cancel: () => void;
+} {
+  const ownId = useId();
+  const key = `${purpose}\n${project ?? ownId}`;
+  const read = useCallback(() => attempts.get(key) ?? null, [key]);
+  const attempt = useSyncExternalStore(subscribe, read, read);
+  const [done, setDone] = useState(false);
   const latest = useRef({ pin, onDone, onFailed });
   latest.current = { pin, onDone, onFailed };
   const aliveRef = useRef(true);
@@ -72,17 +111,20 @@ export function useLinearSignIn({ purpose, pin, paused = false, onDone, onFailed
       aliveRef.current = false;
     };
   }, []);
+  // A sign-in with no project goes with its component; its machine still ends it.
+  useEffect(() => (project ? undefined : () => { attempts.delete(key); }), [key, project]);
 
   const cancel = useCallback(() => {
-    const ended = signInRef.current;
-    setSignIn(IDLE);
-    if (ended.phase !== "waiting") return;
+    const ended = attempts.get(key);
+    setAttempt(key, null);
+    setDone(false);
+    if (ended?.phase !== "waiting") return;
     void cancelOnMachine(ended.sessionId, ended.pin).then((session) => {
       // Too late: Linear's answer is already being saved. Follow it to its end.
       const saving = session?.status === "pending" || session?.status === "completed";
-      if (saving && signInRef.current === IDLE) setSignIn(ended);
+      if (saving && aliveRef.current && !attempts.has(key)) setAttempt(key, ended);
     });
-  }, [setSignIn]);
+  }, [key]);
 
   const fail = useCallback((message: string, failure: LinearSignInFailure) => {
     cancel();
@@ -90,57 +132,64 @@ export function useLinearSignIn({ purpose, pin, paused = false, onDone, onFailed
   }, [cancel]);
 
   const start = useCallback(() => {
-    const before = signInRef.current.phase;
-    if (before === "starting" || before === "waiting") return;
-    let attempt: SignIn = { phase: "starting" };
-    setSignIn(attempt);
+    if (attempts.has(key)) return;
+    let mine: Attempt = { phase: "starting" };
+    setDone(false);
+    setAttempt(key, mine);
     void (async () => {
       try {
         const cto = window.ade.cto!;
         const startPin = requirePin(latest.current.pin);
         const session = await (purpose === "user" ? cto.startLinearOAuth(startPin) : cto.startLinearAgentInstall(startPin));
-        if (signInRef.current !== attempt) {
+        if (attempts.get(key) !== mine) {
           void cancelOnMachine(session.sessionId, startPin);
           return;
         }
-        attempt = { phase: "waiting", sessionId: session.sessionId, pin: startPin };
-        setSignIn(attempt);
+        mine = { phase: "waiting", sessionId: session.sessionId, authUrl: session.authUrl, pin: startPin, startedAt: Date.now() };
+        setAttempt(key, mine);
         await window.ade.app.openExternal(session.authUrl);
       } catch (error) {
-        if (signInRef.current === attempt) fail(plainErrorText(error, "The Linear sign-in did not start."), "start");
+        if (attempts.get(key) === mine) fail(plainErrorText(error, "The Linear sign-in did not start."), "start");
       }
     })();
-  }, [fail, purpose, setSignIn]);
+  }, [fail, key, purpose]);
 
+  const waiting = attempt?.phase === "waiting" ? attempt : null;
+  // What is left of the limit when this page starts to follow the sign-in.
+  const timeoutMs = useMemo(
+    () => (waiting ? Math.max(1, waiting.startedAt + TIMEOUT_MS[purpose] - Date.now()) : undefined),
+    [purpose, waiting],
+  );
   useSignInPoll({
-    active: signIn.phase === "waiting" && !paused,
+    active: waiting !== null && !paused,
     intervalMs: POLL_MS,
     immediate: true,
-    timeoutMs: purpose === "user" ? USER_TIMEOUT_MS : undefined,
+    timeoutMs,
     onTimeout: () => {
-      if (signInRef.current === signIn) fail("The Linear sign-in timed out. Try again.", "timeout");
+      if (waiting && read() === waiting) fail("The Linear sign-in timed out. Try again.", "timeout");
     },
     onError: (error) => {
-      if (signInRef.current === signIn) fail(plainErrorText(error, "The Linear sign-in did not finish. Try again."), "failed");
+      if (waiting && read() === waiting) fail(plainErrorText(error, "The Linear sign-in did not finish. Try again."), "failed");
     },
     poll: async () => {
       const cto = window.ade?.cto;
-      if (signIn.phase !== "waiting" || !cto) return;
+      if (!waiting || !cto) return;
       const session = await (purpose === "user"
-        ? cto.getLinearOAuthSession({ sessionId: signIn.sessionId }, signIn.pin)
-        : cto.getLinearAgentInstallSession(signIn.sessionId, signIn.pin));
-      if (!aliveRef.current || signInRef.current !== signIn) return;
+        ? cto.getLinearOAuthSession({ sessionId: waiting.sessionId }, waiting.pin)
+        : cto.getLinearAgentInstallSession(waiting.sessionId, waiting.pin));
+      if (!aliveRef.current || read() !== waiting) return;
       if (session.status === "pending") return;
-      if (session.status === "completed") {
-        setSignIn({ phase: "done" });
+      const completed = session.status === "completed";
+      setDone(completed);
+      setAttempt(key, null);
+      if (completed) {
         latest.current.onDone(session);
-        return "stop";
+      } else {
+        latest.current.onFailed(session.error ?? "The Linear sign-in did not finish. Try again.", "failed");
       }
-      setSignIn(IDLE);
-      latest.current.onFailed(session.error ?? "The Linear sign-in did not finish. Try again.", "failed");
       return "stop";
     },
   });
 
-  return { phase: signIn.phase, start, cancel };
+  return { phase: attempt?.phase ?? (done ? "done" : "idle"), url: waiting?.authUrl ?? null, start, cancel };
 }

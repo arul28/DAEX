@@ -106,6 +106,53 @@ describe("account project sync", () => {
     expect(fs.readFileSync(path.join(rootPath, "local"), "utf8")).toBe("private");
   });
 
+  // The heartbeat can move the origin (or meet the new address) before this
+  // computer can read the private repository. Until it has the id, the project
+  // looks signed out of all that the account keeps under its other address.
+  it.each([
+    ["GitHub", "https://github.com/acme/app.git"],
+    ["DAEX, because its origin could not be moved,", "https://git-dev.ade-app.dev/p/abcdefghijklmnopqrstuvwx.git"],
+  ])("asks GitHub again in a minute, not a day, about an address the account lists (origin on %s)", async (_label, gitOriginUrl) => {
+    const record = {
+      projectId: "project-1", rootPath: path.join(adeDir, "no-such-checkout"), gitOriginUrl, displayName: "app",
+      catalogVisibility: "recent", registrationSource: "desktop", lastOpenedAt: 1, githubRepoId: null,
+    } as unknown as ProjectRecord;
+    vi.spyOn(folderPolicy, "isInsideTempFolder").mockReturnValue(false);
+    const registry = {
+      path: path.join(adeDir, "projects.json"),
+      list: () => [record],
+      setAccountLinks: () => 0,
+      resolveMovedProjectId: () => null,
+    } as unknown as Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">;
+    const project = {
+      id: "ap_" + "a".repeat(32), host: "github.com", repoId: 42, repoKey: "repo:github.com/acme/app", owner: "acme", name: "app", storageKind: "github",
+      defaultBranch: "main", addedAt: 0, removedAt: null, mergedInto: null,
+      aliases: ["repo:git-dev.ade-app.dev/p/abcdefghijklmnopqrstuvwx", "repo:github.com/acme/app"], copies: [],
+    };
+    let now = 1_000_000;
+    let readable = false;
+    const lookupRepo = vi.fn(async () => readable
+      ? { kind: "found" as const, repoId: 42, owner: "acme", name: "app", defaultBranch: "main" }
+      : { kind: "not_found" as const });
+    const sync = createAccountProjectSync({
+      adeDir, registry, lookupRepo,
+      getAccountUserId: () => "account-a", isDevTestMachine: () => false,
+      readFolderMarks: async (list) => list.map(() => ownCheckout),
+      fetchImpl: async () => Response.json({ projects: [project], cursor: 1, reset: true, copies: [] }),
+      now: () => now,
+    });
+    const beat = async () => {
+      sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "m", accountOwnerId: null, accountProjectsCursor: 1 });
+      await sync.idle();
+    };
+    await beat();
+    expect(lookupRepo).toHaveBeenCalledTimes(1);
+    readable = true;
+    now += 61_000;
+    await beat();
+    expect(readAccountProjectState(adeDir).repoLookups["repo:github.com/acme/app"]).toMatchObject({ repoId: 42 });
+  });
+
   it("publishes nothing for an account that signed out or switched while the folder checks ran", async () => {
     let signedInAs: string | null = "account-a";
     const record = {

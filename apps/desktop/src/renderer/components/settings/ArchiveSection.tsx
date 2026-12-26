@@ -590,7 +590,7 @@ export function ArchiveSection() {
           />
 
           {noCopy ? (
-            <NoProjectCopyNotice />
+            <NoProjectCopyNotice what="Archived lanes and chats" />
           ) : !loaded ? (
             <p className="ade-modern-muted">Loading the archive…</p>
           ) : visible.length === 0 && query.trim() ? (

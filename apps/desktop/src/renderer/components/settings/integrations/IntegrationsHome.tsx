@@ -23,6 +23,7 @@ import {
 import type { OpenProjectBinding } from "../../../../shared/types";
 import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
+import { machineScopePin } from "../../../../shared/machineScope";
 import { captureError } from "../../../../shared/sentry/capture";
 import { isUnsupportedRemoteCommandError } from "../../../webclient/adapter/infra/commandCaller";
 import {
@@ -96,9 +97,10 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
     return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
   }
   if (id === "github") {
-    // GitHub sign-ins are each computer's own; the account can't answer for one.
-    if (isAdeCloudBinding(pin)) return OFFLINE;
-    const status = await window.ade.github.getStatus(undefined, pin);
+    // GitHub sign-ins are each computer's own. With no copy of the project
+    // online, this computer answers for itself; a browser has none of its own.
+    if (isAdeCloudBinding(pin) && isWebClientMode()) return OFFLINE;
+    const status = await window.ade.github.getStatus(undefined, isAdeCloudBinding(pin) ? machineScopePin({ kind: "this", name: "This computer" }) : pin);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
     if (status.connected) {
       return {

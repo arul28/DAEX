@@ -82,7 +82,8 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 | `apps/desktop/src/main/services/chat/openCodeTurnUsage.ts` | Turn usage and cost from step tokens. |
 | `apps/desktop/src/main/services/opencode/openCodeAuthService.ts`, `openCodeInventory.ts` | Provider login via 2.0 integrations; model list with a disk cache. |
 | `apps/desktop/src/main/services/opencode/openCodeAccounts.ts`, `openCodeCloudLoginSync.ts`, `openCodeCloudReadiness.ts` | Several logins per provider, cloud logins and their account sync, machine readiness for them. |
-| `apps/desktop/src/renderer/components/settings/providers/opencode/OpenCodeAccounts.tsx` | Accounts list in a provider's Settings dialog. |
+| `apps/desktop/src/renderer/components/settings/OpenCodeProviderDetailModal.tsx`, `OAuthConnectModal.tsx` | A provider's Settings dialog (accounts, ways to sign in, key), and the sign-in alone where a page needs only one. |
+| `apps/desktop/src/renderer/components/settings/providers/opencode/` | Their parts: the sheet (`OpenCodeSignInSheet.tsx`), the running sign-in (`useOpenCodeSignIn.ts`), rows and order of the methods (`openCodeMethods.tsx`), accounts, brand. |
 
 ## Gotchas
 
@@ -157,6 +158,15 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   provider from `integration.list`; just after a server start, providers whose
   plugins have not loaded are missing (and `integration.connect.*` reports them
   missing).
+- Seven providers' browser sign-ins come back to a localhost port that OpenCode
+  opens (`shared/opencodeOAuth.ts` lists them). For another machine the desktop
+  app [passes the callback on](../remote-runtime/README.md#provider-sign-ins-on-another-machine);
+  DAEX Web keeps them off with the reason (`openCodeHostSignIn.ts`).
+- The dialog lists the methods as rows, the suggested one first. Methods that
+  OpenCode names "legacy" fold under **Other ways to sign in**; one that is off
+  here stays, dimmed, with its reason. Cancel, Escape and closing the dialog stop
+  the sign-in on the machine; one that was approved meanwhile still shows as
+  signed in.
 - UI names: the `opencode` provider is **OpenCode Zen** (free models, no sign-in,
   so inventory `connected` is true before login; `signedIn` means "Connected");
   `opencode-go` is **OpenCode Go**, whose models come with the `opencode`

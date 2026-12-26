@@ -97,7 +97,9 @@ export type RepositoryKeys = {
   own: string;
   /**
    * Where a new value is saved: the repository's current address when this
-   * computer proved it, else `own`. A save never targets another address.
+   * computer proved it, else `own`. A caller whose value must also reach a
+   * computer that can confirm only an old address (Linear, Jira, the new-lane
+   * settings) saves it to all of `read`; nothing saves to an unproved one.
    */
   write: string;
   /**

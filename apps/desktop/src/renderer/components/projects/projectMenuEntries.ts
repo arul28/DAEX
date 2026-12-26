@@ -14,6 +14,8 @@ import { isMacPlatform } from "../../lib/platform";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { ACCOUNT_NO_COPY_TARGET_ID } from "../app/projectTabGrouping";
 
 /** A project as both right-click menus (the tab and the start page) see it. */
 export type ProjectMenuProject = {
@@ -56,6 +58,11 @@ function menuAccountProject(project: ProjectMenuProject): AccountProjectView | u
     sameMachineKey(copy.machineKey, machineKey) && arePathsEqual(copy.rootPath, project.rootPath)));
 }
 
+/** True for a project that this row or tab shows with no folder: on DAEX Cloud, or on no computer at all. */
+function hasNoFolder(binding: OpenProjectBinding | null): boolean {
+  return binding?.kind === "remote" && (isAdeCloudBinding(binding) || binding.targetId === ACCOUNT_NO_COPY_TARGET_ID);
+}
+
 function folderNameOf(rootPath: string): string {
   return rootPath.split(/[\\/]/u).filter(Boolean).pop() ?? rootPath;
 }
@@ -69,6 +76,7 @@ function folderNameOf(rootPath: string): string {
  */
 export function projectFolderActionBlock(project: Pick<ProjectMenuProject, "binding" | "available">): string | null {
   const remote = project.binding?.kind === "remote" ? project.binding : null;
+  if (hasNoFolder(remote)) return "This project has no folder on this computer. Add a copy here first.";
   if (remote) return `This copy is on ${remote.runtimeName || "another computer"}. Rename or move its folder from ${BRAND.NAME} there.`;
   if (!isMacPlatform()) return "Renaming or moving a project folder is only available on macOS for now.";
   if (!project.available) return "The folder isn't there right now.";
@@ -164,7 +172,7 @@ export function projectMenuSections(
   if (!webMode) {
     const shownName = project.shownName || project.displayName;
     const folderBlock = projectFolderActionBlock(project);
-    const folderHint = folderBlock ? (remote ? `On ${remote.runtimeName || "another computer"}` : !isMacPlatform() ? "macOS only" : undefined) : undefined;
+    const folderHint = folderBlock ? (hasNoFolder(remote) ? "No copy here" : remote ? `On ${remote.runtimeName || "another computer"}` : !isMacPlatform() ? "macOS only" : undefined) : undefined;
     const folderTarget = { projectRoot: project.rootPath, projectName: shownName };
     projectRows.push(
       {
@@ -215,7 +223,7 @@ export function projectMenuSections(
     });
   }
 
-  const copy: ContextMenuEntry[] = [
+  const copy: ContextMenuEntry[] = hasNoFolder(remote) ? [] : [
     {
       kind: "item",
       key: "copy-path",

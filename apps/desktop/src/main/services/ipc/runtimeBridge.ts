@@ -35,7 +35,6 @@ import type {
   CreateProjectInput,
   AdeActionRegistryEntry,
   AdeAccountLocalMachineIdentity,
-  CtoStartLinearOAuthResult,
   ListMyGitHubReposInput,
   ListMyGitHubReposResult,
   OpenProjectBinding,
@@ -58,7 +57,6 @@ import type {
   RemoteRuntimeDoctorResult,
   RemoteRuntimeEventCategory,
   RemoteRuntimeEventNotificationPayload,
-  RemoteRuntimeLinearSignInArgs,
   RemoteRuntimeLocalPairingInfo,
   RemoteRuntimePairWithMachineArgs,
   RemoteRuntimePairWithMachineResult,
@@ -182,8 +180,7 @@ import {
   shouldSendAppControlFrameToWebContents,
 } from "../appControl/appControlFrameSubscriptions";
 import { createRemoteAppControlFramePump } from "../remoteRuntime/remoteAppControlFrames";
-import { createLinearSignInBridge, LINEAR_SIGN_IN_START_ACTION } from "../remoteRuntime/linearSignInBridge";
-import { LINEAR_OAUTH_CALLBACK_HOST, LINEAR_OAUTH_CALLBACK_PORT } from "../cto/linearOAuthCallbackPort";
+import { createRemoteSignIns, LINEAR_SIGN_IN_FAMILY } from "../remoteRuntime/remoteSignIns";
 import type { AppControlScreencastFrame } from "../../../shared/types/appControl";
 import { actionWakesCloudComputer, adeActionAccess } from "../../../shared/adeActionAccess";
 import { goneTargetMachineKey, noteGoneTarget, reachGoneTarget } from "../machines/goneTargets";
@@ -714,6 +711,8 @@ export type RuntimeBridgeRegistration = {
   noteCloudWakeRequested(machineKey: string): void;
   /** Cancels an open Linear sign-in of a project on another machine, so the callback port is free. */
   cancelLinearSignIn(): Promise<void>;
+  /** The same before this runtime action starts a sign-in on this computer. */
+  makeRoomForSignIn(request: Pick<RemoteRuntimeActionRequest, "domain" | "action" | "args">): Promise<void>;
   /** One chunk of a proof file on a paired computer, for the media server. */
   readRemoteArtifactRange: RemoteArtifactRangeReader;
   /**
@@ -1080,18 +1079,23 @@ export function registerRuntimeBridge({
     }
   });
 
-  const linearCallbackForward = { remoteHost: LINEAR_OAUTH_CALLBACK_HOST, remotePort: LINEAR_OAUTH_CALLBACK_PORT };
-  const linearSignInBridge = createLinearSignInBridge({
-    ensureForward: (targetId) =>
-      remoteConnectionService.ensurePortForward(targetId, { ...linearCallbackForward, label: "linear-sign-in" }),
-    releaseForward: (targetId) => remoteConnectionService.closePortForward(targetId, linearCallbackForward),
+  // `localhost` also reaches a listener on `::1` only, and keeps this forward
+  // apart from a browser tab's own one to the same port (`127.0.0.1`).
+  const remoteSignIns = createRemoteSignIns({
+    ensureForward: (targetId, remotePort) =>
+      remoteConnectionService.ensurePortForward(targetId, { remoteHost: "localhost", remotePort, label: "sign-in" }),
+    releaseForward: (targetId, remotePort) =>
+      remoteConnectionService.closePortForward(targetId, { remoteHost: "localhost", remotePort }),
+    endOwn: async (family) => {
+      if (family === LINEAR_SIGN_IN_FAMILY) await endOwnLinearSignIn?.();
+    },
     logger: getMachineMainLogger(),
   });
 
   remoteConnectionService.onSnapshotChanged((snapshot) => {
     // A machine the person disconnected or removed takes no callback any more.
     // A link that only dropped comes back, and its forward with it.
-    void linearSignInBridge.cancelOpen((targetId) => {
+    void remoteSignIns.cancelWhere(({ targetId }) => {
       const connection = snapshot.connections.find((candidate) => candidate.target.id === targetId);
       return !connection || connection.reconnectBlocked === "disconnected";
     });
@@ -1158,7 +1162,8 @@ export function registerRuntimeBridge({
       const target = targetForMachineKey(machineKey);
       return target?.name?.trim() || target?.hostname?.trim() || null;
     },
-    cancelLinearSignIn: () => linearSignInBridge.cancelOpen(),
+    cancelLinearSignIn: () => remoteSignIns.cancelWhere(({ family }) => family === LINEAR_SIGN_IN_FAMILY),
+    makeRoomForSignIn: (request) => remoteSignIns.makeRoomFor(request),
     noteCloudWakeRequested: (machineKey) => {
       const key = machineKey.trim();
       if (!key) return;
@@ -2430,13 +2435,14 @@ export function registerRuntimeBridge({
         { ...request!, domain, action },
         event.sender.id,
       );
-      // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
-      const mayWake = actionWakesCloudComputer(domain, action) !== null;
-      const result = await remoteConnectionService.callAction(
-        target.id,
-        projectId,
+      const result = await remoteSignIns.callAction(
+        { targetId: target.id, name: target.name?.trim() || target.hostname },
         actionRequest,
-        { projectRootPath, ...(mayWake ? { wakeCause: "user" as const } : {}) },
+        (sent) => remoteConnectionService.callAction(target.id, projectId, sent, {
+          projectRootPath,
+          // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
+          ...(actionWakesCloudComputer(sent.domain, sent.action) !== null ? { wakeCause: "user" as const } : {}),
+        }),
       );
       // A click or a key on that machine's app: read its picture now.
       if (domain === "app_control" && adeActionAccess(domain, action) === "write") {
@@ -2579,36 +2585,6 @@ export function registerRuntimeBridge({
       return forward;
     },
   );
-
-  // Linear's sign-in for a project on another machine. The page names only the
-  // machine and the project; the port and the address are Linear's own.
-  handle(
-    IPC.remoteRuntimeStartLinearSignIn,
-    async (_event, arg: RemoteRuntimeLinearSignInArgs): Promise<CtoStartLinearOAuthResult> => {
-      const id = typeof arg?.id === "string" ? arg.id.trim() : "";
-      const projectId = typeof arg?.projectId === "string" ? arg.projectId.trim() : "";
-      const projectRootPath = pinFolder(arg?.projectRootPath);
-      if (!projectId) throw new Error("Remote project is required.");
-      const purpose = arg.purpose === "agent-install" ? "agent-install" : "user";
-      const start = LINEAR_SIGN_IN_START_ACTION[purpose];
-      const target = await targetForAction(id, start.domain, start.action);
-      await endOwnLinearSignIn?.();
-      return await linearSignInBridge.start({
-        targetId: target.id,
-        name: target.name,
-        call: async (domain, action, args) => (await remoteConnectionService.callAction(
-          target.id,
-          projectId,
-          { domain, action, ...(args ? { args } : {}) },
-          { projectRootPath, wakeCause: "user" },
-        )).result,
-      }, purpose);
-    },
-  );
-
-  handle(IPC.remoteRuntimeEndLinearSignIn, async (_event, arg: { sessionId: string }): Promise<void> => {
-    if (typeof arg?.sessionId === "string") await linearSignInBridge.end(arg.sessionId);
-  });
 
   handle(
     IPC.remoteRuntimeCallSync,
@@ -2862,16 +2838,11 @@ export function registerRuntimeBridge({
         throw new Error(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
       }
       await checkPersonBeforeRuntimeAction(domain, action, request);
-      // A Linear sign-in on this computer needs the callback port that one for
-      // another machine may still hold here.
-      if (Object.values(LINEAR_SIGN_IN_START_ACTION).some((start) => start.domain === domain && start.action === action)) {
-        await linearSignInBridge.cancelOpen();
-        await endOwnLinearSignIn?.();
-      }
       const actionRequest = withRuntimeActionClientMetadata(
         { ...request!, domain, action },
         event.sender.id,
       );
+      await remoteSignIns.makeRoomFor(actionRequest);
       const result = await localRuntimeConnectionPool.callActionForRoot(
         rootPath,
         actionRequest,

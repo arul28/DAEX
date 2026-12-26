@@ -53,7 +53,6 @@ type CommitDetailPanelProps = {
   laneId: string | null;
   /** The lane's machine when it is not this tab's (null: the tab's machine). */
   pin?: OpenProjectBinding | null;
-  remoteMachineName?: string | null;
   /** The lane's machine id when it is not this tab's, so "go to lane" opens it there. */
   laneMachineId?: string | null;
   laneHasWorktree?: boolean;
@@ -88,7 +87,6 @@ const MENU_ITEM = cn(
 export function CommitDetailPanel({
   laneId,
   pin = null,
-  remoteMachineName = null,
   laneMachineId = null,
   laneHasWorktree = false,
   commit,
@@ -240,10 +238,9 @@ export function CommitDetailPanel({
             isHead: headSha === resolvedCommit.sha,
             hasWorktree: Boolean(laneId) && laneHasWorktree,
             commitOnLaneHistory,
-            remoteMachineName,
           })
         : [],
-    [headSha, laneHasWorktree, resolvedCommit, laneId, commitOnLaneHistory, remoteMachineName],
+    [headSha, laneHasWorktree, resolvedCommit, laneId, commitOnLaneHistory],
   );
   const groups = useMemo(() => groupCommitContextActions(actions), [actions]);
   const createLane = actions.find((action) => action.id === "create_lane") ?? null;
@@ -255,6 +252,7 @@ export function CommitDetailPanel({
       actionId,
       laneId,
       pin,
+      machineId: laneMachineId,
       commit: resolvedCommit,
       navigate,
       onNotice: (message) => setNotice({ text: message, error: false }),

@@ -1,18 +1,23 @@
 /**
- * OpenCode sign-ins that finish only in a browser on the computer OpenCode
- * runs on. On another computer's page, and in the hosted web client, those
- * stay visible but off, with the reason; the sign-ins that show a code work
- * from anywhere.
+ * Which OpenCode sign-ins this screen can finish.
+ *
+ * In the desktop app every one works, for any computer: a sign-in that comes
+ * back to a localhost address on another computer is passed on to it
+ * (`main/services/remoteRuntime/signInCallbackBridge.ts`). A web page cannot
+ * listen on a port, so in DAEX Web those stay visible but off, with the
+ * reason; the sign-ins that show a code work there too.
  */
 import { useMemo } from "react";
 import type { OpenCodeProviderAuthMethod } from "../../../../../shared/types/config";
+import { BRAND } from "../../../../../shared/brand";
 import { openCodeSignInReturnsToLocalhost } from "../../../../../shared/opencodeOAuth";
+import { signInFinishesHere } from "../../../../../shared/signInReach";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { signInMachineWords } from "../signInSheetParts";
 
 export type OpenCodeHostSignIn = {
-  /** The computer whose browser they need, inside a sentence. Null when this screen is on it. */
+  /** The computer whose browser a blocked sign-in needs, inside a sentence. Null when this screen can finish every one. */
   browserOn: string | null;
   /** This method can't finish from this screen. */
   isBlocked: (method: OpenCodeProviderAuthMethod) => boolean;
@@ -27,28 +32,26 @@ export function useOpenCodeHostSignIn(
   methods: readonly OpenCodeProviderAuthMethod[],
 ): OpenCodeHostSignIn {
   const { isThisMachine, machineName } = useSettingsMachineScope();
-  const web = isWebClientMode();
+  const isWeb = isWebClientMode();
   return useMemo(() => {
-    if (isThisMachine && !web) {
-      return { browserOn: null, isBlocked: () => false, allBlocked: false, reason: null };
-    }
-    const where = isThisMachine ? "the computer OpenCode runs on" : signInMachineWords(false, machineName);
-    const isBlocked = (method: OpenCodeProviderAuthMethod) => openCodeSignInReturnsToLocalhost(providerId, method);
+    const from = { isWeb, remote: !isThisMachine };
+    const isBlocked = (method: OpenCodeProviderAuthMethod) =>
+      openCodeSignInReturnsToLocalhost(providerId, method) && !signInFinishesHere("localhost", from);
     const blocked = methods.filter(isBlocked);
     const working = methods.find((method) => method.type === "oauth" && !isBlocked(method));
     const instead = working
-      ? `Use “${working.label}” instead.`
+      ? `Use “${working.label}” instead, or sign in from the ${BRAND.NAME} desktop app.`
       : methods.some((method) => method.type === "api")
-        ? "Use an API key instead, or sign in there."
-        : "Sign in there instead.";
-    const subject = working
-      ? `${blocked.map((method) => `“${method.label}”`).join(" and ")} ${blocked.length === 1 ? "needs" : "need"}`
-      : "This sign-in needs";
+        ? `Use an API key instead, or sign in from the ${BRAND.NAME} desktop app.`
+        : `Sign in from the ${BRAND.NAME} desktop app.`;
+    const subject = working ? blocked.map((method) => `“${method.label}”`).join(" and ") : "this sign-in";
     return {
-      browserOn: where,
+      browserOn: signInFinishesHere("localhost", from)
+        ? null
+        : isThisMachine ? "the computer OpenCode runs on" : signInMachineWords(false, machineName),
       isBlocked,
       allBlocked: blocked.length > 0 && !working,
-      reason: blocked.length > 0 ? `${subject} a browser on ${where}. ${instead}` : null,
+      reason: blocked.length > 0 ? `A web page can't finish ${subject}. ${instead}` : null,
     };
-  }, [isThisMachine, machineName, methods, providerId, web]);
+  }, [isThisMachine, isWeb, machineName, methods, providerId]);
 }

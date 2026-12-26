@@ -37,6 +37,8 @@ import { missingMcpSecrets } from "../mcp/useMcpRegistry";
 import { settingsRouteFor } from "../settingsManifest";
 import { accountBalanceIssueRoute } from "../../app/AccountBalanceIndicator";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
+import { isWebClientMode } from "../../../lib/webClientMode";
+import { machineScopePin } from "../../../../shared/machineScope";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
 import { onlineCopyPin, settingsCopyScope, useAccountProjectPage, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
 import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
@@ -729,7 +731,8 @@ function linearItems(linear: LinearConnectionStatus | null): AttentionItem[] {
     id: "linear-auth",
     severity: "warning",
     title: "Linear isn't connected",
-    detail: `${BRAND.NAME} has a Linear sign-in for this project, but Linear refused it.`,
+    // The reason as it was read: Linear refused it, or it could not be reached.
+    detail: linear.message?.trim() || `${BRAND.NAME} has a Linear sign-in for this project, but Linear refused it.`,
     where: "Integrations",
     route: settingsRouteFor("integrations.linear"),
   }];
@@ -847,6 +850,9 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     if (opts.force) setChecking(true);
     const ade = window.ade;
     const { projectPin: reportPin, connectionsPin: githubPin, providersPin: aiPin } = pinsRef.current;
+    // A GitHub sign-in is each computer's own: with no copy online, this one answers, as on Integrations.
+    const gitHubStatusPin = !isAdeCloudBinding(githubPin) ? githubPin
+      : isWebClientMode() ? null : machineScopePin({ kind: "this", name: THIS_MACHINE_NAME });
     // A different computer's copy: its answers never show under the new one,
     // and a failure there never keeps the old copy's answer.
     const pinKeys = { project: reportPin?.key ?? null, connections: githubPin?.key ?? null, providers: aiPin?.key ?? null };
@@ -922,7 +928,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
         if (isDegradedSyncSnapshot(snapshot)) throw new Error(snapshot.degradedReason);
         return snapshot;
       } : null),
-      track("github", "GitHub", githubPin && !isAdeCloudBinding(githubPin) && ade.github?.getStatus ? () => ade.github.getStatus({}, githubPin) : null),
+      track("github", "GitHub", gitHubStatusPin && ade.github?.getStatus ? () => ade.github.getStatus({}, gitHubStatusPin) : null),
       // Only for the providers you switched off on the computer `ai.getStatus`
       // reads; without it they show, and the list says it couldn't check.
       track("projectConfig", "provider settings", aiPin && ade.projectConfig?.get ? () => ade.projectConfig.get(aiPin) : null),

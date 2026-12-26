@@ -1,4 +1,4 @@
-import { parseLoopbackUrl } from "./remoteLoopbackUrl";
+import { signInReturnOf } from "./signInReach";
 import type { OpenCodeProviderAuthMethod } from "./types/config";
 
 export function isAllowedOpenCodeOAuthUrl(url: string): boolean {
@@ -18,9 +18,10 @@ export function isAllowedOpenCodeOAuthUrl(url: string): boolean {
 
 /**
  * OpenCode integrations whose browser sign-in comes back to a port that
- * OpenCode opens on its own computer (`http://localhost:…`), so only a browser
- * on that computer finishes it. Read from OpenCode 2.5.1. The other sign-ins
- * (OpenCode, xAI, GitHub Copilot) show a code and work in any browser.
+ * OpenCode opens on its own computer (`http://localhost:…`). The desktop app
+ * passes that callback on to another computer; a web page cannot
+ * (`signInReach.ts`). Read from OpenCode 2.5.1. The other sign-ins (OpenCode,
+ * xAI, GitHub Copilot) show a code and work in any browser.
  */
 const LOCALHOST_SIGN_IN_PROVIDER_IDS: ReadonlySet<string> = new Set([
   "digitalocean",
@@ -35,7 +36,7 @@ const LOCALHOST_SIGN_IN_PROVIDER_IDS: ReadonlySet<string> = new Set([
 /** ChatGPT also has a sign-in that shows a code; its label is all that tells it apart on every DAEX version. */
 const DEVICE_CODE_LABEL = /\b(?:device|headless)\b/iu;
 
-/** Whether this method is known to need a browser on the computer OpenCode runs on. */
+/** Whether this method is known to come back to a localhost address on the computer OpenCode runs on. */
 export function openCodeSignInReturnsToLocalhost(
   providerId: string,
   method: Pick<OpenCodeProviderAuthMethod, "type" | "label">,
@@ -50,10 +51,5 @@ export function openCodeSignInReturnsToLocalhost(
  * does not know (a custom identity provider, a newer OpenCode).
  */
 export function openCodeOAuthUrlReturnsToLocalhost(url: string): boolean {
-  if (parseLoopbackUrl(url)) return true;
-  try {
-    return parseLoopbackUrl(new URL(url).searchParams.get("redirect_uri")) !== null;
-  } catch {
-    return false;
-  }
+  return signInReturnOf(url) !== "any-browser";
 }

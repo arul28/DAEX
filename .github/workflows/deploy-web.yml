@@ -171,6 +171,7 @@ jobs:
               - "apps/desktop/src/shared/brand.ts"
               - "apps/desktop/src/shared/chatEventWait.ts"
               - "apps/desktop/src/shared/guards.ts"
+              - "apps/desktop/src/shared/linearWebSignIn.ts"
               - "apps/desktop/src/shared/routineEventFilter.ts"
               - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
               - "package-lock.json"

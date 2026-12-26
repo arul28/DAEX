@@ -3,9 +3,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createAccountProjectSettings } from "../account/accountProjectSettings";
 import { createAccountVaultBridge } from "../account/accountVaultBridge";
 import { desktopMachineVaultService } from "../adeCloud/cloudVaultItems";
 import { ADE_LINEAR_APP_CLIENT_ID } from "../cto/linearAppClient";
+import type { AccountSettingRow } from "../../../shared/types";
 import { createAccountProjectConnections } from "./accountProjectConnections";
 
 // Another process on this computer can hold Linear's fixed port, so a sign-in here listens on a free one.
@@ -22,12 +24,20 @@ const UNPROVED = "repo:github.com/acme/first-name";
 
 type Item = { value: string | null; refreshOwner?: string | null };
 
+const settingRow = (scope: string, key: string, value: unknown): AccountSettingRow =>
+  ({ scope, key, value, updatedAt: "2026-12-25T00:00:00.000Z", changedAt: "2026-12-25T00:00:00.000Z", writerDeviceId: null });
+
 describe("a project's connections with no computer that has it on", () => {
   let home: string;
   const account = { userId: "user_ada" as string | null, isOnline: true };
   /** The account's items, by `<address> <key>`. A null value is a removed one. */
   const items = new Map<string, Item>();
   const linear = vi.fn(async (_url: unknown, _init?: RequestInit): Promise<unknown> => ({}));
+  const settingRows: AccountSettingRow[] = [];
+  const github = {
+    listRepoAutolinks: vi.fn(async (_owner: string, _name: string) => []),
+    createRepoAutolink: vi.fn(async (_owner: string, _name: string, args: { keyPrefix: string; urlTemplate: string }) => ({ id: 1, isAlphanumeric: false, ...args })),
+  };
 
   // The brain's vault with no project open, as `accountVault.call` serves it to the desktop app.
   const write = (scope: string, key: string, item: Item, options?: { expectedAccountUserId?: string }) => {
@@ -56,6 +66,9 @@ describe("a project's connections with no computer that has it on", () => {
       machineFallback: true,
     }),
     accountUserId: () => account.userId,
+    accountAccessToken: async () => "account-token",
+    settings: { list: async (scope) => ({ ok: true, value: settingRows.filter((row) => row.scope === scope) }) },
+    github: () => github,
     fetchImpl: linear as unknown as typeof fetch,
   });
   const call = async (projectId: string, name: string, input: { arg?: unknown; args?: unknown } = {}): Promise<any> => {
@@ -76,6 +89,7 @@ describe("a project's connections with no computer that has it on", () => {
   beforeEach(() => {
     Object.assign(account, { userId: "user_ada", isOnline: true });
     items.clear();
+    settingRows.length = 0;
     linear.mockReset();
     home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-account-connections-"));
     vi.stubEnv("ADE_HOME", home);
@@ -172,6 +186,70 @@ describe("a project's connections with no computer that has it on", () => {
     expect(saved("jira")).toEqual({});
   });
 
+  it("asks for the Linear agent with the project's own sign-in, and never renews one that ended", async () => {
+    linear.mockImplementation(async () => Response.json({ ok: true, installed: false }));
+    const grant = (expiresAt: string) => ({ value: JSON.stringify({ v: 1, authMode: "oauth", token: "secret-access", refreshToken: "secret-refresh", expiresAt }) });
+    settingRows.push(settingRow(CURRENT, "automations.rule.r1", { name: "Bugs", triggers: [{ type: "linear.agent_delegated" }] }));
+
+    items.set(`${CURRENT} linear`, grant("2000-01-01T00:00:00.000Z"));
+    expect(await call("ap_github", "linear_agent.getOverview")).toMatchObject({ available: false, message: expect.stringContaining("being renewed"), rules: [{ id: "r1", name: "Bugs" }] });
+    expect(linear).not.toHaveBeenCalled();
+
+    items.set(`${CURRENT} linear`, grant("2999-01-01T00:00:00.000Z"));
+    const overview = await call("ap_github", "linear_agent.getOverview");
+    expect(overview).toMatchObject({ available: true, status: { installed: false } });
+    expect(new Headers(linear.mock.calls[0]![1]?.headers).get("authorization")).toBe("Bearer secret-access");
+    expect(JSON.stringify(overview)).not.toContain("secret");
+  });
+
+  it("adds a GitHub link to the project's own repository, not to one that the caller names", async () => {
+    const link = { keyPrefix: "ACME-", urlTemplate: "https://linear.app/acme/issue/ACME-<num>" };
+    await call("ap_github", "github.createRepoAutolink", { args: { owner: "someone", name: "else", ...link } });
+    expect(github.createRepoAutolink).toHaveBeenCalledWith("acme", "renamed", expect.objectContaining(link));
+    expect(await call("ap_hosted", "github.detectRepo")).toBeNull();
+    await expect(call("ap_hosted", "github.listRepoAutolinks")).rejects.toThrow("not on GitHub");
+  });
+
+  it("changes a project's account settings at its own address, for the signed-in account only", async () => {
+    const rows = new Map<string, unknown>([[`${OLD} prs.pollIntervalSeconds`, 60], [`${UNPROVED} prs.transcriptGists`, true]]);
+    const settings = createAccountProjectSettings({
+      settings: {
+        list: async (scope) => ({ ok: true, value: [...rows].filter(([id]) => id.startsWith(`${scope} `)).map(([id, value]) => settingRow(scope!, id.split(" ")[1]!, value)) }),
+        deletedKeys: async () => ({ ok: true, value: [] }),
+        set: async (scope, key, value, options) => {
+          if (options?.expectedAccountUserId !== account.userId) return { ok: false, rejected: true, message: "Another account." };
+          rows.set(`${scope} ${key}`, value);
+          return { ok: true, value: null };
+        },
+        remove: async (scope, key) => {
+          rows.delete(`${scope} ${key}`);
+          return { ok: true, value: null };
+        },
+      },
+      accountUserId: () => account.userId,
+    });
+    const ask = async (name: string, args?: unknown): Promise<any> => {
+      const [domain, action] = name.split(".") as [string, string];
+      const answer = await settings.answer({ projectId: "ap_github", domain, action, args });
+      return answer.handled ? answer.result : "not handled";
+    };
+    // The address that nobody proved here is not read.
+    expect(await ask("account_project_settings.get")).toEqual({ "prs.transcriptGists": null, "prs.pollIntervalSeconds": 60, "jira.projectKeys": null });
+    const [first, second] = await Promise.all([
+      ask("lane.setNewLaneDefaults", { defaults: { branchPattern: "{user}/{slug}" } }),
+      ask("account_project_settings.set", { key: "jira.projectKeys", value: ["ade", "ADE", "not a key"] }),
+    ]);
+    expect(first).toMatchObject({ defaults: { branchPattern: "{user}/{slug}" }, primaryBranch: "" });
+    expect(second["jira.projectKeys"]).toEqual(["ADE"]);
+    expect(rows.get(`${CURRENT} jira.projectKeys`)).toEqual(["ADE"]);
+    expect(await ask("lane.getNewLaneDefaults")).toMatchObject({ defaults: { branchPattern: "{user}/{slug}" } });
+
+    await expect(ask("account_project_settings.set", { key: "prs.pollIntervalSeconds", value: 1 })).rejects.toThrow("can't be used");
+    account.userId = "user_eve";
+    await expect(ask("account_project_settings.set", { key: "prs.transcriptGists", value: true })).rejects.toThrow("account");
+    expect(rows.has(`${CURRENT} prs.transcriptGists`)).toBe(false);
+  });
+
   it.each([
     ["nobody is signed in", "ap_github", null],
     ["another account is signed in", "ap_github", "user_eve"],
@@ -188,6 +266,9 @@ describe("a project's connections with no computer that has it on", () => {
       ["linear_oauth.startSession", {}],
       ["jira.connect", { args: { siteUrl: "acme.atlassian.net", email: "a@example.test", apiToken: "t" } }],
       ["jira.disconnect", {}],
+      ["linear_agent.startInstall", {}],
+      ["linear_agent.uninstall", {}],
+      ["github.createRepoAutolink", { args: { keyPrefix: "A-", urlTemplate: "https://x/<num>" } }],
     ] as const) {
       await expect(call(project, name, input)).rejects.toThrow(/account/);
     }

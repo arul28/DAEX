@@ -265,7 +265,7 @@ function statusForIssue(siteUrl: string, status: JiraConnectionStatus | null): v
   }
   const connectedSite = status.siteUrl ? normalizeJiraSite(status.siteUrl) : null;
   if (connectedSite !== normalizeJiraSite(siteUrl)) {
-    throw new Error(`[jira:not-connected] Connect ${siteUrl} on this machine to read this issue.`);
+    throw new Error(`[jira:not-connected] Connect ${siteUrl} to read this issue.`);
   }
 }
 

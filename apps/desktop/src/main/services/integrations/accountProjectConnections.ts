@@ -1,6 +1,6 @@
 /**
- * A project's Linear and Jira connection while no computer that has the
- * project is on.
+ * A project's Linear and Jira connection, its Linear agent and its GitHub
+ * links while no computer that has the project is on.
  *
  * The connection of a project is one item in the account vault, and every
  * computer that opens the project takes it from there. So this computer can
@@ -15,15 +15,24 @@
  * - It touches only the addresses that this computer proved for the
  *   repository (`accountProjectCredentialKeys`).
  * - Nobody here keeps the connection, so a Linear grant has no `refreshOwner`:
- *   the account server, or the first computer that needs it, claims it.
+ *   the account server, or the first computer that needs it, claims it. This
+ *   module never renews one.
+ * - The Linear agent belongs to the Linear workspace and the webhook relay
+ *   holds it, so its status and its switches need the person's Linear token
+ *   and no copy. A rule for it needs a computer: the rules shown here are the
+ *   ones that the account keeps.
+ * - A link on GitHub is one GitHub request for the repository of the project.
  */
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AccountProjectConnectionAnswer, AccountProjectConnectionCall } from "../../../shared/adeCloud/projectConnections";
 import { BRAND } from "../../../shared/brand";
 import { isRecord } from "../../../shared/guards";
-import type { CtoGetLinearOAuthSessionResult, CtoStartLinearOAuthResult } from "../../../shared/types";
+import { errorMessage } from "../../../shared/runtimeErrors";
+import { AUTOMATION_RULE_KEY_PREFIX } from "../../../shared/automationHome";
+import type { ConfigAutomationRule, CtoGetLinearOAuthSessionResult, CtoStartLinearOAuthResult, GitHubAutolink, LinearAgentOverview } from "../../../shared/types";
 import type { AccountVaultWriteOptions } from "../../../shared/types/accountVault";
 import type { JiraConnectArgs } from "../../../shared/types/jira";
+import type { AccountSettingsSyncService } from "../account/accountSettingsSync";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { readAccountVaultItemAcross } from "../account/accountVaultRead";
 import {
@@ -32,7 +41,9 @@ import {
   type IntegrationCredentialStorage,
 } from "../account/integrationCredentialStorage";
 import { describeVaultFailure } from "../account/vaultWrite";
-import { encodeLinearAccountCredential, type LinearAccountCredential } from "../cto/linearAccountSync";
+import { resolveLinearRelayBaseUrl } from "../automations/linearRelayConfig";
+import { decodeLinearAccountCredential, encodeLinearAccountCredential, type LinearAccountCredential } from "../cto/linearAccountSync";
+import { createLinearAgentRelayClient, type LinearAgentRelayClient } from "../cto/linearAgentRelayClient";
 import { ADE_LINEAR_APP_CLIENT_ID } from "../cto/linearAppClient";
 import { createLinearOAuthService, type LinearOAuthService } from "../cto/linearOAuthService";
 import {
@@ -51,6 +62,8 @@ type Connection = typeof LINEAR | typeof JIRA;
 const IN_ACCOUNT: IntegrationCredentialStorage = { storage: "account", reason: null, message: null };
 /** A second sync that finds nothing left to upload answers without the network. */
 const JUST_SYNCED_MS = 60_000;
+/** A Linear token this close to its end counts as ended. */
+const LINEAR_EXPIRY_MARGIN_MS = 60_000;
 
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 
@@ -58,6 +71,15 @@ export function createAccountProjectConnections(deps: {
   vault: Pick<AccountVaultBridge, "list" | "get" | "set" | "remove" | "sync">;
   /** The account signed in now, or null. */
   accountUserId: () => string | null;
+  /** The DAEX account's token, for the relay that holds the Linear agent. */
+  accountAccessToken: () => Promise<string | null>;
+  /** The account's settings rows, for the automation rules that follow it. */
+  settings: Pick<AccountSettingsSyncService, "list">;
+  /** GitHub, with this computer's sign-in. */
+  github: () => {
+    listRepoAutolinks: (owner: string, name: string) => Promise<GitHubAutolink[]>;
+    createRepoAutolink: (owner: string, name: string, args: { keyPrefix: string; urlTemplate: string; isAlphanumeric?: boolean }) => Promise<GitHubAutolink>;
+  };
   /** Ends another Linear sign-in of this app that holds the callback port. */
   freeLinearCallbackPort?: () => Promise<void>;
   fetchImpl?: typeof fetch;
@@ -141,7 +163,8 @@ export function createAccountProjectConnections(deps: {
     await ended?.dispose();
   };
 
-  const startSignIn = (keys: AccountProjectCredentialKeys): Promise<CtoStartLinearOAuthResult> => {
+  /** The person's own sign-in, or (with `installAgent`) the approval that adds the agent to a workspace. */
+  const startSignIn = (keys: AccountProjectCredentialKeys, installAgent?: LinearAgentRelayClient["install"]): Promise<CtoStartLinearOAuthResult> => {
     const work = signInTail.then(async () => {
       await endSignIn();
       await deps.freeLinearCallbackPort?.();
@@ -160,13 +183,97 @@ export function createAccountProjectConnections(deps: {
         logger: deps.logger,
         fetchImpl: deps.fetchImpl,
       });
-      return await signIn.startSession();
+      if (!installAgent) return await signIn.startSession();
+      signIn.setAgentTokenHandler(async (token) => { await installAgent(token); });
+      return await signIn.startSession({ purpose: "agent-install" });
     });
     signInTail = work.catch(() => undefined);
     return work;
   };
 
   const noSignIn: CtoGetLinearOAuthSessionResult = { status: "expired", error: "The Linear sign-in ended. Start it again." };
+
+  // ---- The Linear agent ----
+
+  /** The project's Linear connection in the account, never renewed here. */
+  const readLinear = async (keys: AccountProjectCredentialKeys): Promise<LinearAccountCredential | null> => {
+    const read = () => readAccountVaultItemAcross(deps.vault, keys.proved, LINEAR, decodeLinearAccountCredential, logFailure);
+    const ended = (credential: LinearAccountCredential): boolean =>
+      credential.authMode === "oauth" && credential.expiresAt !== null && Date.parse(credential.expiresAt) <= Date.now() + LINEAR_EXPIRY_MARGIN_MS;
+    const held = (await read())?.value ?? null;
+    if (held && !ended(held)) return held;
+    // The account server renews a sign-in that ended, and another computer can have made one.
+    await deps.vault.sync();
+    const synced = (await read())?.value ?? null;
+    if (synced && ended(synced)) {
+      throw new AdeExpectedError("Your Linear sign-in is being renewed. Try again in a minute.", "environment");
+    }
+    return synced;
+  };
+
+  const linearAgent = (keys: AccountProjectCredentialKeys): LinearAgentRelayClient => createLinearAgentRelayClient({
+    getRelayBaseUrl: resolveLinearRelayBaseUrl,
+    // As every computer sends it (`createLinearAccessTokenGetter`): a sign-in as a Bearer token, an API key as it is.
+    getLinearAccessToken: async () => {
+      const credential = await readLinear(keys);
+      if (!credential) return null;
+      const token = credential.token.replace(/^bearer\s+/i, "");
+      return credential.authMode === "oauth" ? `Bearer ${token}` : token;
+    },
+    getAccountAccessToken: deps.accountAccessToken,
+    fetchImpl: deps.fetchImpl,
+  });
+
+  /** The automation rules for the agent that follow the account. */
+  const agentRules = async (keys: AccountProjectCredentialKeys): Promise<LinearAgentOverview["rules"]> => {
+    const rules = new Map<string, LinearAgentOverview["rules"][number]>();
+    for (const address of keys.proved) {
+      const listed = await deps.settings.list(address);
+      if (!listed.ok) continue;
+      for (const row of listed.value) {
+        if (!row.key.startsWith(AUTOMATION_RULE_KEY_PREFIX) || !isRecord(row.value)) continue;
+        const id = row.key.slice(AUTOMATION_RULE_KEY_PREFIX.length);
+        const rule = row.value as Partial<ConfigAutomationRule>;
+        const triggers = Array.isArray(rule.triggers) ? rule.triggers : rule.trigger ? [rule.trigger] : [];
+        const triggerTypes = triggers.flatMap((trigger) => (trigger?.type ? [trigger.type] : []));
+        if (rules.has(id) || !triggerTypes.some((type) => type.startsWith("linear.agent_"))) continue;
+        rules.set(id, {
+          id,
+          name: text(rule.name) || "Untitled automation",
+          enabled: rule.enabled !== false,
+          triggerTypes,
+          modelId: rule.modelConfig?.modelId ?? null,
+          laneMode: rule.execution?.laneMode ?? null,
+        });
+      }
+    }
+    return [...rules.values()];
+  };
+
+  /** Empty sessions: the chats are on the computers that run them. */
+  const agentOverview = async (keys: AccountProjectCredentialKeys): Promise<LinearAgentOverview> => {
+    const rules = await agentRules(keys);
+    try {
+      return { available: true, message: null, status: await linearAgent(keys).getStatus(), rules, activeSessions: [] };
+    } catch (error) {
+      return { available: false, message: errorMessage(error), status: null, rules, activeSessions: [] };
+    }
+  };
+
+  // ---- Links on GitHub ----
+
+  /** The project's repository on GitHub, or null for one that is not on GitHub. */
+  const githubRepo = (projectId: string): { owner: string; name: string } | null => {
+    const [host, owner, name, ...rest] = (keysOf(projectId).proved[0] ?? "").slice("repo:".length).split("/");
+    return host === "github.com" && owner && name && rest.length === 0 ? { owner, name } : null;
+  };
+
+  /** The project's own repository: one that the caller names is not used. */
+  const githubRepoOrThrow = (projectId: string): { owner: string; name: string } => {
+    const repo = githubRepo(projectId);
+    if (!repo) throw new AdeExpectedError("This project is not on GitHub.", "user");
+    return repo;
+  };
 
   // ---- Jira ----
 
@@ -185,13 +292,19 @@ export function createAccountProjectConnections(deps: {
     return { service, held: () => held };
   };
 
-  const jiraStatus = async (projectId: string): Promise<AccountProjectConnectionAnswer> => {
+  /**
+   * An answer from Jira with the project's connection. No connection here is
+   * no answer: the account can have one that this computer did not get yet, or
+   * has at an address it did not prove.
+   */
+  const askJira = async (
+    projectId: string,
+    ask: (service: ReturnType<typeof createJiraService>) => Promise<unknown>,
+  ): Promise<AccountProjectConnectionAnswer> => {
     const keys = accountProjectCredentialKeys(projectId, deps.accountUserId());
     const read = keys && await readAccountVaultItemAcross(deps.vault, keys.proved, JIRA, decodeJiraCredential, logFailure);
-    // Nothing here is no answer: the account can have a connection that this
-    // computer did not get yet, or has at an address it did not prove.
     if (!read?.value) return { handled: false };
-    return { handled: true, result: await jiraWith(read.value).service.getConnectionStatus() };
+    return { handled: true, result: await ask(jiraWith(read.value).service) };
   };
 
   const answer = async (call: AccountProjectConnectionCall): Promise<AccountProjectConnectionAnswer> => {
@@ -214,7 +327,9 @@ export function createAccountProjectConnections(deps: {
       case "linear_oauth.cancelSession":
         return { handled: true, result: await signIn?.cancelSession(text(args.sessionId)) ?? noSignIn };
       case "jira.getConnectionStatus":
-        return await jiraStatus(projectId);
+        return await askJira(projectId, (jira) => jira.getConnectionStatus());
+      case "jira.listProjects":
+        return await askJira(projectId, (jira) => jira.listProjects({ query: text(args.query) }));
       case "jira.connect": {
         const keys = keysOf(projectId);
         const jira = jiraWith(null);
@@ -225,6 +340,39 @@ export function createAccountProjectConnections(deps: {
       case "jira.disconnect":
         await remove(keysOf(projectId), JIRA);
         return { handled: true, result: jiraWith(null).service.disconnect() };
+      case "linear_agent.getOverview":
+        return { handled: true, result: await agentOverview(keysOf(projectId)) };
+      case "linear_agent.startInstall": {
+        const keys = keysOf(projectId);
+        return { handled: true, result: await startSignIn(keys, linearAgent(keys).install) };
+      }
+      case "linear_agent.getInstallSession":
+        return { handled: true, result: signIn?.getSession(text(args.sessionId)) ?? noSignIn };
+      case "linear_agent.registerMember":
+      case "linear_agent.unregisterMember":
+      case "linear_agent.updateSettings":
+      case "linear_agent.uninstall": {
+        const keys = keysOf(projectId);
+        const agent = linearAgent(keys);
+        if (call.action === "registerMember") await agent.registerMember({ replace: args.replace === true });
+        else if (call.action === "unregisterMember") await agent.unregisterMember();
+        else if (call.action === "uninstall") await agent.uninstall();
+        else await agent.updateSettings({ fallbackMode: args.fallbackMode === "runner" ? "runner" : "reply", runner: args.runner === "self" ? "self" : null });
+        return { handled: true, result: await agentOverview(keys) };
+      }
+      case "github.detectRepo":
+        return { handled: true, result: githubRepo(projectId) };
+      case "github.listRepoAutolinks": {
+        const { owner, name } = githubRepoOrThrow(projectId);
+        return { handled: true, result: await deps.github().listRepoAutolinks(owner, name) };
+      }
+      case "github.createRepoAutolink": {
+        const { owner, name } = githubRepoOrThrow(projectId);
+        const keyPrefix = text(args.keyPrefix);
+        const urlTemplate = text(args.urlTemplate);
+        if (!keyPrefix || !urlTemplate.includes("<num>")) throw new AdeExpectedError("A link on GitHub needs a prefix and an address with <num>.", "user");
+        return { handled: true, result: await deps.github().createRepoAutolink(owner, name, { keyPrefix, urlTemplate, isAlphanumeric: args.isAlphanumeric === true }) };
+      }
       default:
         return { handled: false };
     }

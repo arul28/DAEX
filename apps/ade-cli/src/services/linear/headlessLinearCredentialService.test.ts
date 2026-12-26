@@ -412,11 +412,11 @@ describe("headless Linear credential service", () => {
       fs.mkdirSync(path.join(root, ".git"));
       fs.writeFileSync(path.join(root, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/renamed.git\n');
       openLocalProjectHome(root, null);
-      /** `absent`: what a computer knows while `userId` is null. `uploads`: false while the sign-ins of this computer wait for their upload. */
-      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string, uploads: true, sync: (_options?: { maxAgeMs?: number }): "ready" | null => null };
+      /** `absent`: what a computer knows while `userId` is null. `uploads`: false while the writes of this computer wait for their upload. `clockAhead`: how far this computer's clock is before the account's. */
+      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string, uploads: true, clockAhead: 0, sync: (_options?: { maxAgeMs?: number }): "ready" | null => null };
       const items = new Map<string, { value: string | null; refreshOwner: string | null; updatedAt: string; revision: string }>();
       const save = (scope: string, value: string | null, refreshOwner: string | null = null, revision = `r${items.size}-${Date.now()}`) => {
-        items.set(scope, { value, refreshOwner, updatedAt: new Date().toISOString(), revision });
+        items.set(scope, { value, refreshOwner, updatedAt: new Date(Date.now() - account.clockAhead).toISOString(), revision });
         return { ok: true as const, value: null };
       };
       const connection = (turn: number) => JSON.stringify({ v: 1, authMode: "oauth", token: `access-${turn}`, refreshToken: `refresh-${turn}`, expiresAt: new Date(Date.now() - 60_000).toISOString() });
@@ -434,7 +434,7 @@ describe("headless Linear credential service", () => {
         remove: async (scope: string, _kind: string, _key: string, options?: { expectedAccountUserId?: string; expectedRevision?: string }) => {
           if (!account.takesRemovals || options?.expectedAccountUserId !== account.userId) return { ok: false as const, message: "offline" };
           if (options?.expectedRevision && options.expectedRevision !== items.get(scope)?.revision) return { ok: false as const, rejected: true, stale: true, message: "stale" };
-          return save(scope, null);
+          return account.uploads ? save(scope, null) : save(scope, null, null, `local:${items.size}`);
         },
         sync: async (options?: { maxAgeMs?: number }) => ({ ok: true as const, value: account.sync(options) }),
       };
@@ -497,13 +497,23 @@ describe("headless Linear credential service", () => {
       }
     });
 
-    it("a removal that is tried again reaches both addresses of a renamed repository", async () => {
-      const { account, saved, service, allTries, cleanUp } = await setUp();
+    it.each(["the account did not take it", "a sign-out came before the upload"])("a removal that is tried again reaches both addresses of a renamed repository: %s", async (fault) => {
+      const { account, items, saved, service, allTries, cleanUp } = await setUp();
       try {
-        account.takesRemovals = false;
+        const inAccount = new Map(items);
+        if (fault.startsWith("a sign-out")) account.uploads = false;
+        else account.takesRemovals = false;
         service.clearToken();
         await allTries();
-        account.takesRemovals = true;
+        await service.hydrateFromVault();
+        expect(service.getToken()).toBeNull();
+        if (fault.startsWith("a sign-out")) {
+          // It deletes what still waits for its upload.
+          Object.assign(account, { userId: null, absent: null });
+          service.purgeAccountCredentials();
+          for (const [scope, item] of inAccount) items.set(scope, item);
+        }
+        Object.assign(account, { userId: "user_ada", takesRemovals: true, uploads: true });
         await service.hydrateFromVault();
         await allTries();
         expect([service.getToken(), saved()]).toEqual([null, [null, null]]);
@@ -717,6 +727,28 @@ describe("headless Linear credential service", () => {
       }
     });
 
+    it.each([
+      { change: "a sign-in", later: null },
+      { change: "a disconnect", later: "lin_there" },
+    ])("$change on a computer whose clock is hours ahead does not undo a later change of another computer", async ({ change, later }) => {
+      const project = await setUp();
+      const { account, service, allTries, cleanUp } = project;
+      try {
+        Object.assign(account, { clockAhead: 3 * 3_600_000, sync: () => "ready" });
+        if (change === "a disconnect") service.clearToken();
+        else service.setToken("lin_new");
+        await allTries();
+        elsewhere(project, later && apiKey(later));
+        for (let sync = 0; sync < 2; sync += 1) {
+          await service.hydrateFromVault();
+          await allTries();
+        }
+        expect([service.getToken(), ...tokens(project)]).toEqual([later, later, later]);
+      } finally {
+        cleanUp();
+      }
+    });
+
     it("work that still runs for a sign-in here does not undo the later one of another computer", async () => {
       const project = await setUp("this-device");
       const { account, linear, service, allTries, cleanUp } = project;
@@ -832,6 +864,11 @@ describe("headless Linear credential service", () => {
         elsewhere(project, value);
         account.userId = "user_bo";
         await stays("lin_ada");
+        // Or it has none. The connection of the first account must not go there.
+        const ofBo = new Map(items);
+        items.clear();
+        await stays("lin_ada");
+        for (const [scope, item] of ofBo) items.set(scope, item);
 
         // The folder has another repository now, and that one has its own too.
         account.userId = "user_ada";

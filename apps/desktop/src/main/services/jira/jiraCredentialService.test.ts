@@ -41,16 +41,16 @@ describe("a Jira connection that follows the project", () => {
   };
   /**
    * `absent`: whose session it is while `userId` is null. `refuses`: the addresses whose writes the account does not take.
-   * `uploads`: false while the writes of this computer wait for their upload.
+   * `uploads`: false while the writes of this computer wait for their upload. `clockAhead`: how far this computer's clock is before the account's.
    */
-  const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, refuses: [] as string[], uploads: true };
+  const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, refuses: [] as string[], uploads: true, clockAhead: 0, sync: null as "ready" | null };
   /** Each account's items, by `<user> <address>`. A null value is a tombstone. */
   const items = new Map<string, { value: string | null; updatedAt: string; revision: string }>();
   /** Runs between a sync's read of the account and its answer. */
   let duringRead: (() => void) | null = null;
 
   const save = (scope: string, value: string | null, userId = account.userId, revision = `r${items.size}-${Date.now()}`) => {
-    items.set(`${userId} ${scope}`, { value, updatedAt: new Date().toISOString(), revision });
+    items.set(`${userId} ${scope}`, { value, updatedAt: new Date(Date.now() - account.clockAhead).toISOString(), revision });
     return { ok: true as const, value: null };
   };
   const write = (scope: string, value: string | null, options?: { expectedAccountUserId?: string; expectedRevision?: string }) => {
@@ -80,6 +80,7 @@ describe("a Jira connection that follows the project", () => {
     },
     set: async (scope: string, _kind: string, _key: string, value: string, options?: object) => write(scope, value, options),
     remove: async (scope: string, _kind: string, _key: string, options?: object) => write(scope, null, options),
+    sync: async () => ({ ok: true as const, value: account.sync }),
   };
 
   /** One checkout of the project on this computer. `start` again is a restart of the brain. */
@@ -112,7 +113,7 @@ describe("a Jira connection that follows the project", () => {
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    Object.assign(account, { userId: "user_ada", absent: undefined, refuses: [], uploads: true });
+    Object.assign(account, { userId: "user_ada", absent: undefined, refuses: [], uploads: true, clockAhead: 0, sync: null });
     items.clear();
     duringRead = null;
     const home = tempDir("home");
@@ -176,6 +177,7 @@ describe("a Jira connection that follows the project", () => {
     { fault: "the account takes no removal", state: { refuses: [OLD, NEW, HOSTED] } },
     { fault: "one address does not take it", state: { refuses: [OLD] } },
     { fault: "the DAEX session expired", state: { userId: null, absent: "user_ada" } },
+    { fault: "a sign-out comes before the upload", state: { uploads: false } },
   ])("a disconnect stays done over a restart, and is tried again: $fault", async ({ state }) => {
     for (const scope of [OLD, NEW, HOSTED]) save(scope, JSON.stringify({ v: 1, ...jira(1) }));
     const { start, owedFiles } = checkout("https://github.com/acme/renamed.git");
@@ -184,6 +186,7 @@ describe("a Jira connection that follows the project", () => {
     expect(before.getCredentials()).toEqual(jira(1));
     vi.advanceTimersByTime(1_000);
 
+    const inAccount = new Map(items);
     Object.assign(account, state);
     before.clearCredentials();
     await allTries();
@@ -195,7 +198,13 @@ describe("a Jira connection that follows the project", () => {
     await allTries();
     expect(after.getCredentials()).toBeNull();
 
-    Object.assign(account, { userId: "user_ada", refuses: [] });
+    if (!account.uploads) {
+      // The sign-out deletes what still waits for its upload.
+      Object.assign(account, { userId: null, absent: null });
+      after.purgeAccountCredentials();
+      for (const [key, item] of inAccount) items.set(key, item);
+    }
+    Object.assign(account, { userId: "user_ada", refuses: [], uploads: true });
     for (let sync = 0; sync < 2; sync += 1) {
       await after.hydrateFromVault();
       await allTries();
@@ -265,6 +274,28 @@ describe("a Jira connection that follows the project", () => {
     const now = turn === null ? null : jira(turn);
     expect(after.map((one) => one.getCredentials())).toEqual([now, now]);
     expect(saved()).toEqual(turn === null ? {} : { [OLD]: "secret-2", [NEW]: "secret-2", [HOSTED]: "secret-2" });
+  });
+
+  it.each([
+    { change: "a connect", later: null },
+    { change: "a disconnect", later: 2 },
+  ])("$change on a computer whose clock is hours ahead does not undo a later change of another computer", async ({ change, later }) => {
+    Object.assign(account, { clockAhead: 3 * 3_600_000, sync: "ready" });
+    if (change === "a disconnect") elsewhere(1);
+    const service = checkout("https://github.com/acme/renamed.git").start();
+    await service.hydrateFromVault();
+    if (change === "a disconnect") service.clearCredentials();
+    else service.setCredentials(jira(1));
+    await allTries();
+
+    elsewhere(later);
+    for (let sync = 0; sync < 2; sync += 1) {
+      await service.hydrateFromVault();
+      await allTries();
+    }
+    expect([service.getCredentials(), saved()]).toEqual(later === null
+      ? [null, {}]
+      : [jira(2), { [OLD]: "secret-2", [NEW]: "secret-2", [HOSTED]: "secret-2" }]);
   });
 
   it("a connect that still tries one address does not undo the later one of another computer", async () => {
@@ -357,12 +388,18 @@ describe("a Jira connection that follows the project", () => {
     expect(service.getCredentials()).toEqual(jira(3));
   });
 
-  it("a connect that is tried again never reaches another account", async () => {
+  it("a connect for one account never reaches another account, by a new try or by a sync", async () => {
     const service = checkout("https://github.com/acme/renamed.git").start();
     account.refuses = [OLD, NEW, HOSTED];
     service.setCredentials(jira(1));
     Object.assign(account, { userId: "user_bo", refuses: [] });
     await allTries();
-    expect(saved("user_bo")).toEqual({});
+    await service.hydrateFromVault();
+    await allTries();
+    expect([service.getCredentials(), saved("user_bo")]).toEqual([jira(1), {}]);
+    account.userId = "user_ada";
+    await service.hydrateFromVault();
+    await allTries();
+    expect(saved()).toEqual({ [OLD]: "secret-1", [NEW]: "secret-1", [HOSTED]: "secret-1" });
   });
 });

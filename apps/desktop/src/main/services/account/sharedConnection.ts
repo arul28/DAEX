@@ -19,6 +19,7 @@
  * holds a part of the connection.
  */
 import { isAccountVaultItemUploaded, type AccountVaultItem } from "../../../shared/types/accountVault";
+import type { AccountVaultBridge } from "./accountVaultBridge";
 
 export type SharedConnection = {
   userId: string;
@@ -38,6 +39,19 @@ export function decodeSharedConnectionState({ scopes, state }: Record<string, un
 /** The record after a sync saw this computer's connection in the account, or null while its upload still waits. */
 export function savedConnection(userId: string, scopes: readonly string[], item: AccountVaultItem | null): SharedConnection | null {
   return item && isAccountVaultItemUploaded(item) ? { userId, scopes, at: Date.parse(item.updatedAt), state: "saved" } : null;
+}
+
+/**
+ * Asks the account at once, after a connect or a disconnect that a person made
+ * here, and then runs the service's own sync (`hydrate`). That one sees the
+ * change in the account and notes it: a connection becomes `saved`, and a
+ * removal is no longer owed. Before that note, a time of this computer's clock
+ * decides which change is newer, and that clock can be hours wrong. Not for a
+ * try that a sync itself makes, because that would start the next sync.
+ */
+export async function syncOwnChange(vault: Pick<AccountVaultBridge, "sync"> | null, hydrate: () => Promise<void>): Promise<void> {
+  const synced = await vault?.sync({ maxAgeMs: 0 });
+  if (synced?.ok && synced.value === "ready") await hydrate();
 }
 
 /**

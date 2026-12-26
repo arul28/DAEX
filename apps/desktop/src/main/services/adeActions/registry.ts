@@ -5364,6 +5364,12 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
     linearStatus: runtime.linearCredentialService ? () => buildRuntimeLinearConnectionStatus(runtime) : null,
     jiraService: runtime.jiraService ?? null,
     appStoreConnect: appStoreConnectServiceFor(runtime),
+    account: () => {
+      const vault = runtime.accountVaultStore;
+      const status = runtime.accountAuthService?.getStatus();
+      const userId = status?.signedIn ? status.userId?.trim() : null;
+      return vault && userId ? { userId, sync: () => vault.sync() } : null;
+    },
   });
 }
 

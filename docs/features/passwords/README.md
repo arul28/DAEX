@@ -147,9 +147,19 @@ The secret card and the sign-in card have a key button in their password field
 
 A secret is for **every project** (`projectScope: null`) or **one project**
 (`repo:<host>/<owner>/<name>`, shared by every clone; or `path:<dir>` with no
-remote). A project's commands get every-project secrets, then the project's own
+remote). Settings offers this computer's projects and the account's other
+repositories (`ade.passwords.projects`). A new secret starts on the open
+project, also when its tab is on another computer or DAEX Cloud. A project's commands get every-project secrets, then the project's own
 over them; within each, device-only over synced. A **this computer only** secret
 (`deviceOnly`, ids `dev_…`) never syncs.
+
+When a folder with no remote gets its first one, its `path:<dir>` secrets move to
+the repository once (`moveFolderSecrets`), device-only ones as device-only. A name
+that the repository already has stays as it is there. Another computer can have the
+same path for another project, so `<project>/.ade/secrets/folder-secrets.json`
+(account ids only) marks the folder that the secrets are from, and only those
+accounts' secrets move. A folder that had a remote before DAEX wrote that mark
+keeps its old `path:` secrets where they are.
 
 After a repository rename, the first `list`, `get` or `exec` after a restart
 can ask the publishing brain to refresh missing account and GitHub proof.

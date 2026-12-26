@@ -854,19 +854,19 @@ export function useProjectDashboardSnapshot(args: {
 
   const projectItems = useMemo(() => {
     if (!enabled) return [];
-    // The same folder AND the same project name: two machines can use one
-    // path (C:\work) for different repositories.
+    // The folder of one of the project's copies AND the same project name: two
+    // machines can use one path (C:\work) for different repositories.
     // An item that names no project (an older publisher) falls back to the folder alone.
     const ours = projectName.trim().toLowerCase();
     const sameProject = (item: AttentionItem) => {
       const name = typeof item.project?.name === "string" ? item.project.name.trim().toLowerCase() : "";
       return !name || name === ours;
     };
-    return Object.values(activityItems).filter((item) => !item.dismissedAt && item.project != null && sameProject(item) && (
-      samePath(item.project.rootPath, projectRoot)
-      || (projectBinding?.kind === "remote" && samePath(item.project.rootPath, projectBinding.rootPath))
-    ));
-  }, [enabled, activityItems, projectRoot, projectBinding, projectName]);
+    // The copies on other computers too, as the lanes and chats above.
+    const roots = [projectRoot, projectBinding?.rootPath, ...others.map((entry) => entry.binding?.rootPath)];
+    return Object.values(activityItems).filter((item) => !item.dismissedAt && item.project != null && sameProject(item)
+      && roots.some((root) => samePath(item.project.rootPath, root)));
+  }, [enabled, activityItems, others, projectRoot, projectBinding, projectName]);
 
   const reviewQueue = useMemo(() => {
     if (!domains.has("prs")) return [];

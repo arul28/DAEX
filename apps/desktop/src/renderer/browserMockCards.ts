@@ -74,7 +74,12 @@ It touches **6 files** and changes no saved data.`;
 const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: MockQuestion[]; request?: Record<string, unknown> }> = {
   "connect-github": connect("github", { current: "Connected as release-bot" }),
   "connect-linear": connect("linear", { savedNote: "Saved on this computer only." }),
+  "connect-linear-saved": connect("linear"),
   "connect-jira": connect("jira"),
+  "connect-long": connect("linear", {
+    reason: "The launch checklist, the open bugs and the owner of each one are in Linear, and I need all three before I can write the release notes and tell the team what is still open for Friday.",
+    current: "Alexandria Montgomery-Featherstonehaugh reads only",
+  }),
   "connect-appstore": connect("appstore"),
   question: { questions: [
     { id: "first", header: "Release order", question: "Which one ships first?", options: [
@@ -292,4 +297,18 @@ export function installBrowserMockCards(raise: (kind: string, event: Record<stri
     }, at?.sessionId);
     return [];
   };
+  raiseCardFromAddress();
+}
+
+/** Read at load: opening a chat changes the address. */
+const ADDRESS = typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
+
+/** `?mockCard=<kind>[&mockCardChat=<sessionId>]`: raises that card by itself, so a capture tool needs no console. */
+function raiseCardFromAddress(): void {
+  const kind = ADDRESS.get("mockCard");
+  if (!kind) return;
+  const sessionId = ADDRESS.get("mockCardChat") ?? undefined;
+  window.setTimeout(() => {
+    (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string }) => string[] }).adeMockCard?.(kind, { sessionId });
+  }, 2_500);
 }
