@@ -51041,10 +51041,21 @@ export function createAgentChatService(args: {
         });
         return;
       case "approval/requested": {
-        const { approvalId } = notification.params;
+        const { approvalId, reviewerReason } = notification.params;
+        const { serverRequest } = notification;
+        // Another reason than the open card's: Muse asked again.
+        const askedAgain = runtime.openApprovalCards.has(approvalId)
+          && (runtime.approvalRequests.get(approvalId)?.reviewerReason ?? null) !== (reviewerReason ?? null);
+        if (askedAgain) {
+          // An event older than the open card's request says nothing new.
+          if (options?.replay || (!serverRequest && runtime.approvalsAheadOfView.has(approvalId))) return;
+          // The take-back itself may have been lost, so the request stands in for it.
+          runtime.approvalsAheadOfView.delete(approvalId);
+          takeBackMuseApproval(managed, runtime, approvalId);
+        }
         const wasOpen = runtime.openApprovalCards.has(approvalId);
         presentMuseApproval(managed, runtime, notification.params);
-        if (!notification.serverRequest) runtime.approvalsAheadOfView.delete(approvalId);
+        if (!serverRequest) runtime.approvalsAheadOfView.delete(approvalId);
         else if (!wasOpen && runtime.openApprovalCards.has(approvalId)) runtime.approvalsAheadOfView.add(approvalId);
         return;
       }
