@@ -5941,6 +5941,16 @@ private struct WorkAgentCardPreviewGallery: View {
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        WorkAgentCardStrip(itemId: "time-waits", card: timed(elapsed: 5), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(itemId: "time-ending", card: timed(elapsed: 46), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(
+          itemId: "timed-out",
+          card: timed(elapsed: 60),
+          subagentName: "Test Runner",
+          busy: false,
+          fallbackProvider: "antigravity",
+          timedOut: WorkAgentCardStrip.TimedOutActions(retry: {}, dismiss: {})
+        ) { _ in }
         WorkAgentCardStrip(
           itemId: "copilot-summary",
           card: copilotSummary,
@@ -5962,16 +5972,6 @@ private struct WorkAgentCardPreviewGallery: View {
           busy: false,
           fallbackProvider: "grok",
           onAnswer: { _, _, _ in }
-        ) { _ in }
-        WorkAgentCardStrip(itemId: "time-waits", card: timed(elapsed: 5), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
-        WorkAgentCardStrip(itemId: "time-ending", card: timed(elapsed: 50), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
-        WorkAgentCardStrip(
-          itemId: "timed-out",
-          card: timed(elapsed: 60),
-          subagentName: "Test Runner",
-          busy: false,
-          fallbackProvider: "antigravity",
-          timedOut: WorkAgentCardStrip.TimedOutActions(retry: {}, dismiss: {})
         ) { _ in }
         WorkAgentCardStrip(itemId: "link", card: link, busy: false, fallbackProvider: "claude") { _ in }
         WorkAgentCardStrip(itemId: "blocked", card: blocked, busy: false, fallbackProvider: "codex") { _ in }

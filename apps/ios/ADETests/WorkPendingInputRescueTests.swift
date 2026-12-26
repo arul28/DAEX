@@ -74,6 +74,43 @@ final class WorkPendingInputRescueTests: XCTestCase {
     )
   }
 
+  // MARK: - A card whose agent stopped waiting
+
+  /// It says so until the person writes, and it is never answerable: an answer
+  /// would allow a command that no agent waits for. Both derivations agree.
+  func testTimedOutCardIsShownButNeverAnswerableAndLeavesWithTheNextMessage() {
+    let detail = """
+    {"request":{"itemId":"child:1","kind":"approval","subagent":{"key":"child","name":"Test Runner"},"providerMetadata":{"timeLimit":{"askedAtMs":1000,"waitsMs":60000}}}}
+    """
+    var transcript = [
+      approvalRequest(itemId: "child:1", detail: detail, turnId: "t-1", sequence: 1),
+      resolved(itemId: "child:1", resolution: "timed_out", turnId: "t-1", sequence: 2),
+    ]
+    func queues() -> [WorkPendingInputQueue] {
+      var fold = ChatThreadTimelineFold()
+      let folded = fold.snapshot(
+        transcript: transcript,
+        artifacts: [],
+        localEchoMessages: [],
+        usageLimitTurnId: nil
+      )
+      return [deriveWorkPendingInputQueue(from: transcript), folded.pendingInputQueue]
+    }
+    for queue in queues() {
+      XCTAssertEqual(queue.timedOut.map(\.itemId), ["child:1"])
+      XCTAssertEqual(queue.subagentByItemId["child:1"]?.name, "Test Runner")
+      XCTAssertEqual(queue.resolved(hostPendingInputItemId: "child:1"), [])
+    }
+
+    transcript.append(WorkChatEnvelope(
+      sessionId: "chat-1",
+      timestamp: "2026-08-25T00:00:03.000Z",
+      sequence: 3,
+      event: .userMessage(text: "Go on", attachments: nil, turnId: "t-1", steerId: nil, deliveryState: nil, processed: nil)
+    ))
+    for queue in queues() { XCTAssertEqual(queue.timedOut, []) }
+  }
+
   // MARK: - Turn-boundary sweep is evidence, not proof
 
   func testCompletedTurnSweepsApprovalWithoutReceiptButKeepsItRescuable() {
