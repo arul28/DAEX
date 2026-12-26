@@ -8,7 +8,10 @@ import { MCP_SERVER_REQUEST_METADATA_KEY } from "../shared/mcpServerRequest";
 import { PASSWORD_LOGIN_REQUEST_METADATA_KEY } from "../shared/passwordLoginRequest";
 import { PROJECT_SECRET_REQUEST_METADATA_KEY } from "../shared/projectSecretRequest";
 import { PROJECT_PUBLISH_METADATA_KEY } from "../shared/publishToGithubRequest";
+import { cloudKnownSize, cloudSizeShortLabel, cloudSizeSpecs, cloudTierPriceText, cloudTiers, type CloudSizeId } from "../shared/cloudTiers";
+import { cloudUnitWords } from "../shared/cloudUnitWords";
 import type { PendingInputRequest } from "../shared/types";
+import { CREDIT_SCALE, cloudCatalog } from "../../../account-directory/src/cloud/plans";
 
 type MockQuestion = Record<string, unknown> & { id: string; question: string };
 
@@ -29,19 +32,20 @@ const cloud = (os: string, question: string, specsLine: string, confirmLabel: st
   } },
 });
 
+/** A paid plan's sizes and prices, as the account server sends them. */
+const CLOUD = cloudCatalog({ pro: true, max: true }, "pro", { v3: { discountPct: 20, smallFullMilli: 0, freeSmallMilli: 500 } });
+const CLOUD_WORDS = cloudUnitWords({ pricing: { creditScale: CREDIT_SCALE } });
+const cloudPrice = (id: CloudSizeId): string => cloudTierPriceText(cloudKnownSize(CLOUD, id)!, CLOUD_WORDS);
+
 /** The account's one question, which leaves the prompt box open. */
 const cloudUse = (more: Record<string, unknown> = {}) => ({
-  ...cloud("linux", CLOUD_USE_QUESTION, "Small, 2 CPU, 4 GB, 10 credits an hour", CLOUD_USE_ONCE, {
+  ...cloud("linux", CLOUD_USE_QUESTION, "Small computer (2 CPU, 4 GB). Small computers never use your credits.", CLOUD_USE_ONCE, {
     alwaysAllowOptions: [option(CLOUD_USE_YES, "always_all")],
     agentUse: {
       askerChatId: "mock", why: "Your Mac Studio runs four builds, and these tests need Docker.", task: "Checkout tests",
       creditsLeft: "4,180 credits left", size: "small",
-      sizeNote: "If the setup needs more memory, DAEX moves it up to Medium (20 credits an hour) or Large (40 credits an hour).",
-      sizes: [
-        { id: "small", label: "Small", specs: "2 CPU, 4 GB", rate: "10 credits an hour" },
-        { id: "medium", label: "Medium", specs: "4 CPU, 8 GB", rate: "20 credits an hour" },
-        { id: "large", label: "Large", specs: "8 CPU, 16 GB", rate: "40 credits an hour" },
-      ],
+      sizeNote: `If the setup needs more memory, DAEX moves it up to Medium (${cloudPrice("medium")}) or Standard 16 GB (${cloudPrice("c-4x16")}).`,
+      sizes: cloudTiers(CLOUD).map((size) => ({ id: size.id, label: cloudSizeShortLabel(size), specs: cloudSizeSpecs(size), rate: cloudTierPriceText(size, CLOUD_WORDS) })),
       ...more,
     },
   }),

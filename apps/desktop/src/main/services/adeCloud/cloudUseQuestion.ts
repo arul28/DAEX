@@ -81,8 +81,11 @@ type Open = {
   /** Closes the card: the account's answer came from somewhere else. */
   close: ((answer: "yes" | "no") => void) | null;
 };
+/** A card a restart left open with nobody behind it, by its chat. */
+type Restored = { openedAt: number; refusedAt: number | null; isOpen: () => boolean; close: (answer: "yes" | "no") => void };
 type Account = {
   open: Map<string, Open>;
+  restored: Map<string, Restored>;
   passes: Map<string, Array<{ key: string; size: string | null; at: number; until: number }>>;
   /** Conversations whose person closed the card, until when. */
   closed: Map<string, number>;
@@ -96,10 +99,17 @@ const accounts = new Map<string, Account>();
 function accountOf(scope: string): Account {
   let account = accounts.get(scope);
   if (!account) {
-    account = { open: new Map(), passes: new Map(), closed: new Map(), mentioned: new Map(), look: null };
+    account = { open: new Map(), restored: new Map(), passes: new Map(), closed: new Map(), mentioned: new Map(), look: null };
     accounts.set(scope, account);
   }
   return account;
+}
+
+/** The account's yes or no when it is newer than a card opened with `refusedAt`; null while the card's question still stands. */
+function answerNewerThan(value: CloudAlwaysAllow, refusedAt: number | null): "yes" | "no" | null {
+  const answer = cloudAgentUseAnswerOf(value);
+  if (answer === "yes") return "yes";
+  return answer === "no" && normalizeCloudLinuxRefusedAt(value.linuxRefusedAt) !== refusedAt ? "no" : null;
 }
 
 const remember = <T>(map: Map<string, T>, key: string, value: T): void => {
@@ -181,18 +191,18 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
 
   /** The account's answer, as just read or saved: it closes every open question it answers. */
   const noteAccount = (value: CloudAlwaysAllow | null | undefined): void => {
-    if (!value || value.fallback === true || !account.open.size) return;
-    const answer = cloudAgentUseAnswerOf(value);
-    if (answer === "ask") return;
-    const refusedAt = normalizeCloudLinuxRefusedAt(value.linuxRefusedAt);
-    for (const entry of [...account.open.values()]) {
-      if (answer === "yes" || refusedAt !== entry.refusedAt) entry.close?.(answer);
+    if (!value || value.fallback === true) return;
+    for (const entry of [...account.open.values(), ...account.restored.values()]) {
+      const answer = answerNewerThan(value, entry.refusedAt);
+      if (answer) entry.close?.(answer);
     }
   };
 
   const lookLater = (read: () => Promise<CloudAlwaysAllow>): void => {
-    if (account.look || !account.open.size) return;
-    const youngest = Math.max(...[...account.open.values()].map((entry) => entry.openedAt));
+    for (const [sessionId, card] of account.restored) if (!card.isOpen()) account.restored.delete(sessionId);
+    const cards = [...account.open.values(), ...account.restored.values()];
+    if (account.look || !cards.length) return;
+    const youngest = Math.max(...cards.map((entry) => entry.openedAt));
     account.look = setTimeout(() => {
       account.look = null;
       void read().then(noteAccount, () => undefined).then(() => lookLater(read));
@@ -251,6 +261,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
       };
       account.open.set(root, created);
       const run = async (): Promise<Settled> => {
+        account.restored.delete(root);
         await chats.closeStale(root);
         const response = await input.post({ root, signal: closer.signal });
         created.close = null;
@@ -310,16 +321,49 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     return { state: "go", size: mine ? settled.size : null };
   };
 
-  /** The brain restarted under an open card: the answer is saved from what the card itself carried. A failed save throws and keeps the card open. */
+  /** A card a restart left open closes like a live one, once the account has a newer answer: looked at now, and again while it is open. */
+  const watchRestored = (input: {
+    sessionId: string;
+    request: PendingInputRequest;
+    isOpen: () => boolean;
+    chats: CloudUseChats;
+    read: () => Promise<CloudAlwaysAllow>;
+    logger: CloudLogger;
+  }): void => {
+    const { sessionId, chats, logger } = input;
+    const use = readCloudLaneApprovalCard(input.request)?.agentUse;
+    if (!use || (use.account && use.account !== cloudUseAccountMark(scope))) return;
+    account.restored.set(sessionId, {
+      openedAt: now(),
+      refusedAt: use.refusedAt ?? null,
+      isOpen: input.isOpen,
+      close: (answer) => {
+        account.restored.delete(sessionId);
+        if (!input.isOpen()) return;
+        void chats.closeStale(sessionId).then(
+          () => tell(chats, use.askerChatId, answer, logger),
+          (error: unknown) => logger.warn?.("cloud.use_question_close_failed", { sessionId, error: getErrorMessage(error) }),
+        );
+      },
+    });
+    void input.read().then(noteAccount, () => undefined).then(() => lookLater(input.read));
+  };
+
+  /**
+   * The brain restarted under an open card: the answer is saved from what the
+   * card itself carried. "elsewhere": the account has a newer one, so this
+   * click changes nothing. A failed read or save throws and keeps the card open.
+   */
   const answerAfterRestart = async (input: {
     sessionId: string;
     request: PendingInputRequest;
     answers: Record<string, string[]> | null;
     byPerson: boolean;
     chats: CloudUseChats;
+    read: () => Promise<CloudAlwaysAllow>;
     save: (answer: "yes" | "no") => Promise<boolean>;
     logger: CloudLogger;
-  }): Promise<void> => {
+  }): Promise<void | "elsewhere"> => {
     const use = readCloudLaneApprovalCard(input.request)?.agentUse;
     if (!use) return;
     if (use.account && use.account !== cloudUseAccountMark(scope)) {
@@ -330,8 +374,23 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
       { decision: input.answers ? "accept" : "cancel", answers: input.answers ?? {}, byPerson: input.byPerson },
       use.size ?? null,
     );
-    if ((settled.answer === "yes" || settled.answer === "no") && !(await input.save(settled.answer))) {
-      throw new Error(`${BRAND.NAME} couldn't save your answer to your account. Try again.`);
+    const watched = account.restored.get(input.sessionId);
+    // Its own save must not close it as answered somewhere else.
+    account.restored.delete(input.sessionId);
+    try {
+      if (settled.answer !== "closed") {
+        const elsewhere = answerNewerThan(await input.read(), use.refusedAt ?? null);
+        if (elsewhere) {
+          await tell(input.chats, use.askerChatId, elsewhere, input.logger);
+          return "elsewhere";
+        }
+      }
+      if ((settled.answer === "yes" || settled.answer === "no") && !(await input.save(settled.answer))) {
+        throw new Error(`${BRAND.NAME} couldn't save your answer to your account. Try again.`);
+      }
+    } catch (error) {
+      if (watched) account.restored.set(input.sessionId, watched);
+      throw error;
     }
     if (settled.answer === "closed") remember(account.closed, input.sessionId, now() + CLOSED_HOLD_MS);
     if (settled.answer === "once" || (settled.answer === "yes" && settled.size)) {
@@ -350,7 +409,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
   /** The person asked for the cloud in this conversation after their no. */
   const askedForCloudSince = (root: string, refusedAt: number): boolean => (account.mentioned.get(root) ?? 0) > refusedAt;
 
-  return { ask, takePass, answeredSince, noteAccount, answerAfterRestart, onPersonMessage, askedForCloudSince };
+  return { ask, takePass, answeredSince, noteAccount, watchRestored, answerAfterRestart, onPersonMessage, askedForCloudSince };
 }
 
 /**

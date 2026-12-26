@@ -14892,8 +14892,10 @@ export type DevicePickHost = {
 export type CloudUseHost = {
   /** The person wrote in this chat. Never in the way of the message itself. */
   onPersonMessage(sessionId: string, text: string): void;
-  /** The person answered a card whose asker a restart ended. Throws to keep the card open. */
-  answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed", byPerson: boolean): Promise<void>;
+  /** A restart left this card open: it closes once the account has a newer answer. */
+  onRestoredCard(sessionId: string, request: PendingInputRequest, isOpen: () => boolean): void;
+  /** The person answered a card whose asker a restart ended. "elsewhere": the account has a newer answer. Throws to keep the card open. */
+  answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed", byPerson: boolean): Promise<void | "elsewhere">;
 };
 
 /** What a caller hands `requestChatInput` to raise a blocking pending-input card in a chat. */
@@ -41973,6 +41975,7 @@ export function createAgentChatService(args: {
     if (heldAtLoad.length) managed.usageLimitHeldSteers = heldAtLoad;
     managed.announcedModelKey = sessionModelKey(managed.session);
     managedSessions.set(sessionId, managed);
+    if (managed.openDeviceCards.size) watchRestoredCloudCards(managed);
     restoreSavedQueueAtLoad(managed, persisted, transcriptHydration.transcriptEvents);
     if (fastModeClampedOnLoad) persistChatState(managed);
     // Deferred until the scheduler has read its durable rows back: before that,
@@ -103482,8 +103485,9 @@ export function createAgentChatService(args: {
       managed.openDeviceCards.delete(itemId);
       answeringDeviceCardIds.add(itemId);
       const normalizedAnswers = accepted ? normalizePendingInputAnswers(deviceCard, answer?.answers, answer?.responseText) : {};
+      let outcome: void | "elsewhere";
       try {
-        await cardHost.answerAfterRestart(
+        outcome = await cardHost.answerAfterRestart(
           sessionId,
           deviceCard,
           accepted ? normalizedAnswers : decision === "decline" ? "no" : "closed",
@@ -103496,7 +103500,10 @@ export function createAgentChatService(args: {
         answeringDeviceCardIds.delete(itemId);
       }
       emitPendingInputResolved(managed, {
-        itemId, decision, turnId: deviceCard.turnId ?? null, answers: normalizedAnswers, questions: deviceCard.questions,
+        itemId,
+        turnId: deviceCard.turnId ?? null,
+        questions: deviceCard.questions,
+        ...(outcome === "elsewhere" ? { decision: "cancel" as const, replaced: true } : { decision, answers: normalizedAnswers }),
       });
       persistChatState(managed);
       return;
@@ -115875,6 +115882,15 @@ ${schedule.prompt}`
   /** The brain's keeper of "Can agents use DAEX Cloud?" (`services/adeCloud/cloudUseQuestion.ts`), set once it is built. */
   let cloudUseHost: CloudUseHost | null = null;
 
+  /** The cloud questions a restart left open in this chat: an answer given somewhere else closes them. */
+  const watchRestoredCloudCards = (managed: ManagedChatSession): void => {
+    const sessionId = managed.session.id;
+    for (const [itemId, request] of managed.openDeviceCards) {
+      if (!isCloudUseQuestionCard(request) || managed.localPendingInputs.has(itemId)) continue;
+      cloudUseHost?.onRestoredCard(sessionId, request, () => managedSessions.get(sessionId) === managed && managed.openDeviceCards.has(itemId));
+    }
+  };
+
   const devicePickCall = (args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): { sessionId: string; kind: DevicePickKind; host: DevicePickHost } => {
     const sessionId = args?.sessionId?.trim();
     if (!sessionId) throw new Error("sessionId is required.");
@@ -116881,6 +116897,7 @@ ${schedule.prompt}`
     },
     setCloudUseHost(host: CloudUseHost | null): void {
       cloudUseHost = host;
+      for (const managed of managedSessions.values()) watchRestoredCloudCards(managed);
     },
     getChatDevicePick,
     setChatDevicePick,

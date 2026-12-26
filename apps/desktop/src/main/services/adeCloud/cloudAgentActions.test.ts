@@ -992,6 +992,22 @@ describe("ADE Cloud agent actions: approvals", () => {
       await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: Date.now(), approval: person } as never); await vi.advanceTimersByTimeAsync(1);
       env.cloudUseHost.onPersonMessage("chat_4", "Is the cloud any good?"); expect(await startAndWait(env, "chat_4")).toContain("Nothing started yet");
     });
+
+    it("a card a restart left open gives way to a newer answer, and else saves its own", async () => {
+      const env = setup({ level: "ask", answerLater: true });
+      await startAndWait(env, "chat_1");
+      const request = { ...env.cardRequests[0]!, blocking: false } as never;
+      const click = () => env.cloudUseHost.answerAfterRestart("chat_1", request, { decision: ["always_all"] }, true);
+      // The person said no in Settings: a yes on the old card changes nothing, and the card closes by itself.
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: Date.now(), approval: person } as never);
+      expect([await click(), env.getRules(), env.getRefusedAt()]).toEqual(["elsewhere", [], Date.now()]); env.told.length = 0;
+      env.cloudUseHost.onRestoredCard("chat_1", request, () => true); await vi.advanceTimersByTimeAsync(1);
+      expect(env.told).toEqual([expect.stringMatching(/^chat_1: The person said agents use only/)]);
+      // Settings back at "Ask me each time": the question still stands, so the click counts.
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: null, approval: person } as never);
+      expect(await click()).toBeUndefined();
+      expect(env.getRules().map((rule) => rule.id)).toEqual(["all:linux"]);
+    });
   });
 
   describe("terminal CLI and DAEX MCP cloud launches + native external approvals", () => {
@@ -1000,11 +1016,7 @@ describe("ADE Cloud agent actions: approvals", () => {
 
     it("unverified chatless agent without viaCli or viaAdeMcp stays fail-closed refused", async () => {
       const env = setup({ withExternalApprovals: true });
-      await expect(env.actions.lane_launch!({
-        ...laneLaunchArgs,
-        launch: { ...laneLaunchArgs.launch, launchId: "0e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } },
-        approval: shell,
-      } as never)).rejects.toThrow(/no chat/i);
+      await expect(env.actions.lane_launch!({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, launchId: "0e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } }, approval: shell } as never)).rejects.toThrow(/no chat/i);
       expect(env.ran).toEqual([]);
     });
 
@@ -1020,11 +1032,7 @@ describe("ADE Cloud agent actions: approvals", () => {
 
     it("terminal CLI start waits on a native external approval card for the person's yes", async () => {
       const env = setup({ withExternalApprovals: true });
-      const pendingLaunch = env.actions.lane_launch!({
-        ...laneLaunchArgs,
-        launch: { ...laneLaunchArgs.launch, launchId: "4e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } },
-        approval: cliCaller,
-      } as never);
+      const pendingLaunch = env.actions.lane_launch!({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, launchId: "4e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "xlarge" } }, approval: cliCaller } as never);
 
       await vi.waitFor(() => {
         expect(env.externalApprovals!.listPending()).toHaveLength(1);
@@ -1055,11 +1063,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       }
 
       const askMcp = setup({ macOffered: true, withExternalApprovals: true });
-      const pendingMcp = askMcp.actions.lane_launch!({
-        ...macLaunchArgs,
-        launch: { ...macLaunchArgs.launch, launchId: "6e7b5289-14c5-4e70-8d15-294dbc545c1e" },
-        approval: mcp,
-      } as never);
+      const pendingMcp = askMcp.actions.lane_launch!({ ...macLaunchArgs, launch: { ...macLaunchArgs.launch, launchId: "6e7b5289-14c5-4e70-8d15-294dbc545c1e" }, approval: mcp } as never);
       await vi.waitFor(() => {
         expect(askMcp.externalApprovals!.listPending()).toHaveLength(1);
       });
@@ -1074,11 +1078,7 @@ describe("ADE Cloud agent actions: approvals", () => {
 
     it("non-person callers cannot call respond_approval to self-approve native cards", async () => {
       const env = setup({ withExternalApprovals: true });
-      const pendingLaunch = env.actions.lane_launch!({
-        ...laneLaunchArgs,
-        launch: { ...laneLaunchArgs.launch, launchId: "7e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "medium" } },
-        approval: cliCaller,
-      } as never);
+      const pendingLaunch = env.actions.lane_launch!({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, launchId: "7e7b5289-14c5-4e70-8d15-294dbc545c1e", cloud: { sizeId: "medium" } }, approval: cliCaller } as never);
       await vi.waitFor(() => {
         expect(env.externalApprovals!.listPending()).toHaveLength(1);
       });

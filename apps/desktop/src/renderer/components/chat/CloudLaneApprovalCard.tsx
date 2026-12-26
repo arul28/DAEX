@@ -57,7 +57,7 @@ const SKY: Record<CloudOs, string> = { linux: "30% 40%", mac: "58% 30%", iphone:
 
 /** What the card's words say it costs. Null when they name no price: then no tag is drawn. */
 export function cloudPriceTag(words: string): PriceTag | null {
-  if (/never use your/i.test(words)) return { amount: "Free" };
+  if (/never use your|uses no /i.test(words)) return { amount: "Free" };
   const match = /(\d+(?:\.\d+)?) \w+ (?:an? |for each |per )(minute|hour)/.exec(words);
   if (!match) return null;
   if (Number(match[1]) === 0) return { amount: "Free" };

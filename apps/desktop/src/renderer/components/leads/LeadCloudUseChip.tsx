@@ -40,7 +40,7 @@ function Chip({ leadChatId, machines, account }: { leadChatId: string; machines:
     <StatusChip
       tone="neutral"
       icon={<Cloud size={11} weight="fill" />}
-      label={`${running.length} cloud ${running.length === 1 ? "computer" : "computers"}${rate != null ? `, ${words.hourly(rate / 1000)}` : ""}`}
+      label={`${running.length} cloud ${running.length === 1 ? "computer" : "computers"}${rate != null ? rate > 0 ? `, ${words.hourly(rate / 1000)}` : ", no credits" : ""}`}
       detail={used ? `${words.num(used)} used` : undefined}
       tooltip={`What this Lead uses on ${BRAND.CLOUD_NAME} now${used ? ", and what its computers used this billing period" : ""}`}
       actions={[{ label: "Show", onClick: () => navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" }), testId: "lead-cloud-use-open" }]}

@@ -112,7 +112,7 @@ import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierPriceText, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
@@ -381,7 +381,7 @@ function moveUpNote(startSize: CloudSizeId, catalog: CloudCatalog, words: CloudU
   if (at < 0) return null;
   const sizes = CLOUD_AUTO_SIZE_STEPS.slice(at).map((step) => {
     const size = cloudKnownSize(catalog, step.to);
-    return `${size ? cloudSizeShortLabel(size) : step.toLabel} (${size ? words.hourly(size.multiplierMilli / 1000) : "more credits"})`;
+    return `${size ? cloudSizeShortLabel(size) : step.toLabel} (${size ? cloudTierPriceText(size, words) : "more credits"})`;
   });
   return `If the setup needs more memory, ${BRAND.NAME} moves it up to ${sizes.join(" or ")}.`;
 }
@@ -549,6 +549,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   /** The account's one question about its Linux computers. Read per call: the account can change under a kept bundle. */
   const cloudUse = () => cloudUseQuestionOf(deps.accountScope?.() ?? "");
 
+  /** Reads that account's rules, and never another's: the person may have signed in to another one meanwhile. */
+  const readFor = (scope: string) => async (): Promise<CloudAlwaysAllow> => {
+    const value = await deps.alwaysAllow.read();
+    if ((deps.accountScope?.() ?? "") !== scope) throw new Error("another account is signed in");
+    return value;
+  };
+
   /** Saves a change to the always-allow rules, once more when another device saved first. False when it couldn't. */
   const saveAlwaysAllow = async (build: (current: CloudAlwaysAllow) => CloudAlwaysAllowChange | null): Promise<boolean> => {
     const attempt = async (): Promise<void> => {
@@ -615,7 +622,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const sizes = laneStart.sizeId
       ? cloudTiers(cloudCatalogOf(account))
         .filter((size) => size.id === laneStart.sizeId || !cloudLaneStartBlock(account, { newLane: false, sizeId: size.id }))
-        .map((size) => ({ id: size.id, label: cloudSizeShortLabel(size), specs: cloudSizeSpecs(size), rate: words.hourly(size.multiplierMilli / 1000) }))
+        .map((size) => ({ id: size.id, label: cloudSizeShortLabel(size), specs: cloudSizeSpecs(size), rate: cloudTierPriceText(size, words) }))
       : [];
     const post = ({ root, signal }: { root: string; signal: AbortSignal }) => approvals.requestChatInput({
       chatSessionId: root,
@@ -640,6 +647,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             askerChatId: chatSessionId,
             startKey: key,
             account: cloudUseAccountMark(scope),
+            refusedAt: normalizeCloudLinuxRefusedAt(saved?.linuxRefusedAt),
             ...(root !== chatSessionId ? { askerName: caller.label } : {}),
             why: laneStart.why?.trim() || null,
             task,
@@ -681,10 +689,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         key,
         chats: approvals.cloudUse ?? NO_CLOUD_USE_CHATS,
         current: saved,
-        read: async () => {
-          if (!sameAccount()) throw new Error("another account is signed in");
-          return await deps.alwaysAllow.read();
-        },
+        read: readFor(scope),
         sameAccount,
         save: async (answer) => {
           const kept = await saveCloudUse(answer);
@@ -2159,14 +2164,27 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         .then((root) => cloudUse().onPersonMessage(root, text))
         .catch((error: unknown) => logger.warn?.("cloud.use_question_message_failed", { error: getErrorMessage(error) }));
     },
+    onRestoredCard(sessionId, request, isOpen) {
+      const scope = deps.accountScope?.() ?? "";
+      cloudUseQuestionOf(scope).watchRestored({
+        sessionId,
+        request,
+        isOpen,
+        chats: deps.approvals?.cloudUse ?? NO_CLOUD_USE_CHATS,
+        read: readFor(scope),
+        logger,
+      });
+    },
     async answerAfterRestart(sessionId, request, answers, byPerson) {
-      await cloudUse().answerAfterRestart({
+      const scope = deps.accountScope?.() ?? "";
+      return await cloudUseQuestionOf(scope).answerAfterRestart({
         sessionId,
         request,
         // An older app's Decline closes the card; only "No, only my computers" is a no.
         answers: typeof answers === "string" ? null : answers,
         byPerson,
         chats: deps.approvals?.cloudUse ?? NO_CLOUD_USE_CHATS,
+        read: readFor(scope),
         save: saveCloudUse,
         logger,
       });

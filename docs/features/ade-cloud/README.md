@@ -2667,7 +2667,13 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   - **Only this time** saves nothing and covers the one start on the card (same
     task, repository and size), for an hour. The other starts ask again.
   - The card names the bigger sizes a default size may move up to, with their
-    rates. A size the person picks stays.
+    rates. A size the person picks stays. A rate is the full price
+    (`cloudTierPriceText`): an agent's start brings no proof for the price with
+    ads. So Small "uses no credits" on a paid plan, and 5 credits an hour on
+    Free with ads.
+  - A card a restart left open closes as "answered somewhere else" once the
+    account has a newer yes or no (`watchRestored`): when its chat loads, and
+    every few minutes while it is open. A click that comes first changes nothing.
   - **No** saves `linuxRefusedAt` beside the rules and removes the Linux rules,
     so an app that doesn't know the field reads "no rule" and asks, never
     "allowed". A Linux rule newer than the no wins. After a no an agent is

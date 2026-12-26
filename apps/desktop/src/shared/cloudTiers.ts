@@ -402,6 +402,15 @@ export function cloudTierRateLabel(tier: Pick<CloudTier, "multiplierMilli">, wor
   return words.rate(tier.multiplierMilli / 1000);
 }
 
+/**
+ * What an agent's start at this size pays, for its card: "uses no credits",
+ * "10 credits an hour". The catalog's full rate: only a person's own message
+ * or start brings the price with ads (`adProof.ts` on the account server).
+ */
+export function cloudTierPriceText(tier: Pick<CloudTier, "multiplierMilli">, words: CloudUnitWords = CLOUD_CREDIT_WORDS): string {
+  return tier.multiplierMilli > 0 ? words.hourly(tier.multiplierMilli / 1000) : cloudTierRateLabel(tier, words);
+}
+
 /** A size as a price line names it. */
 type PricedName = Pick<CloudTier, "id" | "label" | "type" | "memoryGb" | "multiplierMilli">;
 const capitalized = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
