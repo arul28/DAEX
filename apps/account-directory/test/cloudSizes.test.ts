@@ -93,6 +93,49 @@ describe("DAEX Cloud sizes", () => {
     expect(computer(harness).disk_gb).toBe(status === 200 ? body.disk ?? diskGb : diskGb);
   });
 
+  /** The one offered size whose Pricing v3 rate (1600) isn't its own (1650). */
+  const SIXTEEN: Shape = { type: "default", cpu: 4, memory: 16 };
+  const seedV3Tester = () => {
+    Object.assign(harness.env, { PRICING_V3: "all" });
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    harness.insert("cloud_settings", { key: "pricing_v3", value: "testers", updated_at: NOW });
+    harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
+    seedAccount(harness, OWNER, PRO);
+  };
+  const billed = () => harness.rows("select coalesce(sum(metered_milli), 0) as milli from cloud_computer_days")[0]!.milli;
+
+  it.each<[string, () => Promise<Response>]>([
+    ["made", () => harness.send(OWNER, "POST", "/cloud/instances", { type: "default", resources: { cpu: 4, memory: 16 }, metadata: { ade_request_id: "req-16" } })],
+    ["copied", () => { seedStopped(SIXTEEN, 20); return harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/fork`, {}); }],
+  ])("under Pricing v3 a 16 GB computer costs the catalog's rate from the second it is %s", async (_label, make) => {
+    seedV3Tester();
+
+    const response = await make();
+
+    expect(response.status).toBe(201);
+    const { id } = (await response.json()) as { id: string };
+    expect(computer(harness, id)).toMatchObject({ multiplier_milli: 1600, ad_full_milli: null, awake_since: NOW });
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ["the next tick", () => harness.tick()],
+    ["a wake before it", () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {})],
+    ["a wake once Pricing v3 is off", () => {
+      harness.exec("update cloud_settings set value = 'off' where key = 'pricing_v3'");
+      return harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    }],
+  ])("a sleeping 16 GB computer goes back to its own rate when its account leaves Pricing v3: %s", async (_label, next) => {
+    seedV3Tester();
+    seedStopped(SIXTEEN, 20);
+    harness.exec("update cloud_computers set multiplier_milli = 1600");
+    harness.exec("delete from cloud_sponsored_testers");
+
+    await next();
+
+    expect(computer(harness).multiplier_milli).toBe(1650);
+    expect(billed()).toBe(0);
+  });
+
   it("a create at a legacy size is refused, but one that worked while the size was offered still answers its computer", async () => {
     seedAccount(harness, OWNER, PRO);
     seedComputer(harness, { type: "vm", cpu: 2, memory_gb: 4, request_id: "req-before" });

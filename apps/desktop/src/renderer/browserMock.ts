@@ -166,7 +166,7 @@ import {
 } from "../shared/types";
 import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
-import type { LaneEnvInitStep } from "../shared/types/config";
+import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
@@ -6371,6 +6371,13 @@ function setMockFallbackChain(args: any = {}): any {
   return mockFallbackChainView(sessionId, notes);
 }
 
+/** As Claude Code 2.1.354 words them. */
+const MOCK_PLUGIN_ERRORS = [
+  { plugin: "deploy-tools@acme", reason: "Dependency \"release-notes@acme\" is not installed — run `claude plugin install release-notes@acme`, or check that its marketplace is added" },
+  { plugin: "db-helpers@acme", reason: "Dependency \"sql-format@acme\" is disabled — enable it or remove the dependency" },
+  { plugin: "house-style", reason: "Path not found: /Users/ada/plugins/house-style" },
+];
+
 /** Fixed on the first read, so the pause chip counts down to one reset. */
 let mockUsageLimitResetAt: string | null = null;
 
@@ -6465,6 +6472,10 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     requestedCwd: session.resumeMetadata?.requestedCwd ?? null,
     orchestrationParentSessionId: session.orchestrationParentSessionId ?? undefined,
     spawnKind: session.spawnKind ?? undefined,
+    // `?mockPluginErrors=3`: Claude left out that many plugins (1 with no number).
+    ...(provider === "claude" && browserMockFlag("mockPluginErrors")
+      ? { claudePluginErrors: MOCK_PLUGIN_ERRORS.slice(0, Number(new URLSearchParams(window.location.search).get("mockPluginErrors")) || 1) }
+      : {}),
     fallbackChain: MOCK_FALLBACK_CHAINS.get(String(session.id))?.chain ?? null,
     fallbackChainState: MOCK_FALLBACK_CHAINS.get(String(session.id))?.state ?? null,
     usageLimitResume: mockUsageLimitResume(String(session.id)),
@@ -9371,7 +9382,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ];
       return {
         // `?mockNewIntegration`: every chat's agent started before this integration was added.
-        chatStatus: async () => ({ missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [], changed: [], removed: [] }),
+        // `?mockMcpSignIn=HIGGSFIELD,linear`: these servers need a sign-in in every chat;
+        // another `mockMcpSignInKey` is a later sign-in that ended, so a hidden chip is back.
+        chatStatus: async () => {
+          const params = new URLSearchParams(window.location.search);
+          const needsSignIn = (params.get("mockMcpSignIn") ?? "").split(",").filter(Boolean);
+          return {
+            missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [],
+            changed: [],
+            removed: [],
+            needsSignIn,
+            signInKeys: Object.fromEntries(needsSignIn.map((name) => [name, params.get("mockMcpSignInKey") ?? ""])),
+          };
+        },
         context: async () => ({
           deviceOffKey: "device.browser-mock.mcp.off",
           machineKey: "mk_studio",
@@ -10680,6 +10703,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         cursorAuthLogin: { ok: false, error: "browser" }, cursorAuthLogout: { ok: false, error: "browser" },
         cursorAuthCancel: undefined, cursorCloudWatchMirror: undefined,
       }),
+      // A gateway with a long list. A key or endpoint with "bad" in it fails like a real one.
+      loadProviderModels: async (args: AiProviderModelListArgs): Promise<AiProviderModelListResult> => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const { host } = new URL(args.baseUrl);
+        if (args.apiKey?.includes("bad")) return { ok: false, message: `${host} refused the key. Check the key and try again.` };
+        if (host.includes("bad")) return { ok: false, message: `${BRAND.NAME} could not reach ${host}. Check the endpoint and try again.` };
+        const makers = ["anthropic/claude", "deepseek/chat", "google/gemini", "meta/llama", "mistral/large", "moonshot/kimi", "openai/gpt", "qwen/coder", "xai/grok"];
+        return { ok: true, models: makers.flatMap((maker) => Array.from({ length: 36 }, (_, i) => `${maker}-${(i + 10) / 10}`)) };
+      },
       ...stubEvents<Ade["ai"]>("onOpencodeOAuthStatus", "onPiAuthStatus", "onCursorAuthStatus"),
       verifyProviderSignIn: async (args: { provider: string }) => ({
         provider: args.provider,

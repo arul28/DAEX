@@ -459,9 +459,21 @@ async function changeInFlight(env: CloudEnv, instanceId: string): Promise<{ code
   return row?.updating ? { code: "update_in_progress", message: COMPUTER_UPDATING_MESSAGE } : null;
 }
 
-/** Why a delete nobody asks for just now waits (`claimComputerDelete`'s `waits`), before the minutes its save takes; null when it may go on. */
-export async function cleanupBusy(env: CloudEnv, instanceId: string): Promise<string | null> {
-  return await computerJobBusy(env, instanceId, HOLDS_COMPUTER) ?? (await changeInFlight(env, instanceId))?.message ?? null;
+/** The work a delete nobody asks for just now waits for: a job, a move, a resize or an update. */
+const workInFlight = async (env: CloudEnv, instanceId: string): Promise<string | null> =>
+  await computerJobBusy(env, instanceId, HOLDS_COMPUTER) ?? (await changeInFlight(env, instanceId))?.message ?? null;
+
+/**
+ * Why a delete nobody asks for just now waits (`claimComputerDelete`'s `waits`), before the minutes its save takes; null
+ * when it may go on. Another delete is a reason too: that computer may be gone already with only its row still open
+ * (`ComputerCloseError`), and a save would read "couldn't reach it" and report it as kept.
+ */
+export async function cleanupBusy(env: CloudEnv, instanceId: string, now = Date.now()): Promise<{ code: "computer_busy" | "computer_deleting"; message: string } | null> {
+  const row = await env.DB.prepare("select idle_deleting_at from cloud_computers where instance_id = ? and deleted_at is null")
+    .bind(instanceId).first<{ idle_deleting_at: number | null }>();
+  if ((row?.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE };
+  const busy = await workInFlight(env, instanceId);
+  return busy ? { code: "computer_busy", message: busy } : null;
 }
 
 /**
@@ -490,7 +502,7 @@ export async function claimComputerDelete(
       and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}${waits ? ` and ${notChangingSql("cloud_computers")}` : ""}
   `).bind(now, instanceId, deleteClaimCutoff(now), held ? now : null, ownJob).run();
   if (claimed.meta.changes === 1) return null;
-  const busy = await serverJobHolds(env, instanceId, null, ownJob) ?? (waits ? await cleanupBusy(env, instanceId) : null);
+  const busy = await serverJobHolds(env, instanceId, null, ownJob) ?? (waits ? await workInFlight(env, instanceId) : null);
   if (busy) return { code: "computer_busy", message: busy };
   // Closed already: nothing to claim, and the delete finishes what is left.
   const open = await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first();

@@ -402,7 +402,7 @@ export const PLAN_REJECT_VALUE = "reject";
 
 /**
  * The one plan card, for Claude (ExitPlanMode), Codex (its plan item or plan
- * text) and Copilot (exit plan mode). Each provider reads the same answer:
+ * text), Copilot (exit plan mode) and Qwen (`exit_plan_mode`). Each provider reads the same answer:
  * accept with `plan_decision: approve`, or a decline / `reject`.
  */
 export function buildPlanApprovalRequest(input: PlanApprovalRequestInput): PendingInputRequest {
@@ -559,8 +559,8 @@ export function approvalAgentName(family: string | null | undefined): string {
 
 /** DAEX's own titles that say only that an approval is asked for. */
 const EMPTY_TITLE = /^(?:copilot [\w-]+ permission|(?:cursor|cursor sdk|droid) permission required|additional permissions requested|.+ needs permission)$/i;
-/** DAEX's own titles that say no more than the plain one: "Allow Bash?", "Run bash?", "Muse wants to run a command". */
-const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+)$/i;
+/** DAEX's own titles that say no more than the plain one: "Allow Bash?", "Run bash?", "Muse wants to run a command", "Cursor asks before changing this file". */
+const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+|cursor asks before .+)$/i;
 
 /** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
 const VERBATIM_SUBJECT_MAX_CHARS = 4_000;
@@ -581,14 +581,17 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
   const title = readText(input.request.title);
   const tool = toolOf(meta);
   const paths = pathsOf(meta);
+  // The whole subject when it is more than a path or a tool's name: a file
+  // with its diff, a tool with its arguments.
+  const subjectText = readText(meta?.subjectText);
   const subject = command
     // What the card shows is masked, as every approval headline is; the
     // exact command is what "Allow this command" covers.
     ? { label: shortCommand(redactCommandLine(command)), verbatim: capVerbatim(command) }
     : paths.length
-      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(paths.join("\n")) }
+      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(subjectText ?? paths.join("\n")) }
       : tool
-        ? { label: tool, verbatim: null }
+        ? { label: tool, verbatim: subjectText ? capVerbatim(subjectText) : null }
         : null;
   // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
   // so the card never claims less than "Allow for this chat" allows.

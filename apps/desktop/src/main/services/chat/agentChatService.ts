@@ -817,8 +817,10 @@ import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatConte
 import { codexConfiguredMcpServers, codexHomeDir } from "../mcp/codexMcpOff";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
+  mcpOAuthVaultKey,
   mcpRegistrySignInGap,
   mcpRegistryState,
+  parseMcpOAuthToken,
   sameMcpServerUrl,
   type McpRegistryServer,
   type McpRegistryState,
@@ -1226,6 +1228,7 @@ import {
   AGENT_CHAT_OPENCODE_PERMISSION_MODE_VALUES,
   AGENT_CHAT_COPILOT_PERMISSION_MODE_VALUES,
   AGENT_CHAT_PERMISSION_MODE_VALUES,
+  AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS,
   AGENT_CHAT_MUSE_PERMISSION_MODE_VALUES,
   isAgentChatDevinPermissionMode,
   AGENT_CHAT_DEVIN_PERMISSION_MODE_VALUES,
@@ -1328,6 +1331,7 @@ import {
   parseClaudeResourceLinks,
   parseClaudeToolCallNotification,
   parseMcpResultResourceLinks,
+  readClaudePluginErrors,
   readClaudeSpawnDepth,
 } from "../../../shared/claudeAgentSdkFields";
 import {
@@ -2372,6 +2376,7 @@ import {
 import { DROID_LOOP_SCHEDULE_PREFIX, droidLoopScheduleId, droidLoopToolAction, readDroidLoopToolResult } from "./droidLoopScheduledWork";
 import {
   describeMuseError,
+  isMuseApprovalModeCeiling,
   isMuseErrorKind,
   isMuseKnownNotification,
   museErrorKindText,
@@ -2406,6 +2411,7 @@ import {
   MUSE_MEDIA_UPLOAD_MAX_BYTES,
   museAnswersFor,
   museApprovalAbortText,
+  museApprovalModeCeiling,
   museChoiceForAnswer,
   museDoneEvent,
   museMediaUploadChunks,
@@ -2419,6 +2425,7 @@ import {
   readMuseRewindAvailability,
   readMuseRewindPointsPage,
   museRewindBuildChecked,
+  museRewindMissingAssets,
   toMuseSessionMcpServers,
   type MuseRewindCandidate,
   type MuseSubagentItemRef,
@@ -2494,10 +2501,12 @@ import {
   type CursorSdkCloudSendStreamPayload,
   type CursorSdkHookDecision,
   type CursorSdkHookRequest,
+  type CursorSdkToolApprovalDecision,
   type CursorSdkPermissionPolicy,
   type CursorSdkSteerOutcome,
   cursorSdkRateLimitResetAtMs,
 } from "./cursorSdkProtocol";
+import { buildCursorToolApprovalCard, cursorDeleteKeyOfApproval, cursorDeleteKeyOfHook } from "./cursorSdkToolApproval";
 import { workerPathImagesFromAttachments, type WorkerIpcImage } from "./workerAttachmentImages";
 import {
   externalStopSignal,
@@ -3700,6 +3709,8 @@ type PersistedChatState = {
   acpSessionId?: string;
   /** Abstract permission posture the ACP session was opened with. */
   acpPermissionMode?: AgentChatAcpPermissionMode;
+  /** Mirror of `ManagedChatSession.acpAgentPlans`. */
+  acpAgentPlans?: boolean;
   /** A Devin chat's own mode (`AgentChatDevinPermissionMode`). */
   devinPermissionMode?: AgentChatDevinPermissionMode;
   /** Last config-option snapshot the agent reported, for the settings page. */
@@ -5400,6 +5411,8 @@ type CursorPermissionWaiter =
     toolName: string;
     /** What "allow for this chat" remembers for this call (`cursorSdkSessionApprovalKey`). */
     sessionGrantKey: string | null;
+    /** The one delete this card is about (`cursorDeleteKeyOfHook`), when it is one. */
+    deleteKey?: string | null;
     pendingInputRequest: PendingInputRequest;
     resolve: (value: CursorSdkHookDecision) => void;
   };
@@ -5433,6 +5446,8 @@ type CursorRuntime = {
   sdkRunId: string | null;
   sdkPolicy: CursorSdkPermissionPolicy | null;
   sdkApprovedTools: Set<string>;
+  /** Deletes just allowed on DAEX's card, so Cursor's bare question about the same one needs no second card. */
+  sdkAllowedDeletes: Set<string>;
   sdkControlBuffer: string | null;
   activeTurnId: string | null;
   busy: boolean;
@@ -5675,6 +5690,7 @@ type MuseRuntime = {
   activeTurnId: string | null;
   busy: boolean;
   interrupted: boolean;
+  /** The host exited, or Muse closed the session under it: the next turn takes a fresh host. */
   hostDied: boolean;
   pendingSteers: QueuedSteer[];
   /** Settles the awaited foreground turn: MSP `turn/completed` (or host death). */
@@ -5688,6 +5704,10 @@ type MuseRuntime = {
   /** Approval and question ids Muse already settled, so a replayed request never reopens its card. */
   settledApprovalIds: Set<string>;
   settledQuestionIds: Set<string>;
+  /** How often Muse's reviewer took an approval's card back, so asking again raises a card of its own. */
+  approvalTakeBacks: Map<string, number>;
+  /** Approvals whose card came from the server request, before their own view event. */
+  approvalsAheadOfView: Set<string>;
   mapperState: MuseEventMapperState;
   /** What ADE last applied, so a change is sent once. */
   appliedModelId: string | null;
@@ -7994,6 +8014,13 @@ type ManagedChatSession = {
    * persisted flag so the line stays once per chat across a runtime restart.
    */
   acpSupervisionNoticeShown?: boolean;
+  /**
+   * The ACP agent went into its Plan mode by itself (`AcpDialect.ownPlanMode`)
+   * and has not left it. The session keeps the person's own mode, which the
+   * agent goes back to; clients are shown Plan (`ACP_AGENT_PLANS_FIELDS`).
+   * Persisted, so a runtime that reopens goes back to planning.
+   */
+  acpAgentPlans?: boolean;
   /** True once this chat was told Claude Code refused Full access as root. In memory only. */
   claudeRootBypassNoticeShown?: boolean;
   /** `asked>applied` of the last mode Claude Code applied in place of the one asked for, once told. In memory only. */
@@ -13471,6 +13498,13 @@ function applyLegacyPermissionModeToNativeControls(
   session.opencodePermissionMode = legacyPermissionModeToOpenCodePermissionMode(mode, session.provider);
 }
 
+/** The mode words every client reads as Plan, over the person's own mode (`ManagedChatSession.acpAgentPlans`). */
+const ACP_AGENT_PLANS_FIELDS = {
+  permissionMode: "plan",
+  interactionMode: "plan",
+  opencodePermissionMode: "plan",
+} as const satisfies Partial<AgentChatSession>;
+
 type ClaudePlanModeTransition = "entered_plan_mode" | "exited_plan_mode";
 
 type ClaudePlanModeNoticeDetail = AgentChatNoticeDetail & {
@@ -15910,6 +15944,23 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Which sign-in of each server is missing or refused, as an opaque key: a new
+   * sign-in, or another URL under the name, changes it. A hidden "needs
+   * sign-in" chip stays hidden for the same key only.
+   */
+  const mcpSignInKeys = (names: readonly string[]): Record<string, string> => {
+    const adeHome = args.machineAdeHome?.trim();
+    if (!adeHome || !names.length) return {};
+    const servers = readCachedMcpRegistry(adeHome, args.projectRoot).cached?.servers ?? [];
+    return Object.fromEntries(names.map((name) => {
+      const server = servers.find((entry) => entry.name === name);
+      const token = parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(name)));
+      const signIn = token && token.url === server?.url ? token.signedInAt ?? token.clientId : null;
+      return [name, createHash("sha256").update(JSON.stringify([server?.url ?? null, signIn])).digest("hex").slice(0, 16)];
+    }));
+  };
+
+  /**
    * Registry servers on for this chat now that its running agent did not
    * start with (new, or edited to reach another URL or command), minus the
    * ones the provider's own config already runs (`missing`; `changed` names
@@ -15922,7 +15973,7 @@ export function createAgentChatService(args: {
    * list as it is) or is a chat the registry does not reach. Reads files only;
    * never restarts.
    */
-  const mcpRegistryChatStatus = (sessionId: string): { missing: string[]; changed: string[]; removed: string[]; needsSignIn: string[] } => {
+  const mcpRegistryChatStatus = (sessionId: string): { missing: string[]; changed: string[]; removed: string[]; needsSignIn: string[]; signInKeys?: Record<string, string> } => {
     const none = { missing: [], changed: [], removed: [], needsSignIn: [] };
     const managed = managedSessions.get(sessionId);
     if (!managed || !managed.runtime) return none;
@@ -15959,7 +16010,7 @@ export function createAgentChatService(args: {
     const leftOut = chatUserMcp.registryServersLeftToProvider(target, added);
     const missing = [...new Set([...Object.keys(added).filter((name) => !leftOut.has(name)), ...switchedOn])]
       .filter((name) => !callerOwns(name)).sort();
-    return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn };
+    return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn, signInKeys: mcpSignInKeys(needsSignIn) };
   };
 
   /**
@@ -17279,6 +17330,7 @@ export function createAgentChatService(args: {
     managed.session.codexTokenUsage = null;
     if (!options?.keepParkedThreads) dropParkedProviderThreads(managed, "thread_reset");
     if (options?.dropAcpConfigSnapshot) delete managed.session.acpConfigSnapshot;
+    managed.acpAgentPlans = false;
     delete managed.session.threadId;
     delete managed.session.piSessionId;
     delete managed.session.piSessionFile;
@@ -17344,6 +17396,7 @@ export function createAgentChatService(args: {
       delete next.rewindPointIds;
       delete next.copilotRewindEventIds;
       if (options?.dropAcpConfigSnapshot) delete next.acpConfigSnapshot;
+      delete next.acpAgentPlans;
       fs.mkdirSync(path.dirname(managed.metadataPath), { recursive: true });
       writePersistedStateFile(managed.metadataPath, next, {
         validate: isPersistedChatStateShape,
@@ -28836,6 +28889,7 @@ export function createAgentChatService(args: {
       ...(managed.session.acpPermissionMode
         ? { acpPermissionMode: managed.session.acpPermissionMode }
         : prevPersisted?.acpPermissionMode ? { acpPermissionMode: prevPersisted.acpPermissionMode } : {}),
+      ...(managed.acpAgentPlans ? { acpAgentPlans: true } : {}),
       ...(managed.session.devinPermissionMode ? { devinPermissionMode: managed.session.devinPermissionMode } : {}),
       ...(managed.session.acpConfigSnapshot
         ? { acpConfigSnapshot: managed.session.acpConfigSnapshot }
@@ -29720,6 +29774,7 @@ export function createAgentChatService(args: {
         ...(providerSessionId ? { providerSessionId } : {}),
         ...(acpSessionId ? { acpSessionId } : {}),
         ...(acpPermissionMode ? { acpPermissionMode } : {}),
+        ...(record.acpAgentPlans === true ? { acpAgentPlans: true } : {}),
         ...(devinPermissionMode ? { devinPermissionMode } : {}),
         ...(acpConfigSnapshot ? { acpConfigSnapshot } : {}),
         ...(acpDegradationNotesShown.length ? { acpDegradationNotesShown } : {}),
@@ -34807,6 +34862,11 @@ export function createAgentChatService(args: {
       ...(session.devinPermissionMode !== undefined ? { devinPermissionMode: session.devinPermissionMode } : {}),
       ...(session.cursorModeId != null ? { cursorModeId: session.cursorModeId } : {}),
       ...(session.cursorModeSnapshot ? { cursorModeSnapshot: session.cursorModeSnapshot } : {}),
+      // An ACP session has no interaction mode of its own, so the word that ends the plan is said here.
+      ...(managed.acpAgentPlans ? ACP_AGENT_PLANS_FIELDS
+        : managed.runtime?.kind === "acp" && managed.runtime.dialect.ownPlanMode && resolveAcpPermissionMode(session) !== "plan"
+          ? { interactionMode: "default" as const }
+          : {}),
     });
   };
 
@@ -36469,6 +36529,14 @@ export function createAgentChatService(args: {
   const applyClaudeProtocolCapabilities = (managed: ManagedChatSession, value: unknown): void => {
     const capabilities = normalizeProtocolCapabilities(value);
     managed.session.protocolCapabilities = capabilities;
+  };
+
+  /** The plugins the running Claude left out, for the composer's pill. Each turn's `init` names them again. */
+  const applyClaudePluginErrors = (managed: ManagedChatSession, init: unknown): void => {
+    const errors = readClaudePluginErrors(init);
+    if (JSON.stringify(errors) === JSON.stringify(managed.session.claudePluginErrors ?? [])) return;
+    managed.session.claudePluginErrors = errors;
+    emitTransientChatEnvelope(managed.session.id, { type: "session_meta_updated", claudePluginErrors: errors });
   };
 
   const emitClaudeApiRetry = (
@@ -40225,6 +40293,7 @@ export function createAgentChatService(args: {
     runtime: CursorRuntime,
     reason: string,
   ): void => {
+    runtime.sdkAllowedDeletes.clear();
     settlePendingWaiters(
       managed,
       runtime.permissionWaiters,
@@ -41633,6 +41702,7 @@ export function createAgentChatService(args: {
       answeredPlanApprovalItemIds: new Set<string>(persisted?.answeredPlanApprovalItemIds ?? []),
       codexPlanHandoffs: persisted?.codexPlanHandoffs,
       codexPendingCollaborationMode: persisted?.codexPendingCollaborationMode ?? null,
+      ...(persisted?.acpAgentPlans === true ? { acpAgentPlans: true } : {}),
       unprocessedMessageResolutionReceipts: new Map(
         normalizeUnprocessedMessageResolutionReceipts(
           persisted?.unprocessedMessageResolutionReceipts,
@@ -44356,6 +44426,7 @@ export function createAgentChatService(args: {
       const initCommands = Array.isArray(record.slash_commands) ? record.slash_commands : [];
       if (initCommands.length) applyClaudeSlashCommands(runtime, initCommands as any[]);
       applyClaudeProtocolCapabilities(managed, record.capabilities);
+      applyClaudePluginErrors(managed, record);
       persistChatState(managed);
       void refreshClaudeContextUsageSnapshot(managed, runtime, "snapshot", state.turnId ?? undefined);
       return;
@@ -46051,6 +46122,7 @@ export function createAgentChatService(args: {
             applyClaudeSlashCommands(runtime, initMsg.slash_commands);
           }
           applyClaudeProtocolCapabilities(managed, initMsg.capabilities);
+          applyClaudePluginErrors(managed, initMsg);
           try {
             const control = getClaudeQueryControl(runtime.query);
             if (typeof control.supportedCommands === "function") {
@@ -48535,6 +48607,39 @@ export function createAgentChatService(args: {
     if (emitted || dirty) persistChatState(managed);
   };
 
+  /**
+   * The agent went into, or out of, its own Plan mode (`AcpDialect.ownPlanMode`).
+   *
+   * Into it from the person's mode: only `acpAgentPlans` is set, so the person's
+   * mode stays what the chat reopens in and goes back to. Out of it from a chat
+   * the person put in Plan: that plan is approved, so the chat is in Edit now.
+   */
+  const syncAcpOwnPlanMode = (managed: ManagedChatSession, runtime: AcpRuntime, planning: boolean): void => {
+    const pickedByPerson = resolveAcpPermissionMode(managed.session) === "plan";
+    if (planning) {
+      if (pickedByPerson || managed.acpAgentPlans) return;
+      managed.acpAgentPlans = true;
+    } else if (managed.acpAgentPlans) {
+      managed.acpAgentPlans = false;
+    } else if (pickedByPerson && runtime.permissionMode === "plan" && !managed.session.sideChatParentSessionId) {
+      applyLegacyPermissionModeToNativeControls(managed.session, "edit");
+      reassertIdentityPermissionMode(managed.session);
+      managed.session.acpPermissionMode = acpPermissionModeFromLegacyPermissionMode(
+        managed.session.permissionMode,
+        managed.session.provider,
+      );
+      // A runtime that left Plan for any other mode is reopened after the turn.
+      if (runtime.currentModeId === managed.session.acpPermissionMode) {
+        runtime.permissionMode = managed.session.acpPermissionMode;
+        runtime.openedModeValue = managed.session.acpPermissionMode;
+      }
+    } else {
+      return;
+    }
+    persistChatState(managed);
+    emitSessionModeMeta(managed);
+  };
+
   /** Fold a config-option report into the session's snapshot and publish it. */
   const applyAcpConfigOptions = (
     managed: ManagedChatSession,
@@ -48546,7 +48651,21 @@ export function createAgentChatService(args: {
     // `config_option_update` carries only the options. Merging rather than
     // replacing keeps whichever half this report did not mention.
     if (snapshot.options.length) runtime.configOptions = snapshot.options;
-    if (snapshot.currentModeId) runtime.currentModeId = snapshot.currentModeId;
+    const ownPlanMode = runtime.dialect.ownPlanMode;
+    if (ownPlanMode) {
+      // Either report names the mode the agent runs in now.
+      const before = runtime.currentModeId;
+      const listed = snapshot.options.find((option) => option.id === "mode")?.value;
+      const current = snapshot.currentModeId ?? (typeof listed === "string" ? listed : null);
+      if (current) {
+        runtime.currentModeId = current;
+        runtime.configOptions = runtime.configOptions.map((option) => (option.id === "mode" ? { ...option, value: current } : option));
+      }
+      const planning = runtime.currentModeId === ownPlanMode.modeId;
+      if (planning !== (before === ownPlanMode.modeId)) syncAcpOwnPlanMode(managed, runtime, planning);
+    } else if (snapshot.currentModeId) {
+      runtime.currentModeId = snapshot.currentModeId;
+    }
 
     const modeOption = runtime.configOptions.find((option) => option.id === "mode");
     const modelOption = runtime.configOptions.find((option) => option.id === "model");
@@ -48750,12 +48869,28 @@ export function createAgentChatService(args: {
       }
     }
     const runtime: AcpRuntime = live;
-    const request = pendingPermissionToInputRequest({
-      pending,
-      source: "acp",
-      providerLabel: runtime.dialect.displayName,
-      decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
-    });
+    // The agent asks to leave its Plan mode: the shared plan card, as for Claude and Codex.
+    const plan = runtime.dialect.ownPlanMode?.readPlanExit(pending.toolCall) ?? null;
+    const request = plan
+      ? buildPlanApprovalRequest({
+          itemId: pending.toolCall.toolCallId,
+          source: "acp",
+          planText: plan,
+          turnId: pending.turnId,
+          providerMetadata: { tool: "ExitPlanMode", planContent: plan },
+        })
+      : pendingPermissionToInputRequest({
+          pending,
+          source: "acp",
+          providerLabel: runtime.dialect.displayName,
+          decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
+        });
+    /** The option that approves the plan, when the agent offers one. */
+    const planApproval = plan
+      ? runtime.dialect.ownPlanMode?.approveOptionIds({ pickedByPerson: runtime.permissionMode === "plan" })
+          .map((id) => pending.options.find((option) => option.optionId === id))
+          .find((option) => option !== undefined) ?? null
+      : null;
     // `emitPendingInputRequest` advertises `itemId ?? requestId` as the card's
     // id, and that is the id every answer path routes on. The waiter map must
     // be keyed by the same value or the answer lands nowhere and the agent
@@ -48802,7 +48937,9 @@ export function createAgentChatService(args: {
     const answeredByPolicy = (policy: AgentChatPermissionPolicy, verdict: PermissionPolicyDecision): boolean => {
       const options = acpProviderOptions(pending);
       // An "always" would outlive the plan, so a read-only chat only ever allows once.
-      const allow = readOnlyPosture ? options.find((option) => option.kind === "allow_once") : fullAccessAllowOption(options);
+      const allow = planApproval
+        ? options.find((option) => option.id === planApproval.optionId)
+        : readOnlyPosture ? options.find((option) => option.kind === "allow_once") : fullAccessAllowOption(options);
       if (verdict === "allow" && allow) pending.select(allow.id);
       // A host that denies by fallback shows no card, also for an "allow" that has no option.
       else if (verdict === "deny" || policy.fallback === "deny") refuse();
@@ -48878,7 +49015,8 @@ export function createAgentChatService(args: {
     // turn with dozens of bare "Accepted" rows (ADE-303). Transcripts saved
     // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
     // Only an allow is ever sent; a request that offers none still shows its card.
-    if (!hostPolicyRequiresAsk) {
+    // A plan is always shown, as Claude's is in a Bypass chat: it is there to be read.
+    if (!hostPolicyRequiresAsk && !plan) {
       const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
       if (autoAllow) {
         pending.select(autoAllow.id);
@@ -48908,7 +49046,7 @@ export function createAgentChatService(args: {
     // the chat waits for a runtime in its new mode, no grant is given or used.
     const runsInChatMode = resolveAcpPermissionMode(managed.session) === runtime.permissionMode
       && (runtime.provider !== "devin" || resolveDevinChatPermissionMode(managed.session) === runtime.openedModeValue);
-    const sessionGrant = runsInChatMode
+    const sessionGrant = runsInChatMode && !plan
       ? acpSessionGrantFor({
           provider: runtime.provider,
           mode: [runtime.permissionMode, runtime.openedModeValue ?? null],
@@ -48928,7 +49066,8 @@ export function createAgentChatService(args: {
       }
     }
     if (sessionGrant) request.providerMetadata = { ...request.providerMetadata, sessionGrant: sessionGrant.scope };
-    const canRememberForChat = sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always");
+    const canRememberForChat = !plan
+      && (sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always"));
 
     runtime.openPermissionIds.add(cardItemId);
     let answered = false;
@@ -48942,25 +49081,44 @@ export function createAgentChatService(args: {
         if (answered) return;
         answered = true;
         runtime.openPermissionIds.delete(cardItemId);
+        const approvesPlan = plan !== null && planAnswerApproves(response);
+        if (planApproval && approvesPlan) {
+          pending.select(planApproval.optionId);
+          return;
+        }
         // The shared chooser: a decline never selects an allow (`--deny
         // --option 1`), an accept with a reject pick stays a reject, and a
         // decline with no reject offered is a cancel, never a silent approve.
         const option = chooseProviderOption(
           acpProviderOptions(pending),
-          response.decision ?? "decline",
-          pickedOptionCandidates(response),
+          plan && response.decision !== "cancel"
+            ? approvesPlan ? "accept" : "decline"
+            : response.decision ?? "decline",
+          plan ? null : pickedOptionCandidates(response),
         );
         if (sessionGrant && response.decision === "accept_for_session" && option?.kind === "allow_once") {
           (managed.sessionApprovalGrants ??= new Set()).add(sessionGrant.key);
         }
         if (option) pending.select(option.id);
         else pending.cancel();
+        // The agent's "keep planning" has no room for words and ends the turn:
+        // what the person wrote on the plan card is their next message. Queued,
+        // because the ending turn would take it and never answer.
+        const feedback = plan && !approvesPlan && response.decision !== "cancel" ? response.responseText?.trim() : "";
+        if (feedback) {
+          queueMicrotask(() => {
+            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, { sentByUser: true })
+              .catch((error) => {
+                logger.warn("agent_chat.acp_plan_feedback_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+              });
+          });
+        }
       },
     });
     emitPendingInputRequest(managed, request, {
       kind: "tool_call",
       description: request.description ?? request.title ?? "Tool call",
-      detail: { acp: true, provider: runtime.provider },
+      detail: { acp: true, provider: runtime.provider, ...(plan ? { planContent: plan } : {}) },
     });
   };
 
@@ -49318,6 +49476,7 @@ export function createAgentChatService(args: {
       nativeModeValue: provider === "devin"
         ? resolveDevinChatPermissionMode(managed.session)
         : acpNativeModeValue(permissionMode),
+      resumeOwnPlanMode: managed.acpAgentPlans === true,
       setResumeCommand: (command) => sessionService.setResumeCommand(managed.session.id, command),
       ...(devinCloud
         ? {
@@ -50606,6 +50765,21 @@ export function createAgentChatService(args: {
     );
   };
 
+  /**
+   * Muse's reviewer took an open approval back (`approval/reviewing`, 1.5.1).
+   * The card closes unanswered and the id stays open: Muse may settle it alone
+   * or ask again, with a reason. Clients keep the first request and the first
+   * receipt of a card id, so asking again uses a new id (`approvalTakeBacks`).
+   */
+  const takeBackMuseApproval = (managed: ManagedChatSession, runtime: MuseRuntime, approvalId: string): void => {
+    // The server request overtook this older view event: Muse asked after it reviewed.
+    if (runtime.approvalsAheadOfView.has(approvalId)) return;
+    if (!runtime.openApprovalCards.has(approvalId)) return;
+    runtime.approvalRequests.delete(approvalId);
+    runtime.approvalTakeBacks.set(approvalId, (runtime.approvalTakeBacks.get(approvalId) ?? 0) + 1);
+    settleMuseCard(managed, runtime.openApprovalCards, approvalId, "cancel");
+  };
+
   const presentMuseApproval = (
     managed: ManagedChatSession,
     runtime: MuseRuntime,
@@ -50616,7 +50790,8 @@ export function createAgentChatService(args: {
     const raiseMuseCard = (): void => {
       if (runtime.settledApprovalIds.has(request.approvalId) || runtime.openApprovalCards.has(request.approvalId)) return;
       runtime.approvalRequests.set(request.approvalId, request);
-      const cardId = `muse-approval:${request.approvalId}`;
+      const takeBacks = runtime.approvalTakeBacks.get(request.approvalId) ?? 0;
+      const cardId = `muse-approval:${request.approvalId}${takeBacks ? `:${takeBacks + 1}` : ""}`;
       const card = buildMuseApprovalCard(request, cardId);
       const subagent = origin
         ? subagentForCard(managed, resolveMuseSubagentRef(runtime, origin.subagentId)?.[0] ?? origin.subagentId)
@@ -50913,6 +51088,70 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * The host exited, or Muse closed the session: nothing it ran goes on, and
+   * no `turn/completed` follows. Every open turn, card and background row ends
+   * here, or the chat reads as working forever; the next turn takes a fresh
+   * host, which resumes the session.
+   */
+  const endMuseRuntimeWork = (
+    managed: ManagedChatSession,
+    runtime: MuseRuntime,
+    outcome: Pick<MuseTurnOutcome, "terminal" | "errorMessage" | "errorKind">,
+  ): void => {
+    runtime.hostDied = true;
+    for (const settle of runtime.turnWaiters.values()) settle(outcome);
+    runtime.turnWaiters.clear();
+    // Turns Muse started on its own have no waiter.
+    for (const turnId of runtime.hostStartedTurnIds) {
+      emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
+      emitChatEvent(managed, museDoneEvent({
+        turnId,
+        terminal: "failed",
+        model: managed.session.model,
+        modelId: managed.session.modelId,
+      }));
+    }
+    const hadHostTurns = runtime.hostStartedTurnIds.size > 0;
+    runtime.hostStartedTurnIds.clear();
+    if (hadHostTurns && !runtime.busy) {
+      markSessionIdleWithFreshCache(managed);
+      persistChatState(managed);
+    }
+    settleOpenCards(managed, { reason: "worker_exit", runtime });
+    // Its background tools and subagents ended with it, and no longer count as work.
+    runtime.runningBackgroundItems.clear();
+    for (const item of runtime.subagentItems.values()) item.running = false;
+    closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
+  };
+
+  /**
+   * Muse's permission profile does not allow the mode the chat asked for. The
+   * chat takes the mode Muse runs, so its picker tells the truth and the next
+   * turn does not ask for the refused one again.
+   */
+  const adoptMuseApprovalCeiling = (
+    managed: ManagedChatSession,
+    applied: AgentChatMusePermissionMode,
+    detail: string | null,
+  ): void => {
+    const { session } = managed;
+    const refused = museSessionInPlanMode(session)
+      ? "Plan"
+      : AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS[resolveSessionMusePermissionMode(session)].label;
+    session.interactionMode = "default";
+    session.musePermissionMode = applied;
+    session.permissionMode = syncLegacyPermissionMode(session) ?? session.permissionMode;
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "warning",
+      severity: "warning",
+      message: `Your Muse permission settings don't allow ${refused}, so this chat runs in ${AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS[applied].label}.`,
+      ...(detail ? { detail } : {}),
+    });
+    persistChatState(managed);
+  };
+
   /** One view notification for this chat's Muse session. */
   const handleMuseNotification = (
     managed: ManagedChatSession,
@@ -50956,9 +51195,30 @@ export function createAgentChatService(args: {
           usage: null,
         });
         return;
-      case "approval/requested":
+      case "approval/requested": {
+        const { approvalId, reviewerReason } = notification.params;
+        const { serverRequest } = notification;
+        // Another reason than the open card's: Muse asked again.
+        const askedAgain = runtime.openApprovalCards.has(approvalId)
+          && (runtime.approvalRequests.get(approvalId)?.reviewerReason ?? null) !== (reviewerReason ?? null);
+        if (askedAgain) {
+          // An event older than the open card's request says nothing new.
+          if (options?.replay || (!serverRequest && runtime.approvalsAheadOfView.has(approvalId))) return;
+          // The take-back itself may have been lost, so the request stands in for it.
+          runtime.approvalsAheadOfView.delete(approvalId);
+          takeBackMuseApproval(managed, runtime, approvalId);
+        }
+        const wasOpen = runtime.openApprovalCards.has(approvalId);
         presentMuseApproval(managed, runtime, notification.params);
+        if (!serverRequest) runtime.approvalsAheadOfView.delete(approvalId);
+        else if (!wasOpen && runtime.openApprovalCards.has(approvalId)) runtime.approvalsAheadOfView.add(approvalId);
         return;
+      }
+      case "approval/reviewing":
+        // A replayed page is older than the open card, so it takes nothing back.
+        if (!options?.replay) takeBackMuseApproval(managed, runtime, notification.params.approvalId);
+        // The mapper still says that Muse is reviewing.
+        break;
       case "approval/updated": {
         // A multi-stage approval moved to its next stage. `ApprovalUpdatedParams`
         // carries only what changed (choices, requirement, subject), so the
@@ -51073,8 +51333,19 @@ export function createAgentChatService(args: {
         return;
       }
       case "session/closed":
-        // Muse unloaded the session (host shutdown, another client deleted
-        // it). The host-exit handler owns the death case.
+        // Muse unloaded the session: idle, another client let go of it, a
+        // rewind moved on to its child, or its log could not be saved
+        // (`journalError`, 1.5.5). A turn still open then has ended, and no
+        // `turn/completed` follows. The host-exit handler owns a shutdown.
+        if (options?.replay || notification.params.reason === "hostShutdown") return;
+        if (notification.params.reason !== "journalError" && !runtime.turnWaiters.size && !runtime.hostStartedTurnIds.size) return;
+        logger.warn("agent_chat.muse_session_closed", { sessionId: managed.session.id, reason: notification.params.reason });
+        {
+          const atRest = !runtime.busy;
+          const errorMessage = museErrorKindText(notification.params.reason) ?? "Muse closed this chat's session. Send your message again.";
+          endMuseRuntimeWork(managed, runtime, { terminal: "failed", errorMessage });
+          if (atRest) emitChatEvent(managed, { type: "system_notice", noticeKind: "provider_health", severity: "warning", message: errorMessage });
+        }
         return;
       case "view/gap": {
         // Deliveries between `after` and `next` were dropped. Page that range
@@ -51472,10 +51743,12 @@ export function createAgentChatService(args: {
       let resumedPendingRequests = 0;
       let checkpointChildren: ResumedPrunedSubagent[] = [];
       let resumedSession = false;
+      let resumedApproval: AgentChatMusePermissionMode | null = null;
+      let startedApproval = desiredApproval;
       if (resumeId) {
         try {
           const resumed = await host.command<{
-            session: { sessionId: string; modelId?: string | null };
+            session: { sessionId: string; modelId?: string | null; approvalMode?: { mode?: string } };
             viewCursor: string;
             pendingRequests?: unknown[];
             prunedSubagents?: ResumedPrunedSubagent[];
@@ -51486,6 +51759,7 @@ export function createAgentChatService(args: {
           museSessionId = resumed.session.sessionId;
           viewCursor = resumed.viewCursor;
           sessionModelId = resumed.session.modelId ?? null;
+          resumedApproval = normalizePersistedMusePermissionMode(resumed.session.approvalMode?.mode) ?? null;
           resumedPendingRequests = Array.isArray(resumed.pendingRequests) ? resumed.pendingRequests.length : 0;
           checkpointChildren = resumed.prunedSubagents ?? [];
           resumedSession = true;
@@ -51507,7 +51781,7 @@ export function createAgentChatService(args: {
         }
       }
       if (!museSessionId) {
-        const started = await host.command<{ session: { sessionId: string; modelId?: string | null }; viewCursor: string }>(
+        const started = await host.command<{ session: { sessionId: string; modelId?: string | null }; viewCursor: string; warnings?: unknown }>(
           "session/start",
           {
             workspaceRoot: managed.laneWorktreePath,
@@ -51519,6 +51793,12 @@ export function createAgentChatService(args: {
         museSessionId = started.session.sessionId;
         viewCursor = started.viewCursor;
         sessionModelId = started.session.modelId ?? desiredModel;
+        const ceiling = museApprovalModeCeiling(started.warnings);
+        const ceilingMode = normalizePersistedMusePermissionMode(ceiling?.mode);
+        if (ceilingMode && ceilingMode !== desiredApproval) {
+          startedApproval = ceilingMode;
+          adoptMuseApprovalCeiling(managed, ceilingMode, ceiling?.message ?? null);
+        }
       }
       if (managed.closed) throw new Error("Muse session closed during setup.");
 
@@ -51535,33 +51815,7 @@ export function createAgentChatService(args: {
       });
       const unsubscribeExit = host.onExit((exit) => {
         if (managed.runtime !== runtime) return;
-        runtime.hostDied = true;
-        for (const settle of runtime.turnWaiters.values()) {
-          settle({ terminal: "hostDied", errorMessage: museNoticeForHostExit(exit) });
-        }
-        runtime.turnWaiters.clear();
-        // Turns Muse started on its own have no waiter; close them here or the
-        // chat reads as working forever.
-        for (const turnId of runtime.hostStartedTurnIds) {
-          emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
-          emitChatEvent(managed, museDoneEvent({
-            turnId,
-            terminal: "failed",
-            model: managed.session.model,
-            modelId: managed.session.modelId,
-          }));
-        }
-        const hadHostTurns = runtime.hostStartedTurnIds.size > 0;
-        runtime.hostStartedTurnIds.clear();
-        if (hadHostTurns && !runtime.busy) {
-          markSessionIdleWithFreshCache(managed);
-          persistChatState(managed);
-        }
-        settleOpenCards(managed, { reason: "worker_exit", runtime });
-        // Its background tools and subagents died with it, and no longer count as work.
-        runtime.runningBackgroundItems.clear();
-        for (const item of runtime.subagentItems.values()) item.running = false;
-        closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
+        endMuseRuntimeWork(managed, runtime, { terminal: "hostDied", errorMessage: museNoticeForHostExit(exit) });
         if (!runtime.busy && exit.kind !== "clean") {
           emitChatEvent(managed, {
             type: "system_notice",
@@ -51593,9 +51847,11 @@ export function createAgentChatService(args: {
         openQuestionCards: new Map(),
         settledApprovalIds: new Set(),
         settledQuestionIds: new Set(),
+        approvalTakeBacks: new Map(),
+        approvalsAheadOfView: new Set(),
         mapperState: createMuseEventMapperState(),
         appliedModelId: sessionModelId,
-        appliedApprovalMode: resumedSession ? null : desiredApproval,
+        appliedApprovalMode: resumedSession ? null : startedApproval,
         viewCursor,
         goal: null,
         skills: [],
@@ -51610,7 +51866,7 @@ export function createAgentChatService(args: {
       managed.runtime = runtime;
       managed.session.museSessionId = museSessionId;
       syncMuseSessionModel(managed, sessionModelId);
-      await applyMuseSessionSettings(managed, runtime);
+      await applyMuseSessionSettings(managed, runtime, resumedApproval);
       void refreshMuseSlashCatalog(managed, runtime);
       void readMuseSubscriptionUsage(managed, runtime);
       if (resumedSession) {
@@ -51628,7 +51884,12 @@ export function createAgentChatService(args: {
   };
 
   /** Push the chat's model and approval mode to Muse when they differ from what it has. */
-  const applyMuseSessionSettings = async (managed: ManagedChatSession, runtime: MuseRuntime): Promise<void> => {
+  const applyMuseSessionSettings = async (
+    managed: ManagedChatSession,
+    runtime: MuseRuntime,
+    /** The mode a just-resumed session says it runs in; the chat's own is still sent over it. */
+    resumedApproval: AgentChatMusePermissionMode | null = null,
+  ): Promise<void> => {
     const desiredModel = museModelIdFor(managed.session);
     if (desiredModel && desiredModel !== runtime.appliedModelId) {
       try {
@@ -51653,6 +51914,12 @@ export function createAgentChatService(args: {
         await runtime.host.command("session/setApprovalMode", { sessionId: runtime.museSessionId, mode: desiredApproval });
         runtime.appliedApprovalMode = desiredApproval;
       } catch (error) {
+        const kept = runtime.appliedApprovalMode ?? resumedApproval;
+        if (kept && isMuseApprovalModeCeiling(error)) {
+          runtime.appliedApprovalMode = kept;
+          if (kept !== desiredApproval) adoptMuseApprovalCeiling(managed, kept, describeMuseError(error));
+          return;
+        }
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "warning",
@@ -81092,6 +81359,23 @@ export function createAgentChatService(args: {
         emitCursorSdkMappedEvent(managed, runtime, ev);
       }
     };
+    /** Show one approval card and wait for its answer. */
+    const askCursorPermission = (
+      itemId: string,
+      waiter: Omit<CursorPermissionWaiter, "resolve">,
+      event: Parameters<typeof emitPendingInputRequest>[2],
+    ): Promise<CursorSdkHookDecision> => new Promise((outerResolve) => {
+      runtime.permissionWaiters.set(itemId, {
+        ...waiter,
+        resolve: (decision) => {
+          runtime.permissionWaiters.delete(itemId);
+          outerResolve(decision);
+        },
+      });
+      // The shared emit attaches the card's descriptor (agentCard) and
+      // refuses the card when nobody can answer it.
+      emitPendingInputRequest(managed, waiter.pendingInputRequest, event);
+    });
     runtime.sdk.bridge.onHookRequest = async (req) => {
       // A tool-approval request can sit unanswered for minutes, but it is proof
       // the agent thread is alive — the watchdog must not rotate underneath it.
@@ -81129,30 +81413,50 @@ export function createAgentChatService(args: {
       }
 
       const itemId = req.id || randomUUID();
-      const request = buildCursorSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null);
-      return new Promise<CursorSdkHookDecision>((outerResolve) => {
-        runtime.permissionWaiters.set(itemId, {
-          toolName: req.toolName,
-          sessionGrantKey: cursorSdkSessionApprovalKey(req),
-          pendingInputRequest: request,
-          resolve: (decision) => {
-            runtime.permissionWaiters.delete(itemId);
-            outerResolve(decision);
-          },
-        });
-        // The shared emit attaches the card's descriptor (agentCard) and
-        // refuses the card when nobody can answer it.
-        emitPendingInputRequest(managed, request, {
-          kind: "tool_call",
-          description: req.summary || req.title || "Cursor SDK permission required",
-          detail: { cursorSdk: true, hook: req, policy },
-        });
+      return askCursorPermission(itemId, {
+        toolName: req.toolName,
+        sessionGrantKey: cursorSdkSessionApprovalKey(req),
+        deleteKey: cursorDeleteKeyOfHook(req),
+        pendingInputRequest: buildCursorSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null),
+      }, {
+        kind: "tool_call",
+        description: req.summary || req.title || "Cursor SDK permission required",
+        detail: { cursorSdk: true, hook: req, policy },
       });
     };
-    // The gate hook stopped waiting (its deadline passed, or Cursor killed it),
-    // and Cursor has already treated the call as denied. Retire the card, or
-    // the session keeps reporting a pending permission no answer can reach.
-    runtime.sdk.bridge.onHookAbandoned = (itemId) => {
+    // Cursor's own check stopped a call that the hook above had allowed, and
+    // asks a person (`local.onToolApproval`, Agent mode only).
+    runtime.sdk.bridge.onToolApproval = async (req): Promise<CursorSdkToolApprovalDecision> => {
+      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
+      if (!managed.runtime || managed.runtime !== runtime) {
+        return { kind: "rejected", reason: "Cursor tool approval is no longer active." };
+      }
+      // A run keeps the handler it started with, and the person can change the
+      // chat's access while it works: the access they have now decides.
+      const { approvalPolicy } = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
+      if (approvalPolicy === "never") return { kind: "approved" };
+      if (approvalPolicy === "read-only") {
+        return { kind: "rejected", reason: "This chat is read-only (plan/ask). Present the plan before making changes." };
+      }
+      const deleteKey = cursorDeleteKeyOfApproval(req);
+      if (deleteKey && runtime.sdkAllowedDeletes.delete(deleteKey)) return { kind: "approved" };
+      // A host that denies by fallback shows no card, and its policy is no answer to Cursor's reason.
+      if (managed.session.permissionPolicy?.fallback === "deny") {
+        return { kind: "rejected", reason: `${BRAND.NAME} permission policy denied this Cursor tool call.` };
+      }
+      const card = buildCursorToolApprovalCard(req, runtime.activeTurnId ?? null);
+      if (!card) return { kind: "rejected", reason: `${BRAND.NAME} cannot ask about this kind of Cursor tool call yet.` };
+      const answer = await askCursorPermission(req.id, {
+        toolName: card.toolName,
+        sessionGrantKey: null,
+        pendingInputRequest: card.request,
+      }, { kind: card.eventKind, detail: { cursorSdk: true } });
+      return answer.permission === "allow"
+        ? { kind: "approved" }
+        : { kind: "rejected", reason: answer.agent_message ?? `${BRAND.NAME} denied this Cursor tool call.` };
+    };
+    /** Close a card nobody can answer any more; Cursor has already treated the call as denied. */
+    const retireCursorPermission = (itemId: string, reason: string): void => {
       const waiter = runtime.permissionWaiters.get(itemId);
       if (!waiter) return;
       logger.warn("agent_chat.cursor_permission_hook_abandoned", {
@@ -81161,13 +81465,23 @@ export function createAgentChatService(args: {
         toolName: waiter.toolName,
       });
       // The waiter's resolve removes it from `permissionWaiters`.
-      cancelCursorPermissionWaiter(waiter, "The Cursor tool hook stopped waiting for DAEX's approval.");
+      cancelCursorPermissionWaiter(waiter, reason);
       emitPendingInputResolved(managed, {
         itemId,
         decision: "cancel",
         turnId: runtime.activeTurnId ?? null,
         questions: [],
       });
+    };
+    // The run ended, was cancelled, or its worker died with the card open.
+    runtime.sdk.bridge.onToolApprovalAbandoned = (itemId) => {
+      retireCursorPermission(itemId, "The Cursor run ended before anyone answered.");
+    };
+    // The gate hook stopped waiting (its deadline passed, or Cursor killed it),
+    // and Cursor has already treated the call as denied. Retire the card, or
+    // the session keeps reporting a pending permission no answer can reach.
+    runtime.sdk.bridge.onHookAbandoned = (itemId) => {
+      retireCursorPermission(itemId, "The Cursor tool hook stopped waiting for DAEX's approval.");
     };
     // An MCP server needs the person to open a link (@cursor/sdk 1.5.5+
     // `onMcpElicitation`, link-only). The shared MCP card, which waits for the
@@ -81497,6 +81811,7 @@ export function createAgentChatService(args: {
       sdkRunId: pooled.runId,
       sdkPolicy: policy,
       sdkApprovedTools: new Set(),
+      sdkAllowedDeletes: new Set(),
       sdkControlBuffer: null,
       activeTurnId: null,
       busy: false,
@@ -96631,6 +96946,7 @@ export function createAgentChatService(args: {
       ...(liveSession?.permissionMode || persisted?.permissionMode
         ? { permissionMode: liveSession?.permissionMode ?? persisted?.permissionMode }
         : {}),
+      ...((liveManaged ? liveManaged.acpAgentPlans : persisted?.acpAgentPlans) ? ACP_AGENT_PLANS_FIELDS : {}),
       ...(liveSession?.identityKey || persisted?.identityKey
         ? { identityKey: liveSession?.identityKey ?? persisted?.identityKey }
         : {}),
@@ -96653,6 +96969,9 @@ export function createAgentChatService(args: {
       codexTokenUsage: liveSession?.codexTokenUsage ?? persisted?.codexTokenUsage ?? null,
       ...(liveSession?.protocolCapabilities || persisted?.protocolCapabilities
         ? { protocolCapabilities: liveSession?.protocolCapabilities ?? persisted?.protocolCapabilities }
+        : {}),
+      ...(provider === "claude" && liveSession?.claudePluginErrors?.length
+        ? { claudePluginErrors: liveSession.claudePluginErrors }
         : {}),
       ...(liveSession?.importedFrom || persisted?.importedFrom
         ? { importedFrom: liveSession?.importedFrom ?? persisted?.importedFrom }
@@ -97180,7 +97499,9 @@ export function createAgentChatService(args: {
       laneId: row.laneId,
       provider,
       model,
-      interactionMode: liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
+      interactionMode: (liveManaged ? liveManaged.acpAgentPlans : persisted?.acpAgentPlans)
+        ? "plan"
+        : liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
     };
   };
 
@@ -103397,6 +103718,9 @@ export function createAgentChatService(args: {
       if (verdict.decision === "accept_for_session" && pending.sessionGrantKey) {
         cursorRuntime.sdkApprovedTools.add(pending.sessionGrantKey);
       }
+      if (verdict.hook.permission === "allow" && pending.deleteKey) {
+        cursorRuntime.sdkAllowedDeletes.add(pending.deleteKey);
+      }
       pending.resolve(verdict.hook);
       emitPendingInputResolved(managed, {
         itemId,
@@ -107714,6 +108038,16 @@ export function createAgentChatService(args: {
       const current = withoutNewerFields(update, updateNumber, newest.fields);
       if (current !== update) return applySessionUpdate(current, { ...policy, updateNumber });
     }
+    // While the agent plans by itself, a client's own "plan" is what DAEX showed it, sent back with another
+    // change. It is not a pick, so the person's mode stays. A move to another provider keeps what they saw.
+    if (managed.acpAgentPlans && (!requestedModel || requestedModel.nextProvider === managed.session.provider)) {
+      const echoed = (Object.keys(ACP_AGENT_PLANS_FIELDS) as Array<keyof typeof ACP_AGENT_PLANS_FIELDS>)
+        .filter((field) => update[field] === "plan");
+      if (echoed.length) {
+        const rest = { ...update, ...Object.fromEntries(echoed.map((field) => [field, undefined])) };
+        return applySessionUpdate(rest, { ...policy, updateNumber });
+      }
+    }
     // Read after that wait: another update can have changed these.
     const chatConfig = resolveChatConfig();
     const isIdentitySession = Boolean(managed.session.identityKey);
@@ -107722,6 +108056,7 @@ export function createAgentChatService(args: {
     const previousAcpPermissionMode = isAcpChatProvider(managed.session.provider)
       ? resolveAcpPermissionMode(managed.session)
       : null;
+    const agentPlannedBefore = managed.acpAgentPlans === true;
     const previousDevinChatPermissionMode = managed.session.provider === "devin"
       ? resolveDevinChatPermissionMode(managed.session)
       : null;
@@ -108828,10 +109163,18 @@ export function createAgentChatService(args: {
       }
     }
 
+    // The person picked a mode, so the agent's own Plan ends, also when it is
+    // the mode the agent would have gone back to.
+    if (!permissionsPinned && (permissionMode ?? opencodePermissionMode ?? requestedAcpPermissionMode) !== undefined) {
+      managed.acpAgentPlans = false;
+    }
+    /** By that pick, or by the move to a fresh thread above. */
+    const endsAgentPlan = agentPlannedBefore && !managed.acpAgentPlans;
     // Devin's Plan and Ask share one ladder value, so its own mode is compared too.
     const acpPermissionModeChanged = isAcpChatProvider(managed.session.provider)
       && (
-        previousAcpPermissionMode !== resolveAcpPermissionMode(managed.session)
+        endsAgentPlan
+        || previousAcpPermissionMode !== resolveAcpPermissionMode(managed.session)
         || (managed.session.provider === "devin"
           && previousDevinChatPermissionMode !== resolveDevinChatPermissionMode(managed.session))
       );
@@ -108864,11 +109207,13 @@ export function createAgentChatService(args: {
     // controls immediately. Emitted after the cursor policy sync above so
     // cursorModeSnapshot reflects the recomputed mode. Kept out of the
     // session-list refresh path — this is a direct state patch, not a refetch.
-    if (modeFieldsTouched) {
+    if (modeFieldsTouched || endsAgentPlan) {
       emitTransientChatEnvelope(sessionId, {
         type: "session_meta_updated",
         ...(managed.session.permissionMode !== undefined ? { permissionMode: managed.session.permissionMode } : {}),
-        ...(managed.session.interactionMode !== undefined ? { interactionMode: managed.session.interactionMode } : {}),
+        ...(managed.session.interactionMode !== undefined
+          ? { interactionMode: managed.session.interactionMode }
+          : endsAgentPlan ? { interactionMode: "default" as const } : {}),
         ...(managed.session.claudePermissionMode !== undefined ? { claudePermissionMode: managed.session.claudePermissionMode } : {}),
         ...(managed.session.codexApprovalPolicy !== undefined ? { codexApprovalPolicy: managed.session.codexApprovalPolicy } : {}),
         ...(managed.session.codexSandbox !== undefined ? { codexSandbox: managed.session.codexSandbox } : {}),
@@ -111895,6 +112240,7 @@ export function createAgentChatService(args: {
         sessionId: sourceSessionId,
         sourceInstanceId,
         publicationCommandId: runtime.host.mintCommandId(),
+        ...museRewindMissingAssets(runtime.host.initializeResult),
         childSessionId,
         backgroundTasks: "keep",
         selection: match.candidate.selection,

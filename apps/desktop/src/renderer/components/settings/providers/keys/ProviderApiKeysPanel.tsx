@@ -348,6 +348,7 @@ export function ProviderApiKeysPanel({
         spec={spec}
         providerLabel={providerLabel}
         existing={sheet.existing}
+        modelListPin={pin}
         onSave={persist}
         onClose={() => setSheet(null)}
       />

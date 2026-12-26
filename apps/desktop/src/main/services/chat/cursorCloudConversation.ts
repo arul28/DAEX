@@ -262,7 +262,7 @@ export function cloudConversationHasTurns(conversation: unknown): boolean {
 export function isCloudRunStillLive(status: string | null | undefined): boolean {
   if (!status) return false;
   const lower = status.toLowerCase();
-  return lower === "creating" || lower === "running" || lower === "queued";
+  return lower === "creating" || lower === "running" || lower === "queued" || lower === "waiting_for_background_work";
 }
 
 /**

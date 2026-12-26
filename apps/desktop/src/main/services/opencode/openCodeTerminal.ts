@@ -16,6 +16,7 @@ import {
   buildOpenCodeConfig,
   openCodeAgentFor,
   openCodeProfileFor,
+  OPENCODE_SESSION_TOOL_RULES,
   openCodeSessionRulesFor,
   resolveOpenCodeModelRef,
   sharedOpenCodeProfileFor,
@@ -289,8 +290,8 @@ export async function attachOpenCodeTerminal(args: {
   const intent = readOpenCodeLaunchIntent(args.startupCommand, args.env as Record<string, string | undefined>);
   const permissionMode = args.permissionMode ?? intent?.permissionMode ?? null;
   const agent = openCodeAgentFor(permissionMode);
-  // With no ADE mode the TUI's own agent rules apply, so the session keeps none.
-  const sessionRules = agent ? openCodeSessionRulesFor(permissionMode) : null;
+  // With no ADE mode the TUI's own agent rules apply. Only OpenCode's tools for other chats stay off.
+  const sessionRules = agent ? openCodeSessionRulesFor(permissionMode) : [...OPENCODE_SESSION_TOOL_RULES];
   const model = modelRefFor(args.model ?? intent?.model, args.reasoningEffort ?? intent?.reasoningEffort);
   // A terminal can't show the sponsored cards that pay for an ADE Free Model,
   // and the shared server has no provider for one.
@@ -358,7 +359,7 @@ export async function attachOpenCodeTerminal(args: {
         location: { directory: args.cwd },
         ...(agent ? { agent } : {}),
         ...(model ? { model } : {}),
-        ...(sessionRules ? { permissions: sessionRules } : {}),
+        permissions: sessionRules,
       });
       sessionId = created.id;
     }
