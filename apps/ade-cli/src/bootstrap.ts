@@ -3943,6 +3943,7 @@ export async function createAdeRuntime(args: {
               return null;
             }
           },
+          historyGeneration: (sessionId) => agentChatService?.getChatLogState(sessionId)?.historyGeneration ?? null,
           readChatRow: async (sessionId) => {
             const row = sessionService.get(sessionId);
             if (!row) return null;

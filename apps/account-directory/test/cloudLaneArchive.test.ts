@@ -146,12 +146,12 @@ it("tells the computer at its next wake what the person did to its lane while it
 });
 
 /** A person's delete of the lane, as an app sends it: an older one sends no word about a save. */
-const deleteLane = async (saves: { lanes?: unknown[]; status?: string }, body: Record<string, unknown> = {}) => {
+const deleteLane = async ({ status, ...saves }: Told & { status?: string }, body: Record<string, unknown> = {}) => {
   const commands: string[] = [];
-  providerStatus = saves.status ?? "running";
+  providerStatus = status ?? "running";
   const box = { ...provider, exec: async (_id: string, command: string) => {
     commands.push(command.includes("save-for-rest") ? "save" : command.includes("unfreeze") ? "unfreeze" : "other");
-    if (command.includes("save-for-rest")) await report(REPORT, null, { lanes: saves.lanes });
+    if (command.includes("save-for-rest")) await report(REPORT, null, saves);
     return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true, backups: { reportId: REPORT } } }), stderr: "" };
   } } as unknown as CloudProvider;
   const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
@@ -166,7 +166,8 @@ const deleteLane = async (saves: { lanes?: unknown[]; status?: string }, body: R
 it.each<[string, Parameters<typeof deleteLane>[0], Record<string, unknown>, string]>([
   ["all of it saved", {}, {}, "deleted"],
   ["files git ignores too large to save", { lanes: [{ laneId: "lane-1", state: "clean" }, { laneId: "ignored:1", state: "too_large" }] }, {}, "work_not_saved"],
-  ["those, and the person said to delete without a copy", { lanes: [{ laneId: "ignored:1", state: "too_large" }] }, { withoutCopy: true }, "deleted"],
+  ["an older DAEX, whose save leaves out the files git ignores", { ignoredSaved: undefined }, {}, "work_not_saved"],
+  ["files that don't fit, and the person said to delete without a copy", { lanes: [{ laneId: "ignored:1", state: "too_large" }] }, { withoutCopy: true }, "deleted"],
 ])("saves a lane's work before its delete: %s", async (_label, saves, body, outcome) => {
   const { code, commands } = await deleteLane(saves, body);
   expect(code).toBe(outcome);

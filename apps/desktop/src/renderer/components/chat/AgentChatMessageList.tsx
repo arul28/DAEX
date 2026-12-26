@@ -283,7 +283,7 @@ import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
 import { ProviderSignInReceipt } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
-import { liveTranscriptTurnId, parentChatEvents } from "./chatHistoryWindow";
+import { liveTranscriptTurnId, parentChatEvents, underfillPageBytes } from "./chatHistoryWindow";
 import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
@@ -314,6 +314,7 @@ import {
 import { buildLegacyPendingInputFromApprovalEvent } from "./pendingInput";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { AnsweredQuestionReceipt, OpenQuestionReceipt } from "./QuestionReceipts";
+import { pendingInputReceiptOf } from "./closedPendingInputs";
 import { ProjectSecretRequestReceipt } from "./ProjectSecretCard";
 import { IntegrationConnectReceipt } from "./IntegrationConnectCard";
 import { CloudLaneApprovalReceipt } from "./CloudLaneApprovalCard";
@@ -460,6 +461,7 @@ const SCENE_FENCE_OPENER = new RegExp(`(?:^|\n) {0,3}(?:\`{3,}|~{3,})${SCENE_FEN
 
 /** Stable empty array so a proof-free turn never re-renders the divider. */
 const EMPTY_PROOF_ARTIFACTS: ComputerUseArtifactView[] = [];
+const EMPTY_PROOF_BY_ROW_KEY: Map<string, ComputerUseArtifactView[]> = new Map();
 const EMPTY_PROOF_IDS: ReadonlySet<string> = new Set();
 const EMPTY_STRING_SET = new Set<string>();
 
@@ -7296,7 +7298,10 @@ function AgentChatMessageListMain({
   onRestoreCancelledQueue?: (recoveryId: string) => Promise<boolean>;
   /** Stop one running Claude subagent / background task by provider task id. */
   onStopSubagent?: (taskId: string) => void;
-  /** One row under the last turn (a sponsored card on an ADE Cloud Free chat); the pane memoizes it. */
+  /**
+   * One row under the last turn (a sponsored card on an ADE Cloud Free chat); the pane memoizes it.
+   * On a Lead's thread it goes last, below the status line, which stays with the Lead's words.
+   */
   trailing?: React.ReactNode;
   turnDiffSummaries?: TurnDiffSummary[];
   respondingApprovalIds?: Set<string>;
@@ -7339,6 +7344,8 @@ function AgentChatMessageListMain({
    */
   onLoadOlderHistory?: (options?: {
     backfill?: boolean;
+    /** The page's size, when it is not the usual one. */
+    pageBytes?: number;
     whenScrollQuiet?: () => Promise<void> | null;
     roomFrom?: () => number | null;
   }) => void;
@@ -7466,6 +7473,8 @@ function AgentChatMessageListMain({
   const autoOlderLoadsSinceUserScrollRef = useRef(0);
   // Re-arms since then after loads that put nothing above (MAX_CHAINED_OLDER_WALK_LOADS).
   const walkOlderLoadsSinceUserScrollRef = useRef(0);
+  /** Pages asked in a row for a pane that its rows do not fill (`underfillPageBytes`). */
+  const underfillOlderLoadsRef = useRef(0);
   // The row list changed while the reader was scrolled up: the rows they were
   // looking at, read from the DOM before the commit, so the layout effect can
   // put them back exactly (see the list anchor effect).
@@ -7537,6 +7546,7 @@ function AgentChatMessageListMain({
     scrollRestoreActiveRef.current = needsScrollRestore(nextMemory);
     autoOlderLoadsSinceUserScrollRef.current = 0;
     walkOlderLoadsSinceUserScrollRef.current = 0;
+    underfillOlderLoadsRef.current = 0;
     pendingListAnchorRef.current = null;
     if (scrollRafRef.current !== null) {
       cancelAnimationFrame(scrollRafRef.current);
@@ -7567,10 +7577,8 @@ function AgentChatMessageListMain({
   const resolvedInputStates = useStableIdentity(useMemo(() => {
     const resolved = new Map<string, PendingInputResolution>();
     for (const envelope of events) {
-      if (envelope.event.type !== "pending_input_resolved") continue;
-      if (!resolved.has(envelope.event.itemId)) {
-        resolved.set(envelope.event.itemId, envelope.event.resolution);
-      }
+      const receipt = envelope.event.type === "pending_input_resolved" ? envelope.event : pendingInputReceiptOf(envelope);
+      if (receipt && !resolved.has(receipt.itemId)) resolved.set(receipt.itemId, receipt.resolution);
     }
     return resolved;
   }, [events]), sameMapContents);
@@ -7580,11 +7588,8 @@ function AgentChatMessageListMain({
   const resolvedInputAnswers = useStableIdentity(useMemo(() => {
     const answers = new Map<string, Record<string, string | string[]>>();
     for (const envelope of events) {
-      if (envelope.event.type !== "pending_input_resolved") continue;
-      if (!envelope.event.answers) continue;
-      if (!answers.has(envelope.event.itemId)) {
-        answers.set(envelope.event.itemId, envelope.event.answers);
-      }
+      const receipt = envelope.event.type === "pending_input_resolved" ? envelope.event : pendingInputReceiptOf(envelope);
+      if (receipt?.answers && !answers.has(receipt.itemId)) answers.set(receipt.itemId, receipt.answers);
     }
     return answers;
   }, [events]), sameMapContents);
@@ -7844,6 +7849,7 @@ function AgentChatMessageListMain({
     }
     onLoadOlderHistoryRef.current?.({
       backfill: source === "backfill",
+      pageBytes: source === "underfill" ? underfillPageBytes(underfillOlderLoadsRef.current++) : undefined,
       whenScrollQuiet,
       roomFrom: source === "jump" ? undefined : olderHistoryRoomFrom,
     });
@@ -8053,11 +8059,13 @@ function AgentChatMessageListMain({
     inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
     hidesLeadBackground: boolean;
+    leadTurnLive: boolean;
     rows: TranscriptGroupedEnvelope[];
     structureRows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
   const leadBackgroundShown = useLeadBackgroundActivityShown(leadSurface ? sessionId : null);
   const hidesLeadBackground = leadSurface && !leadBackgroundShown;
+  const leadTurnLive = hidesLeadBackground && sessionTurnActive && !sessionEnded;
   const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
     // before grouping: an empty (null-rendered) row still consumes a
@@ -8069,7 +8077,7 @@ function AgentChatMessageListMain({
       const cached = collapseCacheState.cache;
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity" && !hidesLeadBackground) {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: cached.grouped, structureRows: cached.grouped };
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, leadTurnLive, rows: cached.grouped, structureRows: cached.grouped };
         return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
@@ -8079,6 +8087,7 @@ function AgentChatMessageListMain({
         && prevOut.inputRows === tailGrowthInfo.prevRows
         && prevOut.surfaceProfile === surfaceProfile
         && prevOut.hidesLeadBackground === hidesLeadBackground
+        && prevOut.leadTurnLive === leadTurnLive
       ) {
         const patchedRaw = patchTailRow(previousAllGroupedRowsRef.current, tailGrowthInfo.nextTail);
         const patchedOut = prevOut.rows === previousAllGroupedRowsRef.current
@@ -8088,11 +8097,11 @@ function AgentChatMessageListMain({
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
           const { structureRows } = prevOut;
-          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: patchedOut, structureRows };
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, leadTurnLive, rows: patchedOut, structureRows };
           return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
         }
-        // A Lead's hidden background words grew: nothing on screen did.
-        if (hidesLeadBackground && patchedRaw && leadTranscriptRows([tailGrowthInfo.nextTail]).length === 0) {
+        // A Lead's hidden words grew: nothing on screen did.
+        if (hidesLeadBackground && patchedRaw && leadTranscriptRows([tailGrowthInfo.nextTail], { live: leadTurnLive }).length === 0) {
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
           previousAllGroupedOutputRef.current = { ...prevOut, inputRows: rows };
@@ -8106,11 +8115,13 @@ function AgentChatMessageListMain({
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity"
         ? ctoTranscriptRows(grouped, visible)
-        : hidesLeadBackground ? leadTranscriptRows(grouped) : grouped;
-      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: output, structureRows: output };
-      return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+        : hidesLeadBackground ? leadTranscriptRows(grouped, { live: leadTurnLive }) : grouped;
+      // A Lead's status line and turn ends read the steps its thread leaves out.
+      const structureRows = hidesLeadBackground ? grouped : output;
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, leadTurnLive, rows: output, structureRows };
+      return { rows: output, chipRows: grouped, structureRows, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
-    [collapseCacheState, hidesLeadBackground, rows, surfaceProfile, tailGrowthInfo],
+    [collapseCacheState, hidesLeadBackground, leadTurnLive, rows, surfaceProfile, tailGrowthInfo],
   );
   const allGroupedRows = allGroupedStage.rows;
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
@@ -9580,6 +9591,8 @@ function AgentChatMessageListMain({
   // Likewise proof anchored on a Thought row that merged into the one before it
   // draws on the merged row.
   const inlineProofByRowKey = useMemo(() => {
+    // A Lead's thread counts proof on its turn ends only; the proof drawer has all of it.
+    if (hidesLeadBackground) return EMPTY_PROOF_BY_ROW_KEY;
     const byRowKey = turnProofTimeline.inlineByRowKey;
     if (!byRowKey.size || (!foldIdByHiddenRowKey.size && !thoughtRunKeyByMember.size)) return byRowKey;
     let lifted: Map<string, ComputerUseArtifactView[]> | null = null;
@@ -9594,8 +9607,17 @@ function AgentChatMessageListMain({
       lifted.set(target, [...(lifted.get(target) ?? []), ...artifacts]);
     }
     return lifted ?? byRowKey;
-  }, [foldIdByHiddenRowKey, openTurnFolds, thoughtRunKeyByMember, turnProofTimeline.inlineByRowKey]);
-  const unanchoredProofArtifacts = turnProofTimeline.unanchored;
+  }, [foldIdByHiddenRowKey, hidesLeadBackground, openTurnFolds, thoughtRunKeyByMember, turnProofTimeline.inlineByRowKey]);
+  const unanchoredProofArtifacts = useMemo(() => {
+    if (!hidesLeadBackground) return turnProofTimeline.unanchored;
+    // While a Lead works, its next turn end takes them.
+    if (leadTurnLive) return EMPTY_PROOF_ARTIFACTS;
+    // What came after its last turn end has no other place, nor has any of it without a turn end.
+    const lastEnd = allGroupedRows.findLast((row) => row.event.type === "done");
+    const lastEndMs = lastEnd ? Date.parse(lastEnd.timestamp) : Number.NEGATIVE_INFINITY;
+    const late = [...turnProofTimeline.inlineByRowKey.values()].flat().filter((artifact) => Date.parse(artifact.createdAt) > lastEndMs);
+    return late.length ? [...turnProofTimeline.unanchored, ...late] : turnProofTimeline.unanchored;
+  }, [allGroupedRows, hidesLeadBackground, leadTurnLive, turnProofTimeline]);
 
   // Opens the Files tab for this chat's lane. It is NOT a revert: reverting is
   // checkpoint-scoped and lives on the `turn_diff_summary` panel, which has the
@@ -10910,6 +10932,7 @@ function AgentChatMessageListMain({
     lastReaderScrollAtRef.current = performance.now();
     autoOlderLoadsSinceUserScrollRef.current = 0;
     walkOlderLoadsSinceUserScrollRef.current = 0;
+    underfillOlderLoadsRef.current = 0;
     if (scrollRestoreActiveRef.current) finishScrollRestore();
   }, [finishScrollRestore]);
 
@@ -11167,6 +11190,7 @@ function AgentChatMessageListMain({
     lastReaderScrollAtRef.current = performance.now();
     autoOlderLoadsSinceUserScrollRef.current = 0;
     walkOlderLoadsSinceUserScrollRef.current = 0;
+    underfillOlderLoadsRef.current = 0;
     // A scrollbar drag upward (wheel, keys and touch arm through the scroll direction).
     if (readerPointerHeldRef.current && target.scrollTop < previousScrollTop - 0.5) armOlderHistoryBackfill();
     maybeRequestOlderHistory(target.scrollTop, "reader");
@@ -11895,26 +11919,28 @@ function AgentChatMessageListMain({
                 <div style={{ height: bottomSpacerHeight }} aria-hidden />
               </div>
               {hasNewerHistory ? newerHistorySlot : trailingProof}
-              {trailing}
+              {leadSurface ? null : trailing}
               {hasNewerHistory ? null : (
                 <>
                   {streamingIndicator}
                   {turnDivider}
                 </>
               )}
+              {leadSurface ? trailing : null}
             </div>
           ) : (
             /* ── Non-virtualized path: render all rows (small conversation) ── */
             <div className="flex min-w-0 max-w-full flex-col gap-[length:var(--chat-row-gap)]">
               {groupedRows.map((envelope, index) => renderRow(envelope, index, false))}
               {hasNewerHistory ? newerHistorySlot : trailingProof}
-              {trailing}
+              {leadSurface ? null : trailing}
               {hasNewerHistory ? null : (
                 <>
                   {streamingIndicator}
                   {turnDivider}
                 </>
               )}
+              {leadSurface ? trailing : null}
             </div>
           )}
         </div>

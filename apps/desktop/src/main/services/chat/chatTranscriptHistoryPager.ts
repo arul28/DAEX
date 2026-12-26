@@ -4,12 +4,14 @@ import {
   parseTranscriptLineEnvelope,
 } from "../../../shared/chatTranscript";
 import { applyPendingInputEvent } from "../../../shared/chatPendingInputRetention";
+import { SupersededProgressTracker, type SubagentProgressRow } from "../../../shared/chatSubagentProgressFold";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   readHistoryFileRange,
   readHistoryFileSize,
   type ReadHistoryFileRangeOptions,
 } from "../storage/historyCompression";
+import { subagentProgressRowOfLine } from "./chatTranscriptFileRead";
 
 function historyRangeOptions(
   signal?: AbortSignal,
@@ -94,29 +96,230 @@ export async function readTranscriptHistoryPage(args: {
   return await readHistoryPage(args, { parseOmittedRow: true });
 }
 
-/** A byte page can consist entirely of child output. Walk past those pages
- * with the physical cursor, retaining only one page at a time. Sequence
- * resume still needs every row, including the private ones. */
+/** The most bytes one parent page reads past to find rows the chat can show. */
+const PARENT_PAGE_MAX_SCAN_BYTES = 64 * 1024 * 1024;
+/** The most kept progress one page carries on top of its other rows. */
+const PARENT_PAGE_MAX_PROGRESS_BYTES = 2 * 1024 * 1024;
+
+type ParentPageRow = {
+  envelope: AgentChatEventEnvelope;
+  offset: number;
+  bytes: number;
+  progress: SubagentProgressRow | null;
+};
+
+/**
+ * One page of the rows a parent chat can show.
+ *
+ * A byte page can consist entirely of child output, or of subagent progress
+ * that later rows replaced (`SupersededProgressTracker`). Walk past those with
+ * the physical cursor. Sequence resume still needs every row, so it reads
+ * `readTranscriptHistoryPage` instead.
+ *
+ * - Private rows must be parsed to be known, so at most two pages of them are
+ *   read. A longer private suffix returns a progressing physical cursor for
+ *   the next request.
+ * - Replaced progress is known from the row's first bytes and costs no parse.
+ *   A long workflow writes tens of megabytes of it, so the walk goes on, in
+ *   larger windows, until half a page of other rows is found.
+ */
 export async function readParentTranscriptPage(args: Parameters<typeof readTranscriptHistoryPage>[0]): Promise<TranscriptHistoryPageRead> {
+  const pageBytes = clampHistoryPageBytes(args.maxBytes);
+  let requestedEnd: number | null = null;
   let beforeOffset = args.beforeOffset;
-  // Bound hidden work as well as the response. Permit one lookbehind even
-  // when the newest row alone exceeds the budget. A longer private suffix
-  // returns a progressing physical cursor for the next request.
-  const scanBudget = 2 * clampHistoryPageBytes(args.maxBytes);
+  let windowBytes = pageBytes;
+  let rows: ParentPageRow[] = [];
+  let progressBytes = 0;
   for (let pages = 1; ; pages++) {
     args.signal?.throwIfAborted();
-    const page = await readTranscriptHistoryPage({ ...args, beforeOffset });
-    const visible = page.envelopes.map(isParentVisibleTranscriptEnvelope);
-    if (visible.length && visible.every(Boolean)) return page;
-    const exhausted = pages >= 8 || (pages >= 2 && args.beforeOffset - page.startOffset >= scanBudget);
-    if (visible.some(Boolean) || exhausted || !page.hasMore || page.startOffset >= beforeOffset) {
+    const window = await readPageWindow({ ...args, beforeOffset, maxBytes: windowBytes });
+    requestedEnd ??= window.kind === "omitted" ? window.row.end : window.endOffset;
+    if (window.kind === "omitted") {
+      // The row keeps a page of its own; rows already found end before it.
+      if (rows.length) return parentPage(rows, beforeOffset, pageBytes);
+      const page = await readOmittedRowPage({ ...window.row, parse: true });
+      const visible = page.envelopes.map(isParentVisibleTranscriptEnvelope);
+      const exhausted = pages >= 8 || (pages >= 2 && requestedEnd - page.startOffset - progressBytes >= 2 * pageBytes);
+      if (visible.some(Boolean) || exhausted || !page.hasMore || page.startOffset >= beforeOffset) {
+        return {
+          ...page,
+          envelopes: page.envelopes.filter((_, index) => visible[index]),
+          envelopeStartOffsets: page.envelopeStartOffsets.filter((_, index) => visible[index]),
+        };
+      }
+      beforeOffset = page.startOffset;
+      continue;
+    }
+    const parsed = parseParentWindow(window.slice, window.startOffset, args.sessionId);
+    progressBytes += parsed.replacedBytes;
+    rows = withoutReplacedProgress([...parsed.rows, ...rows]);
+    const atHead = window.startOffset <= 0 || window.startOffset >= beforeOffset;
+    const scanned = requestedEnd - window.startOffset;
+    const mostlyProgress = parsed.replacedBytes * 2 > window.slice.length;
+    const done = mostlyProgress
+      ? scanned >= PARENT_PAGE_MAX_SCAN_BYTES || contentBytes(rows) * 2 >= pageBytes
+      : rows.length > 0 || (pages >= 2 && scanned - progressBytes >= 2 * pageBytes);
+    // One window is the page, also where it grew to recover a larger row.
+    if (atHead || done) return parentPage(rows, window.startOffset, pages > 1 ? pageBytes : Number.POSITIVE_INFINITY);
+    if (mostlyProgress) windowBytes = Math.min(CHAT_EVENT_HISTORY_PAGE_MAX_BYTES, windowBytes * 2);
+    beforeOffset = window.startOffset;
+  }
+}
+
+/**
+ * What a row takes of the page. Kept progress takes nothing: there are a few
+ * rows of it for each agent, and counted, those of a large workflow filled the
+ * page and hid what came before it.
+ */
+function contentSize(row: ParentPageRow): number {
+  return row.progress?.kind === "progress" ? 0 : row.bytes;
+}
+
+function contentBytes(rows: readonly ParentPageRow[]): number {
+  return rows.reduce((total, row) => total + contentSize(row), 0);
+}
+
+function withoutReplacedProgress(rows: ParentPageRow[]): ParentPageRow[] {
+  const tracker = new SupersededProgressTracker<ParentPageRow>();
+  const replaced = new Set<ParentPageRow>();
+  for (const row of rows) {
+    const earlier = tracker.note(row.progress, row);
+    if (earlier) replaced.add(earlier);
+  }
+  return replaced.size ? rows.filter((row) => !replaced.has(row)) : rows;
+}
+
+/**
+ * The newest rows that fit the page. A walk past progress reads larger windows
+ * than the caller asked for; what does not fit starts the next page.
+ */
+function parentPage(rows: ParentPageRow[], startOffset: number, pageBytes: number): TranscriptHistoryPageRead {
+  let first = rows.length;
+  let bytes = 0;
+  let progressBytes = 0;
+  while (first > 0) {
+    const row = rows[first - 1]!;
+    const size = contentSize(row);
+    // One row may be larger than the page: the read grew to recover it.
+    if (bytes > 0 && bytes + size > pageBytes) break;
+    if (size === 0 && progressBytes > 0 && progressBytes + row.bytes > PARENT_PAGE_MAX_PROGRESS_BYTES) break;
+    first -= 1;
+    bytes += size;
+    if (size === 0) progressBytes += row.bytes;
+  }
+  const kept = first > 0 ? rows.slice(first) : rows;
+  const pageStart = first > 0 ? kept[0]!.offset : startOffset;
+  return {
+    envelopes: kept.map((row) => row.envelope),
+    envelopeStartOffsets: kept.map((row) => row.offset),
+    startOffset: pageStart,
+    hasMore: pageStart > 0,
+  };
+}
+
+/** The window's parent-visible rows; progress that a later row in it replaced is not parsed. */
+function parseParentWindow(
+  slice: Buffer,
+  sliceStart: number,
+  sessionId: string,
+): { rows: ParentPageRow[]; replacedBytes: number } {
+  type Line = { bytes: Buffer; offset: number; size: number; progress: SubagentProgressRow | null; replaced: boolean };
+  const tracker = new SupersededProgressTracker<Line>();
+  const lines: Line[] = [];
+  let replacedBytes = 0;
+  for (let lineStart = 0; lineStart < slice.length;) {
+    const newline = slice.indexOf(0x0a, lineStart);
+    const lineEnd = newline >= 0 ? newline : slice.length;
+    const next = newline >= 0 ? newline + 1 : slice.length;
+    const bytes = slice.subarray(lineStart, lineEnd);
+    const line: Line = {
+      bytes,
+      offset: sliceStart + lineStart,
+      size: next - lineStart,
+      progress: subagentProgressRowOfLine(bytes, sessionId),
+      replaced: false,
+    };
+    const earlier = tracker.note(line.progress, line);
+    if (earlier) {
+      earlier.replaced = true;
+      replacedBytes += earlier.size;
+    }
+    lines.push(line);
+    lineStart = next;
+  }
+  const rows: ParentPageRow[] = [];
+  for (const line of lines) {
+    if (line.replaced) continue;
+    const trimmed = line.bytes.toString("utf8").trim();
+    const envelope = trimmed ? parseTranscriptLineEnvelope(trimmed, sessionId) : null;
+    if (!envelope || !isParentVisibleTranscriptEnvelope(envelope)) continue;
+    rows.push({ envelope, offset: line.offset, bytes: line.size, progress: line.progress });
+  }
+  return { rows, replacedBytes };
+}
+
+type OmittedRowLocation = Omit<Parameters<typeof readOmittedRowPage>[0], "parse">;
+
+/**
+ * The whole rows of the byte window that ends at `beforeOffset`, or where the
+ * oversized row is that fills it. The window grows from `maxBytes` until it
+ * holds a row start, up to the service's 2 MB page ceiling.
+ */
+async function readPageWindow(args: {
+  transcriptPath: string;
+  sessionId: string;
+  beforeOffset: number;
+  maxBytes?: number | null;
+  signal?: AbortSignal;
+  supersessionScope?: string | null;
+}): Promise<
+  | { kind: "rows"; slice: Buffer; startOffset: number; endOffset: number }
+  | { kind: "omitted"; row: OmittedRowLocation }
+> {
+  const { transcriptPath, sessionId } = args;
+  const empty = { kind: "rows" as const, slice: Buffer.alloc(0), startOffset: 0, endOffset: 0 };
+  const rangeOptions = historyRangeOptions(args.signal, args.supersessionScope);
+  const beforeOffset = Number.isFinite(args.beforeOffset) ? Math.floor(args.beforeOffset) : 0;
+  if (beforeOffset <= 0) return empty;
+
+  const pageBytes = clampHistoryPageBytes(args.maxBytes);
+  const size = await readHistoryFileSize(transcriptPath);
+  const end = Math.min(beforeOffset, size);
+  if (end <= 0) return empty;
+
+  let readBytes = pageBytes;
+  while (true) {
+    const start = Math.max(0, end - readBytes);
+    // Read one extra byte before the window (when possible) so we can tell
+    // whether `start` itself sits on a line start (previous byte is "\n").
+    const readStart = Math.max(0, start - 1);
+    const slice = await readHistoryFileRange(
+      transcriptPath,
+      readStart,
+      end - readStart,
+      rangeOptions,
+    );
+    if (readStart === 0) return { kind: "rows", slice, startOffset: 0, endOffset: end };
+
+    const firstNewline = slice.indexOf(0x0a);
+    const lineStart = firstNewline >= 0 ? readStart + firstNewline + 1 : -1;
+    if (lineStart >= 0 && lineStart < end) {
+      return { kind: "rows", slice: slice.subarray(firstNewline + 1), startOffset: lineStart, endOffset: end };
+    }
+    if (readBytes >= CHAT_EVENT_HISTORY_PAGE_MAX_BYTES) {
       return {
-        ...page,
-        envelopes: page.envelopes.filter((_, index) => visible[index]),
-        envelopeStartOffsets: page.envelopeStartOffsets.filter((_, index) => visible[index]),
+        kind: "omitted",
+        row: {
+          transcriptPath,
+          sessionId,
+          searchBefore: readStart,
+          end,
+          ...(args.signal ? { signal: args.signal } : {}),
+          ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
+        },
       };
     }
-    beforeOffset = page.startOffset;
+    readBytes = Math.min(CHAT_EVENT_HISTORY_PAGE_MAX_BYTES, readBytes * 2);
   }
 }
 
@@ -126,68 +329,15 @@ export async function readParentTranscriptPage(args: Parameters<typeof readTrans
  * passes false: each later row only needs its start found.
  */
 async function readHistoryPage(
-  args: {
-    transcriptPath: string;
-    sessionId: string;
-    beforeOffset: number;
-    maxBytes?: number | null;
-    signal?: AbortSignal;
-    supersessionScope?: string | null;
-  },
+  args: Parameters<typeof readPageWindow>[0],
   options: { parseOmittedRow: boolean },
 ): Promise<TranscriptHistoryPageRead> {
-  const { transcriptPath, sessionId } = args;
-  const rangeOptions = historyRangeOptions(args.signal, args.supersessionScope);
-  const beforeOffset = Number.isFinite(args.beforeOffset) ? Math.floor(args.beforeOffset) : 0;
-  if (beforeOffset <= 0) return { ...EMPTY_PAGE };
-
-  const pageBytes = clampHistoryPageBytes(args.maxBytes);
-  const size = await readHistoryFileSize(transcriptPath);
-  const end = Math.min(beforeOffset, size);
-  if (end <= 0) return { ...EMPTY_PAGE };
-
-  let readBytes = pageBytes;
-  let slice: Awaited<ReturnType<typeof readHistoryFileRange>>;
-  let startOffset = 0;
-  while (true) {
-    const start = Math.max(0, end - readBytes);
-    // Read one extra byte before the window (when possible) so we can tell
-    // whether `start` itself sits on a line start (previous byte is "\n").
-    const readStart = Math.max(0, start - 1);
-    slice = await readHistoryFileRange(
-      transcriptPath,
-      readStart,
-      end - readStart,
-      rangeOptions,
-    );
-    startOffset = readStart;
-    if (readStart === 0) break;
-
-    const firstNewline = slice.indexOf(0x0a);
-    const lineStart = firstNewline >= 0 ? readStart + firstNewline + 1 : -1;
-    if (lineStart >= 0 && lineStart < end) {
-      startOffset = lineStart;
-      slice = slice.subarray(firstNewline + 1);
-      break;
-    }
-    if (readBytes >= CHAT_EVENT_HISTORY_PAGE_MAX_BYTES) {
-      return await readOmittedRowPage({
-        transcriptPath,
-        sessionId,
-        searchBefore: readStart,
-        end,
-        parse: options.parseOmittedRow,
-        ...(args.signal ? { signal: args.signal } : {}),
-        ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
-      });
-    }
-    readBytes = Math.min(CHAT_EVENT_HISTORY_PAGE_MAX_BYTES, readBytes * 2);
-  }
-
+  const window = await readPageWindow(args);
+  if (window.kind === "omitted") return await readOmittedRowPage({ ...window.row, parse: options.parseOmittedRow });
   return {
-    ...parsePageSlice(slice, startOffset, sessionId),
-    startOffset,
-    hasMore: startOffset > 0,
+    ...parsePageSlice(window.slice, window.startOffset, args.sessionId),
+    startOffset: window.startOffset,
+    hasMore: window.startOffset > 0,
   };
 }
 
@@ -650,8 +800,9 @@ export async function readTranscriptHistoryPageBeforeSequence(args: {
   signal?: AbortSignal;
   supersessionScope?: string | null;
   /**
-   * Rows the caller will show the client; the rest (filtered after this
-   * read) cannot serve as the client's next cursor. Default: every row.
+   * Rows the caller will show the client (parent-visible ones); the rest
+   * (filtered after this read) cannot serve as the client's next cursor.
+   * Default: every row.
    */
   isVisible?: (envelope: AgentChatEventEnvelope) => boolean;
 }): Promise<TranscriptHistoryPageRead> {
@@ -671,7 +822,11 @@ export async function readTranscriptHistoryPageBeforeSequence(args: {
     ...(args.signal ? { signal: args.signal } : {}),
     ...(args.supersessionScope ? { supersessionScope: args.supersessionScope } : {}),
   };
-  let page = await readTranscriptHistoryPage({ ...pageArgs, beforeOffset });
+  // A client that names what it shows needs no replaced progress. The first row
+  // of each run stays, so the reply's oldest sequence still moves past the run.
+  let page = args.isVisible
+    ? await readParentTranscriptPage({ ...pageArgs, beforeOffset })
+    : await readTranscriptHistoryPage({ ...pageArgs, beforeOffset });
   // Invariant: the reply holds a row the client can use as its next cursor
   // (sequenced, older than the cursor, visible), or `hasMore: false`; else the
   // client asks for this page forever. Until then, older pages are read and
@@ -979,7 +1134,11 @@ export async function readEnvelopesBackToSequence(args: {
 
 const PENDING_INPUT_SCAN_CHUNK_BYTES = 1024 * 1024;
 const PENDING_INPUT_SCAN_MAX_LINE_BYTES = 8 * 1024 * 1024;
-const PENDING_INPUT_SCAN_DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
+/**
+ * A question can wait while background agents write for hours. Past an earlier
+ * limit of 64 MB it was not found, and it was closed unanswered. The scan only searches bytes, and the chat service extends a finished one.
+ */
+const PENDING_INPUT_SCAN_DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const PENDING_INPUT_SCAN_NEEDLES = [
   Buffer.from('"approval_request"'),
   Buffer.from('"structured_question"'),
@@ -1022,7 +1181,7 @@ export type TranscriptPendingInputScanResult = {
  *
  * Supports incremental extension via `seed` (`startOffset`, `envelopes`,
  * `complete`) so growing append-only transcripts only scan newly written bytes
- * rather than re-scanning up to 64 MiB on every tail shift. Uses raw
+ * rather than re-scanning the whole file on every tail shift. Uses raw
  * `Buffer.indexOf` prefiltering over complete newline-terminated slices so
  * chunks without approval/receipt/turn-start records pay zero UTF-8 decode or
  * JSON parse cost, while never splitting a line or needle across chunk

@@ -66,7 +66,7 @@ export function keepDeletedLaneStatements(env: Pick<CloudEnv, "DB">, lane: Delet
 /** The person deleted a lane that had no computer any more: its saved work is kept as for one that had, from what its row says. */
 export async function keepForgottenLaneBackups(env: CloudEnv, userId: string, laneId: string): Promise<void> {
   const row = await env.DB.prepare(`
-    select l.*, exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.machine_key = l.former_machine_key and c.deleted_at is null) as key_lives
+    select l.*, exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.machine_key = l.former_machine_key and c.deleted_at is null and c.mac_delete_after_save_at is null) as key_lives
     from cloud_lanes_without_computer l where l.user_id = ? and l.lane_id = ?
   `).bind(userId, laneId).first<DeletedRow & { type: string; cpu: number; memory_gb: number; former_instance_id: string; former_machine_key: string | null; key_lives: number }>();
   await keepBackupsOfDeletedLane(env, {
@@ -141,7 +141,7 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
         (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at)
       select user_id, lane_id, lane_name, project_origin, branch_ref, 'freed', type, cpu, memory_gb, former_instance_id, former_machine_key, ?
       from cloud_deleted_lanes d where user_id = ? and lane_id = ? and exists (${undoable})
-        and not exists (select 1 from cloud_computers c where c.user_id = d.user_id and c.lane_id = d.lane_id and c.deleted_at is null)
+        and not exists (select 1 from cloud_computers c where c.user_id = d.user_id and c.lane_id = d.lane_id and c.deleted_at is null and c.mac_delete_after_save_at is null)
       on conflict (user_id, lane_id) do nothing
     `).bind(now, userId, laneId, ...its),
     // Readable again only with the lane back in the list, or with a computer that has it.
@@ -151,7 +151,7 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
   if ((taken?.meta?.changes ?? 0) !== 1) {
     const back = await env.DB.prepare(`
       select 1 from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
-      union select 1 from cloud_computers where user_id = ?1 and lane_id = ?2 and deleted_at is null
+      union select 1 from cloud_computers where user_id = ?1 and lane_id = ?2 and deleted_at is null and mac_delete_after_save_at is null
     `).bind(userId, laneId).first();
     return back ? json({ ok: true }) : notFound();
   }

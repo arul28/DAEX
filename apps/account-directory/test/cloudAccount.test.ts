@@ -17,7 +17,7 @@ import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloud
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { pruneSponsored } from "../src/cloud/sponsoredReport";
 import { STALE_CLAIM_MS } from "../src/cloud/sponsoredTurns";
-import { PROOFS_A_DAY, handlePublicPricing, settlePhoneAtEnd } from "../src/cloud/adPrice";
+import { PROOFS_A_DAY, handlePublicPricing, rateMoveStatements, settlePhoneAtEnd } from "../src/cloud/adPrice";
 import { phoneCreditMilliOf } from "../src/cloud/credits";
 import { smallCloudLookAlarms, syncAllSmallRates } from "../src/cloud/sponsoredSmall";
 import { expireAccountTests } from "../src/cloud/ownerAccounts";
@@ -25,6 +25,7 @@ import { sweepStaleBackupUploads } from "../src/cloud/laneBackups";
 import { sweepLeftovers } from "../src/cloud/storageSweeps";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { runBotComputerReleases } from "../src/cloud/botComputerRelease";
+import { cleanupBusy } from "../src/cloud/jobs";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
 import { startCloudUpdate } from "../src/cloud/updates";
@@ -36,7 +37,6 @@ import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
 import { spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
-import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
 import { handleOwnerPromo } from "../src/cloud/promoCodes";
 import { handleInviteLookup, rewardReferralIfDue } from "../src/cloud/referrals";
@@ -51,7 +51,7 @@ import { retryGithubChecks } from "../src/cloud/freePlanGithub";
 import { runStripeBackstop } from "../src/cloud/stripeBackstop";
 import { handleAccountSelfDeleteRequest, type AccountSelfDeleteEnv } from "../src/accountSelfDelete";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../src/directory";
-import { applyCloudPlanChange, liveUsedMilli, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { applyCloudPlanChange, liveUsedMilli, takeFromDeletes, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { MAC_MILLI_PER_MINUTE } from "../src/cloud/plans";
 import { runDailyCostReport } from "../src/cloud/costReport";
 import { grantAad, seal, tokenKey } from "../src/githubApp/seal";
@@ -1943,7 +1943,7 @@ describe("ADE Cloud account", () => {
     ["it is awake now", "running", null, 409, "computer_awake"],
   ])("a lane delete after a check of its saved copy: %s", async (_label, status, restedAgainAt, expected, code) => {
     seedAccount(harness, OWNER);
-    seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: NOW - HOUR, backup_report_id: SAVED_REPORT, backup_report_state: "current" });
+    seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: NOW - HOUR, backup_report_id: SAVED_REPORT, backup_report_state: "current", ignored_files_json: '{"checkedAt":1,"paths":[],"more":0}' });
     provide(harness, INSTANCE, "sleeping");
     // The work check's read: the rest its backups are from.
     const checked = ((await (await harness.send(OWNER, "GET", instancePath)).json()) as { backups?: { restedAt?: number | null } }).backups?.restedAt;
@@ -7765,12 +7765,10 @@ describe("ADE Cloud lane backups", () => {
     harness.exec("create temp table earlier as select * from cloud_lane_backups");
     harness.exec("update earlier set machine_key = 'key-b'");
     harness.exec("insert into cloud_lane_backups select * from earlier");
-    harness.exec("drop table earlier");
     // The person deletes the lane (its computer, no lane kept): every backup of it stays for the undo only, until "remove now".
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
     expect([harness.rows("select machine_key || ':' || deleted_lane_id as kept from cloud_lane_backups order by machine_key"), await listedFor("key-a"), await listedFor("key-b")]).toEqual([[{ kept: `key-a:${LANE}` }, { kept: `key-b:${LANE}` }], [], []]);
     expect([(await harness.send(OWNER, "DELETE", `/cloud/lanes/deleted/${LANE}`)).status, harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([200, [], []]);
-
     // The account's delete: every object under backups/<user>/ and every row.
     // A computer of the account saves again, then the account goes.
     harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", INSTANCE);
@@ -7785,8 +7783,8 @@ describe("ADE Cloud lane backups", () => {
     expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
     harness.exec("update cloud_computers set deleted_at = null, idle_deleting_at = null, lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200); // A deleted lane's kept copies go with the account too.
-    expect((await objects()).length).toBeGreaterThan(0);
+    // A deleted lane's copies, kept for its undo, go too.
+    expect([(await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status, (await objects()).length > 0]).toEqual([200, true]);
     await deleteAllAccountChats(harness.env, OWNER);
     expect([harness.rows("select lane_id from cloud_lane_backups where user_id = ?", OWNER), await objects()]).toEqual([[], []]);
   });
@@ -9113,6 +9111,8 @@ describe("ADE Cloud iPhone", () => {
       if (path === "/apps/remote/upload-url") return reply(200, { upload_url: "https://uploads.example/put", upload_fields: { key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } });
       if (path === "/apps/remote" && method === "POST") {
         state.recipe = (JSON.parse(String(init?.body ?? "{}")) as { recipe?: unknown }).recipe;
+        // Revyl refuses a build that names no artifact (seen 2026-12-26).
+        if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
@@ -9262,7 +9262,7 @@ describe("ADE Cloud iPhone", () => {
     const recipe = state.recipe as { secret_refs: string[]; env?: unknown; build_steps: Array<{ command: string }>; artifacts?: unknown };
     expect(recipe.secret_refs).toEqual([secret!.key]);
     expect(recipe.env).toBeUndefined();
-    expect(recipe.artifacts).toBeUndefined();
+    expect(recipe.artifacts).toEqual([{ name: "ipa", path: "build/App.ipa", type: "ipa" }]);
     expect(JSON.stringify(recipe)).not.toMatch(/PRIVATE KEY|ABC123DEF4|6a1b2c3d/);
     expect(recipe.build_steps[0]!.command.length).toBeLessThanOrEqual(8192);
     expect(harness.row("select phone_id, secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ phone_id: null, secret_ref: secretId });
@@ -9279,6 +9279,18 @@ describe("ADE Cloud iPhone", () => {
     expect(calls).toContain(`DELETE /variables/org_launch_env/${secretId}`);
     expect(harness.row("select secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ secret_ref: null });
     expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
+
+    // An Expo app's packages install in a step of their own, which drops the key first: every step fits Revyl's limit.
+    expect((await release({ expo: true, path: "apps/mobile" })).status).toBe(200);
+    const [expoSecret] = [...secrets.values()];
+    const steps = (state.recipe as { build_steps: Array<{ command: string }> }).build_steps.map(({ command }) => command);
+    expect(steps).toHaveLength(2);
+    expect(Math.max(...steps.map((command) => command.length))).toBeLessThanOrEqual(8192);
+    expect(steps[0]!.indexOf(`unset ${expoSecret!.key}`)).toBeGreaterThan(-1);
+    expect(steps[0]!.indexOf(`unset ${expoSecret!.key}`)).toBeLessThan(steps[0]!.indexOf("ade_install"));
+    expect(steps[1]).not.toContain("ade_install");
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(secrets.size).toBe(0);
 
     // A start Revyl refuses runs nothing: its secret goes at once, with its claim.
     state.start = 400;
@@ -15257,10 +15269,12 @@ describe("Pricing v3's ad price", () => {
         ["its drive still uploads", { status: 409, code: "label_busy" }, { status: 200 }, true],
         ["NoMac is down", { status: 503 }, { status: 200 }, true],
         ["NoMac asks to slow down", { status: 429 }, { status: 200 }, true],
+        ["deleted now, but its row couldn't be closed", { status: 204 }, { status: 200 }, true],
         ["NoMac refuses DAEX's key", { status: 403, code: "forbidden" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
         ["NoMac refuses the request", { status: 400, code: "invalid_label" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
       ])("NoMac answers the label's delete: %s", async (_label, answer, expected, waits) => {
         label = answer;
+        if (waits && answer.status === 204) harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
         const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true });
         expect(response.status).toBe(expected.status);
         if (expected.code) expect(await response.json()).toMatchObject({ error: { code: expected.code, message: expected.message } });
@@ -15278,17 +15292,12 @@ describe("Pricing v3's ad price", () => {
         harness.env.CLOUD_CHATS = memoryBucket();
         expect((await harness.send(OWNER, "PUT", "/cloud/chats/mk-mac/chat-mac-del/parts/1", {
           instanceId: MAC,
-          text: "{}\n",
-          row: { lastSeq: 1, title: "Mac chat", laneId: "lane-mac", laneName: "Mac Lane", projectKey: "github.com/acme/web", provider: "claude" },
+          text: "{}\n", row: { lastSeq: 1, title: "Mac chat", laneId: "lane-mac", laneName: "Mac Lane", projectKey: "github.com/acme/web", provider: "claude" },
         })).status).toBe(200);
-        expect((await harness.send(OWNER, "PUT", "/cloud/sessions/mk-mac/shell-mac-del", {
-          instanceId: MAC, format: "text", text: "$ done\n",
-          row: { kind: "shell", toolType: "shell", laneId: "lane-mac", projectKey: "github.com/acme/web" },
-        })).status).toBe(200);
-        expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", {
-          instanceId: MAC, projectKey: "github.com/acme/web",
-          summary: { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock },
-        })).status).toBe(200);
+        const shellRow = { kind: "shell", toolType: "shell", laneId: "lane-mac", projectKey: "github.com/acme/web" };
+        expect((await harness.send(OWNER, "PUT", "/cloud/sessions/mk-mac/shell-mac-del", { instanceId: MAC, format: "text", text: "$ done\n", row: shellRow })).status).toBe(200);
+        const summary = { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock };
+        expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", { instanceId: MAC, projectKey: "github.com/acme/web", summary })).status).toBe(200);
         label = { status: 409, code: "label_in_use" };
         expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true })).status).toBe(200);
         expect(session.state).toBe("ready");
@@ -15299,6 +15308,9 @@ describe("Pricing v3's ad price", () => {
         expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-mac'")).toEqual([]);
         expect(harness.rows("select session_id from cloud_session_copies where machine_key = 'mk-mac'")).toEqual([]);
         expect(harness.rows("select lane_id from cloud_git_summaries where machine_key = 'mk-mac'")).toEqual([]);
+        // The delete's own claim ends after 20 minutes. The delete that waits still holds off every clean-up and wake.
+        expect(await cleanupBusy(harness.env, MAC, clock + 21 * MINUTE)).toMatchObject({ code: "computer_deleting" });
+        expect(await takeFromDeletes(harness.env, MAC, clock + 21 * MINUTE)).toBe(false);
         // Still refused at the sweep: kept, the saved work with it.
         await tickAt(clock + MINUTE);
         await sweep();

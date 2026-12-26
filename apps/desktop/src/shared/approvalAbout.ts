@@ -268,7 +268,8 @@ function readSubject(meta: Record<string, unknown> | undefined, read: Read): App
   const command = read.command ?? field("command", "cmd", "CommandLine") ?? (what === COMMAND ? resources.join("\n") || held : null);
   if (command && (!what || what === COMMAND || what === DELETE)) {
     const parts = commandParts(command.slice(0, READ_COMMAND_MAX_CHARS));
-    return deletesFiles(parts)
+    // The agent itself may call it a delete when its words do not show one.
+    return what === DELETE || deletesFiles(parts)
       ? { about: { kind: "delete" }, wants: "wants to run a command that deletes files", serverName: null }
       : { about: { kind: "command", label: programOf(parts) }, wants: COMMAND.wants as string, serverName: null };
   }

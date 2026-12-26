@@ -843,7 +843,7 @@ describe("one thing at a time on a computer", () => {
   const deleteSaved = () => {
     harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ?, backup_report_state = 'current' where instance_id = ?", NOW - HOUR, INSTANCE);
     harness.net.instances.get(INSTANCE)!.status = "sleeping";
-    return ask("delete", { onlyIfRestedAt: NOW - HOUR });
+    return ask("delete", { onlyIfRestedAt: NOW - HOUR, withoutCopy: true });
   };
   const deleting = (): void => harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE);
 

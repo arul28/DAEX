@@ -92,7 +92,7 @@ import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, 
 import { scoutsHomedOn } from "./scoutFacts";
 import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
-import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
+import { ignoredFilesOf, ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringSleep } from "./idleSleep";
 import {
   CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
@@ -2857,14 +2857,32 @@ async function finalLaneSave(env: CloudEnv, provider: CloudProvider, computer: C
   let why: string;
   try {
     const save = await saveBeforeDelete(env, provider, computer, "lane_delete");
-    if (save.ok) return save;
-    why = save.reason;
+    if (save.ok && !await ignoredFilesLeftOut(env, computer.instance_id)) return save;
+    if (save.ok && !save.resting) await unfreezeComputer(env, provider, computer.instance_id);
+    why = save.ok ? IGNORED_FILES_LEFT_OUT_MESSAGE : save.reason;
   } catch (error) {
     if (isGoneError(error)) return null;
     reportCloudFailure("cloud.lane_delete_save_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     why = "DAEX Cloud couldn't reach the computer to save its work.";
   }
-  return fail(CLOUD_WORK_NOT_SAVED_CODE, asks ? why : `${why} Nothing was deleted. To delete the lane without a saved copy, update DAEX and delete it again.`, 409);
+  return laneNotSaved(why, asks);
+}
+
+const laneNotSaved = (why: string, asks: boolean): Response =>
+  fail(CLOUD_WORK_NOT_SAVED_CODE, asks ? why : `${why} Nothing was deleted. To delete the lane without a saved copy, update DAEX and delete it again.`, 409);
+
+const IGNORED_FILES_LEFT_OUT_MESSAGE = "The DAEX on this lane's computer is too old to save the files that Git ignores, such as .env. Use the lane once so that it updates, then delete it.";
+
+/** Whether the computer has files that git ignores and its last save doesn't have them: an older DAEX saves none. Not known counts as yes. */
+async function ignoredFilesLeftOut(env: CloudEnv, instanceId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select c.ignored_files_json, s.ignored_saved from cloud_computers c
+    left join cloud_computer_saves s on s.instance_id = c.instance_id and s.report_id = c.backup_report_id
+    where c.instance_id = ?
+  `).bind(instanceId).first<Pick<ComputerRow, "ignored_files_json"> & { ignored_saved: number | null }>();
+  if (row?.ignored_saved === 1) return false;
+  const seen = row ? ignoredFilesOf(row) : null;
+  return !seen || seen.incomplete === true || seen.paths.length + seen.more > 0;
 }
 
 /**
@@ -2927,6 +2945,10 @@ export async function deleteComputerAsAsked(
   } else if (onlyIfSaved) {
     const rests = await refuseUnlessRestsSaved(env, provider, computer);
     if (rests instanceof Response) return rests;
+    // The person's delete of the lane, after a look at the saved copy: the files that copy lacks go with it.
+    if (restedAt != null && reason === "user" && !keepLane && !computer.runner_chat_id && body.withoutCopy !== true && await ignoredFilesLeftOut(env, computer.instance_id)) {
+      return laneNotSaved(IGNORED_FILES_LEFT_OUT_MESSAGE, body.saveFirst === true);
+    }
     // From here no wake goes through until the delete ends or the claim is given back.
     // Gone already: nothing can wake it, so no claim; the close below finishes the delete.
     const refused = rests === "gone" ? null : await claimSavedDelete(env, computer, now, restedAt);
@@ -3016,9 +3038,10 @@ export async function deleteComputerAsAsked(
     // didn't answer), stopped for sure: it is gone for the person from now. The sweep deletes it
     // and its drive once NoMac lets it go, then runs what this delete runs after (`afterComputerDeleted`),
     // once. The lane mark and the claim stay for that delete. One whose stop failed may still run:
-    // it stays as it is, and the person hears that it wasn't deleted.
-    const macWaits = isMacRow(computer) && error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE;
-    if (macWaits && !await macStoppedForDelete(env, computer.instance_id)) {
+    // it stays as it is, and the person hears that it wasn't deleted. One deleted with only its row still
+    // open waits the same way: a Mac is listed from that row, so no tick would find it gone.
+    const macWaits = isMacRow(computer) && (providerDeleted || (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE));
+    if (macWaits && !providerDeleted && !await macStoppedForDelete(env, computer.instance_id)) {
       logCloud("cloud.mac_delete_stop_failed", { userId: computer.user_id, instanceId: computer.instance_id, reason });
       throw new CloudProviderError(MAC_DELETE_WAIT_SENTENCES.notStopped, TRY_AGAIN_CODE, 503);
     }

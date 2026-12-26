@@ -26,8 +26,9 @@ import { compactChatEventForWire } from "./chatEventCompaction";
  * ## 1. The `subagent.progress` mirror
  *
  * `buildCanonicalAgentChatRuntimeEvent` (main/services/chat/runtimeEvents.ts)
- * commits a dot-family twin next to every underscore subagent lifecycle event,
- * so the transcript carries both and both cross the wire. They are not two
+ * committed a dot-family twin next to every underscore subagent lifecycle
+ * event (today only next to a start), so an older transcript carries both and
+ * both cross the wire. They are not two
  * facts: in the measured thread the pair is written 1 ms apart with identical
  * ids, and every client folds them into ONE row — desktop through
  * `normalizeSubagentLifecycleEvent` (shared/chatSubagents.ts), iOS by decoding

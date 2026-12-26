@@ -19,7 +19,7 @@ import { claimComputerDelete, cleanupBusy, deleteClaimCutoff, notDeletingSql, un
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { borrowedComputerNoun } from "../../../desktop/src/shared/cloudRunnerDeleteWords";
-import { isMacRow } from "./macProvider";
+import { isMacRow, markMacDeleteAfterSave } from "./macProvider";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import {
@@ -832,7 +832,8 @@ export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, c
  * Deletes a computer whose delete claim (`idle_deleting_at`) the caller took at `claimedAt`, keeping its lane when
  * `keepLane` names one. A failed delete throws with everything given back: the claim, the lane's mark, and the freeze of
  * an awake computer (`frozen`). Deleted with only its row still open (`ComputerCloseError`) is deleted: the row keeps its
- * marks, and the tick that finds the computer gone closes it and keeps the lane.
+ * marks, and the tick that finds the computer gone closes it and keeps the lane. A Mac is listed from that row, so no
+ * tick finds it gone: it is marked for the sweep, whose delete finds nothing left and closes the row.
  */
 export async function deleteClaimedComputer(
   env: CloudEnv,
@@ -847,6 +848,10 @@ export async function deleteClaimedComputer(
   } catch (error) {
     if (error instanceof ComputerCloseError) {
       reportCloudFailure("cloud.cleanup_close_failed", { instanceId: computer.instance_id, reason: by.reason, message: error.message });
+      if (isMacRow(computer)) {
+        await markMacDeleteAfterSave(env, computer, { who: by.who, reason: by.reason }, Date.now()).catch((markError: unknown) =>
+          reportCloudFailure("cloud.cleanup_close_mark_failed", { instanceId: computer.instance_id, message: markError instanceof Error ? markError.message : "unknown" }));
+      }
       return;
     }
     await unclaimComputerDelete(env, computer.instance_id, claimedAt);

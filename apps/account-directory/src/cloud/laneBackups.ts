@@ -531,7 +531,7 @@ async function handleRestored(request: Request, env: CloudEnv, userId: string, m
 async function handleForget(env: CloudEnv, userId: string, machineKey: string, laneId: string): Promise<Response> {
   const row = await readLiveRow(env, userId, machineKey, laneId);
   if (!row) return notFound();
-  const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null limit 1")
+  const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null and mac_delete_after_save_at is null limit 1")
     .bind(userId, machineKey).first<{ n: number }>();
   if (live) return fail("backup_computer_live", "This lane's computer still has its work. Delete the lane or its computer instead.", 409);
   if (!await deleteBackup(env, row)) return backupStays();
@@ -772,10 +772,11 @@ export type DeletedComputerFacts = Partial<Pick<ComputerRow, "lane_name" | "lane
  *   earlier computer may be gone, and its backup is then the only copy.
  * - When the person deleted the lane, both are kept for its undo
  *   (`deletedLanes.ts`), the copies of files that git ignores too.
+ * A computer whose own delete is owed (`owedDeletes.ts`) is no live one.
  */
 export async function deleteBackupsWithComputer(env: CloudEnv, computer: DeletedComputer & DeletedComputerFacts, personDeletedLane: boolean): Promise<void> {
   const liveOther = async (column: "machine_key" | "lane_id", value: string) => Boolean(await env.DB.prepare(
-    `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null limit 1`,
+    `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1`,
   ).bind(computer.user_id, value, computer.instance_id).first());
   const machineKey = computer.machine_key && !(await liveOther("machine_key", computer.machine_key)) ? computer.machine_key : null;
   const laneId = personDeletedLane && computer.lane_id && !(await liveOther("lane_id", computer.lane_id)) ? computer.lane_id : null;
@@ -787,6 +788,8 @@ export async function deleteBackupsWithComputer(env: CloudEnv, computer: Deleted
       type: computer.type ?? "default", cpu: computer.cpu ?? 0, memoryGb: computer.memory_gb ?? 0, instanceId: computer.instance_id, machineKey,
     });
   }
+  // The lane is on another computer by now (restored, and used again, before a later try of this delete): its copies are not this delete's to take.
+  if (personDeletedLane && computer.lane_id && !laneId) return;
   // What is left: with no lane deleted, all of the computer's.
   if (machineKey) await deleteBackupsWhere(env, computer.user_id, { sql: "machine_key = ? and deleted_lane_id is null", binds: [machineKey] });
 }
@@ -842,7 +845,7 @@ export async function deleteBackupsOfMovedLane(env: CloudEnv, userId: string, la
 async function deleteIgnoredCopiesOf(env: CloudEnv, userId: string, laneId: string, machineKeys: readonly string[]): Promise<void> {
   await deleteBackupsWhere(env, userId, {
     sql: `machine_key in (select value from json_each(?)) and substr(lane_id, 1, ?) = ? and deleted_lane_id is null
-      and not exists (select 1 from cloud_computers c where c.user_id = cloud_lane_backups.user_id and c.machine_key = cloud_lane_backups.machine_key and c.deleted_at is null)
+      and not exists (select 1 from cloud_computers c where c.user_id = cloud_lane_backups.user_id and c.machine_key = cloud_lane_backups.machine_key and c.deleted_at is null and c.mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_lanes_without_computer l where l.user_id = cloud_lane_backups.user_id and l.former_machine_key = cloud_lane_backups.machine_key and l.lane_id <> ?)`,
     binds: [JSON.stringify(machineKeys), IGNORED_FILES_ID_PREFIX.length, IGNORED_FILES_ID_PREFIX, laneId],
   });

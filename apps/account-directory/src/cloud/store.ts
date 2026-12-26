@@ -1414,7 +1414,7 @@ export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
 /**
  * A wake's side of the delete claim (`claimSavedDelete`, the idle cleanup's
  * `claimDelete`): one conditional write, read fresh in D1, that holds only
- * while no delete claims the row, and that clears the backups it rested with,
+ * while no delete claims the row or is owed, and that clears the backups it rested with,
  * which every delete claim needs. Of a wake and a delete claim at once,
  * exactly one write passes: a claim first refuses the wake here, and a wake
  * first makes the claim fail. It clears the report too, as a wake's status
@@ -1428,7 +1428,7 @@ export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
 export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: number): Promise<boolean> {
   const taken = await env.DB.prepare(`
     update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null
-    where instance_id = ? and deleted_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
+    where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
   `).bind(instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
   return (taken.meta?.changes ?? 0) === 1;
 }
