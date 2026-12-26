@@ -61,6 +61,7 @@ const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage
 const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
 const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
+const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
 const ComposioAppPage = React.lazy(() => import("./integrations/ComposioAppPage").then((m) => ({ default: m.ComposioAppPage })));
 const VendorMcpAppPageById = React.lazy(() => import("./integrations/VendorMcpAppPage").then((m) => ({ default: m.VendorMcpAppPageById })));
@@ -70,7 +71,7 @@ const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltIn
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
 import { PROVIDER_COMPUTER_PARAM, openProviderOn, useProvidersPlace } from "./SettingsMachineScope";
-import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
+import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
   SETTINGS_TAB_IDS,
@@ -332,6 +333,8 @@ function IntegrationsTabContent({
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
+  const accountPage = useAccountProjectPage(!standalone);
+  const connectionsPage = copy.page ?? accountPage;
   const composio = useComposioConnections();
   const scopes = useIntegrationScopes();
   const macApps = useAllMacApps(scopes.machines);
@@ -417,8 +420,8 @@ function IntegrationsTabContent({
   return (
     <SettingsColumn wide>
       <IntegrationsHome
-        pin={copy.page?.pin ?? null}
-        machineOnline={standalone || Boolean(copy.page?.online)}
+        pin={connectionsPage?.pin ?? null}
+        machineOnline={standalone || Boolean(connectionsPage?.online)}
         integrations={standalone ? ["github"] : undefined}
         composio={composio}
         macApps={macApps}
@@ -653,12 +656,24 @@ export function TabContent({
 /**
  * Settings › Project: the page names the computer whose copy it reads and
  * offers the other online copies. Every section reads the copy's pin. With no
- * copy online the page says so and calls nothing.
+ * copy online the page says so, calls no computer, and keeps the rows that the
+ * account holds.
  */
 function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
   const copy = useProjectCopyPage(settingsCopyScope(tab));
+  const accountPage = useAccountProjectPage(tab === "location" && !copy.page);
   if (!copy.page) {
-    return <SettingsColumn wide><NoProjectCopyNotice /></SettingsColumn>;
+    if (tab !== "location") return <SettingsColumn wide><NoProjectCopyNotice /></SettingsColumn>;
+    return (
+      <SettingsColumn wide>
+        <div className="ade-settings-stack">
+          <NoProjectCopyNotice what="The project's checks, folder and files" />
+          <WebSettingsSection entryIds={["location.project-name", "location.copies"]}>
+            <LocationAccountRows page={accountPage} />
+          </WebSettingsSection>
+        </div>
+      </SettingsColumn>
+    );
   }
   return (
     <ProjectCopyScopeProvider page={copy.page}>

@@ -475,7 +475,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getSession",
     ],
     write: [
-      "startSession",
+      "cancelSession", "startSession",
     ],
   },
   linear_agent: {
@@ -1141,6 +1141,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "account_vault.pendingKeys",
   "passwords.sync",
   "passwords.recordUse",
+  "linear_oauth.cancelSession",
   "linear_issue_tracker.fetchIssuesByIds",
   "linear_issue_tracker.updateViewPreferences",
   "linear_issue_tracker.markNotification",

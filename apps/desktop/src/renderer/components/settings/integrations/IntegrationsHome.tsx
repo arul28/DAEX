@@ -21,6 +21,7 @@ import {
   Plus,
 } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../../shared/types";
+import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
 import { captureError } from "../../../../shared/sentry/capture";
 import { isUnsupportedRemoteCommandError } from "../../../webclient/adapter/infra/commandCaller";
@@ -95,6 +96,8 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
     return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
   }
   if (id === "github") {
+    // GitHub sign-ins are each computer's own; the account can't answer for one.
+    if (isAdeCloudBinding(pin)) return OFFLINE;
     const status = await window.ade.github.getStatus(undefined, pin);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
     if (status.connected) {

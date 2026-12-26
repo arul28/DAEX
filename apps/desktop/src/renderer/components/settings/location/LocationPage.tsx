@@ -3,7 +3,9 @@ import { ArrowClockwise, CheckCircle, Robot } from "@phosphor-icons/react";
 import { SettingsLead, SettingsMore, SettingsMoreRow } from "../primitives";
 import { SkyWindow } from "../art/SettingsSky";
 import { ProjectHealthArt, type ProjectHealthArtState } from "../art/ProjectHealthArt";
+import { ProjectCopyScopeProvider } from "../ProjectCopyScope";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
+import type { SettingsMachinePage } from "../SettingsMachinesNav";
 import { ProjectLocationSection } from "../ProjectLocationSection";
 import { ProjectNameSection } from "../ProjectNameSection";
 import { ProjectSection } from "../ProjectSection";
@@ -197,6 +199,20 @@ export function LocationPage() {
           ) : null}
         </SettingsMore>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * The rows of this page that need no computer: the project's name, saved to
+ * the account through `page` (null when the account can't hold it), and the
+ * list of its copies.
+ */
+export function LocationAccountRows({ page }: { page: SettingsMachinePage | null }) {
+  return (
+    <div className="ade-settings-stack">
+      {page ? <ProjectCopyScopeProvider page={page}><ProjectNameSection /></ProjectCopyScopeProvider> : null}
+      <ProjectCopiesSection />
     </div>
   );
 }

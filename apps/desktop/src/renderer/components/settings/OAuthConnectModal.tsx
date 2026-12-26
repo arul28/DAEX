@@ -5,7 +5,7 @@ import type {
   OpenCodeOAuthStartResult,
   OpenCodeOAuthStatusEvent,
 } from "../../../shared/types/config";
-import { isAllowedOpenCodeOAuthUrl } from "../../../shared/opencodeOAuth";
+import { isAllowedOpenCodeOAuthUrl, openCodeOAuthUrlReturnsToLocalhost } from "../../../shared/opencodeOAuth";
 import { openExternalUrl, openUrlInAdeBrowser } from "../../lib/openExternal";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -22,6 +22,7 @@ import {
   useEnterOpensSignInPage,
 } from "./providers/signInSheetParts";
 import { useActiveSignInLock } from "./providers/signInTransport";
+import { useOpenCodeHostSignIn } from "./providers/opencode/openCodeHostSignIn";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 
@@ -150,10 +151,16 @@ export function OAuthConnectModal({
     () => methods.map((method, index) => ({ method, index })).filter((entry) => entry.method.type === "oauth"),
     [methods],
   );
-  const [methodIndex, setMethodIndex] = useState(() =>
-    oauthMethods.find((entry) => entry.index === initialMethodIndex)?.index ?? oauthMethods[0]?.index ?? 0,
-  );
+  const hostSignIn = useOpenCodeHostSignIn(providerId, methods);
+  const [methodIndex, setMethodIndex] = useState(() => {
+    const usable = oauthMethods.filter((entry) => !hostSignIn.isBlocked(entry.method));
+    return usable.find((entry) => entry.index === initialMethodIndex)?.index
+      ?? usable[0]?.index
+      ?? oauthMethods[0]?.index
+      ?? 0;
+  });
   const method = methods[methodIndex];
+  const blocked = method !== undefined && hostSignIn.isBlocked(method);
   const prompts = method?.prompts ?? [];
 
   const [inputs, setInputs] = useState<Record<string, string>>(() => buildPromptDefaults(prompts));
@@ -203,6 +210,8 @@ export function OAuthConnectModal({
     const unsubscribe = window.ade.ai.onOpencodeOAuthStatus((event: OpenCodeOAuthStatusEvent) => {
       if (event.providerId !== providerId) return;
       if (event.state !== "pending") flowActiveRef.current = false;
+      // This dialog cancelled it, and already shows why.
+      if (event.state === "cancelled" && cancelRequestedRef.current) return;
       if (event.state === "connected") {
         onConnectedRef.current();
         onCloseRef.current();
@@ -245,9 +254,19 @@ export function OAuthConnectModal({
         void window.ade.ai.opencodeOAuthCancel({ providerId }, pin).catch(() => undefined);
         return;
       }
-      if (result.url && !isAllowedOpenCodeOAuthUrl(result.url)) {
-        await window.ade.ai.opencodeOAuthCancel({ providerId }, pin).catch(() => undefined);
-        throw new Error("OpenCode returned an unsafe OAuth URL.");
+      const refusal = !result.url
+        ? null
+        : !isAllowedOpenCodeOAuthUrl(result.url)
+          ? "OpenCode returned an unsafe OAuth URL."
+          : hostSignIn.browserOn && openCodeOAuthUrlReturnsToLocalhost(result.url)
+            ? `This sign-in needs a browser on ${hostSignIn.browserOn}. Use another method, or sign in there.`
+            : null;
+      if (refusal) {
+        cancelRequestedRef.current = true;
+        void window.ade.ai.opencodeOAuthCancel({ providerId }, pin).catch(() => undefined);
+        setPhase("error");
+        setErrorMessage(refusal);
+        return;
       }
       if (result.url) {
         applyOpenTarget(result.url, openTarget, (url) => {
@@ -322,7 +341,7 @@ export function OAuthConnectModal({
           {
             label: phase === "starting" ? "Starting…" : "Connect",
             onClick: () => void startFlow(),
-            disabled: phase === "starting",
+            disabled: phase === "starting" || blocked,
             variant: "solid",
           },
         ]
@@ -384,12 +403,22 @@ export function OAuthConnectModal({
                 style={fieldStyle}
               >
                 {oauthMethods.map((entry) => (
-                  <option key={entry.index} value={entry.index}>
-                    {entry.method.label}
+                  <option
+                    key={entry.index}
+                    value={entry.index}
+                    disabled={hostSignIn.isBlocked(entry.method) && entry.index !== methodIndex}
+                  >
+                    {hostSignIn.isBlocked(entry.method)
+                      ? `${entry.method.label} — needs a browser on ${hostSignIn.browserOn}`
+                      : entry.method.label}
                   </option>
                 ))}
               </select>
             </label>
+          ) : null}
+
+          {blocked ? (
+            <div style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.warning, lineHeight: 1.5 }}>{hostSignIn.reason}</div>
           ) : null}
 
           {visiblePrompts.map((prompt) =>

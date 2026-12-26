@@ -3,6 +3,7 @@ import type { FixedAnchor } from "../../hooks/useClampedFixedPosition";
 import type { RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { ACCOUNT_PROJECT_ID_PATTERN } from "../../../shared/accountProject";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { activeMachineForGroup, type ProjectTabGroup } from "../app/projectTabGrouping";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
@@ -121,7 +122,8 @@ export function useProjectCopiesMenu(args: {
    */
   const startCopyForRepo = useCallback(
     (repoKey: string, displayName: string, machine: CopyMachine, onReady?: Parameters<typeof startCopyJob>[1]) => {
-      const name = repoKey.split("/").pop() ?? displayName;
+      // The last part of a DAEX-hosted address is an opaque id, not a name.
+      const name = isDaexHostedRemote(repoKey) ? displayName : repoKey.split("/").pop() ?? displayName;
       startCopyJob(
         {
           repoKey,

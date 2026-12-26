@@ -384,6 +384,7 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.remoteRuntimeOpenProject:
     case IPC.remoteRuntimeListActionRegistry:
     case IPC.remoteRuntimeEnsurePortForward:
+    case IPC.remoteRuntimeStartLinearSignIn:
       return REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS;
     // Short `sync.*` and `modelPicker.*` calls. The call has its own deadline
     // (REMOTE_RUNTIME_SYNC_DEADLINE_MS) that names the method and the step,
@@ -418,6 +419,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // A wake (and a Mac's start), then every lane's commit and push on the computer.
     case IPC.cloudPushAllWork:
       return CLOUD_WOKEN_PUSH_WORK_MS;
+    // The vault here (8 s each), then two account syncs of up to 25 s.
+    case IPC.adeCloudProjectConnection:
+      return 90_000;
     case IPC.cloudListMachines:
       return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
     case IPC.cloudSavedChatsList:

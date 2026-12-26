@@ -803,12 +803,21 @@ check" row; a project row can be ignored per folder
 **Other machines** are reached from Your computers or from a provider's accounts. A
 machine's page reads and writes through its pin; a row only that machine can
 change shows its value and "Change on that machine". GitHub and Linear calls
-carry the page's pin; browser steps open on this computer, and Linear browser
-sign-in is not offered for another machine (its callback cannot reach it).
+carry the page's pin and browser steps open on this computer. The desktop app
+forwards Linear's sign-in callback to that machine
+([linear-integration](../linear-integration/README.md#gotchas)).
 
 **Project pages** read from the project's machine. Deleted & Archived reads
 every online copy at once (not an asleep DAEX Cloud computer) and acts on each
 row's own pin. A machine change clears the previous machine's data first.
+
+With no copy online (`ProjectCopyScope.tsx`; DAEX Cloud is not a copy):
+
+- **Location** keeps the project name and the copies list. The other project
+  pages show only "No computer with this project is online".
+- **Integrations** uses the signed-in account on desktop
+  ([linear-integration](../linear-integration/README.md#connect-and-disconnect)).
+  With copies online it uses this computer's copy first, not a saved pick.
 
 ### Settings with no project
 

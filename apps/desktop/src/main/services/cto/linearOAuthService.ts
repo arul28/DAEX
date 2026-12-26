@@ -9,16 +9,18 @@ import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
 import type { LinearCredentialService } from "./linearCredentialService";
 import { createPkcePair } from "../shared/utils";
+import {
+  isAddressInUseError,
+  LINEAR_OAUTH_CALLBACK_HOST,
+  LINEAR_OAUTH_CALLBACK_PATH,
+  LINEAR_OAUTH_CALLBACK_PORT,
+  LINEAR_OAUTH_SESSION_TTL_MS,
+  listenOnLinearCallbackPort,
+} from "./linearOAuthCallbackPort";
 import { BRAND } from "../../../shared/brand";
 
 const LINEAR_AUTHORIZE_URL = "https://linear.app/oauth/authorize";
 const LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token";
-const CALLBACK_PATH = "/oauth/callback";
-const OAUTH_HOST = "127.0.0.1";
-const OAUTH_PORT = 19836;
-const CALLBACK_PORT_WAIT_MS = 500;
-const CALLBACK_PORT_RETRY_MS = 25;
-const LOOPBACK_SESSION_TTL_MS = 10 * 60 * 1000;
 const EXTERNAL_SESSION_TTL_MS = 5 * 60 * 1000;
 
 export const LINEAR_MOBILE_OAUTH_REDIRECT_URI =
@@ -49,6 +51,8 @@ type LinearOAuthSessionState = {
   status: CtoGetLinearOAuthSessionResult["status"];
   error: string | null;
   callbackClaimed: boolean;
+  /** Linear gave the token and it is being saved: too late to cancel. */
+  saving: boolean;
   server: http.Server;
   abortController: AbortController;
   closePromise: Promise<void> | null;
@@ -75,17 +79,9 @@ export type LinearExternalOAuthCompleteResult =
   | { ok: true }
   | { ok: false; message: string };
 
-function isAddressInUseError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  if ("code" in error && error.code === "EADDRINUSE") return true;
-  return error instanceof Error && (
-    error.message.includes("EADDRINUSE") || error.message.includes("address already in use")
-  );
-}
-
 function createOAuthPortInUseError(): Error {
   const error = new Error(
-    `Linear OAuth cannot start because callback port ${OAUTH_PORT} is already in use on ${OAUTH_HOST}. ` +
+    `Linear OAuth cannot start because callback port ${LINEAR_OAUTH_CALLBACK_PORT} is already in use on ${LINEAR_OAUTH_CALLBACK_HOST}. ` +
     `Stop the other ${BRAND.NAME} process or local app using that port, then try Sign in with Linear again.`,
   ) as Error & { code?: string };
   error.code = "EADDRINUSE";
@@ -100,51 +96,6 @@ function closeServerAndWait(server: http.Server): Promise<void> {
       resolve();
     }
   });
-}
-
-function listenOnce(server: http.Server): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const cleanup = () => {
-      server.off("listening", onListening);
-      server.off("error", onError);
-      server.off("close", onClose);
-    };
-    const onListening = () => {
-      cleanup();
-      resolve();
-    };
-    const onError = (error: Error) => {
-      cleanup();
-      reject(error);
-    };
-    const onClose = () => {
-      cleanup();
-      reject(new Error("Linear OAuth callback server closed before it started."));
-    };
-    server.once("error", onError);
-    server.once("close", onClose);
-    // Not `listen`'s callback: a try that fails would leave it on the server for the next try.
-    server.once("listening", onListening);
-    server.listen(OAUTH_PORT, OAUTH_HOST);
-  });
-}
-
-/**
- * Listens on the fixed callback port. The system can hold the port for a moment
- * after the last sign-in's listener closed, so a port in use is asked for again
- * for a short time before it counts as another app's.
- */
-async function listenOnCallbackPort(server: http.Server, stopped: () => boolean): Promise<void> {
-  const deadline = Date.now() + CALLBACK_PORT_WAIT_MS;
-  for (;;) {
-    try {
-      return await listenOnce(server);
-    } catch (error) {
-      if (!isAddressInUseError(error) || Date.now() >= deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, CALLBACK_PORT_RETRY_MS));
-      if (stopped()) throw error;
-    }
-  }
 }
 
 function writeResponse(
@@ -180,7 +131,9 @@ function writeResponse(
 }
 
 export function createLinearOAuthService(args: {
-  credentials: LinearCredentialService;
+  credentials: Pick<LinearCredentialService, "getOAuthClientCredentials" | "getOAuthClientSource"> & {
+    setOAuthToken(...token: Parameters<LinearCredentialService["setOAuthToken"]>): void | Promise<void>;
+  };
   logger?: Logger | null;
   fetchImpl?: typeof fetch;
 }) {
@@ -287,13 +240,13 @@ export function createLinearOAuthService(args: {
   const pruneExpiredSessions = () => {
     const now = Date.now();
     for (const session of sessions.values()) {
-      if (session.status === "pending" && now - session.createdAt > LOOPBACK_SESSION_TTL_MS) {
+      if (session.status === "pending" && now - session.createdAt > LINEAR_OAUTH_SESSION_TTL_MS) {
         void finalizeSession(session, {
           status: "expired",
           error: "Linear OAuth session expired before the callback completed.",
         });
       }
-      if (session.status !== "pending" && now - session.createdAt > LOOPBACK_SESSION_TTL_MS * 2) {
+      if (session.status !== "pending" && now - session.createdAt > LINEAR_OAUTH_SESSION_TTL_MS * 2) {
         sessions.delete(session.id);
       }
     }
@@ -349,7 +302,7 @@ export function createLinearOAuthService(args: {
   };
 
   const exchangeCode = async (
-    session: Pick<LinearOAuthSessionState, "redirectUri" | "codeVerifier"> & { purpose?: LinearOAuthPurpose },
+    session: Pick<LinearOAuthSessionState, "redirectUri" | "codeVerifier"> & { purpose?: LinearOAuthPurpose; saving?: boolean },
     code: string,
     signal?: AbortSignal,
   ): Promise<void> => {
@@ -409,11 +362,13 @@ export function createLinearOAuthService(args: {
     };
     if (session.purpose === "agent-install") {
       if (!agentTokenHandler) throw new Error(`The ${BRAND.NAME} agent cannot be installed from this runtime.`);
+      session.saving = true;
       await agentTokenHandler(token);
       return;
     }
     // The code exchange with this client went through: the grant is proven to be its.
-    args.credentials.setOAuthToken({ ...token, clientId: oauthClient.clientId });
+    session.saving = true;
+    await args.credentials.setOAuthToken({ ...token, clientId: oauthClient.clientId });
     markFeatureFound("issues");
   };
 
@@ -459,7 +414,7 @@ export function createLinearOAuthService(args: {
       }
 
       try {
-        const requestUrl = new URL(req.url ?? CALLBACK_PATH, session.redirectUri);
+        const requestUrl = new URL(req.url ?? LINEAR_OAUTH_CALLBACK_PATH, session.redirectUri);
         const returnedState = requestUrl.searchParams.get("state");
         const code = requestUrl.searchParams.get("code");
         const error = requestUrl.searchParams.get("error");
@@ -558,7 +513,7 @@ export function createLinearOAuthService(args: {
     startingServer = server;
 
     try {
-      await listenOnCallbackPort(server, () => disposed);
+      await listenOnLinearCallbackPort(server, () => disposed);
     } catch (error) {
       if (startingServer === server) startingServer = null;
       try {
@@ -571,8 +526,8 @@ export function createLinearOAuthService(args: {
 
       if (isAddressInUseError(error)) {
         args.logger?.warn("linear_sync.oauth_callback_port_in_use", {
-          host: OAUTH_HOST,
-          port: OAUTH_PORT,
+          host: LINEAR_OAUTH_CALLBACK_HOST,
+          port: LINEAR_OAUTH_CALLBACK_PORT,
           error: error instanceof Error ? error.message : String(error),
         });
         throw createOAuthPortInUseError();
@@ -593,7 +548,7 @@ export function createLinearOAuthService(args: {
       throw new Error("Failed to allocate a loopback port for Linear OAuth.");
     }
 
-    const redirectUri = `http://127.0.0.1:${address.port}${CALLBACK_PATH}`;
+    const redirectUri = `http://127.0.0.1:${address.port}${LINEAR_OAUTH_CALLBACK_PATH}`;
     const authUrl = buildAuthorizeUrl({
       clientId: oauthClient.clientId,
       redirectUri,
@@ -613,6 +568,7 @@ export function createLinearOAuthService(args: {
       status: "pending",
       error: null,
       callbackClaimed: false,
+      saving: false,
       server,
       abortController: new AbortController(),
       closePromise: null,
@@ -660,6 +616,21 @@ export function createLinearOAuthService(args: {
       status: session.status,
       error: session.error,
     };
+  };
+
+  /**
+   * Stops a sign-in that waits for the browser. Its port is free again, a late
+   * approval reaches nothing, and a code exchange that runs is aborted before
+   * it saves. A session whose token is already being saved keeps its own end,
+   * so the answer is the session as it is after the call.
+   */
+  const cancelSession = async (sessionId: string): Promise<CtoGetLinearOAuthSessionResult> => {
+    pruneExpiredSessions();
+    const session = sessions.get(sessionId);
+    if (session?.status === "pending" && !session.saving) {
+      await finalizeSession(session, { status: "expired", error: "The Linear sign-in was cancelled." });
+    }
+    return getSession(sessionId);
   };
 
   const startExternalSession = async (input: {
@@ -751,6 +722,7 @@ export function createLinearOAuthService(args: {
       agentTokenHandler = handler;
     },
     getSession,
+    cancelSession,
     startExternalSession,
     completeExternalSession,
     dispose(): Promise<void> {

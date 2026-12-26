@@ -1189,11 +1189,12 @@ the name.
 `daex integrations connect <provider> --reason "…"`
 (`integration_connect.request`) for GitHub, Linear, Jira or App Store Connect
 ([app-store-connect.md](../onboarding-and-settings/app-store-connect.md)). Methods in
-`shared/integrationConnect.ts`; browser sign-in only when the chat's machine is
-the computer in front of the person. Keys are verified with the provider first
-(`integrationConnectAdapters.ts`) and saved in `beforeAccept`
-(`requestIntegrationConnect`). User-only. `daex integrations status` lists
-connections, never credentials.
+`shared/integrationConnect.ts`; browser sign-in in the desktop app, also for a
+chat on another computer, and never in DAEX Web. Apple ID and local asc login
+only when the chat runs on the computer in front of the person. Keys are verified
+with the provider first (`integrationConnectAdapters.ts`) and saved in
+`beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
+status` lists connections, never credentials.
 
 ### Approval vs question
 

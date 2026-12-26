@@ -20,12 +20,14 @@ import {
   type IntegrationFact,
 } from "./integrations/IntegrationChrome";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
+import { NEEDS_PROJECT_COMPUTER } from "./ProjectCopyScope";
 import { useActiveProjectRoot } from "../../state/appStore";
 import { Banner } from "../ui/notice";
 import { AccountSettingNotices } from "./AccountSettingNotices";
 import "./IntegrationsSettings.css";
 import { saveProjectLocalConfig } from "../../lib/projectLocalConfig";
 import { requirePin } from "../../state/repositoryScope";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 
 const JIRA_API_TOKENS_URL = "https://id.atlassian.com/manage-profile/security/api-tokens";
@@ -37,6 +39,9 @@ export function JiraSection() {
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
+  // No copy is online: the account has the connection, but the project list
+  // and this repository's choice are read on a computer.
+  const noComputer = isAdeCloudBinding(pin);
   const projectRoot = useActiveProjectRoot();
   const issueTopBar = useIssueTopBarPreferences();
   const [connection, setConnection] = useState<JiraConnectionStatus | null>(null);
@@ -94,18 +99,18 @@ export function JiraSection() {
 
   useEffect(() => {
     void loadStatus();
-    void loadProjectBinding();
+    if (!noComputer) void loadProjectBinding();
     // The settings scope keeps the binding identity stable by key. The ref
     // supplies the current object to each call without restarting on rebuilds.
-  }, [loadProjectBinding, loadStatus, pinKey]);
+  }, [loadProjectBinding, loadStatus, noComputer, pinKey]);
 
   useEffect(() => {
-    if (!connection?.connected) {
+    if (!connection?.connected || noComputer) {
       setProjects([]);
       return;
     }
     void loadProjects();
-  }, [connection?.connected, loadProjects, pinKey]);
+  }, [connection?.connected, loadProjects, noComputer, pinKey]);
 
   const handleConnect = async () => {
     if (busy) return;
@@ -183,7 +188,7 @@ export function JiraSection() {
   const facts: IntegrationFact[] = connected
     ? [
         { label: "Site", value: siteHost || "—", mono: true },
-        { label: "Projects here", value: projectKeys.length ? projectKeys.join(", ") : "None chosen", mono: projectKeys.length > 0 },
+        ...(noComputer ? [] : [{ label: "Projects here", value: projectKeys.length ? projectKeys.join(", ") : "None chosen", mono: projectKeys.length > 0 }]),
         ...[credentialStorageFact(connection?.credentialStorage)].filter((fact): fact is IntegrationFact => fact != null),
       ]
     : [];
@@ -209,6 +214,8 @@ export function JiraSection() {
     >
       {!connected ? (
         <p className="ade-ig-note">Connect Jira first. Your projects appear here to choose from.</p>
+      ) : noComputer ? (
+        <p className="ade-ig-note">{NEEDS_PROJECT_COMPUTER}</p>
       ) : projectLoading ? (
         <p className="ade-ig-note"><CircleNotch size={12} className="animate-spin" /> Loading projects…</p>
       ) : projects.length === 0 ? (
@@ -234,7 +241,7 @@ export function JiraSection() {
           })}
         </div>
       )}
-      {connected ? (
+      {connected && !noComputer ? (
         <p className="ade-ig-note ade-ig-foot">
           {projectBusy
             ? <><CircleNotch size={12} className="animate-spin" /> Saving…</>
@@ -244,7 +251,7 @@ export function JiraSection() {
         </p>
       ) : null}
       <AccountSettingNotices
-        pin={pin}
+        pin={noComputer ? null : pin}
         keys={JIRA_ACCOUNT_KEYS}
         onResolved={() => {
           // The applied value changes the bindings, as a save here does.
@@ -263,7 +270,8 @@ export function JiraSection() {
         status={status}
         account={connected ? {
           avatar: account?.avatarUrl ? <img src={account.avatarUrl} alt="" /> : (account?.displayName?.charAt(0).toUpperCase() ?? <JiraMark size={16} />),
-          title: account?.displayName ?? connection?.email ?? email,
+          // The account server's read names only the site.
+          title: account?.displayName ?? (connection?.email || email || siteHost),
           detail: connection?.email ?? email,
         } : null}
         facts={facts}
@@ -288,7 +296,7 @@ export function JiraSection() {
             anchor="jira-connection"
             icon={<JiraMark size={15} />}
             title="Connect Jira Cloud"
-            hint="Sign in with your Atlassian email and an API token. The token stays in this computer's encrypted credential store."
+            hint="Sign in with your Atlassian email and an API token. The token is stored encrypted and never shown to agents."
             actions={loading ? <CircleNotch size={14} className="animate-spin" /> : null}
           >
             <ol className="ade-ig-steps">

@@ -2,7 +2,10 @@
  * The account vault items ADE Cloud keeps, and the part of the vault a brain
  * opens with no project (`accountVault.call`): desktop main's ADE Cloud code in
  * a window with no project on this computer (registerCloudIpc.ts). Any other
- * item, apart from MCP server credentials, still needs a project's `account_vault`.
+ * item still needs a project's `account_vault`, apart from MCP server
+ * credentials and the Linear and Jira connections of a repository, which
+ * Settings changes with no copy of the project here
+ * (`integrations/accountProjectConnections.ts`).
  *
  * ADE Cloud items use scope `all` and kind `integration`.
  */
@@ -12,6 +15,7 @@ import { CLOUD_SIGN_INS, cloudSignInVaultKey } from "../../../shared/cloudSignIn
 import { CLOUD_VAULT_KIND } from "./cloudAccess";
 import { CLOUD_ALWAYS_ALLOW_VAULT_KEY } from "./cloudAlwaysAllow";
 import { BRAND } from "../../../shared/brand";
+import { isSharedRepositoryKey } from "../account/integrationCredentialStorage";
 
 /** What desktop main writes itself: the always-allow rules. */
 const DESKTOP_ITEMS: ReadonlySet<string> = new Set([
@@ -35,12 +39,17 @@ function isMcpRegistryItem(scope: unknown, kind: unknown, key: unknown): boolean
       || ((field === "env" || field === "header") && isValidMcpFieldName(name ?? "")));
 }
 
+function isProjectConnection(scope: unknown, kind: unknown, key: unknown): boolean {
+  return kind === CLOUD_VAULT_KIND && (key === "linear" || key === "jira")
+    && typeof scope === "string" && isSharedRepositoryKey(scope);
+}
+
 /** The projectless desktop vault, limited to the settings surfaces that use it. */
 export function desktopMachineVaultService(service: Record<string, unknown> | null): Record<string, unknown> | null {
   if (!service) return null;
   const only = (action: "get" | "set" | "remove") => (...args: unknown[]): unknown => {
-    if (!allows(action, args) && !isMcpRegistryItem(args[0], args[1], args[2])) {
-      throw new Error(`With no project, account_vault.${action} reaches only the ${BRAND.CLOUD_NAME} items Settings uses and MCP server credentials.`);
+    if (!allows(action, args) && !isMcpRegistryItem(args[0], args[1], args[2]) && !isProjectConnection(args[0], args[1], args[2])) {
+      throw new Error(`With no project, account_vault.${action} reaches only the ${BRAND.CLOUD_NAME} items Settings uses, MCP server credentials, and a repository's Linear and Jira connections.`);
     }
     return (service[action] as (...callArgs: unknown[]) => unknown)(...args);
   };
@@ -64,9 +73,11 @@ export function desktopMachineVaultService(service: Record<string, unknown> | nu
       return (service.setWhere as (...callArgs: unknown[]) => unknown)(items, change);
     },
     list: (scope?: unknown) => {
-      if (scope !== ACCOUNT_SCOPE_ALL) throw new Error("Choose the account scope to list MCP server credentials.");
+      if (typeof scope !== "string" || (scope !== ACCOUNT_SCOPE_ALL && !isSharedRepositoryKey(scope))) {
+        throw new Error("Choose the account scope to list MCP server credentials, or a repository to list its connections.");
+      }
       const list = service.list as (scope: string) => Array<{ scope: string; kind: string; key: string }>;
-      return list(scope).filter((item) => isMcpRegistryItem(item.scope, item.kind, item.key));
+      return list(scope).filter((item) => isMcpRegistryItem(item.scope, item.kind, item.key) || isProjectConnection(item.scope, item.kind, item.key));
     },
   };
 }

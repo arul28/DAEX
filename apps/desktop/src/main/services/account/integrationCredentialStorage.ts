@@ -13,7 +13,9 @@ import type { IntegrationCredentialStorage } from "../../../shared/types/integra
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BRAND } from "../../../shared/brand";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
-import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { parseCodeHostRemote } from "../../../shared/codeHost";
+import { accountProjectAtOlderAddress } from "../projects/repoProjectResolver";
 
 export type { IntegrationCredentialStorage };
 
@@ -31,6 +33,41 @@ export function projectCredentialAccountKeys(projectRoot: string, accountUserId:
     own = null;
   }
   return own ? repositoryKeysOnThisComputer(own, accountUserId) : null;
+}
+
+/** An address that names one repository on every computer and on the account server: on GitHub, or hosted by DAEX. */
+export function isSharedRepositoryKey(key: string): boolean {
+  const host = parseCodeHostRemote(key);
+  return host?.repoKey === key && (host.kind === "github" || host.kind === "github_enterprise" || host.kind === "daex");
+}
+
+/** Where the connections of an account project sync, for a computer that may have no copy of it. */
+export type AccountProjectCredentialKeys = {
+  accountUserId: string;
+  /** Every address this computer proved, the current one first: saved to, read from and removed at. */
+  proved: readonly string[];
+  /** The project's other addresses on the account's list: never read, written or removed here. */
+  unproved: readonly string[];
+};
+
+/**
+ * `projectCredentialAccountKeys` with no folder: the project comes from the
+ * signed-in account's own list, by its id (`ap_…`) or its address
+ * (`repo:<host>/<path>`). Null when the list has no such project, or when its
+ * address names no repository that the account shares: a project on one
+ * computer only, or an address that another repository has now.
+ */
+export function accountProjectCredentialKeys(project: string, accountUserId: string | null): AccountProjectCredentialKeys | null {
+  const rows = accountProjectsOnThisComputer(accountUserId)?.filter((row) => row.mergedInto === null && row.removedAt === null);
+  if (!accountUserId || !rows) return null;
+  const given = project.startsWith("repo:") ? parseCodeHostRemote(project) : null;
+  const row = rows.find((entry) => entry.id === project)
+    ?? rows.find((entry) => entry.repoKey === given?.repoKey && entry.aliases.includes(entry.repoKey))
+    ?? accountProjectAtOlderAddress(rows, given);
+  // A project keeps its address after GitHub gave that one to another repository, but no longer lists it.
+  if (!row || !row.aliases.includes(row.repoKey) || !isSharedRepositoryKey(row.repoKey)) return null;
+  const proved = repositoryKeysOnThisComputer(row.repoKey, accountUserId).read;
+  return { accountUserId, proved, unproved: row.aliases.filter((alias) => !proved.includes(alias)) };
 }
 
 export function describeIntegrationCredentialStorage(args: {

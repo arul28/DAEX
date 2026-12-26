@@ -221,6 +221,15 @@ export function useOnlineCopyPins(active = true): readonly MachineAddress[] {
 }
 
 /**
+ * This computer's copy of the open project, for a setting that only matters
+ * where this desktop runs (how it opens links). Null when this computer has
+ * no copy online, and always in the hosted web client.
+ */
+export function useThisComputerCopyPin(active = true): OpenProjectBinding | null {
+  return useOnlineCopyPins(active).find((pin) => pin.kind === "local") ?? null;
+}
+
+/**
  * The name of a copy's machine: the copy list's name when the list has it,
  * else the name its pin carries.
  */
@@ -267,9 +276,9 @@ function writeCopyPick(slot: string, key: string | null): void {
 }
 
 export type CopyPick = {
-  /** The online copies the picker offers. */
+  /** The online copies the picker offers. DAEX Cloud is never one: it holds no copy. */
   pins: readonly MachineAddress[];
-  /** The picked copy while it is online, else the tab's copy, else the first online copy. Null when none is online. */
+  /** The picked copy while it is online, else the default copy. Null when none is online. */
   pin: MachineAddress | null;
   /** Pick a copy by its address key; null goes back to the default. */
   pick: (key: string | null) => void;
@@ -279,10 +288,17 @@ export type CopyPick = {
  * One copy picked on a page, remembered per client for each repository and
  * page (`scope`, e.g. "settings.projectConfig"). The default is the tab's
  * copy, which is where the page read before it had a picker.
+ *
+ * `preferThisComputer` is for a page with no picker: this computer's copy, else
+ * the default. A pick saved when the page had a picker does not count there.
  */
-export function useCopyPick(scope: string, active = true): CopyPick {
+export function useCopyPick(scope: string, active = true, preferThisComputer = false): CopyPick {
   const tab = useActiveRepositoryTab();
-  const pins = useOnlineCopyPins(active);
+  const onlinePins = useOnlineCopyPins(active);
+  const pins = useMemo(
+    () => (onlinePins.some(isAdeCloudBinding) ? onlinePins.filter((pin) => !isAdeCloudBinding(pin)) : onlinePins),
+    [onlinePins],
+  );
   const slot = tab ? `${tab.id}\n${scope}` : null;
   const [picked, setPicked] = useState<string | null>(() => (slot ? readCopyPick(slot) : null));
   const [readSlot, setReadSlot] = useState(slot);
@@ -290,7 +306,10 @@ export function useCopyPick(scope: string, active = true): CopyPick {
     setReadSlot(slot);
     setPicked(slot ? readCopyPick(slot) : null);
   }
-  const pickedPin = useStableBinding(pins.find((candidate) => candidate.key === picked) ?? pins[0] ?? null);
+  const preferred = preferThisComputer
+    ? pins.find((candidate) => candidate.kind === "local")
+    : pins.find((candidate) => candidate.key === picked);
+  const pickedPin = useStableBinding(preferred ?? pins[0] ?? null);
   return useMemo(() => ({
     pins,
     pin: pickedPin,

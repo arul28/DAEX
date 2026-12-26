@@ -7,7 +7,8 @@
  *   computer scopes the local CLI/PAT controls underneath to that computer.
  * - **Linear & Jira**: Explicitly project-scoped ("For <Project> · Synced
  *   across your computers"), automatically picking this computer's copy or the
- *   first online copy without forcing a machine switcher on the user.
+ *   first online copy without forcing a machine switcher on the user. With no
+ *   copy online the connection still works, in the account (`useAccountProjectPage`).
  */
 
 import React, { useEffect, useMemo, useState } from "react";
@@ -26,7 +27,7 @@ import { GitHubIntegrationSection } from "../GitHubIntegrationSection";
 import type { IntegrationTone } from "./IntegrationChrome";
 import { LinearIntegrationSection } from "../LinearIntegrationSection";
 import { JiraSection } from "../JiraSection";
-import { ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "../ProjectCopyScope";
+import { ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "../ProjectCopyScope";
 import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
 import { settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
@@ -238,6 +239,9 @@ export function UnifiedProjectTrackerPage({
   const label = kind === "linear" ? "Linear" : "Jira";
   const { name: projectName } = useCurrentProject();
   const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
+  // The web client has no account vault of its own, so it can't change a connection here.
+  const accountPage = useAccountProjectPage(!standalone && !isWebClientMode());
+  const page = copy.page ?? accountPage;
 
   if (standalone || !projectName) {
     return (
@@ -253,7 +257,7 @@ export function UnifiedProjectTrackerPage({
     );
   }
 
-  if (!copy.page) {
+  if (!page) {
     return (
       <Banner
         layout="inline"
@@ -275,7 +279,7 @@ export function UnifiedProjectTrackerPage({
           Settings for <strong>{projectName}</strong> · synced across your computers and {BRAND.CLOUD_NAME}.
         </span>
       </div>
-      <ProjectCopyScopeProvider page={copy.page}>
+      <ProjectCopyScopeProvider page={page}>
         {kind === "linear" ? <LinearIntegrationSection /> : <JiraSection />}
       </ProjectCopyScopeProvider>
     </div>

@@ -30,7 +30,14 @@ afterEach(() => {
 });
 
 describe("account project sync", () => {
-  it("links a DAEX project, then moves only its published alias at the change signal and retains local branches, edits and a read-only backup", async () => {
+  // Until GitHub's id for the new address is here, nothing the account keeps
+  // under the DAEX address can be read. A private repository is not found
+  // while a cloud computer still reads its GitHub sign-in, so that answer must
+  // not wait a day.
+  it.each([
+    ["keeps GitHub's answer", true],
+    ["asks GitHub again at the next heartbeat when it had no answer", false],
+  ])("links a DAEX project, then moves only its published alias at the change signal, retains local branches, edits and a read-only backup, and %s", async (_label, answers) => {
     const rootPath = fs.mkdtempSync(path.join(adeDir, "copy-"));
     // The real registry excludes temp projects even when explicitly opened.
     vi.spyOn(folderPolicy, "isInsideTempFolder").mockReturnValue(false);
@@ -57,11 +64,16 @@ describe("account project sync", () => {
     let linked: ProjectRecord | undefined;
     const onOriginMigrated = vi.fn();
     const originWhenListChanged: Array<string | null | undefined> = [];
+    const asked: string[] = [];
     const sync = createAccountProjectSync({
       adeDir, registry, onOriginMigrated,
       onListChanged: () => { if (cursor === 2) originWhenListChanged.push(registry.list()[0]?.gitOriginUrl); },
       getAccountUserId: () => "account-a", isDevTestMachine: () => false, watchChanges: true,
-      lookupRepo: async () => ({ kind: "not_found" }), readFolderMarks: async (list) => list.map(() => ownCheckout),
+      lookupRepo: async ({ owner, name }) => {
+        asked.push(`${owner}/${name}`);
+        return answers ? { kind: "found", repoId: 42, owner, name, defaultBranch: "main" } : { kind: "not_found" };
+      },
+      readFolderMarks: async (list) => list.map(() => ownCheckout),
       fetchImpl: async (url, init) => {
         if (init?.method === "PUT") return Response.json({ cursor, copies: [{ checkoutId: projectId, status: "linked", projectId: id }] });
         if (String(url).includes("/changes")) {
@@ -73,11 +85,19 @@ describe("account project sync", () => {
         return Response.json({ projects: [project], cursor, reset: true, copies: [] });
       },
     });
-    sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "m", accountOwnerId: null, accountProjectsCursor: 1 });
+    const heartbeat = { baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "m", accountOwnerId: null };
+    sync.afterHeartbeat({ ...heartbeat, accountProjectsCursor: 1 });
     // No second heartbeat: the change signal alone moves the origin.
     await vi.waitFor(() => expect(onOriginMigrated).toHaveBeenCalledOnce(), { timeout: 10_000 });
     await vi.waitFor(() => expect(originWhenListChanged).toContain("https://github.com/acme/app.git"));
     expect(linked).toMatchObject({ accountProjectId: id, gitOriginUrl });
+    await vi.waitFor(() => expect(asked).toEqual(["acme/app"]));
+    const lookup = () => readAccountProjectState(adeDir).repoLookups["repo:github.com/acme/app"];
+    if (answers) await vi.waitFor(() => expect(lookup()).toMatchObject({ repoId: 42 }));
+    else expect(lookup()).toBeUndefined();
+    sync.afterHeartbeat({ ...heartbeat, accountProjectsCursor: 2 });
+    await sync.idle();
+    expect(asked).toHaveLength(answers ? 1 : 2);
     sync.stop();
     expect(git("remote", "get-url", "origin")).toBe("https://github.com/acme/app.git");
     expect(git("remote", "get-url", "daex-backup")).toBe(gitOriginUrl);

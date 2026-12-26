@@ -1049,6 +1049,8 @@ import { createAccountVaultBridge } from "../account/accountVaultBridge";
 import { cloudAccountChanged, registerCloudIpc } from "../adeCloud/registerCloudIpc";
 import { cloudMachineAsleep } from "../adeCloud/cloudWakeHook";
 import { registerAdeCloudReadIpc } from "../adeCloud/adeCloudReadIpc";
+import { createAccountProjectConnections } from "../integrations/accountProjectConnections";
+import type { AccountProjectConnectionAnswer, AccountProjectConnectionCall } from "../../../shared/adeCloud/projectConnections";
 import { registerCloudLaneLifeIpc } from "../adeCloud/registerCloudLaneLifeIpc";
 import { registerMachineConnectIpc } from "../machines/registerMachineConnectIpc";
 import type { MachineWakeResult } from "../machines/machineConnector";
@@ -5226,6 +5228,7 @@ export function registerIpc({
   let localProjectRegistryForAuthorization: ProjectRegistry | null = null;
   const runtimeBridge = registerRuntimeBridge({
     productAnalyticsService,
+    endOwnLinearSignIn: () => accountProjectConnections.endLinearSignIn(),
     // Pass the shell's version so remote runtime binary selection/verification
     // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
     // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
@@ -13970,6 +13973,16 @@ export function registerIpc({
   const cloudSavedChats = registerCloudSavedChatsIpc({ logger: getCtx().logger });
   // ADE with no computer: a tab bound to ADE Cloud, its account reads, and the chat message queue.
   registerAdeCloudReadIpc({ logger: getCtx().logger, bindRemoteProject });
+  const accountProjectConnections = createAccountProjectConnections({
+    vault: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
+    accountUserId: signedInAccountUserId,
+    freeLinearCallbackPort: () => runtimeBridge.cancelLinearSignIn(),
+    logger: getMachineMainLogger(),
+  });
+  handle(
+    IPC.adeCloudProjectConnection,
+    (_event, call: AccountProjectConnectionCall): Promise<AccountProjectConnectionAnswer> => accountProjectConnections.answer(call),
+  );
 
   /**
    * One account-wide action on this computer's own brain, through a machine
@@ -14334,8 +14347,8 @@ export function registerIpc({
   });
   handle(
     IPC.mcpRegistryContext,
-    (_event, args?: { projectRoot?: string | null }): McpRegistryContext =>
-      mcpRegistryService.context(args?.projectRoot ?? null),
+    (_event, args?: { projectRoot?: string | null; remoteOrigin?: string | null }): McpRegistryContext =>
+      mcpRegistryService.context(args?.projectRoot ?? null, args?.remoteOrigin ?? null),
   );
   handle(
     IPC.mcpRegistryCheck,
@@ -15897,6 +15910,12 @@ export function registerIpc({
         connection: await buildLinearConnectionStatus(ctx, tokenStored),
       };
     }
+  );
+
+  handle(
+    IPC.ctoCancelLinearOAuth,
+    (_event, arg: CtoGetLinearOAuthSessionArgs): Promise<CtoGetLinearOAuthSessionResult> =>
+      withLinearOAuthBridge(getCtx(), (service) => service.cancelSession(arg.sessionId)),
   );
 
   // -- W-UX: Onboarding & Identity --

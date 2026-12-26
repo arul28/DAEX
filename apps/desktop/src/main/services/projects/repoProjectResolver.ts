@@ -1,4 +1,4 @@
-import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { sameProvedRepositoryHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -10,6 +10,8 @@ import {
 import { resolveGithubRemoteRepo } from "../github/githubSshAlias";
 import { worktreeParentOf, type LinkedWorktreeFlags } from "../../../shared/linkedWorktree";
 import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "../../../shared/projectFolderState";
+import type { AccountProjectView } from "../../../shared/accountProject";
+import type { CodeHostRef } from "../../../shared/codeHost";
 import type {
   ProjectFindForRepoArgs,
   ProjectFindForRepoResult,
@@ -168,6 +170,18 @@ async function pickRepoFolder<T>(
   const resolved = await Promise.all(aliased.map(({ remoteUrl }) => resolveGithubRemoteRepo(remoteUrl)));
   const index = resolved.findIndex((slug) => isSameGithubRepo(slug, target));
   return (index >= 0 ? aliased[index] : found)?.item ?? null;
+}
+
+/**
+ * The account project that had this address before: its DAEX address before a
+ * publish, or its GitHub name before a rename. GitHub can give an old name to
+ * a new repository, so that one counts only while this computer's own lookups
+ * prove it. A DAEX address never goes to another project.
+ */
+export function accountProjectAtOlderAddress(rows: readonly AccountProjectView[], given: CodeHostRef | null): AccountProjectView | null {
+  if (!given) return null;
+  return rows.find((row) => row.aliases.includes(given.repoKey)
+    && (given.kind === "daex" || sameProvedRepositoryHere(given.repoKey, row.repoKey))) ?? null;
 }
 
 /** A copy of a project on another machine of the account, as this app knows it. */

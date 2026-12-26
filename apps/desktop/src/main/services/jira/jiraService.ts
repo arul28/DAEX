@@ -88,7 +88,7 @@ function permissionGranted(result: unknown, key: string): boolean {
 }
 
 export function createJiraService(args: {
-  credentials: JiraCredentialService;
+  credentials: Pick<JiraCredentialService, "getCredentials" | "setCredentials" | "clearCredentials" | "storage">;
   fetchImpl?: typeof fetch;
   client?: JiraServiceClient;
   now?: () => number;

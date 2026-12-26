@@ -38,7 +38,8 @@ import { settingsRouteFor } from "../settingsManifest";
 import { accountBalanceIssueRoute } from "../../app/AccountBalanceIndicator";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
-import { onlineCopyPin, settingsCopyScope, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
+import { onlineCopyPin, settingsCopyScope, useAccountProjectPage, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
+import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
 import { isStoppedByCanary } from "../../remoteTargets/canaryFleetUpdate";
 
@@ -808,7 +809,10 @@ export function attentionAgentPrompt(items: readonly AttentionItem[], projectRoo
 export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   // Only a copy whose computer is online: an offline one is not called.
   const locationPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("location"), hasProject));
-  const integrationsPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("integrations"), hasProject));
+  const integrationsCopyPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("integrations"), hasProject));
+  // With no copy online the account still answers for Linear and Jira, as on their pages.
+  const accountPin = useAccountProjectPage(hasProject)?.pin ?? null;
+  const integrationsPin = integrationsCopyPin ?? accountPin;
   const thisComputerPin = useThisComputerCopyPin(hasProject);
   const projectPin = hasProject ? locationPin : null;
   const connectionsPin = hasProject ? integrationsPin : null;
@@ -918,7 +922,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
         if (isDegradedSyncSnapshot(snapshot)) throw new Error(snapshot.degradedReason);
         return snapshot;
       } : null),
-      track("github", "GitHub", githubPin && ade.github?.getStatus ? () => ade.github.getStatus({}, githubPin) : null),
+      track("github", "GitHub", githubPin && !isAdeCloudBinding(githubPin) && ade.github?.getStatus ? () => ade.github.getStatus({}, githubPin) : null),
       // Only for the providers you switched off on the computer `ai.getStatus`
       // reads; without it they show, and the list says it couldn't check.
       track("projectConfig", "provider settings", aiPin && ade.projectConfig?.get ? () => ade.projectConfig.get(aiPin) : null),

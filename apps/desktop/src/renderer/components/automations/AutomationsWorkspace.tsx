@@ -35,7 +35,7 @@ import { RuleHistory } from "./history/RuleHistory";
 import { TemplateGallery } from "./templates/TemplateGallery";
 import { RuleMachineField } from "./builder/RuleMachineField";
 import { machineRuleKey, ruleListKey, useAutomationMachines, type MachineRule } from "./useAutomationMachines";
-import { followsAccount, ruleElsewhereReason, ruleSyncLine } from "./ruleSync";
+import { followsAccount, needsNewerAdeReason, ruleElsewhereReason, ruleReadFrom, ruleSyncLine } from "./ruleSync";
 import { confirmCancelEventWait } from "./confirmCancelEventWait";
 import { EventWaitDetail, EventWaitEmptyDetail } from "./EventWaitDetail";
 import { blankEventWaitDraft, EventWaitForm, type EventWaitDraft } from "./EventWaitForm";
@@ -1105,7 +1105,7 @@ export function AutomationsWorkspace({
     (rule: AutomationRuleSummary) => {
       const entry = entryByRule.get(rule);
       if (!entry) return;
-      const blocked = blockedReason(entry.machine) ?? ruleElsewhereReason(entry.rule);
+      const blocked = blockedReason(entry.machine) ?? ruleElsewhereReason(entry.rule, ruleReadFrom(entry.machine));
       if (blocked) {
         setError(blocked);
         return;
@@ -1163,6 +1163,7 @@ export function AutomationsWorkspace({
   const hasProjectSidebar = useHasProjectSidebar();
   const selectedEntry = selectedRuleId ? entryByKey.get(selectedRuleId) ?? null : null;
   const selectedRule = selectedEntry?.rule ?? null;
+  const selectedReadFrom = ruleReadFrom(selectedEntry?.machine);
   const delivery = ingressStatus?.delivery ?? null;
   const manualRunEntry = manualRunRule ? entryByRule.get(manualRunRule) ?? null : null;
   const builderLanes = lanesForMachine(draftTarget);
@@ -1393,7 +1394,7 @@ export function AutomationsWorkspace({
                 tone: "warning",
                 icon: <CloudArrowDown size={16} weight="duotone" />,
                 title: `Made with a newer ${BRAND.NAME}`,
-                detail: `This ${BRAND.NAME} can't read all of it, so it's view-only here and left as it is in your account. Update ${BRAND.NAME} to edit or run it.`,
+                detail: `${selectedReadFrom ? `${BRAND.NAME} on ${selectedReadFrom}` : `This ${BRAND.NAME}`} can't read all of it, so it's view-only here and left as it is in your account. Update ${BRAND.NAME}${selectedReadFrom ? " there" : ""} to edit or run it.`,
               }}
             />
           ) : null}
@@ -1405,7 +1406,7 @@ export function AutomationsWorkspace({
               model={{
                 id: "automation-home-gaps",
                 tone: "warning",
-                title: "This computer is missing something this automation needs",
+                title: `${selectedReadFrom ?? "This computer"} is missing something this automation needs`,
                 detail: (
                   <ul className="mt-0.5 space-y-0.5">
                     {selectedRule.homeGaps.map((gap) => <li key={gap}>{gap}</li>)}
@@ -1459,13 +1460,13 @@ export function AutomationsWorkspace({
                   !selectedRule
                     ? "Save this automation to test it."
                     : selectedRule.needsNewerAde
-                      ? `Made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on this computer to test it.`
+                      ? needsNewerAdeReason(selectedReadFrom, "test it")
                       : needsNewerAde.length > 0
                         ? `${ruleMachineName ?? "The machine that runs this rule"} can't run this rule yet. Update ${BRAND.NAME} there to test it.`
                         : null
                 }
                 onRunNow={selectedRule ? () => beginRunRule(selectedRule) : undefined}
-                runBlockedReason={selectedRule ? ruleElsewhereReason(selectedRule) : null}
+                runBlockedReason={selectedRule ? ruleElsewhereReason(selectedRule, selectedReadFrom) : null}
                 onIngressChanged={() => {
                   // The draft's machine owns its ingress status.
                   if (draftForeignTarget?.pin) setDraftMachineReadNonce((n) => n + 1);
@@ -1497,7 +1498,7 @@ export function AutomationsWorkspace({
                     }}
                     homeName={selectedRule && followsAccount(selectedRule) ? selectedRule.home?.name ?? null : null}
                     rehoming={draftRehomeChosen}
-                    sync={selectedRule && !draftMoving ? ruleSyncLine(selectedRule) : null}
+                    sync={selectedRule && !draftMoving ? ruleSyncLine(selectedRule, selectedReadFrom) : null}
                     disabled={saving}
                     onChange={(machineId) => {
                       const next = machines.find((machine) => machine.machineId === machineId);
@@ -1512,7 +1513,7 @@ export function AutomationsWorkspace({
                 }
                 saveBlockedReason={
                   selectedRule?.needsNewerAde
-                    ? `Made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on this computer to change it.`
+                    ? needsNewerAdeReason(selectedReadFrom, "change it")
                     : draftMachineChosen || draftRehomeChosen || Boolean(selectedRule && followsAccount(selectedRule))
                       ? null
                       : CHOOSE_MACHINE_HINT

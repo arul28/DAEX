@@ -68,8 +68,9 @@ export type ConnectMethod = {
   help?: { label: string; url: string };
   /**
    * A sign-in the card runs itself; no fields.
-   * - `browser` returns to a port on the chat's machine, so the card offers it
-   *   only when that is this computer.
+   * - `browser` returns to a port on the computer whose browser opened it. The
+   *   desktop app passes the callback on to the chat's machine; the web client
+   *   cannot, so the card leaves it out there.
    * - `device` is a code the person enters on the provider's site; it works
    *   from any computer.
    * - `apple_id` runs 1-click Apple ID sign-in strictly on this local computer's

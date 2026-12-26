@@ -74,6 +74,7 @@ import {
   useAdeCloudTabFollowsCopy,
   useAdeCloudTabsTakeTheirOrigin,
 } from "../../state/adeCloudTabs";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
 import { readThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
@@ -3786,8 +3787,8 @@ export function TopBar({
         rows={copiesMenuRows}
         computers={copiesMenuComputers}
         onlyOneMachine={copiesMenuView?.onlyOneMachine ?? null}
-        // The clone call takes only GitHub repositories, on every machine.
-        canAddCopies={!webMode && Boolean(copiesMenuView?.repoKey?.startsWith("github.com/"))}
+        // The clone call takes GitHub and DAEX-hosted repositories, on every machine.
+        canAddCopies={!webMode && Boolean(copiesMenuView?.repoKey?.startsWith("github.com/") || isDaexHostedRemote(copiesMenuView?.repoKey))}
         onAddCopy={(machine) => {
           if (!copiesMenuView?.repoKey) return;
           startCopyForRepo(copiesMenuView.repoKey, copiesMenuView.projectName, machine);

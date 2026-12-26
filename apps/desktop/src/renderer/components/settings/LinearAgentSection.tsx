@@ -18,13 +18,13 @@ import { relativeTimeCompact } from "../../lib/format";
 import { buildLinearAgentRuleDraft } from "../automations/templates/templateData";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { IntegrationCard } from "./integrations/IntegrationChrome";
-import { useThisComputerCopyPin } from "./ProjectCopyScope";
+import { linearBrowserSignInAvailable, useLinearSignIn } from "./integrations/linearSignIn";
+import { NEEDS_PROJECT_COMPUTER, useThisComputerCopyPin } from "./ProjectCopyScope";
 import { requirePin } from "../../state/repositoryScope";
 import { showToast } from "../app/toast/toastStore";
 import { useProjectPageShown } from "../../lib/projectPageShown";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
-
-const INSTALL_POLL_MS = 1_500;
 
 const LABEL: React.CSSProperties = { fontSize: 11, fontWeight: 500, fontFamily: SANS_FONT, color: COLORS.textMuted };
 const TEXT: React.CSSProperties = { fontSize: 12.5, fontFamily: SANS_FONT, color: COLORS.textSecondary };
@@ -56,7 +56,8 @@ function Field({ label, children, wide = false }: { label: string; children: Rea
  * where delegations from teammates go.
  *
  * `pin` is the Settings page's machine: membership, rules and the install all
- * belong to that machine's runtime. Null follows the tab's binding.
+ * belong to that machine's runtime. Null follows the tab's binding. A DAEX
+ * Cloud pin has no runtime, so the card then only says that it needs a computer.
  *
  * `viewerIsAdmin` comes from the same machine's Linear connection. Linear lets
  * only workspace admins approve the agent, so a member is offered a note for
@@ -72,12 +73,11 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   // computer's copy when the page is about this computer.
   const thisComputerCopyPin = useThisComputerCopyPin();
   const rulePin = pin ?? thisComputerCopyPin;
+  const noComputer = isAdeCloudBinding(pin);
   const [overview, setOverview] = useState<LinearAgentOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [installing, setInstalling] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const installSessionRef = useRef<string | null>(null);
   const registeredOnceRef = useRef(false);
 
   const { recents } = useModelRecents();
@@ -116,48 +116,24 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   }, [pin]);
 
   useEffect(() => {
-    if (connected) void load();
-  }, [connected, load]);
-
+    if (connected && !noComputer) void load();
+  }, [connected, load, noComputer]);
 
   const pageShown = useProjectPageShown();
-  useEffect(() => {
-    if (!installing || !pageShown) return;
-    const timer = window.setInterval(() => {
-      const sessionId = installSessionRef.current;
-      const cto = window.ade?.cto;
-      if (!sessionId || !pin || !cto?.getLinearAgentInstallSession) return;
-      void cto.getLinearAgentInstallSession(sessionId, pin).then((session) => {
-        if (session.status === "pending") return;
-        installSessionRef.current = null;
-        setInstalling(false);
-        if (session.status === "completed") void load();
-        else setError(session.error ?? "The install did not finish.");
-      }).catch(() => {});
-    }, INSTALL_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [installing, load, pageShown, pin]);
+  const install = useLinearSignIn({
+    purpose: "agent-install",
+    pin,
+    paused: !pageShown,
+    onDone: () => void load(),
+    onFailed: setError,
+  });
+  const installing = install.phase === "starting" || install.phase === "waiting";
+  const canInstall = linearBrowserSignInAvailable();
 
-  const handleInstall = useCallback(async () => {
-    const cto = window.ade?.cto;
-    const openExternal = window.ade?.app?.openExternal;
-    if (!cto?.startLinearAgentInstall || !openExternal) return;
-    setError(null);
-    setInstalling(true);
-    try {
-      const session = await cto.startLinearAgentInstall(requirePin(pin));
-      installSessionRef.current = session.sessionId;
-      await openExternal(session.authUrl);
-    } catch (err) {
-      setInstalling(false);
-      setError(plainErrorText(err, "Could not start the install."));
-    }
-  }, [pin]);
-
-  // The install sign-in returns to this computer, so an admin cannot finish it
-  // from a link; they add ADE from their own ADE. The note also shows under
-  // the button: a clipboard that fails quietly (the web client's) still
-  // leaves the person something to send.
+  // Linear sends the approval back to the computer whose browser opened it, so
+  // an admin cannot finish this install from a link; they add ADE from their
+  // own ADE. The note also shows under the button: a clipboard that fails
+  // quietly (the web client's) still leaves the person something to send.
   const [adminNote, setAdminNote] = useState<string | null>(null);
   const copyNoteForAdmin = useCallback(async (workspace: string) => {
     const note = `Could you add the ${BRAND.NAME} agent to our Linear workspace (${workspace})? Linear lets only workspace admins approve it. In ${BRAND.NAME}, open Settings › Integrations › Linear and click "Add to workspace". After that, anyone on the team who uses ${BRAND.NAME} can assign issues to it.`;
@@ -285,7 +261,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
       ) : null}
 
       <ol className="ade-ig-steps">
-        <li className="ade-ig-step" data-done={installed ? "true" : undefined} data-waiting={!connected ? "true" : undefined}>
+        <li className="ade-ig-step" data-done={installed ? "true" : undefined} data-waiting={!connected || noComputer ? "true" : undefined}>
           <span className="ade-ig-step-num" aria-hidden>{installed ? <Check size={11} weight="bold" /> : 1}</span>
           <div className="ade-ig-step-main">
             <div className="ade-ig-step-head">
@@ -295,7 +271,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
             <p className="ade-ig-note">
               {!connected
                 ? "Connect Linear first."
-                : installed
+                : noComputer ? NEEDS_PROJECT_COMPUTER : installed
                   ? `Added to ${status?.orgName ?? "this workspace"}.`
                   : needsAdmin
                     ? `Only an admin of your Linear workspace can add ${BRAND.NAME}, and you are not one. Once an admin adds it from their ${BRAND.NAME}, this step is done for you too.`
@@ -311,10 +287,25 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
               </div>
             ) : connected && !installed && status ? (
               <div className="ade-ig-step-actions">
-                <button type="button" className="ade-modern-btn" data-tone="primary" disabled={installing} onClick={() => void handleInstall()}>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-tone="primary"
+                  disabled={installing || !canInstall}
+                  title={canInstall ? undefined : `Open ${BRAND.NAME} on a computer to add the agent.`}
+                  onClick={() => {
+                    setError(null);
+                    install.start();
+                  }}
+                >
                   {installing ? <CircleNotch size={12} className="animate-spin" /> : <ArrowSquareOut size={12} />}
                   {installing ? "Waiting for Linear…" : "Add to workspace"}
                 </button>
+                {installing ? (
+                  <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={install.cancel}>
+                    Cancel
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -367,7 +358,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
                   </button>
                 </div>
                 <p className="ade-ig-note">
-                  Adds {answerMentions ? "two rules" : "a rule"} to Automations on this computer. If the model isn&rsquo;t available when an issue arrives, Linear says why.
+                  Adds {answerMentions ? "two rules" : "a rule"} to Automations for this project. If the model isn&rsquo;t available when an issue arrives, Linear says why.
                 </p>
               </div>
             ) : (

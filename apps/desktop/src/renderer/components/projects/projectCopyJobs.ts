@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import type { CopyRequest } from "../../../shared/projectCopyPlan";
 import {
   CopyDestinationChangedError,
@@ -143,7 +144,10 @@ async function cloneOnMachine(job: CopyJob, run: CopyRun): Promise<CopyOpenTarge
   if (!planId) {
     if (!planCopy) throw new Error("Project copy is not available in this environment.");
     const plan = await planCopy(job.request ?? {
-      targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir, projectName: job.name,
+      targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir,
+      // The machine names a DAEX-hosted project's folder from the account (as
+      // `useDestination`): the name shown here can hold characters a folder can't.
+      projectName: isDaexHostedRemote(job.url) ? null : job.name,
     });
     if (run.cancelled) throw new Error("The copy was cancelled.");
     const picked = job.chosenMatch;

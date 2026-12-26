@@ -33,6 +33,7 @@ import { Dialog, confirmDialog, promptDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { showToast } from "../../../app/toast/toastStore";
 import { copyTextToClipboard } from "../../../../lib/launchPromptClipboard";
+import { useOpenCodeHostSignIn } from "./openCodeHostSignIn";
 import "./openCodeAccounts.css";
 import { plainErrorText } from "../../../../lib/plainError";
 import { BRAND } from "../../../../../shared/brand";
@@ -538,6 +539,7 @@ export function OpenCodeAddAccountDialog({
       .filter((entry) => entry.method.type === "oauth" || entry.method.type === "cloud"),
     [methods],
   );
+  const hostSignIn = useOpenCodeHostSignIn(providerId, methods);
   const onlyCloud = choices.length === 1 && choices[0]!.method.type === "cloud" ? choices[0]! : null;
   const [cloudChoice, setCloudChoice] = useState<{ method: OpenCodeProviderAuthMethod; index: number } | null>(onlyCloud);
 
@@ -570,6 +572,7 @@ export function OpenCodeAddAccountDialog({
               <button
                 type="button"
                 className="kit-row ade-oc-add-row"
+                disabled={hostSignIn.isBlocked(method)}
                 onClick={() => (method.type === "cloud" ? setCloudChoice({ method, index }) : onStartOAuth(index))}
               >
                 <span className="ade-oc-acct-icon" aria-hidden>
@@ -578,7 +581,11 @@ export function OpenCodeAddAccountDialog({
                 <span className="ade-oc-add-text">
                   <span className="ade-oc-add-title">{method.label}</span>
                   <span className="ade-oc-add-sub">
-                    {method.type === "cloud" ? "Uses the computer's own cloud login" : "Sign in through your browser"}
+                    {method.type === "cloud"
+                      ? "Uses the computer's own cloud login"
+                      : hostSignIn.isBlocked(method)
+                        ? `Needs a browser on ${hostSignIn.browserOn}`
+                        : "Sign in through your browser"}
                   </span>
                 </span>
               </button>

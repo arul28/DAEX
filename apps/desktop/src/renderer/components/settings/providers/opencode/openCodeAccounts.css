@@ -173,6 +173,19 @@
   padding: 8px 10px;
 }
 
+.ade-oc-add-row:disabled {
+  cursor: default;
+}
+
+.ade-oc-add-row:disabled:hover {
+  background: transparent;
+}
+
+.ade-oc-add-row:disabled .ade-oc-acct-icon,
+.ade-oc-add-row:disabled .ade-oc-add-title {
+  opacity: 0.5;
+}
+
 .ade-oc-add-text {
   display: flex;
   flex-direction: column;

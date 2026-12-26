@@ -673,7 +673,7 @@ export function WebhookTriggerPanel({
                 )}
                 <div className="flex items-center gap-1 text-[10px] text-muted-fg/55">
                   <Key size={10} />
-                  Stored encrypted in this project's secrets. It never leaves this computer and is never shown to agents.
+                  Stored encrypted in this project's secrets. It is never shown to agents.
                 </div>
                 <button
                   type="button"

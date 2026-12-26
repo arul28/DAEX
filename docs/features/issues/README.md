@@ -189,7 +189,9 @@ logged or returned):
   Linear and Jira together allow 30 requests a minute per account. An older
   server's 404 keeps the computer path.
 - `integrationReads.ts` answers status, lists, one issue and comments; writes
-  need a computer and are refused with a sentence. `LinearQuickViewButton.tsx`
+  need a computer and are refused with a sentence. The desktop app can still
+  connect and disconnect
+  ([Linear › Connect and disconnect](../linear-integration/README.md#connect-and-disconnect)). `LinearQuickViewButton.tsx`
   runs no retry poll on a DAEX Cloud tab. Linear details:
   [Linear › With no computer](../linear-integration/README.md#with-no-computer).
 

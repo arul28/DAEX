@@ -178,8 +178,13 @@ import { createMacDesktopBridge } from "./macDesktopPreload";
 import { createAndroidEmulatorBridge } from "./androidEmulatorPreload";
 import type { AndroidEmulatorEvent } from "../shared/types/androidEmulator";
 import { createRemoteTargetGate, type RemoteTargetGate } from "./remoteTargetGate";
-import { adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../shared/adeCloud/binding";
+import { adeCloudAccountProjectId, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../shared/adeCloud/binding";
 import { ADE_CLOUD_NEEDS_LANE_SENTENCE, createAdeCloudAccountReader, type AdeCloudAccountReaderDeps } from "../shared/adeCloud/accountReader";
+import {
+  isAccountProjectConnectionCall,
+  type AccountProjectConnectionAnswer,
+  type AccountProjectConnectionCall,
+} from "../shared/adeCloud/projectConnections";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { AdeCloudAccountCallFn } from "../shared/adeCloud/accountCalls";
 import { markExpected } from "../shared/expectedError";
@@ -1561,6 +1566,7 @@ import type {
   RemoteRuntimePairWithMachineArgs,
   RemoteRuntimePairWithMachineResult,
   RemoteRuntimeParsedPairingInput,
+  RemoteRuntimeLinearSignInArgs,
   RemoteRuntimePortForward,
   RemoteRuntimeProjectRecord,
   RemoteRuntimeHandoffStoragePreflightArgs,
@@ -2641,6 +2647,7 @@ const adeCloudAccountReader = createAdeCloudAccountReader({
   }) as ReturnType<AdeCloudAccountReaderDeps["cloud"]>,
   github: () => ((request, options) => ipcRenderer.invoke(IPC.githubDirectRequest, request, options ?? {})) as ReturnType<AdeCloudAccountReaderDeps["github"]>,
   accountCall: () => ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
+  takesLinearSignIn: true,
 });
 
 /**
@@ -2677,6 +2684,10 @@ function adeCloudRefusal(): Error {
 /** Listing reads a resting connection still asks its computer for: the account has no list of its own for them. */
 const RESTING_CONNECTION_OWN_READS = new Set(["lane.list", "session.list", "chat.listSessions"]);
 
+/** A change of the project's own Linear or Jira connection: main makes it in the account vault, with no computer. */
+const callProjectConnection = (projectId: string, request: Omit<AccountProjectConnectionCall, "projectId">): Promise<AccountProjectConnectionAnswer> =>
+  ipcRenderer.invoke(IPC.adeCloudProjectConnection, { ...request, projectId: adeCloudAccountProjectId(projectId) } satisfies AccountProjectConnectionCall);
+
 /**
  * The machine gate, with ADE Cloud reads answered here. For ADE Cloud as a
  * machine, every call is answered or refused here. For a resting cloud
@@ -2692,9 +2703,19 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
       const restingConnection = tabOnAdeCloud || savedKey ? null : restingCloudTargets.get(targetId) ?? null;
       const restingPin = savedKey != null || restingConnection != null;
       if (!tabOnAdeCloud && !restingPin) return gate.invoke<T>(channel, targetId, payload);
+      const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
+      if (tabOnAdeCloud && channel === IPC.remoteRuntimeStartLinearSignIn && payload.purpose === "user") {
+        const started = await callProjectConnection(projectId, { domain: "linear_oauth", action: "startSession" });
+        if (started.handled) return started.result as T;
+      }
       if (channel === IPC.remoteRuntimeCallAction) {
-        const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
         const request = (payload.request ?? {}) as { domain?: string; action?: string; args?: unknown; arg?: unknown };
+        if (tabOnAdeCloud && isAccountProjectConnectionCall(request.domain, request.action)) {
+          const changed = await callProjectConnection(projectId, {
+            domain: String(request.domain), action: String(request.action), args: request.args, arg: request.arg,
+          });
+          if (changed.handled) return { domain: request.domain, action: request.action, result: changed.result, statusHints: {} } as T;
+        }
         if (restingConnection && RESTING_CONNECTION_OWN_READS.has(`${String(request.domain ?? "")}.${String(request.action ?? "")}`)) {
           return gate.invoke<T>(channel, targetId, payload);
         }
@@ -3323,6 +3344,44 @@ async function writeLinearCredentialThenStatus(
   const runtime = await callProjectRuntimeActionIfBound<void>("linear_credentials", action, request);
   if (!runtime.handled) return ipcFallback();
   return callProjectRuntimeActionOr("linear_issue_tracker", "getConnectionStatus", {}, ipcFallback);
+}
+
+/**
+ * Linear's browser sign-in (the person's own, or the agent install). On another
+ * machine it goes through main, which also takes Linear's callback on this
+ * computer, where the browser is. On this computer the machine's own listener
+ * takes it, as `local` starts it.
+ */
+async function startLinearSignIn(
+  pin: OpenProjectBinding | null | undefined,
+  purpose: RemoteRuntimeLinearSignInArgs["purpose"],
+  local: () => Promise<CtoStartLinearOAuthResult>,
+): Promise<CtoStartLinearOAuthResult> {
+  const remote = await resolveRemoteBindingForPin(pin);
+  if (!remote) return local();
+  rememberAdeCloudPin(remote);
+  return remoteTargetGate.invoke<CtoStartLinearOAuthResult>(IPC.remoteRuntimeStartLinearSignIn, remote.targetId, {
+    id: remote.targetId,
+    projectId: remote.projectId,
+    projectRootPath: remote.rootPath || null,
+    purpose,
+  } satisfies RemoteRuntimeLinearSignInArgs);
+}
+
+/** Main stops listening for a sign-in on another machine; it ignores any other session. */
+function endLinearSignIn(sessionId: string): void {
+  void ipcRenderer.invoke(IPC.remoteRuntimeEndLinearSignIn, { sessionId }).catch(() => undefined);
+}
+
+/** A read of the sign-in's state. One that ended needs no callback on this computer. */
+async function readLinearSignIn(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  read: () => Promise<CtoGetLinearOAuthSessionResult>,
+): Promise<CtoGetLinearOAuthSessionResult> {
+  const session = await read();
+  if (session.status !== "pending" && await resolveRemoteBindingForPin(pin)) endLinearSignIn(sessionId);
+  return session;
 }
 
 // Per-session runtime routing: a chat, CLI, or shell inherits its machine from
@@ -15728,7 +15787,7 @@ const adeBridge = {
    * rejecting when no brain is reachable.
    */
   mcpRegistry: {
-    context: (args: { projectRoot: string | null }): Promise<McpRegistryContext> =>
+    context: (args: { projectRoot: string | null; remoteOrigin?: string | null }): Promise<McpRegistryContext> =>
       ipcRenderer.invoke(IPC.mcpRegistryContext, args),
     check: (args: { servers: McpRegistryServer[] }): Promise<McpRegistryResult<McpRegistryCheck>> =>
       ipcRenderer.invoke(IPC.mcpRegistryCheck, args),
@@ -16990,12 +17049,14 @@ const adeBridge = {
     getLinearAgentOverview: async (pin?: OpenProjectBinding | null): Promise<LinearAgentOverview> =>
       callPinnedOrBoundRuntimeActionOr(pin, "linear_agent", "getOverview", {}, linearAgentUnavailable),
     startLinearAgentInstall: async (pin?: OpenProjectBinding | null): Promise<LinearAgentInstallStart> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "linear_agent", "startInstall", {}, linearAgentUnavailable),
+      startLinearSignIn(pin, "agent-install", () =>
+        callPinnedOrBoundRuntimeActionOr(pin, "linear_agent", "startInstall", {}, linearAgentUnavailable)),
     getLinearAgentInstallSession: async (
       sessionId: string,
       pin?: OpenProjectBinding | null,
     ): Promise<LinearAgentInstallSession> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "linear_agent", "getInstallSession", { args: { sessionId } }, linearAgentUnavailable),
+      readLinearSignIn(sessionId, pin, () =>
+        callPinnedOrBoundRuntimeActionOr(pin, "linear_agent", "getInstallSession", { args: { sessionId } }, linearAgentUnavailable)),
     registerLinearAgentMember: async (
       args?: { replace?: boolean },
       pin?: OpenProjectBinding | null,
@@ -17051,18 +17112,37 @@ const adeBridge = {
       }
       return ipcRenderer.invoke(IPC.ctoClearLinearOAuthClient);
     },
-    startLinearOAuth: bindScopedInvokeWithoutArgs<CtoStartLinearOAuthResult>("linear_oauth", "startSession", IPC.ctoStartLinearOAuth),
+    startLinearOAuth: async (pin?: OpenProjectBinding | null): Promise<CtoStartLinearOAuthResult> =>
+      startLinearSignIn(pin, "user", () =>
+        callPinnedOrBoundRuntimeActionOr(pin, "linear_oauth", "startSession", {}, () => ipcRenderer.invoke(IPC.ctoStartLinearOAuth))),
     getLinearOAuthSession: async (
       args: CtoGetLinearOAuthSessionArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<CtoGetLinearOAuthSessionResult> =>
-      callPinnedOrBoundRuntimeActionOr(
+      readLinearSignIn(args.sessionId, pin, () => callPinnedOrBoundRuntimeActionOr(
         pin,
         "linear_oauth",
         "getSession",
         { arg: args.sessionId },
         () => ipcRenderer.invoke(IPC.ctoGetLinearOAuthSession, args),
-      ),
+      )),
+    cancelLinearOAuth: async (
+      args: CtoGetLinearOAuthSessionArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<CtoGetLinearOAuthSessionResult> => {
+      try {
+        return await callPinnedOrBoundRuntimeActionOr(
+          pin,
+          "linear_oauth",
+          "cancelSession",
+          { args },
+          () => ipcRenderer.invoke(IPC.ctoCancelLinearOAuth, args),
+        );
+      } finally {
+        // Also when the machine is too old to cancel: no callback reaches it from here.
+        if (await resolveRemoteBindingForPin(pin)) endLinearSignIn(args.sessionId);
+      }
+    },
     runProjectScan: bindScopedInvokeWithoutArgs<CtoRunProjectScanResult>("cto_state", "runProjectScan", IPC.ctoRunProjectScan),
     getAttention: bindScopedInvokeWithoutArgs<CtoAttentionState>("cto_state", "getAttention", IPC.ctoGetAttention),
     getNeeds: bindScopedInvokeWithoutArgs<CtoNeedsSnapshot>("cto_state", "getNeeds", IPC.ctoGetNeeds),

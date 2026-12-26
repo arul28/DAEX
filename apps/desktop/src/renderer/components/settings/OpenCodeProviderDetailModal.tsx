@@ -13,6 +13,7 @@ import {
   OpenCodeAddAccountDialog,
   useOpenCodeAccounts,
 } from "./providers/opencode/OpenCodeAccounts";
+import { useOpenCodeHostSignIn } from "./providers/opencode/openCodeHostSignIn";
 import { isImeComposing } from "../../lib/imeComposition";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -125,6 +126,8 @@ export function OpenCodeProviderDetailModal({
   const { pin, machineName, isThisMachine } = useSettingsMachineScope();
   // How the machine reads inside a sentence: "Ready on this computer".
   const machineLabel = isThisMachine ? "this computer" : machineName;
+  // Sign-ins that only a browser on that machine can finish: off, with why.
+  const hostSignIn = useOpenCodeHostSignIn(signInTarget.providerId, signInTarget.methods);
   // A machine whose ADE predates accounts cannot list them; the dialog then
   // keeps its plain sign-in, which still works there.
   const accountsState = useOpenCodeAccounts(signInTarget.providerId, pin);
@@ -170,7 +173,7 @@ export function OpenCodeProviderDetailModal({
     ? "Connected"
     : provider.hasKey
       ? "Key on file"
-      : oauthMethods.length > 0
+      : oauthMethods.length > 0 && !hostSignIn.allBlocked
         ? "Sign-in available"
         : "Not connected";
 
@@ -293,6 +296,11 @@ export function OpenCodeProviderDetailModal({
                         : `Connected by a credential managed outside ${BRAND.NAME}. Clear that env/config value to disconnect.`}
                     </div>
                   ) : null}
+                  {hostSignIn.reason ? (
+                    <div style={{ fontSize: 11, fontFamily: MONO_FONT, color: hostSignIn.allBlocked ? COLORS.warning : COLORS.textMuted, lineHeight: 1.5 }}>
+                      {hostSignIn.reason}
+                    </div>
+                  ) : null}
                   {provider.connected && !signedIn ? (
                     <div style={{ fontSize: 11, fontFamily: MONO_FONT, color: COLORS.textMuted, lineHeight: 1.5 }}>
                       Free models work without signing in.
@@ -307,8 +315,8 @@ export function OpenCodeProviderDetailModal({
                         {oauthMethods.length > 0 ? (
                           <button
                             type="button"
-                            style={outlineButton({ height: 28 })}
-                            disabled={busy}
+                            style={outlineButton({ height: 28, ...(hostSignIn.allBlocked ? { opacity: 0.5, cursor: "default" } : {}) })}
+                            disabled={busy || hostSignIn.allBlocked}
                             onClick={openOauth}
                             aria-label={`Sign in again to ${provider.name}`}
                           >
@@ -333,8 +341,8 @@ export function OpenCodeProviderDetailModal({
                       {oauthMethods.length > 0 ? (
                         <button
                           type="button"
-                          style={primaryButton()}
-                          disabled={busy}
+                          style={primaryButton(hostSignIn.allBlocked ? { opacity: 0.5, cursor: "default" } : undefined)}
+                          disabled={busy || hostSignIn.allBlocked}
                           onClick={openOauth}
                           aria-label={`Sign in to ${provider.name}`}
                         >

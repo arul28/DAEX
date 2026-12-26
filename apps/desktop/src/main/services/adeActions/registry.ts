@@ -4890,6 +4890,10 @@ function buildLinearOAuthDomainService(runtime: AdeRuntime): OpaqueService | nul
         connection: await buildRuntimeLinearConnectionStatus(runtime),
       };
     },
+    /** Stops a sign-in that waits for the browser, the person's own or an agent install. */
+    async cancelSession(args?: unknown) {
+      return service.cancelSession(readStringActionArg(args, "sessionId"));
+    },
   };
 }
 

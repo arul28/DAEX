@@ -303,6 +303,7 @@ import {
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   ADE_OPEN_DEEPLINK_EVENT,
   openExternalUrl,
+  setLinkOpenModePin,
   setWindowRuntimeBinding,
   type NavigateTargetDetail,
   type OpenBuiltInBrowserDetail,
@@ -328,7 +329,7 @@ import { dismissToast, READABLE_TOAST_DURATION_MS, showToast } from "./toast/toa
 import { cloudKeptLaneSettingsPath, isCloudLaneKeptWithoutComputer } from "../cloudLane/cloudLaneActions";
 import { buildPrsRouteSearch } from "../prs/prsRouteState";
 import { CloudViewsShownContext, accountMachineKeyForTargetId, requestCloudSavedChatsRead, useCrossMachineLaneSync } from "../../state/crossMachineLanes";
-import { useTabCopyPin } from "../../state/repositoryScope";
+import { useTabCopyPin, useThisComputerCopyPin } from "../../state/repositoryScope";
 import { useTabLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
@@ -1153,6 +1154,24 @@ const ProjectSurface = React.memo(function ProjectSurface({
   );
 });
 
+/**
+ * Keeps link routing on this computer's copy of the open project, which holds
+ * the "Open links in" setting. A leaf, so a change to the copies list does not
+ * render the project host again.
+ */
+function LinkOpenModeFollowsCopy(): null {
+  // A tab on this computer is that copy; only one elsewhere looks for it.
+  const tabIsElsewhere = useAppStore((s) => s.projectBinding?.kind === "remote");
+  const pin = useThisComputerCopyPin(tabIsElsewhere);
+  const pinKey = pin?.key ?? null;
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
+  React.useEffect(() => {
+    setLinkOpenModePin(pinRef.current);
+  }, [pinKey]);
+  return null;
+}
+
 function ProjectTabHost() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -1676,6 +1695,7 @@ function ProjectTabHost() {
 function ShellLayout() {
   return (
     <AppShell>
+      <LinkOpenModeFollowsCopy />
       <ProjectTabHost />
     </AppShell>
   );

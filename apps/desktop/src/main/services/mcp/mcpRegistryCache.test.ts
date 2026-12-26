@@ -61,6 +61,32 @@ describe("MCP servers switched off for a project", () => {
     // A change here is saved to the repository's current address.
     expect(registry.repoScope).toBe(NEW);
   });
+
+  // A tab on another computer: this one has no folder to read and never asked
+  // GitHub about the repository, so only the account's list joins its addresses.
+  it.each([
+    { label: "its current address", origin: "https://github.com/acme/renamed.git", savedAt: NEW },
+    { label: "its current address, saved before the rename", origin: "https://github.com/acme/renamed.git", savedAt: OLD },
+    { label: "the address from before the rename", origin: "git@github.com:acme/project.git", savedAt: NEW },
+  ])("reads the list of a checkout on another computer from $label", ({ origin, savedAt }) => {
+    const home = tempDir("ade-mcp-off-home-");
+    vi.stubEnv("ADE_HOME", home);
+    fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+      accountUserId: "user_a",
+      settings: { [`${savedAt}\u0000mcp.off`]: { scope: savedAt, key: "mcp.off", value: ["github"], updatedAt: "2026-11-01T00:00:00.000Z" } },
+    }));
+    fs.writeFileSync(path.join(home, "account-projects.json"), JSON.stringify({
+      version: 1, userId: "user_a", cursor: 1,
+      projects: { ap_1: { id: "ap_1", host: "github.com", repoId: 42, repoKey: NEW, owner: "acme", name: "renamed", defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null, aliases: [OLD, NEW], copies: [] } },
+      firstFill: null, fills: {}, published: null, publishFailures: null, mainCheckouts: [], repoLookups: {},
+    }));
+
+    const registry = readCachedMcpRegistry(home, null, origin);
+    expect(registry.cached?.off.project).toEqual(["github"]);
+    expect(registry.repoScope).toBe(NEW);
+    // No project named: nothing is off for one.
+    expect(readCachedMcpRegistry(home, null)).toMatchObject({ repoScope: null, cached: { off: { project: [] } } });
+  });
 });
 
 describe("Vendor MCP multi-account naming and Computers/Projects scoping", () => {

@@ -21,13 +21,14 @@ import { isMacRuntimeTarget } from "../../lib/platform";
 import { integrationBrand } from "../settings/integrations/integrationBrand";
 import { AppleIdSignInFlow, type ManualP8Prefill } from "../settings/integrations/AppleIdSignInFlow";
 import { AppStoreConnectP8Form } from "../settings/integrations/AppStoreConnectP8Form";
+import { linearBrowserSignInAvailable, useLinearSignIn } from "../settings/integrations/linearSignIn";
 import { useSignInPoll } from "../settings/providers/signInTransport";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
 import { CardError, CardFieldInput, CardReceipt, cardEscapeHandler } from "./composerCardParts";
 import { PromptCard, PromptCardChip, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
 import { IntegrationTile, PlugArt } from "./promptCardArt";
-import { withChatPin } from "./chatMachinePin";
+import { NO_CHAT_MACHINE_MESSAGE, withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -46,112 +47,29 @@ import { BRAND } from "../../../shared/brand";
  * method alone; the host checks the integration really is connected.
  */
 
-const LINEAR_OAUTH_POLL_MS = 1_500;
-const LINEAR_OAUTH_TIMEOUT_MS = 5 * 60_000;
-
-/**
- * Whether a browser sign-in can finish where this chat runs. The sign-in
- * comes back to a port on the chat's machine, so it works only when that is
- * the computer in front of the person.
- */
-function useChatRunsHere(): boolean {
+/** Whether the chat has a computer, and whether that is the one in front of the person. */
+function useChatPlace(): { hasMachine: boolean; runsHere: boolean } {
   const scope = useChatRuntimeScope();
-  if (scope.scoutRests !== undefined && !scope.homeBinding) return false;
-  return scope.homeBinding?.kind !== "remote";
+  // A scout that rests has no computer until something starts it.
+  const hasMachine = scope.scoutRests === undefined || scope.homeBinding != null;
+  return { hasMachine, runsHere: hasMachine && scope.homeBinding?.kind !== "remote" };
 }
 
-type OAuthState =
-  | { phase: "idle" }
-  | { phase: "starting" }
-  | { phase: "waiting"; sessionId: string }
-  | { phase: "done" };
-
-/**
- * Linear's browser sign-in, against the chat's machine. Polls only while a
- * sign-in is open, and stops on its own after five minutes.
- */
+/** Linear's browser sign-in, against the chat's machine. */
 function useLinearOAuth(onSignedIn: () => void): {
-  state: OAuthState;
+  phase: "idle" | "starting" | "waiting" | "done";
   error: string | null;
   start: () => void;
   cancel: () => void;
 } {
   const pin = useChatRuntimeScope().homePin;
-  const [state, setState] = useState<OAuthState>({ phase: "idle" });
   const [error, setError] = useState<string | null>(null);
-  const onSignedInRef = useRef(onSignedIn);
-  onSignedInRef.current = onSignedIn;
-
-  const start = useCallback(() => {
-    const cto = window.ade?.cto;
-    if (!cto || !window.ade?.app?.openExternal) {
-      setError(`Browser sign-in is not available in this ${BRAND.NAME} build. Use an API key.`);
-      return;
-    }
-    setError(null);
-    setState({ phase: "starting" });
-    void (async () => {
-      try {
-        const session = await withChatPin(pin, (chatPin) => cto.startLinearOAuth(chatPin));
-        await window.ade.app.openExternal(session.authUrl);
-        setState({ phase: "waiting", sessionId: session.sessionId });
-      } catch (startError) {
-        setState({ phase: "idle" });
-        setError(startError instanceof Error ? startError.message : "Could not start the sign-in.");
-      }
-    })();
-    // A rebuilt pin with the same key is the same machine.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pin?.key]);
-
-  const cancel = useCallback(() => setState({ phase: "idle" }), []);
-
-  const sessionId = state.phase === "waiting" ? state.sessionId : null;
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const sessionIdRef = useRef<string | null>(null);
-  sessionIdRef.current = sessionId;
-  const aliveRef = useRef(true);
-  useEffect(() => {
-    aliveRef.current = true;
-    return () => {
-      aliveRef.current = false;
-    };
-  }, []);
-  useSignInPoll({
-    active: Boolean(sessionId && window.ade?.cto),
-    intervalMs: LINEAR_OAUTH_POLL_MS,
-    immediate: true,
-    timeoutMs: LINEAR_OAUTH_TIMEOUT_MS,
-    onTimeout: () => {
-      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
-      setState({ phase: "idle" });
-      setError("The sign-in timed out. Try again.");
-    },
-    onError: (pollError) => {
-      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
-      setState({ phase: "idle" });
-      setError(pollError instanceof Error ? pollError.message : "The sign-in did not finish. Try again.");
-    },
-    poll: async () => {
-      const cto = window.ade?.cto;
-      if (!sessionId || !cto) return;
-      const session = await withChatPin(pinRef.current, (chatPin) => cto.getLinearOAuthSession({ sessionId }, chatPin));
-      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
-      if (session.status === "completed") {
-        setState({ phase: "done" });
-        onSignedInRef.current();
-        return "stop";
-      }
-      if (session.status === "failed" || session.status === "expired") {
-        setState({ phase: "idle" });
-        setError(session.error ?? "The sign-in did not finish. Try again.");
-        return "stop";
-      }
-    },
-  });
-
-  return { state, error, start, cancel };
+  const { phase, start: startSignIn, cancel } = useLinearSignIn({ purpose: "user", pin, onDone: onSignedIn, onFailed: setError });
+  const start = () => {
+    setError(pin ? null : NO_CHAT_MACHINE_MESSAGE);
+    if (pin) startSignIn();
+  };
+  return { phase, error, start, cancel };
 }
 
 type DeviceState =
@@ -358,22 +276,23 @@ export function IntegrationConnectComposer({
   const spec = connectProviderSpec(card.provider);
   const brand = integrationBrand(card.provider);
   const { homePin } = useChatRuntimeScope();
-  const runsHere = useChatRunsHere();
+  const { hasMachine, runsHere } = useChatPlace();
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   // The host offers what can still help (GitHub drops its app once reads
-  // work). A browser sign-in cannot finish for a chat on another computer, so
-  // it is left out there; the key methods stay. In CLI-only mode, omit the
-  // GitHub App method so we never push App OAuth.
+  // work). A browser sign-in is left out where this window cannot take its
+  // callback; the key methods stay. In CLI-only mode, omit the GitHub App
+  // method so we never push App OAuth.
+  const canBrowserSignIn = hasMachine && linearBrowserSignInAvailable();
   const canAppleIdHere = Boolean(window.ade?.appStoreConnect?.appleIdStart) && runsHere;
   const canLocalAscHere = Boolean(window.ade?.appStoreConnect?.setAllowLocalAscLogin) && runsHere;
   const methods = useMemo(
     () => spec.methods.filter((method) =>
       (!card.methods || card.methods.includes(method.id))
-      && (method.signIn !== "browser" || runsHere)
+      && (method.signIn !== "browser" || canBrowserSignIn)
       && (method.signIn !== "apple_id" || canAppleIdHere)
       && (method.signIn !== "local_asc" || canLocalAscHere)
       && !(card.provider === "github" && githubCliOnly && method.id === "app")),
-    [canAppleIdHere, canLocalAscHere, card.methods, card.provider, githubCliOnly, runsHere, spec.methods],
+    [canAppleIdHere, canBrowserSignIn, canLocalAscHere, card.methods, card.provider, githubCliOnly, spec.methods],
   );
   const [methodId, setMethodId] = useState<ConnectMethodId>(() => {
     const preferred = methods.find((candidate) => candidate.id !== "local_asc");
@@ -401,15 +320,17 @@ export function IntegrationConnectComposer({
   const files = useConnectFileFields({ fields: method?.fields ?? [], setValues });
 
   const signedInWith = useCallback((id: ConnectMethodId) => {
+    // "Not now" is on its way: a sign-in that finished in that moment sends no second answer.
+    if (responding) return;
     onConnect(integrationConnectAnswers(id, {}));
-  }, [onConnect]);
+  }, [onConnect, responding]);
   const oauth = useLinearOAuth(useCallback(() => signedInWith("oauth"), [signedInWith]));
   const device = useGithubDeviceSignIn(useCallback(() => signedInWith("app"), [signedInWith]));
-  const signingIn = oauth.state.phase === "starting" || oauth.state.phase === "waiting"
+  const signingIn = oauth.phase === "starting" || oauth.phase === "waiting"
     || device.state.phase === "starting" || device.state.phase === "waiting"
     || appleSigningIn
     || localAscBusy;
-  const busy = responding || signingIn || oauth.state.phase === "done" || device.state.phase === "done";
+  const busy = responding || signingIn || oauth.phase === "done" || device.state.phase === "done";
 
   const selfRun = method != null && isSelfRunConnectMethod(method);
   const filled = method != null && method.fields.every((field) => (values[field.id] ?? "").trim().length > 0);
@@ -549,7 +470,7 @@ export function IntegrationConnectComposer({
 
         {method == null ? (
           <p className="ade-pc-fact">
-            GitHub CLI only is enabled in Settings › Integrations › GitHub. Sign in with <code>gh auth login</code> on this computer, or change the setting in GitHub settings.
+            GitHub CLI only is enabled in Settings › Integrations › GitHub. Sign in with <code>gh auth login</code> on the computer running this project, or change the setting in GitHub settings.
           </p>
         ) : card.provider === "appstore" ? (
           <div className="ade-icc-asc-body">
@@ -761,13 +682,13 @@ export function IntegrationConnectComposer({
                   ) : (
                     <span className="ade-icc-primary-mark" aria-hidden>{brand.logo.mark(14)}</span>
                   )}
-                  {oauth.state.phase === "waiting"
+                  {oauth.phase === "waiting"
                     ? "Waiting for the browser…"
                     : busy
                       ? "Checking…"
                       : `Continue with ${spec.label}`}
                 </button>
-                {oauth.state.phase === "waiting" ? (
+                {oauth.phase === "starting" || oauth.phase === "waiting" ? (
                   <button type="button" className="ade-pc-btn" data-kind="quiet" onClick={cancelSignIn}>Cancel</button>
                 ) : (
                   <button type="button" className="ade-pc-btn" disabled={busy} onClick={decline}>Not now</button>

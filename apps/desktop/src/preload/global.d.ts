@@ -6107,7 +6107,8 @@ declare global {
        * is hidden there.
        */
       mcpRegistry?: {
-        context: (args: { projectRoot: string | null }) => Promise<McpRegistryContext>;
+        /** `remoteOrigin`: the git address of a project whose checkout is on another computer (`projectRoot` is then null). */
+        context: (args: { projectRoot: string | null; remoteOrigin?: string | null }) => Promise<McpRegistryContext>;
         check: (args: { servers: McpRegistryServer[] }) => Promise<McpRegistryResult<McpRegistryCheck>>;
         /**
          * A real handshake (`initialize` + `tools/list`) with each HTTP / SSE
@@ -6662,6 +6663,15 @@ declare global {
         clearLinearOAuthClient: (pin: OpenProjectBinding) => Promise<LinearConnectionStatus>;
         startLinearOAuth: (pin: OpenProjectBinding) => Promise<CtoStartLinearOAuthResult>;
         getLinearOAuthSession: (
+          args: CtoGetLinearOAuthSessionArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<CtoGetLinearOAuthSessionResult>;
+        /**
+         * Stops an open sign-in, the person's own or an agent install, so a late
+         * approval saves nothing. Answers the session as it is after the call:
+         * one whose token is already being saved is still `pending`.
+         */
+        cancelLinearOAuth: (
           args: CtoGetLinearOAuthSessionArgs,
           pin: OpenProjectBinding,
         ) => Promise<CtoGetLinearOAuthSessionResult>;

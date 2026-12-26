@@ -1,9 +1,20 @@
 import React, { useMemo } from "react";
+import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME, adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { isMachineScopePin } from "../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { adeCloudProjectForTabId } from "../../state/adeCloudTabs";
+import { useAppStore } from "../../state/appStore";
 import type { ProjectMachine } from "../../state/projectMachines";
-import { copyMachineName, useActiveRepositoryCopies, useCopyPick, useOnlineCopyPins, useTabCopyPin, type CopyPick } from "../../state/repositoryScope";
+import {
+  copyMachineName,
+  useActiveRepositoryCopies,
+  useActiveRepositoryTab,
+  useCopyPick,
+  useTabCopyPin,
+  type CopyPick,
+} from "../../state/repositoryScope";
+import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { Banner } from "../ui/notice";
 import { MachinePicker } from "./ProvidersMachinePicker";
 import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope } from "./SettingsMachineScope";
@@ -22,14 +33,7 @@ import "./machines/machinesPage.css";
  * included, so no call takes the tab's default route.
  */
 
-/**
- * This computer's copy of the open project, for a setting that only matters
- * where this desktop runs (how it opens links). Null when this computer has
- * no copy online, and always in the hosted web client.
- */
-export function useThisComputerCopyPin(active = true): OpenProjectBinding | null {
-  return useOnlineCopyPins(active).find((pin) => pin.kind === "local") ?? null;
-}
+export { useThisComputerCopyPin } from "../../state/repositoryScope";
 
 /**
  * The pin for a read on the machine a Settings page is about. A pinned page
@@ -99,6 +103,8 @@ export function settingsCopyScope(page: string): string {
   return `settings.${page}`;
 }
 
+const INTEGRATIONS_COPY_SCOPE = settingsCopyScope("integrations");
+
 function machineForPin(machines: readonly ProjectMachine[], pin: OpenProjectBinding): ProjectMachine | null {
   return machines.find((machine) => machine.pin?.key === pin.key)
     ?? machines.find((machine) => machine.binding?.key === pin.key)
@@ -146,9 +152,12 @@ export type ProjectCopyPage = {
   thisMachineName: string | null;
 };
 
-/** The copy a Settings page reads, picked per project and page. */
+/**
+ * The copy a Settings page reads, picked per project and page. Integrations
+ * has no picker, so it reads this computer's copy when there is one.
+ */
 export function useProjectCopyPage(scope: string, active = true): ProjectCopyPage {
-  const pick = useCopyPick(scope, active);
+  const pick = useCopyPick(scope, active, scope === INTEGRATIONS_COPY_SCOPE);
   const tabPin = useTabCopyPin();
   const copies = useActiveRepositoryCopies(active);
   const { machines, thisMachineName } = useSettingsMachines();
@@ -179,6 +188,30 @@ export function useProjectCopyPage(scope: string, active = true): ProjectCopyPag
   }, [machines, pick.pins]);
 
   return { pick, page, choices, thisMachineName };
+}
+
+/** Why a control that a computer does is off while DAEX Cloud answers the page. */
+export const NEEDS_PROJECT_COMPUTER = "Needs a computer with this project online.";
+
+/**
+ * The project as the account holds it, as a page scope: DAEX Cloud answers the
+ * calls on its pin. For the parts of a project page that need no computer,
+ * while no computer with a copy is online. It is not a copy, so a section keeps
+ * whatever a computer does off (`isAdeCloudBinding(pin)`). Null when signed
+ * out, with no project open, and for a folder with no repository.
+ */
+export function useAccountProjectPage(active = true): SettingsMachinePage | null {
+  const tab = useActiveRepositoryTab();
+  const tabBinding = useAppStore((state) => state.projectBinding);
+  const list = useAccountProjectList();
+  return useMemo(() => {
+    if (!active || tab?.kind !== "account" || list.state === "signed_out") return null;
+    const pin = isAdeCloudBinding(tabBinding) && tabBinding.gitOriginUrl
+      ? tabBinding
+      // Reads the account's list, so a new list makes a new pin.
+      : adeCloudBinding(adeCloudProjectForTabId(tab.id, tab.displayName, tab.repoKeys[0]?.slice("repo:".length)));
+    return copyPageFor(pin, null, { machineId: ADE_CLOUD_MACHINE_ID, machineName: ADE_CLOUD_NAME, isThisMachine: false }, tabBinding?.key ?? null);
+  }, [active, list, tab, tabBinding]);
 }
 
 /**
@@ -220,8 +253,11 @@ export function ProjectCopyBar({ copy, subject = "settings" }: {
   );
 }
 
-/** What a project page shows when no computer with a copy of the project is online. */
-export function NoProjectCopyNotice() {
+/**
+ * What a project page shows when no computer with a copy of the project is
+ * online. `what` names what is missing, for a page that still shows the rest.
+ */
+export function NoProjectCopyNotice({ what = "These settings" }: { what?: string }) {
   return (
     <Banner
       layout="inline"
@@ -230,7 +266,7 @@ export function NoProjectCopyNotice() {
         id: "settings-no-project-copy",
         tone: "neutral",
         title: "No computer with this project is online",
-        detail: "These settings live in a copy of the project. They come back when a computer with a copy connects.",
+        detail: `${what} live in a copy of the project. They come back when a computer with a copy connects.`,
       }}
     />
   );

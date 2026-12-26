@@ -3814,6 +3814,7 @@ export async function createAdeRuntime(args: {
       projectRoot,
       getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       logger,
     });
     jiraServiceRef = createJiraService({

@@ -412,11 +412,11 @@ describe("headless Linear credential service", () => {
       fs.mkdirSync(path.join(root, ".git"));
       fs.writeFileSync(path.join(root, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/renamed.git\n');
       openLocalProjectHome(root, null);
-      /** `absent`: what a computer knows while `userId` is null. */
-      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string, sync: (_options?: { maxAgeMs?: number }): "ready" | null => null };
+      /** `absent`: what a computer knows while `userId` is null. `uploads`: false while the sign-ins of this computer wait for their upload. */
+      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string, uploads: true, sync: (_options?: { maxAgeMs?: number }): "ready" | null => null };
       const items = new Map<string, { value: string | null; refreshOwner: string | null; updatedAt: string; revision: string }>();
-      const save = (scope: string, value: string | null, refreshOwner: string | null = null) => {
-        items.set(scope, { value, refreshOwner, updatedAt: new Date().toISOString(), revision: `r${items.size}-${Date.now()}` });
+      const save = (scope: string, value: string | null, refreshOwner: string | null = null, revision = `r${items.size}-${Date.now()}`) => {
+        items.set(scope, { value, refreshOwner, updatedAt: new Date().toISOString(), revision });
         return { ok: true as const, value: null };
       };
       const connection = (turn: number) => JSON.stringify({ v: 1, authMode: "oauth", token: `access-${turn}`, refreshToken: `refresh-${turn}`, expiresAt: new Date(Date.now() - 60_000).toISOString() });
@@ -429,7 +429,7 @@ describe("headless Linear credential service", () => {
         set: async (scope: string, _kind: string, _key: string, value: string, options?: { refreshOwner?: string | null; expectedRevision?: string }) => {
           if (account.takesSignIns !== true && account.takesSignIns !== scope) return { ok: false as const, message: "offline" };
           if (options?.expectedRevision && options.expectedRevision !== (items.get(scope)?.revision ?? ACCOUNT_VAULT_NO_REVISION)) return { ok: false as const, rejected: true, stale: true, message: "stale" };
-          return save(scope, value, options?.refreshOwner);
+          return account.uploads ? save(scope, value, options?.refreshOwner) : save(scope, value, options?.refreshOwner, `local:${items.size}`);
         },
         remove: async (scope: string, _kind: string, _key: string, options?: { expectedAccountUserId?: string; expectedRevision?: string }) => {
           if (!account.takesRemovals || options?.expectedAccountUserId !== account.userId) return { ok: false as const, message: "offline" };
@@ -593,6 +593,7 @@ describe("headless Linear credential service", () => {
       { during: "another computer signs in", madeHere: false, then: "access-2" },
       { during: "another computer signs in", madeHere: true, then: "access-2" },
       { during: "another computer disconnects", madeHere: false, then: null },
+      { during: "another computer disconnects", madeHere: true, then: null },
       { during: "nothing happens", madeHere: false, then: "access-9" },
       { during: "nothing happens, and the account missed the turn before", madeHere: false, then: "access-9" },
     ])("a renewed turn replaces only the ones before it: $during (made here: $madeHere)", async ({ during, madeHere, then }) => {
@@ -665,6 +666,183 @@ describe("headless Linear credential service", () => {
         await later.hydrateFromVault();
         await allTries();
         expect([later.getToken(), saved().every((value) => value?.includes("lin_new"))]).toEqual(["lin_new", true]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    /** Sign-ins to Linear as the account keeps them, and as a person makes them here. */
+    const apiKey = (token: string) => JSON.stringify({ v: 1, authMode: "manual", token, refreshToken: null, expiresAt: null });
+    const oauth = (token: string, lasts = 86_400_000) => ({ accessToken: token, refreshToken: `${token}-refresh`, expiresAt: new Date(Date.now() + lasts).toISOString() });
+    type Project = Awaited<ReturnType<typeof setUp>>;
+    const signInHere = ({ service }: Project, how: string, token: string) => (how === "an API key" ? service.setToken(token) : service.setOAuthToken(oauth(token)));
+    /** Another computer changes the connection. It proved both addresses. */
+    const elsewhere = ({ save }: Project, value: string | null, scopes = [OLD, NEW]) => {
+      vi.advanceTimersByTime(1_000);
+      for (const scope of scopes) save(scope, value, value?.includes("oauth") ? "other-device" : null);
+      vi.advanceTimersByTime(1_000);
+    };
+    const tokens = ({ saved }: Project) => saved().map((value) => value && JSON.parse(value).token);
+
+    it.each([
+      { here: "an API key", change: "signs in with an API key", synced: true },
+      { here: "an API key", change: "signs in with an API key", synced: false },
+      { here: "an API key", change: "signs in with OAuth", synced: true },
+      { here: "an OAuth sign-in", change: "signs in with an API key", synced: true },
+      { here: "an OAuth sign-in", change: "signs in with OAuth that never expires", synced: true },
+      { here: "an API key", change: "disconnects", synced: true },
+      { here: "an API key", change: "disconnects", synced: false },
+      { here: "an OAuth sign-in", change: "disconnects", synced: true },
+    ])("$here made here follows the account after the account took it: another computer $change (a sync saw it there first: $synced)", async ({ here, change, synced }) => {
+      const project = await setUp();
+      const { service, start, linear, allTries, cleanUp } = project;
+      try {
+        signInHere(project, here, "lin_here");
+        await allTries();
+        if (synced) await service.hydrateFromVault();
+        const { accessToken, ...grant } = oauth("lin_there");
+        elsewhere(project, change === "disconnects" ? null
+          : change.endsWith("an API key") ? apiKey("lin_there")
+            : JSON.stringify({ v: 1, authMode: "oauth", token: accessToken, ...grant, ...(change.endsWith("never expires") ? { refreshToken: null, expiresAt: null } : {}) }));
+        const now = change === "disconnects" ? null : "lin_there";
+        await service.hydrateFromVault();
+        await allTries();
+        const restarted = start();
+        await restarted.hydrateFromVault();
+        await allTries();
+        expect([service.getToken(), restarted.getToken(), ...tokens(project)]).toEqual([now, now, now, now]);
+        expect(linear).not.toHaveBeenCalled();
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it("work that still runs for a sign-in here does not undo the later one of another computer", async () => {
+      const project = await setUp("this-device");
+      const { account, linear, service, allTries, cleanUp } = project;
+      try {
+        // One address still tries the sign-in.
+        account.takesSignIns = NEW;
+        service.setOAuthToken(oauth("lin_here", 1_000));
+        await vi.advanceTimersByTimeAsync(0);
+        elsewhere(project, apiKey("lin_there"));
+        await service.hydrateFromVault();
+        account.takesSignIns = true;
+        await allTries();
+        expect([service.getToken(), ...tokens(project)]).toEqual(["lin_there", "lin_there", "lin_there"]);
+
+        // A renewal waits for Linear.
+        service.setOAuthToken(oauth("lin_here", 1_000));
+        await allTries();
+        elsewhere(project, apiKey("lin_later"));
+        linear.mockImplementation(async () => {
+          await service.hydrateFromVault();
+          return new Response(JSON.stringify({ access_token: "access-9", refresh_token: "refresh-9", expires_in: 86_399 }));
+        });
+        await service.ensureFreshToken({ force: true });
+        expect([linear.mock.calls.length, service.getToken(), ...tokens(project)]).toEqual([1, "lin_later", "lin_later", "lin_later"]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it("a turn of the grant that this computer spent does not replace the one here, also when another computer claims it", async () => {
+      const project = await setUp("this-device");
+      const { items, save, service, allTries, cleanUp } = project;
+      try {
+        service.setOAuthToken(oauth("lin_spent", 1_000));
+        await allTries();
+        await service.hydrateFromVault();
+        const spent = items.get(NEW)!.value;
+        vi.advanceTimersByTime(60_000);
+        await service.ensureFreshToken({ force: true });
+        expect(service.getToken()).toBe("access-9");
+        for (const scope of [OLD, NEW]) save(scope, spent, "other-device");
+        await service.hydrateFromVault();
+        expect(service.getToken()).toBe("access-9");
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each([
+      { fault: "a sign-out came before the upload", older: "lin_old" },
+      { fault: "a sign-out came before the upload", older: null },
+      { fault: "the DAEX session was expired", older: "lin_old" },
+      { fault: "the DAEX session was expired", older: null },
+    ])("an older item of the account never replaces a sign-in here, which reaches the account later: $fault (older: $older)", async ({ fault, older }) => {
+      const project = await setUp();
+      const { root, home, account, items, service, allTries, cleanUp } = project;
+      try {
+        elsewhere(project, older && apiKey(older));
+        const inAccount = new Map(items);
+        if (fault.startsWith("a sign-out")) account.uploads = false;
+        else Object.assign(account, { userId: null, absent: "user_ada" });
+        service.setToken("lin_new");
+        await allTries();
+        await service.hydrateFromVault();
+        expect(fs.readFileSync(path.join(findProjectHome(root, home)!, "linear-sign-in.brain.json"), "utf8")).not.toContain("lin_");
+        if (fault.startsWith("a sign-out")) {
+          Object.assign(account, { userId: null, absent: null });
+          service.purgeAccountCredentials();
+          items.clear();
+          for (const [scope, item] of inAccount) items.set(scope, item);
+        }
+        Object.assign(account, { userId: "user_ada", uploads: true });
+        await service.hydrateFromVault();
+        await allTries();
+        expect([service.getToken(), ...tokens(project)]).toEqual(["lin_new", "lin_new", "lin_new"]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each(["lin_other", null])("a connection that this account never had stays on this computer (the account's item: %s)", async (token) => {
+      const project = await setUp();
+      const { root, account, items, service, allTries, cleanUp } = project;
+      const value = token && apiKey(token);
+      const OTHER = "repo:github.com/acme/other";
+      const moveTo = (name: string) => fs.writeFileSync(path.join(root, ".git", "config"), `[remote "origin"]\n\turl = https://github.com/acme/${name}.git\n`);
+      const stays = async (mine: string) => {
+        const before = [...items].map(([scope, item]) => [scope, item.value]);
+        await service.hydrateFromVault();
+        await allTries();
+        expect([service.getToken(), [...items].map(([scope, item]) => [scope, item.value])]).toEqual([mine, before]);
+      };
+      try {
+        // Made while nobody was signed in, and the account's item is newer.
+        Object.assign(account, { userId: null, absent: null });
+        service.setToken("lin_signed_out");
+        account.userId = "user_ada";
+        elsewhere(project, value);
+        await stays("lin_signed_out");
+
+        // Made while the session was expired, so the account could not take it. Another computer changed the item later.
+        Object.assign(account, { userId: null, absent: "user_ada" });
+        service.setToken("lin_expired");
+        await allTries();
+        elsewhere(project, value);
+        account.userId = "user_ada";
+        await stays("lin_expired");
+
+        // The first account took this one. Another account has its own.
+        service.setToken("lin_ada");
+        await allTries();
+        await service.hydrateFromVault();
+        elsewhere(project, value);
+        account.userId = "user_bo";
+        await stays("lin_ada");
+
+        // The folder has another repository now, and that one has its own too.
+        account.userId = "user_ada";
+        moveTo("other");
+        elsewhere(project, value, [OTHER]);
+        await stays("lin_ada");
+
+        // Back in the first repository and account, the newest change counts again.
+        moveTo("renamed");
+        await service.hydrateFromVault();
+        expect(service.getToken()).toBe(token);
       } finally {
         cleanUp();
       }

@@ -380,6 +380,10 @@ export const IPC = {
    */
   remoteRuntimePortForwardsInvalidated:
     "ade.remoteRuntime.portForwardsInvalidated",
+  /** Starts Linear's browser sign-in on another machine and takes its callback on this computer. */
+  remoteRuntimeStartLinearSignIn: "ade.remoteRuntime.startLinearSignIn",
+  /** That sign-in ended on its machine: this computer stops listening. */
+  remoteRuntimeEndLinearSignIn: "ade.remoteRuntime.endLinearSignIn",
   remoteRuntimeAttachmentUploadCapability: "ade.remoteRuntime.attachmentUploadCapability",
   remoteRuntimeUploadChatAttachment: "ade.remoteRuntime.uploadChatAttachment",
   remoteRuntimeStreamEvents: "ade.remoteRuntime.streamEvents",
@@ -1443,6 +1447,8 @@ export const IPC = {
   adeCloudChatMessages: "ade.adeCloud.chatMessages.list",
   adeCloudChatMessageCancel: "ade.adeCloud.chatMessages.cancel",
   adeCloudAccountCall: "ade.adeCloud.accountCall",
+  /** Linear and Jira connections of a project with no computer on (`accountProjectConnections.ts`). */
+  adeCloudProjectConnection: "ade.adeCloud.projectConnection",
   cloudListMachines: "ade.cloud.listMachines",
   cloudMachineAction: "ade.cloud.machineAction",
   cloudGetAgentLimits: "ade.cloud.getAgentLimits",
@@ -1768,6 +1774,7 @@ export const IPC = {
   ctoClearLinearOAuthClient: "ade.cto.clearLinearOAuthClient",
   ctoStartLinearOAuth: "ade.cto.startLinearOAuth",
   ctoGetLinearOAuthSession: "ade.cto.getLinearOAuthSession",
+  ctoCancelLinearOAuth: "ade.cto.cancelLinearOAuth",
   ctoRunProjectScan: "ade.cto.runProjectScan",
   keepAwakeGet: "ade.keepAwake.get",
   keepAwakeSetLevel: "ade.keepAwake.setLevel",
