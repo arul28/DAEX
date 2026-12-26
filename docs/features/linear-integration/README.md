@@ -190,6 +190,11 @@ token never leave the computer.
   account and says that a change needs a computer
   (`computerCanChangeConnections`): it has no write path to a project's
   connection in the account vault. The phone's Jira page follows the same rule.
+- Both pages are about one project. They close when another project opens, for
+  example from a link (`closes(whenLeaving:)`), and stay when another computer
+  answers for the same account project.
+- When nobody answers (`checkFailed`), the Linear page says so with **Retry**,
+  and does not offer to connect.
 - **Disconnect** asks first and names its reach (`credentialStorage`). With no
   computer online, or an older one, it is greyed with the reason. It is never
   queued. The screen shows the status that the computer answers: a Linear key in
