@@ -48,21 +48,29 @@ export function neutralRecord(
   return { type: role, timestamp: timestamp ?? null, message: { role, content: text } };
 }
 
-const PRODUCT_HEADING_PROMPT = new RegExp(
-  String.raw`(?:^\s*(?:<user_query>\s*)?|\n\n---\n\n)## ${PRODUCT_NAME_PATTERN}\b`,
-  "u",
-);
+const PRODUCT_HEADING_PROMPT = new RegExp(String.raw`^\s*(?:<user_query>\s*)?## ${PRODUCT_NAME_PATTERN}\b`, "u");
+const PRODUCT_HEADING_AFTER_PROMPT = new RegExp(String.raw`\n\n---\n\n## ${PRODUCT_NAME_PATTERN}\n`, "u");
 
 /**
- * The first prompt of DAEX's own ACP chats carries the guidance block, headed
- * "## DAEX" (or "## ADE" before the rename): after the person's text and a
- * `---` rule, or first in older chats. Some providers wrap the prompt in
- * `<user_query>`, so the check looks inside that wrapper too. A DAEX terminal's
- * block has another heading ("DAEX session guidance"), so it does not match.
+ * DAEX's guidance block at the start of a text, headed "## DAEX" (or "## ADE"
+ * before the rename). Some providers wrap the prompt in `<user_query>` first,
+ * so the check looks inside that wrapper too.
  */
 export function startsWithAdeGuidance(text: string | null | undefined): boolean {
   if (!text) return false;
   return PRODUCT_HEADING_PROMPT.test(text);
+}
+
+/**
+ * Whether a session's first prompt is one a DAEX ACP chat sent: the guidance
+ * block after the person's text and a `---` rule, or first in older chats.
+ * After the rule only the bare heading line counts, so a person's own
+ * "## DAEX notes" does not. A DAEX terminal's block has another heading ("DAEX
+ * session guidance"), so its session stays importable.
+ */
+export function isAdeChatOpeningPrompt(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return startsWithAdeGuidance(text) || PRODUCT_HEADING_AFTER_PROMPT.test(text);
 }
 
 /** Expand a leading `~` the way the provider CLIs do for their own env overrides. */

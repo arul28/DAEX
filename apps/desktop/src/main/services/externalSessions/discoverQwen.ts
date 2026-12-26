@@ -19,9 +19,9 @@ import {
   compact,
   createSessionReader,
   expandHomePath,
+  isAdeChatOpeningPrompt,
   neutralRecord,
   safeLookupId,
-  startsWithAdeGuidance,
   type NeutralSessionRecord,
   type SessionHistoryFile,
 } from "./discoverAcpShared";
@@ -142,7 +142,7 @@ const readQwenSession = createSessionReader({
       // Attribution (an `attribution_snapshot` row in 0.29.10, a sidecar file in
       // 0.32.0) says nothing here: chats write it too. A DAEX terminal's first
       // prompt is the person's own; its guidance goes in `--append-system-prompt`.
-      ownChat: startsWithAdeGuidance(openingPrompt),
+      ownChat: isAdeChatOpeningPrompt(openingPrompt),
     };
   },
 });

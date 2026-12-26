@@ -154,9 +154,11 @@ export function isAcpAuthError(input: unknown): boolean {
 
 function loginBlocker(provider: AcpChatProvider, methodRefused = false): string {
   const dialect = acpDialectFor(provider);
-  // The usual command and keys are for the method its own settings refuse.
+  // The usual command and keys name the method its own settings refuse. The
+  // Sign in button still works: Qwen 0.32.0 opens its picker and says which
+  // method is enforced.
   if (methodRefused) {
-    return `${dialect.displayName} is not signed in, and its settings allow only another sign-in method. Run \`${dialect.binaryNames[0]}\` in a terminal to sign in that way, then refresh AI settings.`;
+    return `${dialect.displayName} is not signed in, and its settings allow only another sign-in method. Sign in from Settings > Providers and choose that method, then refresh AI settings.`;
   }
   const keys = dialect.authProbe.apiKeyEnvVars;
   const keyHint = keys.length ? ` or set ${keys.join(" / ")}` : "";

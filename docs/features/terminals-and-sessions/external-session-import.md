@@ -426,7 +426,7 @@ connected computer, the Import button is off and says so.
 
 ### Pi
 
-- Discovery drops sessions owned by a DAEX chat (`.ade-owner` owner `sdk`) or whose first prompt carries the `## DAEX` (older: `## ADE`) guidance block: at its start, or after the person's text and a `---` rule. The tracked-terminal lookup uses `defaultHomeOnly`.
+- Discovery drops sessions owned by a DAEX chat (`.ade-owner` owner `sdk`) or opening with the `## DAEX` (older: `## ADE`) guidance block. The tracked-terminal lookup uses `defaultHomeOnly`.
 
 ### Muse
 
@@ -445,6 +445,9 @@ thinner row, never a throw) and stop once enough rows survive.
 | Grok | `$GROK_HOME/sessions/<encoded cwd>/<id>/` | `session_kind` `subagent` or `headless`, or an `## DAEX` (older: `## ADE`) first prompt |
 | Copilot | `$COPILOT_HOME/session-state/<uuid>/` | `client_name` starting with `ade` (older SDK chats: DAEX's prompt in the first system message) |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<id>.db` | ACP system prompt opening with `## DAEX` (older: `## ADE`); subagent conversations dropped |
+
+DAEX puts that block after the person's text and a `---` rule, or first in older
+chats (`isAdeChatOpeningPrompt`).
 
 Copilot discovery reads files, not the SDK's `listSessions()` (which needs a
 running runtime and lacks the fields).
