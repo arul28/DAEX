@@ -16,6 +16,7 @@
 
 import { BRAND } from "../../../desktop/src/shared/brand";
 import type { CloudWaitUntil } from "./analytics";
+import { savedChatTitle } from "./chats";
 import { CLOUD_CHATS_ENDED_QUERY, CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudRunnerChatMoveResponse } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { isMacRow, type MacDeleteAfterSave } from "./macProvider";
@@ -89,6 +90,25 @@ export const liveRunnerOfLaunchBinds = (
 
 /** A runner's size inside a sentence: its tier, or its shape's name. */
 export const runnerSizeName = (size: CloudSize): string => size.tier ?? size.label;
+
+/**
+ * The title of the chat that borrowed a computer, for an email. Null for a chat on the person's own machine: only
+ * cloud chats are saved here, so the server never had it. A read that fails never holds the email back.
+ */
+export async function borrowingChatTitle(env: CloudEnv, userId: string, chatId: string): Promise<string | null> {
+  return await savedChatTitle(env, userId, chatId, Date.now()).catch((error: unknown) => {
+    reportCloudFailure("cloud.runner_chat_title_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    return null;
+  });
+}
+
+const BORROWER_TITLE_MAX = 80;
+/** Who borrowed a computer, inside a sentence: "\"Fix the login\"", else "a chat in acme/web", else "a chat". */
+export function borrowerPhrase(title: string | null | undefined, projectOrigin?: string | null): string {
+  if (title) return `"${title.length > BORROWER_TITLE_MAX ? `${title.slice(0, BORROWER_TITLE_MAX - 1).trimEnd()}…` : title}"`;
+  const project = projectOrigin?.split("/").slice(1).join("/");
+  return project ? `a chat in ${project}` : "a chat";
+}
 
 /** Server metadata entries written onto a borrowed runner computer. */
 export function runnerMetadataOf(runner: CloudRunnerFacts | null | undefined): Record<string, string> {

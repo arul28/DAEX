@@ -40,7 +40,7 @@ import { deleteCapsule, deleteCapsulesForLane, deleteCapsulesForMachine } from "
 import { deleteGitSummariesForMachineStatement, deleteGitSummaryForLaneStatement } from "./gitSummaries";
 import { deleteMentionSnapshotsForMachineStatement, dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import { deleteAllAccountPrProof } from "./prProof";
-import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
+import { callingComputer, cliSessionCopy, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
 import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatements, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, showPendingSettles, type SummaryPatch } from "./sessionEditRows";
@@ -657,6 +657,19 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
     return null;
   }
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** The title of a chat or CLI session as its newest saved copy has it; null when none is saved, or it can't be read. */
+export async function savedChatTitle(env: CloudEnv, userId: string, chatId: string, now: number): Promise<string | null> {
+  const [chat, cli] = await Promise.all([
+    env.DB.prepare("select * from cloud_chat_copies where user_id = ? and chat_id = ? order by updated_at desc limit 1").bind(userId, chatId).first<CopyRow>(),
+    env.DB.prepare("select machine_key from cloud_session_copies where user_id = ? and session_id = ? and kind = 'cli' order by updated_at desc limit 1")
+      .bind(userId, chatId).first<{ machine_key: string }>(),
+  ]);
+  const keys = chat || cli ? await userKeys(env, userId, now) : null;
+  if (!keys) return null;
+  const title = chat ? (await openSummary(keys, chat))?.title : (await cliSessionCopy(env, keys, userId, cli!.machine_key, chatId))?.title;
+  return typeof title === "string" ? title.replace(/\s+/g, " ").trim() || null : null;
 }
 
 /**

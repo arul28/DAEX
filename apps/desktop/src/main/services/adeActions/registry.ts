@@ -6461,6 +6461,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
     chatEnded: isCloudRunnerChatEnded,
+    chatTitle: async (chatSessionId) => (await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger))?.sessions?.get(chatSessionId)?.title?.trim() || null,
     alwaysAllow,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
