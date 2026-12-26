@@ -165,6 +165,10 @@ final class AccountCloudStore: ObservableObject {
   private var savedProofReads: [String: Task<(proof: CloudSavedChatProof?, answered: Bool), Never>] = [:]
   private static let savedProofKeptBytes = 24 * 1024 * 1024
   private static let savedProofNoneKept: TimeInterval = 300
+  /// The account's saved chats, read to find a chat's helpers (`helperSavedProof`).
+  private var helperChatsRead: (at: Date, read: Task<[CloudSavedChatRow]?, Never>)?
+  private static let helperChatsKept: TimeInterval = 60
+  private static let helpersAsked = 12
 
   /// Where a saved chat's scroll-back stands.
   private struct TranscriptPaging {
@@ -844,6 +848,37 @@ final class AccountCloudStore: ObservableObject {
     return result.proof
   }
 
+  /// A proof the chat's own places don't have, from the copy one of its
+  /// helpers saved: a chat it started, or one of theirs, on any DAEX Cloud
+  /// computer. Account reads only, so no computer wakes. `fresh` as in `savedProof`.
+  func helperSavedProof(chatId: String, artifactId: String, fresh: Bool = false, using sync: SyncService) async -> CloudSavedChatProof? {
+    let generation = accountGeneration
+    let read: Task<[CloudSavedChatRow]?, Never>
+    if let kept = helperChatsRead, Date().timeIntervalSince(kept.at) < Self.helperChatsKept {
+      read = kept.read
+    } else {
+      read = Task { @MainActor [weak sync] in
+        guard let client = await sync?.cloudServerClient() else { return nil }
+        return try? await client.savedChats(maxPages: 10)
+      }
+      helperChatsRead = (Date(), read)
+    }
+    let chats = await read.value
+    guard generation == accountGeneration else { return nil }
+    guard let chats else {
+      // No answer: the next citation asks again.
+      if helperChatsRead?.read == read { helperChatsRead = nil }
+      return nil
+    }
+    for row in cloudSavedHelperCopies(chatId, chats: chats).prefix(Self.helpersAsked) {
+      if let proof = await savedProof(accountMachineKey: row.machineKey, chatId: row.chatId, artifactId: artifactId, fresh: fresh, using: sync) {
+        return proof
+      }
+      guard generation == accountGeneration, !Task.isCancelled else { return nil }
+    }
+    return nil
+  }
+
   private func keepSavedProof(id: String, proof: CloudSavedChatProof?) {
     savedProofOrder.removeAll { $0 == id }
     savedProofOrder.append(id)
@@ -1123,6 +1158,8 @@ final class AccountCloudStore: ObservableObject {
     savedProofOrder = []
     for task in savedProofReads.values { task.cancel() }
     savedProofReads = [:]
+    helperChatsRead?.read.cancel()
+    helperChatsRead = nil
     CloudSponsoredStore.shared.reset()
   }
 
