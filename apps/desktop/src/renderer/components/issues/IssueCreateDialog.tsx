@@ -51,6 +51,7 @@ import { useActiveProjectRoot } from "../../state/appStore";
 import { noteLinearIssueCreated, useLinearPickerCatalog } from "./linearIssueStore";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { useSimilarIssues } from "./useSimilarIssues";
+import { issueSaveFailure } from "./issueEditing";
 import { IssueChangeBlockedNotice } from "./issueViewerParts";
 import { issueChangeBlocked } from "../../lib/changeBlocked";
 import type { JiraCreateMeta, JiraUser } from "../../../shared/types/jira";
@@ -574,7 +575,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
         onClose();
       }
     } catch (cause) {
-      setError({ message: cause instanceof Error ? cause.message : "The issue was not created.", kind: "failure" });
+      setError({ message: issueSaveFailure(cause, "issue").message, kind: "failure" });
     } finally {
       setBusy(false);
     }
@@ -671,7 +672,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-3 pt-4">
           {blocked ? (
-            <div className="mb-3"><IssueChangeBlockedNotice pin={pin} reason={blocked} what="New issues" onLeave={onClose} /></div>
+            <div className="mb-3"><IssueChangeBlockedNotice reason={blocked} what="New issues" onLeave={onClose} /></div>
           ) : null}
           {provider === "jira" && !jiraConnection.loading && !jiraConnection.status?.connected ? (
             <div className="mb-3">

@@ -35,6 +35,8 @@ import {
   type CtoArchiveQuery,
   type CtoArchivePage,
   type CtoRecallArchivedArgs,
+  type CtoGetLinearIssuePickerDataResult,
+  type NormalizedLinearIssue,
   type CursorAgentUsage,
   type CursorCloudAgentSummary,
   type CursorCloudArtifactDownload,
@@ -1314,10 +1316,11 @@ function createLocalPersistenceNamespaces(localState: AdapterInfra["localState"]
 }
 
 
-// Wired method-by-method on purpose. The person's own browser may sign in to
-// Linear, save a key and disconnect (`linearSignIn.ts`); the host refuses those
-// from any other device. The agent and issue-tracker actions below use their
-// scoped action domains, whose policy explicitly controls their reads and writes.
+// Wired method-by-method on purpose. The browser may sign in to Linear, save a
+// key and disconnect (`linearSignIn.ts`); the host takes the last two only from
+// the person's own phone or browser. The agent and issue-tracker actions below
+// use their scoped action domains, whose policy explicitly controls their reads
+// and writes.
 // The CTO page passes its home machine's pin (preload/global.d.ts `cto`): a
 // pin naming another machine must refuse, not read or create a CTO session on
 // this one. Values are the pin's argument position.
@@ -1517,12 +1520,18 @@ function createCtoNamespace(
     listLinearProjectMilestones: (args?: unknown) => call("cto.listLinearProjectMilestones", args, []),
     uploadLinearFile: (args?: unknown) => call("cto.uploadLinearFile", args, null, false),
     updateLinearIssue: (args?: unknown) => call("cto.updateLinearIssue", args, null),
-    cancelLinearIssue: (issueId: string) => call(
-      "linear_issue_tracker.cancelIssue",
-      { argsList: [issueId] },
-      unavailableOnHost(`Linear issue cancellation is unavailable on the connected ${BRAND.NAME} host.`),
-      false,
-    ),
+    // No computer takes a cancel by name, so this is an edit to the team's Canceled state.
+    cancelLinearIssue: async (issueId: string) => {
+      const unavailable = unavailableOnHost(`Linear issue cancellation is unavailable on the connected ${BRAND.NAME} host.`);
+      const issue = await call<NormalizedLinearIssue | null>("cto.getLinearIssue", { issueId }, unavailable);
+      if (!issue) throw new Error("Linear did not return that issue.");
+      if (issue.stateType === "completed" || issue.stateType === "canceled") return { canceled: false, issue };
+      const { states } = await call<CtoGetLinearIssuePickerDataResult>("cto.getLinearIssuePickerData", {}, unavailable);
+      const canceled = states.find((state) => state.type === "canceled" && state.teamKey === issue.teamKey);
+      if (!canceled) throw new Error(`Team ${issue.teamKey} has no Canceled state.`);
+      const updated = await call<NormalizedLinearIssue | null>("cto.updateLinearIssue", { issueId: issue.id, stateId: canceled.id }, unavailable, false);
+      return { canceled: true, issue: updated };
+    },
     countLinearIssues: (args?: unknown) => call("cto.countLinearIssues", args, { counts: {} }),
     getLinearCustomViews: () => call("cto.getLinearCustomViews", {}, []),
     // An older host without these commands: preferences reject (the list uses

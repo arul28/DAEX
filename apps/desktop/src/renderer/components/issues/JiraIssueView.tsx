@@ -359,7 +359,7 @@ export function JiraIssueView({
               ) : <span className="text-[color:var(--kit-text-3)]">None</span>}
             </SideRow>
             <SideRow label="Due date">
-              <IssueDueDatePicker value={issue.dueDate} disabled={!editable} onPick={(dueDate) => editing?.onSetDueDate(dueDate)} />
+              <IssueDueDatePicker value={issue.dueDate} disabled={!editable} disabledReason={editing?.readOnlyReason} onPick={(dueDate) => editing?.onSetDueDate(dueDate)} />
             </SideRow>
           </dl>
           <div className="kit-rule my-2" />
@@ -386,7 +386,7 @@ export function JiraIssueView({
           />
         </div>
         <div className="ade-issue-view-body">
-          <EditableIssueBody value={issue.description} onSave={editable ? editing?.onSaveDescription : undefined} />
+          <EditableIssueBody value={issue.description} onSave={editable ? editing?.onSaveDescription : undefined} readOnlyReason={editing?.readOnlyReason} />
           <Activity issue={issue} siteUrl={siteUrl} projectRoot={projectRoot} pin={pin} editing={editing} />
         </div>
       </div>

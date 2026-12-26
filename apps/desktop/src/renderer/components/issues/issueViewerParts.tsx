@@ -12,7 +12,7 @@ import { noticeKindModel } from "../ui/notice/noticeKind";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { NoProjectCopyNotice } from "../settings/ProjectComputersNotice";
 import { BranchIcon } from "../ui/vcsIcons";
-import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { NEEDS_ONLINE_COMPUTER } from "../../lib/changeBlocked";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -207,15 +207,14 @@ export function IssueNoMachineNotice({ url, openLabel, onLeave }: { url?: string
   );
 }
 
-/** The issue can be read but not changed through `pin` now, and no tracker said so. `reason` is from `issueChangeBlocked`. */
-export function IssueChangeBlockedNotice({ pin, reason, what = "Changes to this issue", onLeave }: {
-  pin: OpenProjectBinding | null;
+/** The issue can be read but not changed now, and no tracker said so. `reason` is from `issueChangeBlocked`. */
+export function IssueChangeBlockedNotice({ reason, what = "Changes to this issue", onLeave }: {
   reason: string;
   /** What needs the computer; starts the sentence. */
   what?: string;
   onLeave?: () => void;
 }) {
-  if (isAccountAnsweredPin(pin)) return <NoProjectCopyNotice what={what} />;
+  if (reason === NEEDS_ONLINE_COMPUTER) return <NoProjectCopyNotice what={what} onLeave={onLeave} />;
   return (
     <Banner
       layout="inline"

@@ -219,9 +219,11 @@ redirect address on file with Linear:
   the sign-ins that wait: this browser drops its own, and the computer refuses each
   one that started before the disconnect (`getDisconnects()`), from any window,
   phone or browser. A sign-in that waits on another computer is not ended.
-- The API key goes to the same computer (`cto.setLinearToken`), which checks and
-  keeps it; the browser keeps no copy. Adding the agent to a workspace has no worker bounce, so it needs the
-  desktop app.
+- The API key goes to the same computer (`cto.setLinearToken`). It saves the key,
+  then answers with Linear's word on it; the browser keeps no copy. A key that
+  Linear refuses stays saved, as in the desktop app, until a new one or a
+  sign-in replaces it.
+- Adding the agent to a workspace has no worker bounce, so it needs the desktop app.
 - Another origin than the two listed ones (a local build) gets no browser sign-in.
 
 ## With no computer

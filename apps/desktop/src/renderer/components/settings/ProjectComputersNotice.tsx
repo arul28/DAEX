@@ -48,9 +48,10 @@ function computersTitle(copies: readonly RepositoryCopy[], projectName: string):
 /**
  * The computers of the open project while none of them can answer: what they
  * are doing, and what the person can do about it. DAEX knows online and
- * offline of an own computer, not that it sleeps, so it says offline.
+ * offline of an own computer, not that it sleeps, so it says offline. `onLeave`
+ * closes what covers the page, before "Your computers" opens it.
  */
-export function useProjectComputers(active = true): ProjectComputers {
+export function useProjectComputers(active = true, onLeave?: () => void): ProjectComputers {
   const navigate = useNavigate();
   const tab = useActiveRepositoryTab();
   const { choices } = useActiveStartOn(active);
@@ -105,7 +106,7 @@ export function useProjectComputers(active = true): ProjectComputers {
     }
     // Nothing to press, or a connect that failed: the page that knows more about that computer.
     if (!actions.length || error) {
-      actions.push({ label: "Your computers", variant: "link", onClick: () => navigate("/settings?tab=machines") });
+      actions.push({ label: "Your computers", variant: "link", onClick: () => { onLeave?.(); navigate("/settings?tab=machines"); } });
     }
     return {
       title: computersTitle(copies, projectName),
@@ -124,7 +125,7 @@ export function useProjectComputers(active = true): ProjectComputers {
         />
       ) : null,
     };
-  }, [adding, choices, connect, connecting, error, navigate, projectName, repoKey]);
+  }, [adding, choices, connect, connecting, error, navigate, onLeave, projectName, repoKey]);
 }
 
 /**
@@ -132,8 +133,8 @@ export function useProjectComputers(active = true): ProjectComputers {
  * answer: which computers have it, and the way to get one back. `what` names
  * what waits, for a page that still shows the rest.
  */
-export function NoProjectCopyNotice({ what = "These settings" }: { what?: string }) {
-  const computers = useProjectComputers();
+export function NoProjectCopyNotice({ what = "These settings", onLeave }: { what?: string; onLeave?: () => void }) {
+  const computers = useProjectComputers(true, onLeave);
   return (
     <>
       <Banner

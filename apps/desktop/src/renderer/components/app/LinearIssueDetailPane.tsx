@@ -89,6 +89,7 @@ export function LinearIssueDetails({
   onEdit: requestEdit,
   editPending,
   onOpenIssue,
+  onLeave,
   loadingIssueId,
 }: {
   issue: BrowserIssue | null;
@@ -107,6 +108,8 @@ export function LinearIssueDetails({
   onEdit?: (issue: BrowserIssue, edit: LinearIssueEdit) => void;
   editPending?: boolean;
   onOpenIssue?: (ref: LinearIssueRef) => void;
+  /** Closes the window around this pane, before a link opens another page. */
+  onLeave?: () => void;
   loadingIssueId: string | null;
 }) {
   // Comments go to Linear through the reader copy's machine.
@@ -125,7 +128,7 @@ export function LinearIssueDetails({
   return (
     <aside className="flex min-h-0 flex-col overflow-hidden bg-black/[0.08]">
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice pin={linearPin} reason={blocked} /></div> : null}
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice reason={blocked} onLeave={onLeave} /></div> : null}
         <LinearIssueView
           readOnlyReason={blocked}
           issue={issue}

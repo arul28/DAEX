@@ -120,7 +120,7 @@ export function LinearIssueViewer({
     body = (
       <>
         <IssueStaleBanner error={entry.error} onRetry={entry.refresh} />
-        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice pin={entry.pin} reason={blocked} onLeave={onClose} /></div> : null}
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice reason={blocked} onLeave={onClose} /></div> : null}
         <LinearIssueView
           issue={issue}
           catalog={catalog ?? EMPTY_CATALOG}

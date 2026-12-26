@@ -168,7 +168,7 @@ export function JiraIssueViewer({
     body = (
       <>
         <IssueStaleBanner error={entry.error ? jiraErrorMessage(entry.error, "Jira request failed.") : null} onRetry={entry.refresh} />
-        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice pin={pin} reason={blocked} onLeave={onClose} /></div>
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice reason={blocked} onLeave={onClose} /></div>
           : readOnlyReason && isCompleteJiraIssue(entry) ? <JiraPermissionNotice reason={readOnlyReason} onLeave={onClose} /> : null}
         <JiraIssueView
           issue={issue}

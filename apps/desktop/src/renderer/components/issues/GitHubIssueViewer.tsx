@@ -24,10 +24,12 @@ import {
 } from "./githubIssueStore";
 import type { GitHubIssueEditing } from "./GitHubIssueView";
 import type { GitHubIssueWriteAccess } from "../../../shared/types";
+import { issueChangeBlocked } from "../../lib/changeBlocked";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import {
   copyIssueText,
   IssueActionDock,
+  IssueChangeBlockedNotice,
   IssueNoMachineNotice,
   IssueStaleBanner,
   IssueViewerFrame,
@@ -55,11 +57,12 @@ export function GitHubIssueViewer({
   const repo = useMemo(() => ({ owner: githubRef.owner, name: githubRef.repo }), [githubRef.owner, githubRef.repo]);
   const access = useGitHubIssueWriteAccess(repo);
   const catalog = useGitHubRepoCatalog(repo);
+  const blocked = issueChangeBlocked("github.updateIssue", entry.pin);
   // A copy from a list row holds only some labels and assignees; replacing a
   // set from it would drop the rest, so edits wait for the whole issue.
   const readOnlyReason = issue && !isCompleteGitHubIssue(entry)
     ? entry.error ? `${BRAND.NAME} couldn't read the whole issue. Retry to edit it.` : "Reading the whole issue from GitHub…"
-    : issueReadOnlyReason(access);
+    : blocked ?? issueReadOnlyReason(access);
   const editing = useMemo<GitHubIssueEditing | undefined>(() => {
     if (!issue) return undefined;
     const fail = (error: unknown) => {
@@ -147,7 +150,8 @@ export function GitHubIssueViewer({
     body = (
       <>
         <IssueStaleBanner error={entry.error} onRetry={entry.refresh} />
-        {access && !access.writeSource ? <WriteAccessNotice access={access} onLeave={onClose} /> : null}
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice reason={blocked} onLeave={onClose} /></div>
+          : access && !access.writeSource ? <WriteAccessNotice access={access} onLeave={onClose} /> : null}
         <GitHubIssueView
           issue={issue}
           activityDefaultOpen

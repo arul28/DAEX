@@ -9,11 +9,12 @@ export const NEEDS_ONLINE_COMPUTER = "Needs a computer with this project online.
 
 /**
  * Why an issue can't be created or changed through `pin` now, or null. With no
- * computer online the account answers, and it only reads issues. DAEX Web can
- * also meet a computer that is too old to take `action` from a browser.
+ * computer online there is no pin, or the account answers, and it only reads
+ * issues. DAEX Web can also meet a computer that is too old to take `action`
+ * from a browser.
  */
 export function issueChangeBlocked(action: string, pin: OpenProjectBinding | null | undefined): string | null {
-  if (isAccountAnsweredPin(pin)) return NEEDS_ONLINE_COMPUTER;
+  if (!pin || isAccountAnsweredPin(pin)) return NEEDS_ONLINE_COMPUTER;
   const { supported, machineName } = checkWebHostActionSupport(action, pin);
   return supported === false ? formatUnsupportedRemoteCommandMessage(machineName) : null;
 }
