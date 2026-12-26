@@ -173,7 +173,7 @@
     "autoprefixer": "^10.7.1",
     "babel-plugin-react-compiler": "^1.0.0",
     "clsx": "^2.1.1",
-    "electron": "^44.10.1",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
     "eslint": "^8.57.1",
     "eslint-plugin-react-hooks": "^7.1.1",
