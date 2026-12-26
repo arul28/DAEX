@@ -278,10 +278,14 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   }, [jiraConnection.status?.siteUrl, jiraIdentity, pinKey, projectRoot, provider]);
   useEffect(() => {
     if (provider !== "jira" || !jiraProjectsLoaded || !jiraBindingLoaded || jiraProjectDefaulted.current) return;
-    jiraProjectDefaulted.current = true;
-    const lastUsedProjectKey = jiraProjects.projects.some((entry) => entry.key === jira.projectKey) ? jira.projectKey : null;
-    if (jiraProjectTouched.current && lastUsedProjectKey) return;
-    const boundProjectKey = jiraBoundProjectKeys[0];
+    // Without a list, nothing tells which projects this account can use. The
+    // draft keeps its project until a list comes, then the choice is made again.
+    const hasList = jiraProjects.projects.length > 0;
+    const listed = (key: string) => jiraProjects.projects.some((entry) => entry.key === key);
+    jiraProjectDefaulted.current = hasList;
+    if (jiraProjectTouched.current && (!hasList || listed(jira.projectKey))) return;
+    const boundProjectKey = hasList ? jiraBoundProjectKeys.find(listed) : jiraBoundProjectKeys[0];
+    const lastUsedProjectKey = listed(jira.projectKey) ? jira.projectKey : null;
     const projectKey = boundProjectKey ?? lastUsedProjectKey ?? jiraProjects.projects[0]?.key;
     if (projectKey && projectKey !== jira.projectKey) {
       setJira((current) => ({ ...current, projectKey, issueTypeId: "", assigneeAccountId: null, priorityId: null, labels: [] }));
