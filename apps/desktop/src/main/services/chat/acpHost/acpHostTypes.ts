@@ -533,11 +533,11 @@ export type AcpOwnPlanMode = {
   /** The plan (Markdown) in a request to leave Plan mode; null for any other request. */
   readPlanExit(toolCall: AcpToolCallUpdate): string | null;
   /**
-   * The option that approves the plan. `pickedByPerson`: the chat itself is in
-   * Plan, so there is no other mode of the person's to go back to and the
-   * agent must continue in its ask-first mode.
+   * The options that approve the plan, the best one first. `pickedByPerson`: the
+   * chat itself is in Plan, so there is no other mode of the person's to go back
+   * to. It continues in Edit, the lowest mode above Plan that a chat offers.
    */
-  approveOptionId(args: { pickedByPerson: boolean }): string;
+  approveOptionIds(args: { pickedByPerson: boolean }): readonly string[];
 };
 
 /** See `AcpDialect.autoEditAllowOption`. `cwd` is the folder the agent session opened in. */

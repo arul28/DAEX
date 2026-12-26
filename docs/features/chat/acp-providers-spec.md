@@ -180,10 +180,11 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
 - Leaving Plan: `exit_plan_mode` asks through `session/request_permission` with
   the Markdown in `rawInput.plan`. DAEX shows the shared plan card, also in Full
   access. Implement answers `restore_previous` (the mode before Plan), or
-  `proceed_once` (Ask) when the person put the chat in Plan, since Qwen's own
-  "previous" there is its broader `auto`; the chat then shows Ask. Keep planning
-  answers `cancel`: Qwen ends the turn and stays in Plan, so words typed on the
-  card go as the next message.
+  `proceed_always` when the person put the chat in Plan: Qwen's own "previous"
+  there is its broader `auto`, and the chat then shows Edit, the lowest mode
+  above Plan that a Qwen chat offers. Keep planning answers `cancel`: Qwen ends
+  the turn and stays in Plan, so words typed on the card are queued as the next
+  message.
 - Usage: `usage_update { used, size }` is the context meter. Token totals come
   from Qwen's ledger `<runtime dir>/usage/token-usage-YYYY-MM.jsonl`: DAEX reads
   rows appended during the turn (size mark at start, bounded tail, both month

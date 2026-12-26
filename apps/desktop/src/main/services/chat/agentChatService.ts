@@ -48560,7 +48560,7 @@ export function createAgentChatService(args: {
    *
    * Into it from the person's mode: only `acpAgentPlans` is set, so the person's
    * mode stays what the chat reopens in and goes back to. Out of it from a chat
-   * the person put in Plan: that plan is approved, so the chat asks from now on.
+   * the person put in Plan: that plan is approved, so the chat is in Edit now.
    */
   const syncAcpOwnPlanMode = (managed: ManagedChatSession, runtime: AcpRuntime, planning: boolean): void => {
     const pickedByPerson = resolveAcpPermissionMode(managed.session) === "plan";
@@ -48570,7 +48570,7 @@ export function createAgentChatService(args: {
     } else if (managed.acpAgentPlans) {
       managed.acpAgentPlans = false;
     } else if (pickedByPerson && runtime.permissionMode === "plan" && !managed.session.sideChatParentSessionId) {
-      applyLegacyPermissionModeToNativeControls(managed.session, "default");
+      applyLegacyPermissionModeToNativeControls(managed.session, "edit");
       reassertIdentityPermissionMode(managed.session);
       managed.session.acpPermissionMode = acpPermissionModeFromLegacyPermissionMode(
         managed.session.permissionMode,
@@ -48833,11 +48833,11 @@ export function createAgentChatService(args: {
           providerLabel: runtime.dialect.displayName,
           decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
         });
-    /** The option that approves the plan, when the agent offers it. */
+    /** The option that approves the plan, when the agent offers one. */
     const planApproval = plan
-      ? pending.options.find((option) => option.optionId === runtime.dialect.ownPlanMode?.approveOptionId({
-          pickedByPerson: runtime.permissionMode === "plan",
-        })) ?? null
+      ? runtime.dialect.ownPlanMode?.approveOptionIds({ pickedByPerson: runtime.permissionMode === "plan" })
+          .map((id) => pending.options.find((option) => option.optionId === id))
+          .find((option) => option !== undefined) ?? null
       : null;
     // `emitPendingInputRequest` advertises `itemId ?? requestId` as the card's
     // id, and that is the id every answer path routes on. The waiter map must
@@ -49048,12 +49048,13 @@ export function createAgentChatService(args: {
         }
         if (option) pending.select(option.id);
         else pending.cancel();
-        // The agent's "keep planning" has no room for words: what the person
-        // wrote on the plan card goes to it as their next message.
+        // The agent's "keep planning" has no room for words and ends the turn:
+        // what the person wrote on the plan card is their next message. Queued,
+        // because the ending turn would take it and never answer.
         const feedback = plan && response.decision === "decline" ? response.responseText?.trim() : "";
         if (feedback) {
           queueMicrotask(() => {
-            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "auto" }, { sentByUser: true })
+            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, { sentByUser: true })
               .catch((error) => {
                 logger.warn("agent_chat.acp_plan_feedback_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
               });

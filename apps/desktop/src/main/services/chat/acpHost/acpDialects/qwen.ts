@@ -380,7 +380,7 @@ export const qwenBackgroundReportTurn: AcpBackgroundReportTurn = {
  *
  * A mode set by `session/set_config_option` sends no `current_mode_update`. The
  * mode "before Plan" of a chat opened in Plan is Qwen's own start mode, `auto`,
- * which the person never picked: approving there sends `proceed_once`.
+ * which the person never picked and which is broader than Edit.
  */
 export const qwenPlanMode: AcpOwnPlanMode = {
   modeId: "plan",
@@ -388,7 +388,7 @@ export const qwenPlanMode: AcpOwnPlanMode = {
     if (asRecord(toolCall._meta)?.toolName !== "exit_plan_mode") return null;
     return toOptionalString(asRecord(toolCall.rawInput)?.plan);
   },
-  approveOptionId: ({ pickedByPerson }) => (pickedByPerson ? "proceed_once" : "restore_previous"),
+  approveOptionIds: ({ pickedByPerson }) => (pickedByPerson ? ["proceed_always", "proceed_once"] : ["restore_previous", "proceed_once"]),
 };
 
 /** Extension notification Qwen sends after the session's model changes. */
