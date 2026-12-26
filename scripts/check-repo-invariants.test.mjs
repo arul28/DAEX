@@ -521,7 +521,7 @@ describe("check-repo-invariants", () => {
     const dir = makeTempDir();
     try {
       const write = (rel, content) => {
-        const full = path.join(dir, "apps/desktop/src", rel);
+        const full = path.join(dir, "apps", "desktop", "src", rel);
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content);
       };
