@@ -213,8 +213,12 @@ function alwaysAllowUpdate(value: unknown): CloudAlwaysAllowUpdate {
   const alwaysAllow = parseCloudAlwaysAllowRulesStrict(record(given.limits).alwaysAllow);
   if (!alwaysAllow) throw new InvalidCall(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
   const ifRevision = given.ifRevision === null ? null : text(given.ifRevision, 200);
-  const refusedAt = record(given.limits).linuxRefusedAt;
-  return { limits: { alwaysAllow, ...(refusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(refusedAt) } : {}) }, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
+  const { linuxRefusedAt, linuxLastNoAt } = record(given.limits);
+  const no = {
+    ...(linuxRefusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(linuxRefusedAt) } : {}),
+    ...(linuxLastNoAt !== undefined ? { linuxLastNoAt: normalizeCloudLinuxRefusedAt(linuxLastNoAt) } : {}),
+  };
+  return { limits: { alwaysAllow, ...no }, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
 }
 
 /** A list of model ids for a favorites change; an empty list when none was sent. */

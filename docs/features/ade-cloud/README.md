@@ -2666,12 +2666,17 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   - **Yes** is the `all:linux` rule, the same rule as before.
   - **Only this time** saves nothing on the account and covers the one start on
     the card, for an hour. The other starts ask again.
-  - **An answer is a record** of what the person saw: the account, the start
-    (task, repository, size, its price and how the size may move), the picked
-    size, the account's last no, and the end time. It is kept on the computer's
-    disk, so a restart keeps the picked size. Each save, each retry of a save
-    and each start compares all of it again. When a part differs, nothing is
-    saved or started and DAEX asks again.
+  - **"Only this time" is one claim.** The answer is a record of what the person
+    saw: the account, the start (task, repository, the computer it wakes, size,
+    its price and how the size may move), the picked size and its price, the
+    account's last no, and the end time. It is kept in the computer's credential
+    store, so a restart keeps it. A start finds, checks and removes it in one
+    locked step (`claim`), so of all processes one starts. With no claim DAEX
+    asks again.
+  - A yes for every agent covers every size. Its record only remembers the size
+    the person picked, and the message to the agent names that size and its
+    option (`--size` or `--shape`). When the record is lost, the start uses the
+    size the agent asked for.
   - **Only the account's own answer starts anything.** A yes that only this
     computer's copy holds, or that an older server has not confirmed, asks. A
     no in that copy still stops. With no read of the plan and prices, nothing is
@@ -2686,10 +2691,14 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
     every few minutes while it is open. A click that comes first changes nothing.
   - **No** saves `linuxRefusedAt` beside the rules and removes the Linux rules,
     so an app that doesn't know the field reads "no rule" and asks, never
-    "allowed". The server keeps the time of the last no (`linuxLastNoAt`), also
-    after a later yes or "Ask me": a Linux rule from before it never counts and
-    is never stored again, so an older window or a late save can't bring it back.
-    A Linux rule newer than the no wins. After a no an agent is
+    "allowed". While it is set, no Linux rule counts. A yes or "Ask me" clears it.
+    The server decides, never a clock (`cloudNoAfterSave`): it keeps a stamp of
+    the last no (`linuxLastNoAt`), also after a later answer. A save adds a Linux
+    rule only when it names that stamp, so an older window or an app that doesn't
+    know the field can't bring one back; the rest of its save counts. So after a
+    no, an older app can't save a new Linux yes until it is updated. A no stops
+    each start that has not been approved yet, not one already on its way to the
+    server. After a no an agent is
     refused with no card, until the person asks for the cloud in that chat (then
     the question may show again; their words grant nothing).
   - The answer also covers the wake of a Linux computer, with or without a lane.
@@ -2700,11 +2709,12 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
     no. A server that doesn't keep the field answers without it, and the card
     then reads the answer through a computer.
   - Not covered: Macs, the iPhone, limit cards, terminal and DAEX MCP callers
-    (a saved no refuses an MCP start) and automations.
+    and automations. A saved no refuses a DAEX MCP start or wake, and with no
+    confirmed read of the answer DAEX MCP is told to try again.
 - **What a Lead's computers cost** shows as one chip on its chat's status row
   (`leads/LeadCloudUseChip.tsx`), from the lists the window already holds, read
   again whenever the account is. A number the account doesn't know is left out,
-  and with no account read there is no number.
+  and after a failed read the chip hides until a read works again.
 - **Asking first**: a Mac lane (`lane_launch`), a Mac's `wake` and
   `cloud_phone` (once per session start) ask the person through one `approve()`
   gate, in a full-auto chat too (an automation excepted). A Linux computer's `wake` is under the one

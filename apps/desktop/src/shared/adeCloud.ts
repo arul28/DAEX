@@ -41,7 +41,7 @@ import type {
   CloudSustainedCpuReport,
   CloudTimedWakesCancelled,
 } from "../../../account-directory/src/cloud/contract";
-import { CLOUD_ALWAYS_ALLOW_MAX_RULES, CLOUD_INVITE_REFUSAL_REASONS, CLOUD_PLAN_SENTENCE_NAMES, CLOUD_SMALL_UNLIMITED_SENTENCE, cloudLastNoAt, cloudRuleOutlivesNo, formatCloudCents } from "../../../account-directory/src/cloud/contract";
+import { CLOUD_ALWAYS_ALLOW_MAX_RULES, CLOUD_INVITE_REFUSAL_REASONS, CLOUD_PLAN_SENTENCE_NAMES, CLOUD_SMALL_UNLIMITED_SENTENCE, cloudLastNoAt, formatCloudCents } from "../../../account-directory/src/cloud/contract";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import { cloudCatalog } from "../../../account-directory/src/cloud/plans";
 import { CLOUD_CREDIT_WORDS, cloudUnitWords, formatCloudHours, type CloudUnitWords } from "./cloudUnitWords";
@@ -909,7 +909,7 @@ export type CloudAlwaysAllow = {
   alwaysAllow: CloudAgentAlwaysAllowRule[];
   /** When the person said agents may not use the Linux computers (epoch ms), or null. Left out: the source predates the field. */
   linuxRefusedAt?: number | null;
-  /** The person's last "no", kept after a later answer: no Linux rule from before it, and no answer to a card from before it, counts again. */
+  /** The stamp of the person's last "no", kept after a later answer: a save that adds a Linux rule names it, and an answer to a card from before it doesn't count. */
   linuxLastNoAt?: number | null;
   /** Set when ADE couldn't read the account's copy: this is this computer's, and may be out of date. */
   fallback?: true;
@@ -1033,37 +1033,35 @@ export function cloudLinuxLastNoAt(value: Pick<CloudAlwaysAllow, "linuxRefusedAt
   });
 }
 
-/** The rules that count now. A Linux rule older than the person's last "no" does not. */
+/** The rules that count now: no Linux one while the person's "no" is in force. */
 export function activeCloudAlwaysAllowRules(value: CloudAlwaysAllow | null | undefined): CloudAgentAlwaysAllowRule[] {
   const rules = normalizeCloudAlwaysAllowRules(value?.alwaysAllow);
-  const lastNoAt = cloudLinuxLastNoAt(value);
-  return rules.filter((rule) => cloudRuleOutlivesNo(rule, lastNoAt));
+  return normalizeCloudLinuxRefusedAt(value?.linuxRefusedAt) == null ? rules : rules.filter((rule) => rule.os !== "linux");
 }
 
 export function cloudAgentUseAnswerOf(value: CloudAlwaysAllow | null | undefined): CloudAgentUseAnswer {
-  if (activeCloudAlwaysAllowRules(value).some(isCloudAgentUseRule)) return "yes";
-  return normalizeCloudLinuxRefusedAt(value?.linuxRefusedAt) == null ? "ask" : "no";
+  if (normalizeCloudLinuxRefusedAt(value?.linuxRefusedAt) != null) return "no";
+  return normalizeCloudAlwaysAllowRules(value?.alwaysAllow).some(isCloudAgentUseRule) ? "yes" : "ask";
 }
 
 /**
  * The account's rules with the person's answer saved in them. "No" also takes
  * the Linux rules out, so an older app, which can't read the "no", asks on its
- * own card instead of starting.
+ * own card instead of starting. It names the last "no" that `value` came with.
  */
 export function withCloudAgentUseAnswer(
   value: CloudAlwaysAllow,
   answer: CloudAgentUseAnswer,
   now: number,
-): { alwaysAllow: CloudAgentAlwaysAllowRule[]; linuxRefusedAt: number | null } {
+): { alwaysAllow: CloudAgentAlwaysAllowRule[]; linuxRefusedAt: number | null; linuxLastNoAt: number | null } {
   const rules = activeCloudAlwaysAllowRules(value).filter((rule) => !isCloudAgentUseRule(rule));
-  // Later than the last "no" by the account's own order, also when this device's clock is behind.
-  const at = Math.max(now, (cloudLinuxLastNoAt(value) ?? -1) + 1);
-  if (answer === "no") return { alwaysAllow: rules.filter((rule) => rule.os !== "linux"), linuxRefusedAt: at };
-  if (answer === "ask") return { alwaysAllow: rules, linuxRefusedAt: null };
-  const all: CloudAgentAlwaysAllowRule = { id: ALL_AGENTS_ON_LINUX, scope: "all", os: "linux", target: null, label: null, createdAt: at };
+  const linuxLastNoAt = cloudLinuxLastNoAt(value);
+  if (answer === "no") return { alwaysAllow: rules.filter((rule) => rule.os !== "linux"), linuxRefusedAt: now, linuxLastNoAt };
+  if (answer === "ask") return { alwaysAllow: rules, linuxRefusedAt: null, linuxLastNoAt };
+  const all: CloudAgentAlwaysAllowRule = { id: ALL_AGENTS_ON_LINUX, scope: "all", os: "linux", target: null, label: null, createdAt: now };
   // It covers every other Linux rule: at the cap, those make room.
   const kept = rules.length < CLOUD_ALWAYS_ALLOW_MAX_RULES ? rules : rules.filter((rule) => rule.os !== "linux");
-  return { alwaysAllow: [...kept, all], linuxRefusedAt: null };
+  return { alwaysAllow: [...kept, all], linuxRefusedAt: null, linuxLastNoAt };
 }
 
 /** Whether two always-allow lists hold the exact same rules. */
@@ -1084,18 +1082,16 @@ export function cloudAlwaysAllowRulesEqual(
 
 /**
  * True if `next` grants or widens any always-allow rule compared to `previous`
- * (adds any rule id not already present in `previous`, or makes one newer, so it
- * would beat the person's "no"). Removing rules is
+ * (adds any rule id not already present in `previous`). Removing rules is
  * tightening and returns false.
  */
 export function cloudAlwaysAllowIsWidened(
   previous: readonly CloudAgentAlwaysAllowRule[] | null | undefined,
   next: readonly CloudAgentAlwaysAllowRule[] | null | undefined,
 ): boolean {
-  const savedAt = new Map(normalizeCloudAlwaysAllowRules(previous).map((rule) => [rule.id, rule.createdAt]));
+  const prevIds = new Set(normalizeCloudAlwaysAllowRules(previous).map((rule) => rule.id));
   for (const rule of normalizeCloudAlwaysAllowRules(next)) {
-    const before = savedAt.get(rule.id);
-    if (before === undefined || rule.createdAt > before) return true;
+    if (!prevIds.has(rule.id)) return true;
   }
   return false;
 }

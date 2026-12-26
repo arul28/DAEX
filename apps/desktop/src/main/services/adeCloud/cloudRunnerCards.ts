@@ -154,7 +154,7 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
     confirm: "Wake it",
     ...(free ? { usesHours: false as const } : {}),
     personPlace: RUNNER_PERSON_PLACE,
-    laneStart: { os: "linux", projectOrigin, specsLine, detailLine, account: context.account, macOffered: Boolean(cloudMacOfferOf(context.account)) },
+    laneStart: { os: "linux", instanceId: box.instanceId, projectOrigin, specsLine, detailLine, account: context.account, macOffered: Boolean(cloudMacOfferOf(context.account)) },
   };
 }
 

@@ -2,7 +2,6 @@ import {
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
   cloudLastNoAt,
   cloudNoAfterSave,
-  cloudRuleOutlivesNo,
   type CloudAgentAlwaysAllowRule,
   type CloudAlwaysAllowState,
   type CloudAlwaysAllowValue,
@@ -36,9 +35,9 @@ import { logCloud } from "./store";
  * names the revision it replaces, so a change another device made in between
  * is refused as `limits_changed` instead of lost.
  *
- * A Linux rule from before the person's last "no" is dropped here, on every
- * read and write: an app or a window from before that "no" can send its old
- * list, and this server is the only one of them that can be changed.
+ * This server decides about the person's "no" (`cloudNoAfterSave`), and no
+ * clock does: an app or a window from before it can send its old list, and
+ * only the "no" that a write names says which list it was.
  */
 
 const SCOPE = "all";
@@ -105,15 +104,14 @@ function stateOf(stored: VaultRecord | null): CloudAlwaysAllowState | null {
   const agents = storedAgentsOf(stored.value);
   // Stored but unreadable (a newer DAEX's format): never shown as an empty list.
   if (!agents) return null;
-  const no = noOf(agents);
-  const lastNoAt = cloudLastNoAt(no);
+  const { linuxRefusedAt = null, linuxLastNoAt } = noOf(agents);
   return {
     limits: {
       ...OLD_APP_FIELDS,
       ...oldAppFieldsOf(agents),
-      alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow).filter((rule) => cloudRuleOutlivesNo(rule, lastNoAt)),
-      linuxRefusedAt: no.linuxRefusedAt ?? null,
-      linuxLastNoAt: lastNoAt,
+      alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow).filter((rule) => rule.os !== "linux" || linuxRefusedAt === null),
+      linuxRefusedAt,
+      linuxLastNoAt: cloudLastNoAt({ linuxRefusedAt, linuxLastNoAt }),
     },
     revision: stored.updatedAt || null,
     stored: true,
@@ -150,8 +148,8 @@ function changesOf(raw: unknown): Record<string, unknown> | string {
   return Object.keys(out).length ? out : "Send the always-allow rules to change.";
 }
 
-/** The stored JSON with `changes` applied to its `agents`, every other field kept. */
-function mergedValue(stored: VaultRecord | null, changes: Record<string, unknown>): string {
+/** The stored JSON with `changes` applied to its `agents`, every other field kept. `linuxLastNoAt`: the "no" the write names. */
+function mergedValue(stored: VaultRecord | null, changes: Record<string, unknown>, linuxLastNoAt: number | null): string {
   let base: Record<string, unknown> = {};
   if (stored?.value) {
     try {
@@ -163,13 +161,15 @@ function mergedValue(stored: VaultRecord | null, changes: Record<string, unknown
   }
   const agents = base.agents && typeof base.agents === "object" && !Array.isArray(base.agents) ? base.agents as Record<string, unknown> : {};
   const merged: Record<string, unknown> = { ...agents, ...changes };
-  const rules = [...alwaysAllowRulesOf(agents.alwaysAllow), ...alwaysAllowRulesOf(merged.alwaysAllow)];
-  const no = cloudNoAfterSave(noOf(agents), changes.linuxRefusedAt as number | null | undefined, rules);
+  const { no, keeps } = cloudNoAfterSave(
+    { ...noOf(agents), alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow) },
+    { linuxRefusedAt: changes.linuxRefusedAt as number | null | undefined, linuxLastNoAt },
+  );
   // The item is read by every computer as it is stored, older ones too: a rule the "no" ended leaves it. A rule this server can't read stays.
   if (Array.isArray(merged.alwaysAllow)) {
     merged.alwaysAllow = merged.alwaysAllow.filter((raw) => {
       const rule = alwaysAllowRuleOf(raw);
-      return !rule || cloudRuleOutlivesNo(rule, no.linuxLastNoAt);
+      return !rule || keeps(rule);
     });
   }
   return JSON.stringify({ ...base, v: 3, agents: { ...merged, ...no } });
@@ -205,7 +205,7 @@ export async function routeCloudAlwaysAllow(request: Request, env: RelayEnv): Pr
     scope: SCOPE,
     kind: KIND,
     key: ALWAYS_ALLOW_KEY,
-    value: mergedValue(stored, changes),
+    value: mergedValue(stored, changes, refusedAtOf((body.limits as Record<string, unknown>).linuxLastNoAt)),
     ifRevision: current ?? "absent",
   }, WRITER);
   if (written === "stale") return changedElsewhere();

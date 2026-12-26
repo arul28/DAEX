@@ -825,12 +825,13 @@ export function registerCloudIpc(args: {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSetAgentLimits)) return null;
     const rules = parseCloudAlwaysAllowRulesStrict(arg?.limits?.alwaysAllow);
     if (!rules) throw new Error(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
-    const refusedAt = arg?.limits?.linuxRefusedAt;
+    const { linuxRefusedAt, linuxLastNoAt } = arg.limits!;
     const answer = await alwaysAllow.update((current) => {
       refuseStaleAlwaysAllow(arg.base, current);
       return {
         alwaysAllow: rules,
-        ...(refusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(refusedAt) } : {}),
+        ...(linuxRefusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(linuxRefusedAt) } : {}),
+        ...(linuxLastNoAt !== undefined ? { linuxLastNoAt: normalizeCloudLinuxRefusedAt(linuxLastNoAt) } : {}),
       };
     }).catch((error: unknown) => {
       // IPC keeps only the message: a refusal carries a code, so the card shows it with no Report.

@@ -10,11 +10,12 @@
  * No Electron here: the desktop and the brain's `cloud` actions share it.
  */
 
-import { cloudNoAfterSave, cloudRuleOutlivesNo } from "../../../../../account-directory/src/cloud/contract";
+import { cloudNoAfterSave } from "../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE,
+  activeCloudAlwaysAllowRules,
   cloudAlwaysAllowRulesEqual,
   cloudLinuxLastNoAt,
   normalizeCloudAlwaysAllowRules,
@@ -43,8 +44,12 @@ function storedAgentsOf(raw: string | null | undefined): Record<string, unknown>
   }
 }
 
-/** What a save changes. `linuxRefusedAt` left out: it stays as it is. */
-export type CloudAlwaysAllowChange = Pick<CloudAlwaysAllow, "alwaysAllow" | "linuxRefusedAt">;
+/**
+ * What a save changes. `linuxRefusedAt` left out: it stays as it is.
+ * `linuxLastNoAt`: the last "no" of the list it was made from. A new Linux
+ * rule counts only when that is still the account's (`cloudNoAfterSave`).
+ */
+export type CloudAlwaysAllowChange = Omit<CloudAlwaysAllow, "fallback">;
 
 /** Another account signed in meanwhile: nothing was read from it or saved to it. */
 const otherAccount = () =>
@@ -71,12 +76,11 @@ export type CloudAlwaysAllowStore = {
 
 type CloudAlwaysAllowValueRead = { alwaysAllow: CloudAgentAlwaysAllowRule[]; linuxRefusedAt: number | null; linuxLastNoAt: number | null };
 function valueOf(agents: Record<string, unknown> | CloudAlwaysAllow | null | undefined): CloudAlwaysAllowValueRead {
-  const linuxRefusedAt = normalizeCloudLinuxRefusedAt(agents?.linuxRefusedAt);
-  const linuxLastNoAt = cloudLinuxLastNoAt({ linuxRefusedAt, linuxLastNoAt: normalizeCloudLinuxRefusedAt(agents?.linuxLastNoAt) });
+  const value = agents as CloudAlwaysAllow | null | undefined;
   return {
-    alwaysAllow: normalizeCloudAlwaysAllowRules(agents?.alwaysAllow).filter((rule) => cloudRuleOutlivesNo(rule, linuxLastNoAt)),
-    linuxRefusedAt,
-    linuxLastNoAt,
+    alwaysAllow: activeCloudAlwaysAllowRules(value),
+    linuxRefusedAt: normalizeCloudLinuxRefusedAt(value?.linuxRefusedAt),
+    linuxLastNoAt: cloudLinuxLastNoAt(value),
   };
 }
 
@@ -88,17 +92,16 @@ export function refuseStaleAlwaysAllow(base: unknown, current: CloudAlwaysAllow)
   if (!base || typeof base !== "object") return;
   const seen = base as Partial<CloudAlwaysAllow>;
   if (cloudAlwaysAllowRulesEqual(seen.alwaysAllow, current.alwaysAllow)
-    && normalizeCloudLinuxRefusedAt(seen.linuxRefusedAt) === normalizeCloudLinuxRefusedAt(current.linuxRefusedAt)) return;
+    && normalizeCloudLinuxRefusedAt(seen.linuxRefusedAt) === normalizeCloudLinuxRefusedAt(current.linuxRefusedAt)
+    && cloudLinuxLastNoAt(seen) === cloudLinuxLastNoAt(current)) return;
   throw Object.assign(new AdeExpectedError(CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE, "user"), { code: "limits_changed" });
 }
 
 /** What the store holds after `change`, or null when that is what it holds already. */
 function changed(current: CloudAlwaysAllowValueRead, change: CloudAlwaysAllowChange | null): CloudAlwaysAllowValueRead | null {
   if (!change) return null;
-  const alwaysAllow = normalizeCloudAlwaysAllowRules(change.alwaysAllow);
-  const next = change.linuxRefusedAt === undefined ? undefined : normalizeCloudLinuxRefusedAt(change.linuxRefusedAt);
-  const no = cloudNoAfterSave(current, next, [...current.alwaysAllow, ...alwaysAllow]);
-  const value = { alwaysAllow: alwaysAllow.filter((rule) => cloudRuleOutlivesNo(rule, no.linuxLastNoAt)), ...no };
+  const { no, keeps } = cloudNoAfterSave(current, change);
+  const value = { alwaysAllow: normalizeCloudAlwaysAllowRules(change.alwaysAllow).filter(keeps), ...no };
   return no.linuxRefusedAt === current.linuxRefusedAt && cloudAlwaysAllowRulesEqual(current.alwaysAllow, value.alwaysAllow) ? null : value;
 }
 
@@ -225,7 +228,7 @@ export function createCloudAlwaysAllowStore(deps: {
             // A server that predates the field drops it from a save without a word: that save goes to the vault item below.
             if (knowsNo || next.linuxRefusedAt === before.linuxRefusedAt) {
               const saved = await api.saveAlwaysAllow({
-                limits: { alwaysAllow: next.alwaysAllow, ...(knowsNo ? { linuxRefusedAt: next.linuxRefusedAt } : {}) },
+                limits: { alwaysAllow: next.alwaysAllow, ...(knowsNo ? { linuxRefusedAt: next.linuxRefusedAt, linuxLastNoAt: before.linuxLastNoAt } : {}) },
                 ifRevision: current.revision,
               });
               check();

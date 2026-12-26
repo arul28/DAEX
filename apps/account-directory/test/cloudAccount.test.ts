@@ -5663,20 +5663,20 @@ describe("ADE Cloud account data and event wakes", () => {
       ],
     });
     const ids = async () => ((await limits()).alwaysAllow as Row[]).map((rule) => rule.id);
-    // A "no" ends every older Linux yes: a window opened before it can't bring one back, not even after the "no" became "ask". An older app's own field changes neither.
-    for (const change of [{ alwaysAllow: rules, linuxRefusedAt: 5000 }, { alwaysAllow: rules }, { machinesPerDay: 5 }, { alwaysAllow: rules, linuxRefusedAt: null, linuxLastNoAt: null }]) {
+    const allLinux = { scope: "all", os: "linux", target: null, label: null, createdAt: 9000 };
+    // A "no" ends every Linux yes. An old list can't bring one back, not even after the "no" became "ask", and whatever its rules' times say. An older app's own field changes neither.
+    for (const [change, linuxRefusedAt] of [[{ alwaysAllow: rules, linuxRefusedAt: 5000 }, 5000], [{ alwaysAllow: [...rules, allLinux], linuxLastNoAt: 5000 }, 5000], [{ machinesPerDay: 5 }, 5000], [{ alwaysAllow: rules, linuxRefusedAt: null }, null], [{ alwaysAllow: [...rules, allLinux] }, null]] as Array<[Row, number | null]>) {
       expect((await save(change)).status).toBe(200);
-      expect(await ids()).toEqual(["all:mac", "chat:iphone:chat_9"]);
-      expect(await limits()).toMatchObject({ linuxRefusedAt: change.linuxRefusedAt === null ? null : 5000, linuxLastNoAt: 5000 });
+      // Older computers read the stored item itself: no Linux rule there either.
+      expect([await ids(), String((stored as Row | null)?.value).includes('"os":"linux"')]).toEqual([["all:mac", "chat:iphone:chat_9"], false]);
+      expect(await limits()).toMatchObject({ linuxRefusedAt, linuxLastNoAt: 5000 });
     }
-    // A yes given after it counts.
-    expect((await save({ alwaysAllow: [...rules, { scope: "all", os: "linux", target: null, label: null, createdAt: 6000 }] })).status).toBe(200);
-    expect((await ids()).sort()).toEqual(["all:linux", "all:mac", "chat:iphone:chat_9"]);
+    // A yes that names that "no" counts, and an older app's next save keeps it.
+    for (const named of [{ linuxLastNoAt: 5000 }, {}]) await save({ alwaysAllow: [rules[1], allLinux], ...named });
+    expect((await ids()).sort()).toEqual(["all:linux", "all:mac"]);
     // Malformed rules are refused with 400.
-    for (const bad of [{ alwaysAllow: "yes" }, { alwaysAllow: [], linuxRefusedAt: "no" }]) expect((await save(bad)).status).toBe(400);
-    expect((await save({ alwaysAllow: [{ scope: "project", os: "linux", target: "" }] })).status).toBe(400);
-    expect((await save({ alwaysAllow: [{ scope: "all", os: "windows", target: null }] })).status).toBe(400);
-    // Removing rules saves cleanly.
+    const badRules = [{ scope: "project", os: "linux", target: "" }, { scope: "all", os: "windows", target: null }].map((rule) => ({ alwaysAllow: [rule] }));
+    for (const bad of [{ alwaysAllow: "yes" }, { alwaysAllow: [], linuxRefusedAt: "no" }, ...badRules]) expect((await save(bad)).status).toBe(400);
     expect((await save({ alwaysAllow: [], linuxRefusedAt: null })).status).toBe(200);
     expect(await limits()).toMatchObject({ alwaysAllow: [], machinesPerDay: 5, linuxRefusedAt: null });
   });

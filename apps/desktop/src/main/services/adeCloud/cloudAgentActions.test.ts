@@ -60,6 +60,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     boxState?: "asleep" | "running" | "starting" | "stopped";
     boxOs?: "linux" | "mac";
     boxShape?: string;
+    /** A second computer with the same name. */
+    twin?: true;
     /** The computer lost its DAEX sign-in. */
     signedOut?: true;
     /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
@@ -87,6 +89,14 @@ describe("ADE Cloud agent actions: approvals", () => {
     const disk = new Map<string, string>();
     // The account's one question is shared by every action bundle of one account in a brain.
     const accountScope = `account_${(accounts += 1)}`;
+    /** One locked step, as the credential file does it. */
+    const answers = {
+      getSync: (key: string) => disk.get(key) ?? null,
+      updateKeySync: (key: string, mutator: (current: string | null) => string | null | undefined) => {
+        const next = mutator(disk.get(key) ?? null);
+        if (typeof next === "string") disk.set(key, next);
+      },
+    };
     const box = {
       instanceId: "inst_1",
       name: "lane box",
@@ -114,9 +124,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
     const deps = {
       accountScope: () => accountScope,
-      answers: () => ({ getSync: (key: string) => disk.get(key) ?? null, setSync: (key: string, value: string) => void disk.set(key, value) }),
+      answers: () => answers,
       machines: {
-        list: async () => ({ state: "ok", machines: [box], account: options.spendUnreadable ? null : accountState }),
+        list: async () => ({ state: "ok", machines: [box, ...(options.twin ? [{ ...box, instanceId: "inst_2" }] : [])], account: options.spendUnreadable ? null : accountState }),
         account: async () => {
           if (options.spendUnreadable) throw new Error("ADE Cloud account read timed out");
           return accountState as unknown as CloudAccountState;
@@ -133,8 +143,9 @@ describe("ADE Cloud agent actions: approvals", () => {
         update: async (build) => {
           const next = build({ alwaysAllow: rules, ...no });
           if (next) {
-            no = cloudNoAfterSave(no, next.linuxRefusedAt, [...rules, ...next.alwaysAllow]);
-            rules = next.alwaysAllow;
+            const saved = cloudNoAfterSave({ alwaysAllow: rules, ...no }, next);
+            no = saved.no;
+            rules = next.alwaysAllow.filter(saved.keeps);
             ran.push("always_allow");
           }
           return { alwaysAllow: rules, ...no };
@@ -768,7 +779,6 @@ describe("ADE Cloud agent actions: approvals", () => {
 
       // Tightening (removing an existing rule) is allowed, and person callers can save.
       const tighten = setup({ level: "full-auto", alwaysAllow: [allMac] });
-      await expect(tighten.actions.set_limits!({ alwaysAllow: [{ ...allMac, createdAt: allMac.createdAt + 1 }], approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       await expect(tighten.actions.set_limits!({ alwaysAllow: [], approval: agent } as never)).resolves.toMatchObject({ alwaysAllow: [] });
     });
 
@@ -960,7 +970,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       for (const approval of [{ by: "agent", chatSessionId: "chat_9" }, { by: "agent", chatSessionId: null, viaAdeMcp: true }]) {
         await expect(env.actions.lane_launch!({ ...laneLaunchArgs, approval } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       }
-      // An agent can't take the no away, nor make it older than a rule.
+      // An agent can't take the no away, nor change it.
       for (const linuxRefusedAt of [null, 1]) await expect(env.actions.set_limits!({ alwaysAllow: [allMac], linuxRefusedAt, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       // Nor does Settings, when it still shows the list from before the no.
       await expect(env.actions.set_limits!({ alwaysAllow: [chatRule], linuxRefusedAt: null, base: { alwaysAllow: [chatRule, allMac], linuxRefusedAt: null }, approval: person } as never)).rejects.toMatchObject({ code: "limits_changed" });
@@ -998,6 +1008,25 @@ describe("ADE Cloud agent actions: approvals", () => {
       env.open[5]!.answer("yes"); await vi.advanceTimersByTimeAsync(1);
       await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: Date.now(), approval: person } as never); await vi.advanceTimersByTimeAsync(1);
       env.cloudUseHost.onPersonMessage("chat_4", "Is the cloud any good?"); expect(await startAndWait(env, "chat_4")).toContain("Nothing started yet");
+    });
+
+    it("one click starts one computer: of two brains that read the same answer one starts, and a computer with the same name asks", async () => {
+      const env = setup({ level: "ask", answerLater: true, twin: true });
+      const wake = async (actions: typeof env.actions, machine: string): Promise<string> => {
+        const woke = actions.wake!({ machine, approval: agent } as never).then(() => "woke", (error: Error) => error.message);
+        await vi.advanceTimersByTimeAsync(25_000);
+        return await woke;
+      };
+      expect(await wake(env.actions, "inst_1")).toContain("Nothing started yet");
+      env.open[0]!.answer("yes"); await vi.advanceTimersByTimeAsync(0);
+      expect(await wake(env.actions, "inst_2")).toContain("Nothing started yet");
+      expect([env.ran, env.cards.length]).toEqual([[], 2]);
+      // Another DAEX on this computer: its own memory, the same store.
+      vi.resetModules();
+      const other = (await import("./cloudAgentActions")).buildCloudAgentActionsBundle(env.deps).actions as typeof env.actions;
+      const both = await Promise.all([wake(env.actions, "inst_1"), wake(other, "inst_1")]);
+      expect(both.filter((outcome) => outcome === "woke")).toHaveLength(1);
+      expect(env.ran).toEqual(["wake"]);
     });
 
     it("a card a restart left open gives way to a newer answer, and else saves its own", async () => {

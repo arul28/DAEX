@@ -15648,7 +15648,7 @@ const adeBridge = {
     /** The account's always-allow rules (the names date from when agent limits sat beside them). */
     getAgentLimits: (): Promise<CloudAlwaysAllow | null> => ipcRenderer.invoke(IPC.cloudGetAgentLimits),
     /** `base`: the list the person saw, so a newer one is never undone. */
-    setAgentLimits: (limits: Pick<CloudAlwaysAllow, "alwaysAllow" | "linuxRefusedAt">, base?: Pick<CloudAlwaysAllow, "alwaysAllow" | "linuxRefusedAt">): Promise<CloudAlwaysAllow | null> =>
+    setAgentLimits: (limits: Omit<CloudAlwaysAllow, "fallback">, base?: Omit<CloudAlwaysAllow, "fallback">): Promise<CloudAlwaysAllow | null> =>
       ipcRenderer.invoke(IPC.cloudSetAgentLimits, { limits, base }),
     setExtraHours: (enabled: boolean): Promise<CloudAccountState | null> => ipcRenderer.invoke(IPC.cloudSetExtraHours, { enabled }),
     setSponsoredConsent: (consent: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean): Promise<CloudSponsoredState | CloudSponsoredRefusal | null> =>

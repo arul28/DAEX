@@ -22,8 +22,8 @@ import { captureError } from "../../../shared/sentry/capture";
 import { parseCodedErrorMessage } from "../../../shared/codedError";
 import { BRAND } from "../../../shared/brand";
 
-/** The rules, and when the person said no. */
-type Limits = Pick<CloudAlwaysAllow, "alwaysAllow" | "linuxRefusedAt">;
+/** The rules and the person's "no". A save names the last "no" it was made from. */
+type Limits = Omit<CloudAlwaysAllow, "fallback">;
 
 const ANSWERS: ReadonlyArray<{ value: CloudAgentUseAnswer; label: string }> = [
   { value: "yes", label: CLOUD_USE_YES },

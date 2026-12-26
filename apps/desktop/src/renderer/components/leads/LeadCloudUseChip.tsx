@@ -18,14 +18,15 @@ import { StatusChip } from "../ui/notice/StatusChip";
  * What a Lead's DAEX Cloud computers cost now, on its chat's status row. Built
  * from the lists the window already keeps, with no poll of its own: it is as
  * fresh as the account every other surface shows. A number the account doesn't
- * know is left out, never estimated, and with no account read there is no number.
+ * know is left out, never estimated, and after a failed read nothing shows
+ * until one works again.
  */
 export const LeadCloudUseChip = React.memo(function LeadCloudUseChip({ leadChatId }: { leadChatId: string }) {
   const enabled = useAdeCloudEnabled() && isAdeAvailable(window.ade?.cloud?.listMachines);
-  const { result } = useCloudMachines(enabled, { settle: false });
+  const { result, loadError } = useCloudMachines(enabled, { settle: false });
   // Keeps the account's own refresh going while this shows, whatever else is on screen.
   useCloudAccount(enabled);
-  if (!enabled || result?.state !== "ok" || !result.machines.length) return null;
+  if (!enabled || loadError || result?.state !== "ok" || !result.machines.length) return null;
   return <Chip leadChatId={leadChatId} machines={result.machines as CloudLaneMachine[]} account={hasCloudAccountHours(result.account) ? result.account : null} />;
 });
 
