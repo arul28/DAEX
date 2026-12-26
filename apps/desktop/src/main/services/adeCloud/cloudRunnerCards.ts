@@ -59,7 +59,8 @@ function pricesFor({ account, onCloud }: CardContext) {
   const ads = cloudAdsViewOf(account);
   const saysFullPrice = onCloud && (ads == null || ads.available);
   return {
-    words: cloudUnitWords(account),
+    // Null: the plan and prices couldn't be read, so the card says no number.
+    words: account ? cloudUnitWords(account) : null,
     ads: onCloud ? null : ads,
     saysFullPrice,
     fullPriceMark: saysFullPrice ? " (full price)" : "",
@@ -90,23 +91,24 @@ function wakeMacCard(context: CardContext): CloudRunnerCard {
   const { onCloud, projectOrigin } = context;
   const { words, ads, saysFullPrice, fullPriceMark } = pricesFor(context);
   const offer = cloudMacOfferOf(context.account);
-  let rate = "5 credits a minute";
-  if (offer) rate = cloudMacRateText(offer, words, ads);
-  else if (!onCloud) rate = "5 credits a minute · 4 with ads";
+  let rate: string | null = null;
+  if (offer && words) rate = cloudMacRateText(offer, words, ads);
+  else if (words) rate = onCloud ? "5 credits a minute" : "5 credits a minute · 4 with ads";
   const detailLine = onCloud ? secondComputerNote({ newComputer: false, fullPrice: saysFullPrice }) : null;
   return {
     action: "spend",
     title: `Wake this chat's ${borrowedComputerNoun("mac")}`,
     question: `Wake this chat's ${borrowedComputerNoun("mac")}?`,
-    body: sentences(`${BRAND.NAME} wakes the ${CLOUD_MAC_NAME} this chat borrowed. It uses ${rate} while it runs.`, detailLine),
+    body: sentences(`${BRAND.NAME} wakes the ${CLOUD_MAC_NAME} this chat borrowed. It uses ${rate ?? "credits"} while it runs.`, detailLine),
     confirm: "Wake the Mac",
     macStart: true,
     personPlace: RUNNER_PERSON_PLACE,
     laneStart: {
       os: "mac",
       projectOrigin,
-      specsLine: `${offer ? macSize(offer) : CLOUD_MAC_NAME} · ${rate}${fullPriceMark}`,
+      specsLine: `${offer ? macSize(offer) : CLOUD_MAC_NAME}${rate ? ` · ${rate}${fullPriceMark}` : ""}`,
       detailLine,
+      account: context.account,
       macOffered: Boolean(offer),
     },
   };
@@ -120,8 +122,8 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
   const size = describeCloudMachineSize(box, catalog);
   const hoursRate = box.shapeId ? cloudHoursRate(kind, box.shapeId, catalog) : box.hoursRate;
   const free = hoursRate === 0;
-  const hoursUse = box.shapeId ? describeCloudHoursUse(kind, box.shapeId, catalog, words) : null;
-  const fullRate = hoursRate != null
+  const hoursUse = box.shapeId && words ? describeCloudHoursUse(kind, box.shapeId, catalog, words) : null;
+  const fullRate = hoursRate != null && words
     ? cloudRateText({ fullMilli: Math.round(hoursRate * 1000), adMilli: null }, null, words, "hour")
     : "";
   const borrowed = `the ${BRAND.CLOUD_NAME} computer this chat borrowed`;
@@ -140,7 +142,7 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
       detailLine,
     );
   } else {
-    const use = hoursUse ?? (box.hoursRate != null ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.` : "");
+    const use = hoursUse ?? (box.hoursRate != null && words ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.` : "");
     specsLine = [size, use].filter(Boolean).join(". ");
     body = `${BRAND.NAME} wakes ${borrowed}${specsLine ? ` (${specsLine})` : ""}.`;
   }
@@ -152,7 +154,7 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
     confirm: "Wake it",
     ...(free ? { usesHours: false as const } : {}),
     personPlace: RUNNER_PERSON_PLACE,
-    laneStart: { os: "linux", projectOrigin, specsLine, detailLine, macOffered: Boolean(cloudMacOfferOf(context.account)) },
+    laneStart: { os: "linux", projectOrigin, specsLine, detailLine, account: context.account, macOffered: Boolean(cloudMacOfferOf(context.account)) },
   };
 }
 
@@ -163,7 +165,7 @@ const whileLocal = (onCloud: boolean): string => (onCloud ? "" : " while the age
 export function startMacRunnerCard(offer: MacOffer, context: CardContext): CloudRunnerCard {
   const { onCloud, projectOrigin } = context;
   const { words, ads, saysFullPrice, fullPriceMark } = pricesFor(context);
-  const rate = cloudMacRateText(offer, words, ads);
+  const rate = words ? cloudMacRateText(offer, words, ads) : null;
   const detailLine = onCloud
     ? secondComputerNote({ newComputer: true, fullPrice: saysFullPrice, keeps: offer.keeps })
     : offer.keeps || null;
@@ -172,14 +174,14 @@ export function startMacRunnerCard(offer: MacOffer, context: CardContext): Cloud
     title: `Borrow a ${CLOUD_MAC_NAME} for this chat`,
     question: `Borrow a ${CLOUD_MAC_NAME} for this chat?`,
     body: sentences(
-      `${BRAND.NAME} starts a private ${CLOUD_MAC_NAME} (${macSize(offer)}) for this chat to run tools on${whileLocal(onCloud)}. It uses ${rate} while it runs.`,
+      `${BRAND.NAME} starts a private ${CLOUD_MAC_NAME} (${macSize(offer)}) for this chat to run tools on${whileLocal(onCloud)}. It uses ${rate ?? "credits"} while it runs.`,
       detailLine,
     ),
     confirm: "Start the Mac",
     newMachine: true,
     macStart: true,
     personPlace: RUNNER_PERSON_PLACE,
-    laneStart: { os: "mac", projectOrigin, specsLine: `${macSize(offer)} · ${rate}${fullPriceMark}`, detailLine, macOffered: true },
+    laneStart: { os: "mac", projectOrigin, specsLine: `${macSize(offer)}${rate ? ` · ${rate}${fullPriceMark}` : ""}`, detailLine, account: context.account, macOffered: true },
   };
 }
 
@@ -190,11 +192,11 @@ export function startLinuxRunnerCard(tier: CloudTier, context: CardContext): Clo
   const free = tier.multiplierMilli === 0;
   const computer = cloudSizeNoun(tier);
   const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
-  const hoursUse = shape
+  const hoursUse = shape && words
     ? describeCloudHoursUse(tier.type === "vm" ? "vm" : "box", shape.id, cloudCatalogOf(context.account), words)
     : null;
   // On a cloud computer a size that costs something names its full rate, not the hours it uses.
-  const fullRate = onCloud && !free ? cloudRateText(cloudTierRatePair(tier), null, words, "hour") : null;
+  const fullRate = onCloud && !free && words ? cloudRateText(cloudTierRatePair(tier), null, words, "hour") : null;
   const detailLine = onCloud ? secondComputerNote({ newComputer: true, fullPrice: !free && saysFullPrice }) : null;
   return {
     action: "spend",
@@ -214,6 +216,7 @@ export function startLinuxRunnerCard(tier: CloudTier, context: CardContext): Clo
       projectOrigin,
       specsLine: fullRate ? `${computer} · ${fullRate}${fullPriceMark}` : sentences(`${computer}.`, hoursUse),
       detailLine,
+      account: context.account,
       macOffered: Boolean(cloudMacOfferOf(context.account)),
     },
   };

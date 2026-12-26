@@ -2664,8 +2664,18 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   20 seconds the start returns "the question is open", nothing has started, and
   the answer comes to each asker as a steer.
   - **Yes** is the `all:linux` rule, the same rule as before.
-  - **Only this time** saves nothing and covers the one start on the card (same
-    task, repository and size), for an hour. The other starts ask again.
+  - **Only this time** saves nothing on the account and covers the one start on
+    the card, for an hour. The other starts ask again.
+  - **An answer is a record** of what the person saw: the account, the start
+    (task, repository, size, its price and how the size may move), the picked
+    size, the account's last no, and the end time. It is kept on the computer's
+    disk, so a restart keeps the picked size. Each save, each retry of a save
+    and each start compares all of it again. When a part differs, nothing is
+    saved or started and DAEX asks again.
+  - **Only the account's own answer starts anything.** A yes that only this
+    computer's copy holds, or that an older server has not confirmed, asks. A
+    no in that copy still stops. With no read of the plan and prices, nothing is
+    asked and no number is shown.
   - The card names the bigger sizes a default size may move up to, with their
     rates. A size the person picks stays. A rate is the full price
     (`cloudTierPriceText`): an agent's start brings no proof for the price with
@@ -2676,9 +2686,13 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
     every few minutes while it is open. A click that comes first changes nothing.
   - **No** saves `linuxRefusedAt` beside the rules and removes the Linux rules,
     so an app that doesn't know the field reads "no rule" and asks, never
-    "allowed". A Linux rule newer than the no wins. After a no an agent is
+    "allowed". The server keeps the time of the last no (`linuxLastNoAt`), also
+    after a later yes or "Ask me": a Linux rule from before it never counts and
+    is never stored again, so an older window or a late save can't bring it back.
+    A Linux rule newer than the no wins. After a no an agent is
     refused with no card, until the person asks for the cloud in that chat (then
     the question may show again; their words grant nothing).
+  - The answer also covers the wake of a Linux computer, with or without a lane.
   - Closing the card saves nothing and holds the question for that root for ten
     minutes, or until the person writes there.
   - Settings › DAEX Cloud › Can agents use DAEX Cloud? changes the answer. A
@@ -2688,12 +2702,13 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   - Not covered: Macs, the iPhone, limit cards, terminal and DAEX MCP callers
     (a saved no refuses an MCP start) and automations.
 - **What a Lead's computers cost** shows as one chip on its chat's status row
-  (`leads/LeadCloudUseChip.tsx`), from the lists the window already holds. A
-  number the account doesn't know is left out.
+  (`leads/LeadCloudUseChip.tsx`), from the lists the window already holds, read
+  again whenever the account is. A number the account doesn't know is left out,
+  and with no account read there is no number.
 - **Asking first**: a Mac lane (`lane_launch`), a Mac's `wake` and
   `cloud_phone` (once per session start) ask the person through one `approve()`
-  gate, in a full-auto chat too (an automation excepted). A Linux computer's `wake` asks in an attended
-  chat and goes ahead alone in a full-auto chat or an automation. There are no
+  gate, in a full-auto chat too (an automation excepted). A Linux computer's `wake` is under the one
+  question above; an automation wakes alone. There are no
   agent limits: credits and the plan's computers are the only caps. When nobody
   is watching (a chatless caller), DAEX declines with no card. On a cloud approval card (Mac lane, wake, or DAEX Cloud
   iPhone), the one-time start stays the default action beside `Not now`, with

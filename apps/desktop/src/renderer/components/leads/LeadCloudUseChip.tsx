@@ -1,11 +1,12 @@
 import React, { useMemo } from "react";
 import { Cloud } from "@phosphor-icons/react";
-import type { CloudAccountState } from "../../../shared/adeCloud";
+import { hasCloudAccountHours, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { BRAND } from "../../../shared/brand";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { dashLanes } from "../settings/cloudDashboard/cloudDashboardModel";
@@ -15,14 +16,17 @@ import { StatusChip } from "../ui/notice/StatusChip";
 
 /**
  * What a Lead's DAEX Cloud computers cost now, on its chat's status row. Built
- * from the lists the window already keeps, with no poll. A number the account
- * doesn't know is left out, never estimated.
+ * from the lists the window already keeps, with no poll of its own: it is as
+ * fresh as the account every other surface shows. A number the account doesn't
+ * know is left out, never estimated, and with no account read there is no number.
  */
 export const LeadCloudUseChip = React.memo(function LeadCloudUseChip({ leadChatId }: { leadChatId: string }) {
   const enabled = useAdeCloudEnabled() && isAdeAvailable(window.ade?.cloud?.listMachines);
   const { result } = useCloudMachines(enabled, { settle: false });
+  // Keeps the account's own refresh going while this shows, whatever else is on screen.
+  useCloudAccount(enabled);
   if (!enabled || result?.state !== "ok" || !result.machines.length) return null;
-  return <Chip leadChatId={leadChatId} machines={result.machines as CloudLaneMachine[]} account={result.account ?? null} />;
+  return <Chip leadChatId={leadChatId} machines={result.machines as CloudLaneMachine[]} account={hasCloudAccountHours(result.account) ? result.account : null} />;
 });
 
 function Chip({ leadChatId, machines, account }: { leadChatId: string; machines: readonly CloudLaneMachine[]; account: CloudAccountState | null }) {
@@ -33,7 +37,7 @@ function Chip({ leadChatId, machines, account }: { leadChatId: string; machines:
   if (!running.length) return null;
   const words = cloudUnitWords(account);
   const sum = (values: ReadonlyArray<number | null | undefined>): number | null =>
-    values.every((value) => value != null) ? values.reduce<number>((total, value) => total + value!, 0) : null;
+    account && values.every((value) => value != null) ? values.reduce<number>((total, value) => total + value!, 0) : null;
   const rate = sum(running.map((lane) => lane.rateMilli));
   const used = sum(mine.map((lane) => lane.machine?.usedMilli));
   return (

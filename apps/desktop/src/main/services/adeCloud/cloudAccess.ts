@@ -9,7 +9,8 @@ import { cloudStatusAwake, type CloudStatus } from "../../../shared/adeCloud";
 import { clearCloudApiEtagCache } from "../../../shared/cloudApiClient";
 import { lastKnownWithheldAgentSkills, setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
 import { adePromptAgentSkillRoots, warmFilteredAgentSkillRootsAsync } from "../skills/agentSkillRuntimeService";
-import type { AccountVaultResult } from "../../../shared/types/accountVault";
+import { ACCOUNT_VAULT_NO_REVISION, type AccountVaultResult } from "../../../shared/types/accountVault";
+import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import {
   getSignedInAccountAccessToken,
   requireSignedInAccountAccessToken,
@@ -34,6 +35,14 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 export type CloudVault = {
   get(): Promise<{ ok: true; value: string | null } | { ok: false }>;
   set(value: string): Promise<boolean>;
+  /**
+   * The item as the account itself holds it now. `get` answers from this
+   * computer's copy, which can be old. `ok: false`: the account didn't
+   * answer, or a write from here still waits to reach it.
+   */
+  getFromAccount?(): Promise<{ ok: true; value: string | null; revision: string } | { ok: false }>;
+  /** Writes over exactly `revision`; true only once the account has it. */
+  setOnAccount?(value: string, revision: string): Promise<boolean>;
   remove(): Promise<boolean>;
 };
 
@@ -85,6 +94,22 @@ export function cloudAccessDepsFor(args: {
     updateChannel: () => resolveCloudUpdateTrack(args.runningVersion?.() ?? process.env.ADE_CLI_VERSION?.trim() ?? null),
     computer: cloudFreePlanComputer,
     logger: args.logger,
+  };
+}
+
+/**
+ * The token of the account signed in at this call, and never another's: a
+ * request started for one account sends nothing once somebody else signed in.
+ */
+export function accessTokenOfThisAccount(
+  accountId: () => string | null,
+  accessToken: CloudAccessDeps["accessToken"],
+): CloudAccessDeps["accessToken"] {
+  const who = accountId();
+  return async (options) => {
+    if (accountId() !== who) return null;
+    const token = await accessToken(options);
+    return accountId() === who ? token : null;
   };
 }
 
@@ -161,13 +186,64 @@ export function cloudFreePlanComputer(): Promise<CloudComputerSignal | null> {
 
 type CloudVaultBridge = {
   get(scope: string, kind: string, key: string): Promise<AccountVaultResult<string | null>>;
-  set(scope: string, kind: string, key: string, value: string): Promise<AccountVaultResult<null>>;
+  set(scope: string, kind: string, key: string, value: string, options?: VaultWriteOptions): Promise<AccountVaultResult<null>>;
   remove(scope: string, kind: string, key: string): Promise<AccountVaultResult<null>>;
-};
+} & Partial<Pick<AccountVaultBridge, "list" | "sync" | "pendingKeys">>;
 
-/** Desktop main: one account-wide item in the brain's vault over `accountVaultBridge`. */
-export function cloudVaultFromBridge(bridge: CloudVaultBridge, key: string): CloudVault {
+type VaultWriteOptions = { expectedRevision?: string; expectedAccountUserId?: string };
+
+/** `getFromAccount` and `setOnAccount` of one item: this computer's copy, once a sync says it is the account's. */
+function vaultOnAccount(item: {
+  /** Takes what changed; true once this computer's copy is the account's and holds no write of its own. */
+  settled(): Promise<boolean>;
+  read(): Promise<{ value: string | null; revision: string } | null>;
+  write(value: string, options: VaultWriteOptions): Promise<boolean>;
+  /** The signed-in account. */
+  accountId(): string | null;
+}): Required<Pick<CloudVault, "getFromAccount" | "setOnAccount">> {
   return {
+    async getFromAccount() {
+      const found = await item.settled() ? await item.read() : null;
+      return found ? { ok: true, ...found } : { ok: false };
+    },
+    async setOnAccount(value, revision) {
+      const accountId = item.accountId();
+      if (!accountId || !(await item.write(value, { expectedRevision: revision, expectedAccountUserId: accountId }))) return false;
+      // The account may still refuse it for a newer one: then the synced copy is that one.
+      return await item.settled() && item.accountId() === accountId && (await item.read())?.value === value;
+    },
+  };
+}
+
+type VaultRow = { scope: string; kind: string; key: string; deleted?: boolean; revision?: string };
+
+/** The item with the revision a checked write names; null when it is there but can't be read here. */
+function itemIn(rows: readonly VaultRow[], kind: string, key: string, value: string | null): { value: string | null; revision: string } | null {
+  const row = rows.find((entry) => entry.scope === ACCOUNT_SCOPE_ALL && entry.kind === kind && entry.key === key);
+  if (!row) return { value: null, revision: ACCOUNT_VAULT_NO_REVISION };
+  return row.revision && (row.deleted || value !== null) ? { value, revision: row.revision } : null;
+}
+
+/** Desktop main: one account-wide item in the brain's vault over `accountVaultBridge`. `accountId`: for a caller that needs the account's own answer. */
+export function cloudVaultFromBridge(bridge: CloudVaultBridge, key: string, accountId?: () => string | null): CloudVault {
+  const { list, sync, pendingKeys } = bridge;
+  return {
+    ...(accountId && list && sync && pendingKeys
+      ? vaultOnAccount({
+          settled: async () => {
+            const synced = await sync();
+            if (!synced.ok || synced.value !== "ready") return false;
+            const waiting = await pendingKeys(ACCOUNT_SCOPE_ALL, CLOUD_VAULT_KIND);
+            return waiting.ok && !waiting.value.includes(key);
+          },
+          read: async () => {
+            const [rows, item] = await Promise.all([list(ACCOUNT_SCOPE_ALL), bridge.get(ACCOUNT_SCOPE_ALL, CLOUD_VAULT_KIND, key)]);
+            return rows.ok && item.ok ? itemIn(rows.value, CLOUD_VAULT_KIND, key, item.value) : null;
+          },
+          write: async (value, options) => (await bridge.set(ACCOUNT_SCOPE_ALL, CLOUD_VAULT_KIND, key, value, options)).ok,
+          accountId,
+        })
+      : {}),
     async get() {
       const result = await bridge.get(ACCOUNT_SCOPE_ALL, CLOUD_VAULT_KIND, key);
       return result.ok ? { ok: true, value: result.value } : { ok: false };
@@ -191,10 +267,23 @@ export type CloudVaultKind = typeof CLOUD_VAULT_KIND | "provider_api_key";
 /** The brain: one account-wide item in its own vault store. */
 export function cloudVaultFromStore(store: {
   get(scope: string, kind: CloudVaultKind, key: string): string | null;
-  set(scope: string, kind: CloudVaultKind, key: string, value: string): boolean;
+  set(scope: string, kind: CloudVaultKind, key: string, value: string, options?: VaultWriteOptions): boolean;
   remove(scope: string, kind: CloudVaultKind, key: string): boolean;
-}, key: string, kind: CloudVaultKind = CLOUD_VAULT_KIND): CloudVault {
+  list?(scope: string): readonly VaultRow[];
+  sync?(): Promise<string>;
+  pendingKeys?(scope: string, kind: CloudVaultKind): string[];
+  parkedKeys?(scope: string, kind: CloudVaultKind): string[];
+}, key: string, kind: CloudVaultKind = CLOUD_VAULT_KIND, accountId?: () => string | null): CloudVault {
   return {
+    ...(accountId && store.list && store.sync
+      ? vaultOnAccount({
+          settled: async () => await store.sync!() === "ready"
+            && ![...(store.pendingKeys?.(ACCOUNT_SCOPE_ALL, kind) ?? []), ...(store.parkedKeys?.(ACCOUNT_SCOPE_ALL, kind) ?? [])].includes(key),
+          read: async () => itemIn(store.list!(ACCOUNT_SCOPE_ALL), kind, key, store.get(ACCOUNT_SCOPE_ALL, kind, key)),
+          write: async (value, options) => store.set(ACCOUNT_SCOPE_ALL, kind, key, value, options),
+          accountId,
+        })
+      : {}),
     async get() {
       return { ok: true, value: store.get(ACCOUNT_SCOPE_ALL, kind, key) };
     },

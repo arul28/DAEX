@@ -162,6 +162,8 @@ export type CloudLaneLaunchBrainHost = {
     madeByChat: string | null;
     /** The kind of agent that asked (written on the computer); null for a person. */
     madeByAgent?: CloudAgentMaker | null;
+    /** The account the start was approved for; the start is refused once another one is signed in. */
+    accountId?: string | null;
     caller: CloudLaneLaunchCaller;
     /** Timestamp captured before pre-start async awaits so a graduating Lead rebinds cleanly instead of orphaning. */
     requestedAt?: number;
@@ -367,6 +369,7 @@ export function createCloudLaneLaunchBrainHost(deps: {
           originUrl: input.originUrl,
           madeByChat: input.madeByChat,
           madeByAgent: input.madeByAgent ?? null,
+          accountId: input.accountId ?? null,
           ...(isOrphaned ? { isOrphaned } : {}),
         });
         // The same command again retries a launch that failed.

@@ -71,6 +71,8 @@ export type CloudLaneLaunchRecord = {
   madeByChat?: string | null;
   /** The kind of agent that started it (written on the computer); null for a person's. */
   madeByAgent?: CloudAgentMaker | null;
+  /** The account the start was approved for: it runs for no other. Older records and a person's own start lack it. */
+  accountId?: string | null;
   /** Files from this computer already sent to the new one (queued messages): local path to the path there. */
   carriedFiles?: Record<string, string>;
   /** The branch last written into the computer's metadata (`ade_lane_branch`). */

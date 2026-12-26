@@ -1,7 +1,11 @@
 import {
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
+  cloudLastNoAt,
+  cloudNoAfterSave,
+  cloudRuleOutlivesNo,
   type CloudAgentAlwaysAllowRule,
   type CloudAlwaysAllowState,
+  type CloudAlwaysAllowValue,
 } from "./contract";
 import {
   ALWAYS_ALLOW_KEY,
@@ -31,6 +35,10 @@ import { logCloud } from "./store";
  * field this server does not know, changes only what the caller sent, and
  * names the revision it replaces, so a change another device made in between
  * is refused as `limits_changed` instead of lost.
+ *
+ * A Linux rule from before the person's last "no" is dropped here, on every
+ * read and write: an app or a window from before that "no" can send its old
+ * list, and this server is the only one of them that can be changed.
  */
 
 const SCOPE = "all";
@@ -55,6 +63,10 @@ const OLD_APP_FIELDS: Record<string, string | number | boolean | null> = {
 /** The stored time of the person's "no" to agents on Linux computers, or null (`CloudAlwaysAllowValue.linuxRefusedAt`). */
 const refusedAtOf = (raw: unknown): number | null =>
   typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+
+/** The stored "no", in force and last. */
+const noOf = (agents: Record<string, unknown>): Pick<CloudAlwaysAllowValue, "linuxRefusedAt" | "linuxLastNoAt"> =>
+  ({ linuxRefusedAt: refusedAtOf(agents.linuxRefusedAt), linuxLastNoAt: refusedAtOf(agents.linuxLastNoAt) });
 
 const unavailable = () => fail("unavailable", "DAEX can't reach your account's always-allowed list right now. Try again soon.", 503);
 const changedElsewhere = (state?: CloudAlwaysAllowState | null) => fail(
@@ -89,16 +101,19 @@ function oldAppFieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
 }
 
 function stateOf(stored: VaultRecord | null): CloudAlwaysAllowState | null {
-  if (!stored) return { limits: { ...OLD_APP_FIELDS, alwaysAllow: [], linuxRefusedAt: null }, revision: null, stored: false };
+  if (!stored) return { limits: { ...OLD_APP_FIELDS, alwaysAllow: [], linuxRefusedAt: null, linuxLastNoAt: null }, revision: null, stored: false };
   const agents = storedAgentsOf(stored.value);
   // Stored but unreadable (a newer DAEX's format): never shown as an empty list.
   if (!agents) return null;
+  const no = noOf(agents);
+  const lastNoAt = cloudLastNoAt(no);
   return {
     limits: {
       ...OLD_APP_FIELDS,
       ...oldAppFieldsOf(agents),
-      alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow),
-      linuxRefusedAt: refusedAtOf(agents.linuxRefusedAt),
+      alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow).filter((rule) => cloudRuleOutlivesNo(rule, lastNoAt)),
+      linuxRefusedAt: no.linuxRefusedAt ?? null,
+      linuxLastNoAt: lastNoAt,
     },
     revision: stored.updatedAt || null,
     stored: true,
@@ -147,7 +162,17 @@ function mergedValue(stored: VaultRecord | null, changes: Record<string, unknown
     }
   }
   const agents = base.agents && typeof base.agents === "object" && !Array.isArray(base.agents) ? base.agents as Record<string, unknown> : {};
-  return JSON.stringify({ ...base, v: 3, agents: { ...agents, ...changes } });
+  const merged: Record<string, unknown> = { ...agents, ...changes };
+  const rules = [...alwaysAllowRulesOf(agents.alwaysAllow), ...alwaysAllowRulesOf(merged.alwaysAllow)];
+  const no = cloudNoAfterSave(noOf(agents), changes.linuxRefusedAt as number | null | undefined, rules);
+  // The item is read by every computer as it is stored, older ones too: a rule the "no" ended leaves it. A rule this server can't read stays.
+  if (Array.isArray(merged.alwaysAllow)) {
+    merged.alwaysAllow = merged.alwaysAllow.filter((raw) => {
+      const rule = alwaysAllowRuleOf(raw);
+      return !rule || cloudRuleOutlivesNo(rule, no.linuxLastNoAt);
+    });
+  }
+  return JSON.stringify({ ...base, v: 3, agents: { ...merged, ...no } });
 }
 
 /** `/cloud/limits`. */

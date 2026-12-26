@@ -102,6 +102,8 @@ export type CloudLaneLaunchStartInput = {
   madeByChat?: string | null;
   /** The kind of agent that started it, also with no chat (an automation, ADE MCP); null for a person. */
   madeByAgent?: CloudAgentMaker | null;
+  /** The account the start was approved for (`CloudLaneLaunchRecord.accountId`). */
+  accountId?: string | null;
   /** This computer's copies of the launch's files from another machine (`CloudLaneLaunchRecord.localCopies`). */
   localCopies?: Record<string, string>;
   /** Synchronous pre-start check: true when a subagent's parent chat was deleted during async preflight so the pipeline never starts. */

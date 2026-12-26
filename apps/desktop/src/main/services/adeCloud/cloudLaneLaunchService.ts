@@ -943,6 +943,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       cleanupDone: false,
       madeByChat: input.madeByChat?.trim() || null,
       madeByAgent: input.madeByAgent ?? null,
+      ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(input.localCopies && Object.keys(input.localCopies).length ? { localCopies: { ...input.localCopies } } : {}),
     };
     if (disposed) throw new Error(`${BRAND.NAME} is shutting down.`);

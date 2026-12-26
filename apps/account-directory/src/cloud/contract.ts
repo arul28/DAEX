@@ -5515,7 +5515,41 @@ export type CloudAlwaysAllowValue = {
    * the server predates the field. Left out of a write: it stays as it is.
    */
   linuxRefusedAt?: number | null;
+  /**
+   * The person's last "no", kept after a later yes or "ask me" (epoch ms), or
+   * null. No Linux rule from before it counts again. The server sets it: a
+   * write that names it changes nothing.
+   */
+  linuxLastNoAt?: number | null;
 };
+
+/** The person's last "no" to agents on Linux computers: the one in force, or one a later answer replaced. Null: never. */
+export function cloudLastNoAt(value: Pick<CloudAlwaysAllowValue, "linuxRefusedAt" | "linuxLastNoAt"> | null | undefined): number | null {
+  const times = [value?.linuxRefusedAt, value?.linuxLastNoAt].filter((at): at is number => typeof at === "number" && Number.isFinite(at) && at >= 0);
+  return times.length ? Math.max(...times) : null;
+}
+
+/** False for a Linux rule from before the person's last "no": it never counts again. */
+export function cloudRuleOutlivesNo(rule: Pick<CloudAgentAlwaysAllowRule, "os" | "createdAt">, lastNoAt: number | null): boolean {
+  return rule.os !== "linux" || lastNoAt == null || rule.createdAt > lastNoAt;
+}
+
+/**
+ * The "no" a save leaves behind. A new one is always later than the last one
+ * and than every Linux rule there (`rules`), whatever the clock of the device
+ * that said it. `next` undefined: the save doesn't touch it.
+ */
+export function cloudNoAfterSave(
+  before: Pick<CloudAlwaysAllowValue, "linuxRefusedAt" | "linuxLastNoAt">,
+  next: number | null | undefined,
+  rules: readonly CloudAgentAlwaysAllowRule[],
+): { linuxRefusedAt: number | null; linuxLastNoAt: number | null } {
+  const last = cloudLastNoAt(before);
+  if (next === undefined || next === (before.linuxRefusedAt ?? null)) return { linuxRefusedAt: before.linuxRefusedAt ?? null, linuxLastNoAt: last };
+  if (next === null) return { linuxRefusedAt: null, linuxLastNoAt: last };
+  const at = Math.max(next, last == null ? 0 : last + 1, ...rules.filter((rule) => rule.os === "linux").map((rule) => rule.createdAt));
+  return { linuxRefusedAt: at, linuxLastNoAt: at };
+}
 /** `revision`: what a write names in `ifRevision` (null: none stored yet). */
 export type CloudAlwaysAllowState = { limits: CloudAlwaysAllowValue; revision: string | null; stored: boolean };
 /** Every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */

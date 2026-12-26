@@ -414,7 +414,7 @@ import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
 import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
-import { cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
+import { accessTokenOfThisAccount, cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
 import { cloudAccessKey } from "../adeCloud/cloudAccessMemory";
 import type { CloudSavedChatList, CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import type { CloudSignInVaults } from "../adeCloud/cloudSignInStore";
@@ -6148,6 +6148,7 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
   return {
     client: () => requireCloudProvider(credentials),
     getAccountToken: async (options) => (account.getStatus().signedIn ? await account.getAccessToken(options).catch(() => null) : null),
+    getAccountUserId: () => account.getStatus().userId ?? null,
     directoryBaseUrl,
     listAccountMachines: () => directory().listMachines(),
     renameMachine: (machineKey, name) => directory().renameMachine(machineKey, name),
@@ -6371,9 +6372,15 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
     // "Can agents use DAEX Cloud?" (cloudUseQuestion.ts). A chat this brain can't reach rests and can't be told.
     cloudUse: {
       rootOf: async (chatSessionId) => {
-        const parent = (await chatHolding(chatSessionId))?.chat.getSessionOrchestrationParentId?.(chatSessionId)?.trim() || null;
-        // Its starter can be on another computer: the question then shows in this chat, and on the Lead's as its mirror.
-        return parent && (await chatHolding(parent))?.sessions?.get(parent) ? parent : chatSessionId;
+        // A helper's helper too: up to the one the person talks to. A starter on another computer ends the way up:
+        // the question then shows in that last chat, and on the Lead's as its mirror.
+        const seen = new Set([chatSessionId]);
+        for (let current = chatSessionId; ;) {
+          const parent = (await chatHolding(current))?.chat.getSessionOrchestrationParentId?.(current)?.trim() || null;
+          if (!parent || seen.has(parent) || !(await chatHolding(parent))?.sessions?.get(parent)) return current;
+          seen.add(parent);
+          current = parent;
+        }
       },
       turnOf: async (chatSessionId) => (await chatHolding(chatSessionId))?.chat.getActiveTurnId?.(chatSessionId) ?? null,
       canTell: async (chatSessionId) => {
@@ -6432,6 +6439,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   runnerStatus: (args?: unknown) => Promise<{ runners: Array<{ os: "linux" | "mac"; state: string }> }>;
 } {
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
+  const accountId = () => runtime.accountAuthService?.getStatus().userId ?? null;
   const credentials = cloudAccessDeps(runtime);
   // ADE's account server for this account, or null when signed out.
   const accountApi = () => {
@@ -6439,12 +6447,14 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     return baseUrl
       ? createCloudApiClient({
           baseUrl,
-          accessToken: async (options) => (signedIn() ? await runtime.accountAuthService!.getAccessToken(options).catch(() => null) : null),
+          accessToken: accessTokenOfThisAccount(accountId, async (options) =>
+            (signedIn() ? await runtime.accountAuthService!.getAccessToken(options).catch(() => null) : null)),
         })
       : null;
   };
   const alwaysAllow = createCloudAlwaysAllowStore({
-    vault: () => (signedIn() && runtime.accountVaultStore ? cloudVaultFromStore(runtime.accountVaultStore, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
+    vault: () => (signedIn() && runtime.accountVaultStore ? cloudVaultFromStore(runtime.accountVaultStore, CLOUD_ALWAYS_ALLOW_VAULT_KEY, undefined, accountId) : null),
+    accountId,
     machineStore: () => cloudMachineStore(),
     accountApi,
     logger: runtime.logger,
@@ -6482,7 +6492,8 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     logger: runtime.logger,
   });
   const { actions: verbs, approvePhoneStart, cloudUseHost } = buildCloudAgentActionsBundle({
-    accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
+    accountScope: accountId,
+    answers: () => cloudMachineStore(),
     machines,
     chatEnded: isCloudRunnerChatEnded,
     chatTitle: async (chatSessionId) => (await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger))?.sessions?.get(chatSessionId)?.title?.trim() || null,

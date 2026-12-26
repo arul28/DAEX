@@ -59,6 +59,7 @@ import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
   cloudNoProviderSentence,
+  accessTokenOfThisAccount,
   cloudVaultFromBridge,
   DESKTOP_CLOUD_TOKEN_WAIT_MS,
   readCloudAccessView,
@@ -335,7 +336,7 @@ export function registerCloudIpc(args: {
   const accountApi = () => {
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new AdeExpectedError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "environment");
-    return createCloudApiClient({ baseUrl, accessToken: getAccountToken });
+    return createCloudApiClient({ baseUrl, accessToken: accessTokenOfThisAccount(credentials.accountId, getAccountToken) });
   };
   // Sponsored cards on Free-plan ADE Cloud chats (`gravity.ts`). Account level,
   // so no pin: the server checks the plan, the answer, and that the chat's
@@ -609,7 +610,8 @@ export function registerCloudIpc(args: {
   };
 
   const alwaysAllow = createCloudAlwaysAllowStore({
-    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
+    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY, credentials.accountId) : null),
+    accountId: credentials.accountId,
     machineStore: getMachineStore,
     accountApi: () => (credentials.signedIn() && directoryBaseUrl() ? accountApi() : null),
     logger,

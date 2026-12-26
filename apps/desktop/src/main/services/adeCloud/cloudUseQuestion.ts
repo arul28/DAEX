@@ -9,11 +9,20 @@
  * question in every chat, also when they were given on another device. A
  * closed card is not a no.
  *
+ * An answer is a record (`CloudUseAnswer`), bound to what the person saw: the
+ * account, the account's last "no" when the card opened, the exact start and
+ * its price, and an end time. Each step that uses it (a save, its retry, a
+ * start, a start after a late answer) compares it with the account again right
+ * before it acts. When a part differs, nothing is saved or started: the card
+ * closes as answered somewhere else, or DAEX asks again. A no needs no such
+ * check: it is always saved.
+ *
  * Process-level state: every project's `cloud` actions in one brain share it.
+ * The records are on disk, so a restart keeps them.
  */
 import { createHash } from "node:crypto";
 import { APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
-import { cloudAgentUseAnswerOf, normalizeCloudLinuxRefusedAt, type CloudAlwaysAllow } from "../../../shared/adeCloud";
+import { cloudAgentUseAnswerOf, cloudLinuxLastNoAt, type CloudAlwaysAllow } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import {
   CLOUD_LANE_APPROVAL_QUESTION_ID,
@@ -32,8 +41,10 @@ const ASK_WAIT_MS = 20_000;
 const ASK_WAIT_UNTOLD_MS = 90_000;
 /** A closed card stays closed this long, or until the person writes. */
 const CLOSED_HOLD_MS = 10 * 60_000;
-/** How long "Only this time" waits for the agent to run its command again. */
-const PASS_MS = 60 * 60_000;
+/** How long an answer waits for the agent to run its command again. */
+const ANSWER_MS = 60 * 60_000;
+const ANSWERS_MAX = 100;
+const ANSWERS_KEY = "cloud.use_answers.v1";
 /** An open question looks for an answer given on another device: often at first, then rarely. */
 const LOOK_MS = 30_000;
 const LOOK_LATER_MS = 5 * 60_000;
@@ -60,33 +71,53 @@ export type CloudUseCardResponse = { decision: string; answers: Record<string, s
 /** What the start may do. `size`: the person changed it on the card. */
 export type CloudUseOutcome =
   | { state: "go"; size: string | null }
-  | { state: "waiting" | "no" | "closed"; message: string };
+  | { state: "waiting" | "no" | "closed" | "unchecked"; message: string };
 
-type Answer = "yes" | "once" | "no" | "closed";
+/** The person's answer to one card, until the start it is for uses it. */
+export type CloudUseAnswer = {
+  /** The account's mark (`cloudUseAccountMark`). */
+  account: string;
+  /** The asking chat and its exact start (`cloudUseKeyOf`: task, repository, size, price, sizing policy). */
+  chat: string;
+  key: string;
+  /** The size the person picked on the card; null: as asked. */
+  size: string | null;
+  /** "Only this time": it lets this one start. Else the account's yes does, and only the size is from here. */
+  once: boolean;
+  /** The account's last "no" when the card opened. Another one since ends the answer. */
+  lastNoAt: number | null;
+  until: number;
+};
+/** Where the answers outlive a restart: this computer's encrypted store. */
+export type CloudUseAnswerStore = { getSync(key: string): string | null; setSync(key: string, value: string): void };
+
+/** The account's answer is newer than a card: yes, no, or no answer again after a no ("changed"). */
+export type CloudUseNewer = "yes" | "no" | "changed";
+export type CloudUseSaved = "saved" | "failed" | { newer: CloudUseNewer };
+type Save = (answer: "yes" | "no", lastNoAt: number | null) => Promise<CloudUseSaved>;
+
+type Answer = "yes" | "once" | "no" | "closed" | "changed";
 type Settled = { answer: Answer; size: string | null };
 type Start = { waiting: number; turn: string | null };
 type Open = {
   root: string;
   openedAt: number;
-  /** The account's "no" when it opened: only a newer one answers it. */
-  refusedAt: number | null;
+  /** The account's last "no" when it opened. */
+  lastNoAt: number | null;
   /** The start on the card: its size and "Only this time" are for this one alone. */
   owner: { chatSessionId: string; key: string };
-  /** "Only this time" is used up. */
-  onceUsed: boolean;
   askers: Map<string, Map<string, Start>>;
   chats: CloudUseChats;
   logger: CloudLogger;
   result: Promise<Settled>;
   /** Closes the card: the account's answer came from somewhere else. */
-  close: ((answer: "yes" | "no") => void) | null;
+  close: ((answer: CloudUseNewer) => void) | null;
 };
 /** A card a restart left open with nobody behind it, by its chat. */
-type Restored = { openedAt: number; refusedAt: number | null; isOpen: () => boolean; close: (answer: "yes" | "no") => void };
+type Restored = { openedAt: number; lastNoAt: number | null; isOpen: () => boolean; close: (answer: CloudUseNewer) => void };
 type Account = {
   open: Map<string, Open>;
   restored: Map<string, Restored>;
-  passes: Map<string, Array<{ key: string; size: string | null; at: number; until: number }>>;
   /** Conversations whose person closed the card, until when. */
   closed: Map<string, number>;
   /** When the person last wrote about the cloud in a conversation. */
@@ -99,17 +130,34 @@ const accounts = new Map<string, Account>();
 function accountOf(scope: string): Account {
   let account = accounts.get(scope);
   if (!account) {
-    account = { open: new Map(), restored: new Map(), passes: new Map(), closed: new Map(), mentioned: new Map(), look: null };
+    account = { open: new Map(), restored: new Map(), closed: new Map(), mentioned: new Map(), look: null };
     accounts.set(scope, account);
   }
   return account;
 }
 
-/** The account's yes or no when it is newer than a card opened with `refusedAt`; null while the card's question still stands. */
-function answerNewerThan(value: CloudAlwaysAllow, refusedAt: number | null): "yes" | "no" | null {
+/** What the account says since a card opened with `lastNoAt`; null while the card's question still stands. */
+export function cloudUseNewerThan(value: CloudAlwaysAllow, lastNoAt: number | null): CloudUseNewer | null {
   const answer = cloudAgentUseAnswerOf(value);
   if (answer === "yes") return "yes";
-  return answer === "no" && normalizeCloudLinuxRefusedAt(value.linuxRefusedAt) !== refusedAt ? "no" : null;
+  if (cloudLinuxLastNoAt(value) === lastNoAt) return null;
+  return answer === "no" ? "no" : "changed";
+}
+
+/** Answers this computer's store refused: they end with this process, and DAEX asks again. */
+let unkept: CloudUseAnswer[] = [];
+
+function keptAnswers(store: CloudUseAnswerStore | null, now: number): CloudUseAnswer[] {
+  const raw = store?.getSync(ANSWERS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return (Array.isArray(parsed) ? parsed as CloudUseAnswer[] : [])
+      // One that claims to last longer than any answer does was written by another clock.
+      .filter((entry) => typeof entry?.until === "number" && entry.until > now && entry.until <= now + ANSWER_MS);
+  } catch {
+    return [];
+  }
 }
 
 const remember = <T>(map: Map<string, T>, key: string, value: T): void => {
@@ -128,39 +176,88 @@ const waitingMessage = (told: boolean): string =>
   `Nothing started yet: ${BRAND.NAME} asked the person if agents can use ${BRAND.CLOUD_NAME}, and the question is open. Don't wait for it. Go on with the person's own computers or other work. ${told ? `${BRAND.NAME} tells you the answer.` : "Run the command again later to read the answer."}`;
 const NOT_THIS_ONE_MESSAGE =
   `The person said yes to one other start on ${BRAND.CLOUD_NAME}, only that time, so yours did not run. If it still helps, run its command again and ${BRAND.NAME} asks them.`;
+const CHANGED_MESSAGE =
+  `The person's answer about ${BRAND.CLOUD_NAME} changed somewhere else while this question was open, so nothing started. If it still helps, run the command again and ${BRAND.NAME} asks them.`;
+export const CLOUD_USE_UNCHECKED_MESSAGE =
+  `${BRAND.NAME} couldn't check the person's answer on their account just now, so nothing started. Run the command again in a moment.`;
 const yesMessage = (once: boolean): string =>
   `The person said yes to ${BRAND.CLOUD_NAME}${once ? ", for this one time" : ": agents can use it when they need it"}. Your earlier start did not run. Run its command again if it still helps.`;
 
 /** Which account a card is for, without its id: chats are read by more than their owner. */
 export const cloudUseAccountMark = (scope: string): string => createHash("sha256").update(scope).digest("hex").slice(0, 16);
 
-/** The question for one account. `scope`: the account's id. */
-export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) {
+/** The question for one account. `scope`: the account's id. `store`: where answers outlive a restart. */
+export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | null, now: () => number = Date.now) {
   const account = accountOf(scope);
+  const mark = cloudUseAccountMark(scope);
+  const isFor = (entry: CloudUseAnswer, chat: string, key: string): boolean => entry.account === mark && entry.chat === chat && entry.key === key;
 
-  const addPass = (chatSessionId: string, key: string, size: string | null): void => {
-    const kept = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now() && pass.key !== key);
-    remember(account.passes, chatSessionId, [...kept, { key, size, at: now(), until: now() + PASS_MS }]);
+  /** Keeps the answer for this start in place of an older one. False when only this process knows it. */
+  const keep = (answer: Pick<CloudUseAnswer, "chat" | "key" | "size" | "once" | "lastNoAt">, logger: CloudLogger): boolean => {
+    const entry: CloudUseAnswer = { ...answer, account: mark, until: now() + ANSWER_MS };
+    unkept = unkept.filter((other) => !isFor(other, entry.chat, entry.key));
+    try {
+      if (store) {
+        store.setSync(ANSWERS_KEY, JSON.stringify([...keptAnswers(store, now()).filter((other) => !isFor(other, entry.chat, entry.key)), entry].slice(-ANSWERS_MAX)));
+        return true;
+      }
+    } catch (error) {
+      logger.warn?.("cloud.use_answer_keep_failed", { error: getErrorMessage(error) });
+    }
+    unkept = [...unkept, entry].slice(-ANSWERS_MAX);
+    return false;
   };
 
-  /** Uses up the late answer for this very start (same task, same size), with the size the person picked for it. One from before `since` (their "no") counts no more. */
-  const takePass = (chatSessionId: string, key: string, since = 0): { size: string | null } | null => {
-    const left = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now() && pass.at > since);
-    const pass = left.find((entry) => entry.key === key) ?? null;
-    if (pass) left.splice(left.indexOf(pass), 1);
-    if (left.length) account.passes.set(chatSessionId, left);
-    else account.passes.delete(chatSessionId);
-    return pass ? { size: pass.size } : null;
+  /** The answer for this very start, while the account's last "no" is still the one the person saw. */
+  const answerFor = (chat: string, key: string, lastNoAt: number | null): CloudUseAnswer | null =>
+    [...unkept, ...keptAnswers(store, now())].find((entry) => isFor(entry, chat, key) && entry.until > now() && entry.lastNoAt === lastNoAt) ?? null;
+
+  /** Uses the answer up. Throws when it can't be crossed out: it must not start two computers. */
+  const take = (chat: string, key: string, lastNoAt: number | null): CloudUseAnswer | null => {
+    const found = answerFor(chat, key, lastNoAt);
+    if (found) drop(chat, key);
+    return found;
+  };
+  const drop = (chat: string, key: string): void => {
+    unkept = unkept.filter((entry) => !isFor(entry, chat, key));
+    const kept = keptAnswers(store, now());
+    if (kept.some((entry) => isFor(entry, chat, key))) store!.setSync(ANSWERS_KEY, JSON.stringify(kept.filter((entry) => !isFor(entry, chat, key))));
   };
 
-  /** The person answered this very start after `since` (their "no"), and it hasn't run yet. */
-  const answeredSince = (chatSessionId: string, key: string, since: number): boolean =>
-    (account.passes.get(chatSessionId) ?? []).some((pass) => pass.key === key && pass.at > since && pass.until > now());
+  /**
+   * Turns the person's click into the account's answer. Its record is kept
+   * first, so no save can outlive the size the person picked: when it can't
+   * be kept, the yes counts for this one start alone.
+   */
+  const conclude = async (
+    settled: Settled,
+    start: Pick<CloudUseAnswer, "chat" | "lastNoAt"> & { key: string | null },
+    save: Save,
+    logger: CloudLogger,
+  ): Promise<{ settled: Settled; saved: CloudUseSaved | null }> => {
+    const { chat, key, lastNoAt } = start;
+    const { answer, size } = settled;
+    if (answer === "no") return { settled, saved: await save("no", lastNoAt) };
+    if (answer !== "yes" && answer !== "once") return { settled, saved: null };
+    if (key) drop(chat, key);
+    // A card with no start key names no start: that one asks again.
+    const kept = !key || (answer === "yes" && !size) || keep({ chat, key, size, once: answer === "once", lastNoAt }, logger);
+    if (answer === "once") return { settled, saved: null };
+    const saved = kept ? await save("yes", lastNoAt) : "failed";
+    if (saved === "saved") return { settled, saved };
+    if (saved === "failed") {
+      if (key) keep({ chat, key, size, once: true, lastNoAt }, logger);
+      return { settled: { answer: "once", size }, saved };
+    }
+    if (key) drop(chat, key);
+    return { settled: { answer: saved.newer, size: null }, saved };
+  };
 
   const tell = async (chats: CloudUseChats, chatSessionId: string, answer: Answer, logger: CloudLogger, covered = true): Promise<void> => {
     try {
       if (!(await chats.canTell(chatSessionId))) return;
       if (answer === "closed") await chats.note(chatSessionId, CLOSED_MESSAGE);
+      else if (answer === "changed") await chats.tell(chatSessionId, CHANGED_MESSAGE);
       else await chats.tell(chatSessionId, answer === "no" ? CLOUD_USE_NO_MESSAGE : covered ? yesMessage(answer === "once") : NOT_THIS_ONE_MESSAGE);
     } catch (error) {
       logger.warn?.("cloud.use_question_tell_failed", { chatSessionId, error: getErrorMessage(error) });
@@ -183,18 +280,17 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
         // A turn the person stopped, or that ended, left its command with nobody to read it.
         const unread = asked.filter((start) => !start.waited || start.turn !== turn);
         const own = unread.some(({ key }) => isOwner(entry, chatSessionId, key));
-        if (own && (settled.answer === "once" || (settled.answer === "yes" && settled.size))) addPass(chatSessionId, entry.owner.key, settled.size);
         if (unread.length) await tell(entry.chats, chatSessionId, settled.answer, entry.logger, settled.answer !== "once" || own);
       })();
     }
   };
 
-  /** The account's answer, as just read or saved: it closes every open question it answers. */
+  /** The account's own answer, as just read or saved: it closes every open question it answers. A copy the account didn't confirm closes none. */
   const noteAccount = (value: CloudAlwaysAllow | null | undefined): void => {
     if (!value || value.fallback === true) return;
     for (const entry of [...account.open.values(), ...account.restored.values()]) {
-      const answer = answerNewerThan(value, entry.refusedAt);
-      if (answer) entry.close?.(answer);
+      const newer = cloudUseNewerThan(value, entry.lastNoAt);
+      if (newer) entry.close?.(newer);
     }
   };
 
@@ -212,8 +308,8 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
 
   /**
    * Asks, or joins the open card. `save` keeps the person's yes or no on the
-   * account and answers false when it couldn't: the start then goes ahead
-   * once, and a no still counts for this one.
+   * account; when it couldn't, the answer counts for this one start. A yes
+   * starts nothing before the account itself confirms it (`read`).
    */
   const ask = async (input: {
     chatSessionId: string;
@@ -222,7 +318,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     chats: CloudUseChats;
     current: CloudAlwaysAllow | null;
     read: () => Promise<CloudAlwaysAllow>;
-    save: (answer: "yes" | "no") => Promise<boolean>;
+    save: Save;
     post: (card: { root: string; signal: AbortSignal }) => Promise<CloudUseCardResponse>;
     /** The size on the card: the answer's size counts only when it is another one. */
     size: string | null;
@@ -243,13 +339,12 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     }
     if (!entry) {
       const closer = new AbortController();
-      let elsewhere: "yes" | "no" | null = null;
+      let elsewhere: CloudUseNewer | null = null;
       const created: Open = {
         root,
         openedAt: now(),
-        refusedAt: normalizeCloudLinuxRefusedAt(input.current?.linuxRefusedAt),
+        lastNoAt: cloudLinuxLastNoAt(input.current),
         owner: { chatSessionId, key },
-        onceUsed: false,
         askers: new Map(),
         chats,
         logger,
@@ -269,12 +364,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
         // DAEX is stopping: the card stays open, and its answer is saved after the restart.
         if (response.decision === "none") throw new Error("the chat closed before the card was answered");
         if (!input.sameAccount()) return { answer: "closed", size: null };
-        const settled = readAnswer(response, input.size);
-        if (settled.answer === "yes" || settled.answer === "no") {
-          const saved = await input.save(settled.answer);
-          if (!saved && settled.answer === "yes") return { answer: "once", size: settled.size };
-        }
-        return settled;
+        return (await conclude(readAnswer(response, input.size), { chat: chatSessionId, key, lastNoAt: created.lastNoAt }, input.save, logger)).settled;
       };
       created.result = run().then(
         (settled) => {
@@ -312,13 +402,23 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     if (!settled || (await chats.turnOf(chatSessionId)) !== turn) return { state: "waiting", message: waitingMessage(told) };
     if (settled.answer === "no") return { state: "no", message: CLOUD_USE_NO_MESSAGE };
     if (settled.answer === "closed") return { state: "closed", message: CLOSED_MESSAGE };
-    const mine = isOwner(entry, chatSessionId, key);
-    if (settled.answer === "once") {
-      // The card showed one start and its price: every other one asks for itself.
-      if (!mine || entry.onceUsed) return await ask(input);
-      entry.onceUsed = true;
-    }
-    return { state: "go", size: mine ? settled.size : null };
+    if (settled.answer === "changed") return { state: "closed", message: CHANGED_MESSAGE };
+    // Right before the start: only what the account itself says now lets it go.
+    const current = await input.read().catch((error: unknown) => {
+      logger.warn?.("cloud.use_answer_check_failed", { error: getErrorMessage(error) });
+      return null;
+    });
+    if (!current || current.fallback === true) return { state: "unchecked", message: CLOUD_USE_UNCHECKED_MESSAGE };
+    noteAccount(current);
+    const answer = cloudAgentUseAnswerOf(current);
+    const own = take(chatSessionId, key, cloudLinuxLastNoAt(current));
+    if (answer === "yes") return { state: "go", size: isOwner(entry, chatSessionId, key) ? settled.size : null };
+    if (own?.once) return { state: "go", size: own.size };
+    if (answer === "no") return { state: "no", message: CLOUD_USE_NO_MESSAGE };
+    // The yes is gone from the account again.
+    if (settled.answer === "yes") return { state: "closed", message: CHANGED_MESSAGE };
+    // The card showed one start and its price: every other one asks for itself.
+    return await ask({ ...input, current });
   };
 
   /** A card a restart left open closes like a live one, once the account has a newer answer: looked at now, and again while it is open. */
@@ -332,10 +432,10 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
   }): void => {
     const { sessionId, chats, logger } = input;
     const use = readCloudLaneApprovalCard(input.request)?.agentUse;
-    if (!use || (use.account && use.account !== cloudUseAccountMark(scope))) return;
+    if (!use || (use.account && use.account !== mark)) return;
     account.restored.set(sessionId, {
       openedAt: now(),
-      refusedAt: use.refusedAt ?? null,
+      lastNoAt: use.lastNoAt ?? null,
       isOpen: input.isOpen,
       close: (answer) => {
         account.restored.delete(sessionId);
@@ -361,42 +461,43 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     byPerson: boolean;
     chats: CloudUseChats;
     read: () => Promise<CloudAlwaysAllow>;
-    save: (answer: "yes" | "no") => Promise<boolean>;
+    save: Save;
     logger: CloudLogger;
   }): Promise<void | "elsewhere"> => {
     const use = readCloudLaneApprovalCard(input.request)?.agentUse;
     if (!use) return;
-    if (use.account && use.account !== cloudUseAccountMark(scope)) {
+    if (use.account && use.account !== mark) {
       if (!input.answers) return;
       throw new AdeExpectedError(`This question is from another ${BRAND.NAME} account. Sign in to that one to answer it, or close it.`, "user");
     }
-    const settled = readAnswer(
+    const clicked = readAnswer(
       { decision: input.answers ? "accept" : "cancel", answers: input.answers ?? {}, byPerson: input.byPerson },
       use.size ?? null,
     );
+    const start = { chat: use.askerChatId, key: use.startKey ?? null, lastNoAt: use.lastNoAt ?? null };
     const watched = account.restored.get(input.sessionId);
     // Its own save must not close it as answered somewhere else.
     account.restored.delete(input.sessionId);
+    let settled: Settled;
     try {
-      if (settled.answer !== "closed") {
-        const elsewhere = answerNewerThan(await input.read(), use.refusedAt ?? null);
-        if (elsewhere) {
-          await tell(input.chats, use.askerChatId, elsewhere, input.logger);
-          return "elsewhere";
-        }
-      }
-      if ((settled.answer === "yes" || settled.answer === "no") && !(await input.save(settled.answer))) {
+      const current = clicked.answer === "once" ? await input.read() : null;
+      const newer = current && current.fallback !== true ? cloudUseNewerThan(current, start.lastNoAt) : null;
+      const done = newer ? null : await conclude(clicked, start, input.save, input.logger);
+      if (done?.saved === "failed") {
+        if (start.key) drop(start.chat, start.key);
         throw new Error(`${BRAND.NAME} couldn't save your answer to your account. Try again.`);
       }
+      const elsewhere = newer ?? (typeof done?.saved === "object" ? done.saved?.newer : null);
+      if (!done || elsewhere) {
+        await tell(input.chats, use.askerChatId, elsewhere ?? "changed", input.logger);
+        return "elsewhere";
+      }
+      settled = done.settled;
     } catch (error) {
       if (watched) account.restored.set(input.sessionId, watched);
       throw error;
     }
     if (settled.answer === "closed") remember(account.closed, input.sessionId, now() + CLOSED_HOLD_MS);
-    if (settled.answer === "once" || (settled.answer === "yes" && settled.size)) {
-      // A card with no start key names no start: that one asks again.
-      if (use.startKey) addPass(use.askerChatId, use.startKey, settled.size);
-    }
     await tell(input.chats, use.askerChatId, settled.answer, input.logger);
   };
 
@@ -409,7 +510,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
   /** The person asked for the cloud in this conversation after their no. */
   const askedForCloudSince = (root: string, refusedAt: number): boolean => (account.mentioned.get(root) ?? 0) > refusedAt;
 
-  return { ask, takePass, answeredSince, noteAccount, watchRestored, answerAfterRestart, onPersonMessage, askedForCloudSince };
+  return { ask, answerFor, take, noteAccount, watchRestored, answerAfterRestart, onPersonMessage, askedForCloudSince };
 }
 
 /**

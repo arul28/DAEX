@@ -5654,7 +5654,7 @@ describe("ADE Cloud account data and event wakes", () => {
       { id: "ignored-2", scope: "all", os: "mac", target: null, label: null, createdAt: 2000 },
       { id: "ignored-3", scope: "chat", os: "iphone", target: "chat_9", label: "Checkout test", createdAt: 3000 },
     ];
-    expect((await save({ alwaysAllow: rules, linuxRefusedAt: 5000 })).status).toBe(200);
+    expect((await save({ alwaysAllow: rules })).status).toBe(200);
     expect(await limits()).toMatchObject({
       alwaysAllow: [
         { id: "project:linux:github.com/acme/widgets", scope: "project", os: "linux", target: "github.com/acme/widgets", label: "Acme/Widgets", createdAt: 1000 },
@@ -5662,16 +5662,16 @@ describe("ADE Cloud account data and event wakes", () => {
         { id: "chat:iphone:chat_9", scope: "chat", os: "iphone", target: "chat_9", label: "Checkout test", createdAt: 3000 },
       ],
     });
-    // An older app's save of its own field passes through and leaves the rules and the person's "no" untouched.
-    expect((await save({ machinesPerDay: 5 })).status).toBe(200);
-    expect(await limits()).toMatchObject({
-      machinesPerDay: 5, linuxRefusedAt: 5000,
-      alwaysAllow: [
-        { id: "project:linux:github.com/acme/widgets", scope: "project", os: "linux" },
-        { id: "all:mac", scope: "all", os: "mac" },
-        { id: "chat:iphone:chat_9", scope: "chat", os: "iphone" },
-      ],
-    });
+    const ids = async () => ((await limits()).alwaysAllow as Row[]).map((rule) => rule.id);
+    // A "no" ends every older Linux yes: a window opened before it can't bring one back, not even after the "no" became "ask". An older app's own field changes neither.
+    for (const change of [{ alwaysAllow: rules, linuxRefusedAt: 5000 }, { alwaysAllow: rules }, { machinesPerDay: 5 }, { alwaysAllow: rules, linuxRefusedAt: null, linuxLastNoAt: null }]) {
+      expect((await save(change)).status).toBe(200);
+      expect(await ids()).toEqual(["all:mac", "chat:iphone:chat_9"]);
+      expect(await limits()).toMatchObject({ linuxRefusedAt: change.linuxRefusedAt === null ? null : 5000, linuxLastNoAt: 5000 });
+    }
+    // A yes given after it counts.
+    expect((await save({ alwaysAllow: [...rules, { scope: "all", os: "linux", target: null, label: null, createdAt: 6000 }] })).status).toBe(200);
+    expect((await ids()).sort()).toEqual(["all:linux", "all:mac", "chat:iphone:chat_9"]);
     // Malformed rules are refused with 400.
     for (const bad of [{ alwaysAllow: "yes" }, { alwaysAllow: [], linuxRefusedAt: "no" }]) expect((await save(bad)).status).toBe(400);
     expect((await save({ alwaysAllow: [{ scope: "project", os: "linux", target: "" }] })).status).toBe(400);

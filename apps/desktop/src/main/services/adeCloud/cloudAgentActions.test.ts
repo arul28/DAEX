@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
-import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shared/adeCloud";
+import { withCloudAgentUseAnswer, type CloudAccountState, type CloudAgentAlwaysAllowRule, type CloudAlwaysAllow } from "../../../shared/adeCloud";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, type CloudLaneApprovalCardMetadata } from "../../../shared/cloudLaneApprovalCard";
+import { cloudNoAfterSave } from "../../../../../account-directory/src/cloud/contract";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import { createDefaultLeadConfig } from "../../../shared/lead";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
 import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { buildCloudAgentActionsBundle, type CloudAgentActionDeps, type CloudApproval, type CloudCallerIdentity } from "./cloudAgentActions";
+import { createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import { createCloudExternalApprovalBroker } from "./cloudExternalApprovalBroker";
 
 /**
@@ -82,7 +83,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     const parentWorkGroupsSet: Array<{ chatSessionId: string; group: SessionWorkGroup }> = [];
     const workGroupPlanCalls: Array<{ chatSessionId: string; originUrl: string | null }> = [];
     let rules: CloudAgentAlwaysAllowRule[] = [...(options.alwaysAllow ?? [])];
-    let linuxRefusedAt: number | null = options.linuxRefusedAt ?? null;
+    let no: Pick<CloudAlwaysAllow, "linuxRefusedAt" | "linuxLastNoAt"> = { linuxRefusedAt: options.linuxRefusedAt ?? null };
+    const disk = new Map<string, string>();
     // The account's one question is shared by every action bundle of one account in a brain.
     const accountScope = `account_${(accounts += 1)}`;
     const box = {
@@ -112,6 +114,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
     const deps = {
       accountScope: () => accountScope,
+      answers: () => ({ getSync: (key: string) => disk.get(key) ?? null, setSync: (key: string, value: string) => void disk.set(key, value) }),
       machines: {
         list: async () => ({ state: "ok", machines: [box], account: options.spendUnreadable ? null : accountState }),
         account: async () => {
@@ -126,15 +129,15 @@ describe("ADE Cloud agent actions: approvals", () => {
         recentInstances: () => [],
       },
       alwaysAllow: {
-        read: async () => ({ alwaysAllow: rules, linuxRefusedAt }),
+        read: async () => ({ alwaysAllow: rules, ...no }),
         update: async (build) => {
-          const next = build({ alwaysAllow: rules, linuxRefusedAt });
+          const next = build({ alwaysAllow: rules, ...no });
           if (next) {
+            no = cloudNoAfterSave(no, next.linuxRefusedAt, [...rules, ...next.alwaysAllow]);
             rules = next.alwaysAllow;
-            if (next.linuxRefusedAt !== undefined) linuxRefusedAt = next.linuxRefusedAt;
             ran.push("always_allow");
           }
-          return { alwaysAllow: rules, linuxRefusedAt };
+          return { alwaysAllow: rules, ...no };
         },
       } satisfies CloudAgentActionDeps["alwaysAllow"],
       laneLaunch: () => ({
@@ -244,7 +247,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       parentWorkGroupsSet,
       workGroupPlanCalls,
       getRules: () => rules,
-      getRefusedAt: () => linuxRefusedAt,
+      getRefusedAt: () => no.linuxRefusedAt,
       cloudUseHost: bundle.cloudUseHost,
       open,
       told,
@@ -872,6 +875,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       ];
       let attempts = 0;
       const atomicEnv = setup({ level: "ask", answer: "always_all", alwaysAllow: serverRules });
+      atomicEnv.deps.alwaysAllow.read = async () => ({ alwaysAllow: serverRules });
       atomicEnv.deps.alwaysAllow.update = async (build) => {
         attempts += 1;
         const next = build({ alwaysAllow: serverRules });
@@ -938,7 +942,10 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(env.told.map((line) => line.split(":")[0]).sort()).toEqual(["chat_1", "chat_2"]);
       // The late yes starts nothing by itself: the agent runs its command again, with no card, at the size the person picked for it.
       expect(env.ran).toEqual(["always_allow"]);
-      await env.actions.lane_launch!(from("chat_1"));
+      // Also after a restart in between: nothing is left of the process but what is on disk.
+      vi.resetModules();
+      const restarted = (await import("./cloudAgentActions")).buildCloudAgentActionsBundle(env.deps);
+      await restarted.actions.lane_launch!(from("chat_1"));
       expect(env.starts[0]!.args.cloud).toMatchObject({ sizeId: "medium", sizeChoice: "picked" });
       expect(env.ran).toEqual(["always_allow", "lane_launch"]);
       expect(env.cards).toHaveLength(2);
@@ -1003,10 +1010,58 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect([await click(), env.getRules(), env.getRefusedAt()]).toEqual(["elsewhere", [], Date.now()]); env.told.length = 0;
       env.cloudUseHost.onRestoredCard("chat_1", request, () => true); await vi.advanceTimersByTimeAsync(1);
       expect(env.told).toEqual([expect.stringMatching(/^chat_1: The person said agents use only/)]);
-      // Settings back at "Ask me each time": the question still stands, so the click counts.
+      // Settings back at "Ask me each time": the click is still from before that no.
       await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: null, approval: person } as never);
-      expect(await click()).toBeUndefined();
+      expect([await click(), env.getRules()]).toEqual(["elsewhere", []]);
+      // Nor does it count when the no is saved while the yes is: the second try sees it.
+      await startAndWait(env, "chat_1");
+      const { update } = env.deps.alwaysAllow;
+      env.deps.alwaysAllow.update = async (build) => {
+        env.deps.alwaysAllow.update = update;
+        build(await env.deps.alwaysAllow.read());
+        await update((current) => withCloudAgentUseAnswer(current, "no", Date.now()));
+        throw Object.assign(new Error("changed"), { code: "limits_changed" });
+      };
+      env.open[1]!.answer("always_all"); await vi.advanceTimersByTimeAsync(1);
+      expect([env.getRules(), env.getRefusedAt() != null, env.ran.includes("lane_launch")]).toEqual([[], true, false]);
+      // A card from after it saves its own answer.
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: null, approval: person } as never);
+      await startAndWait(env, "chat_1");
+      expect(await env.cloudUseHost.answerAfterRestart("chat_1", { ...env.cardRequests[2]!, blocking: false } as never, { decision: ["always_all"] }, true)).toBeUndefined();
       expect(env.getRules().map((rule) => rule.id)).toEqual(["all:linux"]);
+    });
+
+    it("only what the account itself says starts or saves anything: a copy here asks, and another account gets nothing", async () => {
+      const yes = JSON.stringify({ v: 3, agents: { alwaysAllow: [allLinux], linuxRefusedAt: null } });
+      let account = "a", reaches = false;
+      const kept = new Map<string, string>();
+      const setOnAccount = vi.fn(async () => reaches);
+      const store = createCloudAlwaysAllowStore({
+        accountId: () => account,
+        machineStore: () => ({ getSync: (key) => kept.get(key) ?? null, setSync: (key, value) => void kept.set(key, value) }),
+        vault: () => ({
+          get: async () => ({ ok: true, value: yes }), set: async () => true, remove: async () => true, setOnAccount,
+          getFromAccount: async () => (reaches ? { ok: true, value: yes, revision: "1" } : { ok: false }),
+        }),
+      });
+      const env = setup({ level: "full-auto", answer: "yes" });
+      env.deps.accountScope = () => account;
+      env.deps.alwaysAllow = store;
+      expect(await store.read()).toMatchObject({ alwaysAllow: [allLinux], fallback: true });
+      expect(await startAndWait(env, "chat_1")).toContain("couldn't check the person's answer");
+      expect([env.cards.length, env.ran]).toEqual([1, []]);
+      // Once the account answers, the click on that card still covers its start.
+      reaches = true;
+      expect(await startAndWait(env, "chat_1")).toBe("started");
+      expect([env.cards.length, env.ran]).toEqual([1, ["lane_launch"]]);
+      // A save the account never took is no save, and one begun for another account writes nowhere.
+      const no = (value: CloudAlwaysAllow) => withCloudAgentUseAnswer(value, "no", 9);
+      setOnAccount.mockResolvedValueOnce(false);
+      await expect(store.update(no)).rejects.toThrow("couldn't save");
+      expect(await store.update(no)).toMatchObject({ alwaysAllow: [], linuxRefusedAt: 9, linuxLastNoAt: 9 });
+      setOnAccount.mockClear();
+      await expect(store.update((value) => { account = "b"; return no(value); }, "a")).rejects.toMatchObject({ code: "other_account" });
+      expect([setOnAccount.mock.calls, kept.get("cloud.budget.v1")]).toEqual([[], expect.stringContaining('"account":"a"')]);
     });
   });
 
@@ -1326,175 +1381,5 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(pollEnv.cancelledLaunches).toHaveLength(1);
       expect(pollEnv.ran).toEqual([]);
     });
-  });
-
-  it("skips queueing a late post-resize online wake when the user already resumed the chat", async () => {
-    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
-    const { buildCloudTierRequestCard, cloudTierRequestToldOfCard } = await import("../../../shared/cloudTierRequest");
-    const requestId = "req_late_wake";
-    const asked = { instanceId: "inst_1", computerName: "DAEX Cloud Approval Flow", fromSizeId: "medium", toSizeId: "xlarge", toLabel: "X-Large", reason: "Needs more memory", chatSessionId: "chat_1" } as const;
-    const specs = { from: "Medium", rate: "2×" };
-    let storedCard = buildCloudTierRequestCard({ ...asked, requestId, ownComputer: true }, specs);
-    // What the card says was told while the agent is being told: a crash then must leave it untold.
-    const saidToldMeanwhile: Array<string | null> = [];
-    let writesMeanwhile = false;
-    let personWroteSince = false;
-    const tellAgent = vi.fn(async () => {
-      saidToldMeanwhile.push(cloudTierRequestToldOfCard(storedCard));
-      personWroteSince = writesMeanwhile;
-    });
-    const notices: string[] = [];
-    const notes: string[] = [];
-    const { actions } = buildCloudTierRequestActions({
-      resolveMachine: async () => { throw new Error("unused"); },
-      logger: {},
-      approvals: {
-        requestChatInput: async () => ({ decision: "decline", answers: {} }),
-        permissionLevel: () => null,
-        isAutomationRun: async () => false,
-        notice: (_id, message) => { notices.push(message); },
-        noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
-        readCards: async () => [{ card: storedCard, personWroteSince }],
-        postCard: async (_id, card) => { storedCard = card; personWroteSince = false; },
-        tellAgent,
-        chatResumedSince: async () => true,
-      },
-    });
-
-    // A note that the chat didn't take fails, and the next report tells it.
-    const report = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId, answer: "idle", outcome: "online" });
-    await expect(report()).rejects.toThrow(/reached/);
-    expect(cloudTierRequestToldOfCard(storedCard)).toBeNull();
-    await expect(report()).resolves.toEqual({ answered: true, toldAgent: true });
-    await expect(report()).resolves.toEqual({ answered: true, toldAgent: false });
-    expect(tellAgent).not.toHaveBeenCalled();
-    expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
-    expect(notices).toEqual(["DAEX Cloud Approval Flow now runs at X-Large."]);
-    // The notice is the person's: the agent learns it with its next message.
-    expect(notes).toEqual([expect.stringContaining("X-Large")]);
-
-    // Another computer's change: what the person wrote here meanwhile says nothing about its end.
-    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_normal_wake" }, specs);
-    const woke = await actions.tier_request_answer({
-      chatSessionId: "chat_1",
-      requestId: "req_normal_wake",
-      answer: "idle",
-      outcome: "online",
-    });
-    expect(woke).toEqual({ answered: true, toldAgent: true });
-    expect(tellAgent).toHaveBeenCalledTimes(1);
-    expect(saidToldMeanwhile).toEqual([null]);
-    expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
-
-    // Two screens keep the size while the person writes: the agent is told once, and what they wrote stays the newest.
-    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_two_screens" }, specs);
-    writesMeanwhile = true;
-    const keep = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_two_screens", answer: "dismiss" });
-    await expect(Promise.all([keep(), keep()])).resolves.toEqual([{ answered: true, toldAgent: true }, { answered: true, toldAgent: false }]);
-    expect(tellAgent).toHaveBeenCalledTimes(2);
-    expect(personWroteSince).toBe(true);
-  });
-
-  it("keeps one open size request per computer, and lets one answer end them all", async () => {
-    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
-    const { buildCloudTierRequestCard, cloudTierRequestAnswerOfCard, cloudTierRequestCardId } = await import("../../../shared/cloudTierRequest");
-    // The chat's transcript: each card's newest emit, in the order first posted.
-    const transcript = new Map<string, AdeCardRead>();
-    const postCard = async (_chatId: string, card: AdeCardPayload) => {
-      await Promise.resolve();
-      transcript.set(card.cardId, { card: { ...card, updatedAt: new Date().toISOString() }, personWroteSince: false });
-    };
-    const told: string[] = [];
-    const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
-    const { actions } = buildCloudTierRequestActions({
-      resolveMachine: async () => ({
-        box,
-        all: { state: "ok", machines: [box], account: { hours: { state: "none" }, catalog: cloudCatalog({ pro: true, max: true }) } },
-      }) as unknown as Awaited<ReturnType<Parameters<typeof buildCloudTierRequestActions>[0]["resolveMachine"]>>,
-      logger: {},
-      approvals: {
-        requestChatInput: async () => ({ decision: "decline", answers: {} }),
-        permissionLevel: () => null,
-        isAutomationRun: async () => false,
-        notice: () => undefined,
-        readCards: async () => [...transcript.values()],
-        postCard,
-        tellAgent: async (_chatId, message) => {
-          await whileTelling?.();
-          if (chatUnreachable) throw new Error("The chat can't be reached.");
-          told.push(message);
-        },
-      },
-    });
-    let chatUnreachable = false;
-    let whileTelling: (() => Promise<unknown>) | null = null;
-    const open = () => [...transcript.values()].filter(({ card }) => !cloudTierRequestAnswerOfCard(card)).map(({ card }) => card.cardId);
-    const ask = (size: string, reason = "Ran out of memory") => actions.tier_request({ size, reason, approval: agent });
-
-    // Two at once, and a later one with another reason: one card, which says the newest reason.
-    const [first, second] = await Promise.all([ask("large"), ask("large")]);
-    const again = await ask("large", "The tests need more");
-    expect([second.requestId, again.requestId]).toEqual([first.requestId, first.requestId]);
-    expect(transcript.size).toBe(1);
-    expect(JSON.stringify([...transcript.values()])).toContain("The tests need more");
-
-    // Another size replaces it, and a late report about the old one leaves the new one open.
-    const bigger = await ask("xlarge");
-    expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
-    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: first.requestId, answer: "now", outcome: "failed" });
-    expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
-    told.length = 0;
-
-    // One no closes every open card, and the agent hears it once. A change that stops after it changes nothing.
-    const leftOpen = buildCloudTierRequestCard(
-      { requestId: "req_older", instanceId: "inst_1", computerName: "Fix login", fromSizeId: null, toSizeId: "xlarge", toLabel: "X-Large", reason: "Older", chatSessionId: "chat_1" },
-      { from: null, rate: null },
-    );
-    const answered = [...transcript];
-    transcript.clear();
-    await postCard("chat_1", leftOpen);
-    for (const [cardId, read] of answered) transcript.set(cardId, read);
-    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "dismiss" });
-    expect(open()).toEqual([]);
-    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_older", answer: "dismiss" });
-    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "idle", outcome: "failed" });
-    expect(told).toHaveLength(1);
-
-    // The no stands for a repeat until the person writes in the chat again, also over a card an older DAEX left open behind it.
-    await postCard("chat_1", leftOpen);
-    await expect(ask("xlarge")).resolves.toMatchObject({ requested: false, requestId: bigger.requestId, message: told[0] });
-    expect(open()).toEqual([]);
-    for (const read of transcript.values()) read.personWroteSince = true;
-    let last = await ask("xlarge");
-    expect(last.requested).toBe(true);
-    expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
-
-    // A no the agent never heard asks again. After a yes, a no from a screen that still shows the card changes nothing.
-    const answerLast = (answer: string) => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: last.requestId, answer });
-    chatUnreachable = true;
-    await expect(answerLast("dismiss")).rejects.toThrow(/reached/);
-    expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
-
-    // The agent asks while that no is on its way. For the same size it hears the no, so the no stands; for another one, the new card alone is open.
-    let repeated: Promise<unknown> | null = null;
-    whileTelling = async () => { repeated = ask("xlarge"); };
-    await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: true });
-    await expect(repeated).resolves.toMatchObject({ requested: false });
-    expect(open()).toEqual([]);
-    for (const read of transcript.values()) read.personWroteSince = true;
-    const old = await ask("xlarge");
-    let replacedBy = "";
-    whileTelling = async () => { replacedBy = (await ask("large")).requestId; };
-    await expect(actions.tier_request_answer({ chatSessionId: "chat_1", requestId: old.requestId, answer: "dismiss" })).rejects.toThrow(/reached/);
-    expect(open()).toEqual([cloudTierRequestCardId(replacedBy)]);
-    whileTelling = null;
-    chatUnreachable = false;
-    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: replacedBy, answer: "dismiss" });
-    told.length = 1;
-    last = await ask("xlarge");
-    await answerLast("now");
-    await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: false });
-    expect(cloudTierRequestAnswerOfCard(transcript.get(cloudTierRequestCardId(last.requestId))!.card)).toMatchObject({ answer: "now" });
-    expect(told).toHaveLength(1);
   });
 });

@@ -49,8 +49,8 @@ export type CloudUseQuestionDetails = {
   startKey?: string | null;
   /** Which account it is for (a mark, not its id): an answer under another one is refused. */
   account?: string | null;
-  /** The account's "no" when the card opened: a newer one, or a yes, answers the card after a restart too. */
-  refusedAt?: number | null;
+  /** The account's last "no" when the card opened: a newer one, or a yes, answers the card after a restart too. */
+  lastNoAt?: number | null;
   /** The helper's name, when the card shows in another chat than its own. */
   askerName?: string | null;
   /** The agent's own reason, in its words. */
@@ -115,7 +115,7 @@ function readAgentUse(raw: unknown): CloudUseQuestionDetails | null {
     askerChatId,
     startKey: line(entry.startKey, 1_000),
     account: line(entry.account, 64),
-    refusedAt: normalizeCloudLinuxRefusedAt(entry.refusedAt),
+    lastNoAt: normalizeCloudLinuxRefusedAt(entry.lastNoAt),
     askerName: line(entry.askerName, 120),
     why: line(entry.why, 200),
     task: line(entry.task, 120),

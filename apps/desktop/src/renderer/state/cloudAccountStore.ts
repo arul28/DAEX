@@ -306,9 +306,19 @@ function readUnlessFed(): void {
   if (!fed) read();
 }
 
-/** At most one list read per 5 minutes, from either writer, fed or not. */
+/**
+ * At most one list read per 5 minutes, from either writer. While the shared list is
+ * watched it makes that read, so its computers and this account stay from one answer.
+ */
 function readIfOld(): void {
-  if (Date.now() - lastAccountAt >= REFRESH_MS) read();
+  if (Date.now() - lastAccountAt < REFRESH_MS) return;
+  if (!fed) {
+    read();
+    return;
+  }
+  refreshCloudAccountIfOlder(REFRESH_MS);
+  // A shared read that fails still counts as this period's read: the next try is in 5 minutes.
+  lastAccountAt = Date.now();
 }
 
 function subscribe(listener: () => void): () => void {
