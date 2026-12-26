@@ -1476,13 +1476,10 @@ describe("DAEX Leads runtime contracts", () => {
       await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Graduated Scout", envelopes: [], capsule: null, identity: { identityKey: "cto", botId } });
     }
     // A chat restored with its parent beside it goes on reporting there; one whose parent is elsewhere only stays under it.
-    for (const [id, parentChatId, spawnKind] of [["parent-here", null, null], ["child-here", "parent-here", "subagent"], ["grandchild-here", "child-here", "subagent"], ["child-alone", "chat-elsewhere", "peer"]] as const) {
-      await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Child", envelopes: [], capsule: null, parentChatId, spawnKind: parentChatId ? "subagent" : null });
-      if (parentChatId) expect(await service.getSessionSummary(id)).toMatchObject({ orchestrationParentSessionId: parentChatId, spawnKind });
+    for (const [id, parentChatId, spawnKind] of [["parent-here", null, null], ["child-here", "parent-here", "subagent"], ["grandchild-here", "child-here", "subagent"], ["child-alone", "chat-elsewhere", "peer"], ["peer-unsaid", "chat-elsewhere", "peer"], ["peer-kept", "chat-elsewhere", "peer"]] as const) {
+      await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Child", envelopes: [], capsule: null, parentChatId, spawnKind: id.startsWith("peer") ? "peer" : parentChatId ? "subagent" : null, reportingTakenOver: id === "peer-kept" ? false : undefined });
+      if (parentChatId) expect(await service.getSessionSummary(id)).toMatchObject({ orchestrationParentSessionId: parentChatId, spawnKind, ...(id === "peer-unsaid" ? { takeoverUnknown: true } : id === "peer-kept" ? { reportingTakenOver: false } : {}) });
     }
-    for (const [id, reportingTakenOver] of [["peer-unsaid", undefined], ["peer-kept", false]] as const) {
-      await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Peer", envelopes: [], capsule: null, parentChatId: "chat-elsewhere", spawnKind: "peer", reportingTakenOver });
-      expect((await service.getSessionSummary(id))?.takeoverUnknown).toBe(reportingTakenOver === undefined ? true : undefined); }
     // Settle/unsettle cascade stops at nested Leads while settling a Lead directly still reaches its own subagents.
     expect(await service.listSubagentLinks(["parent-here"])).toEqual([{ sessionId: "child-here", parentSessionId: "parent-here" }]);
     sessionService.setLead("child-here", createDefaultLeadConfig({ seed: "child-here" }));
