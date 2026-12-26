@@ -4451,7 +4451,7 @@ struct WorkChatSessionView: View, Equatable {
       await watchAdeCloudClaudeRead()
     }
     // Applied: the same change held again later shows its chip again.
-    .task(id: chatSummaryContext.isAvailable && chatSummaryContext.pendingSettings == nil) {
+    .task(id: "\(session.id):\(chatSummaryContext.isAvailable && chatSummaryContext.pendingSettings == nil)") {
       guard chatSummaryContext.isAvailable, chatSummaryContext.pendingSettings == nil else { return }
       WorkHiddenPendingSettings.forget(sessionId: session.id)
     }
