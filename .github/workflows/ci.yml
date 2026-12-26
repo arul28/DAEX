@@ -110,6 +110,33 @@ jobs:
           fi
           echo "matrix={\"include\":[$(IFS=,; echo "${entries[*]}")]}" | tee -a "$GITHUB_OUTPUT"
 
+      # Dependabot can bump Vite and its React plugin in separate PRs. A
+      # peer conflict would fail packages after all the shards had started.
+      - uses: actions/setup-node@v7
+        id: web_node
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.head_ref, 'dependabot/npm_and_yarn/')
+        continue-on-error: true
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check npm can resolve the website update before starting the matrix
+        if: steps.web_node.outcome == 'success'
+        working-directory: apps/web
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- package.json package-lock.json; then exit 0; fi
+          # Only a confirmed dependency conflict stops CI. Network errors,
+          # timeouts and any other result leave the real install in charge.
+          log="$RUNNER_TEMP/web-install-plan.log"
+          result=0
+          timeout -k 5s 30s npm ci --dry-run --ignore-scripts --no-audit --no-fund --fetch-retries=0 --color=false >"$log" 2>&1 || result=$?
+          if [[ "$result" == 1 ]] && grep -qx 'npm error code ERESOLVE' "$log"; then
+            cat "$log"
+            echo "::error file=apps/web/package.json::Website dependencies conflict. Resolve them together before running the rest of CI."
+            exit 1
+          elif [[ "$result" != 0 ]]; then
+            echo "::notice::Could not verify npm dependencies early. Continuing with the usual checks."
+          fi
+
   install:
     needs: scope
     if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'install') }}
@@ -1032,8 +1059,8 @@ jobs:
             echo "::error::ci-pass could not read any job results from needs"
             exit 1
           fi
-          # The jobs scope chose to skip. Empty when scope itself failed, so
-          # everything it would have started then counts as a failure.
+          # Only explicit skips count. A failure in scope itself always fails
+          # this gate, even if it already wrote its list.
           scoped_out="$(printf '%s' "$NEEDS_JSON" | jq -r '(.scope.outputs.skip // "[]") | fromjson | .[]')"
           failed=0
           while IFS='=' read -r job result; do
