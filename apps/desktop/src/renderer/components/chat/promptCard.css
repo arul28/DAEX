@@ -70,7 +70,8 @@
   border-radius: 12px;
 }
 /* The agent's own light in the clouds, as on its questions. A delete has none: a plain night, and nothing playful on it. */
-.ade-pc[data-agent] .ade-pc-window::before { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, var(--agent-glow) 6%, transparent 82%); mix-blend-mode: color; opacity: 0.55; }
+.ade-pc:is([data-agent], [data-approval="delete"]) .ade-pc-window::before { content: ""; position: absolute; inset: 0; }
+.ade-pc[data-agent] .ade-pc-window::before { background: linear-gradient(to top, var(--agent-glow) 6%, transparent 82%); mix-blend-mode: color; opacity: 0.55; }
 .ade-pc[data-approval="delete"] .ade-pc-window::before { background: rgba(12, 9, 34, 0.4); mix-blend-mode: normal; opacity: 1; }
 .ade-pc-window::after {
   content: "";

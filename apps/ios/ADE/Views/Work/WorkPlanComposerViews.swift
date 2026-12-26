@@ -656,13 +656,18 @@ struct WorkAgentCardStrip: View {
   private var viaNames: [String] {
     var names: [String] = []
     for name in [subagentName, card.serverName] {
-      // The title often names the server already.
+      // The title often names the server already, as a word of its own ("mail" is not in "send_gmail").
       guard let name, !name.isEmpty, !names.contains(name),
-            name == subagentName || card.headline.range(of: name, options: .caseInsensitive) == nil
+            name == subagentName || !asWords(card.headline).contains(asWords(name))
       else { continue }
       names.append(name)
     }
     return names
+  }
+
+  /// The words of a name or a sentence, spaced, so one can be looked up in the other whole.
+  private func asWords(_ text: String) -> String {
+    " " + text.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "_") }.joined(separator: " ") + " "
   }
 
   var body: some View {

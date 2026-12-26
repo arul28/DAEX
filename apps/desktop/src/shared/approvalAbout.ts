@@ -85,8 +85,8 @@ function commandParts(command: string): string[] {
 /** Enough of a command to say what it is about; the card itself shows all of it. */
 const READ_COMMAND_MAX_CHARS = 50_000;
 
-/** What comes before the program itself: `FOO=1`, `sudo`, `xargs -0`. */
-const BEFORE_PROGRAM = /^\s*(?:(?:[a-z_]\w*=\S*|sudo|env|command|time|nohup|then|do|else|xargs(?:\s+-\S+)*)\s+)*/i;
+/** What comes before the program itself: `FOO=1`, `sudo -u root`, `xargs -0`, `cmd /c`, `powershell -NoProfile -Command`. */
+const BEFORE_PROGRAM = /^\s*(?:(?:[a-z_]\w*=\S*|sudo(?:\s+-[ugh]\s+[^-\s]\S*|\s+-\S+)*|env|command|time|nohup|then|do|else|xargs(?:\s+-\S+)*|cmd(?:\.exe)?(?:\s+\/\S+)+|(?:powershell|pwsh)(?:\.exe)?(?:\s+-(?!c(?:ommand)?\s)\S+(?:\s+[^-\s]\S*)?)*\s+-c(?:ommand)?)\s+)*/i;
 
 /** True for a command that says it deletes files: `rm`, `del`, `Remove-Item`, `find … -delete`, `git clean`. */
 function deletesFiles(parts: readonly string[]): boolean {
@@ -94,7 +94,7 @@ function deletesFiles(parts: readonly string[]): boolean {
     const run = part.replace(BEFORE_PROGRAM, "");
     return /^(?:\S*[\\/])?(?:rm|rmdir|rd|unlink|shred|del|erase|remove-item|ri)(?:\.exe)?(?:\s|$)/i.test(run)
       || /^(?:\S*\/)?find\s.*(?:\s-delete\b|-exec\s+(?:\S*\/)?rm\s)/i.test(run)
-      || /^git\s+(?:-c\s+\S+\s+|-\S+\s+)*(?:clean|rm)\s/i.test(run);
+      || /^git(?:\.exe)?\s+(?:-(?:c|-git-dir|-work-tree)\s+[^-\s]\S*\s+|-\S+\s+)*(?:clean|rm)(?:\s|$)/i.test(run);
   });
 }
 

@@ -599,13 +599,17 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
       ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
       : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
   const agent = input.askerName ?? approvalAgentName(input.request.source);
-  const summary = commandSummaryOf(input.request, command, agent);
   const { about, wants, serverName } = approvalSubject(meta, { command, paths, tool });
   // The asker's own title can quote what it runs (a Pi extension's confirm sets
   // any title): masked like every approval line on screen. It is the title when
   // the ask says nothing else, and else a line of its own.
   const ownTitle = title && !EMPTY_TITLE.test(title) && !(wants && PLAIN_TITLE.test(title)) ? redactCommandLine(title) : null;
   const headline = wants || !ownTitle ? AGENT_CARD_LABELS.approveHeadline(agent, wants) : ownTitle;
+  const explained = commandSummaryOf(input.request, command, agent);
+  // A summary takes the place of the other words, so it carries that line too.
+  const summary = explained && wants && ownTitle && ownTitle !== explained.text && !explained.note?.includes(ownTitle)
+    ? { ...explained, note: [ownTitle, explained.note].filter(Boolean).join("\n") }
+    : explained;
   return {
     v: 1,
     body: withApproveChoices({ kind: "approve", subject, allowForChat, ...(summary ? { summary } : {}), about }, input.request),
@@ -744,7 +748,7 @@ export function agentCardForRequest(
   const card = readAgentCard(request) ?? deriveAgentCard(request, chatProvider);
   if (card?.body.kind !== "approve") return card;
   const body = { ...card.body };
-  let { headline, asker } = card;
+  let { headline, asker, detail } = card;
   const mcpAsk = request.providerMetadata?.mcpElicitation === true;
   // An older host's approve descriptor names no choices: they are read from
   // the request here, so every choice it offers is still on the card.
@@ -757,9 +761,11 @@ export function agentCardForRequest(
     const now = deriveAgentCard({ ...rest, providerMetadata }, chatProvider);
     if (now?.body.kind === "approve") {
       body.about = now.body.about;
+      body.summary = now.body.summary ?? body.summary;
       headline = now.headline;
+      detail = detail ?? now.detail;
       asker = { ...now.asker, ...asker };
     }
   }
-  return { ...card, body, headline, ...(asker ? { asker } : {}) };
+  return { ...card, body, headline, detail, ...(asker ? { asker } : {}) };
 }
