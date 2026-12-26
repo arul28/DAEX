@@ -25,6 +25,7 @@ import { sweepStaleBackupUploads } from "../src/cloud/laneBackups";
 import { sweepLeftovers } from "../src/cloud/storageSweeps";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { runBotComputerReleases } from "../src/cloud/botComputerRelease";
+import { cleanupBusy } from "../src/cloud/jobs";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
 import { startCloudUpdate } from "../src/cloud/updates";
@@ -15324,6 +15325,23 @@ describe("Pricing v3's ad price", () => {
         await sweep();
         expect(labelDeletes).toBe(tries);
         expect(harness.rows("select action from cloud_power_log where instance_id = ? and action like 'delete%' order by id", MAC)).toEqual([{ action: "delete_waiting" }, { action: "delete" }]);
+      });
+
+      // A Mac is listed from its row, so no tick finds one gone: an open row would keep it on the account for good.
+      it("a Mac NoMac deleted while its row couldn't be closed is gone for the person, no cleanup takes it, and the sweep closes it", async () => {
+        label = { status: 204 };
+        harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
+        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
+        harness.injectFault(null);
+        expect(computer(harness, MAC).deleted_at).toBeNull();
+        expect((await fromHome("GET", `/cloud/instances/${MAC}`)).status).toBe(404);
+        // Its delete's claim no longer counts, the delete the sweep owes does.
+        expect(await cleanupBusy(harness.env, MAC, clock + 21 * MINUTE)).toMatchObject({ code: "computer_deleting" });
+        label = { status: 404 };
+        await tickAt(clock + MINUTE);
+        await sweep();
+        expect(computer(harness, MAC).deleted_at).toBe(clock);
+        expect(saved()).toEqual({ backups: [], menus: [] });
       });
 
       // A delete whose stop of a running Mac fails is no delete: the Mac may still run, so it stays as it is,
