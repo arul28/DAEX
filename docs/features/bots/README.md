@@ -102,6 +102,9 @@ and runs nothing (`setCtoAccountCopyHooks` in `bootstrap.ts` refuses its turns
 and holds its routines), and `/cto` offers a fresh project scout setup. A CTO's
 note can't name another project (`planBotRegistryWrite`): its project is who it
 is. Any scout can still work in any project it is asked to.
+The choices for any other scout (`botProjectOptions.ts`) are this computer's
+projects and the account's other repositories: one with no copy on this
+computer is a choice too, as on the iPhone.
 
 A delete takes the scout's data with it on every computer that has some.
 Each brain's bots scope (`botScope.ts`, `purgeDeleted`) follows the registry

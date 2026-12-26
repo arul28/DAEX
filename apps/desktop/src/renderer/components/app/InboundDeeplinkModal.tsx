@@ -1,14 +1,21 @@
 import React from "react";
-import { GitBranch } from "@phosphor-icons/react";
-
+import { useNavigate } from "react-router-dom";
 import {
-  COLORS,
-  LABEL_STYLE,
-  MONO_FONT,
-  SANS_FONT,
-  outlineButton,
-} from "../lanes/laneDesignTokens";
+  ArrowRight,
+  ArrowUpRight,
+  ChatCircle,
+  Desktop,
+  Folder,
+  GitBranch,
+  GitCommit,
+  GitPullRequest,
+  type Icon,
+} from "@phosphor-icons/react";
+
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { Dialog, type DialogAction } from "../ui/dialog";
+import "../projects/projectFlow.css";
+import "./inboundDeeplinkModal.css";
 import type {
   AppNavigationTarget,
   CreateLaneFromPrBranchPreflightResult,
@@ -25,10 +32,12 @@ import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueInSheet } from "../../lib/issueNavigation";
 import { Banner } from "../ui/notice";
 import { useAppStore } from "../../state/appStore";
+import { requestAddProject } from "../../state/addProjectRequest";
 import { useTabCopyPin } from "../../state/repositoryScope";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 
-const NO_COMPUTER_ONLINE = "No computer with this project is online.";
+const NO_LANE_FROM_LINK = `${BRAND.NAME} can't make a lane from a link here. Update ${BRAND.NAME}, then try again.`;
 
 export type InboundBranchDeeplink = {
   repoOwner: string;
@@ -37,17 +46,29 @@ export type InboundBranchDeeplink = {
   prNumber?: number | null;
 };
 
+/**
+ * Why a link that names its repository opened nothing. `not_in_project`: the
+ * repository is open, and what the link names is not in it. The others: no
+ * computer in reach has the repository, and the account doesn't have it
+ * (`absent`), nobody is signed in, or its projects could not be read.
+ */
+export type InboundLinkMiss = "not_in_project" | "absent" | "signed_out" | "unread";
+
+/** What the link points at. */
+type InboundLinkEntity = "chat" | "lane" | "commit" | "branch";
+
 export type InboundDeeplinkTarget =
   | ({ kind: "branch" } & InboundBranchDeeplink)
   | {
       kind: "foreign";
-      entity: "chat" | "lane" | "commit";
+      entity: InboundLinkEntity;
       envelope: DeeplinkEnvelope | null;
       original: AppNavigationTarget;
+      because?: InboundLinkMiss;
     }
   | {
       kind: "switch-project";
-      entity: "chat" | "lane" | "commit";
+      entity: InboundLinkEntity;
       project: { rootPath: string; displayName: string; remote?: { targetId: string; projectId: string; machineName: string } };
       original: AppNavigationTarget;
     };
@@ -55,6 +76,8 @@ export type InboundDeeplinkTarget =
 export type InboundDeeplinkDispatchOptions = {
   suppressUnresolved?: boolean;
   forceLocal?: boolean;
+  /** The link's repository was opened for it already: a second miss is final. */
+  repositoryOpened?: boolean;
   /** Wall-clock ms when an inbound call link was opened, so late arrival skips dialing. */
   callOpenedAtMs?: number;
 };
@@ -103,11 +126,63 @@ function normalizeInboundTarget(target: InboundDeeplinkTarget | InboundBranchDee
   return "kind" in target ? target : { kind: "branch", ...target };
 }
 
-function originalTargetLabel(target: AppNavigationTarget, entity: "chat" | "lane" | "commit"): string {
-  if ((target.kind === "work" || target.kind === "chat") && target.sessionId) return `Chat ${target.sessionId}`;
-  if (target.kind === "lane") return "Lane";
-  if (target.kind === "commit") return `Commit ${target.sha}`;
-  return entity === "chat" ? "Chat" : entity === "commit" ? "Commit" : "Lane";
+const ENTITY: Record<InboundLinkEntity, { label: string; icon: Icon }> = {
+  chat: { label: "Chat", icon: ChatCircle },
+  lane: { label: "Lane", icon: GitBranch },
+  commit: { label: "Commit", icon: GitCommit },
+  branch: { label: "Branch", icon: GitBranch },
+};
+
+function EntityIcon({ entity }: { entity: InboundLinkEntity }) {
+  const Glyph = ENTITY[entity].icon;
+  return <Glyph size={16} />;
+}
+
+/** The link's own words for what it opens, when it has any that a person can read. */
+function linkedName(target: AppNavigationTarget): string | null {
+  if (target.kind === "commit") return target.sha.slice(0, 10);
+  return target.kind === "branch" ? displayBranchName(target.branch) : null;
+}
+
+/** The project a link belongs to, and what in it the link opens. */
+function LinkCard({ name, repo, entity, linked, children }: {
+  name?: string | null;
+  repo: string | null;
+  entity: InboundLinkEntity;
+  linked?: string | null;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="ade-link-card">
+      <div className="ade-link-card-head">
+        <span className="ade-project-well" data-tone="folder" aria-hidden>
+          {name || !repo ? <Folder size={17} /> : <BrandMark brand="github" size={17} />}
+        </span>
+        <div className="ade-link-card-text">
+          {name ? <span className="ade-link-card-name">{name}</span> : null}
+          {repo ? <span className={name ? "ade-link-card-repo" : "ade-link-card-name"}>{repo}</span> : null}
+        </div>
+        <span className="kit-tag">{ENTITY[entity].label}{linked ? ` ${linked}` : ""}</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** One more place the link can take the person: a row of the card. */
+function LinkRow({ icon, label, external = false, onClick }: {
+  icon: React.ReactNode;
+  label: string;
+  external?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className="ade-link-row" onClick={onClick}>
+      {icon}
+      <span>{label}</span>
+      {external ? <ArrowUpRight size={13} /> : <ArrowRight size={13} />}
+    </button>
+  );
 }
 
 function targetEnvelope(target: AppNavigationTarget): DeeplinkEnvelope | null {
@@ -121,7 +196,7 @@ function targetEnvelope(target: AppNavigationTarget): DeeplinkEnvelope | null {
   ) {
     return target.envelope;
   }
-  return null;
+  return target.kind === "branch" ? { repoOwner: target.repoOwner, repoName: target.repoName } : null;
 }
 
 /** The link again, for the owner routing: it asks that computer which project holds the chat. */
@@ -137,10 +212,30 @@ function chatLinkUrl(target: AppNavigationTarget, accountMachineKey: string): st
   });
 }
 
+/** What a link that names its repository says when nothing opened, and no more than was checked. */
+function linkMissCopy(because: InboundLinkMiss, entity: InboundLinkEntity): { title: string; detail: string } {
+  switch (because) {
+    case "not_in_project":
+      return {
+        title: `${ENTITY[entity].label} not found`,
+        detail: entity === "commit"
+          ? `${BRAND.NAME} can't show this commit. Its lane may be deleted, or on a computer that is off.`
+          : `${BRAND.NAME} can't find this ${entity}. It may be deleted, or on a computer that is off.`,
+      };
+    case "absent":
+      return { title: "Project not found", detail: `This project isn't on your ${BRAND.NAME} account, and no connected computer has a copy.` };
+    case "signed_out":
+      return { title: "Project not found", detail: `No connected computer has this project. Sign in to ${BRAND.NAME} to look for it on your account.` };
+    case "unread":
+      return { title: "Project not found", detail: `No connected computer has this project, and ${BRAND.NAME} couldn't read your account's projects.` };
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+/** One card for one link: the owner gives each new link its own `key`. */
 export function InboundDeeplinkModal({
   target,
   onClose,
@@ -160,20 +255,15 @@ export function InboundDeeplinkModal({
   const isBranchOnly = branchTarget ? !branchTarget.prNumber : false;
   const laneImportAvailable = typeof window.ade?.lanes?.importBranch === "function";
   // The lane goes on the tab's copy: `lanes` and `onLaneOpened` are that machine's.
-  const tabCopyPin = useTabCopyPin();
+  // DAEX Cloud's own tab has no computer to make it on.
+  const tabPin = useTabCopyPin();
+  const tabCopyPin = isAdeCloudBinding(tabPin) ? null : tabPin;
   const tabCopyPinKey = tabCopyPin?.key ?? null;
+  const navigate = useNavigate();
   // A chat link that names its computer: the box says which one, and whether it is online.
   const machineHint = currentTarget.kind === "foreign" ? machineHintOfNavigationTarget(currentTarget.original) : null;
   const thisMachineKey = useThisMachineKey(machineHint != null);
   const { machines: accountMachines } = useAccountMachines(machineHint != null);
-
-  React.useEffect(() => {
-    setCurrentTarget(normalizeInboundTarget(target));
-    setPreflight(null);
-    setLoading(false);
-    setBusy(false);
-    setError(null);
-  }, [target]);
 
   const existingLane = React.useMemo(
     () => branchTarget ? laneOwnedByBranch(lanes, branchTarget.branch) : null,
@@ -193,26 +283,26 @@ export function InboundDeeplinkModal({
     if (existingLane) return;
     if (!projectOpen) {
       setPreflight(null);
-      setError(`Open the ${BRAND.NAME} project for ${branchTarget.repoOwner}/${branchTarget.repoName} before creating a lane from this deeplink.`);
+      setError(`Open this project in ${BRAND.NAME}, then open the link again.`);
       setLoading(false);
       return;
     }
     if (!tabCopyPin) {
       setPreflight(null);
-      setError(NO_COMPUTER_ONLINE);
+      setError(null);
       setLoading(false);
       return;
     }
     if (isBranchOnly) {
       setPreflight(null);
-      setError(laneImportAvailable ? null : `This ${BRAND.NAME} surface cannot create lanes from branch deeplinks.`);
+      setError(laneImportAvailable ? null : NO_LANE_FROM_LINK);
       setLoading(false);
       return;
     }
     let cancelled = false;
     const prsApi = window.ade?.prs;
     if (!prsApi?.preflightCreateLaneFromPrBranch) {
-      setError("Inbound deeplinks are not available in this build.");
+      setError(NO_LANE_FROM_LINK);
       return;
     }
     setLoading(true);
@@ -241,34 +331,43 @@ export function InboundDeeplinkModal({
 
   if (existingLane) return null;
 
-  const renderFrame = (subtitle: string, body: React.ReactNode, actions: DialogAction[]): React.ReactElement => (
+  const renderFrame = (
+    head: { title: string; description: string; icon: React.ReactNode },
+    body: React.ReactNode,
+    actions: DialogAction[],
+  ): React.ReactElement => (
     <Dialog
       open
       onOpenChange={(next) => {
         if (!next && !busy) onClose();
       }}
-      title={`Open in ${BRAND.NAME}`}
-      description={subtitle}
-      width={560}
-      hideClose
+      panelClassName="ade-project-panel ade-project-flow"
+      material="none"
+      tone="accent"
+      {...head}
+      width={520}
       preventAutoFocus
       // This modal has never closed on Escape (a deeplink lands unannounced);
-      // the scrim and the footer buttons are its ways out.
+      // the scrim, the close button and the footer are its ways out.
       onEscapeKeyDown={(event) => event.preventDefault()}
-      bodyStyle={{ display: "grid", gap: 14, paddingTop: 18 }}
+      bodyStyle={{ display: "grid", gap: 12, paddingTop: 16 }}
       actions={actions}
     >
-      {body}
-      {error ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "inbound-deeplink-error",
-            tone: "error",
-            title: error,
-            report: { surface: "inbound_deeplink" },
-          }}
-        />
+      {body != null || error ? (
+        <>
+          {body}
+          {error ? (
+            <Banner
+              layout="inline"
+              model={{
+                id: "inbound-deeplink-error",
+                tone: "error",
+                title: error,
+                report: { surface: "inbound_deeplink" },
+              }}
+            />
+          ) : null}
+        </>
       ) : null}
     </Dialog>
   );
@@ -277,12 +376,6 @@ export function InboundDeeplinkModal({
     if (currentTarget.kind === "switch-project") {
       const envelope = targetEnvelope(currentTarget.original);
       const repoLabel = envelope?.repoOwner && envelope.repoName ? `${envelope.repoOwner}/${envelope.repoName}` : null;
-      const rows: Array<readonly [string, string]> = [
-        ["Project", currentTarget.project.displayName],
-        ...(currentTarget.project.remote ? [["Machine", currentTarget.project.remote.machineName] as const] : []),
-        ...(repoLabel ? [["Repo", repoLabel] as const] : []),
-        ["Opens", originalTargetLabel(currentTarget.original, currentTarget.entity)],
-      ];
       const remoteCopy = currentTarget.project.remote ?? null;
       const onSwitchProject = async () => {
         const switchToPath = window.ade?.project?.switchToPath;
@@ -318,20 +411,22 @@ export function InboundDeeplinkModal({
       };
 
       return renderFrame(
-        remoteCopy
-          ? `This link belongs to a ${BRAND.NAME} project on ${remoteCopy.machineName}.`
-          : `This link belongs to another ${BRAND.NAME} project on this machine.`,
-        <div style={{ display: "grid", gap: 10 }}>
-          {rows.map(([label, value]) => (
-            <div key={label} style={{ display: "grid", gridTemplateColumns: "120px minmax(0, 1fr)", gap: 12, alignItems: "baseline" }}>
-              <div style={LABEL_STYLE}>{label}</div>
-              <div style={{ fontFamily: label === "Project" || label === "Opens" ? SANS_FONT : MONO_FONT, fontSize: 12, color: COLORS.textSecondary, minWidth: 0, overflowWrap: "anywhere" }}>{value}</div>
-            </div>
-          ))}
-        </div>,
+        {
+          title: `Open ${currentTarget.project.displayName}?`,
+          description: remoteCopy
+            ? `This link is in a project on ${remoteCopy.machineName}.`
+            : "This link is in another project.",
+          icon: <EntityIcon entity={currentTarget.entity} />,
+        },
+        <LinkCard
+          name={currentTarget.project.displayName}
+          repo={repoLabel}
+          entity={currentTarget.entity}
+          linked={linkedName(currentTarget.original)}
+        />,
         [
           { label: "Cancel", onClick: onClose, disabled: busy, variant: "secondary" },
-          { label: busy ? "Switching..." : "Switch project and open", onClick: () => void onSwitchProject(), disabled: busy, variant: "solid" },
+          { label: busy ? "Opening…" : "Open project", onClick: () => void onSwitchProject(), disabled: busy, variant: "solid" },
         ],
       );
     }
@@ -373,16 +468,13 @@ export function InboundDeeplinkModal({
             ? `${BRAND.NAME} couldn't open it from here yet.`
             : `Open ${BRAND.NAME} on ${remoteName} to see this chat.`);
       return renderFrame(
-        "Chat on another computer",
-        <>
-          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>This chat is on {remoteName}.</div>
-          <div style={{ fontFamily: SANS_FONT, fontSize: 12, color: COLORS.textSecondary, lineHeight: 1.5 }}>{detail}</div>
-        </>,
+        { title: `This chat is on ${remoteName}`, description: detail, icon: <Desktop size={16} /> },
+        null,
         [
           { label: "Close", onClick: onClose, disabled: busy, variant: "secondary" },
           ...(remoteMachine && canOpenThere
             ? [{
-              label: busy ? "Opening..." : remoteMachine.online ? `Open on ${remoteName}` : "Try again",
+              label: busy ? "Opening…" : remoteMachine.online ? `Open on ${remoteName}` : "Try again",
               onClick: () => void openThere(),
               disabled: busy || !url,
               variant: "solid" as const,
@@ -399,21 +491,33 @@ export function InboundDeeplinkModal({
     const owned = missingThere || ((original.kind === "lane" || original.kind === "chat" || original.kind === "work")
       && Boolean(original.ownership?.accountMachineKey && original.ownership.projectId));
     const missingOn = !remoteHint ? "This computer" : remoteMachine ? remoteName : "Its computer";
-    const headline = missingThere
-      ? `${missingOn} doesn't have this chat. It may have been archived or deleted.`
+    const { entity, because } = currentTarget;
+    const entityMissing = `${ENTITY[entity].label} not found`;
+    const miss: { title: string; detail: string } = missingThere
+      ? { title: entityMissing, detail: `${missingOn} doesn't have this chat. It may have been archived or deleted.` }
       : owned
-        ? `This ${currentTarget.entity} is no longer in this project. It may have been archived or deleted.`
-        : repoLabel
-          ? `This ${currentTarget.entity} lives in ${repoLabel} on another machine.`
-          // No repo and no connected machine holds it: do not claim where it lives.
-          : `${BRAND.NAME} cannot find this ${currentTarget.entity} on this machine or on a connected machine.`;
-    const hasRepo = Boolean(envelope?.repoOwner && envelope.repoName);
-    const actions: React.ReactNode[] = [];
-    if (hasRepo && envelope?.branch) {
-      actions.push(
-        <button
+        ? { title: entityMissing, detail: `This ${entity} is no longer in this project. It may have been archived or deleted.` }
+        : repoLabel && because
+          ? linkMissCopy(because, entity)
+          // No repository and no connected computer holds it: do not claim where it lives.
+          : {
+              title: entityMissing,
+              detail: `${BRAND.NAME} can't find this ${entity} ${isWebClientMode() ? "on a connected computer" : "on this computer or a connected one"}. The link doesn't say which project it is from.`,
+            };
+    const repoUrl = repoLabel ? `https://github.com/${encodeURIComponent(envelope!.repoOwner!)}/${encodeURIComponent(envelope!.repoName!)}` : null;
+    // The open project is another repository: a lane made here would be in the wrong one.
+    const projectElsewhere = because != null && because !== "not_in_project";
+    const openOnGitHub = (path: string) => {
+      openExternalUrl(`${repoUrl}/${path}`);
+      onClose();
+    };
+    const rows: React.ReactNode[] = [];
+    if (repoUrl && envelope?.branch && !projectElsewhere) {
+      rows.push(
+        <LinkRow
           key="branch"
-          type="button"
+          icon={<GitBranch size={14} />}
+          label={`Create lane from ${displayBranchName(envelope.branch)}`}
           onClick={() => {
             setError(null);
             setPreflight(null);
@@ -425,107 +529,98 @@ export function InboundDeeplinkModal({
               prNumber: envelope.prNumber ?? null,
             });
           }}
-          style={outlineButton({ height: 36 })}
-        >
-          <GitBranch size={14} /> Create lane from {envelope.branch}
-        </button>,
+        />,
       );
     }
-    if (hasRepo && envelope?.prNumber != null) {
-      actions.push(
-        <button
+    if (repoUrl && envelope?.prNumber != null) {
+      rows.push(
+        <LinkRow
           key="pr"
-          type="button"
-          onClick={() => {
-            const owner = encodeURIComponent(envelope.repoOwner!);
-            const repo = encodeURIComponent(envelope.repoName!);
-            openExternalUrl(`https://github.com/${owner}/${repo}/pull/${envelope.prNumber}`);
-            onClose();
-          }}
-          style={outlineButton({ height: 36 })}
-        >
-          Open PR #{envelope.prNumber} on GitHub
-        </button>,
+          icon={<GitPullRequest size={14} />}
+          label={`Open PR #${envelope.prNumber} on GitHub`}
+          external
+          onClick={() => openOnGitHub(`pull/${envelope.prNumber}`)}
+        />,
       );
     }
-    if (hasRepo && currentTarget.original.kind === "commit") {
-      const commitSha = currentTarget.original.sha;
-      actions.push(
-        <button
+    if (repoUrl && original.kind === "commit") {
+      rows.push(
+        <LinkRow
           key="commit"
-          type="button"
-          onClick={() => {
-            const owner = encodeURIComponent(envelope!.repoOwner!);
-            const repo = encodeURIComponent(envelope!.repoName!);
-            openExternalUrl(`https://github.com/${owner}/${repo}/commit/${encodeURIComponent(commitSha)}`);
-            onClose();
-          }}
-          style={outlineButton({ height: 36 })}
-        >
-          Open commit on GitHub
-        </button>,
+          icon={<GitCommit size={14} />}
+          label="Open commit on GitHub"
+          external
+          onClick={() => openOnGitHub(`commit/${encodeURIComponent(original.sha)}`)}
+        />,
       );
     }
     if (envelope?.linearIssue) {
-      actions.push(
-        <button
+      rows.push(
+        <LinkRow
           key="linear"
-          type="button"
+          icon={<BrandMark brand="linear" size={14} />}
+          label={`Open Linear issue ${envelope.linearIssue}`}
           onClick={() => {
             const ref = linearIssueRef(envelope.linearIssue!);
             if (ref) openIssueInSheet({ ref, source: "deeplink" });
             onClose();
           }}
-          style={outlineButton({ height: 36 })}
-        >
-          Open Linear issue {envelope.linearIssue}
-        </button>,
+        />,
       );
     }
+    const next: DialogAction | null = because === "absent" && repoUrl
+      ? {
+          label: "Add project",
+          onClick: () => {
+            onClose();
+            const store = useAppStore.getState();
+            if (store.project) store.openNewTab();
+            requestAddProject("project-clone", repoUrl);
+          },
+        }
+      : because === "signed_out"
+        ? { label: "Sign in", onClick: () => { onClose(); navigate("/account"); } }
+        : because === "unread" && onDispatchTarget
+          ? { label: "Try again", onClick: () => { onClose(); void onDispatchTarget(original); } }
+          : null;
 
     return renderFrame(
-      owned
-        ? `${currentTarget.entity === "chat" ? "Chat" : "Lane"} not found`
-        : repoLabel ? `This link points at a machine-local ${BRAND.NAME} id.` : "This link does not resolve on this machine.",
-      <>
-        <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>{headline}</div>
-        {!repoLabel && !owned ? <div style={{ fontFamily: SANS_FONT, fontSize: 12, color: COLORS.textSecondary, lineHeight: 1.5 }}>The link did not carry anything this machine can open.</div> : null}
-        {actions.length > 0 ? <div style={{ display: "grid", gap: 8 }}>{actions}</div> : null}
-      </>,
-      [{ label: "Close", onClick: onClose, variant: "secondary" }],
+      { title: miss.title, description: miss.detail, icon: projectElsewhere ? <Folder size={16} /> : <EntityIcon entity={entity} /> },
+      repoLabel || rows.length > 0
+        ? repoLabel
+          ? <LinkCard repo={repoLabel} entity={entity} linked={linkedName(original)}>{rows}</LinkCard>
+          : <div className="ade-link-card">{rows}</div>
+        : null,
+      [
+        { label: "Close", onClick: onClose, variant: "secondary" },
+        ...(next ? [{ ...next, variant: "solid" as const }] : []),
+      ],
     );
   }
 
   const blocking = preflight?.preflight.blockingConflict?.message ?? null;
-  const canConfirm = isBranchOnly
-    ? projectOpen && !loading && !busy && laneImportAvailable
-    : projectOpen && Boolean(preflight?.preflight.canCreate) && !loading && !busy && !error;
+  const noComputer = projectOpen && !tabCopyPin;
+  const canConfirm = projectOpen && tabCopyPin != null && !loading && !busy
+    && (isBranchOnly ? laneImportAvailable : Boolean(preflight?.preflight.canCreate) && !error);
 
-  const rows: Array<readonly [string, string]> = [];
-  if (preflight?.preflight) {
-    const p = preflight.preflight;
-    rows.push(["Repo", `${p.repoOwner}/${p.repoName}`]);
-    if (p.headBranch) rows.push(["Branch", p.baseBranch ? `${p.headBranch} -> ${p.baseBranch}` : p.headBranch]);
-    rows.push(["PR", `#${p.githubPrNumber}  ${p.title}`.trim()]);
-    rows.push(["Target lane", p.targetLaneName]);
-  } else {
-    rows.push(["Repo", `${branchTarget.repoOwner}/${branchTarget.repoName}`]);
-    rows.push(["Branch", branchTarget.branch]);
-    if (branchTarget.prNumber) rows.push(["PR", `#${branchTarget.prNumber}`]);
-    else rows.push(["Action", "Fetch remote branch and create a local lane"]);
-  }
+  const p = preflight?.preflight ?? null;
+  const branchName = displayBranchName(p?.headBranch ?? branchTarget.branch);
+  const facts: Array<readonly [string, React.ReactNode]> = [
+    ["Branch", <span key="branch" className="font-mono">{p?.baseBranch ? `${branchName} → ${p.baseBranch}` : branchName}</span>],
+    ...(p ? [["Pull request", `#${p.githubPrNumber} ${p.title}`.trim()] as const]
+      : branchTarget.prNumber ? [["Pull request", `#${branchTarget.prNumber}`] as const] : []),
+    ...(p ? [["New lane", p.targetLaneName] as const] : []),
+  ];
+  const laneComputer = tabCopyPin?.kind === "remote" ? tabCopyPin.runtimeName : "this computer";
 
   const onConfirm = async () => {
-    if (!tabCopyPin) {
-      setError(NO_COMPUTER_ONLINE);
-      return;
-    }
+    if (!tabCopyPin) return;
     setBusy(true);
     setError(null);
     if (isBranchOnly) {
       const lanesApi = window.ade?.lanes;
       if (!lanesApi?.importBranch) {
-        setError(`This ${BRAND.NAME} surface cannot create lanes from branch deeplinks.`);
+        setError(NO_LANE_FROM_LINK);
         setBusy(false);
         return;
       }
@@ -544,7 +639,7 @@ export function InboundDeeplinkModal({
     if (!branchTarget.prNumber) return;
     const prsApi = window.ade?.prs;
     if (!prsApi?.createLaneFromPrBranch) {
-      setError("Inbound deeplinks are not available in this build.");
+      setError(NO_LANE_FROM_LINK);
       setBusy(false);
       return;
     }
@@ -564,22 +659,36 @@ export function InboundDeeplinkModal({
   };
 
   return renderFrame(
-    isBranchOnly ? `A branch was shared with you. ${BRAND.NAME} can fetch it and create the lane locally.` : "A branch was shared with you. Create a lane to start working on it locally.",
+    {
+      title: "Create a lane from this branch?",
+      description: tabCopyPin
+        ? `${BRAND.NAME} gets the branch and makes a lane for it on ${laneComputer}.`
+        : `${BRAND.NAME} gets the branch and makes a lane for it.`,
+      icon: <EntityIcon entity="branch" />,
+    },
     <>
-      {loading ? (
-        <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textSecondary }}>
-          {isBranchOnly ? "Preparing branch import..." : "Checking branch ownership and remote availability..."}
-        </div>
-      ) : (
-        <div style={{ display: "grid", gap: 10 }}>
-          {rows.map(([label, value]) => (
-            <div key={label} style={{ display: "grid", gridTemplateColumns: "120px minmax(0, 1fr)", gap: 12, alignItems: "baseline" }}>
-              <div style={LABEL_STYLE}>{label}</div>
-              <div style={{ fontFamily: label === "PR" ? SANS_FONT : MONO_FONT, fontSize: 12, color: COLORS.textSecondary, minWidth: 0, overflowWrap: "anywhere" }}>{value}</div>
-            </div>
+      <LinkCard repo={p ? `${p.repoOwner}/${p.repoName}` : `${branchTarget.repoOwner}/${branchTarget.repoName}`} entity="branch">
+        <dl className="ade-link-facts" aria-busy={loading || undefined}>
+          {facts.map(([label, value]) => (
+            <React.Fragment key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </React.Fragment>
           ))}
-        </div>
-      )}
+          {loading ? <><dt>New lane</dt><dd>Checking the pull request…</dd></> : null}
+        </dl>
+      </LinkCard>
+      {noComputer ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "inbound-branch-no-computer",
+            tone: "warning",
+            title: "No computer with this project is online",
+            detail: `${isWebClientMode() ? "Turn on a computer that has it." : "Turn on a computer that has it, or add a copy to this one."} ${BRAND.NAME} makes the lane there.`,
+          }}
+        />
+      ) : null}
       {blocking ? (
         <Banner
           layout="inline"
@@ -590,7 +699,7 @@ export function InboundDeeplinkModal({
     [
       { label: "Cancel", onClick: onClose, disabled: busy, variant: "secondary" },
       {
-        label: busy ? "Creating..." : isBranchOnly ? "Create lane from branch" : "Create lane",
+        label: busy ? "Creating…" : "Create lane",
         icon: <GitBranch size={13} />,
         onClick: () => void onConfirm(),
         disabled: !canConfirm,

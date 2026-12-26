@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { requirePin } from "../../../state/repositoryScope";
-import { useThisComputerCopyPin } from "../ProjectCopyScope";
+import { useThisComputerCopyPin } from "../../../state/repositoryScope";
 import type { TerminalToolType } from "../../../../shared/types";
 import type { SignInStage } from "./signInSheetParts";
 import { SignInSheetFrame, useSuccessHold, type SignInMachine, type SignInSheetView } from "./signInSheetFrame";

@@ -928,7 +928,8 @@ for the current branch tips.
   restored, then deleted once the new computer's own copy is stored. A lane
   moved to the person's own computer deletes it as soon as the branch is there.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
-  desktop open it as a new `ade-saved/...` branch.
+  desktop open it as a new `ade-saved/...` branch in this computer's own copy of
+  the project, whichever copy the tab shows.
 - **What people are told**: backups are always on, with no switch. The **Saved
   lane work** card in Settings > DAEX Cloud (desktop and web) always shows,
   with or without saved work, and says what is saved, that ignored files are

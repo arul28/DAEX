@@ -136,7 +136,11 @@ repository by two addresses.
 - **Compare with `sameRepository`** (`shared/repositoryAliases.ts`), never with
   `===`. The renderer calls `sameRepositoryNow`, main and the brain call
   `sameRepositoryHere`. Both use the account's project list, which joins
-  addresses only by GitHub's repository id.
+  addresses only by GitHub's repository id. This computer asks GitHub for that id
+  itself (`accountProjectSync.ts`), also for the GitHub address of a project that
+  was published while the folder still has its DAEX address. "Not found" for an
+  address that the account lists is asked again after 1 minute, then more slowly,
+  up to once in 24 hours.
 - **Two folders of one repository:** pick with `pickLiveCheckout`. The main
   folder (Settings › This project) wins.
 - **One CTO:** it lives in one folder (`pickCtoCheckout`, saved as `holdsCto` in

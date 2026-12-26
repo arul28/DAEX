@@ -55,6 +55,7 @@ import type {
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
+import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
@@ -178,8 +179,14 @@ import { createMacDesktopBridge } from "./macDesktopPreload";
 import { createAndroidEmulatorBridge } from "./androidEmulatorPreload";
 import type { AndroidEmulatorEvent } from "../shared/types/androidEmulator";
 import { createRemoteTargetGate, type RemoteTargetGate } from "./remoteTargetGate";
-import { adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../shared/adeCloud/binding";
+import { adeCloudAccountProjectId, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../shared/adeCloud/binding";
 import { ADE_CLOUD_NEEDS_LANE_SENTENCE, createAdeCloudAccountReader, type AdeCloudAccountReaderDeps } from "../shared/adeCloud/accountReader";
+import {
+  isAccountProjectConnectionCall,
+  type AccountProjectConnectionAnswer,
+  type AccountProjectConnectionCall,
+} from "../shared/adeCloud/projectConnections";
+import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { AdeCloudAccountCallFn } from "../shared/adeCloud/accountCalls";
 import { markExpected } from "../shared/expectedError";
@@ -2641,6 +2648,7 @@ const adeCloudAccountReader = createAdeCloudAccountReader({
   }) as ReturnType<AdeCloudAccountReaderDeps["cloud"]>,
   github: () => ((request, options) => ipcRenderer.invoke(IPC.githubDirectRequest, request, options ?? {})) as ReturnType<AdeCloudAccountReaderDeps["github"]>,
   accountCall: () => ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
+  takesLinearSignIn: true,
 });
 
 /**
@@ -2677,6 +2685,10 @@ function adeCloudRefusal(): Error {
 /** Listing reads a resting connection still asks its computer for: the account has no list of its own for them. */
 const RESTING_CONNECTION_OWN_READS = new Set(["lane.list", "session.list", "chat.listSessions"]);
 
+/** A change of the project's own Linear or Jira connection: main makes it in the account vault, with no computer. */
+const callProjectConnection = (projectId: string, request: Omit<AccountProjectConnectionCall, "projectId">): Promise<AccountProjectConnectionAnswer> =>
+  ipcRenderer.invoke(IPC.adeCloudProjectConnection, { ...request, projectId: adeCloudAccountProjectId(projectId) } satisfies AccountProjectConnectionCall);
+
 /**
  * The machine gate, with ADE Cloud reads answered here. For ADE Cloud as a
  * machine, every call is answered or refused here. For a resting cloud
@@ -2692,9 +2704,15 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
       const restingConnection = tabOnAdeCloud || savedKey ? null : restingCloudTargets.get(targetId) ?? null;
       const restingPin = savedKey != null || restingConnection != null;
       if (!tabOnAdeCloud && !restingPin) return gate.invoke<T>(channel, targetId, payload);
+      const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
       if (channel === IPC.remoteRuntimeCallAction) {
-        const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
         const request = (payload.request ?? {}) as { domain?: string; action?: string; args?: unknown; arg?: unknown };
+        if (tabOnAdeCloud && isAccountProjectConnectionCall(request.domain, request.action)) {
+          const changed = await callProjectConnection(projectId, {
+            domain: String(request.domain), action: String(request.action), args: request.args, arg: request.arg,
+          });
+          if (changed.handled) return { domain: request.domain, action: request.action, result: changed.result, statusHints: {} } as T;
+        }
         if (restingConnection && RESTING_CONNECTION_OWN_READS.has(`${String(request.domain ?? "")}.${String(request.action ?? "")}`)) {
           return gate.invoke<T>(channel, targetId, payload);
         }
@@ -3470,13 +3488,24 @@ function callCloudPhone<T>(action: string, args: Record<string, unknown>, pin: O
  */
 async function callProviderLogins<T>(action: string, args: Record<string, unknown>, pin: OpenProjectBinding | null | undefined): Promise<T> {
   const thisComputer = () => ipcRenderer.invoke(IPC.providerLoginsCall, { action, args: { ...args } }) as Promise<T>;
-  if (unpinnedProviderLoginsGoHere(pin)) return await thisComputer();
+  if (unpinnedAccountCallsGoHere(pin)) return await thisComputer();
   return await callPinnedOrBoundRuntimeActionOr<T>(pin, "provider_logins", action, { args: { ...args } }, thisComputer);
 }
 
-/** An unpinned `provider_logins` call on a tab bound to ADE Cloud: this computer answers it (`callProviderLogins`). */
-function unpinnedProviderLoginsGoHere(pin: OpenProjectBinding | null | undefined): boolean {
+/** An unpinned call about the person's AI accounts on a tab bound to ADE Cloud: this computer answers it (`callProviderLogins`, `callAccountUsage`). */
+function unpinnedAccountCallsGoHere(pin: OpenProjectBinding | null | undefined): boolean {
   return !pin && isAdeCloudBinding(currentProjectBinding);
+}
+
+/**
+ * The limits and usage of the person's AI accounts, as `callProviderLogins`:
+ * a tab bound to ADE Cloud has no computer to ask, so this computer answers,
+ * as in a window with no project.
+ */
+async function callAccountUsage<T>(action: string, channel: string, args: Record<string, unknown> | null, pin: OpenProjectBinding | null | undefined): Promise<T> {
+  const thisComputer = () => (args ? ipcRenderer.invoke(channel, args) : ipcRenderer.invoke(channel)) as Promise<T>;
+  if (unpinnedAccountCallsGoHere(pin)) return await thisComputer();
+  return await callPinnedOrBoundRuntimeActionOr<T>(pin, "usage", action, args ? { args } : {}, thisComputer);
 }
 
 /**
@@ -5588,8 +5617,9 @@ function subscribeUsageUpdateEvents(
 ): () => void {
   const removePinned = subscribePinnedFanoutEvents(pin, remoteUsageUpdateEventFanout, cb, "usage.onUpdate");
   if (removePinned) return removePinned;
+  // Where the reads go (`callAccountUsage`): this computer with no project, or on ADE Cloud.
   const removeLocal = subscribeLocalUsageUpdateEvents((payload) => {
-    if (!currentProjectBinding) cb(payload);
+    if (!currentProjectBinding || unpinnedAccountCallsGoHere(null)) cb(payload);
   });
   const removeRemote = subscribeRemoteUsageUpdateEvents((payload) => {
     if (currentProjectBinding) cb(payload);
@@ -7236,6 +7266,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
     accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountRemove, { projectId }),
+    // The account server publishes the project: no computer, so no pin.
+    accountPublish: async (projectId: string, input: PublishProjectInput): Promise<AccountProjectPublishAnswer> =>
+      ipcRenderer.invoke(IPC.projectAccountPublish, { projectId, input }),
     findForRepo: bindInvokeWithArg<{
       repoOwner: string;
       repoName: string;
@@ -9022,16 +9055,17 @@ const adeBridge = {
     // without it, the tab's own binding answers.
     getAdeStats: async (args: GetAdeUsageStatsArgs = {}, pin?: OpenProjectBinding | null): Promise<AdeUsageStats | null> => {
       const normalizedArgs: GetAdeUsageStatsArgs = { ...args, scope: args.scope ?? "machine" };
+      if (normalizedArgs.scope !== "project") return callAccountUsage<AdeUsageStats | null>("getAdeUsageStats", IPC.usageGetAdeStats, normalizedArgs, pin);
       return callPinnedOrBoundRuntimeActionOr<AdeUsageStats | null>(pin, "usage", "getAdeUsageStats", { args: normalizedArgs }, () =>
         ipcRenderer.invoke(IPC.usageGetAdeStats, normalizedArgs),
       );
     },
     // `pin` reads one machine's snapshot (a Settings page for that machine);
     // without it, the tab's own binding answers.
-    getSnapshot: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "getUsageSnapshot", IPC.usageGetSnapshot),
-    refresh: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "forceRefresh", IPC.usageRefresh),
-    refreshHistory: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "refreshHistory", IPC.usageRefreshHistory),
-    noteDemand: bindScopedInvokeWithoutArgs<UsageSnapshot | null>("usage", "noteQuotaDemand", IPC.usageNoteDemand),
+    getSnapshot: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("getUsageSnapshot", IPC.usageGetSnapshot, null, pin),
+    refresh: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("forceRefresh", IPC.usageRefresh, null, pin),
+    refreshHistory: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("refreshHistory", IPC.usageRefreshHistory, null, pin),
+    noteDemand: (pin?: OpenProjectBinding | null) => callAccountUsage<UsageSnapshot | null>("noteQuotaDemand", IPC.usageNoteDemand, null, pin),
     // `pin` spends on the machine whose snapshot showed the credit (a Settings
     // page or chat on another machine); without it, the tab's binding answers.
     consumeResetCredit: async (args: {
@@ -9039,9 +9073,7 @@ const adeBridge = {
       /** The kind the person confirmed; the host spends nothing if its next differs. */
       kind?: UsageResetCreditKind;
     }, pin?: OpenProjectBinding | null): Promise<UsageResetCreditResult> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "usage", "consumeResetCredit", { args }, () =>
-        ipcRenderer.invoke(IPC.usageConsumeResetCredit, args),
-      ),
+      callAccountUsage("consumeResetCredit", IPC.usageConsumeResetCredit, args, pin),
     getCostBreakdown: bindScopedInvoke<GetAdeUsageCostBreakdownArgs, AdeUsageCostBreakdown | null>("usage", "getCostBreakdown", IPC.usageGetCostBreakdown),
     getModelDetail: bindScopedInvoke<GetAdeUsageModelDetailArgs, AdeUsageModelDetail | null>("usage", "getModelDetail", IPC.usageGetModelDetail),
     // The models the machine `pin` names can run, with their registry
@@ -13674,7 +13706,7 @@ const adeBridge = {
      * keyring and its prompt belong to that computer.
      */
     allowKeychain: async (args: { provider: "antigravity"; slot?: "personal" | "business" | null }, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> => {
-      if (pin?.kind === "remote" || (!pin && !unpinnedProviderLoginsGoHere(pin) && await getRemoteProjectBinding())) {
+      if (pin?.kind === "remote" || (!pin && !unpinnedAccountCallsGoHere(pin) && await getRemoteProjectBinding())) {
         throw new Error(thisDesktopOnlyRefusal("provider_logins", "allowKeychain") ?? "Run this on that computer.");
       }
       return await ipcRenderer.invoke(IPC.providerLoginsCall, { action: "allowKeychain", args: { ...args } }) as ProviderLoginSyncStatus;
@@ -15735,7 +15767,7 @@ const adeBridge = {
    * rejecting when no brain is reachable.
    */
   mcpRegistry: {
-    context: (args: { projectRoot: string | null }): Promise<McpRegistryContext> =>
+    context: (args: { projectRoot: string | null; remoteOrigin?: string | null }): Promise<McpRegistryContext> =>
       ipcRenderer.invoke(IPC.mcpRegistryContext, args),
     check: (args: { servers: McpRegistryServer[] }): Promise<McpRegistryResult<McpRegistryCheck>> =>
       ipcRenderer.invoke(IPC.mcpRegistryCheck, args),
@@ -16770,6 +16802,10 @@ const adeBridge = {
         projectConfigSnapshotCache.clear();
       }
     },
+    getAccountValues: async (pin: OpenProjectBinding): Promise<AccountProjectSettingValues> =>
+      callPinnedRuntimeAction(pin, "account_project_settings", "get"),
+    setAccountValue: async (args: AccountProjectSettingChange, pin: OpenProjectBinding): Promise<AccountProjectSettingValues> =>
+      callPinnedRuntimeAction(pin, "account_project_settings", "set", { args }),
   },
   zoom: {
     getLevel: (): number => webFrame.getZoomLevel(),
@@ -17058,7 +17094,8 @@ const adeBridge = {
       }
       return ipcRenderer.invoke(IPC.ctoClearLinearOAuthClient);
     },
-    startLinearOAuth: bindScopedInvokeWithoutArgs<CtoStartLinearOAuthResult>("linear_oauth", "startSession", IPC.ctoStartLinearOAuth),
+    startLinearOAuth: async (pin?: OpenProjectBinding | null): Promise<CtoStartLinearOAuthResult> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "linear_oauth", "startSession", {}, () => ipcRenderer.invoke(IPC.ctoStartLinearOAuth)),
     getLinearOAuthSession: async (
       args: CtoGetLinearOAuthSessionArgs,
       pin?: OpenProjectBinding | null,
@@ -17069,6 +17106,17 @@ const adeBridge = {
         "getSession",
         { arg: args.sessionId },
         () => ipcRenderer.invoke(IPC.ctoGetLinearOAuthSession, args),
+      ),
+    cancelLinearOAuth: async (
+      args: CtoGetLinearOAuthSessionArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<CtoGetLinearOAuthSessionResult> =>
+      callPinnedOrBoundRuntimeActionOr(
+        pin,
+        "linear_oauth",
+        "cancelSession",
+        { args },
+        () => ipcRenderer.invoke(IPC.ctoCancelLinearOAuth, args),
       ),
     runProjectScan: bindScopedInvokeWithoutArgs<CtoRunProjectScanResult>("cto_state", "runProjectScan", IPC.ctoRunProjectScan),
     getAttention: bindScopedInvokeWithoutArgs<CtoAttentionState>("cto_state", "getAttention", IPC.ctoGetAttention),

@@ -10,7 +10,7 @@ import { useRepositoryCopies, useStartOn } from "../../../state/useRepositoryCop
 import { useAppStore } from "../../../state/appStore";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
-import { repoKeyForOriginIdentity } from "../../projects/projectCopies";
+import { repoKeyForTab } from "../../projects/projectCopies";
 import { retryCopyJob, subscribeCopyJobReady, useCopyJobs, watchCopyJobs, type CopyJob } from "../../projects/projectCopyJobs";
 import { PROJECT_COPIES_CHANGED_EVENT, requestRemoveProject } from "../../projects/removeProjectRequest";
 
@@ -57,7 +57,7 @@ function ProjectCopiesList() {
   const binding = useAppStore((state) => state.projectBinding);
   const copies = useRepositoryCopies(tab);
   const { choices } = useStartOn(tab);
-  const repoKey = tab?.kind === "account" ? repoKeyForOriginIdentity(tab.repoKeys[0]?.slice("repo:".length) ?? null) : null;
+  const repoKey = repoKeyForTab(tab);
   useEffect(() => (repoKey ? watchCopyJobs(repoKey) : undefined), [repoKey]);
   const jobs = useCopyJobs(repoKey);
 

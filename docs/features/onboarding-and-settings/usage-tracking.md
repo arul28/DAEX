@@ -55,7 +55,9 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
 
 Provider quota is a machine fact. The brain polls once per machine and every
 project scope attaches to the same poller (one timer, one demand lease, one
-snapshot). A window with no local project borrows a booted brain scope
+snapshot). A tab on another computer reads that computer's snapshot; a tab on
+DAEX Cloud has no computer to ask, so this computer answers (`callAccountUsage`
+in `preload.ts`). A window with no local project borrows a booted brain scope
 (`bootedUsageScopeRoot`), and `main.ts` relays brain usage events on
 `ade.usage.event`. The in-process tracker polls only when no brain scope runs.
 

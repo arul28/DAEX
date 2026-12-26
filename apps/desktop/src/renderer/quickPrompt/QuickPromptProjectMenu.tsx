@@ -21,15 +21,19 @@ const NO_KEYS: ReadonlySet<string> = new Set();
 const NO_ROWS: readonly RecentProjectSummary[] = [];
 const NO_COMPUTERS = new Map<string, never>();
 
-/** The picks that open a row, best first: its own copy, then (as on Home) the repository on DAEX Cloud. */
+/**
+ * The picks that open a row, best first: its own copy, then (as on Home) the
+ * repository on DAEX Cloud. A folder that is gone from this computer is no copy.
+ */
 function picksFor(row: HomeProjectRow): QuickPromptProjectPick[] {
   const { rp } = row;
-  if (rp.kind !== "remote" || !rp.remote) return [{ kind: "local", rootPath: rp.rootPath }];
+  const remote = rp.kind === "remote" ? rp.remote : null;
+  if (!remote && rp.exists) return [{ kind: "local", rootPath: rp.rootPath }];
   const picks: QuickPromptProjectPick[] = [];
-  if (!rp.remote.targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
-    picks.push({ kind: "remote", targetId: rp.remote.targetId, projectId: rp.remote.projectId });
+  if (remote && !remote.targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
+    picks.push({ kind: "remote", targetId: remote.targetId, projectId: remote.projectId });
   }
-  const gitOriginUrl = rp.gitOriginUrl ?? rp.remote.gitOriginUrl ?? null;
+  const gitOriginUrl = rp.gitOriginUrl ?? remote?.gitOriginUrl ?? null;
   if (row.kind === "account" && gitOriginUrl) {
     picks.push({
       kind: "cloud",
@@ -122,7 +126,7 @@ function ProjectRows({ onPick }: { onPick: (row: HomeProjectRow) => void }) {
           <DropdownMenu.Item
             key={`${row.kind}:${row.key}`}
             className={cn(MENU_ITEM_CLASS, "text-[12px]")}
-            disabled={missing || picksFor(row).length === 0}
+            disabled={picksFor(row).length === 0}
             textValue={row.group.displayName}
             onSelect={() => {
               if (!isCurrent) onPick(row);

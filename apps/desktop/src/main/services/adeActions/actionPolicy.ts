@@ -177,7 +177,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
       "clearOAuthClientCredentials",
     ],
   },
-  linear_oauth: { only: ["startSession"] },
+  linear_oauth: { only: ["startSession", "cancelSession"] },
   // Installing or removing the ADE agent, or changing who runs unrouted
   // delegations, changes a Linear workspace for everyone in it.
   linear_agent: { only: ["startInstall", "uninstall", "updateSettings"] },
@@ -1696,6 +1696,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setToken",
   ],
   linear_oauth: [
+    "cancelSession",
     "getSession",
     "startSession",
   ],

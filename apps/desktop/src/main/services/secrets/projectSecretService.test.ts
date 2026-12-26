@@ -322,6 +322,47 @@ describe("a project's secrets in Passwords & Secrets", () => {
     expect(() => secrets.get({ name: "TOKEN" })).toThrow(/No secret named TOKEN/);
   });
 
+  it("a folder's secrets follow it when it gets its first remote: once, never over the repository's own value, and never a folder's that already had a remote", async () => {
+    const root = makeProjectRoot(null);
+    const address = "git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+    const repository = `repo:${address}`;
+    let signedIn = true;
+    const mac = computer({ signedIn: () => signedIn });
+    const secrets = createProjectSecretService(root, { getPasswordService: () => mac.passwords });
+    await secrets.set({ name: "API_KEY", value: "from-folder" });
+    await secrets.set({ name: "SHARED", value: "folder-value" });
+    await secrets.set({ name: "LOCAL_ONLY", value: "here", storage: "device" });
+    await mac.passwords.saveSecret({ name: "SHARED", value: "team-value", projectScope: repository });
+
+    // A restart later, the project is published. Signed out, only this computer's own secret can move.
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.writeFileSync(path.join(root, ".git", "config"), `[remote "origin"]\n\turl = https://${address}.git\n`);
+    const later = createProjectSecretService(root, { getPasswordService: () => mac.passwords });
+    signedIn = false;
+    expect(later.valuesForProcess()).toEqual({ LOCAL_ONLY: "here" });
+    await later.migrateLegacy();
+    signedIn = true;
+    expect(later.valuesForProcess()).toEqual({ API_KEY: "from-folder", SHARED: "team-value", LOCAL_ONLY: "here" });
+    // Not moved yet: a create must not hide the folder's value.
+    const refused = await later.set({ name: "API_KEY", createOnly: true, secretValue: "typed" }).catch((error: Error) => error);
+    expect(projectSecretCreateRefusal((refused as Error).message, "API_KEY")).toBe("exists");
+    await later.migrateLegacy();
+
+    const at = (scope: string) => mac.passwords.entriesSnapshot().filter((entry) => entry.projectScope === scope).map(({ name, value, deviceOnly }) => ({ name, value, deviceOnly }));
+    expect(at(repository)).toHaveLength(3);
+    expect(at(repository)).toEqual(expect.arrayContaining([
+      { name: "API_KEY", value: "from-folder", deviceOnly: false },
+      { name: "SHARED", value: "team-value", deviceOnly: false },
+      { name: "LOCAL_ONLY", value: "here", deviceOnly: true },
+    ]));
+    expect(at(`path:${root}`)).toEqual([{ name: "SHARED", value: "folder-value", deviceOnly: false }]);
+
+    // Done once: what another computer saves for its own folder at the same path never joins this repository.
+    await mac.passwords.saveSecret({ name: "OTHER_COMPUTER", value: "not-ours", projectScope: `path:${root}` });
+    await later.migrateLegacy();
+    expect(Object.keys(later.valuesForProcess()).sort()).toEqual(["API_KEY", "LOCAL_ONLY", "SHARED"]);
+  });
+
   it("a create never changes a value the project already gets, wherever it is kept; an explicit set still replaces it", async () => {
     const mac = computer();
     const root = makeProjectRoot();

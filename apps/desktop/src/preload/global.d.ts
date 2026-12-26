@@ -14,6 +14,7 @@ import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, Pr
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
+import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
@@ -29,6 +30,7 @@ import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from ".
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
+import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
 import type { CloudLaneLaunchAttachmentSource } from "../shared/cloudLaneLaunch";
@@ -1749,6 +1751,8 @@ declare global {
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
         accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
+        /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer. Desktop only: on the web `github.publishCurrentProject` does it. */
+        accountPublish?: (projectId: string, input: PublishProjectInput) => Promise<AccountProjectPublishAnswer>;
         findForRepo: (args: {
           repoOwner: string;
           repoName: string;
@@ -6112,7 +6116,8 @@ declare global {
        * is hidden there.
        */
       mcpRegistry?: {
-        context: (args: { projectRoot: string | null }) => Promise<McpRegistryContext>;
+        /** `remoteOrigin`: the git address of a project whose checkout is on another computer (`projectRoot` is then null). */
+        context: (args: { projectRoot: string | null; remoteOrigin?: string | null }) => Promise<McpRegistryContext>;
         check: (args: { servers: McpRegistryServer[] }) => Promise<McpRegistryResult<McpRegistryCheck>>;
         /**
          * A real handshake (`initialize` + `tools/list`) with each HTTP / SSE
@@ -6556,6 +6561,13 @@ declare global {
           args: { key: string; choice: "use_local" | "keep" },
           pin: OpenProjectBinding,
         ) => Promise<ProjectConfigSnapshot>;
+        /**
+         * The part of the config that the account keeps for the repository.
+         * Only for a project page with no computer (a DAEX Cloud pin); a
+         * computer has these values in `get`.
+         */
+        getAccountValues: (pin: OpenProjectBinding) => Promise<AccountProjectSettingValues>;
+        setAccountValue: (args: AccountProjectSettingChange, pin: OpenProjectBinding) => Promise<AccountProjectSettingValues>;
       };
       zoom: {
         getLevel: () => number;
@@ -6667,6 +6679,15 @@ declare global {
         clearLinearOAuthClient: (pin: OpenProjectBinding) => Promise<LinearConnectionStatus>;
         startLinearOAuth: (pin: OpenProjectBinding) => Promise<CtoStartLinearOAuthResult>;
         getLinearOAuthSession: (
+          args: CtoGetLinearOAuthSessionArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<CtoGetLinearOAuthSessionResult>;
+        /**
+         * Stops an open sign-in, the person's own or an agent install, so a late
+         * approval saves nothing. Answers the session as it is after the call:
+         * one whose token is already being saved is still `pending`.
+         */
+        cancelLinearOAuth: (
           args: CtoGetLinearOAuthSessionArgs,
           pin: OpenProjectBinding,
         ) => Promise<CtoGetLinearOAuthSessionResult>;

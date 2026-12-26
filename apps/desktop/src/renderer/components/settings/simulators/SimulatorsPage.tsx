@@ -22,7 +22,7 @@ import { Banner } from "../../ui/notice";
 import { readAppleRecordingsTotalBytes } from "../appleRecordingsFootprint";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { ModernRow, SettingsMore, SettingsNumber, SettingsSelect, SettingsToggle } from "../primitives";
-import { useThisComputerCopyPin } from "../ProjectCopyScope";
+import { useThisComputerCopyPin } from "../../../state/repositoryScope";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { isSettingAvailable, SETTINGS_ENTRIES } from "../settingsManifest";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";

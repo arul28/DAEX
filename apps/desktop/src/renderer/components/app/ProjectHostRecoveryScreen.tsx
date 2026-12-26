@@ -84,7 +84,7 @@ const BLOCKED_COPY = {
  * serve it. ADE Cloud needs no computer of the person's own (the account
  * server starts its lanes), so the project opens there, on its Work page.
  * Null when ADE Cloud can't take it: signed out or blocked, no sign-in in
- * this browser, a folder with no GitHub repository, or ADE Cloud already.
+ * this browser, a project that is not on GitHub or DAEX, or ADE Cloud already.
  */
 function useContinueOnAdeCloud(): (() => void) | null {
   const navigate = useNavigate();

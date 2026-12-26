@@ -649,7 +649,9 @@ rail), on the machine the page shows. Actions `ai.antigravitySignInStatus`,
 `…Start`, `…Complete`, `…Cancel` are remote-reachable; preload takes `pin` via
 `callPinnedOrBoundRuntimeActionOr`; the panel passes
 `useSettingsMachineScope().pin`. Every method ends by opening the probe session,
-which proves the login; a flow times out after 5 min.
+which proves the login; a flow times out after 5 min. The panel lists the
+methods as rows (`providers/SignInMethodRows.tsx`), Google account first; a
+method this screen or machine cannot finish stays, dimmed, with the reason.
 
 | Method | What DAEX does |
 |---|---|

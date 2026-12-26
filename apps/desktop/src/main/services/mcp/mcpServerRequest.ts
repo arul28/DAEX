@@ -195,7 +195,11 @@ function readRegistry(deps: McpServerRequestDeps): {
     servers: normalizeMcpRegistry(deps.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),
     off: {
       machine: context.deviceOffKey ? normalizeMcpOffList(deps.settings.get(ACCOUNT_SCOPE_ALL, context.deviceOffKey)) : [],
-      project: context.repoScope ? normalizeMcpOffList(deps.settings.get(context.repoScope, MCP_OFF_SETTING_KEY)) : [],
+      // No list under the repository's current address: the one a chat obeys
+      // from an address it had before, as the Settings page shows it.
+      project: context.repoScope
+        ? normalizeMcpOffList(deps.settings.get(context.repoScope, MCP_OFF_SETTING_KEY) ?? context.cached?.off.project)
+        : [],
     },
     context,
     live: true,

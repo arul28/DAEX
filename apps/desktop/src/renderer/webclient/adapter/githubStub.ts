@@ -1,6 +1,6 @@
-import { ACCOUNT_PROJECT_ID_PATTERN, coerceAccountProjectView, daexRepoIdentityFromOrigin } from "../../../shared/accountProject";
+import { ACCOUNT_PROJECT_ID_PATTERN, daexRepoIdentityFromOrigin } from "../../../shared/accountProject";
+import { createAccountProjectPublisher, type AccountPublishSession } from "../../../shared/accountProjectPublish";
 import { adeCloudAccountProjectId } from "../../../shared/adeCloud/binding";
-import { codedError, encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
 import { isTransientNetworkError } from "../../../shared/fetchTransportFailure";
 import type { BrowserAccountClient } from "../account/client";
 import type { AdapterProjectState } from "./infra/projectState";
@@ -15,11 +15,8 @@ import type {
   GitHubAppUserAuthStatus,
   GitHubStatus,
   ListMyGitHubReposResult,
-  PublishProjectInput,
-  PublishProjectResult,
 } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
-import { PUBLISH_NOT_FINISHED_CODE, PUBLISH_UNCONFIRMED_CODE } from "../../lib/publishOutcome";
 import { isGithubAppConnectMode, isGithubAppSetupAction } from "../../../../../account-directory/src/githubApp/contract";
 
 /**
@@ -95,8 +92,13 @@ export function createGithubNamespace(deps: {
   return {
     getStatus: (opts?: unknown) => call("github.getStatus", opts, githubUnknownStatus()),
     getRemoteStatus: (opts?: unknown) => call("github.getRemoteStatus", opts, { repo: null, hasOrigin: false, originUnknown: true }),
-    setToken: async () => githubDisconnectedStatus(),
-    clearToken: async () => githubDisconnectedStatus(),
+    // No host command writes a GitHub token.
+    setToken: async () => {
+      throw new Error(`${BRAND.NAME} Web can't save a GitHub token. Add it in the ${BRAND.NAME} desktop app.`);
+    },
+    clearToken: async () => {
+      throw new Error(`${BRAND.NAME} Web can't remove a GitHub token. Remove it in the ${BRAND.NAME} desktop app.`);
+    },
     // No `setGhAccountSharing`: it is user-only, which the brain grants the
     // desktop app alone, and the field is optional, so Settings shows no
     // sharing buttons here.
@@ -105,8 +107,7 @@ export function createGithubNamespace(deps: {
         throw new Error(`Update ${BRAND.NAME} there to change this.`);
       }, false),
     getAppUserAuthStatus: async () => ({ ...GITHUB_APP_USER_AUTH_UNSUPPORTED }),
-    startAppUserDeviceAuth: async () => ({ ok: false, error: "unsupported" }),
-    pollAppUserDeviceAuth: async () => ({ status: "expired" }),
+    // No device sign-in: no host command starts one. A member that is left out rejects, and `isAdeAvailable` is false.
     clearAppUserAuth: async () => ({ ...GITHUB_APP_USER_AUTH_UNSUPPORTED }),
     // Routed to the host: the paired machine spends the quota, so its reserve
     // is the one these pollers must respect.
@@ -153,48 +154,8 @@ export function createGithubNamespace(deps: {
 
 type Publisher = Window["ade"]["github"]["publishCurrentProject"];
 
-/** Server errors sent before a publish starts. Any other 5xx may come after GitHub has the repository. */
-const PUBLISH_NOT_STARTED_CODES: ReadonlySet<unknown> = new Set(["publish_busy", "github_app_not_configured", "github_unavailable"]);
-
-/** Publishes with no certain answer, by project: looked up before another one is sent. */
-type UnconfirmedPublish = { userId: string; projectId: string; repoKey: string; asked: PublishProjectInput };
-const unconfirmedPublishes = new Map<string, UnconfirmedPublish>();
-registerAccountOwnedCache("unconfirmedPublishes", () => unconfirmedPublishes.clear());
-
-/**
- * What a publish came to, from a fresh read of the account's projects: the
- * result when the project is on GitHub where it was sent, else null.
- */
-async function reconcilePublish(args: {
-  account: BrowserAccountClient;
-  projectId: string;
-  asked: PublishProjectInput;
-  checkSession: () => void;
-}): Promise<PublishProjectResult | null> {
-  const list = await args.account.readAccountProjects({ requireFresh: true });
-  args.checkSession();
-  if (list.state !== "ready") throw new Error("Could not read your projects.");
-  const project = list.projects.find((entry) => entry.id === args.projectId);
-  if (project?.storageKind !== "github") return null;
-  const { noteAccountProjectChange } = await import("../../state/accountProjectListClient");
-  args.checkSession();
-  noteAccountProjectChange({ added: project });
-  const { asked } = args;
-  const fullName = `${project.owner}/${project.name}`;
-  if (project.name.toLowerCase() !== asked.name.toLowerCase()
-    || (asked.owner && project.owner.toLowerCase() !== asked.owner.toLowerCase())) {
-    throw codedError(`This project is already on GitHub as ${fullName}.`, "remote_already_exists");
-  }
-  return {
-    state: "pushed",
-    owner: project.owner,
-    name: project.name,
-    fullName,
-    htmlUrl: `https://github.com/${fullName}`,
-    repoId: project.repoId,
-    isPrivate: asked.isPrivate,
-  };
-}
+const accountPublisher = createAccountProjectPublisher();
+registerAccountOwnedCache("unconfirmedPublishes", () => accountPublisher.forgetAll());
 
 /** A hosted remote belongs to the account, even when its tab has no live computer. */
 export function createWebPublisher(account: BrowserAccountClient, state: AdapterProjectState, machine: Publisher): Publisher {
@@ -206,96 +167,33 @@ export function createWebPublisher(account: BrowserAccountClient, state: Adapter
     if (!hosted && !ACCOUNT_PROJECT_ID_PATTERN.test(id)) return machine(input, pin);
 
     const lease = account.captureSessionLease();
-    const base = account.getDirectoryBaseUrl()?.replace(/\/+$/, "");
-    if (!lease || !base) throw new Error(`Sign in to ${BRAND.NAME} to publish this project.`);
-    const checkSession = () => {
+    const baseUrl = account.getDirectoryBaseUrl()?.replace(/\/+$/, "");
+    if (!lease || !baseUrl) throw new Error(`Sign in to ${BRAND.NAME} to publish this project.`);
+    const checkAccount = () => {
       if (!account.isSessionLeaseCurrent(lease)) throw new Error("Your account changed while publishing.");
     };
-    /** A publish with no certain answer: finished when the account says so, else kept for the next press. */
-    const settle = async (publish: UnconfirmedPublish, notFoundCode: string, notFound: string): Promise<PublishProjectResult> => {
-      let done: PublishProjectResult | null;
-      try {
-        done = await reconcilePublish({ account, projectId: publish.projectId, asked: publish.asked, checkSession });
-      } catch (error) {
-        checkSession();
-        if (isCodedError(error, "remote_already_exists")) {
-          unconfirmedPublishes.delete(publish.projectId);
-          throw error;
-        }
-        throw codedError(`${BRAND.NAME} could not check whether this project is on GitHub. Check again before you publish.`, PUBLISH_UNCONFIRMED_CODE);
-      }
-      if (done) unconfirmedPublishes.delete(publish.projectId);
-      else throw codedError(notFound, notFoundCode);
-      return done;
+    const session: AccountPublishSession = {
+      userId: lease.userId,
+      baseUrl,
+      checkAccount,
+      getAccessToken: (options) => account.getAccessToken(options),
+      readProjects: () => account.readAccountProjects({ requireFresh: true }),
+      noteProject: async (added) => {
+        const { noteAccountProjectChange } = await import("../../state/accountProjectListClient");
+        checkAccount();
+        noteAccountProjectChange({ added });
+      },
+      tooLargeMessage: `This project is too large to publish from the web. Open it in ${BRAND.NAME} on a computer and choose Publish to GitHub. No GitHub repository was created.`,
     };
-    // The project's address changes once it is on GitHub: the kept one still finds it.
-    const earlier = [...unconfirmedPublishes.values()].find((entry) =>
-      entry.userId === lease.userId && (entry.projectId === id || entry.repoKey === hosted?.repoKey));
-    if (earlier) {
-      try {
-        return await settle(earlier, PUBLISH_NOT_FINISHED_CODE, "The project is not on GitHub yet. You can publish it again.");
-      } catch (error) {
-        // Looked, and it is not there: the next press may write.
-        if (isCodedError(error, PUBLISH_NOT_FINISHED_CODE)) unconfirmedPublishes.delete(earlier.projectId);
-        throw error;
-      }
-    }
+    const earlier = await accountPublisher.settleEarlier(session, { id, repoKey: hosted?.repoKey });
+    if (earlier) return earlier;
     const matches = (project: { id: string; repoKey: string }) => hosted ? project.repoKey === hosted.repoKey : project.id === id;
     const project = readAccountProjectList().projects.find(matches) ?? (await account.readAccountProjects()).projects.find(matches);
-    checkSession();
+    checkAccount();
     if (!hosted && project?.storageKind !== "daex") return machine(input, pin);
     if (!project || project.storageKind !== "daex" || !ACCOUNT_PROJECT_ID_PATTERN.test(project.id)
       || (ACCOUNT_PROJECT_ID_PATTERN.test(id) && id !== project.id)) throw new Error("Refresh this project before publishing.");
-
-    const { owner, name, description, isPrivate } = input;
-    const existingEmptyRepo = input.existingEmptyRepo === true;
-    const unconfirmed = () => {
-      const publish = { userId: lease.userId, projectId: project.id, repoKey: project.repoKey, asked: { ...input } };
-      unconfirmedPublishes.set(project.id, publish);
-      return settle(publish, PUBLISH_UNCONFIRMED_CODE,
-        `${BRAND.NAME} did not get an answer. The publish may still be running. Check again before you publish.`);
-    };
-    /** Null when the request was sent and its answer never came. */
-    const send = async (forceRefresh: boolean) => {
-      const token = await account.getAccessToken({ forceRefresh });
-      checkSession();
-      try {
-        return await fetch(`${base}/account/projects/${project.id}/publish-direct`, {
-          method: "POST", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
-          headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-          body: JSON.stringify({ owner, name, description, isPrivate, ...(existingEmptyRepo ? { existingEmptyRepo } : {}) }), signal: AbortSignal.timeout(120_000),
-        });
-      } catch {
-        checkSession();
-        return null;
-      }
-    };
-    let response = await send(false);
-    if (response?.status === 401) response = await send(true);
-    if (!response) return await unconfirmed();
-    const result = await response.json().catch(() => null);
-    checkSession();
-    if (response.status >= 500 && !PUBLISH_NOT_STARTED_CODES.has((result?.error ?? result)?.code)) return await unconfirmed();
-    if (!response.ok) {
-      const detail = result?.error ?? result;
-      if (response.status === 413 || detail?.code === "publish_too_large") {
-        throw Object.assign(new Error(encodeCodedErrorMessage("publish_too_large",
-          "This project is too large to publish from the web. Open it in DAEX on a computer and choose Publish to GitHub. No GitHub repository was created.")),
-          { code: "publish_too_large", fallback: "desktop_machine" });
-      }
-      const code = detail?.code ?? "publish_direct_failed";
-      throw Object.assign(new Error(encodeCodedErrorMessage(code, detail?.message ?? "Could not publish this project.")), {
-        code, manageUrl: detail?.manageUrl, githubNewUrl: detail?.githubNewUrl, fallback: detail?.fallback,
-      });
-    }
-    const added = coerceAccountProjectView(result?.project);
-    if (!added || added.id !== project.id || added.storageKind !== "github" || result.state !== "pushed") {
-      return await unconfirmed();
-    }
-    const { noteAccountProjectChange } = await import("../../state/accountProjectListClient");
-    checkSession();
-    noteAccountProjectChange({ added });
-    return result;
+    return await accountPublisher.publish(session, project, input);
   };
 }
 

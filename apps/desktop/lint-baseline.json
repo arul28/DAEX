@@ -114,9 +114,6 @@
     "apps/desktop/src/main/services/ai/claudeFallForward.ts": {
       "ade-ui/no-cross-app-relative-import": 6
     },
-    "apps/desktop/src/main/services/ai/claudeRuntimeProbe.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/ai/codexExecutable.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
@@ -841,7 +838,7 @@
       "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/settings/LinearAgentSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 4
+      "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/settings/PiProvidersPanel.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2

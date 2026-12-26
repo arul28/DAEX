@@ -82,8 +82,9 @@ route through the same multi-project JSON-RPC surface. See
 
 Git moves source between checkouts. A synced starter project without GitHub
 gets a private Cloudflare Artifacts repository behind `git.ade-app.dev`.
-The account list also tracks local-only projects by name, path and computer.
-Listing a folder never copies its source.
+A project with no Git remote stays on its computer and is not on the account.
+(An older DAEX could add a row for one; clients still read it.) The account
+lists the folders that hold a project, never their source.
 
 ### 1.1 No computer of your own: DAEX Cloud and the account
 
@@ -1221,8 +1222,9 @@ Related: [artifact-broker](./features/computer-use/artifact-broker.md),
   status read never takes `.git/index.lock`.
 - `shared/codeHost.ts` parses `origin` and selects capabilities. GitHub and
   GitHub Enterprise support pull requests and partial clones. DAEX origins
-  (`https://git.ade-app.dev/p/<slug>.git`) use full clones. A local-only
-  project has a `local:<machineKey>:<checkoutId>` key and no clone URL.
+  (`https://git.ade-app.dev/p/<slug>.git`) use full clones. A project with
+  no remote has no clone URL and no account row; a `local:<machineKey>:<checkoutId>`
+  key is a row from an older DAEX, read but never made.
 - `runGitWithGithubAuthFallback` (`git/gitTransportAuth.ts`) routes by host.
   GitHub HTTPS normally tries Git's credential first, then the GitHub token.
   For DAEX HTTPS, `codeHosts/daexCodeHostDriver.ts` requests a machine-bound

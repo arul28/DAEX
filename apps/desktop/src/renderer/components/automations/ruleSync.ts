@@ -3,6 +3,7 @@ import { ArrowsLeftRight, ChatCircle, CloudArrowUp, CloudCheck, CloudSlash } fro
 import type { AutomationRuleSummary } from "../../../shared/types";
 import { AUTOMATION_HOME_LEASE_MINUTES, isAdeCloudHome } from "../../../shared/automationHome";
 import { BRAND } from "../../../shared/brand";
+import type { LaneMachine } from "../../state/laneMachineRouting";
 
 /**
  * Where a rule lives and who runs it, in one short line, for the rule row's
@@ -32,18 +33,31 @@ function shortTime(iso: string): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-/** The line for a saved rule, or null when there is nothing to say (an ordinary rule on a host with no account). */
-export function ruleSyncLine(rule: SyncFields, now = Date.now()): RuleSyncLine | null {
-  const home = rule.runsHere ? "this computer" : rule.home?.name ?? "another computer";
-  // A copy kept here (saved while signed out, too large) says so first, even
+/**
+ * The computer a listed rule was read from, for the lines below: its
+ * `runsHere` and `localReason` are that computer's answers. Null when it is
+ * the computer this window runs on, which reads "this computer".
+ */
+export function ruleReadFrom(machine: Pick<LaneMachine, "machineName" | "isThisMachine"> | null | undefined): string | null {
+  return machine && !machine.isThisMachine ? machine.machineName : null;
+}
+
+/**
+ * The line for a saved rule, or null when there is nothing to say (an ordinary
+ * rule on a host with no account). `readFrom` is `ruleReadFrom` of its machine.
+ */
+export function ruleSyncLine(rule: SyncFields, readFrom: string | null, now = Date.now()): RuleSyncLine | null {
+  const answered = readFrom ?? "this computer";
+  const home = rule.runsHere ? answered : rule.home?.name ?? "another computer";
+  // A copy kept there (saved while signed out, too large) says so first, even
   // when the account holds an older version.
-  const local = rule.localReason ? localLine(rule.localReason) : null;
+  const local = rule.localReason ? localLine(rule.localReason, readFrom) : null;
   if (local) return local;
   if (followsAccount(rule) && rule.runsHere && rule.homeOutOfTouch) {
     return {
       icon: CloudSlash,
-      label: `Paused here · can't reach your ${BRAND.NAME} account`,
-      detail: `Synced automations start on their own only while this computer has reached your ${BRAND.NAME} account in the last ${AUTOMATION_HOME_LEASE_MINUTES} minutes, so another computer can't run them at the same time. Sign in or reconnect to resume. Run now still works.`,
+      label: `Paused ${readFrom ? `on ${readFrom}` : "here"} · can't reach your ${BRAND.NAME} account`,
+      detail: `Synced automations start on their own only while ${answered} has reached your ${BRAND.NAME} account in the last ${AUTOMATION_HOME_LEASE_MINUTES} minutes, so another computer can't run them at the same time. Sign in or reconnect${readFrom ? ` ${readFrom}` : ""} to resume. Run now still works.`,
       tone: "notice",
     };
   }
@@ -52,8 +66,8 @@ export function ruleSyncLine(rule: SyncFields, now = Date.now()): RuleSyncLine |
     if (rule.runsHere && Number.isFinite(startsAt) && startsAt > now) {
       return {
         icon: ArrowsLeftRight,
-        label: `Moving here · starts by ${shortTime(rule.homeStartsAt!)}`,
-        detail: "This computer waits until the computer that ran it before has surely stopped, so the two never run it at once. Run now works already.",
+        label: `Moving ${readFrom ? `to ${readFrom}` : "here"} · starts by ${shortTime(rule.homeStartsAt!)}`,
+        detail: `${readFrom ?? "This computer"} waits until the computer that ran it before has surely stopped, so the two never run it at once. Run now works already.`,
         tone: "quiet",
       };
     }
@@ -67,34 +81,35 @@ export function ruleSyncLine(rule: SyncFields, now = Date.now()): RuleSyncLine |
   return null;
 }
 
-function localLine(reason: NonNullable<AutomationRuleSummary["localReason"]>): RuleSyncLine | null {
+function localLine(reason: NonNullable<AutomationRuleSummary["localReason"]>, readFrom: string | null): RuleSyncLine | null {
+  const computer = readFrom ?? "this computer";
   switch (reason) {
     case "chat":
       return {
         icon: ChatCircle,
-        label: "Kept with its chat on this computer",
-        detail: "It belongs to one chat, and that chat lives on this computer.",
+        label: `Kept with its chat on ${computer}`,
+        detail: `It belongs to one chat, and that chat lives on ${computer}.`,
         tone: "quiet",
       };
     case "no-remote":
       return {
         icon: CloudSlash,
-        label: "Only on this computer · no Git remote",
+        label: `Only on ${computer} · no Git remote`,
         detail: "Automations sync per repository. Add a remote so other computers can match this project.",
         tone: "notice",
       };
     case "too-large":
       return {
         icon: CloudSlash,
-        label: "Only on this computer · too large to sync",
+        label: `Only on ${computer} · too large to sync`,
         detail: "A synced automation can hold 16 KB. Shorten its prompt or steps to sync it.",
         tone: "notice",
       };
     case "signed-out":
       return {
         icon: CloudArrowUp,
-        label: "Saved here · syncs when you sign in",
-        detail: `Changed while signed out of ${BRAND.NAME}. It goes to your account when you sign in.`,
+        label: readFrom ? `Saved on ${readFrom} · syncs when you sign in there` : "Saved here · syncs when you sign in",
+        detail: `Changed while signed out of ${BRAND.NAME}. It goes to your account when you sign in${readFrom ? ` on ${readFrom}` : ""}.`,
         tone: "notice",
       };
     case "other-account":
@@ -108,7 +123,7 @@ function localLine(reason: NonNullable<AutomationRuleSummary["localReason"]>): R
       return {
         icon: CloudArrowUp,
         label: `Syncing to your ${BRAND.NAME} account…`,
-        detail: "It shows on your other computers once this one has synced.",
+        detail: `It shows on your other computers once ${readFrom ?? "this one"} has synced.`,
         tone: "quiet",
       };
     default:
@@ -116,12 +131,26 @@ function localLine(reason: NonNullable<AutomationRuleSummary["localReason"]>): R
   }
 }
 
+/** Why a rule its computer can't read in full is view-only. `purpose` ends the sentence ("test it"). */
+export function needsNewerAdeReason(readFrom: string | null, purpose: string): string {
+  return `Made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on ${readFrom ?? "this computer"} to ${purpose}.`;
+}
+
+/** The same, in full: under "Made with a newer DAEX". */
+export function needsNewerAdeDetail(readFrom: string | null): string {
+  const reader = readFrom ? `${BRAND.NAME} on ${readFrom}` : `This ${BRAND.NAME}`;
+  return `${reader} can't read all of it, so it's view-only here and left as it is in your account. Update ${BRAND.NAME}${readFrom ? " there" : ""} to edit or run it.`;
+}
+
 /**
  * Why Run now and History cannot reach a rule from this window, or null.
  * History lives on the computer that runs the rule.
  */
-export function ruleElsewhereReason(rule: Pick<AutomationRuleSummary, "runsHere" | "home" | "needsNewerAde" | "source">): string | null {
-  if (rule.needsNewerAde) return `Made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on this computer to run it here.`;
+export function ruleElsewhereReason(
+  rule: Pick<AutomationRuleSummary, "runsHere" | "home" | "needsNewerAde" | "source">,
+  readFrom: string | null,
+): string | null {
+  if (rule.needsNewerAde) return needsNewerAdeReason(readFrom, readFrom ? "run it there" : "run it here");
   // ADE Cloud's server runs it; Run now asks the server from any window.
   if (isAdeCloudHome(rule.home)) return null;
   if (followsAccount(rule) && rule.runsHere === false) {

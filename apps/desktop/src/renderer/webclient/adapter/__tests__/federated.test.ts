@@ -62,6 +62,7 @@ function fakeAdapter(label: string) {
       lanes: { onChanged: onLanesChanged },
       git: { stageFile },
       diff: { getChanges },
+      appStoreConnect: { getStatus: async () => ({ answeredBy: label }) },
       terminal: { list: terminalList },
       agentChat: {
         onEvent: onAgentChatEvent,
@@ -1067,6 +1068,12 @@ describe("createFederatedWebAdapter", () => {
       expect(restored).toBe("project");
       expect(fixture.manager.openProject).not.toHaveBeenCalled();
       expect(reloaded.getActiveBinding()).toMatchObject({ targetId: ADE_CLOUD_MACHINE_ID, gitOriginUrl: "https://github.com/acme/app" });
+      // The account's App Store Connect key does not need this tab's computer: another one answers.
+      await expect(reloaded.ade.appStoreConnect!.getStatus()).rejects.toThrow("needs one of your computers online");
+      fixture.manager.getConnectionSnapshot = vi.fn(() => ({
+        connections: [{ target: { id: "machine-b" }, state: "connected" }], connectedCount: 1, updatedAt: 0,
+      })) as unknown as typeof fixture.manager.getConnectionSnapshot;
+      await expect(reloaded.ade.appStoreConnect!.getStatus()).resolves.toMatchObject({ answeredBy: "machine-b" });
       reloaded.dispose();
     } finally {
       cloudWake.wake.mockReset();

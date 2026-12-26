@@ -10650,9 +10650,8 @@ function AgentChatPaneContent({
       laneId: laneIdForChat,
       laneName: sourceLanes.find((lane) => lane.id === laneIdForChat)?.name ?? null,
       lanes: sourceLanes.map((lane) => ({ id: lane.id, name: lane.name })),
-      machineName: chatForeignPin?.displayName ?? null,
     };
-  }, [chatMachineLanes, chatForeignPin?.displayName, laneId, lanes, chatScope, schedulePaneScope, selectedSession?.laneId]);
+  }, [chatMachineLanes, laneId, lanes, chatScope, schedulePaneScope, selectedSession?.laneId]);
   const cloudReadinessLaneId = useMemo(() => {
     const sourceLanes = chatMachineLanes ?? lanes;
     if (isAutoCreateLaneOptionId(draftLaunchTargetId)) {

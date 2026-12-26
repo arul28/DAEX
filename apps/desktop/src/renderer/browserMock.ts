@@ -147,6 +147,7 @@ import {
   type LaneListSnapshot,
   type LaneSummary,
   type OpenProjectBinding,
+  type RemoteOpenProjectBinding,
   type AgentChatRestoreCancelledQueueResult,
   type AgentChatResolveUnprocessedMessageArgs,
   type AgentChatResolveUnprocessedMessageResult,
@@ -235,6 +236,10 @@ import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
+import { applyBrowserMockAntigravitySignIn } from "./browserMockAntigravitySignIn";
+import { applyBrowserMockConnectCard } from "./browserMockConnectCard";
+import { applyBrowserMockOpenCodeSignIn } from "./browserMockOpenCodeSignIn";
+import { applyBrowserMockTrackers } from "./browserMockTrackers";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
@@ -1433,8 +1438,24 @@ if (typeof window !== "undefined") {
       prefs.themeFollowsSystem = false;
       window.localStorage.setItem(key, JSON.stringify(prefs));
     }
+    // `?mockScene=twilight-sky` (any bundled picture) or `?mockScene=plain`: what fills the window behind the app.
+    const mockScene = new URLSearchParams(window.location.search).get("mockScene")?.trim();
+    if (mockScene) {
+      const key = "ade.userPreferences.v1";
+      const prefs = JSON.parse(window.localStorage.getItem(key) ?? "{}") ?? {};
+      prefs.interfacePreferences = {
+        ...prefs.interfacePreferences,
+        scene: {
+          ...DEFAULT_SCENE_PREFERENCES,
+          mode: mockScene === "plain" ? "plain" : "image",
+          imageId: mockScene === "plain" ? null : `ade:${mockScene}`,
+          choiceMade: true,
+        },
+      };
+      window.localStorage.setItem(key, JSON.stringify(prefs));
+    }
   } catch {
-    // A preview without storage keeps the default theme.
+    // A preview without storage keeps the default theme and scene.
   }
 }
 
@@ -10499,7 +10520,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       listMyGitHubRepos: resolvedArg2({ repos: [] }),
-      openProject: async (id: string, projectId: string) => ({
+      // A DAEX Cloud tab opens with the binding it brings, as in preload.
+      openProject: async (id: string, projectId: string, adeCloud?: RemoteOpenProjectBinding | null) => adeCloud ?? {
         kind: "remote" as const,
         key: remoteProjectBindingKey(id, projectId),
         targetId: id,
@@ -10507,7 +10529,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         projectId,
         rootPath: "/Users/ade/mock-project",
         displayName: "mock-project",
-      }),
+      },
       callAction: async (
         _id: string,
         _projectId: string,
@@ -15202,6 +15224,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockUpdateGate(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS });
   applyBrowserMockProviderLogins(w.ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns(w.ade); // `?mockWhere=`: sign-ins on each computer
+  applyBrowserMockOpenCodeSignIn(w.ade); // `?mockOpenCode=1`: the providers inside OpenCode and their sign-ins
+  applyBrowserMockConnectCard(w.ade); // `?mockConnect=`: how connecting from the chat card goes
+  applyBrowserMockAntigravitySignIn(w.ade); // `?mockAntigravitySignIn=`: the Antigravity sign-in states
+  applyBrowserMockTrackers(w.ade); // `?mockTracker=`: states of the Linear and Jira pages
   applyBrowserMockCloud(w.ade); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockUpstream(w.ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect(w.ade); // `?mockGithubConnect=`: Connect GitHub and its repositories

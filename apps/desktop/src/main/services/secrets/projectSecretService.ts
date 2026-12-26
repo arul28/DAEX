@@ -31,6 +31,7 @@ import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefre
 import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { errorMessage } from "../../../shared/runtimeErrors";
+import { createFolderSecrets } from "./folderSecrets";
 
 /**
  * A project's secrets, as its processes and `ade secrets` see them.
@@ -41,7 +42,8 @@ import { errorMessage } from "../../../shared/runtimeErrors";
  * it keeps none of its own.
  *
  * It also moves secrets saved by the old per-project store (and its account
- * vault rows) into Passwords & Secrets, without saying anything.
+ * vault rows) into Passwords & Secrets, and the secrets of a folder with no
+ * remote to its repository when it gets one, without saying anything.
  */
 
 type Logger = {
@@ -70,6 +72,9 @@ export type ProjectSecretServiceOptions = {
   getAccountVault?: () => LegacySecretVault | null | undefined;
   logger?: Logger | null;
 };
+
+/** Passwords & Secrets as this view of it uses it. */
+export type ProjectSecretPasswords = PasswordService;
 
 /** What one move did: secrets saved in the new place, and old ones still waiting. */
 export type LegacySecretMoveResult = { moved: number; waiting: number; done: boolean };
@@ -234,6 +239,9 @@ export function createProjectSecretService(projectRoot: string, options: Project
   /** Where this project's new names are saved. */
   const accountScope = (): string => scopes().write;
 
+  const folderSecrets = createFolderSecrets({ projectRoot, getPasswordService: options.getPasswordService, passwords, scopes, logger });
+  const { readKeys } = folderSecrets;
+
   /**
    * Where a save of `name` goes: only ever this folder's own key or the
    * repository's current address, never another address (which a different
@@ -271,7 +279,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
     const refresh = initial ? refreshProofs(account, initial) : undefined;
     // A heartbeat is only a hint to re-read the local account and GitHub
     // facts. Never use its response or an unproved address as a read key.
-    const scope = () => ({ ordered: keys ?? scopes().read });
+    const scope = () => ({ ordered: keys ?? readKeys() });
     // Only the runtime that owns the project syncs: the machine's shared
     // service in another process would write the same Passwords cache.
     const shouldSync = Boolean(options.getPasswordService) && Date.now() - lastAccountCheckAt >= FRESH_READ_MAX_AGE_MS;
@@ -285,6 +293,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
           logger?.warn?.("project_secret.fresh_sync_failed", { error: errorMessage(error) });
         }),
       ]);
+      if (!keys && folderSecrets.hasMark()) await oneAtATime(folderSecrets.move);
       if (account !== service.accountUserId()) return new Map<string, ProjectSecretEntry>();
       return await service.secretsForProject(scope());
     })();
@@ -296,7 +305,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return passwords().secretsSnapshot(scope());
   };
   const fresh = () => freshFor();
-  const snapshot = () => passwords().secretsSnapshot({ ordered: scopes().read });
+  const snapshot = () => passwords().secretsSnapshot({ ordered: readKeys() });
 
   /** Names saved under an address this computer has not proved that `present` lacks, and where. */
   const unconfirmed = (present: ReadonlyMap<string, unknown>): { names: string[]; addresses: string[] } => {
@@ -495,6 +504,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
    */
   const migrateLegacy = (): Promise<LegacySecretMoveResult> => {
     migrating ??= oneAtATime(async (): Promise<LegacySecretMoveResult> => {
+      await folderSecrets.move();
       // Only the runtime that owns this project moves it: two processes
       // writing the same Passwords cache would lose each other's writes.
       const service = options.getPasswordService?.() ?? null;
@@ -778,7 +788,8 @@ export function createProjectSecretService(projectRoot: string, options: Project
       holdsSecrets = rows.live.length > 0;
     }
     if (!holdsSecrets) return "free";
-    const visible = entries.some((entry) => entry.name === name && (entry.projectScope === null || keys.read.includes(entry.projectScope)));
+    const readable = readKeys();
+    const visible = entries.some((entry) => entry.name === name && (entry.projectScope === null || readable.includes(entry.projectScope)));
     return visible ? "exists" : "unconfirmed";
   };
 
@@ -817,7 +828,8 @@ export function createProjectSecretService(projectRoot: string, options: Project
       name,
       value,
       projectScope: keys.write,
-      readScopes: [keys.own, ...keys.read],
+      // `readKeys`: a folder's own secrets count until they moved to its repository.
+      readScopes: [keys.own, ...readKeys()],
       deviceOnly: args.storage === "device" || (args.storage !== "account" && !status.signedIn),
     });
     return savedSummary(name);
@@ -893,7 +905,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       if (confirmName !== name) throw new AdeExpectedError(`Deleting ${name} needs confirmName set to the same name.`, "user");
       const service = passwords();
       const where = scopes();
-      const keys = new Set(where.read);
+      const keys = new Set(readKeys());
       return await oneAtATime(async () => {
         // The old store's copies first (its file and its account rows), or the
         // name would come back from them. A failure here stops the delete before
@@ -942,7 +954,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       const ownScopes = scopes();
       const sourceScopes = projectSecretScopes(copySourceScope(from), passwords().accountUserId());
       const sourceKeys = sourceScopes.read;
-      const ownKeys = ownScopes.read;
+      const ownKeys = readKeys();
       if (sourceKeys.some((key) => ownKeys.includes(key))) throw new AdeExpectedError("That is this project, so there is nothing to copy.", "user");
       // A list that names nothing is a mistake, never "copy them all": only no list copies all.
       if (Array.isArray(args?.names) && !args.names.length) throw new AdeExpectedError("Name at least one secret to copy, or leave out names to copy them all.", "user");

@@ -807,6 +807,58 @@ describe("linearOAuthService", () => {
     });
   });
 
+  it.each(["user", "agent-install"] as const)("a cancelled %s sign-in saves nothing, and a late approval reaches nothing", async (purpose) => {
+    const credentials = createCredentialsMock({ clientSecret: null, clientSource: "ade-app" });
+    const installAgent = vi.fn(async () => undefined);
+    let answerExchange!: (response: unknown) => void;
+    // Ignores the abort, as a reply that was already on its way does.
+    const mockFetch = vi.fn(() => new Promise((resolve) => { answerExchange = resolve; }));
+    const service = createLinearOAuthService({
+      credentials: credentials as any,
+      logger: createLogger(),
+      fetchImpl: mockFetch as any,
+    });
+    service.setAgentTokenHandler(installAgent);
+    activeServices.push(service);
+    const callbackOf = (session: { authUrl: string; redirectUri: string }) =>
+      `${session.redirectUri}?code=test-code&state=${new URL(session.authUrl).searchParams.get("state")}`;
+
+    const exchanging = await service.startSession({ purpose });
+    const callback = httpGet(callbackOf(exchanging));
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    await expect(service.cancelSession(exchanging.sessionId)).resolves.toMatchObject({ status: "expired" });
+    answerExchange({ ok: true, status: 200, json: async () => ({ access_token: "late-token" }) });
+    expect((await callback).statusCode).toBe(0);
+
+    // The port is free for the next one, and nobody listens once that is cancelled too.
+    const waiting = await service.startSession({ purpose });
+    await service.cancelSession(waiting.sessionId);
+    expect((await httpGet(callbackOf(waiting))).statusCode).toBe(0);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(credentials.setOAuthToken).not.toHaveBeenCalled();
+    expect(installAgent).not.toHaveBeenCalled();
+  });
+
+  it("does not call an agent install cancelled while its token is being saved", async () => {
+    let finishInstall!: () => void;
+    const installAgent = vi.fn(() => new Promise<void>((resolve) => { finishInstall = resolve; }));
+    const service = createLinearOAuthService({
+      credentials: createCredentialsMock({ clientSecret: null, clientSource: "ade-app" }) as any,
+      logger: createLogger(),
+      fetchImpl: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ access_token: "app-token" }) })) as any,
+    });
+    service.setAgentTokenHandler(installAgent);
+    activeServices.push(service);
+    const { sessionId, authUrl, redirectUri } = await service.startSession({ purpose: "agent-install" });
+    const callback = httpGet(`${redirectUri}?code=test-code&state=${new URL(authUrl).searchParams.get("state")}`);
+    await vi.waitFor(() => expect(installAgent).toHaveBeenCalledTimes(1));
+
+    await expect(service.cancelSession(sessionId)).resolves.toMatchObject({ status: "pending" });
+    finishInstall();
+    expect((await callback).statusCode).toBe(200);
+    expect(service.getSession(sessionId).status).toBe("completed");
+  });
+
   it("dispose clears all sessions and closes servers", async () => {
     const credentials = createCredentialsMock();
     const service = createLinearOAuthService({
@@ -857,7 +909,7 @@ describe("linearOAuthService", () => {
     expect(authUrl.searchParams.get("code_challenge")).toBeNull();
   });
 
-  it("coalesces concurrent external OAuth completions onto one code exchange", async () => {
+  it("exchanges an external OAuth code once, also when a client that lost the answer asks again", async () => {
     const credentials = createCredentialsMock({ clientSecret: null, clientSource: "ade-app" });
     let resolveExchange!: (response: {
       ok: boolean;
@@ -876,8 +928,10 @@ describe("linearOAuthService", () => {
 
     const started = await service.startExternalSession({
       redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
+      stateMark: "web-ade",
     });
     const state = new URL(started.authorizeUrl).searchParams.get("state")!;
+    expect(state).toMatch(/^web-ade\.[0-9a-f-]{36}$/);
     const firstCompletion = service.completeExternalSession({
       sessionId: started.sessionId,
       code: "mobile-authorization-code",
@@ -902,8 +956,38 @@ describe("linearOAuthService", () => {
 
     expect(firstResult).toEqual({ ok: true });
     expect(duplicateResult).toEqual({ ok: true });
+    const again = { sessionId: started.sessionId, code: "mobile-authorization-code" };
+    await expect(service.completeExternalSession({ ...again, state })).resolves.toEqual({ ok: true });
+    await expect(service.completeExternalSession({ ...again, state: "another-state" })).resolves.toMatchObject({ ok: false });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(credentials.setOAuthToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("a disconnect ends the sign-ins before it, also one whose code Linear exchanges now", async () => {
+    let disconnects = 0;
+    let duringExchange = () => {};
+    const credentials = { ...createCredentialsMock({ clientSecret: null, clientSource: "ade-app" }), getDisconnects: () => disconnects };
+    const mockFetch = vi.fn(async () => {
+      duringExchange();
+      return { ok: true, status: 200, json: async () => ({ access_token: "late-token" }) };
+    });
+    const service = createLinearOAuthService({ credentials: credentials as any, logger: createLogger(), fetchImpl: mockFetch as any });
+    activeServices.push(service);
+    const start = async () => {
+      const { sessionId, authorizeUrl } = await service.startExternalSession({ redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI });
+      return { sessionId, code: "code", state: new URL(authorizeUrl).searchParams.get("state")! };
+    };
+    const ended = { ok: false, message: expect.stringContaining("Linear was disconnected") };
+
+    const waiting = await start();
+    disconnects += 1;
+    await expect(service.completeExternalSession(waiting)).resolves.toEqual(ended);
+    expect(mockFetch).not.toHaveBeenCalled();
+    duringExchange = () => { disconnects += 1; };
+    await expect(service.completeExternalSession(await start())).resolves.toEqual(ended);
+    expect(credentials.setOAuthToken).not.toHaveBeenCalled();
+    duringExchange = () => {};
+    await expect(service.completeExternalSession(await start())).resolves.toEqual({ ok: true });
   });
 
 });

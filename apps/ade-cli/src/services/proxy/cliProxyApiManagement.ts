@@ -148,7 +148,8 @@ export class CliProxyApiManagementClient {
 
   async getAuthUrl(provider: CliProxyApiProvider): Promise<CliProxyApiAuthUrlResponse> {
     const endpoint = provider === "claude" ? "/anthropic-auth-url" : "/codex-auth-url";
-    return this.request<CliProxyApiAuthUrlResponse>(endpoint);
+    // Only with this does the proxy listen on the localhost port the link comes back to.
+    return this.request<CliProxyApiAuthUrlResponse>(`${endpoint}?is_webui=true`);
   }
 
   async getAuthStatus(state: string): Promise<CliProxyApiAuthStatusResponse> {

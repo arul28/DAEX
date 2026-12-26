@@ -59,6 +59,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { createAccountSettingsNamespace } from "./accountSettings";
 import { createWebBots } from "./bots";
 import { createCloudChatLaunches } from "./cloudChatLaunches";
+import { cancelLinearSignIn } from "./linearSignIn";
 import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
 import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { bytesToBase64 } from "../../../shared/base64";
@@ -94,10 +95,13 @@ const ACCOUNT_WIDE_MEMBERS: ReadonlySet<string> = new Set([
  * Connections panel reads them, and its Wake must work while the displayed
  * computer is the one that dropped.
  */
-const ACCOUNT_WIDE_NAMESPACES: ReadonlySet<string> = new Set(["cloud", "cloudAccess"]);
+const CLOUD_NAMESPACES: ReadonlySet<string> = new Set(["cloud", "cloudAccess"]);
+/** The account's one App Store Connect key: any computer reads it, checks it and saves it. */
+const APP_STORE_CONNECT = "appStoreConnect";
 
 function isAccountWideMember(path: readonly PropertyKey[]): boolean {
-  return ACCOUNT_WIDE_NAMESPACES.has(String(path[0] ?? ""))
+  return CLOUD_NAMESPACES.has(String(path[0] ?? ""))
+    || path[0] === APP_STORE_CONNECT
     || ACCOUNT_WIDE_MEMBERS.has(path.map(String).join("."));
 }
 /** How long an account-wide read waits for the first computer to connect. */
@@ -643,17 +647,24 @@ export function createFederatedWebAdapter({
    * With no machine in front (Home with no project open) the display sits on
    * `fallbackAdapter`, whose client may not be connected, so an account-wide
    * read came back empty ("Activity history is unavailable here"). Any
-   * connected computer answers these the same, so one of them does.
+   * connected computer answers these the same, so one of them does. The same
+   * goes for a tab that the account answers because its own computers are off.
    */
   const connectedComputerId = (): string | null =>
     manager.getConnectionSnapshot().connections.find((entry) =>
       entry.state === "connected" && manager.getClient(entry.target.id) != null)?.target.id ?? null;
-  const needsAnotherComputer = (path: PropertyKey[]): boolean =>
-    currentAdapter === fallbackAdapter
-    && isAccountWideMember(path)
-    && fallbackClient.getStatus().state !== "connected";
-  const adapterForUnpinnedCall = (path: PropertyKey[]): AdeWebAdapter => {
-    if (!needsAnotherComputer(path)) return currentAdapter;
+  const needsAnotherComputer = (path: PropertyKey[], args: readonly unknown[] = []): boolean => {
+    if (!isAccountWideMember(path)) return false;
+    if (currentAdapter === fallbackAdapter) return fallbackClient.getStatus().state !== "connected";
+    // The cloud calls ask the account server from such a tab.
+    if (CLOUD_NAMESPACES.has(String(path[0])) || !activeBinding || !isAccountAnsweredPin(activeBinding)) return false;
+    // "This project" and "this computer" are not another computer's numbers.
+    const scope = (args[0] as { scope?: unknown } | undefined)?.scope;
+    return scope !== "project" && scope !== "machine"
+      && adaptersByBinding.get(activeBinding.key)?.adapter === currentAdapter;
+  };
+  const adapterForUnpinnedCall = (path: PropertyKey[], args?: readonly unknown[]): AdeWebAdapter => {
+    if (!needsAnotherComputer(path, args)) return currentAdapter;
     const targetId = connectedComputerId();
     if (!targetId) return currentAdapter;
     try {
@@ -663,8 +674,8 @@ export function createFederatedWebAdapter({
     }
   };
   /** True while no computer can answer yet but one is on its way. */
-  const accountWideReadWaitsForComputer = (path: PropertyKey[]): boolean =>
-    needsAnotherComputer(path)
+  const accountWideReadWaitsForComputer = (path: PropertyKey[], args: readonly unknown[]): boolean =>
+    needsAnotherComputer(path, args)
     && connectedComputerId() == null
     && manager.getConnectionSnapshot().connections.some((entry) => entry.state === "connecting");
   /** Resolves when a computer is connected, or after `timeoutMs`; never rejects. */
@@ -1821,6 +1832,8 @@ export function createFederatedWebAdapter({
     account: accountOverrides,
     machines: machinesOverrides,
     app: appOverrides,
+    // This browser ends it, also while the computer is away.
+    cto: { cancelLinearOAuth: cancelLinearSignIn },
     personalChats: personalChatsOverrides,
     analytics: { surveys: webSurveys(accountClient) },
     githubDirect: {
@@ -1927,15 +1940,22 @@ export function createFederatedWebAdapter({
             return () => {};
           }
         }
-        if (!pinnedAdapter && !isSubscriptionMember(path) && accountWideReadWaitsForComputer(path)) {
+        const noComputerForKey = () => path[0] === APP_STORE_CONNECT && needsAnotherComputer(path, args) && connectedComputerId() == null
+          ? Promise.reject(markExpected(new Error("App Store Connect needs one of your computers online."), "network"))
+          : null;
+        if (!pinnedAdapter && !isSubscriptionMember(path) && accountWideReadWaitsForComputer(path, args)) {
           // Home reads these once as the page opens, which is before the
           // first computer has connected.
           return waitForConnectedComputer(ACCOUNT_WIDE_READ_WAIT_MS).then(() => {
-            const { parent, value } = readPath(adapterForUnpinnedCall(path), path);
+            const refused = noComputerForKey();
+            if (refused) return refused;
+            const { parent, value } = readPath(adapterForUnpinnedCall(path, args), path);
             return typeof value === "function" ? Reflect.apply(value, parent, args) : value;
           });
         }
-        const servingAdapter = pinnedAdapter ?? adapterForUnpinnedCall(path);
+        const refused = pinnedAdapter ? null : noComputerForKey();
+        if (refused) return refused;
+        const servingAdapter = pinnedAdapter ?? adapterForUnpinnedCall(path, args);
         const { parent, value } = readPath(servingAdapter, path);
         if (typeof value !== "function") return value;
         // Some adapter functions are themselves proxies so nested missing APIs

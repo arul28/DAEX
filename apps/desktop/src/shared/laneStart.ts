@@ -127,7 +127,7 @@ export function laneStartRefLabel(start: LaneStart, sourceBranch: string): strin
 
 export const LANE_START_FROM_LABEL: Record<LaneStartFrom, string> = {
   default: "Default branch",
-  primary: "Primary lane's branch",
+  primary: "Main checkout's branch",
   branch: "A specific branch",
 };
 

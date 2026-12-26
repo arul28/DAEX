@@ -110,7 +110,10 @@ refuses an uncallable DAEX action step in `validateDraft` / `saveDraft`
 
 ## Where a rule lives
 
-From `ruleSync.ts`, shown once per place:
+From `ruleSync.ts`, shown once per place. The facts are the answers of the
+computer the rule was read from (`ruleReadFrom`): "this computer" and "here"
+below read as that computer's name when it is not the one the window runs on
+("Synced · runs only on Mac Studio").
 
 - **Row:** a cloud glyph for a synced rule (with the home's name only when this
   window can't reach it); an amber glyph for a rule kept on this computer for a

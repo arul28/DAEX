@@ -20,6 +20,7 @@ import { localPathKey } from "../../lib/pathUtils";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
 import { pathFlavorOf } from "../../../shared/pathCase";
+import type { RepositoryTab } from "../../../shared/repositoryTab";
 
 /**
  * The pieces every "copy of a repository on a machine" surface shares: the Add
@@ -156,6 +157,11 @@ export function repoKeyForOriginIdentity(origin: string | null | undefined): str
   const parts = /^([^/]+)\/([^/]+)\/([^/]+)$/.exec(trimmed);
   if (parts && parts[1]!.startsWith("github.com")) return `github.com/${parts[2]}/${parts[3]}`;
   return trimmed;
+}
+
+/** The repo key of the project of a tab, or null for a folder that has no repository on the account. */
+export function repoKeyForTab(tab: RepositoryTab | null): string | null {
+  return tab?.kind === "account" ? repoKeyForOriginIdentity(tab.repoKeys[0]?.slice("repo:".length)) : null;
 }
 
 /** The repository's name, used as the folder name on every machine. */

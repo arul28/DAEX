@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { writeFirstCommit } from "../git/firstCommit";
 import { runGitOrThrow } from "../git/git";
@@ -32,6 +32,28 @@ function copyFixture(url: string, locked = false, readAccountProjects?: ReadAcco
   return { service, add, registered, target, cleanup, input: { url, parentDir, name: "project" } };
 }
 
+type AccountRow = ReturnType<ReadAccountProjectsFn>[number];
+const DAEX_ADDRESS = "git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+const accountStateFile = path.join(process.env.ADE_HOME!, "account-projects.json");
+afterEach(() => fs.rmSync(accountStateFile, { force: true }));
+
+/** `example/project`: `example/old` before a rename, and DAEX-hosted before a publish. `oldNameIs`: the repository GitHub gives at the old name now. */
+function renamedProject(oldNameIs: number | null): AccountRow {
+  const row = {
+    id: "account-project", host: "github.com", storageKind: "github", repoId: 7, owner: "example", name: "project",
+    repoKey: "repo:github.com/example/project", removedAt: null, mergedInto: null, copies: [],
+    aliases: ["repo:github.com/example/old", "repo:github.com/example/project", "repo:" + DAEX_ADDRESS],
+  } as unknown as AccountRow;
+  const now = Date.now();
+  const found = (repoId: number) => ({ status: "found", repoId, checkedAt: now, foundAt: now, failures: 0, nextAt: now + 60_000 });
+  // What the account project sync saves on this computer.
+  fs.writeFileSync(accountStateFile, JSON.stringify({
+    version: 2, userId: "account-a", cursor: 1, projects: { [row.id]: row },
+    repoLookups: { [row.repoKey]: found(7), ...(oldNameIs === null ? {} : { "repo:github.com/example/old": found(oldNameIs) }) },
+  }));
+  return row;
+}
+
 it("refuses to register a staged checkout while its index is locked", async () => {
   const { service, input, add, target, cleanup } = copyFixture("git@github.com:example/project.git", true);
   try {
@@ -53,13 +75,44 @@ it("preserves SSH transport when installing a verified checkout", async () => {
   }
 });
 
-it("copies a repository when the account's project list comes in after the plan", async () => {
+it.each(["project", "old"])("copies a repository asked for as example/%s when the account's project list comes in after the plan", async (name) => {
   // A new cloud computer reads that list while its launch clones.
-  const row = { id: "account-project", name: "project", repoKey: "repo:github.com/example/project", aliases: [] } as unknown as ReturnType<ReadAccountProjectsFn>[number];
+  const row = renamedProject(7);
   const read = vi.fn<Parameters<ReadAccountProjectsFn>, ReturnType<ReadAccountProjectsFn>>(() => [row]).mockReturnValueOnce([]);
-  const { service, input, target, cleanup } = copyFixture("https://github.com/example/project.git", false, read);
+  const { service, input, target, cleanup } = copyFixture(`https://github.com/example/${name}.git`, false, read);
   try {
     expect(await service.legacy(input)).toMatchObject({ rootPath: target });
+  } finally {
+    cleanup();
+  }
+});
+
+// GitHub can give an old name to a new repository: the wrong project's folder would open.
+it.each<[string, string, number | null, boolean]>([
+  ["its old GitHub name, proved here", "https://github.com/example/old.git", 7, true],
+  ["its DAEX address from before a publish", `https://${DAEX_ADDRESS}.git`, null, true],
+  ["its old GitHub name, which a new repository has now", "https://github.com/example/old.git", 8, false],
+  ["its old GitHub name, not looked up here", "https://github.com/example/old.git", null, false],
+])("plans a copy of a project that is here, asked for by %s", async (_label, asked, oldNameIs, isProject) => {
+  const row = renamedProject(oldNameIs);
+  const { service, input, registered, target, cleanup } = copyFixture("https://github.com/example/project.git", false, () => [row]);
+  try {
+    await service.legacy(input);
+    registered.push({ rootPath: target, gitOriginUrl: input.url });
+    const plan = await service.command("projects.planCopy", { source: { explicitCloneUrl: asked }, parentOverride: input.parentDir });
+    expect(plan).toMatchObject(isProject
+      ? { placement: "registered", displayPath: target }
+      : { placement: "clone", displayPath: path.join(input.parentDir, "old") });
+  } finally {
+    cleanup();
+  }
+});
+
+it("copies from the current address over the ssh host an old address was asked for with", async () => {
+  const row = renamedProject(7);
+  const { service, input, target, cleanup } = copyFixture("ssh://git@github.com/example/project.git", false, () => [row]);
+  try {
+    expect(await service.legacy({ ...input, url: "ssh://git@github.com/example/old.git" })).toMatchObject({ rootPath: target });
   } finally {
     cleanup();
   }

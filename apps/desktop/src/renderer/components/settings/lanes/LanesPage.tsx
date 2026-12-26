@@ -11,6 +11,7 @@ import { issuesForPage } from "../health/healthModel";
 import { useProjectIgnore } from "../health/ProjectIgnore";
 import { ProjectIssueList, useProjectFix } from "../health/ProjectIssues";
 import { useHealthData, type HealthData } from "../health/useHealthData";
+import { NoProjectCopyNotice } from "../ProjectComputersNotice";
 import { LaneAccountNotices, LaneTemplateRow, LaneTemplatesManager, useLaneTemplates } from "../LaneTemplatesSection";
 import { NewLaneRows } from "../NewLaneSettingsSection";
 import { ModernRows, SettingsLead, SettingsMore, SettingsMoreRow } from "../primitives";
@@ -38,6 +39,32 @@ const NO_ITEMS: never[] = [];
 export function LanesPage() {
   // The lane list lives in the project's files, which the hosted web client can't reach.
   return isWebClientMode() ? <LanesPageRows /> : <LanesOverview />;
+}
+
+/**
+ * The page while no computer with the project is online: the settings that the
+ * account holds, read and saved there (a DAEX Cloud pin). The lane list, the
+ * templates' contents and what settled chats leave running are on a computer.
+ */
+export function LanesAccountPage() {
+  const templates = useLaneTemplates();
+  const pullRequests = usePullRequestSettings();
+  return (
+    <div className="ade-settings-stack">
+      <NoProjectCopyNotice what="The lane list, template editing and settled chats" />
+      <ModernRows>
+        <NewLaneRows />
+        <LaneTemplateRow templates={templates} />
+      </ModernRows>
+      <section className="ade-ap-section" aria-label="Pull requests">
+        <header className="ade-ap-head"><h2>Pull requests</h2></header>
+        <ModernRows>
+          <PullRequestRows settings={pullRequests} />
+          <PullRequestCheckRow settings={pullRequests} />
+        </ModernRows>
+      </section>
+    </div>
+  );
 }
 
 function LanesPageRows({ lead, lanesLine }: { lead?: React.ReactNode; lanesLine?: React.ReactNode }) {
@@ -92,7 +119,7 @@ function LanesOverview() {
 }
 
 function LanesOverviewBody({ data }: { data: HealthData }) {
-  const { pin, machineId } = useSettingsMachineScope();
+  const { pin, machineId, machineName, isThisMachine } = useSettingsMachineScope();
   const navigate = useNavigate();
   const { bytes } = useStorageBytes();
   const fix = useProjectFix(pin, data.setReport);
@@ -152,7 +179,7 @@ function LanesOverviewBody({ data }: { data: HealthData }) {
           model={{
             id: "lanes-report-error",
             tone: available ? "error" : "info",
-            title: available ? `${BRAND.NAME} couldn't read this project's lanes` : `The lane list needs a newer ${BRAND.NAME} on this computer`,
+            title: available ? `${BRAND.NAME} couldn't read this project's lanes` : `The lane list needs a newer ${BRAND.NAME} on ${isThisMachine ? "this computer" : machineName}`,
             detail: error ?? undefined,
             actions: available ? [{ label: "Try again", onClick: () => void data.loadReport({ force: true }) }] : undefined,
           }}

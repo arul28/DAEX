@@ -630,6 +630,28 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
     }),
 
     /**
+     * File the secrets kept under `from` under `to` instead: a folder's, once
+     * it has a repository. Each keeps its id, its date and its place (the
+     * account, or this computer). A name that already has a value under one
+     * of `taken` stays where it is, so no value is ever replaced. `account:
+     * false` leaves the account's alone.
+     */
+    refileSecrets: (input: { from: string; to: string; taken: readonly string[]; account: boolean }): Promise<{ moved: number; kept: number }> => oneAtATime(async () => {
+      const opened = (await openAccount()) ?? new Map<string, PasswordItemSecret>();
+      const entries = [...accountEntries(opened), ...deviceEntries(await device.read())];
+      const takenNames = new Set(entries.filter((entry) => entry.projectScope !== null && input.taken.includes(entry.projectScope)).map((entry) => entry.name));
+      const leaving = entries.filter((entry) => entry.projectScope === input.from && (entry.deviceOnly || input.account));
+      const moving = new Set(leaving.filter((entry) => !takenNames.has(entry.name)).map((entry) => entry.id));
+      const writes = [...opened].flatMap(([id, secret]): Array<[string, PasswordItemSecret]> =>
+        (secret.kind === "secret" && moving.has(id) ? [[id, { ...secret, projectScope: input.to }]] : []));
+      if (writes.length > 0) await ctx.writeItems(writes);
+      await device.update((items) => (items.some((item) => moving.has(item.id))
+        ? items.map((item) => (moving.has(item.id) ? { ...item, projectScope: input.to } : item))
+        : undefined));
+      return { moved: moving.size, kept: leaving.length - moving.size };
+    }),
+
+    /**
      * Which of these account items the relay holds now, at least as new as
      * `updatedAt`: no write of theirs is still waiting here, and the copy
      * here is not an older one another computer wrote first. One the account
