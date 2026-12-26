@@ -15948,6 +15948,17 @@ export function createAgentChatService(args: {
     };
   };
 
+  /** Tells a chat about the registry servers it did not fully get: each set of gaps once, also across restarts. */
+  const tellMcpGaps = (managed: ManagedChatSession, gaps: readonly string[]): void => {
+    const told = gaps.length ? createHash("sha256").update(gaps.join("\n")).digest("hex").slice(0, 16) : undefined;
+    if (managed.mcpGapsTold === told) return;
+    managed.mcpGapsTold = told;
+    for (const message of gaps) {
+      emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message });
+    }
+    persistChatState(managed);
+  };
+
   /** Those servers as the provider gets them; the first read in a runtime's life is recorded as its launch. */
   const registryMcpServersForLaunch = (managed: ManagedChatSession): CallerMcpServers | null => {
     const registry = registryMcpServersForChat(managed);
@@ -15964,15 +15975,8 @@ export function createAgentChatService(args: {
         disabled: native.filter((server) => server.disabled).map((server) => server.name),
       }));
     }
-    const { gaps } = registry;
-    const told = gaps.length ? createHash("sha256").update(gaps.join("\n")).digest("hex").slice(0, 16) : undefined;
-    if (managed.mcpGapsTold !== told) {
-      managed.mcpGapsTold = told;
-      persistChatState(managed);
-      for (const message of gaps) {
-        emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message });
-      }
-    }
+    // A draft shows nothing yet: it is told when it becomes a chat.
+    if (!managed.draftWarm) tellMcpGaps(managed, registry.gaps);
     return passed;
   };
 
@@ -71931,6 +71935,8 @@ export function createAgentChatService(args: {
       // The warmup finished while it was a draft, so its notice was held.
       emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: "Session ready" });
     }
+    // The same for a provider that started while it was a draft; any other chat is told at its launch.
+    if (managed.runtime) tellMcpGaps(managed, registryMcpServersForChat(managed)?.gaps ?? []);
 
     if (presetSnapshotAdoptionNotice) {
       emitChatEvent(managed, {
