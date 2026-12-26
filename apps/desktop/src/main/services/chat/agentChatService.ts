@@ -3582,6 +3582,7 @@ function parseAutoNamedTargetLane(value: unknown): { expectedName: string; tempo
 }
 
 type PersistedChatState = {
+  mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
   version: 1 | 2;
   sessionId: string;
@@ -7088,6 +7089,8 @@ type ForkLaneNaming = {
 };
 
 type ManagedChatSession = {
+  /** The registry gaps this chat was last told about (a hash). Saved, so a restart does not write the same notice again. */
+  mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
   deliveringChildNote?: boolean;
   retryChildNote?: boolean;
@@ -7141,6 +7144,8 @@ type ManagedChatSession = {
    * leaves the brain, so no empty chat shows anywhere.
    */
   draftWarm?: boolean;
+  /** What a draft's provider started without, told when the draft becomes a chat. */
+  draftMcpGaps?: readonly string[];
   session: AgentChatSession;
   transcriptPath: string;
   /** Bytes in this chat's dedicated transcript (on disk at load, plus lines queued since). */
@@ -15840,9 +15845,6 @@ export function createAgentChatService(args: {
    */
   const callerMcpMissingHeadersNoticeBySession = new Map<string, string>();
 
-  /** Which registry gaps each chat was last told about, so a notice is written once, not once per launch. */
-  const mcpRegistryNoticeBySession = new Map<string, string>();
-
   /**
    * The registry servers each chat's running agent was started with, by the
    * runtime epoch they were read in. A teardown bumps the epoch, so the next
@@ -15950,6 +15952,17 @@ export function createAgentChatService(args: {
     };
   };
 
+  /** Tells a chat about the registry servers it did not fully get: each set of gaps once, also across restarts. */
+  const tellMcpGaps = (managed: ManagedChatSession, gaps: readonly string[]): void => {
+    const told = gaps.length ? createHash("sha256").update(gaps.join("\n")).digest("hex").slice(0, 16) : undefined;
+    if (managed.mcpGapsTold === told) return;
+    managed.mcpGapsTold = told;
+    for (const message of gaps) {
+      emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message });
+    }
+    persistChatState(managed);
+  };
+
   /** Those servers as the provider gets them; the first read in a runtime's life is recorded as its launch. */
   const registryMcpServersForLaunch = (managed: ManagedChatSession): CallerMcpServers | null => {
     const registry = registryMcpServersForChat(managed);
@@ -15966,16 +15979,9 @@ export function createAgentChatService(args: {
         disabled: native.filter((server) => server.disabled).map((server) => server.name),
       }));
     }
-    const { gaps } = registry;
-    const key = gaps.join("\n");
-    if (!key) {
-      mcpRegistryNoticeBySession.delete(managed.session.id);
-    } else if (mcpRegistryNoticeBySession.get(managed.session.id) !== key) {
-      mcpRegistryNoticeBySession.set(managed.session.id, key);
-      for (const message of gaps) {
-        emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message });
-      }
-    }
+    // A draft shows nothing yet: it is told when it becomes a chat.
+    if (managed.draftWarm) managed.draftMcpGaps = registry.gaps;
+    else tellMcpGaps(managed, registry.gaps);
     return passed;
   };
 
@@ -28893,6 +28899,7 @@ export function createAgentChatService(args: {
       ...(managed.session.identityKey ? { identityKey: managed.session.identityKey } : {}),
       ...(managed.session.identityKey && managed.session.botId ? { botId: managed.session.botId } : {}),
       ...(managed.botLastReply ? { botLastReply: managed.botLastReply } : {}),
+      ...(managed.mcpGapsTold ? { mcpGapsTold: managed.mcpGapsTold } : {}),
       ...(managed.deferredChildNotes?.length ? { deferredChildNotes: managed.deferredChildNotes } : {}),
       ...(managed.pendingBotAsks?.length ? { pendingBotAsks: managed.pendingBotAsks } : {}),
       ...(managed.botAskInFlight ? { botAskInFlight: managed.botAskInFlight } : {}),
@@ -29865,6 +29872,7 @@ export function createAgentChatService(args: {
         ...(devinCloud ? { devinCloud } : {}),
         ...(approvalOverrides?.length ? { approvalOverrides } : {}),
         ...(pendingSteers?.length ? { pendingSteers } : {}),
+        ...(typeof record.mcpGapsTold === "string" ? { mcpGapsTold: record.mcpGapsTold } : {}),
         ...(Array.isArray(record.deferredChildNotes)
           ? { deferredChildNotes: record.deferredChildNotes.filter(isDeferredChildNote).slice(0, MAX_PENDING_STEERS) }
           : {}),
@@ -41850,6 +41858,7 @@ export function createAgentChatService(args: {
       return managed;
     }
     const transcriptHydration = readTranscriptHydrationState(managed);
+    if (persisted?.mcpGapsTold) managed.mcpGapsTold = persisted.mcpGapsTold;
     if (persisted?.deferredChildNotes?.length) {
       // A restart between the transcript append and the queue save must
       // not replay a note already handed to the conversation.
@@ -71954,6 +71963,8 @@ export function createAgentChatService(args: {
       // The warmup finished while it was a draft, so its notice was held.
       emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: "Session ready" });
     }
+    // The same for what the draft's provider started without. One that has not read its servers yet tells it then.
+    if (managed.draftMcpGaps) tellMcpGaps(managed, managed.draftMcpGaps);
 
     if (presetSnapshotAdoptionNotice) {
       emitChatEvent(managed, {
@@ -106709,7 +106720,6 @@ export function createAgentChatService(args: {
     }
     mcpApps.deleteSession(trimmedSessionId);
     generatedMedia.deleteSession(trimmedSessionId);
-    mcpRegistryNoticeBySession.delete(trimmedSessionId);
     turnsBlockedOnSignIn.delete(trimmedSessionId);
     signInAttentionRaised.delete(trimmedSessionId);
 
