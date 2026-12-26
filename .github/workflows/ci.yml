@@ -743,6 +743,18 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      # One cold main build per UTC day seeds both renderers. No per-PR
+      # copies. A changed compiler, lockfile or source misses inside Vite.
+      - name: Choose today's React compiler snapshot
+        id: react_key
+        run: echo "key=ci-react-v1-$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - name: Restore React transforms
+        id: react_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/react-transforms
+          key: ${{ steps.react_key.outputs.key }}
+          restore-keys: ${{ github.event_name == 'pull_request' && 'ci-react-v1-' || '' }}
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
@@ -750,6 +762,15 @@ jobs:
       # verifies `apps/ade-cli/dist/cli.cjs`), so we don't rebuild ade-cli a
       # second time here.
       - run: cd apps/desktop && npm run build
+        env:
+          ADE_CI_REACT_CACHE: ${{ runner.temp }}/react-transforms
+          ADE_CI_REACT_CACHE_WRITE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.react_cache.outputs.cache-hit != 'true' && '1' || '0' }}
+      - name: Share today's React compiler snapshot
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.react_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/react-transforms
+          key: ${{ steps.react_key.outputs.key }}
       # The mode that opens the app past the sign-in screen must not be in what
       # that build made. The release checks its packages again.
       - name: Check the build has no dev harness code
@@ -784,9 +805,16 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
+      - name: Restore React transforms from the desktop build
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/react-transforms
+          key: ci-react-v1-latest
+          restore-keys: ci-react-v1-
       - name: Build the web client and check its startup size
         env:
           ADE_WEBCLIENT_STARTUP_LIMIT_KB: "900"
+          ADE_CI_REACT_CACHE: ${{ runner.temp }}/react-transforms
         run: cd apps/desktop && npm run build:webclient
 
   # Which targets build-runtime-binaries builds. A push to main and a
