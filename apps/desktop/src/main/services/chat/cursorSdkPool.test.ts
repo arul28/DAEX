@@ -61,7 +61,8 @@ type WorkerReply = Record<string, unknown> | null;
 class FakeSdkChild extends EventEmitter {
   stdout = new EventEmitter();
   stderr = new EventEmitter();
-  pid = 4242;
+  // A live IPC worker needs a non-null pid, but tree cleanup must never signal a real process.
+  readonly pid = Number.NaN;
   exitCode: number | null = null;
   killed = false;
   connected = true;

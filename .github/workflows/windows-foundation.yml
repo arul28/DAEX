@@ -12,16 +12,11 @@ on:
 permissions:
   contents: read
 
-# The test steps run in three parallel jobs of one matrix, about 2.5 minutes
-# of tests each (medians over 90 runs). In a row they take 7 minutes and the
-# whole job about 9, which would hold up ci-pass and the beta behind it on
-# every push to main. The vitest config caps Windows at 4 threads (EMFILE),
-# so groups do not run side by side in one job. The groups follow the
-# measured step times: ade-cli (stdio RPC daemon 71 s, service/layout/IPC
-# 49 s, the rest under 15 s), desktop-sync (CRDT/sync/device registry 100 s,
-# PR-origin/attention 38 s), desktop-platform (runtime connection pool
-# 66 s, path/spawn/window/update 42 s, the rest under 15 s). Each test step
-# runs in exactly one group.
+# Each test step runs in exactly one of three parallel jobs. Keep Vitest
+# invocations sequential within a job because Windows caps them at four
+# workers to avoid EMFILE. The two filtered chat suites have their own
+# cold starts and fit beside sync tests while desktop-platform checks the
+# runtime, installer and native helper.
 jobs:
   tests:
     runs-on: windows-latest
@@ -222,13 +217,13 @@ jobs:
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
       - name: Test Windows PowerShell session-reference prompt
-        if: matrix.group == 'desktop-platform'
+        if: matrix.group == 'desktop-sync'
         run: cd apps/desktop && npx vitest run src/main/services/chat/agentChatServiceInteractionMode.test.ts -t "activity guidance"
 
       # The import opens another app's SQLite file, compares real Windows paths
       # and replaces a half-written copy in place.
       - name: Test Windows T3 Code import reader and writer
-        if: matrix.group == 'desktop-platform'
+        if: matrix.group == 'desktop-sync'
         run: >-
           cd apps/desktop && npx vitest run
           src/main/services/chat/externalChatHistoryImport.test.ts

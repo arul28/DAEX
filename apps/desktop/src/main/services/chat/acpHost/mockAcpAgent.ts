@@ -75,7 +75,9 @@ class MockChildProcess extends EventEmitter {
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
-  pid: number | null = 4242;
+  // This agent runs in memory. A numeric PID lets teardown signal a real
+  // process group or Windows process tree before it reaches our kill().
+  readonly pid = undefined;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   killed = false;

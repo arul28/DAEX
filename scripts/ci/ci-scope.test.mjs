@@ -90,6 +90,13 @@ test("a helper that a package.json script runs reaches the jobs of that package"
 test("the runtime-binaries label keeps the runtime build, whatever changed", () => {
   const repo = { files: Object.keys(REPO), read: (file) => REPO[file], durationsOf: () => new Map() };
   const { skip } = plan(["docs/guide.md"], repo, ["runtime-binaries"]);
-  assert.ok(!skip.includes("runtime-binaries-gate") && !skip.includes("build-runtime-binaries"));
+  assert.ok(!skip.includes("build-runtime-binaries"));
+  assert.ok(skip.includes("native-helpers"));
   assert.ok(skip.includes("build"));
+});
+
+test("a native helper change selects helpers independently of runtime packaging", () => {
+  const { skip } = planFor("apps/desktop/native/ADEDesktopDriverWin/src/capture.cpp");
+  assert.ok(!skip.includes("native-helpers"));
+  assert.ok(skip.includes("build-runtime-binaries"));
 });
