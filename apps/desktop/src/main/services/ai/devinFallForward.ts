@@ -16,8 +16,10 @@
  *     refuses a host other than Devin's and checks the sha256 and size before
  *     it unpacks a single file;
  *   - checks `devin --version` names that build and that `devin --help` and
- *     `devin acp --help` still list `--process-model in-process`, which every
- *     ADE launch passes, and records the override
+ *     `devin acp --help` still list `--process-model in-process`, and
+ *     `devin --help` still lists `--config` (the ask-first rule for the
+ *     `computer` tool, `devinAskFirstConfig.ts`), which every ADE launch
+ *     passes, and records the override
  *     (reason `vendor_pin_deleted`) that stands in for the pin until an ADE
  *     update moves it (`tools/overrides.ts`).
  *
@@ -42,6 +44,7 @@ import { detectToolTarget, type ToolTarget } from "../../../../../ade-cli/src/se
 import { DEVIN_IN_PROCESS_ARGS } from "../../../shared/cliLaunch";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { getMachineMainLogger } from "../logging/machineLogger";
+import { DEVIN_CONFIG_FLAG } from "./devinAskFirstConfig";
 import { fetchVendorJson, runProbeProcess, type FallForwardLogger, type ProbeRun } from "./providerFallForward";
 
 const DEVIN_TOOL = "devin";
@@ -192,12 +195,15 @@ async function fallForward(pin: { package: string; version: string }, target: To
   ]);
   const reported = probe.exitCode === 0 ? DEVIN_VERSION_OUTPUT.exec(probe.stdout)?.[1] ?? null : null;
   const missingFlagAt = helpProbes.findIndex((help) => !listsInProcessModel(help));
-  if (reported !== build.version || missingFlagAt !== -1) {
+  const takesConfig = new RegExp(`(^|\\s)${DEVIN_CONFIG_FLAG}\\s`, "m").test(helpProbes[0]!.stdout);
+  if (reported !== build.version || missingFlagAt !== -1 || !takesConfig) {
     // A build that failed its check must never run; its unchecked record kept every other caller off it.
     fs.rmSync(installedDir, { recursive: true, force: true });
     const detail = reported !== build.version
       ? (reported ? `it reported ${reported}` : "it did not report its version")
-      : `\`devin ${IN_PROCESS_HELP_ARGS[missingFlagAt]!.join(" ")}\` does not list ${DEVIN_IN_PROCESS_ARGS.join(" ")}`;
+      : missingFlagAt !== -1
+        ? `\`devin ${IN_PROCESS_HELP_ARGS[missingFlagAt]!.join(" ")}\` does not list ${DEVIN_IN_PROCESS_ARGS.join(" ")}`
+        : `\`devin --help\` does not list ${DEVIN_CONFIG_FLAG}`;
     return failed("probe-failed", detail);
   }
   try {

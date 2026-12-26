@@ -17,10 +17,10 @@ import { approvalTextParts, hasHiddenApprovalChars } from "../../../shared/appro
  * Returns null when there is nothing better than the prose — never a guess.
  */
 export type ApprovalRequestDetail = {
-  /** Monospace body: a shell command, or the path a file tool would touch. */
+  /** Monospace body: a shell command, the path a file tool would touch, or a call's details. */
   text: string;
   /** What the text IS, for the card's little caption. */
-  kind: "command" | "path";
+  kind: "command" | "path" | "details";
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -42,9 +42,15 @@ export function approvalRequestDetail(
 ): ApprovalRequestDetail | null {
   const metadata = asRecord(request?.providerMetadata);
   if (!metadata) return null;
+  // A file with its diff, or a tool with its arguments (`providerMetadata.subjectText`).
+  const subjectText = nonEmptyString(metadata.subjectText);
+  if (subjectText) return { text: redactCommandLine(subjectText), kind: "details" };
   const input = asRecord(metadata.input) ?? asRecord(metadata.toolInput);
   if (!input) return null;
-  const command = nonEmptyString(input.command) ?? nonEmptyString(input.cmd);
+  // A call that sets two of these to different text shows both, as the card's
+  // descriptor does (`commandOf`): the person must see all that may run.
+  const commands = [input.command, input.cmd, input.CommandLine].map(nonEmptyString).filter((text) => text !== null);
+  const command = [...new Set(commands)].join("\n");
   // Shown on the approval card: masked, like every other command on screen.
   if (command) return { text: redactCommandLine(command), kind: "command" };
   const path = nonEmptyString(input.file_path)

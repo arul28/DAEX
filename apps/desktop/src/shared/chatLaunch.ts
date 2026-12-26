@@ -17,6 +17,7 @@ import type {
   ChatLaunchStageStatus,
 } from "./types/chatLaunch";
 import { BRAND } from "./brand";
+import { normalizeSessionLeadConfig } from "./lead";
 import { normalizeSessionWorkGroup } from "./workGroups";
 
 /**
@@ -218,9 +219,9 @@ function chatLaunchLineage(launch: ChatLaunchArgs): Pick<ChatLaunchSnapshot, "or
   const own = create?.orchestrationParentSessionId?.trim();
   const parent = own || (typeof grant?.parentSessionId === "string" ? grant.parentSessionId.trim() : "");
   if (!parent) return {};
-  // A grant that names no kind makes a subagent, as the computer reads it (`readCloudParentGrant`).
-  const kind = own ? create?.spawnKind ?? null : grant?.spawnKind === "peer" ? "peer" : "subagent";
-  return { orchestrationParentSessionId: parent, spawnKind: kind };
+  // No kind makes a subagent, as the chat service and the computer (`readCloudParentGrant`) read it.
+  const kind = own ? create?.spawnKind : grant?.spawnKind;
+  return { orchestrationParentSessionId: parent, spawnKind: kind === "peer" ? "peer" : "subagent" };
 }
 
 /**
@@ -246,6 +247,7 @@ export function createChatLaunchSnapshot(args: {
   const prompt = String(launch.prompt ?? "");
   const chat = kind === "chat" ? launch.chat : undefined;
   const workGroup = chat ? normalizeSessionWorkGroup(chat.create.workGroup) : null;
+  const lead = chat ? normalizeSessionLeadConfig(chat.create.lead) : null;
   return {
     launchId: launch.launchId,
     kind,
@@ -267,6 +269,7 @@ export function createChatLaunchSnapshot(args: {
     },
     modelId: launch.modelId ?? chat?.create.modelId ?? null,
     ...(workGroup ? { workGroup } : {}),
+    ...(lead ? { lead } : {}),
     ...(kind === "chat" ? chatLaunchLineage(launch) : {}),
     chatSettings: chat ? chatLaunchChatSettings(chat.create) : null,
     phase: "running",

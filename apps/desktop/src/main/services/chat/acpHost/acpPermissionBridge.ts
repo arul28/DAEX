@@ -23,7 +23,9 @@
  * instead (Devin's "Yes, switch to bypass mode", `switch_bypass`) is dropped
  * before any card, chooser or automatic answer sees it, and `select` refuses
  * an id that was not offered, so no client, old or new, can pick it. Modes
- * change in the mode picker.
+ * change in the mode picker. The one exception is a request to leave the
+ * agent's own Plan mode (`asksToLeavePlan`): there a mode is the answer
+ * (Qwen's "Yes, restore previous mode (yolo)").
  */
 
 import type { PendingInputOption, PendingInputRequest } from "../../../../shared/types";
@@ -34,6 +36,7 @@ import type {
   AcpToolCallUpdate,
 } from "./acpProtocolTypes";
 import { normalizeAcpPermissionRequest } from "./acpProtocolTypes";
+import { asksForDevinComputer, devinComputerAction } from "./devinComputerUse";
 import { isModeSwitchOption } from "../../../../shared/providerOptionChooser";
 
 export type AcpNormalizedPermissionOption = {
@@ -181,6 +184,8 @@ type OpenRequest = {
 
 export type CreateAcpPermissionBridgeArgs = {
   callbacks: AcpPermissionBridgeCallbacks;
+  /** Whether this call asks to leave the agent's own Plan mode (`AcpDialect.ownPlanMode`). */
+  asksToLeavePlan?: (toolCall: AcpToolCallUpdate) => boolean;
   /** Mints the ADE-facing request id. Overridable so tests stay deterministic. */
   generateRequestId?: () => string;
 };
@@ -221,6 +226,10 @@ function pickApprovalInput(rawInput: unknown): Record<string, string> | null {
     picked ??= {};
     picked[key] = value;
   }
+  // What the agent says its command does, which the card shows above it.
+  if (picked && (picked.command || picked.cmd || picked.CommandLine) && typeof input.description === "string" && input.description.trim()) {
+    picked.description = input.description;
+  }
   return picked;
 }
 
@@ -250,7 +259,8 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         }
         const requestId = nextId();
         open.set(requestId, { settle: resolve, fail: reject, settled: false });
-        const options = request.options.filter((option) => !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
+        const modeAnswers = args.asksToLeavePlan?.(request.toolCall) === true;
+        const options = request.options.filter((option) => modeAnswers || !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
         const offered = new Set(options.map((option) => option.optionId));
         const requestMeta = asMetaRecord(request._meta);
         const pending: AcpPendingPermission = {
@@ -339,7 +349,10 @@ export function pendingPermissionToInputRequest(args: {
   decisionReason?: { reason: string; metadata?: Record<string, unknown> } | null;
 }): PendingInputRequest {
   const { pending, providerLabel, decisionReason = null } = args;
-  const baseTitle = pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
+  const controlsComputer = asksForDevinComputer(pending.toolCall);
+  const baseTitle = controlsComputer
+    ? devinComputerAction(pending.toolCall) ?? "It can see the screen and use the mouse and keyboard."
+    : pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
   const title = decisionReason && !baseTitle.includes(decisionReason.reason)
     ? `${decisionReason.reason} — ${baseTitle}`
     : baseTitle;
@@ -362,7 +375,7 @@ export function pendingPermissionToInputRequest(args: {
     itemId: pending.toolCall.toolCallId,
     source: args.source,
     kind: "approval",
-    title: `${providerLabel} needs permission`,
+    title: controlsComputer ? `${providerLabel} wants to control apps on this computer` : `${providerLabel} needs permission`,
     description: title,
     questions: [
       {
@@ -379,6 +392,7 @@ export function pendingPermissionToInputRequest(args: {
     providerMetadata: {
       toolCallId: pending.toolCall.toolCallId,
       toolKind: pending.toolCall.kind ?? null,
+      ...(controlsComputer ? { tool: "computer control" } : {}),
       ...(safeInput ? { input: safeInput } : {}),
       ...(decisionReason ? { decisionReason: decisionReason.reason, ...decisionReason.metadata } : {}),
       optionKinds: pending.options.map((option) => ({

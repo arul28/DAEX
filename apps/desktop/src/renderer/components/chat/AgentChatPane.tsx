@@ -43,7 +43,7 @@ import {
   type RenderCache,
 } from "../../lib/stableIdentity";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, ArrowUpRight, CircleNotch, ClockCountdown, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
+import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, ArrowUpRight, CircleNotch, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
 import { proofDrawerFocus, type ProofDrawerFocus } from "../../../shared/proofDrawerModel";
 import { providerSupportsPerTaskStop, stopModeClearsQueue } from "../../../shared/chatStopModes";
 import {
@@ -341,6 +341,8 @@ import {
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { ChatMachineWakeBanner, ChatMachineWakeProvider } from "./useChatMachineWake";
 import { ChatSlowLinkChip } from "./ChatSlowLinkChip";
+import { ClaudePluginErrorsChip } from "./ClaudePluginErrorsChip";
+import { PendingSettingsChips } from "./PendingSettingsChips";
 import { ChatBackgroundSetupChip } from "./ChatBackgroundSetupChip";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
 import { settingsCardSelector, showSpotlight } from "../onboarding/spotlight/spotlight";
@@ -432,13 +434,6 @@ import { ChatStatusGlyph } from "./chatStatusVisuals";
 import { chatToolTypeForProvider, isChatToolType, primarySessionLabel } from "../../lib/sessions";
 import { ToolLogo } from "../terminals/ToolLogos";
 import { ProviderLogo } from "../shared/ProviderLogos";
-import {
-  pendingSettingsAfterBackgroundLabel,
-  pendingSettingsAfterBackgroundShortLabel,
-  reasoningEffortChangeLabel,
-  reasoningEffortChangeTooltip,
-  settingsHeldBesideEffortChange,
-} from "../../../shared/chatTurnStatus";
 import { Banner, NoticeChip, StatusChip, StatusStrip, noticeKindModel } from "../ui/notice";
 import { LaneShareHeaderButton } from "../laneShare/LaneShareHeaderButton";
 import { LaneShareOwnerMoveCard } from "../laneShare/LaneShareOwnerMove";
@@ -513,6 +508,7 @@ import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } fr
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { PendingInputStack } from "./PendingInputStack";
 import {
   findUserMessageForTurn,
   parentUserMessageAt,
@@ -9138,9 +9134,14 @@ function AgentChatPaneContent({
   // above-composer slot and leave the composer live. The partition is
   // `blocking === false` rather than "is it steering", because the placement
   // follows from the card not gating sends, not from which provider raised it.
-  const steeringPendingInput = selectedPendingInputs.find((entry) =>
-    isNonBlockingPendingRequest(entry.request),
-  ) ?? null;
+  const nonBlockingPendingInputs = useMemo(
+    () => selectedPendingInputs.filter((entry) => isNonBlockingPendingRequest(entry.request)),
+    [selectedPendingInputs],
+  );
+  const [focusedSteeringItemId, setFocusedSteeringItemId] = useState<string | null>(null);
+  const steeringPendingInput = nonBlockingPendingInputs.find((entry) => entry.itemId === focusedSteeringItemId)
+    ?? nonBlockingPendingInputs[0]
+    ?? null;
   const steeringNativeCard = readNativeInputCard(steeringPendingInput?.request);
   const blockingPendingInputs = useMemo(
     () => selectedPendingInputs.filter((entry) => !isNonBlockingPendingRequest(entry.request)),
@@ -14999,6 +15000,7 @@ function AgentChatPaneContent({
           summaryPatch.subagentTakeoverPromptShownAt = meta.subagentTakeoverPromptShownAt;
         }
         if (meta.remoteWork !== undefined) summaryPatch.remoteWork = meta.remoteWork;
+        if (meta.claudePluginErrors !== undefined) summaryPatch.claudePluginErrors = meta.claudePluginErrors;
         // Kept even when empty: a summary with no `toolUse` is an older brain's (`sessionToolUseOf`).
         if (meta.toolUse !== undefined) summaryPatch.toolUse = meta.toolUse;
         // The chat's model, preset or effort changed (here, the CLI, an
@@ -15032,6 +15034,7 @@ function AgentChatPaneContent({
           && key !== "fallbackChainState"
           && key !== "remoteWork"
           && key !== "toolUse"
+          && key !== "claudePluginErrors"
           && key !== "provider"
           && key !== "model"
           && key !== "modelId"
@@ -28613,38 +28616,12 @@ function AgentChatPaneContent({
       {...(fallbackChainAvailable && !renderedFallbackChain?.steps.length ? { onAddBackup: openFallbackEditor } : {})}
     />
   ) : null;
-  // A fast-mode change the host holds until the chat's background work ends
-  // (applying it restarts the agent process, which would stop that work), and
-  // an effort the running work has not taken yet ("High now · Medium next
-  // turn"). Both read off the session summary and clear when the change applies.
-  const reasoningEffortChange = renderedSession?.reasoningEffortChange ?? null;
-  const pendingSettingsAfterBackground = settingsHeldBesideEffortChange(
-    renderedSession?.pendingSettingsAfterBackground,
-    reasoningEffortChange,
-  );
-  const reasoningEffortChangeModelId = renderedSession?.modelId ?? renderedSession?.model ?? null;
-  const pendingSettingsChip = composerSessionId && (pendingSettingsAfterBackground.length || reasoningEffortChange) ? (
-    <>
-      {reasoningEffortChange ? (
-        <StatusChip
-          tone="neutral"
-          icon={<ClockCountdown size={10} weight="bold" />}
-          label={reasoningEffortChangeLabel(reasoningEffortChange, reasoningEffortChangeModelId)}
-          tooltip={reasoningEffortChangeTooltip(reasoningEffortChange, reasoningEffortChangeModelId)}
-          testId="chat-effort-change-chip"
-        />
-      ) : null}
-      {pendingSettingsAfterBackground.length ? (
-        <StatusChip
-          tone="neutral"
-          icon={<ClockCountdown size={10} weight="bold" />}
-          label={pendingSettingsAfterBackgroundShortLabel(pendingSettingsAfterBackground)}
-          tooltip={`The ${pendingSettingsAfterBackgroundLabel(pendingSettingsAfterBackground)} finishes. Applying it now would restart the agent and stop that work.`}
-          testId="chat-pending-settings-chip"
-        />
-      ) : null}
-    </>
-  ) : null;
+  const pendingSettingsChip = composerSessionId && renderedSession?.sessionId === composerSessionId
+    ? <PendingSettingsChips session={renderedSession} />
+    : null;
+  const pluginErrorsChip = composerSessionId && renderedSession?.provider === "claude" && renderedSession.claudePluginErrors?.length && !parallelChatMode
+    ? <ClaudePluginErrorsChip errors={renderedSession.claudePluginErrors} runtimePin={renderedChatRuntimePin} />
+    : null;
   // The brain refuses every send while the chat waits on its recovery card
   // (`assertContinuityDispatchAllowed`), so Send is off and says where to go
   // instead of failing after the press. Read off the session summary.
@@ -28669,6 +28646,7 @@ function AgentChatPaneContent({
       icon={<ArrowBendUpRight size={10} weight="bold" />}
       label="Reconnects on send"
       tooltip={`Sending a message reconnects ${assistantLabel} in this chat.`}
+      hide={{ id: "reconnects", content: continuityRecovery?.at ?? "" }}
     />
   ) : continuityRecoverySendBlockReason ? (
     <StatusChip
@@ -29553,7 +29531,7 @@ function AgentChatPaneContent({
         layoutVariant === "grid-tile" ? "w-full" : "mx-auto w-full max-w-[var(--chat-column,52rem)]",
       )}
     >
-      <StatusStrip className="min-w-0 flex-1">
+      <StatusStrip className="min-w-0 flex-1" chatId={composerSessionId}>
         {continuityRecoveryChip}
         {lifecyclePill}
         {usageLimitChip}
@@ -29562,6 +29540,7 @@ function AgentChatPaneContent({
         <LaneBranchComposerChip laneId={composerDriftLaneId} />
         {compactFirstChip}
         {mcpRefreshChip}
+        {pluginErrorsChip}
         {pendingSettingsChip}
         {sessionDelta ? (
           <StatusChip
@@ -29574,6 +29553,8 @@ function AgentChatPaneContent({
               </span>
             )}
             tooltip="Lines changed since this chat started"
+            // One counter, hidden for this chat: it moves with every edit.
+            hide={{ id: "session-delta", content: "" }}
             testId="chat-session-delta-chip"
           />
         ) : null}
@@ -29756,6 +29737,8 @@ function AgentChatPaneContent({
           // Opaque: it can float over transcript text (ChatSurfaceShell `overlayFooter`).
           className="mx-auto w-full max-w-[var(--chat-column,52rem)] bg-[color:var(--chat-canvas-bg)]"
         >
+          {/* Two helpers can ask at once; it draws nothing for one card. */}
+          <PendingInputStack entries={nonBlockingPendingInputs} activeItemId={steeringPendingInput.itemId} onSelect={setFocusedSteeringItemId} />
           {steeringNativeCard?.kind === "apple-plan" ? (
             <ApplePlanComposer
               key={`${composerSessionId}:${steeringPendingInput.itemId}`}

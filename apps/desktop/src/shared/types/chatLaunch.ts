@@ -4,6 +4,7 @@ import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
+import type { SessionLeadConfig } from "../lead";
 import type { SessionWorkGroup } from "../workGroups";
 import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
@@ -311,6 +312,8 @@ export type ChatLaunchSnapshot = {
   modelId: string | null;
   /** Workstream Group assigned to this launch's chat, so its booting row renders in the right group immediately. */
   workGroup?: SessionWorkGroup | null;
+  /** The Lead role this launch's chat starts with, so its row is on the Leads shelf however long setup takes. Absent on a launch from an older brain. */
+  lead?: SessionLeadConfig | null;
   /**
    * The chat that started this launch and the kind of that link, as the new
    * chat will carry them, so its row sits under its Lead from the first frame.

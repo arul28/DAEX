@@ -510,9 +510,17 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - **Proof in a saved chat** (`cloudProofSave.ts`): cited pictures go as WebP
   (<=2,000 px), videos as one still; at most 40 a save. Stored beside the chat
   (`/cloud/chats/:machine/:chat/proof/:artifact`), pictures only, <=3 MB, 60 per
-  chat. A picture quoted from another chat is read from that chat's copy
+  chat. What the chat posted to a pull request goes too, at most 20 of those 60
+  (`publishedArtifactIdsByChat`), after the chat's next saved part. A picture
+  quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
+- **A helper's proof in a Lead's answer** (`renderer/state/savedChatHelpers.ts`;
+  Swift `AccountCloudStore.helperSavedProof`): when the chat's saved copy and its
+  own machine have no such proof, the client finds the chat's helpers in the
+  account's saved chats by `parentChatId`, at any depth, and asks at most 12 of
+  their copies. Account reads only: no computer wakes, and it works for a Lead on
+  the person's own computer.
 - **Subagents of a saved chat** (`spawnKind: "native_subagent"`, id
   `<chat>:sub:<agent>`): each transcript is a row of its own under its chat, read
   only by the chat's subagent view. Every list, count and restore of chats skips
@@ -845,6 +853,20 @@ anyway** (desktop and web, never the email) is one confirm, then
 and its chats stay, and nothing is checked, saved, pushed or woken. A held
 computer with no lane gets a plain delete that keeps its saved chats (the
 server refuses `keepLane` there with `no_lane`).
+
+**A borrowed computer** is named by the chat that borrowed it in every cleanup
+email: `The DAEX Cloud Mac used by "Fix the login"`. The server has the title
+only of a chat it saved; for a chat on the person's own machine the email says
+"a chat in acme/web". A title is read for the email and never stored with the
+notice (`borrowingChatTitle`, `runnerComputers.ts`); a plan cleanup's entry
+carries `runnerChatId`. A sleep the server makes leaves no backup report, so
+such a computer can be held as never saved: a lane's computer then waits for
+its next rest with no email, a borrowed one emails its person once.
+
+**A delete on its way** (`idle_deleting_at`, 20 minutes) stops every other
+cleanup of that computer: the idle cleanup, a cheaper plan's pick, the end of an
+automation's run and a project's delete (which waits as `pending`). A provider's
+404 means deleted already, never "kept": the minute cron closes the row.
 
 ### Lane backups at rest
 
@@ -1820,9 +1842,9 @@ the only caller of `inference.trygravity.ai`.
 - **Attachments**: all three models read images and PDFs through Gravity
   (checked live on 2026-12-10, 1214 on 2026-12-15). Audio fails on GLM and 1017 in every format (502, or
   ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
-  not (502); OpenCode drops every video and audio file part anyway, so both go
-  to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
-  `OPENCODE_DROPS_MEDIA`). OpenCode sends every earlier attachment again with
+  not (502); DAEX passes no video file part to OpenCode, and these models list no
+  audio, so both go to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
+  `openCodeMediaFiles`). OpenCode sends every earlier attachment again with
   each call: a call past Gravity's 8 MiB loses its oldest attachments first,
   each as a short note (`fitAttachments`); text alone past it is
   `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
@@ -2329,7 +2351,8 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`WhereScope`), and the push relay sends its value only to those. Off on one
   computer removes that computer's copy, after the account has the newest one,
   and frees the renewal for another computer. It never runs the logout of a
-  copied provider; only "Sign out everywhere" ends a login. A login that is
+  copied provider; only "Sign out everywhere" ends a login (Codex at OpenAI,
+  OpenCode at opencode.ai; the answer says when it could not). A login that is
   never copied (Copilot's own, Muse's, one in the OS keyring) signs out on its
   own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a working
   login aside and puts it back when the new sign-in does not finish

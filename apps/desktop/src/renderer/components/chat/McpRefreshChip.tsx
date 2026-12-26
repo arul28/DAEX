@@ -8,7 +8,8 @@ import { showToast } from "../app/toast/toastStore";
 import { captureError } from "../../../shared/sentry/capture";
 import { restartAgentSession } from "../terminals/sessionLifecycleActions";
 import { useMcpSignIn } from "../settings/mcp/mcpSignIn";
-import { StatusChip } from "../ui/notice/StatusChip";
+import { StatusChip, useChipHideReset } from "../ui/notice/StatusChip";
+import { chipHideKey, useBannerDismissals } from "../../lib/bannerDismiss";
 import { withChatPin } from "./chatMachinePin";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 
@@ -30,6 +31,9 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
  * away by the server (a tool call that came back 401). The agent's own advice
  * would be `/mcp`, which signs in for one CLI only; this runs DAEX's sign-in
  * on this computer, for every agent, and the chat then picks the token up.
+ *
+ * Hiding the first is for this chat. Hiding the second is for the server, in
+ * every chat, until it is signed in and needs a sign-in again (`signInKeys`).
  */
 export function McpRefreshChip({
   sessionId,
@@ -43,8 +47,10 @@ export function McpRefreshChip({
   turnActive: boolean;
   pendingInputItemId: string | null;
 }) {
-  const [status, setStatus] = React.useState<ChatMcpChanges>(NO_CHANGES);
-  const [needsSignIn, setNeedsSignIn] = React.useState<string[]>([]);
+  // The last answer, and the chat it is about: null until that chat's machine answers.
+  const [answer, setAnswer] = React.useState<{ sessionId: string; changes: ChatMcpChanges; needsSignIn: string[]; signInKeys: Record<string, string> } | null>(null);
+  const status = answer?.sessionId === sessionId ? answer : null;
+  const hidden = useBannerDismissals();
   const { signingIn, signIn } = useMcpSignIn({
     signedIn: "This chat picks it up with your next message. New chats get it too, with every provider.",
   });
@@ -62,15 +68,13 @@ export function McpRefreshChip({
   React.useEffect(() => {
     const read = window.ade?.mcpRegistry?.chatStatus;
     if (typeof read !== "function" || !isAdeAvailable(read)) {
-      setStatus(NO_CHANGES);
-      setNeedsSignIn([]);
+      setAnswer(null);
       return undefined;
     }
     // The chat's machine is not known yet: there is nothing to compare, and
     // the effect runs again when the pin arrives.
     if (!pinRef.current) {
-      setStatus(NO_CHANGES);
-      setNeedsSignIn([]);
+      setAnswer(null);
       return undefined;
     }
     let active = true;
@@ -79,31 +83,36 @@ export function McpRefreshChip({
         if (!active) return;
         const missing = Array.isArray(next?.missing) ? next.missing : [];
         const changed = Array.isArray(next?.changed) ? next.changed : [];
-        setStatus({
-          added: missing.filter((name) => !changed.includes(name)),
-          changed,
-          removed: Array.isArray(next?.removed) ? next.removed : [],
+        setAnswer({
+          sessionId,
+          changes: {
+            added: missing.filter((name) => !changed.includes(name)),
+            changed,
+            removed: Array.isArray(next?.removed) ? next.removed : [],
+          },
+          needsSignIn: Array.isArray(next?.needsSignIn) ? next.needsSignIn.filter((name) => typeof name === "string") : [],
+          signInKeys: next?.signInKeys ?? {},
         });
-        setNeedsSignIn(Array.isArray(next?.needsSignIn) ? next.needsSignIn.filter((name) => typeof name === "string") : []);
       })
       .catch((error: unknown) => {
         // No chip is the safe fallback; report why the read failed.
         captureError(error, { fingerprint: ["mcp_refresh_chip", "chat_status_read"] });
-        if (active) {
-          setStatus(NO_CHANGES);
-          setNeedsSignIn([]);
-        }
+        if (active) setAnswer(null);
       });
     return () => { active = false; };
     // A rebuilt pin with the same key is the same machine.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, runtimePin?.key, turnActive, pendingInputItemId, settingsTick]);
 
-  const { added, changed, removed } = status;
+  const { added, changed, removed } = status?.changes ?? NO_CHANGES;
+  useChipHideReset("mcp-refresh", status != null && !added.length && !changed.length && !removed.length);
+  const signInHide = (name: string) => [chipHideKey("mcp-sign-in", name), status?.signInKeys[name] ?? ""] as const;
+  const needsSignIn = (status?.needsSignIn ?? []).filter((name) => !hidden.isDismissed(...signInHide(name)));
   const signInChip = needsSignIn.length ? (
     <McpSignInChip
       names={needsSignIn}
       signingIn={signingIn}
+      onHide={(name) => hidden.dismiss(...signInHide(name))}
       onSignIn={(name) => {
         void readRegistryServer(name).then(async (server) => {
           if (server) await signIn(server);
@@ -125,7 +134,7 @@ export function McpRefreshChip({
     <StatusChip
       tone="accent"
       icon={<Plugs size={10} weight="bold" />}
-      label={chipLabel(status)}
+      label={chipLabel({ added, changed, removed })}
       actions={[{
         label: "Refresh chat",
         // A restart mid-turn would cut the agent off; it waits for the turn.
@@ -141,6 +150,7 @@ export function McpRefreshChip({
         },
       }]}
       help={`${help}${turnActive ? "; you can refresh when this turn ends" : ""}.`}
+      hide={{ id: "mcp-refresh", content: JSON.stringify([added, changed, removed]) }}
       testId="chat-mcp-refresh-chip"
     />
     </>
@@ -148,10 +158,11 @@ export function McpRefreshChip({
 }
 
 /** "<server> needs sign-in · Sign in": one chip, for the first server that needs one. */
-function McpSignInChip({ names, signingIn, onSignIn }: {
+function McpSignInChip({ names, signingIn, onSignIn, onHide }: {
   names: string[];
   signingIn: string | null;
   onSignIn: (name: string) => void;
+  onHide: (name: string) => void;
 }) {
   const name = names[0]!;
   const canSignIn = isAdeAvailable(window.ade?.mcpRegistry?.signIn);
@@ -160,7 +171,13 @@ function McpSignInChip({ names, signingIn, onSignIn }: {
     <StatusChip
       tone="warning"
       icon={<Key size={10} weight="bold" />}
-      label={`${name} needs sign-in${others}`}
+      label={(
+        <>
+          {/* A long name is cut, so the X stays in the chip. */}
+          <span className="inline-block max-w-[18ch] truncate align-bottom" title={name}>{name}</span>
+          {` needs sign-in${others}`}
+        </>
+      )}
       actions={canSignIn ? [{
         label: signingIn === name ? "Waiting for browser…" : "Sign in",
         disabled: signingIn != null,
@@ -170,6 +187,8 @@ function McpSignInChip({ names, signingIn, onSignIn }: {
       help={canSignIn
         ? "Signs in once in your browser, for every agent on every computer. This chat picks it up with your next message."
         : "Sign in to it from Settings › Integrations in the desktop app."}
+      onDismiss={() => onHide(name)}
+      hideTooltip="Hide. Sign in later in Settings"
       testId="chat-mcp-sign-in-chip"
       dataAttributes={{ "data-mcp-server": name }}
     />

@@ -13,6 +13,17 @@ export function isPendingInputRequestEnvelope(
 }
 
 /**
+ * A card that stays open after the turn that raised it completes: an Apple
+ * plan card (`daex apple plan --ask`, "Where should iPhone work run?") or a
+ * scout's "Buy this?" card waits for the person while the agent ends its turn,
+ * and the person's answer arrives as a message that wakes it.
+ */
+export function pendingInputRequestOutlivesItsTurn(request: PendingInputRequest | null | undefined): boolean {
+  const card = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
+  return Boolean(card && typeof card === "object") || request?.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true;
+}
+
+/**
  * True when a pending-input request intentionally outlives a later parent turn
  * start: non-blocking cards (Codex steering / async questions), subagent cards
  * (both scout-mirrored child cards, which use `turnId: null`, and background

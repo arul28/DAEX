@@ -182,8 +182,12 @@ export function subscribeSavedChatLocations(listener: () => void): () => void {
   return () => locationListeners.delete(listener);
 }
 
-export function replaceSavedChatLocations(next: Array<{ pinKey: string; location: SavedChatLocation }>): void {
-  locations.clear();
+/** `keep`: which locations stay that `next` does not name, after a read that got only a part of the list. */
+export function replaceSavedChatLocations(next: Array<{ pinKey: string; location: SavedChatLocation }>, keep?: (location: SavedChatLocation) => boolean): void {
+  const named = new Set(next.map(({ location }) => location.chatId));
+  for (const [key, location] of locations) {
+    if (named.has(location.chatId) || !keep?.(location)) locations.delete(key);
+  }
   for (const { pinKey, location } of next) {
     locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
   }

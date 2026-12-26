@@ -31,6 +31,9 @@ export class CloudProviderError extends Error {
   }
 }
 
+/** The provider has no such computer: it is deleted already. */
+export const isGoneError = (error: unknown): boolean => error instanceof CloudProviderError && error.status === 404;
+
 export const TRY_AGAIN_CODE = "try_again";
 
 const BUSY_CHANGING_STATE = "The computer is busy changing state. Try again in a moment.";

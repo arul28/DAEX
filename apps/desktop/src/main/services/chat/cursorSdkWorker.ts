@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type * as CursorSdkModuleTypes from "@cursor/sdk";
-import type { AgentOptions, McpElicitationRequest, McpElicitationResponse, ModelSelection, SDKConnectionState, SDKModel, SendOptions } from "@cursor/sdk";
+import type { AgentOptions, McpElicitationRequest, McpElicitationResponse, ModelSelection, SDKConnectionState, SDKModel, SendOptions, ToolApprovalContext, ToolApprovalDecision, ToolApprovalRequest } from "@cursor/sdk";
 import type {
   CursorSdkAgentMode,
   CursorSdkCloudArtifactDescriptor,
@@ -116,6 +116,8 @@ let hookServer: net.Server | null = null;
 const hookWaiters = new Map<string, (decision: CursorSdkHookDecision) => void>();
 /** MCP link requests waiting on DAEX's card, by the id sent with `mcp_elicitation_request`. */
 const mcpElicitationWaiters = new Map<string, (action: CursorSdkMcpElicitationAction) => void>();
+/** Cursor's own questions waiting on DAEX's card, by the id sent with `tool_approval_request`. */
+const toolApprovalWaiters = new Map<string, (decision: ToolApprovalDecision) => void>();
 const cloudRuns = new Map<string, { run: SdkRun; agentId: string }>();
 let cloudModelsCache: { at: number; keyHash: string; models: SDKModel[] } | null = null;
 const CLOUD_MODEL_VALIDATION_TTL_MS = 120_000;
@@ -576,6 +578,9 @@ function buildLocalAgentOptions(init: CursorSdkWorkerInit): AgentOptionsWithAdeM
       // Not saved by the SDK; this builder serves create and resume alike.
       onConnectionStateChange: postConnectionState,
       onMcpElicitation: requestMcpElicitation,
+      // Agent mode only. Without Auto-review the SDK reads a handler as "ask
+      // about every call", so Full access would ask about everything.
+      ...(local.autoReview ? { onToolApproval: requestToolApproval } : {}),
     },
     // No `mcpServers` here: they go with each send (`sendWithInlineMcpServers`).
     // Cursor checks an agent's own servers against the team MCP policy on every
@@ -830,14 +835,43 @@ function requestMcpElicitation(request: McpElicitationRequest): Promise<McpElici
 }
 
 /**
- * Cancel every open MCP link request: the run was cancelled or ended, or the
- * worker is going away. The SDK gets `cancel`, and DAEX retires each card.
+ * `local.onToolApproval`: Cursor's own check (Auto-review,
+ * team and project rules, protected files) stopped a call that DAEX's hook had
+ * allowed, and asks a person. DAEX shows its approval card and waits.
  */
-function abandonMcpElicitations(): void {
+function requestToolApproval(request: ToolApprovalRequest, { signal }: ToolApprovalContext): Promise<ToolApprovalDecision> {
+  const id = randomUUID();
+  return new Promise((resolve) => {
+    const onAbort = () => abandonToolApproval(id);
+    toolApprovalWaiters.set(id, (decision) => {
+      toolApprovalWaiters.delete(id);
+      signal.removeEventListener("abort", onAbort);
+      resolve(decision);
+    });
+    post({ type: "tool_approval_request", requestId: id, request: { ...request, id } });
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+}
+
+function abandonToolApproval(id: string): void {
+  const resolve = toolApprovalWaiters.get(id);
+  if (!resolve) return;
+  resolve({ kind: "rejected", reason: "The run ended before anyone answered." });
+  post({ type: "tool_approval_abandoned", requestId: id });
+}
+
+/**
+ * Close every open question of the SDK: the run was cancelled or ended, or the
+ * worker is going away. The SDK gets its answer (`cancel`, or a rejection for a
+ * tool approval), and DAEX retires each card.
+ */
+function abandonOpenQuestions(): void {
   for (const [id, resolve] of [...mcpElicitationWaiters]) {
     resolve("cancel");
     post({ type: "mcp_elicitation_abandoned", requestId: id });
   }
+  for (const id of [...toolApprovalWaiters.keys()]) abandonToolApproval(id);
 }
 
 function normalizeCursorModelParams(params: CursorSdkModelParameterValue[] | undefined): CursorSdkModelParameterValue[] | undefined {
@@ -1162,9 +1196,9 @@ async function runLocalPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
     try {
       waited = await run.wait();
     } finally {
-      // The run is over (or `wait()` failed): a link request it left open has no
-      // tool call to retry.
-      abandonMcpElicitations();
+      // The run is over (or `wait()` failed): a question it left open has no
+      // tool call to answer.
+      abandonOpenQuestions();
     }
     const settled: SdkRunResult = cursorSdkResultWithStreamFailure(waited, streamErrorDetail, "local");
     // `wait()` can settle after a last delta the stream no longer carried.
@@ -1291,7 +1325,7 @@ async function cancelRun(): Promise<void> {
     resolve(denyCursorHook("Run cancelled."));
   }
   hookWaiters.clear();
-  abandonMcpElicitations();
+  abandonOpenQuestions();
   if (localRunStarting) cancelBeforeRunStart = true;
   await currentRun?.cancel();
 }
@@ -1395,7 +1429,7 @@ async function dispose(): Promise<void> {
     resolve(denyCursorHook("Cursor SDK worker disposed before tool approval completed."));
   }
   hookWaiters.clear();
-  abandonMcpElicitations();
+  abandonOpenQuestions();
   try {
     await currentRun?.cancel();
   } catch {
@@ -1868,6 +1902,9 @@ async function dispatch(req: CursorSdkWorkerRequest): Promise<unknown> {
       );
       return {};
     }
+    case "tool_approval_response":
+      toolApprovalWaiters.get(req.requestId)?.(req.payload);
+      return {};
     default: {
       const _exhaustive: never = req;
       throw new Error(`Unsupported Cursor SDK worker request ${(_exhaustive as { type: string }).type}`);
@@ -1924,7 +1961,7 @@ function handleUnhandledWorkerError(error: unknown, origin: "unhandledRejection"
     });
     const activeRequest = Array.from(activeRequests.entries())
       .reverse()
-      .find(([, type]) => type !== "hook_response" && type !== "mcp_elicitation_response" && type !== "dispose");
+      .find(([, type]) => type !== "hook_response" && type !== "mcp_elicitation_response" && type !== "tool_approval_response" && type !== "dispose");
     if (activeRequest) {
       reportRequestFailure(activeRequest[0], error);
     }
@@ -1937,7 +1974,7 @@ process.on("message", (raw: unknown) => {
   const req = raw as CursorSdkWorkerRequest;
   if (!req || typeof req !== "object" || !("type" in req)) return;
   void (async () => {
-    if (req.type === "hook_response" || req.type === "mcp_elicitation_response") {
+    if (req.type === "hook_response" || req.type === "mcp_elicitation_response" || req.type === "tool_approval_response") {
       await dispatch(req);
       return;
     }

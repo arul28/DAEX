@@ -115,14 +115,15 @@ export function spawnReportingTakenOver(
 }
 
 /**
- * What a list row says about that takeover. Only a peer carries it, and always
- * with a value: a row without one comes from an older host, which can't say
- * whether a person took the chat out.
+ * What a list row says about that takeover. Only a peer carries it. A row
+ * without a value comes from an older host, or from a chat restored from one's
+ * copy (`takeoverUnknown`): nobody can say whether a person took it out.
  */
 export function spawnTakeoverMark(
-  session: Parameters<typeof spawnReportingTakenOver>[0],
+  session: Parameters<typeof spawnReportingTakenOver>[0] & { takeoverUnknown?: boolean },
 ): Pick<TerminalSessionSummary, "reportingTakenOver"> {
-  return session.spawnKind === "peer" ? { reportingTakenOver: spawnReportingTakenOver(session) } : {};
+  if (session.spawnKind !== "peer" || (session.takeoverUnknown && session.reportingTakenOver == null)) return {};
+  return { reportingTakenOver: spawnReportingTakenOver(session) };
 }
 
 /**

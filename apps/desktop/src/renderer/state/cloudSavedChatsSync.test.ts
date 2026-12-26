@@ -369,6 +369,59 @@ describe("a computer that wakes", () => {
   });
 });
 
+describe("a saved chats read that gets only a part", () => {
+  it("removes no row of its project, keeps what an older server leaves out, and lets a whole read or a delete remove", async () => {
+    const row = (chatId: string, more: Record<string, unknown> = {}) => ({
+      machineKey: "key-asleep", chatId, instanceId: null, lastSeq: 1, updatedAt: 1, title: "Chat", laneId: "lane-1", laneName: "Lane One",
+      status: null, toolType: "claude-chat", provider: null, model: null, projectKey: "repo-key", projectId: "proj", projectRoot: "/repo",
+      lastActivityAt: "2026-07-02T00:00:00.000Z", ...more,
+    });
+    const peer = { parentChatId: "lead", spawnKind: "peer" };
+    let pages: Array<ReturnType<typeof row>[] | null> = [];
+    window.ade.cloud!.savedChats!.list = (async ({ cursor }: { cursor?: string | null }) => {
+      const at = cursor ? Number(cursor) : 0;
+      if (!pages[at]) throw new Error("busy");
+      return { chats: pages[at], nextCursor: at + 1 < pages.length ? String(at + 1) : null };
+    }) as never;
+    const read = (state: string, projectKey = "repo-key") => refreshCloudSavedChats({
+      projectKey,
+      isActive: () => true,
+      connections: [{
+        target: { id: "target-asleep", name: "Computer", hostname: null, pairedMachine: { machineKey: "key-asleep" } },
+        state,
+        projects: [{ projectId: "proj", rootPath: "/repo", displayName: "repo" }],
+      }] as never,
+    });
+    const sessions = () => useAppStore.getState().crossMachineLanesByMachineId["target-asleep"]?.sessions ?? [];
+    const listed = () => sessions().map((session) => session.id).sort();
+
+    pages = [[row("child", { ...peer, startedAt: "2026-07-01T00:00:00.000Z", reportingTakenOver: false })], [row("lead"), row("old")]];
+    await read("disconnected");
+    expect(listed()).toEqual(["child", "lead", "old"]);
+
+    // Asleep, then awake with its own list still on the way: the page with the Lead fails both times.
+    // The page that came is from an older server: no start, and no word on who took the peer over.
+    pages = [[row("child", peer)], null];
+    await read("disconnected");
+    useAppStore.getState().setCrossMachineMachinesOnline(["target-asleep"]);
+    await read("connected");
+    expect(listed()).toEqual(["child", "lead", "old"]);
+    expect(sessions().find((session) => session.id === "child")).toMatchObject({ startedAt: "2026-07-01T00:00:00.000Z", reportingTakenOver: false });
+    expect(savedChatLocationForSession("lead")?.machineKey).toBe("key-asleep");
+
+    // Deleted here: gone at once, also from a part. Another project's part keeps none of these.
+    noteCloudSavedChatsDeleted({ chatIds: ["old"] });
+    await read("connected");
+    expect(listed()).toEqual(["child", "lead"]);
+    pages = [[row("child", peer)]];
+    await read("connected");
+    expect(listed()).toEqual(["child"]);
+    pages = [[row("elsewhere", { projectKey: "other-key" })], null];
+    await read("connected", "other-key");
+    expect(listed()).not.toContain("child");
+  });
+});
+
 describe("a lane deleted while a saved chats read is out", () => {
   const MACHINE_ID = `${SAVED_CHATS_MACHINE_PREFIX}key-gone`;
   const chat = (chatId: string, laneId: string) => ({

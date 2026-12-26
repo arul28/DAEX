@@ -13,20 +13,23 @@ export function toolSessionAllowLabel(toolName: string | null | undefined, isShe
 
 /**
  * What DAEX remembers when an ACP agent offers only a one-time allow
- * (Antigravity), carried as `providerMetadata.sessionGrant`. The host sets it
- * (`acpSessionGrantFor`), so the card names exactly what the grant covers.
+ * (Antigravity, and Devin for its `computer` tool), carried as
+ * `providerMetadata.sessionGrant`. The host sets it (`acpSessionGrantFor`), so
+ * the card names exactly what the grant covers.
  */
 export type AcpSessionGrantScope =
   | { kind: "command" }
   /** Every file the call changes. */
   | { kind: "files"; files: string[] }
-  | { kind: "tool"; tool: string };
+  | { kind: "tool"; tool: string }
+  /** Every use of the agent's tool that controls the screen, mouse and keyboard. */
+  | { kind: "computer" };
 
 export function readAcpSessionGrantScope(meta: Record<string, unknown> | null | undefined): AcpSessionGrantScope | null {
   const grant = meta?.sessionGrant;
   if (!grant || typeof grant !== "object") return null;
   const { kind, files, tool } = grant as { kind?: unknown; files?: unknown; tool?: unknown };
-  if (kind === "command") return { kind };
+  if (kind === "command" || kind === "computer") return { kind };
   if (kind === "files" && Array.isArray(files) && files.length && files.every((file): file is string => typeof file === "string")) {
     return { kind, files };
   }
@@ -63,6 +66,8 @@ export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "sour
       return text(meta.command) ? toolSessionAllowLabel(null, true) : null;
     case "acp": {
       const grant = readAcpSessionGrantScope(meta);
+      // The card's title already says what the answer is about.
+      if (grant?.kind === "computer") return "Allow for this chat";
       if (grant?.kind !== "files") return grant ? toolSessionAllowLabel(grant.kind === "tool" ? grant.tool : null, grant.kind === "command") : null;
       return `Allow changes to ${grant.files.length === 1 ? "this file" : `these ${grant.files.length} files`} for this chat`;
     }

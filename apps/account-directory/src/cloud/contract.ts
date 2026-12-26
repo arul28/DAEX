@@ -1087,6 +1087,8 @@ export type CloudIdleCleanupEntry = {
   timersDontCount?: boolean;
   /** A scout's own computer: it holds no lane, and its memory, skills and routines stay in the account. */
   scout?: { name: string | null };
+  /** A borrowed computer, as a sentence names it: "the DAEX Cloud Mac used by \"Fix the login\"". Older servers leave it out. */
+  borrowed?: string | null;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -1792,9 +1794,9 @@ export type CloudPlanCleanupDone = {
   at: number;
   planId: CloudPlanId;
   /** Freed: `pushed` (the name older apps read) is true when each lane's work was saved first. `laneKept` when the lane stays without a computer. */
-  freed: Array<{ name: string; branch: string | null; laneKept: boolean; pushed?: boolean }>;
+  freed: Array<{ name: string; branch: string | null; laneKept: boolean; pushed?: boolean; /** The chat that borrowed it, and its repository. */ runnerChatId?: string; runnerProjectOrigin?: string }>;
   /** Kept because its lanes' work couldn't all be saved; it stays until the person deletes it or picks again. */
-  kept: Array<{ name: string; reason: string }>;
+  kept: Array<{ name: string; reason: string; runnerChatId?: string; runnerProjectOrigin?: string }>;
 };
 
 /** `over_plan_disk` came from older servers only. At `out_of_hours` a Small computer's timed wake-ups stay (except on an account with no free plan). */
@@ -2020,11 +2022,13 @@ export type CloudIdleHeldWords = {
  * chats; it saves and pushes nothing.
  */
 export function idleHeldWords(
-  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
+  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "borrowed" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & {
+    held: NonNullable<CloudIdleCleanupEntry["held"]>;
+  },
   now: number,
 ): CloudIdleHeldWords {
   const laneName = entry.laneName?.trim() || null;
-  const subject = laneName ? `${laneName}'s computer` : entry.name?.trim() || "a computer without a lane";
+  const subject = laneName ? `${laneName}'s computer` : entry.borrowed || entry.name?.trim() || "a computer without a lane";
   const kind = entry.held.kind ?? idleHeldKindOf(entry.held.reason);
   let reason = idleHeldReasonNow(entry.held.reason.trim());
   if (reason.startsWith(CLOUD_BACKUP_NOT_SAVED_SENTENCE) && reason.length > CLOUD_BACKUP_NOT_SAVED_SENTENCE.length) {
