@@ -28,7 +28,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { withoutLeadConfig } from "../../desktop/src/shared/lead";
+import { leadMadeByAgent, withAgentMadeLead } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -5255,23 +5255,43 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   "setFallbackChain",
 ]);
 
-/** Chat create/launch actions whose `lead` config is reserved for the person's own clients, mapped to their arg strippers. */
-const LEAD_CREATE_STRIPPERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
-  createSession: withoutLeadConfig,
-  launchHeadless: withoutLeadConfig,
-  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args),
+/**
+ * Chat create/launch actions that can start a Lead, mapped to the reader that
+ * holds a `lead` not sent by the desktop to an agent's plain one.
+ */
+const LEAD_CREATE_READERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
+  createSession: withAgentMadeLead,
+  launchHeadless: withAgentMadeLead,
+  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withAgentMadeLead(args.create) } : args),
   startLaunch: (args) => {
     const chat = isRecord(args.chat) ? args.chat : null;
     const create = chat && isRecord(chat.create) ? chat.create : null;
-    return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+    return chat && create ? { ...args, chat: { ...chat, create: withAgentMadeLead(create) } } : args;
   },
 };
 
-const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_STRIPPERS));
+const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_READERS));
 
-/** Strips any `lead` field from a Lead-creating chat action's arguments. */
-function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
-  return LEAD_CREATE_CHAT_ACTIONS.has(action) ? LEAD_CREATE_STRIPPERS[action]!(args) : args;
+/**
+ * `session.setLead` from an agent: only its own chat, only to become a Lead.
+ * A chat it starts is made one at the start (`lead` on the create). Changing
+ * or ending any Lead, and drawing its avatar, stay the person's.
+ */
+function agentSetLeadArgs(runtime: AdeRuntime, session: SessionState, args: Record<string, unknown>): Record<string, unknown> {
+  const method = "run_ade_action:session.setLead";
+  const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  const requestedSessionId = asOptionalTrimmedString(args.sessionId) ?? callerChatSessionId;
+  if (!callerChatSessionId || requestedSessionId !== callerChatSessionId) {
+    chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
+  }
+  const lead = args.clearLead === true ? null : leadMadeByAgent(args.lead);
+  if (!lead || runtime.sessionService.get(callerChatSessionId)?.lead) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.policyDenied,
+      lead ? "This chat is already a Lead. Only the user changes its settings." : "Only the user can end a Lead.",
+    );
+  }
+  return { sessionId: callerChatSessionId, lead };
 }
 
 /**
@@ -8377,9 +8397,13 @@ async function runTool(args: {
     let undoBrowserActivityOnFailure: (() => void) | null = null;
     let result: unknown;
     const isUserClient = isUserClientSession(session);
+    // The one user-only action an agent has a narrow form of (`agentSetLeadArgs`).
+    const agentSetsLead = domain === "session" && action === "setLead" && !mayUseUserOnlyActions(session)
+      && Boolean(asOptionalTrimmedString(session.identity.chatSessionId));
     if (
       isUserOnlyAdeAction(domain, action)
       && !mayUseUserOnlyActions(session)
+      && !agentSetsLead
       && !(ADE_MCP_PERSON_SECRET_ACTIONS.has(`${domain}.${action}`) && isVerifiedAdeMcpWriteRun(session, callerCtx))
     ) {
       // Deleting a simulator is the user's call, made from the device picker.
@@ -8901,6 +8925,12 @@ async function runTool(args: {
           { callerIsCtoThread },
         );
       }
+    } else if (agentSetsLead) {
+      scopedObjectArgs = agentSetLeadArgs(
+        runtime,
+        session,
+        requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs),
+      );
     } else if (
       !callerIsCto
       && domain === "session"
@@ -9305,7 +9335,7 @@ async function runTool(args: {
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
       if (nonDesktopLeadCreate) {
-        scopedObjectArgs = stripChatCreateLead(action, scopedObjectArgs);
+        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs);
       }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);

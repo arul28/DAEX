@@ -452,7 +452,7 @@ export function createPrMergeAutoSettlementService(args: {
       if (!state.handledPrIds.includes(pr.id)) continue;
 
       const session = args.sessionService.get(followup.session_id);
-      if (!session || session.archivedAt || session.settledAt || !isChatToolType(session.toolType)) {
+      if (!session || session.archivedAt || session.settledAt || session.lead || !isChatToolType(session.toolType)) {
         if (projectId && args.db.run) {
           try {
             args.db.run(
@@ -552,6 +552,8 @@ export function createPrMergeAutoSettlementService(args: {
 
       const rows = candidateSessionsFor(scope, pr).filter((session) =>
         !session.archivedAt
+        // A Lead stays until the person archives or deletes it. Not a retry: this merge is handled without it.
+        && !session.lead
         && !session.settledAt
         && (isChatToolType(session.toolType) || isTrackedAgentCliToolType(session.toolType)),
       );

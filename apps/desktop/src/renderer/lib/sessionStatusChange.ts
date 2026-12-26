@@ -172,5 +172,9 @@ export function sessionStatusChangeModel(args: {
     },
   ];
 
-  return { options, snoozed, currentLabel };
+  // A Lead stays until the person archives or deletes it: it can't be filed away.
+  const offered = session.lead
+    ? options.filter((option) => option.target !== "done" && option.target !== "snoozed")
+    : options;
+  return { options: offered, snoozed, currentLabel };
 }

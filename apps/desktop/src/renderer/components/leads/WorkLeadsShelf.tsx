@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Alarm, CheckCircle, CircleDashed, Plus, XCircle } from "@phosphor-icons/react";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import { leadNoteAtRest } from "../../../shared/leadRestLine";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
@@ -138,8 +139,8 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
   const statusLine = item.machineName
     ? `${leadPreviewStatusLine(item)} · on ${item.machineName}`
     : leadPreviewStatusLine(item);
-  const note = item.session.statusNote?.trim() || null;
-  const description = note ? `${statusLine} — ${note}` : statusLine;
+  const note = item.isLeadRunning ? item.session.statusNote?.trim() || null : leadNoteAtRest(item.session.statusNote);
+  const description = note && !statusLine.startsWith(note) ? `${statusLine} — ${note}` : statusLine;
 
   return (
     <SmartTooltip

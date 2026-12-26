@@ -613,6 +613,7 @@ import {
 } from "./leadPrompt";
 import {
   isLeadSession,
+  leadMadeByAgent,
   normalizeSessionLeadConfig,
   type LeadChildReportMode,
   type SessionLeadConfig,
@@ -1495,6 +1496,7 @@ import {
   stepCtoQuietTurn,
   type CtoQuietTurnState,
 } from "./ctoQuietTurn";
+import { leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
 import { createCtoReviewTurns, ctoLearnedEvent } from "./ctoLearningLoop";
 import {
   ctoReactableMessage,
@@ -6974,30 +6976,6 @@ type ReconstructionSectionSpan = {
   /** Character offset of the section's first character within the prefix. */
   start: number;
 };
-
-/** What a Lead's background wake turn has done so far, for `daex chat no-reply`. */
-type LeadWakeTurn = {
-  /** The Lead ended this turn with no reply: its later events are internal and its `done` is quiet. */
-  silent: boolean;
-  /** An error or a card already reached the person, so the end is not quiet. */
-  surfaced: boolean;
-  /** An explicit user update reached the person: it shows, and the end still tells them, even when the rest is hidden. */
-  updated?: boolean;
-  /** Characters of normal reply text written in this turn. */
-  replyChars: number;
-};
-
-/** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
-const LEAD_INTERNAL_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
-  "text", "reasoning", "tool_call", "tool_result", "command", "file_change", "web_search",
-]);
-
-function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
-  if (!LEAD_INTERNAL_EVENT_TYPES.has(event.type)) return event;
-  const metadata = (event as { metadata?: AgentChatEventMetadata | null }).metadata;
-  if (metadata?.leadUserUpdate === true || metadata?.leadInternal === true) return event;
-  return { ...event, metadata: { ...(metadata ?? {}), leadInternal: true } } as AgentChatEvent;
-}
 
 /**
  * The epoch directives that live only in memory. Each is re-sent when its key
@@ -33896,18 +33874,10 @@ export function createAgentChatService(args: {
       && !managed.leadTurnPersonWrote
       && getSessionLead(managed.session.id)
     ) {
-      managed.leadWakeTurn = { silent: false, surfaced: false, replyChars: 0 };
+      managed.leadWakeTurn = newLeadWakeTurn();
     }
     const leadWake = managed.leadWakeTurn;
-    if (leadWake) {
-      if (decoratedEvent.type === "error" || decoratedEvent.type === "approval_request" || decoratedEvent.type === "structured_question") {
-        leadWake.surfaced = true;
-        leadWake.silent = false;
-      } else if (decoratedEvent.type === "text" && decoratedEvent.metadata?.leadUserUpdate !== true) {
-        leadWake.replyChars += decoratedEvent.text.trim().length;
-      }
-      if (leadWake.silent) decoratedEvent = asLeadInternalEvent(decoratedEvent);
-    }
+    if (leadWake) decoratedEvent = stepLeadWakeTurn(leadWake, decoratedEvent, managed.session.provider);
     // A child's raw report in a Lead's thread is crew traffic: clients keep it
     // in the Managing pane and out of the conversation.
     if (
@@ -33956,7 +33926,7 @@ export function createAgentChatService(args: {
       // Lead's background wake it ended with no reply, and a subagent chat.
       // Every client reads these off the event itself.
       const leadQuietDone = Boolean(
-        leadWake?.silent
+        leadWakeEndsQuiet(leadWake)
         && decoratedEvent.status === "completed"
         && !hasLivePendingInput(managed)
         && !hasMirroredChildPendingInput(managed)
@@ -34101,7 +34071,7 @@ export function createAgentChatService(args: {
           const opensTurn = !decoratedEvent.steerId
             || (decoratedEvent.deliveryState === "delivered" && !managed.leadTurnPersonWrote && !managed.leadWakeTurn);
           if (opensTurn && getSessionLead(managed.session.id)) {
-            managed.leadWakeTurn = { silent: false, surfaced: false, replyChars: 0 };
+            managed.leadWakeTurn = newLeadWakeTurn();
             managed.leadTurnPersonWrote = false;
           }
         } else if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
@@ -68763,6 +68733,12 @@ export function createAgentChatService(args: {
   } catch (error) {
     logger.warn("agent_chat.lead_avatar_stale_drawings_failed", { error: getErrorMessage(error) });
   }
+  try {
+    const reopened = sessionService.reopenSettledLeads?.((sessionId) => readPersistedState(sessionId) !== null) ?? 0;
+    if (reopened > 0) logger.info("agent_chat.settled_leads_reopened", { count: reopened });
+  } catch (error) {
+    logger.warn("agent_chat.settled_leads_reopen_failed", { error: getErrorMessage(error) });
+  }
 
   const forgetLeadState = (sessionId: string): void => {
     leadAvatars.forget(sessionId);
@@ -68896,7 +68872,8 @@ export function createAgentChatService(args: {
   /**
    * `daex chat no-reply`: a Lead ends a background wake with nothing to tell
    * the person. What it writes from here on is tagged `leadInternal`, and its
-   * `done` is `quiet`, which hides the whole turn by its id. What the turn
+   * `done` is `quiet`, which hides the whole turn by its id. New facts later in
+   * the turn open it again (`stepLeadWakeTurn`). What the turn
    * already wrote is not rewritten: history merges the live ring with the
    * transcript by payload (`envelopeDedupKey`), so a changed copy would show
    * twice. Refused on a turn the person wrote in, and on one that already
@@ -68933,7 +68910,8 @@ export function createAgentChatService(args: {
       };
     }
     wake.silent = true;
-    return { silent: true };
+    const note = leadNoReplyRunningNote(wake);
+    return { silent: true, ...(note ? { note } : {}) };
   };
 
   const postLeadUserUpdate = (args: PostLeadUserUpdateArgs): { ok: boolean } => {
@@ -71569,13 +71547,13 @@ export function createAgentChatService(args: {
     }
     const actor = publicArgs.runtimeActor;
     // A snapshot is written into the account's preset list: an agent's create
-    // runs on the list as it stands. Lead mode is strictly the person's call:
-    // no runtime actor (agent, CTO, or Scout) may start a Lead.
+    // runs on the list as it stands. A chat it starts may be a Lead, without
+    // the drawn look the person pays for.
     if (actor?.kind === "agent") {
       delete publicArgs.presetSnapshot;
     }
-    if (actor) {
-      delete publicArgs.lead;
+    if (actor && publicArgs.lead) {
+      publicArgs.lead = leadMadeByAgent(publicArgs.lead) ?? undefined;
     }
     // A recovery continues an earlier chat; it is not a launch by the actor.
     const agentLaunch = !publicArgs.orchestrationParentSessionId?.trim()
@@ -116312,6 +116290,8 @@ ${schedule.prompt}`
     generateLeadAvatar: leadAvatars.generate,
     postLeadUserUpdate,
     markLeadTurnSilent,
+    /** Children of a Lead still at work, here or on other machines. */
+    countLeadCrewAtWork: countRunningCrew,
     setParent,
     dismissSubagentTakeoverPrompt,
     reconcileThreadPointerFromRedundantSources,

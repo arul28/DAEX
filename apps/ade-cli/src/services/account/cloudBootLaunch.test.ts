@@ -411,7 +411,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit", "on_milestone"]);
   });
 
-  it("strips chat.create.lead in cloudBootLaunch unless request.madeBy.kind is person without a parentGrant", async () => {
+  it("keeps a person's chat.create.lead in cloudBootLaunch, holds an agent's to a plain one and drops any other", async () => {
     const leadConfig = createDefaultLeadConfig({ seed: "boot-lead-authz" });
     const runWith = async (
       madeBy: Record<string, unknown> | undefined,
@@ -479,16 +479,19 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       return started[0]!;
     };
 
+    // An agent's Lead: no avatar drawing is owed to it.
+    const plainLead = { v: 1, avatar: { autoUpgradedAt: expect.any(String) } };
     configureExternalChatStore(path.join(dir, "external-chats-lead.json"));
     try {
       expect((await runWith({ kind: "person" })).chat.create.lead).toMatchObject({ v: 1 });
       expect((await runWith({ kind: "person" }, { createdBy: { kind: "person" } })).chat.create.lead).toMatchObject({ v: 1 });
-      expect((await runWith({ kind: "person" }, { createdBy: { kind: "agent", chatSessionId: "c1" } })).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "person" }, { createdBy: { kind: "cli" } })).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "agent", chatSessionId: "c1" } })).chat.create.lead).toMatchObject(plainLead);
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "cli" } })).chat.create.lead).toMatchObject(plainLead);
+      expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toMatchObject(plainLead);
+      expect((await runWith({ kind: "person" }, { createdBy: { kind: "automation" } })).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
       expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toMatchObject(plainLead);
       const laneOnlyNonPerson = await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" }, { omitRequestChat: true, topLevelLead: true });
       expect(laneOnlyNonPerson.lead).toBeUndefined();
       expect(laneOnlyNonPerson.chat?.create?.lead).toBeUndefined();

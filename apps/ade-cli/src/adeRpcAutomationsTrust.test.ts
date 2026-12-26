@@ -127,6 +127,38 @@ async function runAction(handler: ReturnType<typeof createAdeRpcRequestHandler>,
   return response && "result" in response ? (response.result as any) : { isError: true, error: response?.error };
 }
 
+describe("a Lead an agent makes over RPC", () => {
+  it("is its own chat only, never a change to a Lead or another chat", async () => {
+    const { runtime } = createFixture();
+    const lead = createDefaultLeadConfig({ seed: "own", prompt: "a storm cloud", generating: true });
+    const rows: Record<string, { lead?: unknown }> = { "chat-1": {}, "child-chat": {}, "lead-chat": { lead } };
+    const setSessionLead = vi.fn(async (args: Record<string, unknown>) => ({ id: args.sessionId }));
+    runtime.sessionService = { get: vi.fn((id: string) => (rows[id] ? { id, laneId: "lane-1", toolType: "codex-chat", ...rows[id] } : null)) };
+    runtime.agentChatService = { setSessionLead, getChatParentSessionId: (id: string) => (id === "child-chat" ? "chat-1" : null) };
+    const as = (chatSessionId: string | undefined, role = "agent") => initSession(runtime, { callerId: chatSessionId ?? "ade-cli", role, chatSessionId });
+    const setLead = async (handler: Awaited<ReturnType<typeof as>>, args: Record<string, unknown>) =>
+      runAction(handler, { domain: "session", action: "setLead", args });
+
+    const agent = await as("chat-1");
+    for (const args of [{ sessionId: "child-chat", lead }, { sessionId: "lead-chat", lead }, { lead: null }, { lead, clearLead: true }]) {
+      expect((await setLead(agent, args))?.isError, JSON.stringify(args)).toBe(true);
+    }
+    expect((await setLead(await as("lead-chat"), { lead }))?.isError).toBe(true);
+    expect((await setLead(await as("lead-chat"), { lead: null }))?.isError).toBe(true);
+    expect((await setLead(await as(undefined, "cto"), { sessionId: "chat-1", lead }))?.isError).toBe(true);
+    expect((await runAction(agent, { domain: "session", action: "generateLeadAvatar", args: { sessionId: "chat-1" } }))?.isError).toBe(true);
+    expect(setSessionLead).not.toHaveBeenCalled();
+
+    // Its own chat, and nothing that spends: no drawing asked for now or later.
+    const made = await setLead(agent, { lead, generateAvatar: true, avatarPrompt: "a storm cloud" });
+    expect(made?.isError, JSON.stringify(made)).toBeFalsy();
+    const { prompt: _prompt, generating: _generating, ...look } = lead.avatar;
+    expect(setSessionLead.mock.calls).toEqual([[
+      { sessionId: "chat-1", lead: { ...lead, avatar: { ...look, autoUpgradedAt: expect.any(String) } } },
+    ]]);
+  });
+});
+
 describe("a chat's reports about itself over RPC", () => {
   const reports: Array<[string, string, Record<string, unknown>]> = [
     ["session", "setSessionStatusNote", { note: "Reading" }],
@@ -347,7 +379,7 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
     expect(saveDraft.mock.calls[0]![0]).toMatchObject({ savedBy: "person" });
   });
 
-  it("strips lead and rejects positional args on local chat create/launch for DAEX MCP and unbound CLI while allowing desktop clients", async () => {
+  it("gives DAEX MCP and unbound CLI a plain Lead and rejects positional args on local chat create/launch while a desktop client's Lead is kept", async () => {
     const { runtime } = createFixture();
     const createSession = vi.fn(async (args: Record<string, unknown>) => ({ id: "chat-new", provider: "codex", ...args }));
     const launchHeadless = vi.fn(async (args: Record<string, unknown>) => ({ id: "chat-headless", provider: "codex", ...args }));
@@ -355,7 +387,7 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
     const startLaunch = vi.fn(async (args: Record<string, unknown>) => ({ launchId: args.launchId, phase: "running" }));
     runtime.agentChatService = { createSession, launchHeadless, sendMessage, deleteSession: vi.fn(async () => ({ recoverable: false })) };
     runtime.chatLaunchService = { start: startLaunch };
-    const lead = createDefaultLeadConfig({ seed: "local-lead" });
+    const lead = createDefaultLeadConfig({ seed: "local-lead", prompt: "a storm cloud", generating: true });
     const launchId = "11111111-2222-4333-8444-555555555555";
     const payloads = {
       createSession: { provider: "codex", model: "gpt-5.6-sol", lead },
@@ -390,7 +422,7 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
         const res = await runAction(handler, { domain: "chat", action, args: payloads[action] });
         expect(res?.isError, `${label} object ${action}: ${JSON.stringify(res)}`).toBeUndefined();
         const seenCreate = readSeenCreate(action);
-        expect(seenCreate.lead, `${label} ${action} lead stripped`).toBeUndefined();
+        expect(seenCreate.lead?.avatar, `${label} ${action} plain lead`).toEqual({ ...lead.avatar, prompt: undefined, generating: undefined, autoUpgradedAt: expect.any(String) });
         if (expectActor) expect(seenCreate.runtimeActor, `${label} ${action} actor stamped`).toEqual({ kind: "cto" });
       }
       const createAndSendObj = await runAction(handler, { domain: "chat", action: "createSessionAndSend", args: payloads.createSessionAndSend });

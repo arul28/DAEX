@@ -218,7 +218,7 @@ export function WorkKanbanBoard({
 
   const cleanMergedSessions = useMemo(() => {
     return allBoardSessions.filter((session) => {
-      if (session.settledAt) return false;
+      if (session.settledAt || session.lead) return false;
       return cardDataBySessionId.get(session.id)?.brief.followUp.kind === "clean_done";
     });
   }, [allBoardSessions, cardDataBySessionId]);

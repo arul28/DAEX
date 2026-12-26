@@ -31,6 +31,8 @@ import {
 import type { createSessionService } from "../sessions/sessionService";
 import { getErrorMessage } from "../shared/utils";
 import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { LEAD_STAYS_OPEN_MESSAGE, withoutLeadSettleAndSnooze } from "../../../shared/lead";
 import { readObjectActionArg, requireNonEmptyString } from "./actionArgs";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -508,6 +510,8 @@ async function restoreBoardMoveSnapshot(
     attention: stillOurs("attentionRequestedAt", "attentionSource", "pendingInputItemId"),
     snooze: stillOurs("snoozedUntil"),
   };
+  // It became a Lead inside the window: what it had settled or snoozed is gone.
+  if (liveRow?.lead) before = withoutLeadSettleAndSnooze({ ...before, lead: true });
   // The two lifecycle writes clear each other (a settle drops the attention
   // columns, an attention request drops the settle), so a group that is still
   // "ours" can still reach a newer fact through the other one's side door. The
@@ -758,6 +762,7 @@ export function createSessionBoardMoveActions(deps: {
       }
       const rawRow = sessionService.get(sessionId);
       if (!rawRow) throw new Error(`Session '${sessionId}' was not found.`);
+      if (to === "done" && rawRow.lead) throw new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
       const chatSummary = await readBoardMoveChatSummary(deps.agentChatService, sessionId);
       const withWake = (session: TerminalSessionSummary): TerminalSessionSummary => boardMoveRow(session, chatSummary);
       const row = withWake(rawRow);

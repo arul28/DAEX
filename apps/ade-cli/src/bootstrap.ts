@@ -426,6 +426,7 @@ import { captureProblem } from "../../desktop/src/shared/sentry/capture";
 import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
 import { redactedSessionLead } from "../../desktop/src/shared/lead";
+import { leadRestLine, leadWaitsForLine } from "../../desktop/src/shared/leadRestLine";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -3920,6 +3921,8 @@ export async function createAdeRuntime(args: {
     /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */
     const settleFromAccount = async (sessionId: string, settledAt: string): Promise<boolean> => {
       const { settled, abortedBy } = await sessionService.settleSessionReportingAbort(sessionId, { settledAt, source: "user" });
+      // A Lead never settles, so asking again changes nothing.
+      if (abortedBy === "lead") return false;
       if (abortedBy) throw new Error(`settle_${abortedBy}`);
       return settled;
     };
@@ -3946,6 +3949,19 @@ export async function createAdeRuntime(args: {
             });
             const projectKey = normalizeGitRemoteIdentity(readGitOriginUrl(projectRoot));
             const liveStatus = summary?.status ?? row.status ?? null;
+            const stoppedForRest = liveStatus !== "active" && cloudChatStoppedForRest(sessionId);
+            // An ask (`daex chat ask`) waits on the person as a question card does.
+            const needsPerson = summary?.awaitingInput === true || Boolean(row.lead && row.attentionRequestedAt);
+            // A Lead's line is read while this computer sleeps: it says what is true then, not "Working on…".
+            const statusLine = row.lead && liveStatus !== "active"
+              ? leadRestLine({
+                note: row.statusNote,
+                needsPerson,
+                crewAtWork: agentChatService?.countLeadCrewAtWork?.(sessionId) ?? 0,
+                waitsFor: leadWaitsForLine(summary ?? {}),
+                stopped: stoppedForRest || Boolean(row.lastTurnFailedAt),
+              })
+              : row.statusNote;
             // The lane's color, so a client shows this lane in it while the computer rests (the list is cached).
             // Undefined when the list can't be read: unknown, so the uploader keeps the color the copy has.
             const shownLane = cloudLaneOfMainCheckout(laneService, row.laneId);
@@ -3963,9 +3979,9 @@ export async function createAdeRuntime(args: {
               // error reads "failed". So while the computer rests the saved
               // row says Stopped or Failed, not Done. One that waits on the
               // person says Needs you.
-              status: liveStatus !== "active" && cloudChatStoppedForRest(sessionId)
+              status: stoppedForRest
                 ? SAVED_CHAT_STOPPED_STATUS
-                : summary?.awaitingInput
+                : needsPerson
                   ? SAVED_CHAT_WAITING_STATUS
                   : liveStatus !== "active" && row.lastTurnFailedAt
                     ? "failed"
@@ -3997,7 +4013,7 @@ export async function createAdeRuntime(args: {
               workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
               lead: redactedSessionLead(row.lead, redactSecrets),
               startedAt: row.startedAt || null,
-              statusNote: row.statusNote ? redactSecrets(row.statusNote) : null,
+              statusNote: statusLine ? redactSecrets(statusLine) : null,
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
@@ -4030,7 +4046,7 @@ export async function createAdeRuntime(args: {
             if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
             if (edit.workGroup !== undefined) sessionService.setWorkGroup(sessionId, edit.workGroup);
             if (edit.snoozedUntil) {
-              if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
+              if (Date.parse(edit.snoozedUntil) > Date.now() && !row.lead) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
               // It ended while the computer slept, and so does the longer snooze it took the place of.
               else sessionService.wakeSession(sessionId, "timer");
             } else if (edit.snoozedUntil === null) {

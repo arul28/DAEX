@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalSessionSummary } from "../../../shared/types";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import { createSessionService } from "./sessionService";
 import { listSessionsWithChatProjection } from "./chatSessionProjection";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
@@ -495,6 +496,36 @@ describe("settle race matrix", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("a Lead never settles or snoozes, and a chat made one comes back", async () => {
+    const { db, service, create, setDuringCheck } = await fixture();
+    create("other");
+    const later = "2099-01-01T00:00:00.000Z";
+    const lead = createDefaultLeadConfig({ seed: "session-1" });
+
+    // Made a Lead while its settle is in flight: the settle must not land on it.
+    service.snoozeSession("session-1", later);
+    setDuringCheck((id) => { if (id === "session-1") service.setLead(id, lead); });
+    const raced = await service.settleSessionsReportingAborts(["session-1", "other"]);
+    expect(raced.settled).toEqual(["other"]);
+    expect(raced.aborted).toEqual([{ sessionId: "session-1", reason: "lead" }]);
+
+    expect(service.snoozeSessions(["session-1", "other"], later)).toEqual(["other"]);
+    expect(() => service.snoozeSession("session-1", later)).toThrow(/Lead/);
+    expect(() => service.setSettleOverride("session-1", "settled")).toThrow(/Lead/);
+    const raw = () => db.get<{ settled_at: string | null; snoozed_until: string | null }>(
+      "select settled_at, snoozed_until from terminal_sessions where id = 'session-1'",
+    );
+    expect(raw()).toEqual({ settled_at: null, snoozed_until: null });
+
+    // An older app still writes both: hidden at once, cleared by the Lead's own computer only.
+    db.run("update terminal_sessions set settled_at = ?, snoozed_until = ? where id = 'session-1'", [later, later]);
+    expect(service.get("session-1")).toMatchObject({ settledAt: null, snoozedUntil: null });
+    expect(service.reopenSettledLeads(() => false)).toBe(0);
+    expect(service.reopenSettledLeads(() => true)).toBe(1);
+    expect(raw()).toEqual({ settled_at: null, snoozed_until: null });
+    expect(service.get("other")?.settledAt).toBeTruthy();
   });
 
   it("does not settle a session whose check refused", async () => {
