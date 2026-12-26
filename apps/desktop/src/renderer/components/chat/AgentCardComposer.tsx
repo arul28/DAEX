@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Trash } from "@phosphor-icons/react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
-import { AGENT_CARD_LABELS, stoppedWaitingText, type AgentCardV1 } from "../../../shared/agentCard";
+import { AGENT_CARD_LABELS, approvalKeyboardStart, stoppedWaitingText, type AgentCardV1 } from "../../../shared/agentCard";
 import type { ApprovalAboutKind } from "../../../shared/approvalAbout";
 import { readPendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
@@ -145,6 +145,15 @@ function AgentCardComposerBody({
   // about, read in one place for every provider (`approvalAbout.ts`).
   const about = card.body.kind === "approve" ? card.body.about ?? null : null;
   const deletes = about?.kind === "delete";
+  // A delete is never one stray Enter away. An open card that becomes one
+  // takes the keyboard off its buttons, but not out of a reason being typed.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const keyboardStart = timedOut ? null : approvalKeyboardStart(request, card);
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const typing = root?.contains(document.activeElement) && !(document.activeElement instanceof HTMLButtonElement);
+    if (keyboardStart === "card" && !typing) root?.focus({ preventScroll: true });
+  }, [keyboardStart, itemId]);
   // The asking agent's own color, as on its questions; a scout keeps DAEX's.
   const colors = scoutName || !family ? undefined : agentCardColors(family);
   const signInTo = card.body.kind === "link" ? mcpCatalogueEntry(serverName) : null;
@@ -206,10 +215,6 @@ function AgentCardComposerBody({
     );
   } else if (card.body.kind === "approve") {
     const approve = card.body;
-    // A one-time Claude ask can explicitly default to no. Only focus Allow
-    // when Claude's own choices recommend it, including on older hosts.
-    const focusAllow = request.source !== "claude"
-      || request.questions[0]?.options?.some((option) => option.value === "allow" && option.recommended === true) === true;
     const typedNote = note.trim();
     const deny = () => answer("decline", "decline", undefined, approve.denyNote && typedNote ? typedNote : null);
     // The provider's own extra choices (ACP's "Reject always", Copilot's
@@ -232,7 +237,7 @@ function AgentCardComposerBody({
     const actions: CardAction[] = [
       ...(approve.allow === false
         ? []
-        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: deletes ? "danger" as const : "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: focusAllow }]),
+        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: deletes ? "danger" as const : "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: keyboardStart === "allow" }]),
       ...(approve.allowForChat
         ? [{
             id: "accept_for_session",
@@ -317,6 +322,7 @@ function AgentCardComposerBody({
   return (
     <PromptCard
       testId={`agent-card-${card.body.kind}`}
+      rootRef={rootRef}
       label={card.headline}
       asker={asker}
       question={card.headline}
