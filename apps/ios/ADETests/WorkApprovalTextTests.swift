@@ -144,4 +144,39 @@ final class WorkApprovalTextTests: XCTestCase {
     XCTAssertEqual(bounded.tail.suffix(2).map(\.text), ["rm -rf ~", "\\r"])
     XCTAssertTrue(bounded.isCut)
   }
+
+  func testMachineChecksKeyResolvesRealAccountKeyNeverRawFleetKey() throws {
+    // Direct account key works (including unpaired account computers where fleetKey is nil).
+    XCTAssertEqual(
+      SettingsMachineChecksKey.resolve(accountMachineKey: "studio_key-1", fleetKey: nil, mapFleetKey: { _ in nil }),
+      "studio_key-1"
+    )
+    // Raw fleet keys contain a colon rejected by push-relay; without a directory mapping they fail closed.
+    XCTAssertNil(SettingsMachineChecksKey.validate("machine:dev-123"))
+    XCTAssertNil(
+      SettingsMachineChecksKey.resolve(accountMachineKey: nil, fleetKey: "machine:dev-123", mapFleetKey: { _ in nil })
+    )
+    // Paired fleet-only rows resolve cleanly via the account fleet-key mapping.
+    XCTAssertEqual(
+      SettingsMachineChecksKey.resolve(
+        accountMachineKey: nil,
+        fleetKey: "machine:dev-123",
+        mapFleetKey: { $0 == "machine:dev-123" ? "acct-key.42" : nil }
+      ),
+      "acct-key.42"
+    )
+    // AccountMachine decodes the authoritative `cloud` marker from `/account/machines` and `/cloud/bootstrap`.
+    let cloudJson = #"{"machineKey":"cloud-1","name":"Box","online":true,"cloud":{"state":"running","stateAt":1700000000}}"#
+    let localJson = #"{"machineKey":"studio-1","name":"Mac Studio","online":true}"#
+    let cloudRow = try JSONDecoder().decode(AccountMachine.self, from: Data(cloudJson.utf8))
+    let localRow = try JSONDecoder().decode(AccountMachine.self, from: Data(localJson.utf8))
+    XCTAssertNotNil(cloudRow.cloud)
+    XCTAssertNil(localRow.cloud)
+    // M2: Both `.noAccess` (404) and `.refused(code: "account_blocked")` (403) trigger bootstrap fallback;
+    // unrelated auth/refusal errors fail closed without attempting fallback.
+    XCTAssertTrue(SettingsMachineChecksKey.shouldTryBootstrapFallback(after: CloudServerClient.Failure.noAccess))
+    XCTAssertTrue(SettingsMachineChecksKey.shouldTryBootstrapFallback(after: CloudServerClient.Failure.refused(code: "account_blocked", message: "blocked")))
+    XCTAssertFalse(SettingsMachineChecksKey.shouldTryBootstrapFallback(after: CloudServerClient.Failure.unauthorized))
+    XCTAssertFalse(SettingsMachineChecksKey.shouldTryBootstrapFallback(after: CloudServerClient.Failure.refused(code: "other_error", message: "other")))
+  }
 }
