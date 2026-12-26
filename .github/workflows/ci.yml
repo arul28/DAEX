@@ -743,11 +743,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      # One cold main build per UTC day seeds both renderers. No per-PR
-      # copies. A changed compiler, lockfile or source misses inside Vite.
-      - name: Choose today's React compiler snapshot
+      # Seed both renderers on main each UTC day. Refresh sooner when all
+      # transforms would miss. Individual source changes only miss inside Vite.
+      - &react_key
+        name: Choose today's React compiler snapshot
         id: react_key
-        run: echo "key=ci-react-v1-$(date -u +%F)" >> "$GITHUB_OUTPUT"
+        env:
+          COMPILER_INPUTS: ${{ hashFiles('apps/desktop/package-lock.json', 'apps/desktop/vite.reactCompiler.ts', 'apps/desktop/vite.reactCompilerWorker.mjs') }}
+        run: echo "key=ci-react-v1-$(date -u +%F)-$(node -v)-$COMPILER_INPUTS" >> "$GITHUB_OUTPUT"
       - name: Restore React transforms
         id: react_cache
         uses: actions/cache/restore@v6
@@ -802,14 +805,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - *react_key
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
-      - name: Restore React transforms from the desktop build
+      - name: Restore matching React transforms or fall back to the latest
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/react-transforms
-          key: ci-react-v1-latest
+          key: ${{ steps.react_key.outputs.key }}
           restore-keys: ci-react-v1-
       - name: Build the web client and check its startup size
         env:
