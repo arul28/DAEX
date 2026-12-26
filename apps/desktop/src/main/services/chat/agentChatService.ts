@@ -1,4 +1,4 @@
-import { APPLE_PLAN_CARD_METADATA_KEY, APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
+import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
   buildMirroredChildPendingRequest,
@@ -235,6 +235,7 @@ import {
 import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
 import { readClaudeTeamBoard } from "./teamBoard/claudeTeamBoard";
 import { decodeTeamBoardCursor } from "./teamBoard/teamBoardTail";
+import { asksForDevinComputer } from "./acpHost/devinComputerUse";
 import { antigravitySwarmMemberIds, readAntigravitySwarmBoard } from "./acpHost/acpDialects/antigravitySwarmBoard";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
@@ -1357,6 +1358,7 @@ import { describePendingInputForAgent, pendingInputIsAnswerable, pendingInputIte
 import {
   applyPendingInputEvent,
   pendingInputEnvelopeOutlivesTurnStart,
+  pendingInputRequestOutlivesItsTurn,
   resolvePreWindowUnresolvedApprovals,
   retainUnresolvedApprovalRequests,
   unresolvedApprovalRequestEnvelopes,
@@ -2114,6 +2116,7 @@ import {
   acpInlineMedia,
   acpModelRefusal,
   acpSessionGrantFor,
+  isComputerControlGrant,
   acpCallNamesMcpTool,
   acpOwnToolReads,
   acpToolCallOnlyReads,
@@ -6175,17 +6178,6 @@ function hasLivePendingInput(managed: ManagedChatSession | null | undefined): bo
  */
 function hasOpenQuestion(managed: ManagedChatSession | null | undefined): boolean {
   return hasLivePendingInput(managed) || managed?.awaitingInputAtLoad === true;
-}
-
-/**
- * A card that stays open after the turn that raised it completes: an Apple
- * plan card (`daex apple plan --ask`) or a scout's "Buy this?" card waits for
- * the person while the agent ends its turn, and the person's answer arrives as
- * a message that wakes it.
- */
-function cardOutlivesTurn(request: PendingInputRequest | null | undefined): boolean {
-  const card = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
-  return Boolean(card && typeof card === "object") || request?.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true;
 }
 
 /**
@@ -19410,6 +19402,10 @@ export function createAgentChatService(args: {
       },
       endProviderProcess: (managed) => {
         teardownRuntime(managed, "restart", { backgroundLossCause: "explicit_restart" });
+        // The person restarted the agent: it asks again before it controls this computer.
+        for (const key of managed.sessionApprovalGrants ?? []) {
+          if (isComputerControlGrant(key)) managed.sessionApprovalGrants?.delete(key);
+        }
         if (managed.session.status === "active") markSessionIdleWithFreshCache(managed);
       },
       resumeLastRequest: async (managed) => {
@@ -40437,7 +40433,7 @@ export function createAgentChatService(args: {
       if (options.planApprovals === "retain-waiters") {
         for (const [itemId, pending] of [...managed.localPendingInputs]) {
           if (pending.request.source !== "codex" && pending.request.source !== "ade") continue;
-          if (cardOutlivesTurn(pending.request)) continue;
+          if (pendingInputRequestOutlivesItsTurn(pending.request)) continue;
           cancelLocalPendingInput(managed, itemId);
         }
       } else {
@@ -48915,8 +48911,11 @@ export function createAgentChatService(args: {
     // `matchAcpDaexOwnMcpTool` strictly refuses file locations, shell commands,
     // and third-party servers.
     const hostPolicy = managed.session.permissionPolicy ?? null;
+    // Control of the person's screen, mouse and keyboard: only the person
+    // allows it, in every mode. A host policy can still refuse it.
+    const onlyPersonAllows = asksForDevinComputer(pending.toolCall);
     // With a host policy also when the tool says that it reads: a server says that itself.
-    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
+    const daexOwnMcp = onlyPersonAllows ? null : matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
     let hostPolicyRequiresAsk = false;
     // The chat's mode now, or the one its runtime opened with.
     const readOnlyPosture = runtime.permissionMode === "plan"
@@ -48988,7 +48987,7 @@ export function createAgentChatService(args: {
         planMode: readOnlyPosture,
         reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || shellCallOnlyReads(),
       });
-      if (answeredByPolicy(hostPolicy, verdict)) return;
+      if (answeredByPolicy(hostPolicy, onlyPersonAllows && verdict === "allow" ? "ask" : verdict)) return;
       hostPolicyRequiresAsk = true;
     }
 
@@ -48999,6 +48998,7 @@ export function createAgentChatService(args: {
     // the host wins.
     if (
       !hostPolicyRequiresAsk
+      && !onlyPersonAllows
       && readOnlyPosture
       && !permissionPolicyDeniesByFallback(managed.session)
       && shellCallOnlyReads()
@@ -49016,7 +49016,7 @@ export function createAgentChatService(args: {
     // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
     // Only an allow is ever sent; a request that offers none still shows its card.
     // A plan is always shown, as Claude's is in a Bypass chat: it is there to be read.
-    if (!hostPolicyRequiresAsk && !plan) {
+    if (!hostPolicyRequiresAsk && !plan && !onlyPersonAllows) {
       const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
       if (autoAllow) {
         pending.select(autoAllow.id);
@@ -68575,7 +68575,8 @@ export function createAgentChatService(args: {
   ): request is PendingInputRequest => Boolean(
     request
     && typeof request === "object"
-    && request.blocking !== false
+    // A device question lets the child go on, but the person must still answer it.
+    && (request.blocking !== false || isDevicePickCard(request))
     && (pendingInputIsAnswerable(request) || request.kind === "approval" || request.kind === "plan_approval"),
   );
 
@@ -69379,7 +69380,7 @@ export function createAgentChatService(args: {
     const textAt = (at: { link: string; machine: string }) => [
       `Your subagent "${childTitle}" (${child.session.id}) on ${at.machine} is waiting on the user: ${what}.`,
       `The card is in that chat: [Open "${childTitle}"](${at.link}).`,
-      cardOutlivesTurn(request)
+      pendingInputRequestOutlivesItsTurn(request)
         ? "Only the user can answer this card; an agent cannot answer or decline it. The subagent ended its turn to wait and picks up again on its own once they answer."
         : "Only the user can answer this card; an agent cannot answer or decline it. The subagent is paused on it and continues on its own once they answer.",
       "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",

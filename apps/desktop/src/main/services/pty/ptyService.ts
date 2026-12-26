@@ -323,6 +323,7 @@ import {
   withCliFolderTrustArgs,
   withCodexDeveloperInstructions,
   withCodexPersonReviewer,
+  withDevinAskFirst,
   type ProviderLaunchParts,
 } from "./cliLaunchArgs";
 import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
@@ -11379,6 +11380,15 @@ export function createPtyService({
         // Every Codex launch, a spawned agent's (`codex-orchestrated`) too.
         if (pinnedCliProvider === "codex") {
           ({ directCommand, directArgs, startupCommand } = withCodexPersonReviewer(
+            { directCommand, directArgs, startupCommand },
+            pinnedCliBinaries(pinnedCliProvider),
+            launchEnv,
+          ));
+        }
+        // Every Devin launch: it asks before it controls this computer, or it
+        // does not start.
+        if (pinnedCliProvider === "devin") {
+          ({ directCommand, directArgs, startupCommand } = withDevinAskFirst(
             { directCommand, directArgs, startupCommand },
             pinnedCliBinaries(pinnedCliProvider),
             launchEnv,

@@ -487,52 +487,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "devin-darwin-arm64",
-          "version": "3000.17.16",
-          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-aarch64-apple-darwin.tar.gz",
+          "version": "3000.18.13",
+          "url": "https://static.devin.ai/cli/3000.18.13/devin-3000.18.13-aarch64-apple-darwin.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "0aba8924136a5c7ed5eb88b7ea8961e10433061a4e8b4aa6bf8cf9dba2caa54f",
-          "size": 87624551
+          "sha256": "c917e3f7e070fa4166ef56caef1797e8298e40003c747079a639c97dbb26440a",
+          "size": 94791838
         },
         "darwin-x64": {
           "format": "archive",
           "package": "devin-darwin-x64",
-          "version": "3000.17.16",
-          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-apple-darwin.tar.gz",
+          "version": "3000.18.13",
+          "url": "https://static.devin.ai/cli/3000.18.13/devin-3000.18.13-x86_64-apple-darwin.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "dd48025245de332a6b41798ce92229fa1ac19c788286f10ab77f6d1c48b24c35",
-          "size": 95817829
+          "sha256": "3641e2a8815b182fecbfb0ad172456d35bcaf33e87122e754c7aef116d32d30b",
+          "size": 103408738
         },
         "linux-arm64": {
           "format": "archive",
           "package": "devin-linux-arm64",
-          "version": "3000.17.16",
-          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-aarch64-unknown-linux.tar.gz",
+          "version": "3000.18.13",
+          "url": "https://static.devin.ai/cli/3000.18.13/devin-3000.18.13-aarch64-unknown-linux.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "1e79ca5f3ecb7d122c701d26d5dfd61fa43d1d5e831e83c6726c5e2a0f997cde",
-          "size": 89861699
+          "sha256": "b21fd1d1fb0f00bdc05adb81cd9e0ef535e96ae35ca8a3f7ade008b7391b400f",
+          "size": 96619360
         },
         "linux-x64": {
           "format": "archive",
           "package": "devin-linux-x64",
-          "version": "3000.17.16",
-          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-unknown-linux.tar.gz",
+          "version": "3000.18.13",
+          "url": "https://static.devin.ai/cli/3000.18.13/devin-3000.18.13-x86_64-unknown-linux.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "5cba0c2d804949ef864fc6933efd61fddfd0b413fbc4d66e8c9a966895f6b9f1",
-          "size": 96386905
+          "sha256": "1edcb419fd3b1327624c2458d7d08db653a7619a6b57831076a7fe6c89f3589d",
+          "size": 103548961
         },
         "win32-x64": {
           "format": "archive",
           "package": "devin-win32-x64",
-          "version": "3000.17.16",
-          "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-pc-windows.zip",
+          "version": "3000.18.13",
+          "url": "https://static.devin.ai/cli/3000.18.13/devin-3000.18.13-x86_64-pc-windows.zip",
           "archive": "zip",
           "stripComponents": 0,
-          "sha256": "4916696dc8989435c90a2d2693647ec6ab5aad34830756d796414d60ad5ed74a",
-          "size": 95857503
+          "sha256": "e3c1bdad47da782179031652d105ab9daf5c9784eac19b3eb50274a848395bf2",
+          "size": 98494878
         }
       }
     },
