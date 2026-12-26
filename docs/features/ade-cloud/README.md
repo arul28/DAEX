@@ -317,7 +317,10 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   upkeep, and the launch sweep (`deleteOwedComputers`) deletes it and its
   drive once NoMac lets it go. A person's delete that keeps no lane runs its
   after-steps (backups, saved @ menus: `afterComputerDeleted`) there, once,
-  never before the Mac is gone. Any other refusal is reported and answers
+  never before the Mac is gone. A Mac that is deleted but whose row could not
+  be closed is marked too, and a marked Mac counts as gone for every clean-up,
+  job, wake and lane, however long it waits (`isDeleting`, `notDeletingSql` in
+  `jobs.ts`). Any other refusal is reported and answers
   `mac_delete_failed` ("DAEX Cloud couldn't delete the Mac. DAEX has been
   told. Try again later."), with nothing marked or deleted.
 - **A stopped Mac's work check.** The delete's work check never starts a Mac:
