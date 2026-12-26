@@ -118,6 +118,8 @@ export type ChatWorkLogEntry = {
   mcp?: NonNullable<Extract<AgentChatEvent, { type: "tool_call" }>["mcp"]>;
   args?: unknown;
   result?: unknown;
+  /** What a tool last said about how far it is. Shown only while it runs. */
+  progress?: string;
   output?: string;
   /** Characters cut from the front of a long live `output` (`LIVE_WORK_LOG_OUTPUT_MAX_CHARS`). */
   outputOmittedChars?: number;
@@ -2429,7 +2431,9 @@ function buildToolWorkLogEvent(
         ? { detail: connectorAction }
         : titleFallback && titleFallback !== resolvedToolName ? { detail: titleFallback } : {}),
       ...(event.type === "tool_call" ? { args: event.args } : {}),
-      ...(event.type === "tool_result" ? { result: event.result } : {}),
+      ...(event.type === "tool_result"
+        ? event.progress ? { progress: String(event.result ?? "") } : { result: event.result }
+        : {}),
       // Provider web tools (Cursor, OpenCode, Claude WebSearch, …) carry their
       // hits as `sources`; the row lists them like a native web search.
       ...toolResultWebResults(event),
@@ -2649,6 +2653,8 @@ function mergeFileChanges(
 }
 
 function mergeWorkLogEntries(previous: ChatWorkLogEntry, next: ChatWorkLogEntry): ChatWorkLogEntry {
+  // Progress that comes after the end must not make the row run again.
+  if (next.progress !== undefined && previous.status !== "running") return previous;
   const merged = typeof previous.output !== "string" && typeof next.output !== "string"
     ? undefined
     : mergeWorkLogOutput(previous, next.output ?? "", next.outputMode);

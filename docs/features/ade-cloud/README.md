@@ -510,9 +510,17 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - **Proof in a saved chat** (`cloudProofSave.ts`): cited pictures go as WebP
   (<=2,000 px), videos as one still; at most 40 a save. Stored beside the chat
   (`/cloud/chats/:machine/:chat/proof/:artifact`), pictures only, <=3 MB, 60 per
-  chat. A picture quoted from another chat is read from that chat's copy
+  chat. What the chat posted to a pull request goes too, at most 20 of those 60
+  (`publishedArtifactIdsByChat`), after the chat's next saved part. A picture
+  quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
+- **A helper's proof in a Lead's answer** (`renderer/state/savedChatHelpers.ts`;
+  Swift `AccountCloudStore.helperSavedProof`): when the chat's saved copy and its
+  own machine have no such proof, the client finds the chat's helpers in the
+  account's saved chats by `parentChatId`, at any depth, and asks at most 12 of
+  their copies. Account reads only: no computer wakes, and it works for a Lead on
+  the person's own computer.
 - **Subagents of a saved chat** (`spawnKind: "native_subagent"`, id
   `<chat>:sub:<agent>`): each transcript is a row of its own under its chat, read
   only by the chat's subagent view. Every list, count and restore of chats skips

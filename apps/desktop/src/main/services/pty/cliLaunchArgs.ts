@@ -8,6 +8,7 @@
 import path from "node:path";
 
 import {
+  CLI_FOLDER_TRUST_ARGS,
   CODEX_DEVELOPER_INSTRUCTIONS_KEY,
   isClaudeBinaryCommand,
   isCodexDeveloperInstructionsArg,
@@ -17,6 +18,9 @@ import {
   withArgsAfterProviderCommandWord,
   withClaudeSettingsInCommandLine,
 } from "../../../shared/cliLaunch";
+import { BRAND } from "../../../shared/brand";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { DEVIN_CONFIG_FLAG, devinAskFirstArgs } from "../ai/devinAskFirstConfig";
 import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { readProviderMachineSettings } from "../ai/providerMachineSettings";
 import { CLAUDE_LANES_NOT_WORKTREES_PROMPT, claudeCliMachineSettings, mergeClaudeLaunchSettings } from "../chat/claudeMachineLaunch";
@@ -108,6 +112,75 @@ export function withCodexPersonReviewer(
       ? []
       : [...reviewerArgs]
   ));
+}
+
+/** Devin commands that run no agent. A sign-in or a setup saves into the person's own config. */
+const DEVIN_COMMANDS_WITHOUT_AGENT: ReadonlySet<string> = new Set([
+  "auth", "completion", "doctor", "help", "list", "ls", "mcp", "migrate", "models", "plugins",
+  "rm", "rules", "setup", "skills", "uninstall", "update", "version",
+]);
+/** Devin's flags that always take a value. After any other flag, a word can be a prompt or a session id. */
+const DEVIN_VALUE_FLAGS: ReadonlySet<string> = new Set(["--model", "--permission-mode", "--process-model", "--verbosity"]);
+
+/** Whether a Devin command line certainly runs no agent. */
+function devinRunsNoAgent(args: readonly string[]): boolean {
+  let at = 0;
+  while (at < args.length) {
+    const arg = args[at]!;
+    if (DEVIN_VALUE_FLAGS.has(arg)) at += 2;
+    // DAEX's folder-trust flag is already in front of the command.
+    else if (CLI_FOLDER_TRUST_ARGS.devin?.includes(arg) || DEVIN_VALUE_FLAGS.has(arg.split("=")[0]!)) at += 1;
+    else return DEVIN_COMMANDS_WITHOUT_AGENT.has(arg);
+  }
+  return false;
+}
+
+/**
+ * Start a Devin terminal with the config that makes Devin ask before it
+ * controls the person's computer (`devinAskFirstConfig.ts`). Throws rather than
+ * let one start without it: when the file cannot be saved, when the line names
+ * a `--config` of its own (Devin takes one, and that file would replace DAEX's),
+ * and when the flag has nowhere to go in the command that is spawned.
+ */
+export function withDevinAskFirst(
+  parts: ProviderLaunchParts,
+  binaries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ProviderLaunchParts {
+  // Saved only for a command that starts an agent: a sign-in never needs it.
+  let configArgs: string[] | null = null;
+  /** One form of the launch, with the flag, and whether each Devin in it has the flag or runs no agent. */
+  const guard = (form: ProviderLaunchParts) => {
+    let names: "agent" | "no-agent" | null = null;
+    const next = withCliFolderTrustArgs(form, binaries, [DEVIN_CONFIG_FLAG], (args) => {
+      if (devinRunsNoAgent(args)) {
+        names ??= "no-agent";
+        return [];
+      }
+      const promptAt = args.indexOf("--");
+      const flags = promptAt < 0 ? args : args.slice(0, promptAt);
+      if (flags.some((arg) => arg === DEVIN_CONFIG_FLAG || arg.startsWith(`${DEVIN_CONFIG_FLAG}=`))) {
+        throw new AdeExpectedError(
+          `${BRAND.NAME} starts Devin with a config file of its own, so that Devin asks before it controls this computer. Take ${DEVIN_CONFIG_FLAG} out of the command. ${BRAND.NAME} keeps the settings from your Devin config.json.`,
+          "user",
+        );
+      }
+      names = "agent";
+      return [...(configArgs ??= devinAskFirstArgs(env))];
+    });
+    return { next, names: names as "agent" | "no-agent" | null };
+  };
+  const direct = guard({ ...parts, startupCommand: "" });
+  const startup = guard({ directCommand: "", directArgs: [], startupCommand: parts.startupCommand });
+  // The spawned command runs; the startup line is only its fallback. A wrapper
+  // that DAEX cannot read (PowerShell, cmd) could start Devin without the flag.
+  if (!(parts.directCommand && startup.names !== "no-agent" ? direct.names : startup.names)) {
+    throw new AdeExpectedError(
+      `${BRAND.NAME} did not start Devin. It could not add the setting that makes Devin ask before it controls this computer to this command.`,
+      "user",
+    );
+  }
+  return { ...direct.next, startupCommand: startup.next.startupCommand };
 }
 
 const CLAUDE_FULL_ACCESS_PATTERN = /(?:^|\s)(?:--dangerously-skip-permissions|--permission-mode[\s=]+["']?bypassPermissions)(?=["'\s]|$)/;

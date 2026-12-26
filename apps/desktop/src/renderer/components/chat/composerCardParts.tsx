@@ -204,8 +204,8 @@ export type CardAction = {
   label: string;
   /** Shown with a spinner while this action is under way ("Sending…"). */
   busyLabel?: string;
-  /** primary: the card's one main button; secondary: a bordered choice; quiet: a text link. */
-  tone: "primary" | "secondary" | "quiet";
+  /** primary: the card's one main button; danger: the same, for one that deletes; secondary: a bordered choice; quiet: a text link. */
+  tone: "primary" | "danger" | "secondary" | "quiet";
   onClick: () => void;
   title?: string;
   icon?: ReactNode;

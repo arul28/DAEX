@@ -18,7 +18,7 @@
  * picked value is what goes back, so "Always allow for this file" is the
  * server's own persistent grant.
  */
-import { attachAgentCard, buildMcpElicitationAgentCard } from "../../../shared/agentCard";
+import { approvalAgentName, attachAgentCard, buildMcpElicitationAgentCard } from "../../../shared/agentCard";
 import { readRecord } from "../../../shared/guards";
 import type { PendingInputQuestion, PendingInputRequest, PendingInputSource } from "../../../shared/types";
 
@@ -325,6 +325,7 @@ export function buildMcpElicitationCard(input: McpElicitationRequestInput): McpE
   const toolName = readString(input.metadata?.toolName);
   const agentCard = buildMcpElicitationAgentCard({
     serverName,
+    agentName: approvalAgentName(input.source),
     toolName,
     mode: !input.approvalOnly && mode === "url" && url ? "link" : questions.length ? "answer" : "approve",
     url,
