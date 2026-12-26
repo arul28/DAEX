@@ -625,11 +625,19 @@ function(inputArg) {
     const style = computedStyleFor(node, ctx);
     return !style || style.display === "none" || style.visibility === "hidden" || Number(style.opacity || "1") <= 0.01;
   };
-  // Clipped labels still name fields, and a zero-size host can have visible
-  // shadow children. Check the ancestor styles without requiring their boxes.
-  const inHiddenSubtree = (node, ctx) => {
+  const clipsText = (node, ctx) => {
+    const style = computedStyleFor(node, ctx);
+    if (style.clip === "rect(0px, 0px, 0px, 0px)") return true;
+    if (typeof style.clipPath === "string" && /inset\(\s*50%/i.test(style.clipPath)) return true;
+    if (style.overflow !== "hidden") return false;
+    const rect = rectFor(node, ctx);
+    return rect && rect.width <= 1.5 && rect.height <= 1.5;
+  };
+  // A zero-size ancestor can still have visible children, but a clipped
+  // ancestor hides them even when they have their own full-size boxes.
+  const inHiddenSubtree = (node, ctx, allowClipped = false) => {
     for (let el = node; el; el = el.parentElement) {
-      if (el.hasAttribute("inert") || hidesText(el, ctx)) return true;
+      if (el.hasAttribute("inert") || hidesText(el, ctx) || (!allowClipped && clipsText(el, ctx))) return true;
     }
     return false;
   };
@@ -637,14 +645,10 @@ function(inputArg) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
     if (hidesText(node, ctx)) return true;
     const style = computedStyleFor(node, ctx);
-    // display:contents has no box of its own, but its children still render.
-    if (style.display === "contents") return false;
+    // Neither display:contents nor a line break needs a box to affect text.
+    if (style.display === "contents" || node.tagName === "BR") return false;
     const rect = rectFor(node, ctx);
-    if (!rect || rect.width <= 0 || rect.height <= 0) return true;
-    if (rect.width <= 1.5 && rect.height <= 1.5 && style.overflow === "hidden") return true;
-    if (style.clip === "rect(0px, 0px, 0px, 0px)") return true;
-    if (typeof style.clipPath === "string" && /inset\(\s*50%/i.test(style.clipPath)) return true;
-    return false;
+    return !rect || rect.width <= 0 || rect.height <= 0 || clipsText(node, ctx);
   };
   const pseudoContentFor = (node, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
@@ -854,7 +858,8 @@ function(inputArg) {
   const nativeLabelText = (label, exclude = null) => {
     if (!label) return "";
     const ctx = labelContext(label);
-    if (inHiddenSubtree(label, ctx)) return "";
+    // A clipped screen-reader label still names its field.
+    if (inHiddenSubtree(label, ctx, true)) return "";
     return normalizeText(walkVisibleText(label, { ctx, exclude, isHidden: hidesText }));
   };
   const wordsDisjoint = (a, b) => {
@@ -863,7 +868,7 @@ function(inputArg) {
     if (!wa.size || !wb.length) return false;
     return !wb.some((w) => wa.has(w));
   };
-  const labelFor = (node, ctx, precomputedOwnText) => {
+  const labelFor = (node, { ctx, precomputedOwnText, inferFromSiblings = true } = {}) => {
     const id = node.getAttribute("id");
     const explicitLabel = id ? nativeLabelText(findLabelForId(node, id)) : "";
     const label = node.closest("label");
@@ -896,7 +901,7 @@ function(inputArg) {
       && !el.hasAttribute("inert")
       && !isVisuallyHiddenNode(el, fieldCtx),
     );
-    if (isFieldControl && !explicitLabel && !implicitLabel && !labelledBy && node.parentElement) {
+    if (inferFromSiblings && isFieldControl && !explicitLabel && !implicitLabel && !labelledBy && node.parentElement) {
       const parent = node.parentElement;
       if (parent.children && parent.children.length === 2) {
         const sibling = parent.children[0] === node ? parent.children[1] : parent.children[0];
@@ -1017,7 +1022,7 @@ function(inputArg) {
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     const ownText = visibleOwnText(node, ctx);
     const text = (ownText || normalizeText(renderedText(node))).slice(0, 300) || null;
-    const label = labelFor(node, ctx, ownText);
+    const label = labelFor(node, { ctx, precomputedOwnText: ownText });
     const context = contextFor(node, label, text, ctx);
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
     const ariaChecked = node.getAttribute("aria-checked");
@@ -1534,8 +1539,8 @@ function(inputArg) {
       valueFor(node)
     ].filter(Boolean).join(" "));
   };
-  const searchableText = (node) => lowerText([
-    labelFor(node),
+  const searchableText = (node, label) => lowerText([
+    label,
     node.getAttribute("placeholder"),
     node.getAttribute("title"),
     node.getAttribute("alt"),
@@ -1628,6 +1633,8 @@ function(inputArg) {
   const findByText = (text, scopes) => {
     const needle = lowerText(text);
     if (!needle) return null;
+    const scopeRoots = scopes && new Set(scopes.map(scope => scope.node));
+    const canMatchText = (node, ctx) => isLocateMatchVisible(node, ctx) && !inHiddenSubtree(node, ctx);
     const candidates = [];
     const seen = new Set();
     const addCandidate = (raw, ctx) => {
@@ -1675,12 +1682,15 @@ function(inputArg) {
     const exactMatches = [];
     let includesBest = null;
     for (const entry of candidates) {
-      const hay = searchableText(entry.node);
-      if (!hay.includes(needle) || !isLocateMatchVisible(entry.node, entry.ctx)) continue;
+      // A field's sibling is outside that field's own scope. Keep explicit
+      // labels and values, and still infer field names inside a wider form.
+      const label = labelFor(entry.node, { inferFromSiblings: !scopeRoots?.has(entry.node) });
+      const hay = searchableText(entry.node, label);
+      if (!hay.includes(needle) || !canMatchText(entry.node, entry.ctx)) continue;
       const shown = ownTextShown(entry.node, entry.ctx);
       const declared = declaredText(entry.node);
       if (needsVisibleTextWalk(entry.node) && !shown.includes(needle) && !declared.includes(needle)) continue;
-      const exactLabel = lowerText(labelFor(entry.node)) === needle;
+      const exactLabel = lowerText(label) === needle;
       const exactOwn = shown === needle;
       const exactDeclared = declared === needle;
       const isExact = hay === needle || exactLabel || exactOwn || exactDeclared;
@@ -1721,7 +1731,7 @@ function(inputArg) {
         const nodes = [root.node, ...Array.from(scoped)];
         for (const node of nodes) {
           if (node.nodeType !== Node.ELEMENT_NODE || (!node.shadowRoot && !ownText(node).includes(needle))) continue;
-          if (!isLocateMatchVisible(node, root.ctx)) continue;
+          if (!canMatchText(node, root.ctx)) continue;
           const value = ownTextShown(node, root.ctx);
           if (!value.includes(needle)) continue;
           const depth = elementDepth(node);
