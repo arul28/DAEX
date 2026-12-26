@@ -51,6 +51,9 @@ import { useActiveProjectRoot } from "../../state/appStore";
 import { noteLinearIssueCreated, useLinearPickerCatalog } from "./linearIssueStore";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { useSimilarIssues } from "./useSimilarIssues";
+import { issueSaveFailure } from "./issueEditing";
+import { IssueChangeBlockedNotice } from "./issueViewerParts";
+import { issueChangeBlocked } from "../../lib/changeBlocked";
 import type { JiraCreateMeta, JiraUser } from "../../../shared/types/jira";
 import {
   jiraConnectionIdentity,
@@ -120,6 +123,13 @@ function imageFiles(list: FileList | null | undefined): File[] {
   return [...(list ?? [])].filter((file) => file.type.startsWith("image/"));
 }
 
+/** What a browser asks the computer for, to see if it takes the new issue (`issueChangeBlocked`). */
+const CREATE_ACTION: Record<IssueProvider, string> = {
+  linear: "cto.createLinearIssue",
+  github: "github.createIssue",
+  jira: "jira.createIssue",
+};
+
 export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRequest; onClose: () => void }) {
   const projectRoot = useActiveProjectRoot();
   // Every tracker call goes to the repository reader; null when no machine is online.
@@ -148,6 +158,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   const [busy, setBusy] = useState(false);
 
   const [error, setError] = useState<{ message: string; kind: NoticeKind } | null>(null);
+  const blocked = issueChangeBlocked(CREATE_ACTION[provider], pin);
   const titleRef = useRef<HTMLInputElement | null>(null);
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -463,7 +474,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   };
 
   const submit = async () => {
-    if (busy || uploads > 0) return;
+    if (busy || uploads > 0 || blocked) return;
     const trimmed = title.trim();
     if (!trimmed) {
       setError({ message: "Give the issue a title.", kind: "hint" });
@@ -564,7 +575,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
         onClose();
       }
     } catch (cause) {
-      setError({ message: cause instanceof Error ? cause.message : "The issue was not created.", kind: "failure" });
+      setError({ message: issueSaveFailure(cause, "issue").message, kind: "failure" });
     } finally {
       setBusy(false);
     }
@@ -660,6 +671,9 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-3 pt-4">
+          {blocked ? (
+            <div className="mb-3"><IssueChangeBlockedNotice reason={blocked} what="New issues" onLeave={onClose} /></div>
+          ) : null}
           {provider === "jira" && !jiraConnection.loading && !jiraConnection.status?.connected ? (
             <div className="mb-3">
               <Banner layout="inline" model={{
@@ -674,7 +688,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
               }} />
             </div>
           ) : null}
-          {provider === "jira" && jiraBindingError ? (
+          {provider === "jira" && jiraBindingError && !blocked ? (
             <div className="mb-3"><Banner layout="inline" model={{
               id: "jira-create-project-binding-error",
               tone: "warning",
@@ -686,7 +700,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
               } }],
             }} /></div>
           ) : null}
-          {provider === "jira" && jiraProjects.error ? (
+          {provider === "jira" && jiraProjects.error && !blocked ? (
             <div className="mb-3"><Banner layout="inline" model={{
               id: "jira-create-projects-error",
               tone: "warning",
@@ -695,7 +709,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
               actions: [{ label: "Retry", onClick: refreshJiraProjects }],
             }} /></div>
           ) : null}
-          {provider === "jira" && jiraMetaError ? (
+          {provider === "jira" && jiraMetaError && !blocked ? (
             <div className="mb-3"><Banner layout="inline" model={{
               id: "jira-create-meta-error",
               tone: "warning",
@@ -706,7 +720,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
               } }],
             }} /></div>
           ) : null}
-          {provider === "jira" && jiraCatalogError ? (
+          {provider === "jira" && jiraCatalogError && !blocked ? (
             <div className="mb-3"><Banner layout="inline" model={{
               id: "jira-create-fields-error",
               tone: "warning",
@@ -871,7 +885,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
           <button
             type="button"
             className="kit-btn kit-btn-primary"
-            disabled={busy || uploads > 0 || (provider === "github" && !repo) || (provider === "jira" && (!jiraConnection.status?.connected || !jira.projectKey || !jira.issueTypeId))}
+            disabled={busy || uploads > 0 || blocked != null || (provider === "github" && !repo) || (provider === "jira" && (!jiraConnection.status?.connected || !jira.projectKey || !jira.issueTypeId))}
             onClick={() => void submit()}
           >
             {busy ? <CircleNotch size={12} className="animate-spin" /> : null}
