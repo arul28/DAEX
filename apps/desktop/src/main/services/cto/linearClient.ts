@@ -47,6 +47,10 @@ const MAX_LABEL_IDS_PER_UPDATE = 50;
 
 function toAuthorizationHeaderValue(token: string, authMode: "manual" | "oauth" | null | undefined): string {
   const trimmed = token.trim();
+  // `fetch` can't send these, and its refusal repeats the whole key.
+  if (/[^\t\x20-\x7e]/.test(trimmed)) {
+    throw new AdeExpectedError("That key has characters that no Linear key has. Copy it from Linear again.", "user");
+  }
   if (authMode === "oauth") {
     return /^bearer\s+/i.test(trimmed) ? trimmed : `Bearer ${trimmed}`;
   }

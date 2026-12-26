@@ -6536,11 +6536,14 @@ describe("CTO-gated Linear sync commands", () => {
         features?: { commandRouting?: { actions?: SyncRemoteCommandDescriptor[] } };
       })?.features?.commandRouting?.actions ?? [];
 
-      // A pasted Linear token is host-local (C12-sec); a disconnect is a
-      // controller's. Both stay advertised: clients hide what the policy refuses.
+      // A change of a Linear or Jira connection, or of a Jira issue, is a
+      // controller's. All stay advertised: clients hide what the policy refuses.
+      const TRACKER_PERSON_WRITES = [
+        "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+      ];
       const viewerBlockedActions = new Set<string>([
-        "cto.setLinearToken",
-        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        ...TRACKER_PERSON_WRITES,
         // Creating or destroying the lane's display is a host mutation, and
         // takeover posts real CGEvents there: a read-only viewer never gets to
         // make either. A record-backed browser/phone controller may, which is
@@ -6663,7 +6666,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.setProjectTeam",
       ]);
       const controllerAllowedActions = new Set<string>([
-        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        ...TRACKER_PERSON_WRITES,
         "appStoreConnect.connect",
         "appStoreConnect.verify",
         "appStoreConnect.disconnect",
@@ -6775,7 +6778,7 @@ describe("CTO-gated Linear sync commands", () => {
       // Every command goes out before any result is awaited: one at a time,
       // each round trip paid a poll interval, seconds across the whole list.
       const sent: Array<{ requestId: string; viewerBlocked: boolean }> = [];
-      for (const action of [...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, "jira.connect", "jira.disconnect"]) {
+      for (const action of new Set([...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, ...TRACKER_PERSON_WRITES])) {
         // `apple.*` is registered only by a runtime that built a simulator
         // service — which this fixture does not, and a Windows brain never
         // will. `android.*` is the same: only a runtime with an emulator
