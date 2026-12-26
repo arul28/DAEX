@@ -129,6 +129,12 @@ shared `hit:` / `effect:` lines ([README.md](./README.md#one-action-answer)).
 `switchWindow` re-attaches and resets the trace; a handle from another window is
 refused.
 
+App Control and the built-in browser support scoped waits. For example,
+`wait --test-id order-a --text-match Ready` checks the matching element and
+its descendants. A sibling order showing "Ready" cannot satisfy that wait.
+With both `--selector` and `--test-id`, the ID must match the selected element
+or an element inside it. The same rules apply to `wait` steps in a batch.
+
 The built-in browser and App Control both verify saved handles on click, hover,
 and fill: if the URL, document `timeOrigin`, label, link, role, text,
 `framePath`/`shadowPath`, or row/container `context` (recycled or reordered list
