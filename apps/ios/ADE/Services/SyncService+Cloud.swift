@@ -2967,6 +2967,33 @@ func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<S
   return family
 }
 
+/// The saved copies of every chat under `chatId` (the chats it started, and
+/// those they started): the newest of each project first, since the server also
+/// looks in a project's other chats for a proof, then the rest.
+/// The desktop's `savedHelperCopies` (`savedChatHelpers.ts`).
+func cloudSavedHelperCopies(_ chatId: String, chats: [CloudSavedChatRow]) -> [CloudSavedChatRow] {
+  let childrenOf = Dictionary(grouping: chats) { workParentChatRowId($0.parentChatId) ?? "" }
+  var seen: Set<String> = [chatId]
+  var next = [chatId]
+  var found: [CloudSavedChatRow] = []
+  while let id = next.popLast() {
+    for row in childrenOf[id] ?? [] where row.chatId != chatId {
+      // A chat that moved can have a copy under two computers: both are asked.
+      if seen.insert(row.chatId).inserted { next.append(row.chatId) }
+      // A native subagent files its proof in its parent's chat.
+      if !row.isNativeSubagentCopy { found.append(row) }
+    }
+  }
+  found.sort { $0.updatedAt > $1.updatedAt }
+  var projects = Set<String>()
+  var first: [CloudSavedChatRow] = []
+  var rest: [CloudSavedChatRow] = []
+  for row in found {
+    if projects.insert(row.projectKey ?? "").inserted { first.append(row) } else { rest.append(row) }
+  }
+  return first + rest
+}
+
 extension SyncService {
   var liveBorrowedInstances: [CloudServerInstance] {
     cloudServerInstances.filter { $0.isBorrowed && !$0.isGone && $0.status != "deleting" }
