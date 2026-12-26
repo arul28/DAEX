@@ -2355,6 +2355,20 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choiceQuestionId = optionalString(body["choiceQuestionId"])
     }
     model.denyNote = workBoolValue(body["denyNote"]) == true
+    if let summary = body["summary"] as? [String: Any],
+       let label = optionalString(summary["label"]),
+       let text = optionalString(summary["text"]) {
+      model.summary = WorkAgentCardCommandSummary(label: label, text: text, note: optionalString(summary["note"]))
+      // The descriptor's copy of a very long command is cut; the request's is whole.
+      let input = metadata["input"] as? [String: Any]
+      var commands: [String] = []
+      for key in ["command", "cmd", "CommandLine"] {
+        guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
+              !commands.contains(command) else { continue }
+        commands.append(command)
+      }
+      if !commands.isEmpty { model.subjectVerbatim = commands.joined(separator: "\n") }
+    }
     if workBoolValue(body["allow"]) == false {
       model.allow = false
       model.allowForChatLabel = nil
